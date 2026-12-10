@@ -24,7 +24,7 @@ test('post-auth background and manual native sync share the same compatibility b
   for (const body of [up, down]) {
     assert.doesNotMatch(body, /BuildConfig\.NATIVE_ENGINE_ENABLED/);
     assert.match(body, /= accountFileManagedWriter\(false\) \{[\s\S]*return@accountFileManagedWriter try \{ withContext\(nativeWorkDispatcher\) \{\s*nativeSyncMutex\.withLock \{/);
-    assert.match(body, /catch \(cancel: kotlinx\.coroutines\.CancellationException\) \{ throw cancel \}\s*catch \(_: Exception\) \{ false \}/);
+    assert.match(body, /catch \(cancel: kotlinx\.coroutines\.CancellationException\) \{ throw cancel \}\s*catch \(error: Exception\) \{ (?:if \(publicationCurrent\(\)\) )?noteNativeSyncFailure\(lease, "sync_(?:up|down)", error\); false \}/);
   }
   const insideLock = body => {
     const start = body.indexOf('nativeSyncMutex.withLock {');
@@ -40,6 +40,17 @@ test('native failure notice and one fixed diagnostic line retain captured accoun
   assert.match(body, /var firstNotice = false\s*publishIfSyncLeaseCurrent\(lease\) \{\s*if \(nativeGateway === gateway && !requiresUpgrade\(lease\) && !backupWritesRequireSignIn\(lease\)\) \{\s*firstNotice = _syncProblem\.value != NATIVE_ACCOUNT_UNAVAILABLE\s*_syncProblem\.value = NATIVE_ACCOUNT_UNAVAILABLE\s*\}\s*\}\s*if \(firstNotice\) DiagnosticsLog\.log\("native-account", "sync result=failed reason=native_linkage_unavailable"\)/);
   assert.equal([...body.matchAll(/DiagnosticsLog\.log\(/g)].length, 1);
   assert.doesNotMatch(body, /error\.|throwable|\.message|\.stackTrace|\.cause|accountId|token/);
+});
+test('a failed native sync names only its stage and exception class, once per distinct failure', () => {
+  const body = method('    private fun noteNativeSyncFailure(');
+  assert.match(body, /val signature = "stage=\$stage error=\$\{error\.javaClass\.simpleName\.ifEmpty \{ "Exception" \}\}"/);
+  assert.match(body, /publishIfSyncLeaseCurrent\(lease\) \{\s*if \(!requiresUpgrade\(lease\) && !backupWritesRequireSignIn\(lease\) && _syncProblem\.value != NATIVE_ACCOUNT_UNAVAILABLE\)/);
+  assert.match(body, /if \(error !is java\.io\.IOException\) _syncProblem\.value = NATIVE_ACCOUNT_SYNC_FAILED/);
+  assert.match(body, /if \(firstNotice\) DiagnosticsLog\.log\("native-account", "sync result=failed \$signature"\)/);
+  assert.equal([...body.matchAll(/DiagnosticsLog\.log\(/g)].length, 1);
+  assert.doesNotMatch(body, /\.message|\.localizedMessage|\.stackTrace|\.cause|toString\(\)|accountId|token/);
+  const down = method('    private suspend fun nativeSyncDown(');
+  assert.match(down, /catch \(error: Exception\) \{ noteNativeSyncFailure\(lease, "account_apply", error\); false \}\s*finally \{ capturedRead\.retire\(\) \}/);
 });
 test('native recovery cannot clear another account or an unrelated upgrade notice', () => {
   const body = method('    private fun clearNativeAccountUnavailable(');

@@ -45,6 +45,26 @@ class DiagnosticExportTest {
         )
     }
 
+    @Test fun `failed native sync stages map to constants without their exception class`() {
+        val always = "t [native-account] sync result=failed stage=account_apply error=IllegalStateException\n" +
+            "t [native-account] sync result=failed stage=sync_up error=IllegalArgumentException\n" +
+            "t [native-account] sync result=failed stage=sync_down error=MetadataRequired\n" +
+            "t [native-account] restore result=failed stage=backup_admission\n" +
+            "t [native-account] restore result=failed stage=account_create\n" +
+            "t [native-account] sync result=failed stage=unknown_stage error=IllegalStateException\n"
+        val recovery = DiagnosticsLog.accountRecoveryExportBody("H", always)
+        assertEquals(
+            "Account recovery diagnostics\nH\n" +
+                "Synced account data could not be applied on this device\n" +
+                "Account sync upload stopped on an error\n" +
+                "Account sync download stopped on an error\n" +
+                "The account backup could not be admitted on this device\n" +
+                "A new account backup could not be created\n",
+            recovery,
+        )
+        assertFalse(recovery.contains("Exception") || recovery.contains("MetadataRequired"))
+    }
+
     @Test fun `stored crash reports become readable scrubbed lines`() {
         val crash = JSONObject().put("timestampMs", 0).put("thread", "main").put("type", "java.lang.IllegalStateException")
             .put("message", "failed for https://user:hunter2@host.example/tt0903747")
