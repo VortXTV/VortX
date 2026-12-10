@@ -383,7 +383,9 @@ jobs:
   apple-shell-packaging:
     name: Apple tvOS/iOS/macOS shell packaging (secretless)
     runs-on: macos-26-intel
-    timeout-minutes: 150
+    # Hosted Intel machines differ in speed by up to two times on this identical pinned work. A
+    # normal run takes 77 to 134 minutes and a slow one up to about 190, so allow for both.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
