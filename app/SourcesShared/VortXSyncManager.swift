@@ -7251,13 +7251,15 @@ final class VortXSyncManager: ObservableObject {
             }
             var failureBackoff: TimeInterval?
             while self.isSignedIn, self.isCurrent(capture), !Task.isCancelled {
-                // A playing player holds progress-only work; its pause or close starts a new worker.
-                if self.nativePushQueue.waitsForPlayback(at: Date()) { return }
+                // A playing player holds progress-only work while the app is in the foreground; its pause or
+                // close starts a new worker. Backgrounded (audio, Picture in Picture), realtimeActive is false
+                // and the ordinary progress windows run, because that pause may never get to flush.
+                if self.nativePushQueue.waitsForPlayback(at: Date(), foreground: self.realtimeActive) { return }
                 guard let delay = self.nativePushQueue.nextUploadDelay(now: Date(), failureBackoff: failureBackoff) else { return }
                 self.pendingSyncAwaitsProgressWindow = !self.nativePushQueue.hasUrgentPush
                 do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
                 guard self.isCurrent(capture), self.pendingSyncID == workerID else { return }
-                if self.nativePushQueue.waitsForPlayback(at: Date()) { return }
+                if self.nativePushQueue.waitsForPlayback(at: Date(), foreground: self.realtimeActive) { return }
                 // Newer progress moves a quiet window later; wait out the remainder first.
                 if failureBackoff == nil, let remaining = self.nativePushQueue.nextUploadDelay(now: Date(), failureBackoff: nil),
                    remaining > 0.05, !self.nativePushQueue.hasUrgentPush { continue }
@@ -7279,8 +7281,9 @@ final class VortXSyncManager: ObservableObject {
         }
     }
 
-    /// A playing player holds progress-only uploads: each one pulls, merges and re-encrypts the whole
-    /// account on the main actor, which hitched playback every `progressMaxWait`. Real edits still upload.
+    /// A playing player holds progress-only uploads while the app is in the foreground: each one pulls,
+    /// merges and re-encrypts the whole account on the main actor, which hitched playback every
+    /// `progressMaxWait`. Real edits still upload, and so does backgrounded playback (the upload worker).
     func holdPlaybackProgressUploads(owner: UUID) {
         nativePushQueue.holdForPlayback(owner: owner)
     }
@@ -7297,6 +7300,14 @@ final class VortXSyncManager: ObservableObject {
             pendingSyncID = nil
             pendingSyncAwaitsProgressWindow = false
         }
+        #if canImport(UIKit) && !os(macOS)
+        // Playback that pauses or closes in the background (lock screen, Picture in Picture): the process can
+        // be suspended seconds later, before any settle elapses, so upload now under a background task.
+        if UIApplication.shared.applicationState == .background {
+            syncUpOnBackground()
+            return
+        }
+        #endif
         requestSyncSoon(progressOnly: true)
     }
 

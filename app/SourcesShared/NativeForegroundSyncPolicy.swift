@@ -38,10 +38,10 @@ enum NativeForegroundSyncPolicy {
     /// playback goes quiet (pause/exit) or `progressMaxWait` passes: other devices may see a position up
     /// to five minutes old while this one is still playing. Any other edit keeps the immediate cadence.
     ///
-    /// A playing player holds progress-only work entirely (`holdForPlayback`): that upload runs on the main
-    /// actor and hitched the picture every five minutes. Pause or close releases the hold and flushes the
-    /// held progress after its settle: `playbackPauseSettle` for a pause, so a short pause uploads nothing,
-    /// and `playbackReleaseSettle` for a close. A real edit never waits for playback.
+    /// A playing player in the foreground holds progress-only work entirely (`holdForPlayback`): that upload
+    /// runs on the main actor and hitched the picture every five minutes. Pause or close releases the hold
+    /// and flushes the held progress after its settle: `playbackPauseSettle` for a pause, so a short pause
+    /// uploads nothing, and `playbackReleaseSettle` for a close. A real edit never waits for playback.
     struct PushQueue: Equatable {
         static let urgentDelay: TimeInterval = 2.5
         static let maxFailureBackoff: TimeInterval = 30
@@ -103,10 +103,12 @@ enum NativeForegroundSyncPolicy {
             return hasPendingPush
         }
 
-        /// Progress-only work waits while a player is playing. The upload worker exits instead of sleeping
-        /// and the release starts a new one.
-        func waitsForPlayback(at now: Date) -> Bool {
-            guard hasPendingPush, !hasUrgentPush, let since = playbackHoldSince else { return false }
+        /// Progress-only work waits while a player is playing in the foreground. The upload worker exits
+        /// instead of sleeping and the release starts a new one. A backgrounded app (audio, Picture in
+        /// Picture) keeps the ordinary progress windows: no picture of ours can hitch, and the process may
+        /// be suspended before a later flush ever runs.
+        func waitsForPlayback(at now: Date, foreground: Bool) -> Bool {
+            guard foreground, hasPendingPush, !hasUrgentPush, let since = playbackHoldSince else { return false }
             return now.timeIntervalSince(since) < Self.maxPlaybackHold
         }
 

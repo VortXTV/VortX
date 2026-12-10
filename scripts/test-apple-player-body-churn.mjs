@@ -124,10 +124,19 @@ check(/static let minimumLogInterval: TimeInterval = \d/.test(hangPolicy), 'stal
 
 // 7. Playback holds progress-only uploads; pause and close release (flush) them.
 const pushQueue = slice(policy, '    struct PushQueue: Equatable {', '\n    }\n\n');
-check(/func waitsForPlayback\(at now: Date\) -> Bool/.test(pushQueue), 'PushQueue exposes the playback hold');
+check(/func waitsForPlayback\(at now: Date, foreground: Bool\) -> Bool/.test(pushQueue),
+  'PushQueue exposes the playback hold, for a foreground app only');
 const worker = slice(sync, '    func requestSyncSoon(progressOnly: Bool = false) {', '\n    }\n');
-const waits = worker.split('self.nativePushQueue.waitsForPlayback(at: Date())').length - 1;
-check(waits === 2, `the upload worker must check the playback hold before and after sleeping (found ${waits})`);
+// Backgrounded playback (audio, Picture in Picture) keeps the ordinary progress windows: realtimeActive is
+// false between the scene's background and its next activation.
+const waits = worker.split('self.nativePushQueue.waitsForPlayback(at: Date(), foreground: self.realtimeActive)').length - 1;
+check(waits === 2 && worker.split('waitsForPlayback(').length - 1 === 2,
+  `the upload worker must check the playback hold before and after sleeping, as the app's foreground state (found ${waits})`);
+// A pause or close in the background uploads at once under a background task: the process can be suspended
+// before a settle worker wakes.
+const release = slice(sync, '    func releasePlaybackProgressUploads(owner: UUID, settle: TimeInterval) {', '\n    }\n');
+check(/#if canImport\(UIKit\) && !os\(macOS\)\n(?:\s*\/\/[^\n]*\n)*\s*if UIApplication\.shared\.applicationState == \.background \{\s*syncUpOnBackground\(\)\s*return\s*\}\s*#endif\s*requestSyncSoon\(progressOnly: true\)/.test(release),
+  'a background pause or close uploads under a background task instead of a settle worker');
 check(/func holdPlaybackProgressUploads\(owner: UUID\)/.test(sync)
   && /func releasePlaybackProgressUploads\(owner: UUID, settle: TimeInterval\)/.test(sync),
   'sync manager exposes hold/release, and every release states its settle');
