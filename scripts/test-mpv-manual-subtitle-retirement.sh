@@ -153,6 +153,15 @@ if (supportsAlignment) {
     if (!declaration(controller, marker).includes('retireSubtitleAlignment()')) throw new Error('Missing load retirement: ' + marker);
   }
 }
+// Off keeps the track selected and hides it. mpv keeps `sid` across `loadfile` while the track layout is unchanged,
+// and same-source reloads (stall recovery, retry, a foreground re-mount, the seek-EOF reopen) do not re-run the
+// load-time decision, so a load must never write the primary's visibility: a reset would draw the hidden track.
+for (const marker of ['    func loadFile(\n', '    private func loadFile(\n']) {
+  const body = declaration(controller, marker);
+  if (body.includes('MPVProperty.subVisibility') || body.includes('"sub-visibility"')) {
+    throw new Error('A load replacement writes the primary subtitle visibility: ' + marker.trim());
+  }
+}
 for (const marker of ['context.withBorrow', 'loadTokenLock.lock(); defer { loadTokenLock.unlock() }', 'nativeContext === context', '!context.isRetired', 'externalSubtitleRequestGeneration == requestGeneration', 'PlayerLoadProvenanceState.accepts(', 'return mountLocalExternalSubtitle(localFile, title: title, lang: lang, handle: handle)']) {
   if (!blocks.apply.includes(marker)) throw new Error(`Incomplete final-apply source: ${marker}`);
 }

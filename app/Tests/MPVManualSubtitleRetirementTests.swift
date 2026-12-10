@@ -383,6 +383,22 @@ private struct PendingSubtitle: Sendable {
             check(Array(controller.snapshot.writes.dropFirst(beforeOther)) == ["sid=5", "sub-visibility=yes"], "a different embedded track is the only sid write")
         }
         do {
+            // A same-source reload replaces the load without re-running the subtitle decision (the runner also
+            // proves loadFile never writes visibility). The hidden track stays hidden, and On afterwards is still
+            // a visibility-only write under the new load's guard.
+            let controller = MPVMetalViewController()
+            controller.setSubtitleTrack(3)
+            controller.setSubtitleTrack(-1)
+            await controller.settleQueue()
+            controller.replaceLoad()
+            check(controller.snapshot.properties[MPVProperty.subVisibility] == "no"
+                  && controller.snapshot.properties[MPVProperty.sid] == "3", "Off survives a same-source reload")
+            let beforeOn = controller.snapshot.writes.count
+            controller.setSubtitleTrack(3)
+            await controller.settleQueue()
+            check(Array(controller.snapshot.writes.dropFirst(beforeOn)) == ["sub-visibility=yes"], "On after a reload writes sub-visibility and never sid")
+        }
+        do {
             let controller = MPVMetalViewController()
             let pending = controller.capturePending("native-rejection")
             controller.rejectCommands()

@@ -2383,10 +2383,11 @@ final class MPVMetalViewController: PlatformViewController {
         // subtitle back to none. Mirror that here so an in-place episode / source switch doesn't leave the
         // dual-subtitle picker showing a stale second-language checkmark from the previous file.
         secondarySubtitleID = -1
-        // `sub-visibility` is a global option, so an Off in the previous file would otherwise hide whatever
-        // this file selects. Start each file visible, as before Off became a visibility switch; the load-time
-        // subtitle decision then hides or shows the selected track.
-        setString(MPVProperty.subVisibility, "yes")
+        // `sub-visibility` is deliberately NOT written here. Off keeps the track selected and hides it, and mpv keeps
+        // `sid` across `loadfile` while the track layout is unchanged, exactly as an Off `sid=no` used to survive.
+        // Same-source reloads (stall recovery, retry, a foreground re-mount, the seek-EOF reopen) do not re-run the
+        // subtitle decision, so a reset here would draw the hidden track. Every new-source path writes visibility
+        // itself: the load decision, a restored pick, and an external `sub-add select`.
         // The URL / audio sidecar mpv actually opens. `url` and `audioSidecar` are `let` params; a googlevideo
         // trailer swaps these to their local VXTrailerProxy (127.0.0.1) equivalents below, BEFORE they are handed
         // to mpv via `args` and the `audio-files` append. Everything downstream (args, isLocalStream, the audio
