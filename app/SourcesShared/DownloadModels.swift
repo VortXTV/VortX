@@ -286,6 +286,11 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     /// nobody knows who queued it, and an account boundary ends it while it is unfinished.
     var queuedSignedOut: Bool? = nil
 
+    /// Set when an account boundary stopped this transfer because its account signed out. It stays paused,
+    /// and nothing starts it, until that account owns the device again, which starts it again; another
+    /// account taking the device ends it (see `DownloadAccountBoundary`).
+    var heldForOwner: Bool? = nil
+
     /// On-disk filename (`<id>.<ext>`), relative to the Downloads directory. The full `URL` is rebuilt
     /// from the current container path so a relocated container can't strand the file. Unused for an HLS
     /// offline download (those live in a system-managed `.movpkg`, tracked by `hlsRelativePath` instead).

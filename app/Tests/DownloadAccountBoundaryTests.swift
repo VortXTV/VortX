@@ -3,14 +3,19 @@
 //
 // An unfinished transfer still holds the address it was resolved to and the request headers its add-on
 // requires, and resuming it requests that address again. What is proven here:
-//   1. a published sign-out ends every unfinished transfer;
+//   1. a published sign-out holds every running or waiting transfer of the account for that account, ends
+//      nothing, and the same account signing in again carries on where it stopped;
 //   2. an account taking the device (a launch that restores it, or an adoption) ends the unfinished
-//      transfers another account started, keeps its own, and takes the ones the signed-out device queued;
-//   3. a launch with no saved session ends the unfinished transfers an account started and keeps a
+//      transfers another account started, held or not, keeps its own, and takes the ones the signed-out
+//      device queued;
+//   3. a launch with no saved session holds the unfinished transfers an account started and keeps a
 //      guest's own;
 //   4. a finished download is never removed: it only loses the address and headers it no longer needs;
-//   5. a record written before owners were recorded names neither an account nor the signed-out device,
-//      so nobody knows who queued it: every boundary ends it while it is unfinished, and nobody takes it.
+//   5. a record that names neither an account nor the signed-out device was written by a build that
+//      recorded no owners. A launch that reads who owns the device keeps it for that owner, so a single
+//      account or a guest keeps every unfinished download across the update. Any other boundary ends it;
+//   6. only the owner a boundary named may start, resume or reconnect a transfer, and a launch that could
+//      not read who owns the device holds nothing back.
 
 import Foundation
 
@@ -32,11 +37,14 @@ struct DownloadAccountBoundaryTests {
         }
 
         let mineUnfinished = UUID(), theirsUnfinished = UUID(), guestUnfinished = UUID()
+        let minePaused = UUID(), theirsPaused = UUID()
         let mineFinished = UUID(), theirsFinished = UUID(), guestFinished = UUID(), forgotten = UUID()
         let items = [
-            Item(id: mineUnfinished, ownerAccountID: "account-a", isFinished: false, holdsAddress: true),
-            Item(id: theirsUnfinished, ownerAccountID: "account-b", isFinished: false, holdsAddress: true),
-            Item(id: guestUnfinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: false, holdsAddress: true),
+            Item(id: mineUnfinished, ownerAccountID: "account-a", isFinished: false, isActive: true, holdsAddress: true),
+            Item(id: theirsUnfinished, ownerAccountID: "account-b", isFinished: false, isActive: true, holdsAddress: true),
+            Item(id: guestUnfinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: false, isActive: true, holdsAddress: true),
+            Item(id: minePaused, ownerAccountID: "account-a", isFinished: false, holdsAddress: true),
+            Item(id: theirsPaused, ownerAccountID: "account-b", isFinished: false, holdsAddress: true),
             Item(id: mineFinished, ownerAccountID: "account-a", isFinished: true, holdsAddress: true),
             Item(id: theirsFinished, ownerAccountID: "account-b", isFinished: true, holdsAddress: true),
             Item(id: guestFinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: true, holdsAddress: true),
@@ -46,72 +54,124 @@ struct DownloadAccountBoundaryTests {
 
         // 1. A published sign-out.
         let signedOut = DownloadAccountBoundary.plan(for: .signedOut, items: items)
-        expect(signedOut.retire == [mineUnfinished, theirsUnfinished, guestUnfinished],
-               "a published sign-out ends every unfinished transfer, whoever is recorded for it")
-        expect(signedOut.claim.isEmpty, "a published sign-out leaves no transfer to take")
+        expect(signedOut.retire.isEmpty, "a published sign-out ends no unfinished transfer")
+        expect(signedOut.hold == [mineUnfinished, theirsUnfinished],
+               "a published sign-out holds every running or waiting transfer an account started")
+        expect(!signedOut.hold.contains(minePaused) && !signedOut.hold.contains(guestUnfinished),
+               "a transfer the viewer paused stays as it is, and so does the signed-out device's own")
+        expect(signedOut.claim.isEmpty && signedOut.resumeHeld.isEmpty,
+               "a published sign-out leaves no transfer to take or to restart")
+        // The same account signs in again: what its sign-out held is paused and marked held.
+        let back = [
+            Item(id: mineUnfinished, ownerAccountID: "account-a", isFinished: false, isHeld: true, holdsAddress: true),
+            Item(id: minePaused, ownerAccountID: "account-a", isFinished: false, holdsAddress: true),
+        ]
+        let sameAgain = DownloadAccountBoundary.plan(for: .account("account-a"), items: back)
+        expect(sameAgain.resumeHeld == [mineUnfinished] && sameAgain.retire.isEmpty,
+               "the same account signing in again restarts what its sign-out held")
+        expect(!sameAgain.resumeHeld.contains(minePaused), "a transfer the viewer paused stays paused for its account")
+        let someoneElse = DownloadAccountBoundary.plan(for: .account("account-c"), items: back)
+        expect(someoneElse.retire == [mineUnfinished, minePaused] && someoneElse.resumeHeld.isEmpty,
+               "another account signing in after the sign-out ends what the previous account left, held or not")
+        expect(DownloadAccountBoundary.plan(for: .noAccount, items: back).isEmpty
+                && DownloadAccountBoundary.plan(for: .signedOut, items: back).isEmpty,
+               "a held transfer stays held while nobody signs in")
 
         // 2. An account taking the device.
         let adopted = DownloadAccountBoundary.plan(for: .account("account-a"), items: items)
-        expect(adopted.retire == [theirsUnfinished],
+        expect(adopted.retire == [theirsUnfinished, theirsPaused],
                "an account taking the device ends the unfinished transfers another account started")
-        expect(!adopted.retire.contains(mineUnfinished), "an account keeps its own unfinished transfers")
+        expect(!adopted.retire.contains(mineUnfinished) && !adopted.retire.contains(minePaused),
+               "an account keeps its own unfinished transfers")
         expect(adopted.claim == [guestUnfinished],
                "an account takes the unfinished transfers the signed-out device queued")
         let other = DownloadAccountBoundary.plan(for: .account("account-c"), items: items)
-        expect(other.retire == [mineUnfinished, theirsUnfinished] && other.claim == [guestUnfinished],
+        expect(other.retire == [mineUnfinished, theirsUnfinished, minePaused, theirsPaused] && other.claim == [guestUnfinished],
                "a third account inherits no other account's unfinished transfer")
+        expect(adopted.hold.isEmpty && other.hold.isEmpty, "an account taking the device holds nothing")
 
         // 3. A launch with no saved session.
-        let noAccount = DownloadAccountBoundary.plan(for: .noAccount, items: items)
-        expect(noAccount.retire == [mineUnfinished, theirsUnfinished],
-               "a launch with no saved session ends the unfinished transfers an account started")
-        expect(!noAccount.retire.contains(guestUnfinished) && noAccount.claim.isEmpty,
+        let noAccount = DownloadAccountBoundary.plan(for: .noAccount, items: items, atLaunch: true)
+        expect(noAccount.hold == [mineUnfinished, theirsUnfinished] && noAccount.retire.isEmpty,
+               "a launch with no saved session holds the running or waiting transfers an account started")
+        expect(!noAccount.hold.contains(guestUnfinished) && noAccount.claim.isEmpty && noAccount.keepForDevice.isEmpty,
                "a launch with no saved session keeps a guest's own unfinished transfers as they are")
 
         // 4. Finished downloads.
         for (name, plan) in [("a published sign-out", signedOut), ("an account taking the device", adopted),
                              ("a launch with no saved session", noAccount)] {
-            expect(finishedWithAddress.allSatisfy { !plan.retire.contains($0) && !plan.claim.contains($0) }
+            expect(finishedWithAddress.allSatisfy { !plan.retire.contains($0) && !plan.claim.contains($0) && !plan.hold.contains($0) }
                     && !plan.retire.contains(forgotten),
-                   "\(name) never removes or reassigns a finished download")
+                   "\(name) never removes, holds or reassigns a finished download")
             expect(plan.forgetAddress == finishedWithAddress,
                    "\(name) forgets the address and headers every finished download still holds")
         }
 
-        // 5. A record written before owners were recorded names neither an account nor the signed-out device,
-        //    so nobody knows who queued it: it may be any account's.
-        let unknownUnfinished = UUID(), unknownFinished = UUID()
-        let unknown = [
-            Item(id: unknownUnfinished, ownerAccountID: nil, isFinished: false, holdsAddress: true),
-            Item(id: unknownFinished, ownerAccountID: nil, isFinished: true, holdsAddress: true),
+        // 5. A record that names neither an account nor the signed-out device: written by a build that
+        //    recorded no owners, which ended nothing at any boundary.
+        let legacyQueued = UUID(), legacyRunning = UUID(), legacyPartial = UUID(), legacyFailed = UUID(), legacyFinished = UUID()
+        let legacy = [
+            Item(id: legacyQueued, ownerAccountID: nil, isFinished: false, isActive: true, holdsAddress: true),
+            Item(id: legacyRunning, ownerAccountID: nil, isFinished: false, isActive: true, holdsAddress: true),
+            Item(id: legacyPartial, ownerAccountID: nil, isFinished: false, holdsAddress: true),
+            Item(id: legacyFailed, ownerAccountID: nil, isFinished: false, holdsAddress: true),
+            Item(id: legacyFinished, ownerAccountID: nil, isFinished: true, holdsAddress: true),
         ]
+        let legacyUnfinished = [legacyQueued, legacyRunning, legacyPartial, legacyFailed]
+        let afterUpdate = DownloadAccountBoundary.plan(for: .account("account-a"), items: legacy, atLaunch: true)
+        expect(afterUpdate.claim == legacyUnfinished && afterUpdate.retire.isEmpty && afterUpdate.hold.isEmpty,
+               "the first launch after the update keeps every unfinished download of a single account as that account's")
+        expect(afterUpdate.forgetAddress == [legacyFinished] && !afterUpdate.claim.contains(legacyFinished),
+               "the first launch after the update keeps a finished download and forgets only its address")
+        let guestAfterUpdate = DownloadAccountBoundary.plan(for: .noAccount, items: legacy, atLaunch: true)
+        expect(guestAfterUpdate.keepForDevice == legacyUnfinished && guestAfterUpdate.retire.isEmpty && guestAfterUpdate.claim.isEmpty,
+               "the first launch after the update keeps every unfinished download of a guest as the signed-out device's")
         for (name, owner) in [("a published sign-out", DownloadAccountBoundary.Owner.signedOut),
-                              ("an account taking the device", .account("account-a")),
-                              ("a launch with no saved session", .noAccount)] {
-            let plan = DownloadAccountBoundary.plan(for: owner, items: unknown)
-            expect(plan.retire == [unknownUnfinished] && plan.claim.isEmpty,
-                   "\(name) ends an unfinished transfer whose owner is unknown and gives it to nobody")
-            expect(plan.forgetAddress == [unknownFinished] && !plan.retire.contains(unknownFinished),
+                              ("an account signing in", .account("account-a"))] {
+            let plan = DownloadAccountBoundary.plan(for: owner, items: legacy)
+            expect(plan.retire == legacyUnfinished && plan.claim.isEmpty && plan.keepForDevice.isEmpty,
+                   "\(name) cannot tell whose an unrecorded transfer is, so it ends it and gives it to nobody")
+            expect(plan.forgetAddress == [legacyFinished] && !plan.retire.contains(legacyFinished),
                    "\(name) keeps a finished download whose owner is unknown and forgets only its address")
         }
         // The mark alone tells the signed-out device's own transfer apart from one whose owner is unknown.
         let marked = DownloadAccountBoundary.plan(for: .account("account-a"), items: [
-            Item(id: guestUnfinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: false, holdsAddress: true),
-            Item(id: unknownUnfinished, ownerAccountID: nil, queuedSignedOut: false, isFinished: false, holdsAddress: true),
+            Item(id: guestUnfinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: false, isActive: true, holdsAddress: true),
+            Item(id: legacyQueued, ownerAccountID: nil, queuedSignedOut: false, isFinished: false, isActive: true, holdsAddress: true),
         ])
-        expect(marked.claim == [guestUnfinished] && marked.retire == [unknownUnfinished],
-               "an account takes the signed-out device's transfer and ends the one nobody can name")
+        expect(marked.claim == [guestUnfinished] && marked.retire == [legacyQueued],
+               "an account signing in takes the signed-out device's transfer and ends the one nobody can name")
         expect(DownloadAccountBoundary.plan(for: .noAccount, items: [
-            Item(id: guestUnfinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: false, holdsAddress: true),
-        ]).isEmpty, "a launch with no saved session leaves the signed-out device's own transfer as it is")
+            Item(id: guestUnfinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: false, isActive: true, holdsAddress: true),
+        ], atLaunch: true).isEmpty, "a launch with no saved session leaves the signed-out device's own transfer as it is")
+
+        // 6. Who may start, resume or reconnect a transfer.
+        let mine = Item(id: mineUnfinished, ownerAccountID: "account-a", isFinished: false, isActive: true, holdsAddress: true)
+        let theirs = Item(id: theirsUnfinished, ownerAccountID: "account-b", isFinished: false, isActive: true, holdsAddress: true)
+        let guest = Item(id: guestUnfinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: false, isActive: true, holdsAddress: true)
+        let unknown = Item(id: legacyQueued, ownerAccountID: nil, isFinished: false, isActive: true, holdsAddress: true)
+        expect(DownloadAccountBoundary.mayTransfer(mine, under: .account("account-a"))
+                && !DownloadAccountBoundary.mayTransfer(theirs, under: .account("account-a")),
+               "only the account that queued a transfer may run it while it owns the device")
+        for owner in [DownloadAccountBoundary.Owner.signedOut, .noAccount] {
+            expect(!DownloadAccountBoundary.mayTransfer(mine, under: owner) && DownloadAccountBoundary.mayTransfer(guest, under: owner),
+                   "while nobody is signed in, no account's transfer runs and the signed-out device's own does")
+        }
+        expect(DownloadAccountBoundary.mayTransfer(guest, under: .account("account-a")),
+               "the signed-out device's transfer runs for the account that takes it")
+        expect(!DownloadAccountBoundary.mayTransfer(unknown, under: .account("account-a"))
+                && !DownloadAccountBoundary.mayTransfer(unknown, under: .signedOut),
+               "a transfer nobody can name never runs while the owner of the device is known")
+        expect([mine, theirs, guest, unknown].allSatisfy { DownloadAccountBoundary.mayTransfer($0, under: nil) },
+               "a launch that could not read who owns the device holds nothing back")
 
         // Nothing to do is nothing done.
         let settled = [
-            Item(id: mineUnfinished, ownerAccountID: "account-a", isFinished: false, holdsAddress: true),
+            Item(id: mineUnfinished, ownerAccountID: "account-a", isFinished: false, isActive: true, holdsAddress: true),
             Item(id: forgotten, ownerAccountID: "account-b", isFinished: true, holdsAddress: false),
         ]
         expect(DownloadAccountBoundary.plan(for: .account("account-a"), items: settled).isEmpty
-                && DownloadAccountBoundary.plan(for: .noAccount, items: []).isEmpty
+                && DownloadAccountBoundary.plan(for: .noAccount, items: [], atLaunch: true).isEmpty
                 && !signedOut.isEmpty,
                "an owner's own transfers and already forgotten addresses need no work")
 

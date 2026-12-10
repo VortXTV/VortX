@@ -204,6 +204,10 @@ final class DownloadManager: NSObject, ObservableObject {
     /// Whether the owner the saved session named at launch is applied, or replaced by a later boundary.
     /// Nothing in this process starts, resumes or reconnects a transfer before it is.
     private var launchBoundarySettled = false
+    /// The owner the last account boundary named. Only a transfer it may run starts or resumes. Nil before
+    /// any boundary, and after a launch that could not read the saved session: that proves nothing about
+    /// who owns the device, so nothing is held back.
+    private var boundaryOwner: DownloadAccountBoundary.Owner?
     static let nativeSourceMarker = "vortx-native-usenet:reselect-required"
     private static let nativeSourceExpired = "This native download source is no longer available. Select the source again to download."
     private static let requestOwnerLeft = "The account that asked for this download is no longer signed in here."
@@ -459,32 +463,41 @@ final class DownloadManager: NSObject, ObservableObject {
         guard !launchBoundarySettled else { return }
         launchBoundarySettled = true
         guard let owner = VortXSyncManager.shared.launchDownloadOwner else { return }
-        applyAccountBoundary(owner)
+        applyAccountBoundary(owner, atLaunch: true)
     }
 
     /// An account boundary, applied by the session manager where the owner of this device changes or is
-    /// read back at launch. Unfinished transfers another owner queued go through the same removal as the
-    /// remove control; finished downloads stay and only forget their address and headers.
-    func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {
-        // The owner this boundary names replaces whatever the saved session named at launch.
+    /// read back at launch. Unfinished transfers another account queued go through the same removal as the
+    /// remove control. A signed-out device holds what its account left running or waiting, and that account
+    /// coming back starts it again. Finished downloads stay and only forget their address and headers.
+    func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner, atLaunch: Bool = false) {
+        // The owner this boundary names replaces whatever the saved session named at launch, and from here
+        // on decides which transfer may start or resume.
         launchBoundarySettled = true
-        let plan = DownloadAccountBoundary.plan(for: owner, items: store.records.map { record in
-            DownloadAccountBoundary.Item(
-                id: record.id, ownerAccountID: record.ownerAccountID, queuedSignedOut: record.queuedSignedOut == true,
-                isFinished: record.state == .completed,
-                holdsAddress: record.headers != nil
-                    || !(record.remoteURL.isEmpty || record.remoteURL == Self.nativeSourceMarker))
-        })
+        boundaryOwner = owner
+        let items = store.records.map { boundaryItem($0) }
+        let plan = DownloadAccountBoundary.plan(for: owner, items: items, atLaunch: atLaunch)
         guard !plan.isEmpty else { return }
         // A transfer the system kept running across a relaunch has no task in this process yet, so
         // removing its record leaves the task to be found and cancelled by the reconnection pass.
-        let leavesSystemTask = plan.retire.contains { id in
+        var leavesSystemTask = plan.retire.contains { id in
             store.record(id: id)?.state == .downloading && taskForRecord[id] == nil
         }
-        // Each removal frees a slot and starts the next queued transfer, so every transfer this boundary
-        // ends is taken out of the queue first: the departing owner's address is never requested again.
-        for id in plan.retire where store.record(id: id)?.state == .queued {
+        // Each removal or pause frees a slot and starts the next queued transfer, so every transfer this
+        // boundary ends or holds is taken out of the queue first: its address is not requested again here.
+        for id in plan.retire + plan.hold where store.record(id: id)?.state == .queued {
             store.update(id: id) { $0.state = .paused; $0.taskIdentifier = nil }
+        }
+        for id in plan.hold {
+            // Held like a pause: the address, headers and partial bytes stay for the account that queued it.
+            store.update(id: id) { $0.heldForOwner = true }
+            pause(id: id)
+            if store.record(id: id)?.state == .downloading {
+                // The system runs it outside this process. The reconnection pass keeps a task only for a
+                // record that is downloading, so it cancels this one.
+                store.update(id: id) { $0.state = .paused; $0.taskIdentifier = nil }
+                leavesSystemTask = true
+            }
         }
         for id in plan.retire {
             cancel(id: id)
@@ -495,7 +508,29 @@ final class DownloadManager: NSObject, ObservableObject {
         if case .account(let account) = owner {
             for id in plan.claim { store.update(id: id) { $0.ownerAccountID = account; $0.queuedSignedOut = nil } }
         }
+        for id in plan.keepForDevice { store.update(id: id) { $0.queuedSignedOut = true } }
+        for id in plan.resumeHeld {
+            store.update(id: id) { $0.heldForOwner = nil }
+            // One that failed while held (a native source that closed) keeps its own retry state.
+            if store.record(id: id)?.state == .paused { resume(id: id) }
+        }
         if leavesSystemTask { reconnectInFlightDownloads(for: nil, hasInFlightRecords: true) }
+    }
+
+    private func boundaryItem(_ record: DownloadRecord) -> DownloadAccountBoundary.Item {
+        DownloadAccountBoundary.Item(
+            id: record.id, ownerAccountID: record.ownerAccountID, queuedSignedOut: record.queuedSignedOut == true,
+            isFinished: record.state == .completed,
+            isActive: record.state == .queued || record.state == .downloading,
+            isHeld: record.heldForOwner == true,
+            holdsAddress: record.headers != nil
+                || !(record.remoteURL.isEmpty || record.remoteURL == Self.nativeSourceMarker))
+    }
+
+    /// Whether this record's transfer may start or resume while the device has the owner the last boundary
+    /// named. Another account's transfer, and one held while its account is away, may not.
+    private func mayTransfer(_ record: DownloadRecord) -> Bool {
+        DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner)
     }
 
     private func forgetAddress(id: UUID) {
@@ -552,7 +587,8 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func resume(id: UUID) {
-        guard store.record(id: id) != nil else { return }
+        settleLaunchBoundary()
+        guard let record = store.record(id: id), mayTransfer(record) else { return }
         #if os(macOS)
         guard macExternalTasks[id]?.removeWhenClosed != true else { return }
         #endif
@@ -940,6 +976,8 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private func startQueued(_ record: DownloadRecord) -> DownloadStartDisposition {
         guard record.state == .queued else { return .deferred }
+        // Only the owner of the device may request a transfer's address.
+        guard mayTransfer(record) else { return .deferred }
         if record.remoteURL == Self.nativeSourceMarker,
            nativeSources[record.id]?.lease.isClosed != false || nativeSources[record.id]?.owner.isCurrent != true {
             failNativeSource(id: record.id)

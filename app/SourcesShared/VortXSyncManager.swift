@@ -3148,8 +3148,9 @@ final class VortXSyncManager: ObservableObject {
                 // wait there for it, so the purge belongs to this publication and not to the sign-out entry.
                 // What the signed-out device remembers from here on is recorded as its own.
                 DevicePlaybackMemory.purgeForSignOut()
-                // The same holds for a transfer this account left unfinished: resuming it would request
-                // the address this account resolved. Finished downloads stay on the device.
+                // The same holds for a transfer this account left running or waiting: resuming it would
+                // request the address this account resolved. It is held for this account, which starts it
+                // again by signing in here; another account ends it. Finished downloads stay on the device.
                 DownloadManager.shared.applyAccountBoundary(.signedOut)
                 self.token = nil
                 self.account = nil
@@ -3679,9 +3680,9 @@ final class VortXSyncManager: ObservableObject {
         guard operation.generation == authOperationGeneration,
               isCurrent(adoptedCapture) else { return false }
         guard establishCredentialOwner(adoptedCapture) else { return false }
-        // An unfinished transfer another account queued ends here; this account keeps its own. A crash
-        // or an early return before this line is settled by the launch reconcile, which reads the same
-        // saved owner on each record.
+        // An unfinished transfer another account queued ends here; this account keeps its own and starts
+        // again what its sign-out held. A crash or an early return before this line is settled by the
+        // launch reconcile, which reads the same saved owner on each record.
         DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))
         SourceIndexLifecycleScope.shared.sessionWillMutate()
         self.token = token
