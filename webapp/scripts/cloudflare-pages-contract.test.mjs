@@ -52,6 +52,9 @@ assert.equal(lock.packages[""].engines.npm, npmVersion);
 assert.equal(read(".node-version").trim(), nodeVersion);
 assert.equal(read(".npmrc").trim(), "engine-strict=true");
 
+for (const name of Object.keys(packageJson.dependencies ?? {})) {
+  assert.ok(!name.startsWith("@types/"), `${name} only carries types and belongs in devDependencies`);
+}
 for (const [name, version] of Object.entries(toolchainPins)) {
   assert.equal(packageJson.devDependencies[name], version, `package.json must pin ${name} exactly to ${version}`);
   assert.equal(lock.packages[""].devDependencies[name], version, `lock root must pin ${name} exactly to ${version}`);

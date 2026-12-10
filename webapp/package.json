@@ -31,11 +31,11 @@
     "test": "node scripts/cloudflare-pages-contract.test.mjs && node --test src/lib/*.test.mjs src/views/login.auth-adoption.test.mjs"
   },
   "dependencies": {
-    "@types/qrcode": "^1.5.6",
     "hls.js": "1.7.3",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
+    "@types/qrcode": "^1.5.6",
     "typescript": "7.0.2",
     "vite": "8.3.8",
     "wrangler": "4.173.1"
