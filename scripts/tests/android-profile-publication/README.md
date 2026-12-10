@@ -10,4 +10,4 @@ The bootstrap extension compiles byte-identical production attach, host-basis, w
 
 Payload translation, provider/secure persistence, SharedPreferences callbacks, native commands and schedulers are explicit synthetic collaborators. Recovery fixtures set the same recovery/update state as a failed real checkpoint and exercise the actual recovery rejection/read-only-handoff methods; they do not perform a real native checkpoint. Main is represented by an injected single-thread dispatcher. ForYou JSON decoding has a small marker collaborator; its model parser remains covered by existing model tests.
 
-This is not persisted account/key, JNI, full Android composition or physical-device evidence. A passing result does not reproduce or resolve a customer crash by itself. The proposal was prepared without executing this runner; root owns the single authorized verification lane.
+This is not persisted account/key, JNI, whole-app Android composition or physical-device evidence. A passing result does not by itself reproduce or resolve a crash seen on a device.

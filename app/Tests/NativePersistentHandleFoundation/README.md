@@ -14,16 +14,16 @@ Do not add another test entry point or compile this directory into the app.
 Seven groups cover generation/legacy behavior, reservation busy rejection,
 throw/lifetime release, reentry and the unlocked reservation gap, publication
 metadata lifecycle, cross-gate identity and exact decoded-value comparison.
-Expected output is the complete `expected-green.txt`. Both Swift 5 and strict
-Swift 6 positive source-unit runs are retained by the audit coordinator.
+Expected output is the complete `expected-green.txt`. The positive unit is run in
+both Swift 5 and strict Swift 6 modes.
 
 Compile each file in `Negatives/` independently with the same four non-test
 sources, never alongside the positive test entry point. Rejection must be for
 the intended ownership/access constraint: N1 Copyable result, N2 escaping inout,
 N3 asynchronous inout capture, N4 inaccessible initializer in a separate file.
 An import, setup, output-shape or unrelated diagnostic is not a passing negative.
-All four exact fragments have independently reviewed strict Swift 6 rejection
-receipts. They intentionally cannot form a successful combined source target.
+All four fragments are rejected under strict Swift 6. They intentionally cannot
+form a successful combined source target.
 
 These are bounded source-unit results, not real Session/Facade/CoreBridge lease,
 native transaction/durability, app/platform integration or performance acceptance.

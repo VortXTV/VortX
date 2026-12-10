@@ -60,10 +60,10 @@ verify unchanged archive payloads, and require a strict link with one owner for
 each replaced HTTP/TCP symbol and each test helper. Inspect the complete actual
 trace/map and loaded dependency graph. Unknown flags, objects, layout inputs or
 fallback libraries are a hold, not an ordering or undefined-symbol waiver.
-Historical locally composed archives and receipts cannot certify a new build.
+Archives composed for an earlier build cannot certify a new build.
 
-Only after that producer-side build/ownership gate may an operator allocate a
-finite single-worker run under a reviewed loopback-only sandbox. The fixture
+Only after that producer-side build and ownership check, run the fixture as a
+finite single-worker job in a loopback-only sandbox. The fixture
 creates actual ephemeral loopback sockets, validates the received request and
 served entity, uses real media mux/demux/decoder code, and joins every worker,
 producer and server. Success requires all 39 exact expected labels, zero FAIL
@@ -81,7 +81,7 @@ The four additional literal files are public_reader_fixture.c,
 client_fixture.c, decoder_fixture.c and public_fixture.h. They preserve the
 original public-command fixture, including its assertions, observers and result
 scope flags. The creation-time SOURCE ONLY / UNCOMPILED / UNRUN comment remains
-unchanged; it is not a statement about later retained operator receipts.
+unchanged.
 
 public_reader_fixture.c includes genuine_reader_fixture.c through the mandatory
 VPR_GENUINE_RIG_SOURCE macro and renames the old direct main without calling it.
@@ -115,12 +115,12 @@ revoke and natural last-client termination. A separate async abort schedule
 requires a positive native body-read wait, a negative original reply and real
 duplicate-socket closure while preserving the original playback capability.
 
-One retained operator result reports 165 checks, zero failures and normal
-completion for these original sources against the repaired unknown-stream-start
-reader, with actual public async commands, OSD pixels, held-reader cleanup and
-loopback traffic. This source enrollment does not rerun or independently certify
-that receipt, and 165 is that execution's assertion count, not a promised case
-count for every platform or configuration. Timer-driven pending-grant expiry,
+A run of these original sources against the repaired unknown-stream-start
+reader reported 165 checks, zero failures and normal completion, with actual
+public async commands, OSD pixels, held-reader cleanup and loopback traffic.
+This source enrollment does not rerun or certify that run, and 165 is that
+run's assertion count, not a promised case count for every platform or
+configuration. Timer-driven pending-grant expiry,
 natural termination with a deliberately held reader, external network/TLS
 handshakes, Swift/account admission, matched shipping SDKs, app/device acceptance
 and end-to-end automatic alignment remain unproved by this fixture.
@@ -128,9 +128,8 @@ and end-to-end automatic alignment remain unproved by this fixture.
 ## Hidden-reference v2 public fixture successor
 
 The current public_reader_fixture.c is the reviewed v2 successor of the
-original public source described above; the retained165 result applies only to
-that original v1 source and is not v2 acceptance. The beforeimage and original
-source pins remain in the recovery packet. New mapping_media.inc is a literal
+original public source described above; the 165-check result applies only to
+that original v1 source, not to v2. New mapping_media.inc is a literal
 memory-only mux/demux helper included by this main. Keep it in this directory;
 the existing source-relative VPR_GENUINE_RIG_SOURCE contract remains mandatory.
 The public command buffer holds one command name plus at most11 arguments; the
@@ -151,14 +150,14 @@ The new unequal-index case genuinely muxes DATA0/PCM1/MOV_TEXT2 in bounded
 memory, independently verifies the demuxed nine-cue corpus, and requires the
 actual MPV lavf inventory to show command index2 versus raw index1 before READ.
 Unsupported muxing/demuxing or mapping is a hard prerequisite failure, not a
-skip or substituted identity. The two disposable external SRTs are exclusively
-created only under the root-supplied fresh config directory and removed after
+skip or substituted identity. The two disposable external SRTs are created
+only under a fresh config directory supplied by the runner and removed after
 real client termination.
 
-These new source files remain uncompiled/unrun by the carrier-preparation lane.
+These v2 source files have not been compiled or run as part of this enrollment.
 They require the coherent v2 native source/header/object cohort, including the
-sparse/unknown-start reader pieces, and fresh strict link/input/owner/readback
-admission before one separately authorized loopback-only runtime. No historical
-artifact exception, original165 receipt or diagnostic object certifies them.
+sparse/unknown-start reader pieces, and a fresh strict link, input, owner and
+readback check before a loopback-only run. No earlier artifact, the original
+165-check result or a diagnostic object certifies them.
 Native-MKV sparse coverage, local state12, host/account integration, external
 network/TLS, matched platform artifacts and device acceptance remain separate.
