@@ -49,12 +49,18 @@ internal class NativeNzbTransport(
     private val diskAllowance: () -> Long? = { null },
 ) {
     private val client = client.newBuilder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).build()
-    class Unavailable : IllegalStateException("Native NZB transport is unavailable")
+    /**
+     * [reason] is the engine's enumerated failure code (never a body, URL or credential), null when the failure
+     * is not the engine's. [torBoxNotTried] marks a failure where TorBox is configured but was not asked to
+     * download, because the viewer's own providers are saved.
+     */
+    class Unavailable(val reason: String? = null, val torBoxNotTried: Boolean = false) :
+        IllegalStateException("Native NZB transport is unavailable")
 
     /** Record why the on-device route failed (an enumerated reason only), then fail it. */
-    private fun unavailable(reason: String): Unavailable {
+    private fun unavailable(reason: String, engineReason: String? = null): Unavailable {
         DiagnosticsLog.log("usenet", "native_create result=failed reason=$reason")
-        return Unavailable()
+        return Unavailable(engineReason)
     }
     /** The engine opened the NZB but no file matched the selection (Rust `selection_unmatched`). */
     class SelectionUnmatched : IllegalStateException("No NZB file matched the selection")
@@ -114,13 +120,17 @@ internal class NativeNzbTransport(
                     payload.put("operationId", owned.id)
                     val response = request(Request.Builder().url("$base/nzb/create")
                         .post(payload.toString().toRequestBody("application/json".toMediaType())).build(), timeoutMs)
-                    val engineError = runCatching { JSONObject(response.second).optString("error") }.getOrNull().orEmpty()
+                    val engineBody = runCatching { JSONObject(response.second) }.getOrNull()
+                    val engineError = engineBody?.optString("error").orEmpty()
                     if (response.first == 422 && engineError == "selection_unmatched") {
                         DiagnosticsLog.log("usenet", "native_create result=selection_unmatched servers=${providers.size}")
                         throw SelectionUnmatched()
                     }
                     // The engine's error is an enumerated code (never a body, URL or credential).
-                    if (response.first !in 200..299) throw unavailable("create_${response.first}_${engineError.take(48).ifEmpty { "none" }}")
+                    if (response.first !in 200..299) {
+                        val reason = engineReason(engineBody)
+                        throw unavailable("create_${response.first}_$reason", reason)
+                    }
                     val key = try { JSONObject(response.second).opt("key") as? String } catch (_: Exception) { null }
                     // Rust keys are opaque random lowercase hex. Never accept another URL or path from the response.
                     if (key == null || !key.matches(Regex("[a-f0-9]{32}"))) throw unavailable("invalid_key")
@@ -133,7 +143,7 @@ internal class NativeNzbTransport(
             operation?.close()
             // Our own attempt deadline is a route failure; a canceled caller/owner must stay terminal.
             currentCoroutineContext().ensureActive()
-            throw unavailable("timeout_${timeoutMs / 1000}s")
+            throw unavailable("timeout_${timeoutMs / 1000}s", "timeout_${timeoutMs / 1000}s")
         } catch (cancel: CancellationException) {
             operation?.close()
             throw cancel
@@ -145,7 +155,7 @@ internal class NativeNzbTransport(
             // No provider URL, credential JSON, response body, or underlying exception escapes diagnostics:
             // the line names only the failure's class.
             // Always a fresh, causeless Unavailable: a rethrown one can carry a recovered copy as its cause.
-            if (error is Unavailable) throw Unavailable()
+            if (error is Unavailable) throw Unavailable(error.reason)
             throw unavailable("error_${error.javaClass.simpleName}")
         }
     }
@@ -227,6 +237,20 @@ internal class NativeNzbTransport(
     }
 
     companion object {
+        private val engineCode = Regex("[a-z0-9_]{1,48}")
+
+        /**
+         * The engine's failure code from a create answer: its enumerated `error`, with the indexer's Newznab code
+         * appended to an indexer refusal when the engine names one. Anything else is "unknown", so no body,
+         * URL or credential can become a reason.
+         */
+        internal fun engineReason(body: JSONObject?): String {
+            val error = body?.optString("error").orEmpty()
+            if (!engineCode.matches(error)) return "unknown"
+            val indexerCode = (body?.opt("indexerCode") as? Int)?.takeIf { it in 100..999 }
+            return if (error == "nzb_indexer_error" && indexerCode != null) "${error}_code_$indexerCode" else error
+        }
+
         fun localBase(raw: String): String {
             val uri = try { URI(raw) } catch (_: Exception) { throw Unavailable() }
             if (uri.scheme != "http" || uri.host != "127.0.0.1" || uri.port !in 1..65535 ||

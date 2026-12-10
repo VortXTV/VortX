@@ -13,6 +13,7 @@ import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.usenet.NativeNzbInputs
 import com.vortx.android.usenet.NativeNzbRouting
 import com.vortx.android.usenet.NativeNzbTransport
+import com.vortx.android.usenet.UsenetFallbackCreates
 import com.vortx.android.engine.VortxServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -393,8 +394,16 @@ internal class DebridCoordinator(
                     }
                 },
                 torBox = { url, allowCreate ->
-                    resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
-                        episode, owner, allowCreate = allowCreate)
+                    try {
+                        resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
+                            episode, owner, allowCreate = allowCreate)
+                    } catch (notCached: DebridResolver.DebridException.NotCached) {
+                        // No TorBox job and none may start: the route reports the own providers' failure instead.
+                        if (allowCreate) throw notCached else null
+                    }
+                },
+                claimFallbackCreate = { url ->
+                    UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
                 },
             ) ?: return null
             if (!current()) {

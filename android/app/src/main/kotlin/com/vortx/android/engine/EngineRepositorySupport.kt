@@ -24,6 +24,8 @@ import com.vortx.android.model.AddonOrder
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.usenet.NativeNzbTransport
+import com.vortx.android.usenet.UsenetFailureMessages
 import com.vortx.android.usenet.UsenetProviderStore
 import com.vortx.android.model.AuthState
 import com.vortx.android.model.Catalog
@@ -326,6 +328,8 @@ internal fun usenetPlaybackFailure(error: Throwable): Throwable = when (error) {
         IllegalStateException("The debrid account changed while resolving this Usenet source.", error)
     is DebridResolver.DebridException.Provider ->
         IllegalStateException("TorBox could not resolve this Usenet source: ${error.message}.", error)
+    // The own providers' actual cause (indexer refusal, timeout, damaged NZB), from the engine's fixed codes.
+    is NativeNzbTransport.Unavailable -> UsenetFailureMessages.forFailure(error)?.let { IllegalStateException(it, error) } ?: error
     else -> error
 }
 

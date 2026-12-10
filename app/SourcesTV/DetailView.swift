@@ -4762,7 +4762,13 @@ struct CoreStreamList: View {
             isExplicitChoice: explicit || explicitSourceChoice, resolverOnlyEligible: resolverOnly)
         let ref: DebridPlaybackRef?
         if explicit, stream.isUsenet {
-            switch await DebridCoordinator.shared.resolveExplicitUsenetPlayback(for: stream, episode: targetHint) {
+            let started = ProcessInfo.processInfo.systemUptime
+            DiagnosticsLog.log("usenet", "explicit play begin surface=tv \(UsenetPlaybackDiagnostics.routes(stream))")
+            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
+                for: stream, episode: targetHint, titleID: meta?.libraryId,
+                torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+            DiagnosticsLog.log("usenet", "explicit play surface=tv \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
+            switch result {
             case .ready(let resolved): ref = resolved
             case .unsupported(let message), .failed(let message):
                 sourcePlaybackMessage = message
