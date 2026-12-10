@@ -39,9 +39,14 @@ test('TV-only HTTP provider compatibility cannot broaden script/frame/worker aut
 });
 test('shared package engine requirements gate old Node and wrong npm', () => {
   const manifest = JSON.parse(read('webapp/package.json'));
-  assert.doesNotThrow(() => checkRuntime(manifest, '22.18.0', manifest.engines.npm));
+  const floor = /^>=(\d+)\.(\d+)\.(\d+)$/.exec(manifest.engines.node);
+  assert(floor, 'webapp must declare a comparable Node floor');
+  const [major, minor, patch] = floor.slice(1).map(Number);
+  const minimum = `${major}.${minor}.${patch}`;
+  const belowFloor = (patch ? [major, minor, patch - 1] : minor ? [major, minor - 1, 99] : [major - 1, 99, 99]).join('.');
+  assert.doesNotThrow(() => checkRuntime(manifest, minimum, manifest.engines.npm));
   assert.doesNotThrow(() => checkRuntime(manifest, '26.7.0', manifest.engines.npm));
-  for (const version of ['18.20.0', '22.17.9', '22.18.0-pre', 'unknown']) assert.throws(() => checkRuntime(manifest, version, manifest.engines.npm));
+  for (const version of ['18.20.0', belowFloor, `${minimum}-pre`, 'unknown']) assert.throws(() => checkRuntime(manifest, version, manifest.engines.npm));
   assert.throws(() => checkRuntime(manifest, '26.7.0', '10.0.0'));
 });
 test('builder secures the stage before any SDK invocation; Tizen has no wildcard document-navigation grant', () => {

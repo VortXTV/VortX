@@ -5,8 +5,11 @@ import { join } from "node:path";
 const root = join(import.meta.dirname, "..");
 const read = (path) => readFileSync(join(root, path), "utf8");
 
-const npmVersion = "12.2.0";
-const nodeVersion = "22.23.3";
+const npmVersion = "12.2.3";
+// Hex of the registry's sha512 integrity for the npm tarball above; Corepack verifies it on install.
+const npmSha512 = "a2f98d4517bbe89bdca7513a88e78f43a1fd66be1730eaea81f69e18d86d46f3f75d29762e8fdaf42d4de7f8d194b2ebb2a09e9bfa268067591e96796baca7d5";
+// Node 22.24.0 is the newest 22.x security release; older 22.x build hosts are refused.
+const nodeVersion = "22.24.0";
 const rootDirectory = "webapp";
 const buildCommand = "corepack install && corepack npm ci && corepack npm run build";
 const buildOutput = "dist";
@@ -33,10 +36,10 @@ const lock = JSON.parse(read("package-lock.json"));
 const readme = read("README.md");
 const wrangler = read("wrangler.toml");
 
-assert.match(
+assert.equal(
   packageJson.packageManager,
-  new RegExp(`^npm@${npmVersion.replaceAll(".", "\\.")}\\+sha512\\.`),
-  "packageManager must pin npm 12.2.0 with an integrity hash",
+  `npm@${npmVersion}+sha512.${npmSha512}`,
+  `packageManager must pin npm ${npmVersion} with its registry integrity hash`,
 );
 assert.equal(packageJson.engines.node, `>=${nodeVersion}`);
 assert.equal(packageJson.engines.npm, npmVersion);
