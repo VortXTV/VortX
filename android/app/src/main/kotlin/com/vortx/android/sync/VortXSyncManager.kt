@@ -1370,8 +1370,9 @@ class VortXSyncManager internal constructor(
     @Volatile private var nativeSyncFailure: String? = null
 
     /** Names the failed native sync stage and exception class once per distinct failure. The
-     * exception message is never read: it can carry account values. A connectivity failure is
-     * logged but raises no account notice, and existing upgrade, sign-in and linkage notices win. */
+     * exception message is never read: it can carry account values. Only a document this device
+     * cannot open raises the account notice; a lost race, a superseded request, cancellation and
+     * connectivity are logged and stay silent. Upgrade, sign-in and linkage notices win. */
     private fun noteNativeSyncFailure(lease: SyncSessionLease, stage: String, error: Exception) {
         val signature = "stage=$stage error=${error.javaClass.simpleName.ifEmpty { "Exception" }}"
         var firstNotice = false
@@ -1379,7 +1380,7 @@ class VortXSyncManager internal constructor(
             if (!requiresUpgrade(lease) && !backupWritesRequireSignIn(lease) && _syncProblem.value != NATIVE_ACCOUNT_UNAVAILABLE) {
                 firstNotice = nativeSyncFailure != signature
                 nativeSyncFailure = signature
-                if (error !is java.io.IOException) _syncProblem.value = NATIVE_ACCOUNT_SYNC_FAILED
+                if (NativeSyncFailureNotice.isGenuine(stage, error)) _syncProblem.value = NATIVE_ACCOUNT_SYNC_FAILED
             }
         }
         if (firstNotice) DiagnosticsLog.log("native-account", "sync result=failed $signature")

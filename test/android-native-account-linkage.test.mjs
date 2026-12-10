@@ -45,12 +45,22 @@ test('a failed native sync names only its stage and exception class, once per di
   const body = method('    private fun noteNativeSyncFailure(');
   assert.match(body, /val signature = "stage=\$stage error=\$\{error\.javaClass\.simpleName\.ifEmpty \{ "Exception" \}\}"/);
   assert.match(body, /publishIfSyncLeaseCurrent\(lease\) \{\s*if \(!requiresUpgrade\(lease\) && !backupWritesRequireSignIn\(lease\) && _syncProblem\.value != NATIVE_ACCOUNT_UNAVAILABLE\)/);
-  assert.match(body, /if \(error !is java\.io\.IOException\) _syncProblem\.value = NATIVE_ACCOUNT_SYNC_FAILED/);
+  assert.match(body, /if \(NativeSyncFailureNotice\.isGenuine\(stage, error\)\) _syncProblem\.value = NATIVE_ACCOUNT_SYNC_FAILED/);
+  assert.equal([...body.matchAll(/NATIVE_ACCOUNT_SYNC_FAILED/g)].length, 1, 'the notice has one gated writer');
   assert.match(body, /if \(firstNotice\) DiagnosticsLog\.log\("native-account", "sync result=failed \$signature"\)/);
   assert.equal([...body.matchAll(/DiagnosticsLog\.log\(/g)].length, 1);
   assert.doesNotMatch(body, /\.message|\.localizedMessage|\.stackTrace|\.cause|toString\(\)|accountId|token/);
   const down = method('    private suspend fun nativeSyncDown(');
   assert.match(down, /catch \(error: Exception\) \{ noteNativeSyncFailure\(lease, "account_apply", error\); false \}\s*finally \{ capturedRead\.retire\(\) \}/);
+});
+test('only a refused account document raises the failed-sync notice, never a lost race', () => {
+  const notice = source('sync/NativeSyncFailureNotice.kt');
+  assert.match(notice, /internal class NativeAccountDocumentRejected\(message: String\) : IllegalStateException\(message\)/);
+  assert.match(notice, /error is CancellationException \|\| error is IOException -> false\s*error is NativeAccountDocumentRejected -> true\s*stage == APPLY_STAGE -> error is IllegalArgumentException \|\| error is JSONException\s*else -> false/);
+  // A classifier that read the message could copy account values into a decision or a log.
+  assert.doesNotMatch(notice.slice(notice.indexOf('internal object')), /\.message|\.localizedMessage|\.stackTrace|\.cause|toString\(\)/);
+  const coordinator = source('engine/NativeAccountCoordinator.kt');
+  assert.match(coordinator, /val roster = resolved\.roster\s*\?: throw NativeAccountDocumentRejected\("Authenticated full profile roster required for native migration"\)/);
 });
 test('native recovery cannot clear another account or an unrelated upgrade notice', () => {
   const body = method('    private fun clearNativeAccountUnavailable(');
