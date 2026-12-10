@@ -254,6 +254,12 @@ final class FeaturedHeroProductionHarness {
     private var enrichmentTasks: [String: Task<Void, Never>] = [:]
     private var enrichmentTokens: [String: UInt64] = [:]
     private var nextEnrichmentToken: UInt64 = 0
+    // Playback-quiet state read by the extracted seed/stop; this harness never covers it with a player
+    // (scripts/test-featured-hero-playback-quiet.sh owns that behavior).
+    private let clock: any Clock<Duration> = ContinuousClock()
+    private var playbackSuspended = false
+    private var screenLive = false
+    private var latestSeed: (candidates: [FeaturedHeroItem], reduceMotion: Bool)?
 
     var activeEnrichmentCount: Int { enrichmentTasks.count }
     var cachedItems: [String: FeaturedHeroItem] { Self.enrichmentCache }

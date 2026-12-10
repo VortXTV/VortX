@@ -1143,6 +1143,9 @@ struct iOSHomeView: View {
     var onNavigationDepthChanged: ((Int) -> Void)? = nil
     @Environment(\.scenePhase) private var scenePhase
     @VisibleCore private var core   // not observed while the player covers it (EngineObservation.swift)
+    /// A fullscreen player covers Home (macOS keeps it mounted at opacity 0 under the root overlay): the
+    /// playback-time refresh handlers below hold, and one catch-up runs when the player closes.
+    @ObservedObject private var playbackGate = FullscreenPlaybackGate.shared
     @EnvironmentObject private var account: StremioAccount
     @EnvironmentObject private var vortxSync: VortXSyncManager   // VortX-primary front door: a VortX sign-in unlocks the tabs even with no Stremio account connected
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
@@ -1793,20 +1796,28 @@ struct iOSHomeView: View {
         // Board publications refresh resident metadata once; history observers below compare
         // at most thirty exact visible entries, including interior progress and artwork changes.
         // ProfileStore.cwItems itself is unbounded and is evaluated only at its watch publication.
+        // Every playback-time source below (progress saves, history receipts, scrobble shadows, library adds,
+        // the player's own meta load) holds while a fullscreen player covers Home: each one wrote Home state
+        // and, on Mac, re-laid out the whole hidden window behind the video. `catchUpAfterPlayback` folds
+        // them into one pass when the player closes.
         .onReceive(core.$boardRows.dropFirst()) { _ in
+            guard !playbackGate.playerActive else { return }
             DispatchQueue.main.async {
                 refreshContinueWatchingPresentation(selectionChanged: false)
                 if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
             }
         }
         .onReceive(core.metaDetailsPublisher.dropFirst()) { _ in
+            guard !playbackGate.playerActive else { return }
             DispatchQueue.main.async { refreshContinueWatchingPresentation(selectionChanged: false) }
         }
         .onReceive(core.$continueWatching.dropFirst()) { items in
+            guard !playbackGate.playerActive else { return }
             guard core.usesNativeProfileState || profiles.activeUsesEngineHistory else { return }
             refreshContinueWatchingPresentation(localItems: items)
         }
         .onValueChange(of: homeHistoryKey) { _ in
+            guard !playbackGate.playerActive else { return }
             guard core.usesNativeProfileState || profiles.activeUsesEngineHistory else { return }
             if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }; refreshTopPicks()
         }
@@ -1814,15 +1825,31 @@ struct iOSHomeView: View {
         // durable history-receipt revision instead; the former `core.changedFields.contains("continue_watching_preview")`
         // check was only a latest-event hint and is intentionally replaced by the durable receipt below.
         .onValueChange(of: core.lastAcceptedHistoryReceipt?.revision) { _ in
+            guard !playbackGate.playerActive else { return }
             guard core.lastAcceptedHistoryReceipt != nil else { return }
             refreshContinueWatchingAfterHistoryReceipt()
             refreshTopPicks()
         }
+        .onValueChange(of: playbackGate.playerActive) { active in
+            if !active { catchUpAfterPlayback() }
+        }
+    }
+
+    /// The one refresh owed when a fullscreen player closes: everything the held playback-time handlers would
+    /// have done (overlay history, Continue Watching, the hero pool, recommendations, Upcoming) in a single
+    /// pass, so the viewer comes back to current rows without Home having churned behind the video.
+    private func catchUpAfterPlayback() {
+        _ = refreshOverlayHistoryProjection()
+        refreshContinueWatchingPresentation()
+        if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
+        refreshTopPicks()
+        refreshReleaseCalendar()
     }
 
     private var homeAccountObservers: some View {
         homeHistoryObservers
         .onReceive(profiles.$watch) { watch in
+            guard !playbackGate.playerActive else { return }
             let profileID = profiles.activeID
             DispatchQueue.main.async {
                 guard profiles.activeID == profileID, profiles.watch == watch,
@@ -1863,20 +1890,27 @@ struct iOSHomeView: View {
             refreshContinueWatchingPresentation()
         }
         .onReceive(NotificationCenter.default.publisher(for: SIMKLContinueWatchingShadow.changedNote)) { _ in
+            guard !playbackGate.playerActive else { return }
             refreshContinueWatchingPresentation()
         }
         .onReceive(NotificationCenter.default.publisher(for: TraktHomeNextEpisodeProducer.changedNote)) { _ in
+            guard !playbackGate.playerActive else { return }
             refreshContinueWatchingPresentation()
         }
         .onReceive(NotificationCenter.default.publisher(for: TraktPlaybackShadow.changedNote)) { _ in
+            guard !playbackGate.playerActive else { return }
             refreshContinueWatchingPresentation()
             if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
             refreshTopPicks()
         }
         // Library membership drives both Top Picks (its seed set includes the library) and Upcoming Episodes.
         // Library membership remains independently keyed from the bounded visible CW observer.
-        .onValueChange(of: core.library?.catalog.count ?? 0) { _ in refreshTopPicks(); refreshReleaseCalendar() }
+        .onValueChange(of: core.library?.catalog.count ?? 0) { _ in
+            guard !playbackGate.playerActive else { return }
+            refreshTopPicks(); refreshReleaseCalendar()
+        }
         .onReceive(core.$library.dropFirst()) { _ in
+            guard !playbackGate.playerActive else { return }
             DispatchQueue.main.async {
                 refreshContinueWatchingPresentation(selectionChanged: continueWatchingSnapshot.selection.source.isPrivate)
             }
