@@ -161,10 +161,12 @@ function filteredGroups(): StreamGroup[] {
   return state ? applyStreamFilters(state.groups, getSettings()) : [];
 }
 
-/** The filtered groups, ranked - honoring the "Use add-on ranking order" setting. Every stream list,
- *  the auto-pick, and the quality picker route through this so settings apply everywhere consistently. */
+/** The filtered groups, ranked - honoring the "Use add-on ranking order" setting and the saved source-type
+ *  order. Every stream list, the auto-pick, and the quality picker route through this so settings apply
+ *  everywhere consistently. */
 function rankedFiltered(): RankedGroup[] {
-  return rankedGroups(filteredGroups(), getSettings().useAddonOrder);
+  const settings = getSettings();
+  return rankedGroups(filteredGroups(), settings.useAddonOrder, settings.sourceOrder);
 }
 
 /** Fetch streams for a movie or episode id; only the newest request may repaint the surface. */
@@ -419,7 +421,7 @@ function episodeMetaRow(episode: Video, meta: MetaItem): string {
 function heroActions(groups: RankedGroup[], extraActions: string): string {
   if (!state) return "";
   const streamCount = groups.reduce((n, g) => n + g.streams.length, 0);
-  const top = best(groups);
+  const top = best(groups, getSettings().sourceOrder);
 
   if (!top && !state.streamsLoading) {
     return `<div class="hero-actions">
@@ -451,7 +453,7 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
-  const top = best(groups);
+  const top = best(groups, getSettings().sourceOrder);
   if (!top && !state.streamsLoading) {
     const onlyTorrents = hasOnlyUnplayable(filteredGroups());
     const explain = onlyTorrents
@@ -833,7 +835,7 @@ async function playStream(stream: Stream): Promise<void> {
 
   // Fallback chain: the chosen url first, then the decodable-audio-preferred pool (deduped). So an
   // undecodable-audio pick still starts where the user asked but can auto-advance to a source with sound.
-  const pool = playbackFallbacks(rankedFiltered())
+  const pool = playbackFallbacks(rankedFiltered(), getSettings().sourceOrder)
     .map((s) => s.url)
     .filter((u): u is string => !!u && /^https?:\/\//i.test(u));
   const fallbacks = [stream.url, ...pool.filter((u) => u !== stream.url)];
@@ -898,14 +900,16 @@ async function playEpisodeById(videoId: string): Promise<void> {
   state.pickerTier = null;
   render();
   if (!await loadStreams(state.type, episode.id)) return;
-  const top = pickPreferred(rankedFiltered(), getSettings().preferredQuality);
+  const { preferredQuality, sourceOrder } = getSettings();
+  const top = pickPreferred(rankedFiltered(), preferredQuality, sourceOrder);
   if (top) await playStream(top);
 }
 
 async function playBest(): Promise<boolean> {
   if (!state) return true;
   // Honor the user's preferred-quality cap (Settings): the best stream at or under it, else the absolute best.
-  const top = pickPreferred(rankedFiltered(), getSettings().preferredQuality);
+  const { preferredQuality, sourceOrder } = getSettings();
+  const top = pickPreferred(rankedFiltered(), preferredQuality, sourceOrder);
   if (top) await playStream(top);
   return true;
 }

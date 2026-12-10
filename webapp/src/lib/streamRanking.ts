@@ -1,6 +1,6 @@
 import type { Stream } from "./types";
 import type { StreamGroup } from "./addon";
-import type { Settings } from "./settings";
+import type { Settings, SourceType } from "./settings";
 import { torrentsAvailable } from "./desktop";
 
 // Ranks loaded streams so the strongest source surfaces first and "Watch" can auto-pick one, and
@@ -157,15 +157,80 @@ export function score(s: Stream): number {
   return value;
 }
 
+// ---- Source type (the saved source-type order) --------------------------------------------------
+
+const SOURCE_TYPES: readonly SourceType[] = ["debrid", "usenet", "torrent", "direct"];
+const DEBRID_CODES = "rd|ad|pm|tb|dl|oc|ed|st|db|pp";
+const DEBRID_TAG_RE = new RegExp(`\\[(${DEBRID_CODES}|putio)([+⚡⏳⬇🔄]|\\s+download|\\s+[cu])?\\]`, "u");
+const DEBRID_CODE_RE = new RegExp(`(?<![a-z0-9])(${DEBRID_CODES})(?![a-z0-9])\\s*[⚡⏳⬇)]`, "u");
+const DEBRID_INSTANT_RE = new RegExp(`\\(instant\\s+(${DEBRID_CODES})\\)`, "u");
+const typeCache = new WeakMap<Stream, SourceType>();
+
+/** The source type a stream ranks under. The same grammar as the Apple and Android apps
+ *  (StreamRanking.sourceType), without their media-server tier, which the web has no source for. */
+export function sourceTypeOf(s: Stream): SourceType {
+  const known = typeCache.get(s);
+  if (known) return known;
+  const type = classify(s, qualityText(s));
+  typeCache.set(s, type);
+  return type;
+}
+
+function classify(s: Stream, t: string): SourceType {
+  // Usenet first: a debrid service's usenet results carry the same service code.
+  if (t.includes("usenet") || t.includes("nzb") || t.includes("easynews") || t.includes("📰")) return "usenet";
+  // A torrent a service already resolved to a link keeps its infoHash and gains a url.
+  if (s.url && s.infoHash) return "debrid";
+  if (DEBRID_TAG_RE.test(t) || DEBRID_CODE_RE.test(t) || DEBRID_INSTANT_RE.test(t)) return "debrid";
+  if (
+    t.includes("debrid") || t.includes("premiumize") || t.includes("torbox") ||
+    t.includes("offcloud") || t.includes("pikpak") || t.includes("put.io")
+  ) {
+    return "debrid";
+  }
+  if (isTorrent(s)) return "torrent";
+  // An instant link from a service whose tag is not in the grammar above ranks with debrid.
+  if (isCached(s, t)) return "debrid";
+  return "direct";
+}
+
+// The 15,000-point step between types is larger than the whole quality spread of score() (about
+// 13,000 with the cache bonus), so the saved order always decides first and quality ranks within a type.
+const TIER_WEIGHTS: readonly number[] = [45_000, 30_000, 15_000, 0];
+
+/** The weight of a stream's type under the saved order, highest first. Entries this client does not
+ *  know are skipped; a type the order leaves out ranks with the last listed one. No order means no
+ *  weighting, so callers without settings keep ranking by quality alone. */
+function tierWeight(type: SourceType, sourceOrder?: readonly unknown[]): number {
+  if (!Array.isArray(sourceOrder)) return 0;
+  const order = sourceOrder.filter((x): x is SourceType => SOURCE_TYPES.includes(x as SourceType));
+  if (!order.length) return 0;
+  const index = order.indexOf(type);
+  return TIER_WEIGHTS[index >= 0 ? index : order.length - 1] ?? 0;
+}
+
+/** The ranking score: the saved source-type order first, then quality. */
+export function rankScore(s: Stream, sourceOrder?: readonly unknown[]): number {
+  return score(s) + tierWeight(sourceTypeOf(s), sourceOrder);
+}
+
 /** Group the add-on stream responses into playable, per-add-on, best-first ranked groups. When
  *  `keepAddonOrder` is set (the "Use add-on ranking order" setting), the add-on's own order is preserved
- *  instead of VortX's quality ranking. */
-export function rankedGroups(groups: StreamGroup[], keepAddonOrder = false): RankedGroup[] {
+ *  instead of VortX's ranking; otherwise `sourceOrder` (the saved source-type order) ranks first. */
+export function rankedGroups(
+  groups: StreamGroup[],
+  keepAddonOrder = false,
+  sourceOrder?: readonly unknown[],
+): RankedGroup[] {
   const ranked: RankedGroup[] = [];
   for (const group of groups) {
     const playable = group.streams.filter(isPlayable);
     if (!playable.length) continue;
-    const scored = playable.map((stream, index) => ({ stream, index, s: keepAddonOrder ? 0 : score(stream) }));
+    const scored = playable.map((stream, index) => ({
+      stream,
+      index,
+      s: keepAddonOrder ? 0 : rankScore(stream, sourceOrder),
+    }));
     scored.sort((a, b) => (a.s !== b.s ? b.s - a.s : a.index - b.index));
     ranked.push({
       base: group.transportUrl,
@@ -248,14 +313,14 @@ export function isWebReady(s: Stream): boolean {
 /** An ordered fallback chain of playable sources for one title/episode, best-first, with sources whose audio
  *  the browser can decode preferred ahead of the rest. The player walks this list: it starts on the best
  *  source, and on a decode error or detected silent-audio it advances to the next entry. Sources are still
- *  ranked by quality WITHIN each audio-decodability bucket, so we never drop from a decodable 4K to a
- *  decodable 480p unnecessarily, and undecodable-audio sources stay as a last resort rather than vanishing
- *  (some browsers/OSes DO carry the codec, so they can still work). On mobile the mobile-friendly filter is
- *  applied to the decodable bucket first as well. */
-export function playbackFallbacks(groups: RankedGroup[]): Stream[] {
+ *  ranked by the saved source-type order, then quality, WITHIN each audio-decodability bucket, so we never
+ *  drop from a decodable 4K to a decodable 480p unnecessarily, and undecodable-audio sources stay as a last
+ *  resort rather than vanishing (some browsers/OSes DO carry the codec, so they can still work). On mobile
+ *  the mobile-friendly filter is applied to the decodable bucket first as well. */
+export function playbackFallbacks(groups: RankedGroup[], sourceOrder?: readonly unknown[]): Stream[] {
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return [];
-  const byScore = (a: Stream, b: Stream): number => score(b) - score(a);
+  const byScore = (a: Stream, b: Stream): number => rankScore(b, sourceOrder) - rankScore(a, sourceOrder);
   const decodable = all.filter(hasDecodableAudio).sort(byScore);
   const undecodable = all.filter((s) => !hasDecodableAudio(s)).sort(byScore);
   // On mobile, float the mobile-friendly decodable sources to the very front (they also avoid MKV/HEVC),
@@ -272,11 +337,14 @@ export function playbackFallbacks(groups: RankedGroup[]): Stream[] {
  *  web-ready source (decodable audio, no HEVC, a browser-muxable container) so Watch doesn't auto-pick a
  *  DTS-HD/TrueHD or MKV remux that plays silently or renders a black <video>; falls back to the ranked best
  *  when nothing is web-ready. */
-export function best(groups: RankedGroup[]): Stream | undefined {
+export function best(groups: RankedGroup[], sourceOrder?: readonly unknown[]): Stream | undefined {
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return undefined;
-  const pool = webReadyPool(all);
-  return pool.reduce((b, s) => (score(s) > score(b) ? s : b));
+  return highest(webReadyPool(all), sourceOrder);
+}
+
+function highest(pool: Stream[], sourceOrder?: readonly unknown[]): Stream {
+  return pool.reduce((b, s) => (rankScore(s, sourceOrder) > rankScore(b, sourceOrder) ? s : b));
 }
 
 /** A stream's resolution as a number (2160 / 1080 / ...), or null when the source doesn't declare one. */
@@ -290,16 +358,19 @@ export function resolutionOf(s: Stream): number | null {
 /** Auto-pick honoring a preferred max resolution: the highest-SCORED playable stream at or under `maxRes`
  *  (sources with no declared resolution are allowed through). maxRes = 0 means "Auto" -> the absolute best.
  *  Falls back to the absolute best when nothing meets the cap, so the user is never left with no source. */
-export function pickPreferred(groups: RankedGroup[], maxRes: number): Stream | undefined {
-  if (!maxRes) return best(groups);
+export function pickPreferred(
+  groups: RankedGroup[],
+  maxRes: number,
+  sourceOrder?: readonly unknown[],
+): Stream | undefined {
+  if (!maxRes) return best(groups, sourceOrder);
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return undefined;
   const eligible = all.filter((s) => {
     const r = resolutionOf(s);
     return r === null || r <= maxRes;
   });
-  const pool = webReadyPool(eligible.length ? eligible : all);
-  return pool.reduce((b, s) => (score(s) > score(b) ? s : b));
+  return highest(webReadyPool(eligible.length ? eligible : all), sourceOrder);
 }
 
 /** Enriched label for the Watch button, from the EXACT stream best() plays ("4K - HDR - Remux"). */
