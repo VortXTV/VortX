@@ -1024,6 +1024,9 @@ struct TVPlayerView: View {
     @State private var downloadedSuccessor: AppleDownloadedPlayback?
     @State private var downloadProfileID: UUID?
     private static let idleWatchTimeout: TimeInterval = 4 * 60 * 60   // 4h of no interaction -> "Still watching?"
+    /// How long the control bar stays up after the last remote press. Every press re-arms it, so this is
+    /// only the wait once the viewer stops; Menu hides the bar at once. The same wait on every device.
+    private static let controlsAutoHideSeconds: TimeInterval = 3
     private static let idleAutoAdvanceLimit = 4                       // 4 back-to-back auto-advances, zero input -> same
     @State private var leftPlayback = false             // set the instant leavePlayback() runs, so a pending EOF backfill never resurrects a stopped player
     @State private var warmedID: String?               // next episode whose source was pre-warmed
@@ -13112,7 +13115,7 @@ struct TVPlayerView: View {
     /// onAppear) does the hiding, so a remote press here is just a Date assignment, not
     /// a Task cancel-and-recreate 6-8 times a second during held-key navigation.
     private func scheduleHide() {
-        hideDeadline = Date().addingTimeInterval(8)
+        hideDeadline = Date().addingTimeInterval(Self.controlsAutoHideSeconds)
     }
 
     /// The one hide loop. Polls twice a second; hides the bar once the deadline passes

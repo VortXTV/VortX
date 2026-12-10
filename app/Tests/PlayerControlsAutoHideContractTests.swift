@@ -113,6 +113,18 @@ func change(_ mutation: ()->Void) { let prior=controlsAutoHideEligible; mutation
         let oldPresence=presence.interactions
         presence.clock.now -= 3_600; presence.clock.advance(1); presence.macPointerMoved()
         check(presence.interactions==oldPresence+1,"backward wall clock cannot suppress sampled pointer presence")
+        // The wait itself: 3 s after the last input, whichever path armed it. Half-second steps are exact in binary.
+        let touch=Subject(); touch.hasStartedPlaying=true; touch.scheduleHide()
+        await tick(touch,2.5); check(touch.controlsVisible,"the bar stays for the whole wait after a touch or key")
+        await tick(touch,0.5); check(!touch.controlsVisible,"the bar leaves 3 s after a touch or key")
+        let rest=Subject(); rest.hasStartedPlaying=true; rest.macPointerMoved()
+        await tick(rest,2.5); check(rest.controlsVisible,"the bar stays for the whole wait after a pointer move")
+        await tick(rest,0.5); check(!rest.controlsVisible,"the bar leaves 3 s after the pointer rests")
+        let resumed=Subject(); resumed.hasStartedPlaying=true; resumed.scheduleHide()
+        resumed.change { resumed.isPaused=true }; await tick(resumed,10)
+        resumed.change { resumed.isPaused=false }
+        await tick(resumed,2.5); check(resumed.controlsVisible,"the bar stays for the whole wait after a resume")
+        await tick(resumed,0.5); check(!resumed.controlsVisible,"the bar leaves 3 s after a resume")
         print("CONTROLS_CHECKS=\(checks) FAILURES=\(failures)")
         if failures>0 { exit(1) }
     }

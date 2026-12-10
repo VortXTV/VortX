@@ -1869,6 +1869,9 @@ struct PlayerScreen: View {
         var lastPointerPresence = -Double.infinity
     }
     @State private var controlsHideClock = ControlsHideClock()
+    /// How long the control bar stays up after the last touch, key or pointer move while playback runs.
+    /// The same wait on every device.
+    private static let controlsAutoHideSeconds: TimeInterval = 3
     /// Values written on every engine tick that no view renders. A plain reference, like ControlsHideClock:
     /// recording a tick must not invalidate this entire player. Value types and semantics are unchanged.
     private final class PlayerTickLedger {
@@ -13331,7 +13334,7 @@ struct PlayerScreen: View {
     private func refreshControlsAutoHide() {
         hideTask?.cancel(); hideTask = nil
         guard controlsVisible, controlsAutoHideEligible else { return }
-        controlsHideClock.deadline = ProcessInfo.processInfo.systemUptime + 4
+        controlsHideClock.deadline = ProcessInfo.processInfo.systemUptime + Self.controlsAutoHideSeconds
         startControlsHideIfNeeded()
     }
 
@@ -13348,14 +13351,14 @@ struct PlayerScreen: View {
         noteInteraction()            // actual input re-arms the idle guard; engine changes do not
         guard !isLocked, !playbackExited else { return }
         controlsVisible = true
-        controlsHideClock.deadline = ProcessInfo.processInfo.systemUptime + 4
+        controlsHideClock.deadline = ProcessInfo.processInfo.systemUptime + Self.controlsAutoHideSeconds
         startControlsHideIfNeeded()
     }
 
     private func macPointerMoved() {
         guard !isLocked, !playbackExited else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        controlsHideClock.deadline = now + 4
+        controlsHideClock.deadline = now + Self.controlsAutoHideSeconds
         if !controlsVisible { controlsVisible = true }
         // Presence affects the parent's idle guard; sample it at most once a second, while every
         // pointer event extends the non-observed hide deadline without causing a body refresh.
