@@ -1,51 +1,65 @@
 # VortX feed edge
 
-This worker is the tracked source for the three public release-feed routes:
+This Cloudflare Worker serves the three public release-feed routes that installed apps and
+sideloading tools read:
 
 - `/altstore.json`
 - `/vortx-altstore.json`
 - `/appcast.json`
 
-The release workflow first binds a signed, content-addressed generation to the immutable draft
-release and proves every asset through the authenticated release API. Staging stores a unique,
-canonical receipt by release ID, tag, and generation and does not affect public routes. The workflow
-then performs the guarded main update and edge promotion, verifies source and appcast route bytes,
-and publishes the GitHub draft only as its final release write. Public asset proof and the
-`release:published` workflow are read-only postchecks. Rollback requires both the current generation
-and the trusted restore generation; an unverified rollback is an incident, never a success.
+The feed routes accept only `GET` and `HEAD`. Release workflows talk to the Worker through a
+separate authenticated `/__release/receipt` endpoint.
 
-`RELEASE_FEED_RECEIPT_SECRET` is a Cloudflare secret and must also be supplied to the protected
-release environment. It is never committed. The single `FeedCoordinator` Durable Object stores
-staged generations, the active generation, exact rollback snapshots, and an append-only audit
-receipt. KV is deliberately not an authority for release state. Android is `null` until a signed
-artifact with a signer, build, URL, size, and digest is added to the release contract.
+## How a release reaches the feed
 
-The protected Android augmentation workflow reads the canonical active receipt through the
-HMAC-authenticated `read-active-receipt` action. This is distinct from the public appcast route,
-which can overlay a verified Android entry inherited from an earlier release while the active
-Apple receipt still records `android: null`. The read returns the active receipt and its stored
-predecessor Android state; augmentation proceeds only when Apple source/appcast/receipt digests
-match the supplied CAS values and the public Apple fields match the canonical appcast. Android
-`build` and `versionCode` come from exactly one signed-provenance `Android versionCode: N` marker,
-bound alongside exactly one `Android versionName: X.Y.Z` marker. Legacy predecessor entries without
-an explicit `versionCode` remain usable but are not treated as evidence of a numeric Android code.
-The protected `Inspect active release feed receipt` workflow reports only the active release
-identity and receipt/source/appcast digests needed to dispatch that CAS-bound augmentation; it
-does not print or persist the raw receipt or signing secret.
+1. The release workflow builds a content-addressed feed generation for a draft GitHub release and
+   checks every asset through the authenticated release API.
+2. It stages that generation in the Worker as a signed record keyed by release ID, tag and
+   generation. Staging does not change the public routes.
+3. It promotes the staged generation, checks the bytes served by the source and appcast routes, and
+   only then publishes the GitHub draft. Public asset checks after publication are read-only.
 
-The protected publisher may explicitly designate a strict `vX.Y.Z-beta.N` tag as Latest after
-checking the exact release-body channel marker. Its authenticated receipt then has
-`prerelease: false`, and the appcast must agree. The Worker accepts that bounded channel alongside
-ordinary prereleases; RC/nightly tags cannot use it. Feed `notes` are a short summary, so the
-Worker must not search them for a marker that exists only in the GitHub release body.
+A single `FeedCoordinator` Durable Object holds the staged generations, the active generation,
+exact rollback snapshots and an append-only audit trail. KV is not used as the source of truth for
+release state. A rollback names both the current generation and the generation to restore, and an
+unverified rollback is reported as a failure.
 
-If a pre-Durable-Object generation must be migrated, prepare a full independently verified receipt
-with `scripts/repair-release-feed.mjs`. The command only writes an unsigned local receipt unless an
-operator supplies both `--execute` and the protected receipt secret. Repair is one-time: it refuses
-to replace an existing durable active generation. The deployment environment must also set
-`LEGACY_REPAIR_GENERATION` to the exact independently verified legacy generation; the repair tool
-checks its immutable prerelease release ID, every asset, and the peeled tag commit before writing a
-receipt.
+The signing secret (`RELEASE_FEED_RECEIPT_SECRET`) is configured as a Cloudflare secret and in the
+protected release environment. It is never committed.
 
-Deploy from the immutable VortX commit that contains this directory. Record the Cloudflare version
-ID before changing the route mapping, then verify all three routes with and without query strings.
+## Android entries
+
+Android is `null` in a generation until a signed Android artifact with its signer, build, URL,
+size and digest is added. A protected workflow can then add the Android entry through the
+`augment-android` action. It reads the active record with `read-active-receipt`, and proceeds only
+when the Apple source, appcast and record digests match the values it was given.
+
+The Android `build` and `versionCode` come from exactly one `Android versionCode: N` marker in the
+signed provenance, alongside exactly one `Android versionName: X.Y.Z` marker. Older entries without
+an explicit `versionCode` still work but are not treated as a numeric Android version.
+
+## Beta releases marked Latest
+
+A strict `vX.Y.Z-beta.N` tag can be published as Latest when its release body carries the matching
+channel marker. Its record then has `prerelease: false`, and the appcast must agree. Release
+candidate and nightly tags cannot use this path. Feed `notes` are a short summary, so the Worker
+never looks for the marker there.
+
+## Legacy feed repair
+
+The `repair` action exists only to move one older feed generation, recorded before the Durable
+Object existed, into Durable Object storage. The Worker accepts it only when no active generation
+exists yet, and only when the request names the same generation and digest as the
+`LEGACY_OBSERVED_GENERATION` and `LEGACY_OBSERVED_DIGEST` settings. It also checks the release ID,
+tag, source commit and every asset ID, and refuses a generation that was already repaired.
+
+`scripts/repair-release-feed.mjs` prepares that request. By default it only writes a local file;
+nothing is sent unless it is run with `--execute` and the signing secret.
+
+## Tests
+
+```sh
+node --test workers/vortx-appcast/test/index.test.mjs
+```
+
+These tests run on pull requests that touch this folder (`.github/workflows/source-contracts.yml`).
