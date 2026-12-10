@@ -6,6 +6,7 @@
 // the next phases. No engine, no account dependency - works signed out.
 
 import { getSettings, updateSettings, onSettingsChange, type Settings, type Background, type SubtitlesMode } from "./settings";
+import { SUBTITLE_TIMING_STORE_KEY } from "./subtitleTimingContract";
 
 /** The subset of Settings a profile owns (its "look" + preferred languages). */
 type ProfileLook = Pick<Settings, "accentID" | "background" | "textScale" | "audioLang" | "subtitleLang" | "subtitlesMode">;
@@ -219,6 +220,8 @@ export function deleteProfile(id: string): void {
   if (isOwnerProfile(id) || profiles().length <= 1) return;
   const next = profiles().filter((p) => p.id !== id);
   persist(next);
+  // Its saved subtitle timing (device-local, under store.ts's `${base}.${scope}` key) goes with it.
+  try { localStorage.removeItem(`${SUBTITLE_TIMING_STORE_KEY}.${id}`); } catch { /* storage unavailable */ }
   if (activeProfileId() === id) setActiveProfile(next[0].id);
 }
 
