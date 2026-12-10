@@ -317,9 +317,16 @@ enum VortxNativeOwnerHistorySource {
     }
     private static let credentialWords = ["token", "secret", "password", "passwd", "passkey", "apikey", "authkey", "credential"]
     private static let credentialParts: Set<String> = ["auth", "key", "sig", "signature", "sid", "session", "pass", "pwd"]
+    /// Checks each URL token on its own, so prose around a URL ("Need help? Paste your API key",
+    /// "mail dev@...") is never read as that URL's query or userinfo (#304). A token ends only at
+    /// whitespace or at a character RFC 3986 never allows in a URL, so a URL is always checked whole.
     private static func namesCredential(_ text: String) -> Bool {
-        guard let marker = text.range(of: "://") else { return false }
-        let rest = text[marker.upperBound...]
+        text.split(whereSeparator: { $0.isWhitespace || "\"<>\\^`{|}".contains($0) })
+            .contains(where: urlTokenNamesCredential)
+    }
+    private static func urlTokenNamesCredential(_ token: Substring) -> Bool {
+        guard let marker = token.range(of: "://") else { return false }
+        let rest = token[marker.upperBound...]
         if rest.prefix(while: { !"/?#".contains($0) }).contains("@") { return true }
         guard let query = rest.firstIndex(of: "?").map({ rest[rest.index(after: $0)...] }) else { return false }
         for pair in query.prefix(while: { $0 != "#" }).split(whereSeparator: { $0 == "&" || $0 == ";" }) {

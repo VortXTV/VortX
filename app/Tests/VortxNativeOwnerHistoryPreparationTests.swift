@@ -177,6 +177,46 @@ private final class OwnerPreparationAuthority: VortxMutationAuthority, @unchecke
         }
     }
 
+    /// Add-on prose that mentions a URL is a display value too (#304). Words after the URL ("Need
+    /// help? Paste your API key there.", "mail dev@...") are not that URL's query or userinfo, so the
+    /// description is left out instead of rejecting the whole source. A credential URL written
+    /// inside prose still rejects the whole source.
+    static func testAddonProseAroundURLsDoesNotRejectWholeSource() async throws {
+        let described = String(decoding: stockCollection, as: UTF8.self)
+            .replacingOccurrences(of: #""name":"Cinemeta","#, with:
+                #""name":"Cinemeta","description":"Configure at https://addon.example/configure. Need help? Paste your API key there.","#)
+            .replacingOccurrences(of: #""name":"WatchHub","#, with:
+                #""name":"WatchHub","description":"Site https://addon.example or mail dev@addon.example","#)
+        check(described.contains("Paste your API key") && described.contains("dev@addon.example"))
+        let library = Data(#"{"result":[{"_id":"ttMovie","type":"movie","name":"Movie","state":{"timeOffset":1234,"duration":9000,"lastWatched":"2024-01-01T00:00:00.000Z","timesWatched":2,"flaggedWatched":1}}]}"#.utf8)
+        let captured: Preparation.Frame
+        do { captured = try await stockFrame(library: library, addons: Data(described.utf8)) }
+        catch { fatalError("add-on prose around a URL rejected the whole source: \(error)") }
+        // Local Files is skipped; the two http logos and the two descriptions are left out.
+        check(captured.admission == .init(skippedAddons: 1, strippedValues: 4))
+        let storedAddons = Data(base64Encoded: (try object(captured.sourceDocument))["addonsResponseBase64"] as! String)!
+        check(storedAddons.range(of: Data("Paste your API key".utf8)) == nil
+              && storedAddons.range(of: Data("dev@addon.example".utf8)) == nil)
+        let descriptors = ((try object(storedAddons))["result"] as! [String: Any])["addons"] as! [[String: Any]]
+        check(descriptors.count == 6)
+        guard case .prepared(let prepared) = try await Preparation.prepare(frame: captured, authority: OwnerPreparationAuthority(),
+            fetchMetadata: { _ in fatalError("movie projection must not fetch metadata") })
+        else { fatalError("add-on prose held the history") }
+        let items = ((try object(prepared.evidence))["library"] as! [String: Any])["items"] as! [[String: Any]]
+        check(items.compactMap { $0["id"] as? String } == ["ttMovie"])
+
+        for credential in ["See https://user:secret@addon.example/configure for setup",
+                           "Configure at https://addon.example/configure?apikey=secret then reload",
+                           "(https://addon.example/configure?session=secret)"] {
+            let leaking = described.replacingOccurrences(of: "Site https://addon.example or mail dev@addon.example", with: credential)
+            check(leaking.contains(credential))
+            var rejected = false
+            do { _ = try await stockFrame(library: library, addons: Data(leaking.utf8)) }
+            catch let failure as VortxNativeOwnerHistorySource.Failure { rejected = failure == .credentialCarrier }
+            check(rejected)
+        }
+    }
+
     /// Cinemeta series metadata carries stremio:/// deep links with query strings. Those display
     /// links must not hold a series' watched episodes in "waiting for episode metadata" forever.
     static func testMetadataDeepLinksDoNotHoldSeriesHistory() async throws {
@@ -226,6 +266,7 @@ private final class OwnerPreparationAuthority: VortxMutationAuthority, @unchecke
 
     static func main() async throws {
         try await testStockStremioCollectionWithProtectedLocalFilesDoesNotRejectWholeSource()
+        try await testAddonProseAroundURLsDoesNotRejectWholeSource()
         try await testMetadataDeepLinksDoNotHoldSeriesHistory()
         try await testImportDiagnosticsNameTheGateWithoutValues()
         try await rawNumericProjectionTests()

@@ -195,6 +195,8 @@ private final class OwnerSourceCalls: @unchecked Sendable {
             #"{"result":[],"unknown":"https://example.invalid/image?token=secret"}"#,
             #"{"result":[],"unknown":"http://example.invalid/image?api_key=secret"}"#,
             #"{"result":[],"unknown":"stremio://user:secret@example.invalid/x"}"#,
+            #"{"result":[],"unknown":"See https://user:secret@example.invalid/x for setup"}"#,
+            #"{"result":[],"unknown":"Open https://example.invalid/x?api_key=secret now"}"#,
             #"{"result":[],"error":{"message":"remote-error"}}"#,
             #"{"result":[false]}"#
         ] {
@@ -210,6 +212,10 @@ private final class OwnerSourceCalls: @unchecked Sendable {
         check(loopback.admission == .init(skippedAddons: 0, strippedValues: 2) && loopback.rowCount == 1)
         check(try Source.decodeArchive(loopback.archive, scope: scope.account, ownerProfileID: owner, profileID: owner,
                                        verifiedUID: uid).response == loopback.response)
+        // Prose around a URL is a display value; its words are not that URL's query or userinfo.
+        let prose = try await fetch(Data(#"{"result":[{"_id":"tt1","description":"Site https://example.invalid or mail dev@example.invalid. Need help? Paste your API key there."}]}"#.utf8))
+        check(prose.response == Data(#"{"result":[{"_id":"tt1"}]}"#.utf8))
+        check(prose.admission == .init(skippedAddons: 0, strippedValues: 1) && prose.rowCount == 1)
         let exactNumbers = Data(#"{"result":[],"unknown":{"exponent":1e3,"negativeZero":-0.0,"wide":9007199254740993}}"#.utf8)
         let exactSource = try await fetch(exactNumbers)
         check(exactSource.response == exactNumbers)
