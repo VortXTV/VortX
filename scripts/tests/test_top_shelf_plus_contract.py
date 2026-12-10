@@ -554,6 +554,93 @@ def _() -> None:
     rejects(parity_contract, changed(script, run, build + "\n: " + product + "\n"))
 
 
+# The recommended titles for a group other apps can read
+
+COMMON_LIST = "private static func commonList(from catalogs: [RecommendationCandidate], currentYear: Int)"
+SELECT = "static func select("
+COMMON_ARM = "case .common:"
+ALL_ARM = "case .all:"
+COMMON_CALL = "let titles = commonList(from: catalogs, currentYear: currentYear)\n"
+COMMON_ARTWORK = "poster: derived, background: nil,"
+RECOMMENDED_MARK = "    // MARK: Recommended titles\n"
+VIEWER_INPUTS = ("forYou", "forYouAllowed", "continueWatching", "watchedIDs", "inProgress")
+OWN_ARTWORK = re.compile(r"\.\s*(?:poster|background)(?![A-Za-z0-9_])")
+STATIC_VARIABLE = re.compile(r"(?<![A-Za-z0-9_])static\s+var(?![A-Za-z0-9_])")
+
+
+def common_list_contract(plan: str) -> None:
+    """The common list is built from the built-in catalog list and the year, and from nothing else.
+
+    A signer group's folder can be read by other apps, so the recommended titles written there have to be the
+    same for every viewer. The function that builds them is handed exactly two values, and the scope that
+    leads to it reads no other argument of the selection, so what a viewer has watched, is part-way through
+    or is interested in cannot reach the list. It reads no poster or background that came with a candidate.
+    The plan holds no static variable through which any of that could arrive from the side.
+    """
+    code = scan(plan, keep_literals=False)
+    if STATIC_VARIABLE.search(code):
+        raise ValueError("the plan holds a static variable")
+    body = block(code, COMMON_LIST)
+    for name in VIEWER_INPUTS:
+        if mentions(body, name):
+            raise ValueError(f"the common list reads {name}")
+    if OWN_ARTWORK.search(body):
+        raise ValueError("the common list reads artwork that came with a candidate")
+    selection = block(code, SELECT)
+    if selection.count(COMMON_ARM) != 1 or selection.count(ALL_ARM) != 1:
+        raise ValueError("expected the selection to switch over the common scope and the all scope once each")
+    arm = selection[selection.index(COMMON_ARM):selection.index(ALL_ARM)]
+    if not mentions(arm, "commonList"):
+        raise ValueError("the common scope does not take its titles from commonList")
+    for name in VIEWER_INPUTS:
+        if mentions(arm, name):
+            raise ValueError(f"the common scope reads {name}")
+
+
+@check("the common list is built from the catalog list and the year alone")
+def _() -> None:
+    common_list_contract(read(PLAN))
+
+
+@check("a common list that is handed the watched ids, or filtered by them afterwards, is refused")
+def _() -> None:
+    plan = read(PLAN)
+    handed = COMMON_LIST.replace("currentYear: Int", "watchedIDs: Set<String>, currentYear: Int")
+    rejects(common_list_contract, changed(plan, COMMON_LIST, handed))
+    filtered = COMMON_CALL.replace("\n", ".filter { !watchedIDs.contains($0.id) }\n")
+    rejects(common_list_contract, changed(plan, COMMON_CALL, filtered))
+
+
+@check("a common scope that reads For You or the Continue Watching part is refused")
+def _() -> None:
+    plan = read(PLAN)
+    for source in ("forYou.isEmpty ? catalogs : forYou",
+                   "catalogs.filter { c in !continueWatching.contains { $0.id == c.id } }"):
+        other = COMMON_CALL.replace("from: catalogs", "from: " + source)
+        rejects(common_list_contract, changed(plan, COMMON_CALL, other))
+
+
+@check("a common scope that does not take its titles from the common list is refused")
+def _() -> None:
+    plan = read(PLAN)
+    rejects(common_list_contract, changed(plan, COMMON_CALL, "let titles = Array(catalogs.prefix(8))\n"))
+
+
+@check("a common list that keeps a candidate's own poster or background is refused")
+def _() -> None:
+    plan = read(PLAN)
+    for kept in ("poster: candidate.poster ?? derived, background: nil,",
+                 "poster: derived, background: candidate.background,"):
+        rejects(common_list_contract, changed(plan, COMMON_ARTWORK, kept))
+
+
+@check("a plan that keeps a static variable is refused")
+def _() -> None:
+    plan = read(PLAN)
+    kept = "    static var lastWatched: Set<String> = []\n\n"
+    rejects(common_list_contract, changed(plan, RECOMMENDED_MARK, kept + RECOMMENDED_MARK))
+
+
 def main() -> int:
     passed = 0
     for name, function in CHECKS:
