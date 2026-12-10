@@ -826,7 +826,9 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         let streamInfoDone: Bool
         /// An open attempt (cold or the single cold-debrid warm retry) is running right now. A source may never
         /// be called dead while this is true: the documented healthy shape is a 10s cold timeout followed by a
-        /// warm retry that connects, which straddles the 15s stall window with zero bytes on the record.
+        /// warm retry that connects, which straddles the 15s stall window with zero bytes on the record. A mount
+        /// whose open the source index cache served from memory reports true until the upstream answers its first
+        /// request, since that request is the open's network contact moved into the first read.
         let inputOpenInFlight: Bool
 
         init(producedBytes: Int,
@@ -1180,6 +1182,44 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         return ctx
     }
 
+    /// Install the source index cache input as the context's custom IO for a remote source. It forwards the same
+    /// protocol options (headers, timeouts, reconnect flags) and the context's interrupt callback to every HTTP
+    /// request it makes, so cancellation and FFmpeg's reconnect handling are unchanged. Returns nil, leaving
+    /// libav to open the URL itself, for local or non-HTTP inputs. The caller closes it after the context.
+    private func attachSourceInput(
+        to context: UnsafeMutablePointer<AVFormatContext>?,
+        options: OpaquePointer?,
+        headers safeHeaders: [String: String]
+    ) -> VortXRemuxSourceInput? {
+        guard let context, VortXRemuxSourceInput.isEligible(url: input),
+              let source = VortXRemuxSourceInput(
+                url: input,
+                cacheKey: VortXRemuxSourceInput.cacheKey(url: input, headers: safeHeaders),
+                protocolOptions: options,
+                interrupt: context.pointee.interrupt_callback) else { return nil }
+        context.pointee.pb = source.avio
+        return source
+    }
+
+    /// Keeps the open-in-flight latch raised after a warm open until the upstream answers this mount's first
+    /// request (see `VortXRemuxSourceInput.holdUntilUpstreamAnswers`). The release runs on the producer thread,
+    /// and at the latest when the input closes as the producer unwinds. Returns false, holding nothing, for a
+    /// local input or an open that already read from the network.
+    private func holdOpenLatchUntilUpstreamAnswers(_ sourceInput: VortXRemuxSourceInput?) -> Bool {
+        guard let sourceInput else { return false }
+        let probe = interruptProbe
+        return sourceInput.holdUntilUpstreamAnswers { [self] reason, deliveredBytes in
+            // Bytes before the latch: the snapshot loads the latch first, so a watchdog that sees it drop also
+            // sees the bytes that answered and counts them as progress instead of reading a silent stall.
+            VortXRemuxInputProbeObserveInputBytes(probe, deliveredBytes)
+            VortXRemuxInputProbeSetOpenInFlight(probe, false)
+            DiagnosticsLog.log(
+                "dv",
+                "source index cache open latch released reason=\(reason.rawValue) "
+                    + "elapsedMs=\(startupElapsedMilliseconds)")
+        }
+    }
+
     /// Stop sampling the input context. Called before every `avformat_close_input` and on every open-failure
     /// return, so the callback's only reader can never observe a context libav has freed. Producer thread only.
     private func clearProbeInputContext() {
@@ -1316,6 +1356,9 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         // transient/network errors and keep the connection persistent across the redirect + range requests so
         // the remux open matches mpv's resilience. Unknown keys are ignored by older protocol builds, not fatal.
         Self.applyDebridHTTPResilience(&openOpts)
+        // Remote sources demux through the index cache input so a remount of the same title reuses the header,
+        // probe and Cues bytes instead of re-reading them over the network (see VortXRemuxSourceIndexCache).
+        var sourceInput = attachSourceInput(to: ifmt, options: openOpts, headers: safeHeaders)
         VortXRemuxInputProbeSetOpenInFlight(interruptProbe, true)
         var openRc = avformat_open_input(&ifmt, input, nil, &openOpts)
         // The latch is NOT dropped here: it stays raised across the cold -> warm-retry gap and is cleared once,
@@ -1334,6 +1377,8 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         if openRc == AVERROR_ETIMEDOUT_CONST || openRc == AVERROR_HTTP_BAD_REQUEST_CONST {
             VXProbe.log("dv", "probe open failed rc=\(openRc) (transient); retrying once (cold-debrid warm-up)")
             clearProbeInputContext()   // libav freed the cold-open context; never leave a dangling sample target
+            sourceInput?.close()       // custom IO survives a failed open; the retry gets a fresh one
+            sourceInput = nil
             var retryOpts: OpaquePointer? = nil
             if !safeHeaders.isEmpty {
                 let joined = safeHeaders.map { "\($0.key): \($0.value)" }.joined(separator: "\r\n") + "\r\n"
@@ -1351,6 +1396,7 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
                 VortXRemuxInputProbeSetOpenInFlight(interruptProbe, false)
                 av_dict_free(&retryOpts); buffer.fail("avformat_alloc_context failed (retry)"); return
             }
+            sourceInput = attachSourceInput(to: ifmt, options: retryOpts, headers: safeHeaders)
             VortXRemuxInputProbeSetOpenInFlight(interruptProbe, true)   // already raised; each attempt states its own phase
             openRc = avformat_open_input(&ifmt, input, nil, &retryOpts)
             av_dict_free(&retryOpts)
@@ -1358,10 +1404,20 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         }
         // One clear covering BOTH attempts: the open phase is over here whatever it returned, and this runs
         // before the failure guard below so a dead link's terminal receipt is never paired with a raised latch.
-        VortXRemuxInputProbeSetOpenInFlight(interruptProbe, false)
+        // A warm mount is the one exception: the source index cache served its whole open from memory, so the
+        // upstream has not answered yet and the first request happens later, inside a demuxer read. The latch
+        // stays raised until that request delivers bytes (or fails twice, the budget this open gives a cold
+        // source), so a slow cold origin is not called a true stall the moment a cached open returns. It is
+        // released at the latest when the input closes as this producer unwinds. A terminal receipt in that
+        // short window still never reads as dead input: this open succeeded, so `inputOpened` is already set.
+        let latchHeldForUpstream = openRc == 0 && holdOpenLatchUntilUpstreamAnswers(sourceInput)
+        if !latchHeldForUpstream {
+            VortXRemuxInputProbeSetOpenInFlight(interruptProbe, false)
+        }
         guard openRc == 0, let inCtx = ifmt else {
             // libav already freed the failed context; stop sampling it before anything else.
             clearProbeInputContext()
+            sourceInput?.close()
             // W2-A fix (4): AVERROR_EXIT is OUR OWN interrupt callback firing, i.e. this session was being
             // cancelled or torn down (the demote itself does exactly that, one hop after deciding to demote).
             // Printing it as "HDR10 FALLBACK: probe open failed" libelled the SOURCE for our teardown and sent a
@@ -1383,6 +1439,10 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         }
         VortXRemuxInputProbeSetOpened(interruptProbe)
         logStartupPhase("input-open")
+        // Custom IO is never freed by libav: release it only after avformat_close_input (registered first, so it
+        // runs last as the defers unwind).
+        let openedSourceInput = sourceInput
+        defer { openedSourceInput?.close() }
         defer { var p: UnsafeMutablePointer<AVFormatContext>? = inCtx; avformat_close_input(&p) }
         // Registered AFTER the close defer so it runs BEFORE it (defers unwind LIFO): the interrupt callback
         // must stop sampling this context strictly before libav frees it.
@@ -1935,6 +1995,11 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
                     return
                 }
             }
+        }
+        // Header, probe and resume-seek reads are done: stop caching (media bytes are never cached) and, when
+        // this mount never needed the file tail, warm it in the background so the next far seek finds the Cues.
+        if let receipt = openedSourceInput?.finishIndexPhase() {
+            VXProbe.log("dv", receipt)
         }
 
         // A fresh HLS mount still needs a zero-based produced timeline when its container starts at a positive
