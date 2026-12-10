@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 // Compiled by scripts/test-for-you-model.sh as main.swift beside the real ForYouRowsModel.swift,
@@ -61,6 +62,26 @@ func expect(_ condition: @autoclosure () -> Bool, _ message: String, line: Int =
            "Home action rejects stale date-bounded recommendations")
     expect(TMDBClient.calls.count == fetched, "Home ownership checks never start a recommendation fetch")
 
+    // The Top Shelf hand-off is given the rows by its caller and answers only for the inputs they were made for.
+    let shelfRows = model.interestRows
+    expect(model.interestRowItems(from: shelfRows, profileID: profile, interests: interests, now: homeReadNow)
+               == shelfRows.map(\.items), "the shelf hand-off returns the rows it is given, one list per row")
+    expect(model.interestRowItems(from: shelfRows, profileID: UUID(), interests: interests, now: homeReadNow).isEmpty,
+           "the shelf hand-off gives nothing for another profile")
+    expect(model.interestRowItems(from: shelfRows, profileID: nil, interests: interests, now: homeReadNow).isEmpty,
+           "the shelf hand-off gives nothing without a profile")
+    expect(model.interestRowItems(from: shelfRows, profileID: profile, interests: ForYouInterests(genres: ["drama"]),
+                                  now: homeReadNow).isEmpty,
+           "the shelf hand-off gives nothing for changed interests")
+    expect(model.interestRowItems(from: shelfRows, profileID: profile, interests: interests,
+                                  now: homeReadNow.addingTimeInterval(86_400)).isEmpty,
+           "the shelf hand-off gives nothing on another day")
+    let handedIn = [ForYouRowsModel.Row(id: "forYou.handed", eyebrow: "", title: "", items: [shelfRows[0].items[0]])]
+    expect(model.interestRowItems(from: handedIn, profileID: profile, interests: interests, now: homeReadNow)
+               == [[shelfRows[0].items[0]]],
+           "the shelf hand-off reads the rows it is given, never the model's own")
+    expect(TMDBClient.calls.count == fetched, "the shelf hand-off never starts a recommendation fetch")
+
     let firstScifi = model.interestRows[0].items[0].id
     let firstDrama = model.collectionRows[0].items[0].id
     model.refresh(profileID: profile, interests: interests, collections: [pinned, libraryOnly],
@@ -118,6 +139,27 @@ func expect(_ condition: @autoclosure () -> Bool, _ message: String, line: Int =
     agingModel.refresh(profileID: other, interests: nil, collections: [pinned], owned: [], watched: [], enabled: true, now: dayTwo)
     await settle(agingModel)
     expect(TMDBClient.calls.count == firstDayCalls + 1, "a new day refetches a collection's date-bounded query")
+
+    // Rows land one at a time, and the published projection delivers each value before the model stores it.
+    // The hand-off is given the delivered value, so the final delivery hands over the final rows. Reading the
+    // model back inside the same delivery is one value behind, which is why the rows are passed in.
+    let landing = ForYouRowsModel()
+    let landingNow = Date()
+    var handedOver: [[[MetaPreview]]] = []
+    var readBack: [[[MetaPreview]]] = []
+    let delivery = landing.$interestRows.dropFirst().sink { (rows: [ForYouRowsModel.Row]) in
+        handedOver.append(landing.interestRowItems(from: rows, profileID: profile, interests: interests, now: landingNow))
+        readBack.append(landing.interestRows.map(\.items))
+    }
+    landing.refresh(profileID: profile, interests: interests, collections: [], owned: [], watched: [], enabled: true,
+                    now: landingNow)
+    await settle(landing)
+    let finalRows = landing.interestRows.map(\.items)
+    expect(finalRows.count == 2, "both interest rows land")
+    expect(handedOver.count == 2, "each landed row is delivered once")
+    expect(handedOver.last == finalRows, "the final delivery hands the final rows to the shelf")
+    expect(readBack.last != finalRows, "reading the model inside a delivery is one value behind")
+    delivery.cancel()
 
     print("for-you rows model: \(checks) checks, \(failures) failed")
     exit(failures == 0 ? 0 : 1)

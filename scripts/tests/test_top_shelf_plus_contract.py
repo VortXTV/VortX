@@ -2213,6 +2213,368 @@ def _() -> None:
                                            "        _ = publicationSnapshot(core: .shared, profiles: ProfileStore.shared)\n"))
 
 
+# Home hands the shelf its For You titles, and the wide art that came with them
+
+HOME = ROOT / "app/SourcesTV/HomeView.swift"
+TMDB = ROOT / "app/SourcesShared/TMDBClient.swift"
+FOR_YOU_SCRIPT = ROOT / "scripts/test-for-you-model.sh"
+FOR_YOU_ROWS_TEST = ROOT / "app/Tests/ForYouRowsModelTests.swift"
+FOR_YOU_SCRIPT_SOURCE = "scripts/test-for-you-model.sh"
+FOR_YOU_RUN = "      - run: bash scripts/test-for-you-model.sh\n"
+HANDOFF = "private struct TopShelfHandoff: ViewModifier"
+HOME_BODY = "var body: some View {\n        homeForYouHandlers"
+HOME_APPLIED = ("homeForYouHandlers .modifier(TopShelfHandoff(forYouRows: forYouRows, offer: { (rows: "
+                "[ForYouRowsModel.Row]) -> Void in offerShelfRecommendations(rows: rows) }))")
+HOME_CHAINS = ("private var homeSeedHandlers: some View", "private var homeChangeHandlers: some View",
+               "private var homeForYouHandlers: some View")
+ROWS_TRIGGER = ".onChange(of: forYouRows.interestRows)"
+ROWS_ACTION = "(_: [ForYouRowsModel.Row], rows: [ForYouRowsModel.Row]) in offer(rows) TopShelfSnapshotWriter.publishCurrent()"
+LOCK_TRIGGER = ".onChange(of: ProfileLock(pin: profiles.active?.pin, isKids: profiles.active?.isKids == true))"
+SEED = "private func seed()"
+SEED_ORDER = "offerShelfRecommendations(rows: forYouRows.interestRows) TopShelfSnapshotWriter.publishCurrent()"
+HOME_OFFER = "private func offerShelfRecommendations(rows:"
+HOME_CANDIDATE = "private static func shelfCandidate("
+HOME_ROWS = "forYouRows.interestRowItems(from: rows, profileID: profiles.activeID,"
+HOME_CANDIDATE_FIELDS = "background: TMDBClient.wideArtHint(for: preview.id), summary: nil, genre: nil, releaseInfo: nil"
+OTHER_TITLES = ("topPicks", "becauseYouWatched", "traktRails", "simklRails", "mediaServerRails", "releaseCalendar",
+                "collectionRows", "collectionsHub", "imported", "currentInterestItems", "interestRows", "core",
+                "boardRows", "builtInCatalogRows", "libraryItems", "continueWatching", "cachedHero", "FocusedItemModel",
+                "focusModel")
+CATALOG_CANDIDATE = "private static func catalogCandidate("
+OFFER_RECOMMENDATIONS = "static func offerRecommendations("
+CATALOG_FIELDS = ("meta.description", "meta.genres", "meta.releaseInfo", "meta.background")
+CURRENT_OFFER = ("let offer = TopShelfPlan.currentOffer(forYouOffer, madeFor: forYouOfferProfileID?.uuidString, "
+                 "activeProfileID: profileID)")
+TMDB_REGION = ("    static func ruleTitles(", "    // MARK: - Collections hub")
+HINT_NAMES = ("rememberWideArtHint", "remembersWideArt", "wideArtHints", "WideArtHints", "backdropAddress")
+HINT_READ = "static func wideArtHint(for id: String) -> String? {"
+HINT_REMEMBER = "private static func rememberWideArtHint("
+HINT_STORE = "private final class WideArtHints: @unchecked Sendable"
+HINT_CAP = "static let maxWideArtHints = 256\n"
+HINT_BOUND = "while order.count > TMDBClient.maxWideArtHints"
+BACKDROP = "private static func backdropAddress("
+RESOLVE_DETAILED = "private static func resolveRowsDetailed("
+HINT_SITES = ("private static func parseDiscover(", "private static func discoverProviderPage(",
+              "static func personTopTitles(")
+REQUESTS = ("get", "getResult", "URLSession", "URLRequest", "Task", "await", "async", "resolveExternalID", "data")
+LOCKED = "lock.lock() defer { lock.unlock() }"
+IMAGE_HOST = "https://image.tmdb.org/t/p/"
+
+
+def home_trigger_contract(home: str) -> None:
+    """Home offers its For You rows from one `.onChange` in its own modifier, handing over the rows it was given.
+
+    `.onChange` runs after the new rows are stored and is given them. A published projection delivers each value
+    before it is stored, so a reader of the model there is one value behind and the last row is never offered. The
+    modifier is applied once in `body`, nothing is added to Home's own handler chains, and every offer is followed by
+    a publication. `seed()` offers before it publishes. A PIN or Kids change of the active profile publishes at once.
+    """
+    code = scan(home, keep_literals=False)
+    if "$interestRows" in code:
+        raise ValueError("Home observes the published projection of the For You rows")
+    if code.count(ROWS_TRIGGER) != 1:
+        raise ValueError("Home does not offer its For You rows from exactly one .onChange")
+    handoff = block(code, HANDOFF)
+    if ROWS_TRIGGER not in handoff:
+        raise ValueError("the For You rows are observed outside the hand-off modifier")
+    start = handoff.index(ROWS_TRIGGER) + len(ROWS_TRIGGER)
+    opening = handoff.index("{", start)
+    if handoff[start:opening].strip() or squeeze(handoff[opening + 1:closing(handoff, opening)]) != ROWS_ACTION:
+        raise ValueError("the rows observer does not hand over the rows it was given and then publish")
+    if LOCK_TRIGGER not in handoff or squeeze(block(handoff, LOCK_TRIGGER)) != "TopShelfSnapshotWriter.publishCurrent()":
+        raise ValueError("a PIN or Kids change of the active profile does not publish the shelf")
+    if squeeze(block(code, HOME_BODY)) != HOME_APPLIED:
+        raise ValueError("Home's body does not apply the hand-off modifier, or adds more than it")
+    for chain in HOME_CHAINS:
+        for name in ("TopShelfHandoff", "offerShelfRecommendations", "offerRecommendations", "interestRows"):
+            if mentions(block(code, chain), name):
+                raise ValueError(f"a Home handler chain reaches {name}")
+    seed = block(code, SEED)
+    if SEED_ORDER not in squeeze(seed):
+        raise ValueError("seed does not offer the For You rows right before it publishes")
+    offered = len(calls(code, "offerShelfRecommendations"))
+    if offered != 2 or len(calls(seed, "offerShelfRecommendations")) != 1 or \
+            len(calls(block(code, HOME_BODY), "offerShelfRecommendations")) != 1:
+        raise ValueError("Home offers its rows from somewhere other than seed and the hand-off modifier")
+
+
+def home_offer_contract(home: str) -> None:
+    """The offer carries the active profile and the For You interest rows alone, each title as itself.
+
+    No title from Top Picks, Because You Watched, a watchlist, a smart collection, Continue Watching, the library or
+    the board reaches the writer from Home; the writer reads the built-in catalog itself. A title's wide art is the
+    hint its own route left, read without a request, and it carries no text of its own.
+    """
+    code = scan(home, keep_literals=False)
+    offered = calls(code, "TopShelfSnapshotWriter.offerRecommendations")
+    if len(offered) != 1 or enclosing(code, offered[0][0]) != "offerShelfRecommendations":
+        raise ValueError("Home offers titles to the shelf from somewhere other than its one hand-off")
+    if not squeeze(offered[0][1]).startswith("profileID: profiles.activeID,"):
+        raise ValueError("the offer does not carry the active profile")
+    if HOME_ROWS not in squeeze(block(code, HOME_OFFER)):
+        raise ValueError("the offered titles are not the rows handed in, owned by the active profile")
+    for anchor in (HOME_OFFER, HOME_CANDIDATE):
+        part = block(code, anchor)
+        for name in OTHER_TITLES:
+            if mentions(part, name):
+                raise ValueError(f"the shelf hand-off reads {name}")
+        if "watchlist" in part.lower():
+            raise ValueError("the shelf hand-off reads a watchlist")
+    if HOME_CANDIDATE_FIELDS not in squeeze(block(code, HOME_CANDIDATE)):
+        raise ValueError("a For You title is offered with art or text other than its own route's")
+    made = calls(code, "TopShelfPlan.RecommendationCandidate")
+    if len(made) != 1 or enclosing(code, made[0][0]) != "shelfCandidate":
+        raise ValueError("Home makes shelf candidates outside shelfCandidate")
+    if mentions(code, "builtInCatalogRows"):
+        raise ValueError("Home hands the shelf the built-in catalog")
+
+
+def recommendation_sources_contract(writer: str) -> None:
+    """The built-in catalog alone feeds the catalog source, with its records' own text, and both rail checks apply.
+
+    `resolve` is given Home's offer and the built-in catalog list, nothing else. That list reads the board only
+    through `builtInCatalogRows()` (the board itself only to see whether it has loaded), leaves out hidden catalogs,
+    and gives each title its record's own description, genres, release information and background. Neither it nor
+    the candidate it builds reads the focus hero, so nothing that feeds the common list does. The offer is kept with
+    the profile it was made for and counts only for the active profile, and `select` is asked with the For You rail
+    check and the catalog rail check.
+    """
+    code = scan(writer, keep_literals=False)
+    built = calls(code, "builtInCatalogRows")
+    if len(built) != 1 or enclosing(code, built[0][0]) != "builtInCatalogs":
+        raise ValueError("the built-in catalog rows are read outside the built-in catalog list")
+    catalogs, candidate = block(code, BUILT_IN_CATALOGS), block(code, CATALOG_CANDIDATE)
+    for match in re.finditer(r"boardRows", catalogs):
+        if not catalogs[match.end():].startswith(".isEmpty"):
+            raise ValueError("the built-in catalog list reads board rows beside the built-in ones")
+    if "CatalogPrefsStore.hidden()" not in catalogs:
+        raise ValueError("the built-in catalog list keeps a catalog hidden since the board was built")
+    for match in re.finditer(r"(?<![A-Za-z0-9_])catalogCandidate(?![A-Za-z0-9_])", code):
+        if not code[:match.start()].endswith("func ") and enclosing(code, match.start()) != "builtInCatalogs":
+            raise ValueError("a catalog candidate is built outside the built-in catalog list")
+    for field in CATALOG_FIELDS:
+        if field not in candidate:
+            raise ValueError(f"a built-in title does not carry its record's own {field.split('.')[1]}")
+    for part in (catalogs, candidate):
+        for name in ("cachedHero", "FocusedItemModel", "hero", "backdrop"):
+            if mentions(part, name):
+                raise ValueError(f"the built-in catalog list reads {name}")
+    resolved = calls(code, "TopShelfPlan.resolve")
+    if len(resolved) != 1 or not squeeze(resolved[0][1]).startswith("forYou: offer, catalogs: builtInCatalogs(),"):
+        raise ValueError("resolve is given lists other than Home's offer and the built-in catalog")
+    if "forYouOfferProfileID = profileID" not in squeeze(block(code, OFFER_RECOMMENDATIONS)):
+        raise ValueError("Home's offer is not kept with the profile it was made for")
+    chosen = squeeze(block(code, RECOMMENDED_CANDIDATES))
+    if CURRENT_OFFER not in chosen:
+        raise ValueError("Home's offer counts without being matched to the active profile")
+    allowed = re.search(r"let forYouAllowed = (.*?) return TopShelfPlan\.select\(", chosen)
+    if not allowed or "!rails.isHidden(.forYou)" not in allowed.group(1):
+        raise ValueError("For You titles are allowed with the For You rail hidden")
+    selected = squeeze(calls(block(code, RECOMMENDED_CANDIDATES), "TopShelfPlan.select")[0][1])
+    if "forYouAllowed: forYouAllowed" not in selected or "catalogsAllowed: !rails.isHidden(.addonCatalogs)" not in selected:
+        raise ValueError("select is not asked with both rail checks")
+
+
+def tmdb_region(tmdb: str) -> str:
+    """The part of TMDBClient.swift from the For You rows to the provider pages, which holds the wide-art hint."""
+    start, end = TMDB_REGION
+    if tmdb.count(start) != 1 or tmdb.count(end) != 1 or tmdb.index(start) > tmdb.index(end):
+        raise ValueError("the For You rows and the provider pages are no longer where this contract reads them")
+    return tmdb[tmdb.index(start):tmdb.index(end)]
+
+
+def tmdb_hint_contract(tmdb: str) -> None:
+    """A For You title's wide-art hint comes from a response already fetched, kept in one bounded, locked map.
+
+    At each place rows are read, the hint is the backdrop path of the same result object that gave the poster, on
+    the same image host. It is remembered only for the previews a For You route returns, and nothing in the hint
+    asks for anything. One lock guards the map, which keeps at most 256 titles. TMDBClient is shared by every Apple
+    app; the hint uses Foundation alone.
+    """
+    region = tmdb_region(tmdb)
+    for name in HINT_NAMES:
+        if tmdb.count(name) != region.count(name):
+            raise ValueError(f"{name} is used outside the rows the For You routes resolve")
+    code, text = scan(region, keep_literals=False), scan(region, keep_literals=True)
+    if code.count(HINT_READ) != 1 or HINT_CAP not in code:
+        raise ValueError("the hint is not read through wideArtHint(for:) with a bound of 256 titles")
+    store = block(code, HINT_STORE)
+    held = functions(store)
+    if len(held) < 2 or any(not squeeze(store[opening + 1:end]).startswith(LOCKED) for _, opening, end in held):
+        raise ValueError("the hint map is touched without its lock")
+    if HINT_BOUND not in squeeze(store):
+        raise ValueError("the hint map is not kept within its bound")
+    for anchor in (HINT_READ, HINT_REMEMBER, BACKDROP, HINT_STORE):
+        for name in REQUESTS:
+            if mentions(block(code, anchor), name):
+                raise ValueError(f"the wide-art hint reaches {name}")
+    remembered = calls(code, "rememberWideArtHint")
+    if len(remembered) != 1 or enclosing(code, remembered[0][0]) != "resolveRowsDetailed" or \
+            "rememberWideArtHint(" not in block(block(code, RESOLVE_DETAILED), "if remembersWideArt {"):
+        raise ValueError("a hint is remembered other than for the previews a For You route returns")
+    asking = sorted(enclosing(code, index) for index, argument in calls(code, "resolveRows")
+                    if "remembersWideArt: true" in argument)
+    if asking != ["personTopTitles", "ruleTitles"] or \
+            any("remembersWideArt: true" in argument for _, argument in calls(code, "resolveRowsDetailed")):
+        raise ValueError("a route other than the For You rows remembers wide art")
+    for site in HINT_SITES:
+        body = block(text, site)
+        poster = re.findall(r"([A-Za-z_]+)\[\"poster_path\"\] as\? String\)\.map \{ \"" + re.escape(IMAGE_HOST), body)
+        backdrop = re.findall(r"backdropAddress\(([A-Za-z_]+)\[\"backdrop_path\"\]\)", body)
+        if len(poster) != 1 or poster != backdrop:
+            raise ValueError(f"{site.split()[-1]} does not take the backdrop from the result that gave the poster")
+    if f'return "{IMAGE_HOST}w1280\\(path)"' not in block(text, BACKDROP):
+        raise ValueError("the hint is not an address on the image host that served the poster")
+
+
+def for_you_test_contract(script: str, test: str, workflow: str) -> None:
+    """The For You model test builds the real rows model, checks the hand-off on the last delivery, and CI runs it."""
+    for needed in ("set -euo pipefail", "grep -q 'static func validateForYouField'",
+                   'cp "$dir/preview.swift" app/SourcesShared/ForYouRowsModel.swift "$dir/rows/"',
+                   'cp app/Tests/ForYouRowsModelTests.swift "$dir/rows/main.swift"', '\n  "$dir/$target/run"\n'):
+        if needed not in script:
+            raise ValueError(f"the For You model script no longer holds {needed!r}")
+    code = scan(test, keep_literals=True)
+    sink = re.search(r"\.\$interestRows\.dropFirst\(\)\.sink \{ \(rows: \[ForYouRowsModel\.Row\]\) in\s*"
+                     r"handedOver\.append\(landing\.interestRowItems\(from: rows,", code)
+    if not sink or 'expect(handedOver.last == finalRows, "the final delivery hands the final rows to the shelf")' not in code:
+        raise ValueError("the rows test does not check the hand-off on the last delivery of the rows")
+    if workflow.count(PATH_FILTER.format(FOR_YOU_SCRIPT_SOURCE)) != 2:
+        raise ValueError("the workflow does not list the For You model script under both of its path filters")
+    lines = workflow.split("\n")
+    runs = [i for i, line in enumerate(lines) if line + "\n" == FOR_YOU_RUN]
+    beside = [i for i, line in enumerate(lines) if line + "\n" == RUN_LINE.format(THIS_CONTRACT)]
+    if len(runs) != 1 or len(beside) != 1 or lines[runs[0] + 1] != lines[beside[0] + 1]:
+        raise ValueError("the workflow does not run the For You model script once, under this contract's condition")
+
+
+@check("Home offers its For You rows from one .onChange in its own modifier and publishes on a PIN or Kids change")
+def _() -> None:
+    home_trigger_contract(read(HOME))
+
+
+@check("a Home that offers from the published projection, reads the rows back, or skips the PIN observer is refused")
+def _() -> None:
+    home = read(HOME)
+    trigger = "            " + ROWS_TRIGGER + " { (_: [ForYouRowsModel.Row], rows: [ForYouRowsModel.Row]) in\n"
+    rejects(home_trigger_contract, changed(home, trigger,
+                                           "            .onReceive(forYouRows.$interestRows) { (rows: [ForYouRowsModel.Row]) in\n"))
+    rejects(home_trigger_contract, changed(home, "                offer(rows)\n", "                offer(forYouRows.interestRows)\n"))
+    rejects(home_trigger_contract, changed(home, "                offer(rows)\n                TopShelfSnapshotWriter.publishCurrent()\n",
+                                           "                offer(rows)\n"))
+    rejects(home_trigger_contract, changed(home, "        .onChange(of: forYou.interests) { refreshForYou() }\n",
+                                           "        .onChange(of: forYou.interests) { refreshForYou() }\n        " + ROWS_TRIGGER +
+                                           " { offerShelfRecommendations(rows: forYouRows.interestRows) }\n"))
+    rejects(home_trigger_contract, changed(home, "            " + LOCK_TRIGGER + " {\n                "
+                                                 "TopShelfSnapshotWriter.publishCurrent()\n            }\n", ""))
+    rejects(home_trigger_contract, changed(home, "        offerShelfRecommendations(rows: forYouRows.interestRows)\n"
+                                                 "        TopShelfSnapshotWriter.publishCurrent()\n",
+                                           "        TopShelfSnapshotWriter.publishCurrent()\n"
+                                           "        offerShelfRecommendations(rows: forYouRows.interestRows)\n"))
+    rejects(home_trigger_contract, changed(home, "        homeForYouHandlers\n            .modifier(", "        homeForYouHandlers\n"
+                                           "            .onAppear { }\n            .modifier("))
+
+
+@check("the offer carries the active profile and the For You rows alone, each with its own route's art")
+def _() -> None:
+    home_offer_contract(read(HOME))
+
+
+@check("an offer without the profile, with another rail's titles, the stored rows or focus text is refused")
+def _() -> None:
+    home = read(HOME)
+    rejects(home_offer_contract, changed(home, "        TopShelfSnapshotWriter.offerRecommendations(profileID: profiles.activeID,\n",
+                                         "        TopShelfSnapshotWriter.offerRecommendations(profileID: nil,\n"))
+    rows = "        let titles = forYouRows.interestRowItems(from: rows, profileID: profiles.activeID, interests: forYou.interests)\n"
+    rejects(home_offer_contract, changed(home, rows, rows.replace("interests: forYou.interests)",
+                                                                  "interests: forYou.interests) + [topPicks.items]")))
+    rejects(home_offer_contract, changed(home, rows, rows.replace("from: rows,", "from: forYouRows.interestRows,")))
+    rejects(home_offer_contract, changed(home, rows, rows.replace("interests: forYou.interests)",
+                                                                  "interests: forYou.interests) + [traktRails.watchlistItems]")))
+    rejects(home_offer_contract, changed(home, "background: TMDBClient.wideArtHint(for: preview.id), summary: nil,",
+                                         "background: TMDBClient.wideArtHint(for: preview.id), "
+                                         "summary: FocusedItemModel.cachedHero(for: preview.id)?.overview,"))
+    rejects(home_offer_contract, changed(home, "        offerShelfRecommendations(rows: forYouRows.interestRows)\n",
+                                         "        offerShelfRecommendations(rows: forYouRows.interestRows)\n"
+                                         "        TopShelfSnapshotWriter.offerRecommendations(profileID: profiles.activeID, "
+                                         "forYou: .answered([]))\n"))
+
+
+@check("the built-in catalog alone feeds the catalog source, with its records' own text, under both rail checks")
+def _() -> None:
+    recommendation_sources_contract(read(WRITER))
+
+
+@check("a catalog source from other rows or the focus hero, a lost offer owner or a missing rail check is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(recommendation_sources_contract, changed(writer, "        let films = rows.first",
+                                                     "        let other = core.boardRows.first?.items ?? []\n"
+                                                     "        let films = rows.first"))
+    rejects(recommendation_sources_contract, changed(writer, "summary: bounded(meta.description, toScalars:",
+                                                     "summary: bounded(FocusedItemModel.cachedHero(for: meta.id)?.overview, "
+                                                     "toScalars:"))
+    rejects(recommendation_sources_contract, changed(writer, "                                             background: "
+                                                             "meta.background,\n",
+                                                     "                                             background: nil,\n"))
+    rejects(recommendation_sources_contract, changed(writer, "catalogsAllowed: !rails.isHidden(.addonCatalogs),",
+                                                     "catalogsAllowed: true,"))
+    rejects(recommendation_sources_contract, changed(writer, "let forYouAllowed = !rails.isHidden(.forYou) && ",
+                                                     "let forYouAllowed = "))
+    rejects(recommendation_sources_contract, changed(writer, "catalogs: builtInCatalogs(), retained:",
+                                                     "catalogs: .answered([]), retained:"))
+    rejects(recommendation_sources_contract, changed(writer, "        forYouOfferProfileID = profileID\n", ""))
+
+
+@check("a For You title's wide-art hint comes from its own response, in one bounded locked map that asks nothing")
+def _() -> None:
+    tmdb_hint_contract(read(TMDB))
+
+
+@check("a hint map without its lock or bound, filled by another route or another object, or that asks, is refused")
+def _() -> None:
+    tmdb = read(TMDB)
+    rejects(tmdb_hint_contract, changed(tmdb, "        func address(for id: String) -> String? {\n            lock.lock()\n"
+                                              "            defer { lock.unlock() }\n",
+                                        "        func address(for id: String) -> String? {\n"))
+    rejects(tmdb_hint_contract, changed(tmdb, HINT_BOUND, "while order.count > Int.max"))
+    rejects(tmdb_hint_contract, changed(tmdb, "limit: limit, providerFallback: true).items",
+                                        "limit: limit, providerFallback: true, remembersWideArt: true).items"))
+    rejects(tmdb_hint_contract, changed(tmdb, "        wideArtHints.address(for: id)\n",
+                                        "        Task { _ = await get(\"/find/\\(id)\") }\n        return wideArtHints.address(for: id)\n"))
+    rejects(tmdb_hint_contract, changed(tmdb, "            return (id, media, name, poster, backdropAddress(r[\"backdrop_path\"]))\n"
+                                              "        }\n    }\n\n    /// The 16:9",
+                                        "            return (id, media, name, poster, backdropAddress(obj[\"backdrop_path\"]))\n"
+                                        "        }\n    }\n\n    /// The 16:9"))
+    rejects(tmdb_hint_contract, changed(tmdb, '        return "https://image.tmdb.org/t/p/w1280\\(path)"\n',
+                                        '        return "https://images.metahub.space/background/big\\(path)"\n'))
+    rejects(tmdb_hint_contract, changed(tmdb, "        let bd = results.compactMap { $0[\"backdrop_path\"] as? String }.first\n"
+                                              "        return bd.map { \"https://image.tmdb.org/t/p/w780\\($0)\" }\n    }\n\n"
+                                              "    /// A representative 16:9 backdrop for a Discover card",
+                                        "        let bd = results.compactMap { $0[\"backdrop_path\"] as? String }.first\n"
+                                        "        _ = wideArtHints\n"
+                                        "        return bd.map { \"https://image.tmdb.org/t/p/w780\\($0)\" }\n    }\n\n"
+                                        "    /// A representative 16:9 backdrop for a Discover card"))
+
+
+@check("the For You model test checks the hand-off on the last delivery and the workflow runs it")
+def _() -> None:
+    for_you_test_contract(read(FOR_YOU_SCRIPT), read(FOR_YOU_ROWS_TEST), read(WORKFLOW))
+
+
+@check("a For You model test that is never run, never built from the real model, or never checks the last delivery is refused")
+def _() -> None:
+    script, test, workflow = read(FOR_YOU_SCRIPT), read(FOR_YOU_ROWS_TEST), read(WORKFLOW)
+    rejects(for_you_test_contract, script, test, changed(workflow, FOR_YOU_RUN, FOR_YOU_RUN.replace("- run: ", "# - run: ")))
+    listed = PATH_FILTER.format(FOR_YOU_SCRIPT_SOURCE)
+    rejects(for_you_test_contract, script, test, workflow.replace(listed, "", 1))
+    rejects(for_you_test_contract, changed(script, '  "$dir/$target/run"\n', "  true\n"), test, workflow)
+    rejects(for_you_test_contract, changed(script, 'cp "$dir/preview.swift" app/SourcesShared/ForYouRowsModel.swift "$dir/rows/"',
+                                           'cp "$dir/preview.swift" "$dir/rows/"'), test, workflow)
+    rejects(for_you_test_contract, script, changed(test, "landing.interestRowItems(from: rows,",
+                                                   "landing.interestRowItems(from: landing.interestRows,"), workflow)
+
+
 # The workflow runs this contract
 
 WORKFLOW = ROOT / ".github/workflows/source-contracts.yml"
