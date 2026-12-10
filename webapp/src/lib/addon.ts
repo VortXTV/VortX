@@ -10,6 +10,7 @@ import type {
   StreamResponse,
 } from "./types";
 import { isNativeAddonManifest } from "./nativeSyncProjection";
+import { WEB_MAX_PER_LANGUAGE, WEB_MAX_TRACKS } from "./subtitleTimingContract";
 
 // The Stremio add-on protocol client. This is the web equivalent of the embedded stremio-core engine:
 // instead of dispatching JSON actions to a Rust runtime (the desktop/iOS path), we resolve add-on
@@ -323,11 +324,6 @@ export interface SubtitleTrack {
   /** Menu label: the language, numbered when the listing keeps several files of it ("FR 1", "FR 2"). */
   label?: string;
 }
-
-/** Add-on subtitle files kept per language and in total on the web (WEB_MAX_PER_LANGUAGE and
- *  WEB_MAX_TRACKS in the shared subtitle timing contract). */
-export const WEB_MAX_PER_LANGUAGE = 3;
-export const WEB_MAX_TRACKS = 12;
 
 /** Keep up to WEB_MAX_PER_LANGUAGE files per language and WEB_MAX_TRACKS in total, in the order given, as
  *  fresh objects carrying only the known fields. Each is labelled by its language and, when several files

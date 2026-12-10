@@ -1,8 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
+import { registerHooks, stripTypeScriptTypes } from "node:module";
+import { fileURLToPath } from "node:url";
 import { escapeHtml } from "./dom.ts";
+import * as timingContract from "./subtitleTimingContract.ts";
+
+// Pure modules imported below (subtitleCues and the timing contract it imports) use extension-less imports.
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+      const candidate = new URL(specifier + ".ts", context.parentURL);
+      if (existsSync(fileURLToPath(candidate))) return { url: candidate.href, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
 
 // Follow dom.css-image.test.mjs: execute the production markup, avoiding player/transport side effects.
 function sourcePart(path, start, end) {
@@ -127,8 +140,9 @@ test("invalid priority movements cannot write settings or rerender", () => {
 
 // Subtitle files (design S5, task W0): add-on languages become menu labels and file text becomes cues.
 function subtitleListing() {
-  const source = sourcePart("./addon.ts", "export const WEB_MAX_PER_LANGUAGE", "/** Fetch subtitle options");
-  return Function(stripTypeScriptTypes(source.replace(/^export /gm, ""), { mode: "strip" }) + ";return keepSubtitleTracks;")();
+  const source = sourcePart("./addon.ts", "export function keepSubtitleTracks(", "/** Fetch subtitle options");
+  const js = stripTypeScriptTypes(source.replace(/^export /gm, ""), { mode: "strip" }) + ";return keepSubtitleTracks;";
+  return Function("WEB_MAX_PER_LANGUAGE", "WEB_MAX_TRACKS", js)(timingContract.WEB_MAX_PER_LANGUAGE, timingContract.WEB_MAX_TRACKS);
 }
 function subtitleMenuItems() {
   const source = sourcePart("./playerControls.ts", "function menuItems(", "export function mountControls(");
@@ -162,4 +176,40 @@ test("subtitle file text becomes escaped cue text and the player pipeline never 
   assert.equal(/\n\n[^\n]*last/.test(vtt), false, "blank lines inside cue text cannot end the cue early");
   const pipeline = sourcePart("./player.ts", "async function addSubtitleTracks(", "/** Render an inline error");
   assert.doesNotMatch(pipeline, /innerHTML|outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.write/);
+});
+
+// Subtitle cues (design S3 and S5, task W1): the timing tools list cue text, so a parsed cue must be plain
+// text that only ever reaches markup through escapeHtml, and the cue module itself has no DOM sink.
+test("parsed subtitle cues are plain text whatever markup the file carries", async () => {
+  const { parseSubtitle } = await import("./subtitleCues.ts");
+  const hostile = '<img data-dom-xss-probe src=x onerror="globalThis.__domXss = true">';
+  const entity = "&lt;img data-dom-xss-probe src=x onerror=x&gt;";
+  const files = {
+    srt: `1\n00:00:01,000 --> 00:00:02,000\n<i>${hostile}</i>${attack}\n${entity}\n`,
+    vtt: `WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v ${attack}>${hostile}</v>\n${entity}\n`,
+    ass: `[Script Info]\n\n[Events]\nFormat: Layer, Start, End, Text\nDialogue: 0,0:00:01.00,0:00:02.00,${hostile}\\N${entity}\n`,
+  };
+  for (const [format, text] of Object.entries(files)) {
+    const parsed = parseSubtitle(text);
+    assert.equal(parsed?.format, format);
+    assert.equal(parsed.cues.length, 1, `${format}: one cue`);
+    const markup = parsed.cues.map((cue) => `<li>${escapeHtml(cue.text)}</li>`).join("");
+    assert.equal(/<(?!\/?li>)/i.test(markup), false, `${format}: escaped cue text opens no element`);
+  }
+  assert.equal(parseSubtitle(files.srt).cues[0].text.includes("<img"), true, "an entity decodes to literal text, kept as text");
+  const module = readFileSync(new URL("./subtitleCues.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(module, /innerHTML|outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.|\beval\(|new Function/);
+});
+
+test("an HTML page or markup document served as a subtitle file is refused, not parsed for cues", async () => {
+  const { parseSubtitle, subtitleTextToVtt } = await import("./subtitleCues.ts");
+  for (const page of [
+    `<!doctype html><html><body><pre>1\n00:00:01,000 --> 00:00:02,000\n${attack}</pre></body></html>`,
+    `\uFEFF  <html>\n1\n00:00:01,000 --> 00:00:02,000\nHi\n</html>`,
+    `<?xml version="1.0"?><tt><p begin="00:00:01.000" end="00:00:02.000">${attack}</p></tt>`,
+  ]) {
+    assert.equal(parseSubtitle(page), null);
+    assert.equal(parseSubtitle(page, "named.vtt"), null);
+    assert.equal(subtitleTextToVtt(page), null, "no track is made from it either");
+  }
 });

@@ -7,7 +7,8 @@ import type { SubtitleTrack } from "./addon";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import { nativePlaybackOwned } from "./desktop";
 import { releaseNative } from "./nativePlayer";
-import { decodeSubtitleBytes, readCappedBytes, subtitleTextToVtt, VIEWER_FILE_MAX_BYTES } from "./subtitleCues";
+import { decodeSubtitleBytes, readCappedBytes, subtitleTextToVtt } from "./subtitleCues";
+import { VIEWER_FILE_MAX_BYTES } from "./subtitleTimingContract";
 
 /** The slim title context the player needs to record Continue Watching progress. */
 interface CWItem {
