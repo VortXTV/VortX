@@ -47,17 +47,22 @@ enum TopShelfSnapshot {
     /// Closed, identifier-free diagnostic reason. Never expose App Group ids, paths, teams, or entitlement bytes.
     static var appGroupResolutionSource: String { appGroupResolution.source.rawValue }
     static var appGroupResolutionDecision: String { appGroupResolution.decision.rawValue }
+    /// How many usable groups the signed copy offered, capped at nine: a count, never a name.
+    static var appGroupCandidateCount: Int { min(appGroupResolution.candidateCount, 9) }
 
     /// `dedicated` is a signer's copy of VortX's own group; `signer` is a signer group other apps can share.
     enum AppGroupSource: String, Sendable { case canonical, dedicated, signer, none }
 
     /// Which kind of group this copy uses; the identifier itself is not logged. Trakt and SIMKL rows go only
     /// to a group no other app shares (`TopShelfSnapshotWriter.publishCurrent`).
-    static var appGroupSource: AppGroupSource {
+    ///
+    /// Classified once: the signed bundle cannot change inside a process, and a signer group would otherwise
+    /// reread and reparse the provisioning profile on every publication.
+    static let appGroupSource: AppGroupSource = {
         guard let appGroupID else { return .none }
         if appGroupID == canonicalAppGroupID { return .canonical }
         return isDedicatedSignerGroup(appGroupID, bundle: .main) ? .dedicated : .signer
-    }
+    }()
 
     static func isDedicatedSignerGroup(_ id: String, bundle: Bundle) -> Bool {
         let profile = bundle.url(forResource: "embedded", withExtension: "mobileprovision")
@@ -94,6 +99,7 @@ enum TopShelfSnapshot {
         let id: String?
         let source: AppGroupResolutionSource
         let decision: AppGroupResolutionDecision
+        var candidateCount = 0
     }
 
     /// A valid XML claim is authoritative. An uninspected representation retains the exact original
@@ -142,11 +148,25 @@ enum TopShelfSnapshot {
             return hasContainer(candidate)
         }
         let decision: AppGroupResolutionDecision = id != nil ? .selected : (checkedContainer ? .containerDenied : .noCandidate)
-        return .init(id: id, source: source, decision: decision)
+        let candidateCount = appGroupCandidates(recordedGroups: recorded, profileGroups: provisioned, signedGroups: signed).count
+        return .init(id: id, source: source, decision: decision, candidateCount: candidateCount)
     }
 
-    /// Choose before checking access. A signed executable group set is authoritative; it is never unioned with
-    /// mutable Info/profile hints. The final FileManager probe remains the operating system's authority.
+    /// The usable group names one signed copy offers. A signed executable group set is authoritative; it is
+    /// never unioned with mutable Info/profile hints.
+    static func appGroupCandidates(recordedGroups: [String], profileGroups: [String], signedGroups: [String]?) -> Set<String> {
+        func identifiers(_ groups: [String]) -> Set<String> {
+            Set(groups.filter { $0.hasPrefix("group.") && $0.count > "group.".count && !$0.contains("*") })
+        }
+        if let signedGroups { return identifiers(signedGroups) }
+        let recorded = identifiers(recordedGroups)
+        let provisioned = identifiers(profileGroups)
+        if recorded.isEmpty && provisioned.isEmpty { return [canonicalAppGroupID] }
+        if recorded.isEmpty || provisioned.isEmpty { return recorded.union(provisioned) }
+        return recorded.intersection(provisioned)
+    }
+
+    /// Choose before checking access. The final FileManager probe remains the operating system's authority.
     static func selectAppGroup(
         recordedGroups: [String],
         profileGroups: [String],
@@ -154,33 +174,26 @@ enum TopShelfSnapshot {
         teamIdentifiers: [String] = [],
         hasContainer: (String) -> Bool
     ) -> String? {
-        func identifiers(_ groups: [String]) -> Set<String> {
-            Set(groups.filter { $0.hasPrefix("group.") && $0.count > "group.".count && !$0.contains("*") })
-        }
-        let recorded = identifiers(recordedGroups)
-        let provisioned = identifiers(profileGroups)
-        let candidates: Set<String>
-        if let signedGroups {
-            candidates = identifiers(signedGroups)
-        } else if recorded.isEmpty && provisioned.isEmpty {
-            candidates = [canonicalAppGroupID]
-        } else if recorded.isEmpty || provisioned.isEmpty {
-            candidates = recorded.union(provisioned)
-        } else {
-            candidates = recorded.intersection(provisioned)
-        }
+        let candidates = appGroupCandidates(recordedGroups: recordedGroups, profileGroups: profileGroups,
+                                            signedGroups: signedGroups)
         let candidate: String
         if candidates.contains(canonicalAppGroupID) {
             candidate = canonicalAppGroupID
-        } else if candidates.count == 1, let only = candidates.first {
-            candidate = only
         } else {
+            // A signing service can grant a numbered pool of groups (one Apple TV reported five). Refusing every
+            // set of two or more left both processes without a container, so the shelf stayed the static image.
+            // The app and the extension derive this set from the same extension bundle, so a total order over
+            // it gives both the same answer: a VortX-specific signer copy first, otherwise the first group by
+            // UTF-8 bytes. Never "any member": `Set` iteration order is seeded per process and would split them.
             let dedicated = candidates.filter {
                 isDedicatedSignerGroup($0, recordedGroups: recordedGroups, teamIdentifiers: teamIdentifiers)
             }
-            guard dedicated.count == 1, let only = dedicated.first else { return nil }
-            candidate = only
+            let pool = dedicated.isEmpty ? candidates : dedicated
+            guard let first = pool.min(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) else { return nil }
+            candidate = first
         }
+        // One access check and no second choice: a process that cannot open the shared pick turns the feature
+        // off instead of publishing to, or reading from, a container the other process is not using.
         return hasContainer(candidate) ? candidate : nil
     }
 
@@ -530,7 +543,26 @@ enum TopShelfSnapshot {
     }
 
     private static var fileURL: URL? {
-        containerURL?.appendingPathComponent(filename, isDirectory: false)
+        containerURL.map(snapshotFileURL(inContainer:))
+    }
+
+    /// Where the snapshot and its managed artwork live inside a group container.
+    ///
+    /// Not the container root. On Apple TV hardware the app's own container accepts writes only under
+    /// `Library/Caches` and `tmp`, and the one group container inspected on a real Apple TV held nothing but a
+    /// system-made `Library/Caches` and `Library/Preferences`. Whether tvOS lets a process create a file at a
+    /// group container's root is unproven, so both processes use the folder the system itself creates. The
+    /// file is a display cache: the app republishes it on every Home refresh, so a purge costs one launch.
+    static func storageDirectoryURL(inContainer container: URL) -> URL {
+        container.appendingPathComponent("Library", isDirectory: true).appendingPathComponent("Caches", isDirectory: true)
+    }
+
+    static func snapshotFileURL(inContainer container: URL) -> URL {
+        storageDirectoryURL(inContainer: container).appendingPathComponent(filename, isDirectory: false)
+    }
+
+    static func artworkDirectoryURL(inContainer container: URL) -> URL {
+        storageDirectoryURL(inContainer: container).appendingPathComponent(artworkDirectoryName, isDirectory: true)
     }
 
     // MARK: Managed private artwork
@@ -547,7 +579,7 @@ enum TopShelfSnapshot {
     static let maxArtworkBytes = 12 * 1024 * 1024
 
     private static var artworkDirectoryURL: URL? {
-        containerURL?.appendingPathComponent(artworkDirectoryName, isDirectory: true)
+        containerURL.map(artworkDirectoryURL(inContainer:))
     }
 
     /// Deterministic, path-safe filename for one exact source URL. A short FNV-1a key avoids putting
@@ -625,6 +657,10 @@ enum TopShelfSnapshot {
     /// The same single bounded read used by read(); not an additional diagnostic probe.
     static func readResult() -> ReadResult {
         readResult(from: fileURL)
+    }
+
+    static func readResult(inContainer container: URL) -> ReadResult {
+        readResult(from: snapshotFileURL(inContainer: container))
     }
 
     /// nil models an unavailable group without probing any real container in fixtures.
@@ -744,8 +780,25 @@ enum TopShelfSnapshot {
     /// Outcomes come from the actual operation. The compatibility Bool remains true ONLY for
     /// a changed successful write; unchanged content is not diagnosed as a failure.
     static func writeResult(_ items: [Item]) -> WriteResult {
-        guard let url = fileURL else { return .noContainer }
-        return writeResult(items, to: url)
+        guard let container = containerURL else { return .noContainer }
+        return writeResult(items, inContainer: container)
+    }
+
+    /// The app-side publication into one group container. The cache folder is created when the system has not
+    /// made it yet; a failure there surfaces as the write's own `writeFailed`.
+    static func writeResult(_ items: [Item], inContainer container: URL) -> WriteResult {
+        try? FileManager.default.createDirectory(at: storageDirectoryURL(inContainer: container),
+                                                 withIntermediateDirectories: true)
+        let result = writeResult(items, to: snapshotFileURL(inContainer: container))
+        if result == .written { removeEarlierRootCopy(inContainer: container) }
+        return result
+    }
+
+    /// Builds up to 0.5.7 published at the container root. A signer's group can be shared with other apps, so
+    /// rows left there must not outlive the move. Exactly these two names are removed and nothing else.
+    private static func removeEarlierRootCopy(inContainer container: URL) {
+        try? FileManager.default.removeItem(at: container.appendingPathComponent(filename, isDirectory: false))
+        try? FileManager.default.removeItem(at: container.appendingPathComponent(artworkDirectoryName, isDirectory: true))
     }
 
     /// Explicit destination is for the same cache contract and disposable fixtures, not account data.
