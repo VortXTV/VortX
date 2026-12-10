@@ -251,6 +251,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private var publishedIdentity: OutputIdentity?
     private var pendingSignature: Signature?
     private var settlementDeadlineExpired = false
+    /// The page target whose undispatched episode Load this model already re-issued. Once per target: a
+    /// re-issue makes a new request, so a per-request budget alone could not stop a refusal loop.
+    private var undispatchedReissueIdentity: OutputIdentity?
     private var settlementDeadlineTask: Task<Void, Never>?
     private let settlementMaximumWait: TimeInterval
 
@@ -468,13 +471,21 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let rawProgress = ctx.streamId.map { core.streamLoadProgress(forStreamId: $0) }
             ?? core.streamLoadProgress()
         let rawSettlement = core.streamContributorSettlement(metaId: ctx.metaId, streamId: ctx.streamId)
+        if rawSettlement == .notDispatched, let streamId = ctx.streamId,
+           undispatchedReissueIdentity != outputIdentity(for: ctx) {
+            // The page's one-shot Load for this episode was never admitted. Re-issue it once, off this
+            // rebuild turn, instead of letting the list settle empty at the deadline.
+            undispatchedReissueIdentity = outputIdentity(for: ctx)
+            let metaId = ctx.metaId
+            Task { @MainActor [weak core] in core?.reissueUndispatchedMetaLoad(metaId: metaId, streamId: streamId) }
+        }
         let auxiliarySettlement = [
             torbox.settlementState(for: target),
             singularity.settlementState(for: target),
             mediaServers.settlementState(for: mediaTarget),
             jsProvider?.settlementState(for: target) ?? .inactive,
         ]
-        let hasPendingContributor = ([rawSettlement] + auxiliarySettlement).contains(.pending)
+        let hasPendingContributor = ([rawSettlement] + auxiliarySettlement).contains(where: \.isUnsettled)
         if SourceSettlementPolicy.shouldRearmDeadline(
             previous: publishedSettlement,
             hasPendingContributor: hasPendingContributor,
@@ -603,7 +614,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     let pending = auxiliarySettlement.filter { $0 == .pending }.count
                     VXProbe.log(
                         "sources",
-                        "settlement meta=\(metaToken) decision=\(String(describing: settlement)) raw=\(rawProgress.loaded)/\(rawProgress.total) auxiliaryPending=\(pending) gen=\(gen)"
+                        "settlement meta=\(metaToken) decision=\(String(describing: settlement)) raw=\(rawProgress.loaded)/\(rawProgress.total) rawState=\(rawSettlement.rawValue) auxiliaryPending=\(pending) gen=\(gen)"
                     )
                 }
                 publicationOwner.publishedSettlement = settlement

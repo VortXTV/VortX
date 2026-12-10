@@ -60,6 +60,7 @@ actor VortxNativeSession {
     private var tickets: [String: UUID] = [:]
     private var bridges: [String: VortxResourceBridge] = [:]
     private var resourceBatchBridges: [String: [VortxResourceBridge]] = [:]
+    private var providerHealth = VortxProviderHealthMemory()
     private var catalogPlans: [String: VortxJSON] = [:]
     private var pages: [String: [VortxResourceSnapshot]] = [:]
     private var screens: [String: VortxNativeScreenState] = [:]

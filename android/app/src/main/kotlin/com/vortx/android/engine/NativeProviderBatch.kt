@@ -50,7 +50,8 @@ internal class NativeProviderResultBudget(private val limit: Long = NATIVE_RESOU
     })
 }
 
-/** Six independent host calls at most: four streams and two metadata, each queue admitted in registry order.
+/** Ten independent host calls at most: eight streams and two metadata, each queue admitted in registry order.
+ * Eight stream slots keep one or two slow add-ons from holding every later add-on's first answer behind them.
  * Queue time is NOT request time. Settlements are serialized and receipts remain in registry order. Only
  * admitted content is retained.
  */
@@ -60,7 +61,7 @@ internal suspend fun collectNativeProviderBatch(
     onUpdate: suspend (NativeProviderUpdate) -> Unit,
 ) = coroutineScope {
     if (legs.isEmpty()) { onUpdate(NativeProviderUpdate(emptyList(), 0, 0)); return@coroutineScope }
-    val streams = Semaphore(4)
+    val streams = Semaphore(8)
     val metadata = Semaphore(2)
     val settled = Channel<Pair<Int, Result<VortxResourceSnapshot>>>(capacity = 2)
     val pages = MutableList<VortxResourceSnapshot?>(legs.size) { null }

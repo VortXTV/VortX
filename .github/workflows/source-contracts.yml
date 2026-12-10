@@ -95,6 +95,8 @@ on:
       - "test/cw-profile-fixture.cjs"
       - "test/xperience-harness-inputs.cjs"
       - "scripts/test-episode-source-isolation.sh"
+      - "scripts/test-addon-first-open.sh"
+      - "scripts/check-addon-first-open-recovery.cjs"
       - "scripts/test-next-preparation-attempt.sh"
       - "scripts/test-prepared-episode-retention.sh"
       - "test/apple-player-timeline-boundaries.test.js"
@@ -222,6 +224,8 @@ on:
       - "test/cw-profile-fixture.cjs"
       - "test/xperience-harness-inputs.cjs"
       - "scripts/test-episode-source-isolation.sh"
+      - "scripts/test-addon-first-open.sh"
+      - "scripts/check-addon-first-open-recovery.cjs"
       - "scripts/test-next-preparation-attempt.sh"
       - "scripts/test-prepared-episode-retention.sh"
       - "test/apple-player-timeline-boundaries.test.js"
@@ -348,6 +352,8 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
         timeout-minutes: 2
       - run: bash scripts/test-episode-source-isolation.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-addon-first-open.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - name: Fetch immutable public next-episode cancellation baseline
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

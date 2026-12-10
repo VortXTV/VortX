@@ -107,7 +107,99 @@ enum SourceSettlementPolicyTests {
             ),
             "a canceled exact task cannot publish"
         )
+        undispatchedLoadTests()
+        redispatchBudgetTests()
         print("ALL PASS")
+    }
+
+    /// The 13:07 episode page: the page asked for this episode, native admission never accepted the Load,
+    /// and the resident selection still names the previous episode. That is not "pending registration".
+    private static func undispatchedLoadTests() {
+        func raw(loaded: Int = 0, total: Int = 0, matches: Bool = false, streams: Bool = true,
+                 page: String? = "tt1:1:6", selected: String? = "tt1:1:5", requested: Bool = true,
+                 inFlight: Bool = false) -> SourceContributorSettlement {
+            SourceSettlementPolicy.rawStreamSettlement(loaded: loaded, total: total, metadataMatchesTitle: matches,
+                providesStreams: streams, pageStreamID: page, selectedStreamID: selected,
+                pageLoadRequested: requested, loadInFlight: inFlight)
+        }
+        expect(raw() == .notDispatched,
+               "a requested episode Load that was never admitted is named, not left pending until the empty deadline")
+        expect(raw(matches: true) == .notDispatched,
+               "a resident title with the previous episode selected is still an undispatched Load")
+        expect(raw(inFlight: true) == .pending,
+               "an admitted or retrying Load is pending, never re-issued")
+        expect(raw(selected: "tt1:1:6") == .pending,
+               "the selected episode is this page's: the Load was admitted and its legs are registering")
+        expect(raw(requested: false) == .pending,
+               "the brief window before the page records its Load stays pending")
+        expect(raw(page: nil, selected: nil) == .pending,
+               "a movie page without a stream path keeps the registration answer")
+        expect(raw(matches: true, streams: false) == .inactive,
+               "an auxiliary-only install is still inactive once the title is resident")
+        expect(raw(loaded: 1, total: 2) == .pending && raw(loaded: 2, total: 2) == .terminal,
+               "registered stream legs decide on progress alone")
+        expect(SourceContributorSettlement.notDispatched.isUnsettled && SourceContributorSettlement.pending.isUnsettled
+               && !SourceContributorSettlement.terminal.isUnsettled && !SourceContributorSettlement.inactive.isUnsettled,
+               "only pending and not-dispatched keep a generation open")
+        expect(SourceSettlementPolicy.decide(raw: .notDispatched, auxiliary: [.terminal], deadlineExpired: false) == .waiting,
+               "an undispatched raw contributor cannot settle the complete set as empty")
+        expect(SourceSettlementPolicy.decide(raw: .notDispatched, auxiliary: [.terminal], deadlineExpired: true) == .settledDeadline,
+               "the deadline still bounds an undispatched Load that recovery could not admit")
+    }
+
+    private static func redispatchBudgetTests() {
+        let first = UUID(), second = UUID()
+        var budget = MetadataRedispatchBudget()
+        expect(budget.claim(.refusedForOwnerTransition, request: first),
+               "a refused request receives one redispatch after the transition settles")
+        expect(!budget.claim(.refusedForOwnerTransition, request: first),
+               "a refused redispatch is never retried in a loop")
+        expect(budget.claim(.identityChanged, request: first),
+               "an identity change after a refusal retry still replays the same request once")
+        expect(!budget.claim(.identityChanged, request: first),
+               "an identity change replays a request at most once")
+        expect(budget.claim(.refusedForOwnerTransition, request: second),
+               "a new host request starts with a fresh budget")
+        expect(!budget.claim(.refusedForOwnerTransition, request: second),
+               "the fresh budget is still one per cause")
+
+        // Replay then retry: a refused Load waits for native settlement, but the identity-change replay
+        // admits it first. The settled retry must not detach and re-dispatch the admitted Load.
+        let refused = UUID()
+        var order = MetadataRedispatchBudget(), dispatches = 0
+        expect(order.scheduleRefusalRetry(request: refused) && order.retryIsPending(request: refused),
+               "a refusal for a pending owner transition owes one retry after settlement")
+        expect(!order.scheduleRefusalRetry(request: refused),
+               "a second refusal of the same request schedules no second retry")
+        if order.claim(.identityChanged, request: refused) { dispatches += 1; order.admitted(request: refused) }
+        expect(!order.retryIsPending(request: refused), "admission by the replay settles the owed retry")
+        if order.takeRefusalRetry(request: refused, admitted: true) { dispatches += 1 }
+        expect(dispatches == 1, "replay then settled retry dispatches the request exactly once")
+
+        // Admission observed only through the live selection still cancels the owed retry.
+        let observed = UUID()
+        var live = MetadataRedispatchBudget()
+        _ = live.scheduleRefusalRetry(request: observed)
+        expect(!live.takeRefusalRetry(request: observed, admitted: true) && !live.retryIsPending(request: observed),
+               "a request already admitted when settlement arrives is not re-dispatched")
+
+        // A replay that is itself refused leaves the retry owed, so the request is never stranded.
+        let stranded = UUID()
+        var again = MetadataRedispatchBudget()
+        _ = again.scheduleRefusalRetry(request: stranded)
+        expect(again.claim(.identityChanged, request: stranded) && !again.scheduleRefusalRetry(request: stranded),
+               "a refused replay spends its own cause and cannot schedule a second retry")
+        expect(again.takeRefusalRetry(request: stranded, admitted: false),
+               "the owed retry still runs once settlement arrives without any admission")
+        expect(!again.takeRefusalRetry(request: stranded, admitted: false), "the owed retry runs at most once")
+
+        // A newer host request retires the older request's owed retry.
+        let older = UUID(), newer = UUID()
+        var superseded = MetadataRedispatchBudget()
+        _ = superseded.scheduleRefusalRetry(request: older)
+        _ = superseded.claim(.identityChanged, request: newer)
+        expect(!superseded.takeRefusalRetry(request: older, admitted: false),
+               "a newer host request retires the older request's owed retry")
     }
 
     private static func expect(_ condition: Bool, _ message: String) {
