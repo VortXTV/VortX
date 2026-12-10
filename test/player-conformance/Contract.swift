@@ -1,7 +1,7 @@
 import Foundation
 
 // =============================================================================
-// Player-rework ACCEPTANCE CONTRACT (REQ-260722-09 + REQ-260722-04 consensus).
+// Player-rework ACCEPTANCE CONTRACT (local HLS server, 7 points).
 //
 // This file encodes the numeric contract ONCE, so every check reads the same
 // constants. The harness verifies the RUNTIME BEHAVIOUR of the local HLS server
@@ -11,7 +11,7 @@ import Foundation
 // contract governs - the startup gate in `serveMedia` and the playlist builder
 // `VortXRemuxHLSServer.buildMediaBody` (which delegates the WHOLE body to the
 // dependency-free `DVPlaybackPolicy.mediaPlaylistLines`). So every behaviour
-// below is observable with a plain (non-DV) MKV, which is all this machine has.
+// below is observable with a plain (non-DV) MKV.
 //
 // EVERY NUMBER HERE IS A MIRROR OF A SHIPPED PRODUCT SYMBOL, and `driftAgainstProduct()`
 // at the bottom of this file proves it, naming the symbol when it stops being true.
@@ -62,7 +62,7 @@ enum Contract {
     /// DRIFT FIXED: this file used to carry `hardCutSecs = 4.0` and
     /// `hardCutBytes = 32 << 20`, citing `VortXMKVRemuxStream.hlsMaxSegmentSecs` and
     /// `.hlsMaxSegmentBytes`. NEITHER SYMBOL EXISTS ANY MORE. The non-keyframe hard cut
-    /// (MIS-260722-07) was retired: `VortXHLSBoundaryPolicy` returns `.open`/`.cut` only
+    /// was retired: `VortXHLSBoundaryPolicy` returns `.open`/`.cut` only
     /// when `incomingIsIDR && incomingHasKeyFlag`, so a mid-GOP segment start is no
     /// longer reachable through the boundary decision at all. The trace channel's
     /// "segment is exactly the hard cut -> the next one starts mid-GOP" heuristic was
@@ -140,7 +140,7 @@ enum Contract {
             if nonIDR == .cut || nonIDR == .open {
                 drift.append("VortXHLSBoundaryPolicy.decision cut/opened a segment on a NON-IDR"
                     + " packet at elapsed \(elapsed)s (\(nonIDR)); the non-keyframe hard cut"
-                    + " (MIS-260722-07) is back and contract point 2 is no longer structural")
+                    + " is back and contract point 2 is no longer structural")
             }
         }
         return drift
