@@ -162,6 +162,9 @@ const handoffKey = literal('app/SourcesShared/InfuseReturn.swift', 'static let s
 check(handoffKey !== '' && localKeys.includes(`"${handoffKey}"`), 'settings sync keeps the pending handoffs on the device');
 const ownerKey = literal('app/SourcesShared/DevicePlaybackMemory.swift', 'static let ownerKey');
 check(ownerKey !== '' && localKeys.includes(`"${ownerKey}"`), 'settings sync keeps the memory owner record on the device');
+const releaseKey = literal('app/SourcesShared/UsenetReleaseMemory.swift', 'static let storeKey');
+check(releaseKey !== '' && localKeys.includes(`"${releaseKey}"`),
+  'settings sync keeps the remembered usenet releases on the device');
 const coordinator = read('app/SourcesShared/InfuseReturnCoordinator.swift');
 check(coordinator.includes('\n    private static let storeKey = InfuseReturnPolicy.storeKey\n')
   && !coordinator.includes(`"${handoffKey}"`)
