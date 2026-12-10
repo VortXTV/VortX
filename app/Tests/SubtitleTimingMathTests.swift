@@ -146,10 +146,10 @@ private func nearly(_ actual: Double?, _ expected: Double) -> Bool {
 // fails, so a new kind of vector cannot be skipped by every platform at once.
 private let handledGroups: Set<String> = [
     "formatDelay", "lineAnchorHand", "earHand", "ratio", "retime", "srt", "observedCorrection",
+    "mountLedger", "timingPage", "transitions", // replayed by SubtitleTimingStateTests (A2)
 ]
 private let laterGroups: Set<String> = [
     "lineTool", "earTool", "lineWindow", // line and ear tools (A7)
-    "mountLedger", "timingPage", "transitions", // state machine and mount ledger (A2)
 ]
 
 @main enum SubtitleTimingMathTests {
@@ -291,6 +291,10 @@ private let laterGroups: Set<String> = [
             checkObservedEdges()
         }
 
+        let state = try SubtitleTimingStateTests.run(vectorsData: vectorsData, contractData: Data(contentsOf: contractURL))
+        checks += state.checks
+        failures += state.failures
+
         print("\(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -425,7 +429,8 @@ private let laterGroups: Set<String> = [
                 check("\(copy.id) has no minus sign", texts.allSatisfy { !$0.contains(minusSign) })
             }
         }
-        for path in ["app/SourcesShared/SubtitleTimingContract.swift", "app/SourcesShared/SubtitleTimingMath.swift"] {
+        for path in ["app/SourcesShared/SubtitleTimingContract.swift", "app/SourcesShared/SubtitleTimingMath.swift",
+                     "app/SourcesShared/SubtitleTimingState.swift"] {
             guard let source = try? String(contentsOfFile: path, encoding: .utf8) else {
                 check("\(path) is readable from the repository root", false)
                 continue

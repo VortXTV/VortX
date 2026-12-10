@@ -28,5 +28,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   "$core_dir/native-query-values.swift" \
   app/SourcesShared/SubtitleTimingContract.swift \
   app/SourcesShared/SubtitleTimingMath.swift \
-  app/Tests/SubtitleTimingMathTests.swift -o "$core_dir/core"
+  app/SourcesShared/SubtitleTimingState.swift \
+  app/Tests/SubtitleTimingMathTests.swift \
+  app/Tests/SubtitleTimingStateTests.swift -o "$core_dir/core"
 "$core_dir/core" "$vectors"
