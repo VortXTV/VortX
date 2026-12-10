@@ -132,6 +132,9 @@ enum SettingsBackup {
         // Per-profile, per-series subtitle On/Off memory (SeriesSubtitleMemory). Device-local until it has its
         // own synced model; an encoded blob here would also be opaque to the backup archive inspection.
         "stremiox.seriesSubtitleMemory.",
+        // Per-profile prepared next-episode picks (PreparedEpisodePickStore): the same session-provenance
+        // links as lastStream, kept only so THIS device's Continue Watching "Up next" can start directly.
+        "stremiox.preparedEpisodePick.",
         // Region-keyed collection artwork and provider data plus freshness stamps are derived caches.
         // Their open-ended region suffixes are device-local; the collection cadence and provider-selection
         // preferences have separate keys and remain portable.

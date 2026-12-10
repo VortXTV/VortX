@@ -17,6 +17,7 @@ typealias PlatformViewControllerRepresentable = NSViewControllerRepresentable
 struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
     @ObservedObject var coordinator: Coordinator
     private var startsPaused = false
+    private var startOriginSeconds: Double?
 
     init(coordinator: Coordinator) {
         self.coordinator = coordinator
@@ -34,6 +35,7 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         mpv.dolbyVisionFallbackInfo = coordinator.dolbyVisionFallbackInfo
         mpv.startMuted = coordinator.muted
         mpv.startPaused = startsPaused
+        mpv.playStartOrigin = startOriginSeconds
         mpv.loopPlayback = coordinator.loops
         mpv.probeChannel = coordinator.probeChannel
         mpv.forceFillVideo = coordinator.forceFill
@@ -78,6 +80,14 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
     func initiallyPaused(_ paused: Bool) -> Self {
         var copy = self
         copy.startsPaused = paused
+        return copy
+    }
+
+    /// Opt-in: open the initial load AT this source-time origin (mpv per-file `start`) instead of at zero
+    /// followed by a post-first-frame resume seek. Surfaces that never call it keep the zero-origin open.
+    func startOrigin(_ seconds: Double?) -> Self {
+        var copy = self
+        copy.startOriginSeconds = seconds
         return copy
     }
 

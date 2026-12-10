@@ -90,6 +90,7 @@ on:
       - "test/xperience-harness-inputs.cjs"
       - "scripts/test-episode-source-isolation.sh"
       - "scripts/test-next-preparation-attempt.sh"
+      - "scripts/test-prepared-episode-retention.sh"
       - "test/apple-player-timeline-boundaries.test.js"
       - "test/apple-session-renewal/**"
       - "test/native-callback-generation.mjs"
@@ -209,6 +210,7 @@ on:
       - "test/xperience-harness-inputs.cjs"
       - "scripts/test-episode-source-isolation.sh"
       - "scripts/test-next-preparation-attempt.sh"
+      - "scripts/test-prepared-episode-retention.sh"
       - "test/apple-player-timeline-boundaries.test.js"
       - "test/apple-session-renewal/**"
       - "test/native-callback-generation.mjs"
@@ -337,6 +339,8 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
         run: git fetch --no-tags --depth=1 origin f9c45518ba6b8d779343c076da9f0dbcda129a30
       - run: bash scripts/test-next-preparation-attempt.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-prepared-episode-retention.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 scripts/tests/test_native_builder_startup.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

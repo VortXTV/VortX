@@ -947,6 +947,8 @@ final class MPVMetalViewController: PlatformViewController {
     }
     var playHeaders: [String: String]?
     var playUrlLive = false
+    /// Opt-in launch origin for `playUrl` (see `configureLoadStartOrigin`). Nil opens at zero as before.
+    var playStartOrigin: Double?
     var startPaused = false
     /// yt-direct adaptive pair: an EXTERNAL AUDIO stream mounted alongside `playUrl` at load (mpv
     /// `--audio-files`). Set BEFORE viewDidLoad by MPVMetalPlayerView when a trailer resolved to a
@@ -1217,6 +1219,7 @@ final class MPVMetalViewController: PlatformViewController {
         #endif
 
         if let url = playUrl {
+            if let playStartOrigin { configureLoadStartOrigin(seconds: playStartOrigin) }
             loadFile(url, headers: playHeaders, live: playUrlLive, audioSidecar: playAudioSidecarURL)
         }
     }
@@ -2231,6 +2234,24 @@ final class MPVMetalViewController: PlatformViewController {
         requestedFreshOriginGeneration &+= 1
     }
 
+    /// One-shot request for the next load attempt: open AT this source-time origin through mpv's own per-file
+    /// `start` option instead of opening at zero and seeking once the first frame rendered (a second cold
+    /// seek measured at ~4 s on a resumed 4K start). Opt-in: only the iOS/macOS player's launch surface sets
+    /// it, so every other load (tvOS, previews, trailers, in-place switches) keeps its existing origin path.
+    private var requestedLoadStartOrigin: Double?
+    /// The accepted load that consumed a start origin, so `ownsLoadResumeOrigin` answers for exactly it.
+    private var loadStartOrigin: (owner: PlayerLoadToken, seconds: Double)?
+
+    func configureLoadStartOrigin(seconds: Double) {
+        requestedLoadStartOrigin = seconds.isFinite && seconds > 0 ? seconds : nil
+    }
+
+    func ownsLoadResumeOrigin(seconds: Double) -> Bool {
+        guard let loadStartOrigin, seconds.isFinite,
+              loadStartOrigin.owner == activeLoadToken else { return false }
+        return abs(loadStartOrigin.seconds - seconds) < 0.001
+    }
+
     @discardableResult
     func loadFile(
         _ url: URL,
@@ -2299,6 +2320,10 @@ final class MPVMetalViewController: PlatformViewController {
         let requestedOrigin = requestedFreshOrigin
         let requestedOriginGeneration = requestedFreshOriginGeneration
         loadTokenLock.unlock()
+        // Strictly one-shot: whether or not this attempt is accepted, a stale origin can never reach a later,
+        // unrelated load. Recovery reloads and trailers never open at a start origin.
+        let loadStart = live || preservingSeekEOFRecovery || preparedTrailer != nil ? nil : requestedLoadStartOrigin
+        requestedLoadStartOrigin = nil
         // Keep the prior request's provenance until `loadfile replace` succeeds. The synchronous command can
         // reject before changing mpv's playlist; eagerly invalidating here would erase the still-playing
         // request and make a caller-restored pending episode impossible to commit. START_FILE is blocked by
@@ -2397,6 +2422,11 @@ final class MPVMetalViewController: PlatformViewController {
         var args = [playURL.absoluteString]
 
         args.append("replace")
+        if let loadStart {
+            // mpv 0.38+ takes an insertion index before the per-file options; -1 is the documented value when
+            // the action is not insert-at. Per-file options revert when this file ends.
+            args.append(contentsOf: ["-1", String(format: "start=%.3f", loadStart)])
+        }
 
         // yt-direct googlevideo streams no longer play when handed to mpv directly: googlevideo now 403s every
         // Range shape FFmpeg can send (open-ended `bytes=0-` and no-Range alike), so libmpv reports
@@ -2581,7 +2611,7 @@ final class MPVMetalViewController: PlatformViewController {
         // Log only scheme://host/path: debrid and direct-CDN URLs carry API tokens / signed queries in the
         // userinfo and query string, which must not land in the device's persistent unified log.
         let redactedURL = "\(playURL.scheme ?? "?")://\(playURL.host ?? "?")\(playURL.path)"
-        mpvLog.log("loadFile → \(redactedURL, privacy: .public)\(sidecar != nil ? " (+audio sidecar)" : "", privacy: .public)")
+        mpvLog.log("loadFile → \(redactedURL, privacy: .public)\(sidecar != nil ? " (+audio sidecar)" : "", privacy: .public)\(loadStart.map { String(format: " start=%.1fs", $0) } ?? "", privacy: .public)")
         // Apply before load admission so the first frame cannot outrun the NNTP cushion. A rejected
         // replacement restores the prior profile, including an outstanding manual-seek hold.
         let nextCachePauseWait = LocalNNTPBufferPolicy.waitSeconds(url: playURL, live: live, preview: startMuted)
@@ -2613,6 +2643,7 @@ final class MPVMetalViewController: PlatformViewController {
             native.publishContributionLoad(for: issuedToken)
         }
         if commandResult >= 0 {
+            loadStartOrigin = loadStart.map { (owner: issuedToken, seconds: $0) }
             seekSettlement.reset(owner: issuedToken)
             nativeSeekDiagnostics.reset(owner: issuedToken)
             previewSeekStorm.reset(owner: issuedToken)

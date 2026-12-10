@@ -17,6 +17,10 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
     /// Snapshot of the mounted playback route. The detail resolver has no player controller of its own, so it
     /// may prepare an on-device AVPlayer transport only when the player that requested this work says so.
     let prepareLocalAVPlayerRemux: Bool
+    /// Refresh attempts only: the raw-torrent lease of the ready value this refresh would replace. A refresh
+    /// that ranks the same torrent again gets a second lease on that engine; its cleanup must leave the engine
+    /// to the retained value (or the advance that consumed it) for as long as that lease is live.
+    let retainedTorrentLease: PreparedTorrentEngineLease?
 
     init(
         episodeID: String,
@@ -25,7 +29,8 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
         nearCredits: Bool,
         protectedTorrentHash: String?,
         preparedRemuxGeneration: UInt64 = 0,
-        prepareLocalAVPlayerRemux: Bool = false
+        prepareLocalAVPlayerRemux: Bool = false,
+        retainedTorrentLease: PreparedTorrentEngineLease? = nil
     ) {
         self.episodeID = episodeID
         self.attemptSequence = attemptSequence
@@ -34,6 +39,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
         self.protectedTorrentHash = protectedTorrentHash
         self.preparedRemuxGeneration = preparedRemuxGeneration
         self.prepareLocalAVPlayerRemux = prepareLocalAVPlayerRemux
+        self.retainedTorrentLease = retainedTorrentLease
     }
 }
 
