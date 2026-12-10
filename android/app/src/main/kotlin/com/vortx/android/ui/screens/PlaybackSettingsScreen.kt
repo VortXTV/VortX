@@ -412,8 +412,7 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             if (MpvEngineFactory.isBundled) {
                 SettingsSection(
                     title = "Video quality",
-                    footer = "Applied by the built-in libmpv player on the next load. Anime4K is not implemented " +
-                        "on Android; it requires both packaged shaders and application wiring.",
+                    footer = videoQualityFooter(),
                 ) {
                     VideoUpscaling.androidChoices.forEach { preset ->
                         OptionRow(
@@ -806,4 +805,16 @@ private fun SubtitlePreview(style: SubtitleStyle) {
                 .padding(horizontal = VortXTheme.spacing.xs),
         )
     }
+}
+
+/**
+ * The Video quality footer. The section shows only where the built-in libmpv player is bundled (the full
+ * flavour). Anime4K is named only when [choices] offers it: the full flavour's libmpv applies the bundled
+ * shader chain (MpvPlayer), and the play flavour has no libmpv and offers no Anime4K.
+ */
+internal fun videoQualityFooter(choices: List<VideoUpscaling> = VideoUpscaling.androidChoices): String {
+    val applied = "Applied by the built-in libmpv player on the next load."
+    if (VideoUpscaling.ANIME4K !in choices) return applied
+    return "$applied Anime4K runs on that player with its bundled shaders; if they cannot load, playback " +
+        "keeps the standard picture."
 }
