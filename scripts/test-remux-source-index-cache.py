@@ -15,14 +15,25 @@ to the control on every mount. The harness also drops the third mount's first co
 reconnect must resume at the right absolute offset), serves one source that ignores Range requests (the
 wrapper must pass it through), and starts a resume mount on a URL with no cache entry (one tail-window
 request replaces the Cues read and the seek back).
+
+A warm mount serves its whole open from memory, so its first network request happens later, inside a demuxer
+read. The start watchdogs must still see the open-in-flight latch raised until the upstream answers that
+request, exactly as they did while the pre-fix open waited on the network. The cached strategy therefore also
+checks the latch hold the probe arms where VortXMKVRemuxStream.run() does: a warm mount whose first request the
+harness answers late keeps the latch raised until the answer arrives; a warm mount whose requests are refused
+releases it after two failed reads; a warm mount closed before it needs the network releases it on close; a mount
+whose open already read from the network (cold, streamed, cold resume) never holds it. The production wiring that
+connects the hold to the latch is checked in the source before anything is built.
 """
 import argparse
 import hashlib
 import http.server
 import json
 from pathlib import Path
+import re
 import subprocess
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PROBE_SOURCES = [
@@ -34,7 +45,10 @@ TARGET_SECONDS = 45.0
 TAIL_WINDOW = 2 * 1024 * 1024  # VortXRemuxTailWarm / VortXRemuxSourceIndexCache.tailWindowBytes
 DROP_AFTER = 256 * 1024
 MARKERS = ("MOUNT1_DONE", "MOUNT2_FIRST_PACKET", "MOUNT2_DONE", "MOUNT3_DONE", "MOUNT4_DONE",
-           "MOUNT5_FIRST_PACKET", "MOUNT5_DONE")
+           "MOUNT5_FIRST_PACKET", "MOUNT5_DONE", "MOUNT6_DONE", "MOUNT7_DONE", "MOUNT8_DONE")
+FIRST_RESPONSE_DELAY = 1.5  # seconds the harness holds the delayed mount's first response, as a cold origin does
+STREAM_SOURCE = ROOT / "app/Sources/Player/VortXMKVRemuxStream.swift"
+PROBE_C_SOURCE = ROOT / "app/Sources/Player/VortXRemuxInputProbe.c"
 CUES_ID = bytes.fromhex("1C53BB6B")
 SEGMENT_ID = bytes.fromhex("18538067")
 SEEKHEAD_ID = 0x114D9B74
@@ -150,7 +164,7 @@ def exercise(probe, fixture, strategy, directory, layout):
     size = len(body)
     records = []
     lock = threading.Lock()
-    fault = {"armed": False}
+    fault = {"armed": False, "delay": 0.0, "refuse": False}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -176,11 +190,19 @@ def exercise(probe, fixture, strategy, directory, layout):
             with lock:
                 drop = fault["armed"]
                 fault["armed"] = False
+                delay = fault["delay"]
+                fault["delay"] = 0.0
+                refuse = fault["refuse"]
                 records.append({"offset": start, "range": requested is not None, "headersMatch": headers_match,
-                                "path": path, "dropped": drop})
+                                "path": path, "dropped": drop, "delayed": delay > 0, "refused": refuse})
+            if refuse:
+                self.send_error(503)
+                return
             if path not in ("/fixture.mkv", "/streamed.mkv") or not 0 <= start < size:
                 self.send_error(416)
                 return
+            if delay:
+                time.sleep(delay)
             try:
                 self.send_response(206 if requested is not None else 200)
                 self.send_header("Content-Length", str(size - start))
@@ -219,6 +241,9 @@ def exercise(probe, fixture, strategy, directory, layout):
                     mark = len(records)
                     # The third mount's first connection is cut mid-body; libav must reconnect in place.
                     fault["armed"] = marker == "MOUNT2_DONE"
+                    # The sixth mount's first request is answered late; the seventh mount's requests are refused.
+                    fault["delay"] = FIRST_RESPONSE_DELAY if marker == "MOUNT5_DONE" else 0.0
+                    fault["refuse"] = marker == "MOUNT6_DONE"
                 process.stdin.write("\n")
                 process.stdin.flush()
         process.wait(timeout=120)
@@ -235,11 +260,36 @@ def exercise(probe, fixture, strategy, directory, layout):
     assert process.returncode == 0, (strategy, process.returncode)
     assert all(r["headersMatch"] for r in records), (strategy, "request headers were not forwarded")
     digests = {line.split()[1]: line.strip() for line in output if line.startswith("DIGEST ")}
-    return phases, digests
+    holds = {}
+    for line in output:
+        if line.startswith("HOLD "):
+            fields = line.split()
+            holds[fields[1]] = dict(field.split("=", 1) for field in fields[2:])
+    return phases, digests, holds
 
 
 def offsets(phase):
     return [r["offset"] for r in phase]
+
+
+def check_production_wiring():
+    """The probe exercises the hold itself; this pins the few production lines that connect it to the latch."""
+    stream = STREAM_SOURCE.read_text()
+    open_phase = stream[stream.index("var openRc = avformat_open_input("):stream.index('logStartupPhase("input-open")')]
+    assert "holdOpenLatchUntilUpstreamAnswers(sourceInput)" in open_phase, \
+        "VortXMKVRemuxStream clears the open-in-flight latch after a warm open that never reached the upstream"
+    assert re.search(r"if !\w+ \{\s*VortXRemuxInputProbeSetOpenInFlight\(interruptProbe, false\)", open_phase), \
+        "the post-open latch clear must be skipped while a warm mount holds it"
+    helper = stream[stream.index("private func holdOpenLatchUntilUpstreamAnswers("):]
+    helper = helper[:helper.index("\n    }\n")]
+    observe = helper.index("VortXRemuxInputProbeObserveInputBytes(probe, deliveredBytes)")
+    release = helper.index("VortXRemuxInputProbeSetOpenInFlight(probe, false)")
+    assert observe < release, "the release must publish the answering bytes before it drops the latch"
+    snapshot = PROBE_C_SOURCE.read_text()
+    snapshot = snapshot[snapshot.index("void VortXRemuxInputProbeSnapshotRead("):]
+    assert snapshot.index("snapshot->open_in_flight =") < snapshot.index("snapshot->input_bytes_read ="), \
+        "the snapshot must load the latch before the byte receipt stored ahead of its release"
+    print("PASS production wiring holds the open latch until a warm mount's upstream answers", flush=True)
 
 
 def main():
@@ -251,6 +301,7 @@ def main():
     parser.add_argument("--strategies", default="direct,cached")
     args = parser.parse_args()
     assert args.attempt > 0
+    check_production_wiring()
     directory = ROOT / "app/build/remux-source-index-cache" / f"attempt-{args.attempt}"
     directory.mkdir(parents=True, exist_ok=False)
     ffmpeg_layout = directory / "fixture-ffmpeg.mkv"
@@ -274,13 +325,16 @@ def verify_layout(layout, fixture, probe, directory, strategies):
         results[strategy] = exercise(probe, fixture, strategy, directory, layout)
 
     summary = {}
-    for strategy, (phases, _) in results.items():
+    for strategy, (phases, _, _) in results.items():
         summary[strategy] = {
             "coldRequests": offsets(phases["MOUNT1_DONE"]),
             "remountRequestsBeforeFirstPacket": offsets(phases["MOUNT2_FIRST_PACKET"]),
             "freshRequests": offsets(phases["MOUNT3_DONE"]),
             "streamedRequests": offsets(phases["MOUNT4_DONE"]),
             "coldResumeRequestsBeforeFirstPacket": offsets(phases["MOUNT5_FIRST_PACKET"]),
+            "delayedRequests": offsets(phases["MOUNT6_DONE"]),
+            "refusedRequests": offsets(phases["MOUNT7_DONE"]),
+            "abandonedRequests": offsets(phases["MOUNT8_DONE"]),
         }
         fresh = phases["MOUNT3_DONE"]
         assert fresh and fresh[0]["dropped"], (strategy, "fault was not injected", fresh)
@@ -311,9 +365,42 @@ def verify_layout(layout, fixture, probe, directory, strategies):
         assert len(resume) <= 3, ("cold resume issued extra requests", resume)
         assert sum(offset >= tail_start for offset in resume) == 1, ("cold resume tail reads", resume)
         print("PASS", layout, "cached remount requests", len(before), "cuesRereads 0", flush=True)
+        verify_holds(layout, results["cached"][0], results["cached"][2])
     if "direct" in results and "cached" in results:
         assert results["direct"][1] == results["cached"][1], ("packet digests differ", results)
         print("PASS", layout, "packet digests identical", sorted(results["cached"][1]), flush=True)
+
+
+def verify_holds(layout, phases, holds):
+    """The open-in-flight latch hold, as the start watchdog would observe it on each cached mount."""
+    def hold(label):
+        assert label in holds, ("no HOLD receipt", label, sorted(holds))
+        return {key: value if key == "release" else int(value) for key, value in holds[label].items()}
+
+    for label in ("cold", "streamed", "cold-resume"):
+        # These opens read from the network, so the latch clears when the open returns, as before the cache.
+        assert hold(label)["armed"] == 0 and hold(label)["release"] == "none", (label, "held without need", hold(label))
+    for label in ("remount", "fresh", "delayed"):
+        receipt = hold(label)
+        assert receipt["armed"] == 1 and receipt["release"] == "answered", (label, "warm hold not answered", receipt)
+        # The release publishes the bytes that answered it, on the same scale as the AVIOContext receipt.
+        assert receipt["bytesAtArm"] < receipt["deliveredAtRelease"] <= receipt["bytesAtEnd"], \
+            (label, "release bytes", receipt)
+    delayed = hold("delayed")
+    requests = phases["MOUNT6_DONE"]
+    assert len(requests) == 1 and requests[0]["delayed"], ("delayed mount requests", requests)
+    # The watchdog-like sampler still saw the latch raised a full second into the late first response.
+    floor = int(FIRST_RESPONSE_DELAY * 1000) - 300
+    assert delayed["heldMs"] >= floor and delayed["lastHeldSampleMs"] >= floor - 200, ("latch dropped early", delayed)
+    refused = hold("refused")
+    refusals = phases["MOUNT7_DONE"]
+    assert refused["armed"] == 1 and refused["release"] == "failedTwice", ("refused hold", refused)
+    assert len(refusals) == 2 and all(r["refused"] for r in refusals), ("refused mount requests", refusals)
+    abandoned = hold("abandoned")
+    assert abandoned["armed"] == 1 and abandoned["release"] == "closed", ("abandoned hold", abandoned)
+    assert phases["MOUNT8_DONE"] == [], ("a warm open and probe must not touch the network", phases["MOUNT8_DONE"])
+    print("PASS", layout, "open latch held until upstream answered", {
+        label: (hold(label)["release"], hold(label)["heldMs"]) for label in sorted(holds)}, flush=True)
 
 
 if __name__ == "__main__":

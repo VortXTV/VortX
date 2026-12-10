@@ -29,7 +29,8 @@ void VortXRemuxInputProbeDestroy(VortXRemuxInputProbe *probe);
 void VortXRemuxInputProbeRequestCancel(VortXRemuxInputProbe *probe);
 bool VortXRemuxInputProbeIsCancelled(const VortXRemuxInputProbe *probe);
 
-/* Producer stores release; watchdog snapshot reads acquire. Latching flags are monotonic. */
+/* Producer stores release; watchdog snapshot reads acquire. Latching flags are monotonic. The snapshot loads
+ * open_in_flight before the other receipts, so receipts stored before a latch drop are visible with the drop. */
 void VortXRemuxInputProbeSetOpenInFlight(VortXRemuxInputProbe *probe, bool value);
 void VortXRemuxInputProbeSetOpened(VortXRemuxInputProbe *probe);
 void VortXRemuxInputProbeSetStreamInfoDone(VortXRemuxInputProbe *probe);

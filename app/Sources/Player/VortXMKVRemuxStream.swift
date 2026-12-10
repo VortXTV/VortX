@@ -826,7 +826,9 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         let streamInfoDone: Bool
         /// An open attempt (cold or the single cold-debrid warm retry) is running right now. A source may never
         /// be called dead while this is true: the documented healthy shape is a 10s cold timeout followed by a
-        /// warm retry that connects, which straddles the 15s stall window with zero bytes on the record.
+        /// warm retry that connects, which straddles the 15s stall window with zero bytes on the record. A mount
+        /// whose open the source index cache served from memory reports true until the upstream answers its first
+        /// request, since that request is the open's network contact moved into the first read.
         let inputOpenInFlight: Bool
 
         init(producedBytes: Int,
@@ -1199,6 +1201,25 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         return source
     }
 
+    /// Keeps the open-in-flight latch raised after a warm open until the upstream answers this mount's first
+    /// request (see `VortXRemuxSourceInput.holdUntilUpstreamAnswers`). The release runs on the producer thread,
+    /// and at the latest when the input closes as the producer unwinds. Returns false, holding nothing, for a
+    /// local input or an open that already read from the network.
+    private func holdOpenLatchUntilUpstreamAnswers(_ sourceInput: VortXRemuxSourceInput?) -> Bool {
+        guard let sourceInput else { return false }
+        let probe = interruptProbe
+        return sourceInput.holdUntilUpstreamAnswers { [self] reason, deliveredBytes in
+            // Bytes before the latch: the snapshot loads the latch first, so a watchdog that sees it drop also
+            // sees the bytes that answered and counts them as progress instead of reading a silent stall.
+            VortXRemuxInputProbeObserveInputBytes(probe, deliveredBytes)
+            VortXRemuxInputProbeSetOpenInFlight(probe, false)
+            DiagnosticsLog.log(
+                "dv",
+                "source index cache open latch released reason=\(reason.rawValue) "
+                    + "elapsedMs=\(startupElapsedMilliseconds)")
+        }
+    }
+
     /// Stop sampling the input context. Called before every `avformat_close_input` and on every open-failure
     /// return, so the callback's only reader can never observe a context libav has freed. Producer thread only.
     private func clearProbeInputContext() {
@@ -1383,7 +1404,16 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         }
         // One clear covering BOTH attempts: the open phase is over here whatever it returned, and this runs
         // before the failure guard below so a dead link's terminal receipt is never paired with a raised latch.
-        VortXRemuxInputProbeSetOpenInFlight(interruptProbe, false)
+        // A warm mount is the one exception: the source index cache served its whole open from memory, so the
+        // upstream has not answered yet and the first request happens later, inside a demuxer read. The latch
+        // stays raised until that request delivers bytes (or fails twice, the budget this open gives a cold
+        // source), so a slow cold origin is not called a true stall the moment a cached open returns. It is
+        // released at the latest when the input closes as this producer unwinds. A terminal receipt in that
+        // short window still never reads as dead input: this open succeeded, so `inputOpened` is already set.
+        let latchHeldForUpstream = openRc == 0 && holdOpenLatchUntilUpstreamAnswers(sourceInput)
+        if !latchHeldForUpstream {
+            VortXRemuxInputProbeSetOpenInFlight(interruptProbe, false)
+        }
         guard openRc == 0, let inCtx = ifmt else {
             // libav already freed the failed context; stop sampling it before anything else.
             clearProbeInputContext()

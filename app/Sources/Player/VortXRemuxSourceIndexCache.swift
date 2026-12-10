@@ -194,6 +194,9 @@ final class VortXRemuxSourceIndexCache: @unchecked Sendable {
 /// bytes come from the cache, from the open connection (reading through a short forward gap), or from a new
 /// ranged request. A source that proves not seekable, or reports no size, is passed straight through.
 ///
+/// A warm open never reaches the upstream: its first network request happens later, inside a demuxer read.
+/// `holdUntilUpstreamAnswers` lets the owner keep its open-in-flight latch raised until that request answers.
+///
 /// Single-threaded: libav calls the callbacks on the producer thread that owns the AVFormatContext. The owner
 /// must call `close()` after `avformat_close_input` (custom IO is never freed by libav).
 final class VortXRemuxSourceInput {
@@ -201,6 +204,17 @@ final class VortXRemuxSourceInput {
         let key: String
         let value: String
     }
+
+    /// Why a `holdUntilUpstreamAnswers` hold ended.
+    enum UpstreamHoldRelease: String {
+        case answered      // a read delivered bytes that came from the network
+        case failedTwice   // reads failed `upstreamHoldFailureBudget` times before any network byte
+        case closed        // the input closed first
+    }
+
+    /// Failed reads a hold tolerates before the first network byte: the cold attempt plus the single warm retry
+    /// the open gives a cold source.
+    static let upstreamHoldFailureBudget = 2
 
     private enum Mode {
         case undetermined   // cold source, nothing opened yet
@@ -233,6 +247,10 @@ final class VortXRemuxSourceInput {
     private var networkBytes: Int64 = 0
     private var networkOpens = 0
     private var tailFetches = 0
+    /// Bytes handed to the demuxer, which is what the outer AVIOContext's `bytes_read` counts.
+    private var deliveredBytes: Int64 = 0
+    private var upstreamHold: ((UpstreamHoldRelease, Int64) -> Void)?
+    private var upstreamHoldFailures = 0
 
     /// Only remote byte-range sources benefit; local files and other protocols keep libav's direct open.
     static func isEligible(url: String) -> Bool {
@@ -309,10 +327,31 @@ final class VortXRemuxSourceInput {
         }
         return "source index cache start=\(startedWarm ? "warm" : "cold") mode=\(modeName) "
             + "hitBytes=\(cacheHitBytes) networkBytes=\(networkBytes) networkOpens=\(networkOpens) "
-            + "tailFetches=\(tailFetches) cachedBytes=\(entry.storedByteCount) tailWarm=\(startedTailWarm ? 1 : 0)"
+            + "tailFetches=\(tailFetches) cachedBytes=\(entry.storedByteCount) tailWarm=\(startedTailWarm ? 1 : 0) "
+            + "latchHeld=\(upstreamHold != nil ? 1 : 0)"
+    }
+
+    /// Arms a one-shot `release` for an open that returned without reaching the upstream (a warm open served from
+    /// the cache). It fires on the producer thread, inside the read callback, at the first of: a read that
+    /// delivers bytes after any came from the network (`answered`), the `upstreamHoldFailureBudget`th failed read
+    /// before any network byte (`failedTwice`), or `close()` (`closed`). Its second argument is the bytes handed to
+    /// the demuxer including that read, the value the outer AVIOContext's `bytes_read` holds once libav accounts
+    /// for the read. Returns false and arms nothing when the open already read from the network.
+    func holdUntilUpstreamAnswers(_ release: @escaping (UpstreamHoldRelease, Int64) -> Void) -> Bool {
+        guard avio != nil, networkBytes == 0 else { return false }
+        upstreamHold = release
+        upstreamHoldFailures = 0
+        return true
+    }
+
+    private func releaseUpstreamHold(_ reason: UpstreamHoldRelease) {
+        guard let release = upstreamHold else { return }
+        upstreamHold = nil
+        release(reason, deliveredBytes)
     }
 
     func close() {
+        releaseUpstreamHold(.closed)
         closeInner()
         if let scratch {
             scratch.deallocate()
@@ -330,6 +369,21 @@ final class VortXRemuxSourceInput {
     // MARK: AVIO callbacks
 
     fileprivate func read(into buffer: UnsafeMutablePointer<UInt8>, capacity: Int32) -> Int32 {
+        let result = serve(into: buffer, capacity: capacity)
+        if result > 0 { deliveredBytes += Int64(result) }
+        if upstreamHold != nil {
+            if networkBytes > 0 {
+                releaseUpstreamHold(.answered)
+            } else if result < 0, result != sourceErrorEOF, result != sourceErrorExit {
+                // EOF and our own interrupt end the mount anyway; only an upstream error spends the budget.
+                upstreamHoldFailures += 1
+                if upstreamHoldFailures >= Self.upstreamHoldFailureBudget { releaseUpstreamHold(.failedTwice) }
+            }
+        }
+        return result
+    }
+
+    private func serve(into buffer: UnsafeMutablePointer<UInt8>, capacity: Int32) -> Int32 {
         guard capacity > 0 else { return sourceErrorEOF }
         if mode == .undetermined {
             let opened = openInner(at: 0)
@@ -343,7 +397,10 @@ final class VortXRemuxSourceInput {
             guard let inner else { return sourceErrorEOF }
             let count = avio_read_partial(inner, buffer, capacity)
             if count == 0 || count == sourceErrorEOF { return sourceErrorEOF }
-            if count > 0 { position += Int64(count) }
+            if count > 0 {
+                position += Int64(count)
+                networkBytes += Int64(count)
+            }
             return count
         }
         if position >= size { return sourceErrorEOF }
