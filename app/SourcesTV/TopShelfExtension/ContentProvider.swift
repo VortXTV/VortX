@@ -28,7 +28,9 @@ final class ContentProvider: TVTopShelfContentProvider {
         let output = items.isEmpty ? "static" : "dynamic"
         // One bounded line per invocation; only closed enums and an already-bounded row count.
         // Unified-log evidence is separate from the host app's exported diagnostic file.
-        Self.log.info("read=\(result.status.rawValue, privacy: .public) rows=\(items.count, privacy: .public) output=\(output, privacy: .public)")
+        // The group fields are the same closed values the app logs, so one export from each side shows whether
+        // the two processes made the same choice. No identifier, path or team is ever written.
+        Self.log.info("read=\(result.status.rawValue, privacy: .public) rows=\(items.count, privacy: .public) output=\(output, privacy: .public) group=\(TopShelfSnapshot.appGroupSource.rawValue, privacy: .public) source=\(TopShelfSnapshot.appGroupResolutionSource, privacy: .public) decision=\(TopShelfSnapshot.appGroupResolutionDecision, privacy: .public) candidates=\(TopShelfSnapshot.appGroupCandidateCount, privacy: .public)")
 
         // No snapshot, no App Group container (an unsigned / sideloaded build whose profile carries no
         // group), or the user turned the row off: deliver nil, which is the system's documented cue to

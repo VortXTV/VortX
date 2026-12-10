@@ -569,6 +569,9 @@ let signerGroup = "group.example.signed.2"
 let unrelatedGroup = "group.example.signed.1"
 let team = "ABCDE12345"
 let teamCopy = canonicalGroup + "." + team
+// A signing service's numbered pool, in the order one Apple TV reported it. Synthetic identifiers only.
+let signerPool = (1...5).map { "group.0123456789abcdef.\($0)" }
+let signerPoolDeviceOrder = [signerPool[2], signerPool[3], signerPool[4], signerPool[1], signerPool[0]]
 check(TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [signerGroup, canonicalGroup]) { _ in true } == canonicalGroup,
       "the explicitly listed canonical group wins")
 check(TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [signerGroup]) { $0 == signerGroup } == signerGroup,
@@ -580,8 +583,8 @@ check(TopShelfSnapshot.selectAppGroup(recordedGroups: [signerGroup], profileGrou
       "disjoint signing hints cannot admit either group")
 check(TopShelfSnapshot.selectAppGroup(recordedGroups: [signerGroup], profileGroups: [unrelatedGroup, signerGroup]) { _ in true } == signerGroup,
       "a single group supported by both hints wins over the wider profile")
-check(TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [unrelatedGroup, signerGroup]) { _ in true } == nil,
-      "ambiguous generic groups do not select an arbitrary container")
+check(TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [unrelatedGroup, signerGroup]) { _ in true } == unrelatedGroup,
+      "several signer groups settle on the first one by byte order, not on none")
 check(TopShelfSnapshot.selectAppGroup(recordedGroups: [signerGroup, teamCopy], profileGroups: [teamCopy, signerGroup],
                                      teamIdentifiers: [team]) { _ in true } == teamCopy,
       "an explicitly verified VortX-specific group wins over a generic group")
@@ -600,6 +603,228 @@ check(TopShelfSnapshot.selectAppGroup(recordedGroups: [canonicalGroup], profileG
       "an explicit signed empty set never falls back to canonical metadata")
 check(TopShelfSnapshot.signedAppGroups(executable: nil) == .absent,
       "an absent executable preserves the existing metadata route")
+
+section("a signer's pool of several groups gives the app and the extension the same one")
+
+// Both processes read this set from the one extension bundle, so the choice must depend on the set alone:
+// never on the order a signer listed it in, and never on which container a process tries first.
+let poolOrders: [[String]] = [signerPool, signerPoolDeviceOrder, signerPool.reversed(),
+                              [signerPool[4], signerPool[0], signerPool[3], signerPool[1], signerPool[2]]]
+for order in poolOrders {
+    var probes: [String] = []
+    let pick = TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [], signedGroups: order) { group in
+        probes.append(group)
+        return true
+    }
+    check(pick == signerPool[0] && probes == [signerPool[0]],
+          "five signed pool groups in any order select the same first group with one access check")
+}
+check(TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: signerPoolDeviceOrder) { _ in true } == signerPool[0],
+      "a pool known only from the provisioning profile selects the same group")
+check(TopShelfSnapshot.selectAppGroup(recordedGroups: signerPoolDeviceOrder, profileGroups: signerPool.reversed()) { _ in true } == signerPool[0],
+      "a pool recorded in the bundle and listed in the profile selects the same group")
+check(TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [],
+                                     signedGroups: [signerPool[2], signerPool[1]]) { _ in true } == signerPool[1],
+      "an extension granted part of the pool settles on the first of its own groups")
+check(TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [],
+                                     signedGroups: ["group.0123456789abcdef.10", signerPool[1], signerPool[0]]) { _ in true } == signerPool[0],
+      "a pool that grows past nine keeps the same first group")
+// The order is by UTF-8 bytes and nothing softer. A numeric, case-folded or locale-aware comparison ranks
+// some distinct names as equal, and a tie hands the pick to `Set` iteration order, which is seeded per
+// process: the app and the extension would then disagree. Many pairs, so a tie cannot pass by luck.
+let poolPrefix = "group.0123456789abcdef."
+func firstOfPair(_ a: String, _ b: String) -> String? {
+    TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [],
+                                    signedGroups: [poolPrefix + a, poolPrefix + b]) { _ in true }
+        .map { String($0.dropFirst(poolPrefix.count)) }
+}
+check(firstOfPair("10", "9") == "10" && firstOfPair("9", "10") == "10" && firstOfPair("2", "10") == "10",
+      "byte order is not numeric order: ten sorts before nine and before two")
+check("abcdefghijklmnopqrstuvwxyz".allSatisfy { letter in
+          firstOfPair(String(letter), letter.uppercased()) == letter.uppercased()
+              && firstOfPair(letter.uppercased(), String(letter)) == letter.uppercased()
+      }, "names that differ only in case are never a tie: the upper-case byte sorts first")
+check((1...9).allSatisfy { firstOfPair("0\($0)", "\($0)") == "0\($0)" && firstOfPair("\($0)", "0\($0)") == "0\($0)" },
+      "a leading zero makes a different name, and it sorts first")
+check(firstOfPair("1.x", "1") == "1" && firstOfPair("1", "1.x") == "1",
+      "a name that is a prefix of another sorts before it")
+var deniedPoolProbes: [String] = []
+let deniedPool = TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [], signedGroups: signerPoolDeviceOrder) { group in
+    deniedPoolProbes.append(group)
+    return group != signerPool[0]
+}
+check(deniedPool == nil && deniedPoolProbes == [signerPool[0]],
+      "a process that cannot open the shared choice never moves to another pool group")
+check(TopShelfSnapshot.selectAppGroup(recordedGroups: [], profileGroups: [],
+                                     signedGroups: signerPoolDeviceOrder + [canonicalGroup]) { _ in true } == canonicalGroup,
+      "the canonical group still wins over a pool")
+check(TopShelfSnapshot.selectAppGroup(recordedGroups: [teamCopy], profileGroups: [],
+                                     signedGroups: signerPoolDeviceOrder + [teamCopy], teamIdentifiers: [team]) { _ in true } == teamCopy,
+      "a verified VortX-specific group still wins over a pool")
+let laterTeam = "ZYXWV98765"
+let laterTeamCopy = canonicalGroup + "." + laterTeam
+check(TopShelfSnapshot.selectAppGroup(recordedGroups: [laterTeamCopy, teamCopy], profileGroups: [],
+                                     signedGroups: [laterTeamCopy] + signerPool + [teamCopy],
+                                     teamIdentifiers: [laterTeam, team]) { _ in true } == teamCopy,
+      "two verified VortX-specific groups settle on the first by byte order")
+check(!TopShelfSnapshot.isDedicatedSignerGroup(signerPool[0], recordedGroups: signerPool,
+                                              teamIdentifiers: ["0123456789abcdef", "1", team]),
+      "the pool group that is chosen stays a shared signer group, so private rows are still withheld")
+check(TopShelfSnapshot.appGroupCandidates(recordedGroups: [], profileGroups: [],
+                                         signedGroups: signerPoolDeviceOrder + ["group.*", "group.", "notagroup"]).count == 5,
+      "only usable group names are counted as candidates")
+check(TopShelfSnapshot.appGroupCandidates(recordedGroups: [], profileGroups: [], signedGroups: []).isEmpty
+      && TopShelfSnapshot.appGroupCandidates(recordedGroups: [], profileGroups: [], signedGroups: nil) == [canonicalGroup],
+      "an explicit empty grant has no candidate while missing hints leave only the canonical group")
+
+section("the snapshot lives in the group's cache folder, the one place an Apple TV is known to let a group write")
+
+do {
+    let base = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+    let container = base.appendingPathComponent("vortx-top-shelf-container-\(UUID().uuidString)", isDirectory: true)
+    let caches = container.appendingPathComponent("Library", isDirectory: true).appendingPathComponent("Caches", isDirectory: true)
+    try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+    let bare = base.appendingPathComponent("vortx-top-shelf-bare-\(UUID().uuidString)", isDirectory: true)
+    let sealed = base.appendingPathComponent("vortx-top-shelf-sealed-\(UUID().uuidString)", isDirectory: true)
+    let returning = base.appendingPathComponent("vortx-top-shelf-returning-\(UUID().uuidString)", isDirectory: true)
+    let blocked = base.appendingPathComponent("vortx-top-shelf-blocked-\(UUID().uuidString)", isDirectory: true)
+    defer {
+        for directory in [container, bare, sealed, returning, blocked] {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+    func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+    let snapshotFile = caches.appendingPathComponent("top-shelf.json", isDirectory: false)
+    check(TopShelfSnapshot.snapshotFileURL(inContainer: container).standardizedFileURL.path == snapshotFile.standardizedFileURL.path,
+          "the snapshot file is Library/Caches/top-shelf.json inside the group container")
+    check(TopShelfSnapshot.artworkDirectoryURL(inContainer: container).standardizedFileURL.path
+            == caches.appendingPathComponent("top-shelf-artwork", isDirectory: true).standardizedFileURL.path,
+          "managed artwork sits beside the snapshot, where the reader looks for it")
+
+    // What an earlier build could have left at the container root, plus a file that is not ours.
+    let earlierFile = container.appendingPathComponent("top-shelf.json", isDirectory: false)
+    let earlierArtwork = container.appendingPathComponent("top-shelf-artwork", isDirectory: true)
+    let bystander = container.appendingPathComponent("another-app.plist", isDirectory: false)
+    try Data("{}".utf8).write(to: earlierFile)
+    try FileManager.default.createDirectory(at: earlierArtwork, withIntermediateDirectories: false)
+    try Data([1]).write(to: earlierArtwork.appendingPathComponent("poster.jpg"))
+    try Data([2]).write(to: bystander)
+
+    let first = [TopShelfSnapshot.Item(id: "tmdb:1", type: "movie", title: "First", poster: nil, progress: 0.25)]
+    check(TopShelfSnapshot.writeResult(first, inContainer: container) == .written && exists(snapshotFile),
+          "a publication lands in the cache folder")
+    check(!exists(earlierFile) && !exists(earlierArtwork),
+          "the first publication removes an earlier build's copy from the container root")
+    check(exists(bystander), "nothing else in a container other apps can share is touched")
+    let firstRead = TopShelfSnapshot.readResult(inContainer: container)
+    check(firstRead.status == .ready && firstRead.items == first, "the reader finds the rows in the same cache folder")
+    check(TopShelfSnapshot.writeResult(first, inContainer: container) == .unchanged, "the same rows are not rewritten")
+
+    // A container whose root refuses new files, as the app's own container does on Apple TV hardware.
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: container.path)
+    let second = first + [TopShelfSnapshot.Item(id: "tmdb:2", type: "series", title: "Second", poster: nil, progress: 0.5)]
+    check(TopShelfSnapshot.writeResult(second, inContainer: container) == .written
+            && TopShelfSnapshot.readResult(inContainer: container).items == second,
+          "a container root that refuses new files does not stop a publication")
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: container.path)
+
+    // Managed artwork goes through the same container seam as the snapshot, so the app's writer and the
+    // extension's reader cannot drift to different folders.
+    let managedArtwork = caches.appendingPathComponent("top-shelf-artwork", isDirectory: true)
+    let warmed = TopShelfSnapshot.storeArtwork(Data([0xff, 0xd8, 0xff]), for: traktArtworkSource, inContainer: container)
+    check(warmed.map { $0.standardizedFileURL.path.hasPrefix(managedArtwork.standardizedFileURL.path + "/") && exists($0) } == true,
+          "a warmed poster is stored in the cache folder's managed artwork directory")
+    check(TopShelfSnapshot.storeArtwork(Data(), for: traktArtworkSource, inContainer: container) == nil,
+          "an empty image response stores nothing")
+    if let warmed {
+        let policy = TopShelfSnapshot.PrivatePublicationPolicy.self
+        let rootPoster = container.appendingPathComponent("top-shelf-artwork/poster.jpg", isDirectory: false).absoluteString
+        let artRows = [
+            TopShelfSnapshot.Item(id: "tmdb:3", type: "movie", title: "Warmed", poster: warmed.absoluteString, progress: 0.1),
+            TopShelfSnapshot.Item(id: "tmdb:4", type: "movie", title: "Root", poster: rootPoster, progress: 0.2),
+            TopShelfSnapshot.Item(id: "tmdb:5", type: "series", title: "Pending", poster: nil, progress: 0.3),
+        ]
+        check(TopShelfSnapshot.writeResult(artRows, inContainer: container) == .written
+                && TopShelfSnapshot.readResult(inContainer: container).items.map(\.poster) == [warmed.absoluteString, nil, nil],
+              "the reader accepts a poster the writer stored and refuses one in the earlier root folder")
+
+        // The cache folder is purgeable and the app can outlive a purge. The posters a process remembers are
+        // republished on a progress-only refresh only while their files are still there.
+        let remembered = [artRows[0], artRows[2],
+                          TopShelfSnapshot.Item(id: "tmdb:6", type: "movie", title: "Remote", poster: "https://fixture.invalid/p.jpg", progress: 0)]
+        var probedPosters: [URL] = []
+        check(policy.retainsManagedArtwork(previouslyPublished: remembered) { probedPosters.append($0); return true }
+                && probedPosters.map(\.path) == [warmed.path],
+              "only managed file posters are looked up; pending and remote rows never touch the disk")
+        check(policy.retainsManagedArtwork(previouslyPublished: remembered),
+              "posters that are still on disk are kept across a progress-only refresh")
+        try FileManager.default.removeItem(at: caches)
+        check(!policy.retainsManagedArtwork(previouslyPublished: remembered),
+              "after the cache folder is emptied a remembered poster is not republished, so the caller warms again")
+        check(policy.retainsManagedArtwork(previouslyPublished: [artRows[2]]),
+              "rows still waiting for artwork do not restart the warm pass")
+        check(TopShelfSnapshot.readResult(inContainer: container).status == .unavailableFile,
+              "an emptied cache folder reads as no content")
+        check(TopShelfSnapshot.writeResult(second, inContainer: container) == .written
+                && TopShelfSnapshot.readResult(inContainer: container).items == second,
+              "the next publication recreates the cache folder")
+        let rewarmed = TopShelfSnapshot.storeArtwork(Data([0xff, 0xd8, 0xff]), for: traktArtworkSource, inContainer: container)
+        check(rewarmed == warmed && exists(warmed), "the next warm pass stores the poster at the same managed path")
+        TopShelfSnapshot.clearArtworkCache(inContainer: container)
+        check(!exists(managedArtwork) && exists(snapshotFile) && exists(bystander),
+              "clearing artwork removes the managed directory and nothing else")
+    }
+
+    try FileManager.default.createDirectory(at: bare, withIntermediateDirectories: false)
+    check(TopShelfSnapshot.writeResult(first, inContainer: bare) == .written
+            && exists(TopShelfSnapshot.snapshotFileURL(inContainer: bare)),
+          "a container without a cache folder yet gets one")
+    check(TopShelfSnapshot.readResult(inContainer: base.appendingPathComponent("vortx-top-shelf-absent-\(UUID().uuidString)", isDirectory: true)).status
+            == .unavailableFile,
+          "a container with no publication reads as no content")
+
+    // Rows an earlier build left at the root must go on the next publication whatever its outcome. After a
+    // downgrade and a second update the cache folder already holds the empty shelf, so the clear changes nothing.
+    func leaveEarlierCopy(in container: URL) throws -> (file: URL, artwork: URL) {
+        let file = container.appendingPathComponent("top-shelf.json", isDirectory: false)
+        let artwork = container.appendingPathComponent("top-shelf-artwork", isDirectory: true)
+        guard TopShelfSnapshot.writeResult(first, to: file) == .written else { throw CocoaError(.fileWriteUnknown) }
+        try FileManager.default.createDirectory(at: artwork, withIntermediateDirectories: false)
+        try Data([1]).write(to: artwork.appendingPathComponent("poster.jpg"))
+        return (file, artwork)
+    }
+    try FileManager.default.createDirectory(at: returning, withIntermediateDirectories: false)
+    let rootOnly = try leaveEarlierCopy(in: returning)
+    check(TopShelfSnapshot.readResult(inContainer: returning).status == .unavailableFile,
+          "the reader never falls back to an earlier build's root copy, so the update costs one launch")
+    check(TopShelfSnapshot.writeResult([], inContainer: returning) == .written && !exists(rootOnly.file),
+          "this build's first clear removes the earlier rows")
+    let returned = try leaveEarlierCopy(in: returning)
+    check(TopShelfSnapshot.read(from: returned.file) == first, "an earlier build installed again publishes at the root")
+    check(TopShelfSnapshot.writeResult([], inContainer: returning) == .unchanged,
+          "the empty shelf this build already published is not rewritten")
+    check(!exists(returned.file) && !exists(returned.artwork),
+          "an unchanged clear still removes the rows and artwork an earlier build left at the root")
+
+    try FileManager.default.createDirectory(at: blocked.appendingPathComponent("Library", isDirectory: true),
+                                            withIntermediateDirectories: true)
+    try Data([0]).write(to: blocked.appendingPathComponent("Library/Caches", isDirectory: false))
+    let stranded = try leaveEarlierCopy(in: blocked)
+    check(TopShelfSnapshot.writeResult([], inContainer: blocked) == .writeFailed,
+          "a cache folder that cannot be created reports the failed clear")
+    check(!exists(stranded.file) && !exists(stranded.artwork),
+          "a clear that fails in the cache folder still removes the earlier rows from the root")
+
+    try FileManager.default.createDirectory(at: sealed, withIntermediateDirectories: false)
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: sealed.path)
+    if getuid() != 0 {
+        check(TopShelfSnapshot.writeResult(first, inContainer: sealed) == .writeFailed,
+              "a container that cannot be written at all reports the failure instead of trapping")
+    }
+} catch {
+    check(false, "prepare the disposable group container fixtures")
+}
 
 section("the provider's signed executable is read within Mach-O and SuperBlob bounds")
 
@@ -696,6 +921,47 @@ do {
     } else {
         check(false, "open the signed-route fixture bundles")
     }
+
+    func signedBundles(_ name: String, groups: [String]) throws -> (host: Bundle, provider: Bundle)? {
+        let groupsXML = try PropertyListSerialization.data(fromPropertyList: [
+            "com.apple.security.application-groups": groups
+        ], format: .xml, options: 0)
+        let executable = try signedFixture([(UInt32(5), entitlement(0xfade7171, groupsXML)), der])
+        let signedHost = fixtureRoot.appendingPathComponent("\(name)/VortX.app", isDirectory: true)
+        let signedProvider = signedHost.appendingPathComponent("Contents/PlugIns/VortXTopShelf.appex", isDirectory: true)
+        let executables = signedProvider.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: executables, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: executable, to: executables.appendingPathComponent("Provider"))
+        try hostInfo.write(to: signedHost.appendingPathComponent("Contents/Info.plist"))
+        try providerInfo.write(to: signedProvider.appendingPathComponent("Contents/Info.plist"))
+        guard let hostBundle = Bundle(url: signedHost), let providerBundle = Bundle(url: signedProvider) else { return nil }
+        return (hostBundle, providerBundle)
+    }
+    if let (hostBundle, providerBundle) = try signedBundles("Pool", groups: signerPoolDeviceOrder) {
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: hostBundle) { signerPool.contains($0) } == signerPool[0],
+              "an app whose extension was signed with a pool of five publishes to the pool's first group")
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: providerBundle) { signerPool.contains($0) } == signerPool[0],
+              "the extension signed with that pool reads from the same first group")
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: hostBundle) { $0 != signerPool[0] } == nil,
+              "an app that was not granted the extension's first pool group publishes nowhere")
+        // The count each process logs comes from the same resolution, so it is checked through the bundle too.
+        check(TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: hostBundle) { _ in true } == 5
+                && TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: providerBundle) { _ in true } == 5,
+              "the app and the extension both report the five groups the extension was signed with")
+        check(TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: hostBundle) { _ in false } == 5,
+              "a denied pick still reports how many groups were offered")
+    } else {
+        check(false, "open the pool fixture bundles")
+    }
+    if let (hostBundle, providerBundle) = try signedBundles("Ten", groups: (1...10).reversed().map { poolPrefix + "\($0)" }) {
+        check(TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: hostBundle) { _ in true } == 9
+                && TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: providerBundle) { _ in true } == 9,
+              "ten signed groups are reported as nine, the cap on the diagnostic count")
+        check(TopShelfSnapshot.resolveAppGroupID(bundle: hostBundle) { _ in true } == signerPool[0],
+              "the cap is on the report only: all ten groups still take part in the choice")
+    } else {
+        check(false, "open the ten-group fixture bundles")
+    }
 } catch {
     check(false, "write and read the disposable Mach-O signature fixtures")
 }
@@ -733,6 +999,10 @@ do {
               "a host that lacks the selected grant cannot publish in another container")
         check(TopShelfSnapshot.resolveAppGroupID(bundle: otherBundle) { _ in true } == nil,
               "a differently named extension does not supply a group")
+        check(TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: hostBundle) { _ in true } == 1,
+              "the reported count is the extension's one group, not the host's two")
+        check(TopShelfSnapshot.resolveAppGroupCandidateCount(bundle: otherBundle) { _ in true } == 0,
+              "a differently named extension reports no candidate")
         let lite = fixture.appendingPathComponent("VortXLite.app", isDirectory: true)
         try writeBundle(lite, id: "test.vortx.lite", groups: [canonicalGroup], provider: false)
         check(Bundle(url: lite).map { TopShelfSnapshot.resolveAppGroupID(bundle: $0) { _ in true } == nil } == true,
