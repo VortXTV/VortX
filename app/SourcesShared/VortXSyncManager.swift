@@ -1447,11 +1447,14 @@ final class VortXSyncManager: ObservableObject {
                   removals?["byProfile"] == nil || (removals?["byProfile"] as? [String: Any])?.isEmpty == true else { return nil }
 
             let website = original["vortx"] as? [String: Any] ?? [:]
+            // The dashboard also writes inert account siblings with no profile claim: a household
+            // key copy and the Stremio import link. Removing the only API key of a new account leaves {}.
             let hasWebsiteChannel = original["addons"] is [Any] || original["apiKeys"] is [String: Any]
                 || original["addonOrder"] is [Any] || original["removedAddons"] is [String: Any]
                 || original["webAddonRemovals"] is [Any] || website["deletedAddons"] is [Any]
                 || website["deletedAddonsTs"] is [String: Any] || progress?["owner"] is [Any]
-                || removals?["owner"] is [Any]
+                || removals?["owner"] is [Any] || original["household"] is [String: Any]
+                || original["stremio"] is [String: Any] || exact.fields.isEmpty
             guard hasWebsiteChannel, revision >= 0 else { return nil }
             // Bind the sealed local witness to this exact authenticated cloud revision and
             // original bytes. Even a crash between remote acceptance and local ACK cannot
