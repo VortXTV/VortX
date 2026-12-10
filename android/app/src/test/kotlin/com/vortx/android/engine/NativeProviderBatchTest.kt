@@ -43,7 +43,7 @@ class NativeProviderBatchTest {
             if (index == 2) error("Malformed provider")
             page(leg)
         }, onUpdate = { updates.send(it) }) }
-        repeat(4) { assertTrue(withTimeout(2000) { entered.receive() } < 4) }
+        repeat(8) { assertTrue(withTimeout(2000) { entered.receive() } < 8) }
         assertNull(entered.tryReceive().getOrNull())
         gates[3].complete(Unit)
         val first = withTimeout(2000) { updates.receive() }
@@ -66,17 +66,17 @@ class NativeProviderBatchTest {
             val slowEntered = Channel<Unit>(Channel.UNLIMITED)
             val batch = async(Dispatchers.Default) { collectNativeProviderBatch(legs(22), load = { leg ->
                 admitted += leg.addon.id
-                if (leg.addon.id in setOf("p0", "p1", "p2", "p3")) { slowEntered.send(Unit); release.await() }
+                if (leg.addon.id in (0..7).map { "p$it" }) { slowEntered.send(Unit); release.await() }
                 page(leg)
             }) {} }
-            repeat(4) { withTimeout(2000) { slowEntered.receive() } }
-            assertEquals(listOf("p0", "p1", "p2", "p3"), admitted.toList())
+            repeat(8) { withTimeout(2000) { slowEntered.receive() } }
+            assertEquals((0..7).map { "p$it" }, admitted.toList())
             release.complete(Unit); batch.await()
             assertEquals(22, admitted.size)
         }
     }
 
-    @Test fun `metadata two and streams four are independent admission queues`() = runBlocking {
+    @Test fun `metadata two and streams eight are independent admission queues`() = runBlocking {
         val currentMeta = AtomicInteger(); val currentStream = AtomicInteger()
         val peakMeta = AtomicInteger(); val peakStream = AtomicInteger()
         val release = CompletableDeferred<Unit>(); val entered = Channel<Unit>(Channel.UNLIMITED)
@@ -89,9 +89,9 @@ class NativeProviderBatchTest {
             try { entered.send(Unit); release.await(); page(leg, if (isMeta) "{\"meta\":null}" else "{\"streams\":[]}") }
             finally { active.decrementAndGet() }
         }) {} }
-        repeat(6) { withTimeout(2000) { entered.receive() } }; assertNull(entered.tryReceive().getOrNull())
-        assertEquals(2, currentMeta.get()); assertEquals(4, currentStream.get())
-        release.complete(Unit); job.join(); assertEquals(2, peakMeta.get()); assertEquals(4, peakStream.get())
+        repeat(10) { withTimeout(2000) { entered.receive() } }; assertNull(entered.tryReceive().getOrNull())
+        assertEquals(2, currentMeta.get()); assertEquals(8, currentStream.get())
+        release.complete(Unit); job.join(); assertEquals(2, peakMeta.get()); assertEquals(8, peakStream.get())
     }
 
     @Test fun `each provider keeps eight MiB body and each resource keeps thirty two MiB aggregate`() {
@@ -109,8 +109,8 @@ class NativeProviderBatchTest {
         val job = launch { collectNativeProviderBatch(legs(22, true) + legs(22), load = { leg ->
             try { entered.send(Unit); awaitCancellation() } finally { stopped.incrementAndGet() }
         }) { published = true } }
-        repeat(6) { withTimeout(2000) { entered.receive() } }; job.cancelAndJoin()
-        assertEquals(6, stopped.get()); assertFalse(published)
+        repeat(10) { withTimeout(2000) { entered.receive() } }; job.cancelAndJoin()
+        assertEquals(10, stopped.get()); assertFalse(published)
     }
 
     @Test fun `native series progress requires exact video target and never title fallback`() {
@@ -123,13 +123,13 @@ class NativeProviderBatchTest {
         assertTrue(nativePlaybackIdentityCanRecord(context.copy(type = "movie", videoId = context.contentId, season = null, episode = null)))
     }
 
-    @Test fun `fifth dispatched native request gets fresh full stream budget and single addon body allowance`() = runBlocking {
-        val transport = Transport(slow = setOf("p0", "p1", "p2", "p3"), enteredCount = 4)
+    @Test fun `ninth dispatched native request gets fresh full stream budget and single addon body allowance`() = runBlocking {
+        val transport = Transport(slow = (0..7).map { "p$it" }.toSet(), enteredCount = 8)
         open(transport).use { session ->
             val pending = async(Dispatchers.Default) { session.loadProviders("streams", session.read().owner, legs(22)) { _, _ -> } }
-            assertTrue(transport.entered.await(3, TimeUnit.SECONDS)); assertEquals(4, transport.calls.get())
+            assertTrue(transport.entered.await(3, TimeUnit.SECONDS)); assertEquals(8, transport.calls.get())
             transport.virtualClock.set(39_000); transport.release.countDown(); pending.await()
-            assertEquals(22, transport.calls.get()); assertTrue(transport.dispatched.any { it.first == "p4" && it.second == 39_000 })
+            assertEquals(22, transport.calls.get()); assertTrue(transport.dispatched.any { it.first == "p8" && it.second == 39_000 })
             assertTrue(transport.wires.all { it.getLong("budgetMs") == 40_000L && it.getLong("maxResponseBytes") == 8_388_608L && it.getJSONArray("addons").length() == 1 })
         }
     }
