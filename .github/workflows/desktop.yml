@@ -12,11 +12,10 @@ on:
     paths:
       - "desktop/**"
       - ".github/workflows/desktop.yml"
-  pull_request:
-    branches: [main, beta]
-    paths:
-      - "desktop/**"
-      - ".github/workflows/desktop.yml"
+  # No pull_request trigger: the build job runs in the engine-ci environment, whose branch policy
+  # rejects every pull request ref, so it could only add three failing checks to each pull request
+  # that touches these paths. Desktop changes are built after merge, or by a dispatch on a branch
+  # the environment admits.
   workflow_dispatch:
 
 permissions:

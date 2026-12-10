@@ -133,6 +133,14 @@ function assertEngineCacheScope(workflows = current, properties = gradleProperti
   // The push-to-main trigger only existed to seed these caches in the default-branch scope.
   assert.deepEqual(triggers(workflows['release-tvos.yml']).sort(), ['release', 'workflow_dispatch'],
     'release-tvos.yml must not run on branch pushes, pull requests or schedules');
+  // Every engine job runs in the engine-ci environment, whose branch policy admits release branches
+  // and tags only. A pull request ref is always rejected there, so a pull request trigger can only
+  // add checks that fail on every pull request matching its paths.
+  for (const name of ENGINE_WORKFLOWS) {
+    const names = triggers(workflows[name]);
+    assert(!names.includes('pull_request') && !names.includes('pull_request_target'),
+      `${name}: engine workflows must not run on pull requests`);
+  }
   // setup-gradle saves the Gradle user home from main. That is public dependency state only while the
   // Gradle build cache, which would hold engine-built task outputs, stays disabled.
   for (const name of ANDROID_WORKFLOWS) {
@@ -200,6 +208,7 @@ test('the cache scope contract rejects every way back to a PR-readable engine ca
       '      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: x\n          key: y\n      - uses: Swatinem/rust-cache@')],
   ];
   for (const name of ['android.yml', 'android-release.yml', 'desktop.yml']) {
+    mutations.push([`${name} pull request trigger`, mutate(name, /^on:\n/m, 'on:\n  pull_request:\n')]);
     mutations.push([`${name} rust-cache saves everywhere`, mutate(name, `save-if: \${{ ${TAG_ONLY} }}`, 'save-if: true')]);
     mutations.push([`${name} rust-cache default save`, mutate(name, `\n          save-if: \${{ ${TAG_ONLY} }}`, '')]);
   }
