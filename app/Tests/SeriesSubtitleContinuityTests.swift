@@ -213,6 +213,35 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         check("no track in the language gives nothing to turn on",
               SeriesSubtitleContinuity.toggleOnTrack(forcedFirst, language: "de", rejectTerms: [], heldHiddenID: 3) == nil)
 
+        // 12. The memory is per profile, read through the ACTIVE profile. A player that outlives its profile or
+        // account (a switch while it is still mounted, or after it closed) must neither write its pick into the
+        // new profile's store nor read that profile's choice, so every player access goes through one fenced key.
+        for (file, exited) in [("app/Sources/PlayerScreen.swift", "playbackExited"),
+                               ("app/SourcesTV/TVPlayerView.swift", "leftPlayback")] {
+            let name = (file as NSString).lastPathComponent
+            guard let source = try? String(contentsOfFile: file, encoding: .utf8) else {
+                check("\(name) is readable from the repository root", false)
+                continue
+            }
+            let lines = source.components(separatedBy: "\n")
+            let fenced = [
+                "    private var seriesSubtitleMemoryKey: String? {",
+                "        guard !\(exited), playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }",
+                "        return seriesStickyKey",
+                "    }",
+            ].joined(separator: "\n")
+            check("\(name) fences the subtitle memory key to the playback that owns the profile",
+                  source.contains(fenced))
+            let memoryUses = lines.filter { $0.contains("SeriesSubtitleMemory.") }
+            check("\(name) never reaches the subtitle memory through the unfenced series key",
+                  !memoryUses.isEmpty && memoryUses.allSatisfy { line in
+                      !line.contains("seriesStickyKey")
+                          && (line.contains("seriesSubtitleMemoryKey") || line.contains("seriesKey: series"))
+                  })
+            check("\(name) remembers an embedded pick or Off only under the fenced key",
+                  source.contains("guard let series = seriesSubtitleMemoryKey else { return }"))
+        }
+
         print("\(checks) checks, \(failures) failures")
         exit(failures == 0 ? 0 : 1)
     }

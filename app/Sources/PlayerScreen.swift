@@ -10964,14 +10964,22 @@ struct PlayerScreen: View {
     private func selectPrimaryPooledSubtitle(_ sub: SubtitlePoolClient.PooledSubtitle) {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
-        SeriesSubtitleMemory.recordOn(seriesKey: seriesStickyKey ?? "", language: sub.lang, kind: .community, forced: false)
+        SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .community, forced: false)
         selectPooledSubtitle(sub)
+    }
+
+    /// The series key for the per-profile subtitle memory, nil once this playback no longer owns the active
+    /// profile: the store is read through the ACTIVE profile, so a player that outlived a profile or account
+    /// switch would otherwise record its pick for, or follow the choice of, another profile.
+    private var seriesSubtitleMemoryKey: String? {
+        guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return seriesStickyKey
     }
 
     /// The viewer's explicit primary subtitle pick for this show, so the next episode follows it. Series only,
     /// like the source memory; automatic selections never reach this.
     private func rememberSeriesSubtitle(off: Bool, track: MPVTrack?, kind: SeriesSubtitleChoice.Kind) {
-        guard let series = seriesStickyKey else { return }
+        guard let series = seriesSubtitleMemoryKey else { return }
         if off {
             SeriesSubtitleMemory.recordOff(seriesKey: series)
         } else {
@@ -10984,7 +10992,7 @@ struct PlayerScreen: View {
     private func subtitleLoadDecision(_ preferences: TrackPreferences) -> SubtitleLoadDecision {
         SeriesSubtitleContinuity.decide(
             audio: audioTracks, subtitles: subtitleTracks, preferences: preferences,
-            memory: seriesStickyKey.flatMap { SeriesSubtitleMemory.choice(for: $0) },
+            memory: seriesSubtitleMemoryKey.flatMap { SeriesSubtitleMemory.choice(for: $0) },
             preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
     }
 
@@ -11332,7 +11340,7 @@ struct PlayerScreen: View {
             autoAddonSubTried = true
         } else {
             userPickedSubtitle = true
-            SeriesSubtitleMemory.recordOn(seriesKey: seriesStickyKey ?? "", language: sub.lang, kind: .addon, forced: false)
+            SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
         }
         let video = curMeta?.videoId
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url,
@@ -11428,7 +11436,7 @@ struct PlayerScreen: View {
         }
         let video = curMeta?.videoId
         userPickedSubtitle = true
-        SeriesSubtitleMemory.recordOn(seriesKey: seriesStickyKey ?? "", language: sub.lang, kind: .addon, forced: false)
+        SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url)
         subtitlePresentationEpoch = presentation.id
         subtitleAlignmentPresentation = presentation
