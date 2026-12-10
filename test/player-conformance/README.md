@@ -84,7 +84,8 @@ cd test/player-conformance
 
 `live-auto` is the whole thing end to end: it generates a fixture MKV with `ffmpeg`,
 serves it range-capably from the Mac's LAN address, starts playback headlessly through
-the DEBUG playback hook (`VORTX_DEBUG_PLAY_URL`, see below), waits for the real
+a DEBUG playback hook (`VORTX_DEBUG_PLAY_URL`; this public tree does not include one, see
+below), waits for the real
 `readyToPlay -> play()` line, snapshots the exact product-only trace, advances the HLS
 read head with an explicitly labeled test reader, runs the battery, and tears the
 session down. Add
@@ -118,10 +119,11 @@ also run directly: `/tmp/dd-harness/bin/player-conformance {selftest|trace <log>
 
 ## What each point needs
 
-`live-auto` additionally requires the product-side DEBUG headless playback hook
-(`app/SourcesTV/DebugPlaybackHook.swift`, `VORTX_DEBUG_PLAY_URL`). On a line that does not
-carry it, preflight exits `3` and says so directly instead of sending you off to rebuild.
-`selftest`, `mutants`, `trace` and the manual `live` channel do not need it.
+`live-auto` additionally requires a product-side DEBUG headless playback hook that reads
+`VORTX_DEBUG_PLAY_URL`. **This repository does not currently include that hook**: nothing under
+`app/` reads the variable, so `live-auto` preflight exits `3` (INFRA) and says so directly instead
+of sending you off to rebuild. Use the manual `live` channel instead. `selftest`, `mutants`,
+`trace` and `live` do not need the hook.
 
 | # | Point | Channel |
 |---|-------|---------|
@@ -137,11 +139,11 @@ Run the gate to get current results; nothing in this file records a verdict.
 
 ## What still needs a human, and what no longer does
 
-- **A fresh live plain-remux session no longer needs a human.** The Debug build
-  carries a headless playback hook (`VORTX_DEBUG_PLAY_URL`), so `live-auto` mints
-  a real session under `xcrun simctl` alone. Point 2 and the point-4 active probe
-  are therefore fully automatable now: `live-auto` generates its own fixture,
-  serves it, plays it, and decides both from the live server.
+- **A fresh live plain-remux session still needs a human in this tree.** With a
+  Debug build that carries a headless playback hook reading `VORTX_DEBUG_PLAY_URL`,
+  `live-auto` mints a real session under `xcrun simctl` alone and decides point 2 and
+  the point-4 active probe from the live server. This repository does not include
+  that hook, so start playback by hand and run `live` instead.
 - **Point 5 is still only half measurable, and not because of the simulator.**
   There is no on-disk spool in the current tree - the store is the in-memory
   `VortXRemuxBuffer` - so there is no directory to size. Point 5 becomes measurable
@@ -149,7 +151,8 @@ Run the gate to get current results; nothing in this file records a verdict.
   `--spool <dir>` and `live-auto` measures it both mid-session and again after
   teardown for the reclaimed-to-zero half. Until then the point reports
   INDETERMINATE and the runner says so; it is never faked or inferred.
-- **Point 7's positive path no longer needs a human or a special fixture.**
+- **Point 7's positive path does not need a special fixture.** Like every `live-auto`
+  mode it needs the playback hook described above.
   `live-auto --starve` paces the existing fixture below the rate at which the
   contract's cohort floor can fill, which drives the timeout path deterministically.
   See the `--starve` section below. The counted event does not exist in the current
