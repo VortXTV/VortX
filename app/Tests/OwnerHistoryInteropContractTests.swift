@@ -44,13 +44,29 @@ enum OwnerHistoryInteropContractTests {
                                  until: "    /// Shared account-owner epoch.")
         let checkpointPull = body(sync, after: "private func pullNativeCheckpointCloudSource(",
                                   until: "    private func hasPendingReceivedProviderApply(")
+        // One captured read, promoted by the website roster publication under the same capture and
+        // authority, then admitted. The steps are pinned in order, not just by presence.
+        func orderedInCheckpointPull(_ steps: [String]) -> Bool {
+            var cursor = checkpointPull.startIndex
+            for step in steps {
+                guard let found = checkpointPull.range(of: step, range: cursor..<checkpointPull.endIndex) else { return false }
+                cursor = found.upperBound
+            }
+            return true
+        }
+        let checkpointPullSteps: [String] = [
+            "guard let authority, authority.capture == capture, authority.isCurrent else",
+            "let original = await pullDocVersionedResult(credentialCapture: capture)",
+            "let pulled = await promoteUnpublishedWebsiteRoster(original, capture: capture, authority: authority)",
+            "guard isCurrent(capture), account?.id == originalAccount, dataKey == originalKey,",
+            "requireReceivedProviderCloudSource(pulled, authority: authority)",
+        ]
+        let checkpointPullIsOrdered: Bool = orderedInCheckpointPull(checkpointPullSteps)
+        let checkpointPullReadsOnce: Bool = checkpointPull.components(separatedBy: "pullDocVersionedResult(").count == 2
         check(nativeRestore.contains("guard isSignedIn, isCurrent(capture), case .account = capture.scope else") &&
               nativeRestore.contains("pullNativeCheckpointCloudSource(capture: capture, authority: cloudRead)") &&
               nativeRestore.contains("guard let cloudAuthority = candidate.authority else") &&
-              checkpointPull.contains("guard let authority, authority.capture == capture, authority.isCurrent else") &&
-              checkpointPull.contains("let pulled = await pullDocVersionedResult(credentialCapture: capture)") &&
-              checkpointPull.contains("guard isCurrent(capture), account?.id == originalAccount, dataKey == originalKey,") &&
-              checkpointPull.contains("requireReceivedProviderCloudSource(pulled, authority: authority)") &&
+              checkpointPullIsOrdered && checkpointPullReadsOnce &&
               nativeRestore.contains("ProfileStore.shared.activeID == selectedProfile") &&
               nativeRestore.contains("authenticatedCheckpoint(scope: scope)"),
               "remote history restoration requires the captured authenticated native account, profile and checkpoint")
