@@ -84,7 +84,6 @@ val mpvLinkAar = configurations.create("mpvLinkAar") {
     // extraction task's execution time.
     isCanBeConsumed = false
     isCanBeResolved = true
-    isVisible = false
     description = "Resolves the same root-selected AAR consumed by the Full app."
 }
 
