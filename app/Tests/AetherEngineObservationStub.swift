@@ -86,6 +86,8 @@ public final class AetherPlayerView: NSView {}
     public var activeVideoDecoder: String?, activeAudioDecoder: String?
     public var audioDelivery = AudioDelivery.pcm
     public var videoRoute = "synthetic"
+    /// 7.81.0: on by default; on iOS it also picks the native AVPlayer's background policy (AE#1080).
+    public var backgroundPlaybackEnabled = true
     private let seekSubject = PassthroughSubject<SeekEvent,Never>()
     public var seekEvents: AnyPublisher<SeekEvent,Never> { seekSubject.eraseToAnyPublisher() }
     public func send(_ event: SeekEvent) { seekSubject.send(event) }
