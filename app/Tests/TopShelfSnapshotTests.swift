@@ -1964,6 +1964,265 @@ do {
     check(false, "disposable wide prune fixture failed: \(error)")
 }
 
+// MARK: Presentation
+
+section("a spotlight has at most ten slots: in-progress titles first, then recommended titles")
+
+// In-progress titles are numbered from 1 and recommended titles from 101; the number is also the title, so a
+// failed row of a table reads as a list of numbers. A title whose number is in `bare` has no wide art.
+func slotItem(_ number: Int, type: String = "movie", wide: Bool = true, progress: Double = 0) -> TopShelfSnapshot.Item {
+    TopShelfSnapshot.Item(id: "tt\(9_000_000 + number)", type: type, title: String(number),
+                          poster: "https://fixture.invalid/poster/\(number).jpg", progress: progress,
+                          wide: wide ? "file:///fixture/top-shelf-wide/\(number).jpg" : nil)
+}
+func watching(_ count: Int, bare: Set<Int> = []) -> [TopShelfSnapshot.Item] {
+    (0..<count).map { slotItem(1 + $0, wide: !bare.contains(1 + $0), progress: 0.5) }
+}
+func picks(_ count: Int, bare: Set<Int> = []) -> [TopShelfSnapshot.Item] {
+    (0..<count).map { slotItem(101 + $0, type: $0.isMultiple(of: 2) ? "movie" : "series", wide: !bare.contains(101 + $0)) }
+}
+func entries(_ continueWatching: [TopShelfSnapshot.Item], _ recommended: [TopShelfSnapshot.Item]) -> [TopShelfSnapshot.SpotlightEntry] {
+    continueWatching.map { TopShelfSnapshot.SpotlightEntry(item: $0, kind: .continueWatching) }
+        + recommended.map { TopShelfSnapshot.SpotlightEntry(item: $0, kind: .recommended) }
+}
+
+check(TopShelfSnapshot.maxSpotlightItems == 10 && TopShelfSnapshot.minSpotlightItems == 3,
+      "a spotlight holds at most ten items and is shown with at least three")
+check(TopShelfSnapshot.SpotlightKind.continueWatching.rawValue == "continueWatching"
+        && TopShelfSnapshot.SpotlightKind.recommended.rawValue == "recommended",
+      "the two kinds of spotlight item have stable names")
+// In-progress titles, recommended titles, then the slots each part is expected to take.
+let slotTable: [(Int, Int, Int, Int)] = [
+    (0, 0, 0, 0), (4, 6, 4, 6), (8, 8, 4, 6), (8, 6, 4, 6), (3, 2, 3, 2), (8, 0, 8, 0), (8, 3, 7, 3), (8, 5, 5, 5),
+    (7, 4, 6, 4), (5, 3, 5, 3), (2, 8, 2, 6), (0, 8, 0, 6), (0, 4, 0, 4), (1, 1, 1, 1), (12, 12, 4, 6), (12, 0, 8, 0),
+]
+for (inProgress, recommended, expectedInProgress, expectedRecommended) in slotTable {
+    let order = TopShelfSnapshot.spotlightOrder(continueWatching: watching(inProgress), recommended: picks(recommended))
+    let expected = entries(Array(watching(inProgress).prefix(expectedInProgress)), Array(picks(recommended).prefix(expectedRecommended)))
+    check(order == expected,
+          "\(inProgress) in progress and \(recommended) recommended take \(expectedInProgress) and \(expectedRecommended) slots"
+            + (order == expected ? "" : " (got \(order.filter { $0.kind == .continueWatching }.count) and \(order.filter { $0.kind == .recommended }.count))"))
+}
+var slotBoundsHold = true
+for inProgress in 0...12 {
+    for recommended in 0...12 {
+        let order = TopShelfSnapshot.spotlightOrder(continueWatching: watching(inProgress), recommended: picks(recommended))
+        let first = order.filter { $0.kind == .continueWatching }.count
+        let second = order.count - first
+        let partsInOrder = order.prefix(first).allSatisfy { $0.kind == .continueWatching }
+        // In-progress titles pass four slots only when every recommended title already has one.
+        let extraOnlyWhenShort = first <= 4 || second == recommended
+        if order.count > 10 || first > 8 || second > 6 || !partsInOrder || !extraOnlyWhenShort { slotBoundsHold = false }
+    }
+}
+check(slotBoundsHold,
+      "no sizes of the two parts give more than ten slots, more than eight in-progress slots or more than six recommended slots")
+check(TopShelfSnapshot.spotlightOrder(continueWatching: watching(2, bare: [1, 2]), recommended: picks(2, bare: [101])).count == 4,
+      "the slot list does not depend on wide art, so the app can name the slots it still has to store an image for")
+let repeatedWatching = [watching(2)[0], watching(2)[1], watching(2)[0].replacingProgress(0.9)]
+let repeatedPicks = [slotItem(2), slotItem(1, type: "series"), picks(2)[0], picks(2)[0].replacingWide(nil), picks(2)[1]]
+let uniqueOrder = TopShelfSnapshot.spotlightOrder(continueWatching: repeatedWatching, recommended: repeatedPicks)
+check(uniqueOrder == entries(watching(2), [slotItem(1, type: "series")] + picks(2)),
+      "a title is given one slot: the first row with its type and id, and an in-progress row before a recommended one")
+check(Set(uniqueOrder.map(\.item.shelfIdentifier)).count == uniqueOrder.count && uniqueOrder.count == 5,
+      "identifiers in a slot list are unique, and the same id under another type is another title")
+
+section("presentation is the one decision between nothing, rows and a spotlight")
+
+func shape(_ presentation: TopShelfSnapshot.Presentation) -> String {
+    func titles(_ items: [TopShelfSnapshot.Item]) -> String { items.map(\.title).joined(separator: " ") }
+    switch presentation {
+    case .none:
+        return "none"
+    case let .rows(continueWatching, recommended, _):
+        return "rows [\(titles(continueWatching))] [\(titles(recommended))]"
+    case let .spotlight(shown):
+        return "spotlight " + shown.map { "\($0.kind == .continueWatching ? "c" : "r"):\($0.item.title)" }.joined(separator: " ")
+    }
+}
+func rowsOf(_ inProgress: [Int], _ recommended: [Int]) -> String {
+    "rows [\(inProgress.map(String.init).joined(separator: " "))] [\(recommended.map(String.init).joined(separator: " "))]"
+}
+func spotlightOf(_ inProgress: [Int], _ recommended: [Int]) -> String {
+    "spotlight " + (inProgress.map { "c:\($0)" } + recommended.map { "r:\($0)" }).joined(separator: " ")
+}
+func shelf(_ layout: TopShelfSnapshot.Layout, _ continueWatching: [TopShelfSnapshot.Item], _ recommended: [TopShelfSnapshot.Item],
+           labels: TopShelfSnapshot.Labels? = nil) -> TopShelfSnapshot.ReadResult {
+    .init(status: .ready, items: continueWatching, recommended: recommended, layout: layout, labels: labels)
+}
+let presentationTable: [(String, TopShelfSnapshot.ReadResult, String)] = [
+    ("rows requested gives rows, even when every title has wide art",
+     shelf(.rows, watching(4), picks(6)), rowsOf(Array(1...4), Array(101...106))),
+    ("a spotlight with two wide items gives rows",
+     shelf(.spotlight, watching(1), picks(1)), rowsOf([1], [101])),
+    ("a spotlight whose recommended titles leave only two with wide art gives rows",
+     shelf(.spotlight, [], picks(5, bare: [102, 104, 105])), rowsOf([], Array(101...105))),
+    ("a Continue Watching slot without wide art gives rows",
+     shelf(.spotlight, watching(4, bare: [2]), picks(6)), rowsOf(Array(1...4), Array(101...106))),
+    ("one in-progress title without wide art gives rows however many recommended titles have it",
+     shelf(.spotlight, watching(1, bare: [1]), picks(8)), rowsOf([1], Array(101...108))),
+    ("ten wide items split four and six",
+     shelf(.spotlight, watching(4), picks(6)), spotlightOf(Array(1...4), Array(101...106))),
+    ("eight in progress and eight recommended still split four and six",
+     shelf(.spotlight, watching(8), picks(8)), spotlightOf(Array(1...4), Array(101...106))),
+    ("three in progress and two recommended gives five",
+     shelf(.spotlight, watching(3), picks(2)), spotlightOf(Array(1...3), [101, 102])),
+    ("eight in progress and no recommended gives eight",
+     shelf(.spotlight, watching(8), []), spotlightOf(Array(1...8), [])),
+    ("in-progress titles take more slots when recommendations are short",
+     shelf(.spotlight, watching(8), picks(3)), spotlightOf(Array(1...7), Array(101...103))),
+    ("a recommended item without wide art is skipped",
+     shelf(.spotlight, watching(4), picks(6, bare: [103])), spotlightOf(Array(1...4), [101, 102, 104, 105, 106])),
+    ("the slot of a skipped recommended title is not handed to a title outside the slots",
+     shelf(.spotlight, watching(4), picks(8, bare: [101])), spotlightOf(Array(1...4), Array(102...106))),
+    ("an in-progress title outside the slots needs no wide art",
+     shelf(.spotlight, watching(8, bare: [5, 6, 7, 8]), picks(8)), spotlightOf(Array(1...4), Array(101...106))),
+    ("in-progress titles alone are a spotlight when no recommended title has wide art",
+     shelf(.spotlight, watching(4), picks(6, bare: Set(101...106))), spotlightOf(Array(1...4), [])),
+    ("no in-progress titles and four wide recommended gives a spotlight of four",
+     shelf(.spotlight, [], picks(4)), spotlightOf([], Array(101...104))),
+    ("exactly three wide slots are a spotlight",
+     shelf(.spotlight, watching(2), picks(1)), spotlightOf([1, 2], [101])),
+    ("rows never carry more than eight titles in a section, whatever the result holds",
+     shelf(.rows, watching(9), picks(9)), rowsOf(Array(1...8), Array(101...108))),
+    ("a title is shown once in a spotlight",
+     shelf(.spotlight, repeatedWatching, repeatedPicks), spotlightOf([1, 2], [1, 101, 102])),
+    ("a title is shown once in rows",
+     shelf(.rows, repeatedWatching, repeatedPicks), rowsOf([1, 2], [1, 101, 102])),
+    ("nothing gives none", shelf(.spotlight, [], []), "none"),
+    ("nothing gives none for the rows layout as well", shelf(.rows, [], []), "none"),
+    ("a result with no readable file gives none", .init(status: .noContainer, items: []), "none"),
+]
+for (name, input, expected) in presentationTable {
+    let got = shape(TopShelfSnapshot.presentation(for: input))
+    check(got == expected, name + (got == expected ? "" : " (got: \(got))"))
+}
+if case let .spotlight(shown) = TopShelfSnapshot.presentation(for: shelf(.spotlight, repeatedWatching, repeatedPicks)) {
+    check(Set(shown.map(\.item.shelfIdentifier)).count == shown.count && shown.count == 5, "identifiers in a spotlight are unique")
+    check(shown.first == TopShelfSnapshot.SpotlightEntry(item: watching(1)[0], kind: .continueWatching),
+          "a repeated title keeps the row that came first, with that row's progress")
+} else {
+    check(false, "identifiers in a spotlight are unique")
+}
+check(TopShelfSnapshot.presentation(for: shelf(.spotlight, watching(4), picks(6))) == .spotlight(entries(watching(4), picks(6))),
+      "a spotlight entry carries the whole row and says which part it came from")
+
+func rowLabels(_ labels: TopShelfSnapshot.Labels?) -> TopShelfSnapshot.Labels? {
+    guard case let .rows(_, _, shown) = TopShelfSnapshot.presentation(for: shelf(.rows, watching(1), picks(1), labels: labels)) else {
+        return nil
+    }
+    return shown
+}
+let english = TopShelfSnapshot.Labels(continueWatching: "Continue Watching", recommended: "Recommended")
+check(rowLabels(nil) == english, "missing labels fall back to the English literals")
+check(rowLabels(.init(continueWatching: "Weiterschauen", recommended: "Empfohlen"))
+        == .init(continueWatching: "Weiterschauen", recommended: "Empfohlen"),
+      "section titles that came with the rows are shown as they are")
+check(rowLabels(.init(continueWatching: "Weiterschauen", recommended: scalars(61)))
+        == .init(continueWatching: "Weiterschauen", recommended: "Recommended")
+        && rowLabels(.init(continueWatching: "", recommended: "Empfohlen")) == .init(continueWatching: "Continue Watching", recommended: "Empfohlen"),
+      "an over-long or empty section title falls back by itself, whoever built the result")
+
+section("what the shelf shows follows the wide images on disk at the moment of the read")
+
+do {
+    let container = try disposableDirectory("presentation")
+    defer { try? FileManager.default.removeItem(at: container) }
+    let wideDirectory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+    try FileManager.default.createDirectory(at: wideDirectory, withIntermediateDirectories: true)
+    let snapshot = TopShelfSnapshot.snapshotFileURL(inContainer: container)
+    let labels = TopShelfSnapshot.Labels(continueWatching: "Weiterschauen", recommended: "Empfohlen")
+    // Store one image for a row and return the row naming it, the way the app publishes a slot.
+    func storingWide(_ item: TopShelfSnapshot.Item) throws -> TopShelfSnapshot.Item {
+        guard let file = TopShelfSnapshot.wideArtworkURL(for: "https://images.fixture.invalid/background/\(item.type)/\(item.id)",
+                                                         in: wideDirectory) else { throw CocoaError(.fileNoSuchFile) }
+        try jpegBytes.write(to: file)
+        return item.replacingWide(file.absoluteString)
+    }
+    func wideFile(_ item: TopShelfSnapshot.Item) throws -> URL {
+        guard let wide = item.wide, let url = URL(string: wide) else { throw CocoaError(.fileNoSuchFile) }
+        return url
+    }
+    func shown() -> TopShelfSnapshot.Presentation {
+        TopShelfSnapshot.presentation(for: TopShelfSnapshot.readResult(inContainer: container))
+    }
+    let continuing = try watching(4).map(storingWide)
+    let suggested = try picks(6).map(storingWide)
+    let bare: (TopShelfSnapshot.Item) -> TopShelfSnapshot.Item = { $0.replacingWide(nil) }
+
+    check(TopShelfSnapshot.writeResult(.init(items: continuing, recommended: suggested, layout: .spotlight, labels: labels),
+                                       inContainer: container) == .written,
+          "publish four in-progress and six recommended titles, each with a stored wide image")
+    let publishedBytes = try Data(contentsOf: snapshot)
+    check(shown() == .spotlight(entries(continuing, suggested)), "with every wide image on disk the shelf is a spotlight of all ten, in order")
+
+    let firstWide = try wideFile(continuing[0])
+    try FileManager.default.removeItem(at: firstWide)
+    check(shown() == .rows(continueWatching: [bare(continuing[0])] + continuing.dropFirst(), recommended: suggested, labels: labels),
+          "with one Continue Watching wide image gone the shelf is rows: an in-progress title is never left out of the shelf")
+    try jpegBytes.write(to: firstWide)
+    check(shown() == .spotlight(entries(continuing, suggested)), "once that image is back the same file is a spotlight again")
+
+    let thirdPick = try wideFile(suggested[2])
+    try FileManager.default.removeItem(at: thirdPick)
+    check(shown() == .spotlight(entries(continuing, Array(suggested[0...1] + suggested[3...5]))),
+          "with one recommended wide image gone the spotlight leaves that title out and keeps the other nine")
+    try jpegBytes.write(to: thirdPick)
+
+    try FileManager.default.removeItem(at: wideDirectory)
+    if case let .rows(first, second, titles) = shown() {
+        check(first == continuing.map(bare) && second == suggested.map(bare) && titles == labels,
+              "with the wide folder gone the shelf is rows of every title, under the published section titles")
+        check((first + second).allSatisfy { $0.poster?.hasPrefix("https://") == true }, "and every row still has its poster")
+    } else {
+        check(false, "with the wide folder gone the shelf is rows with posters")
+    }
+    check(try Data(contentsOf: snapshot) == publishedBytes, "falling back to rows never rewrites the published file")
+
+    try FileManager.default.createDirectory(at: wideDirectory, withIntermediateDirectories: true)
+    for item in continuing + suggested { try jpegBytes.write(to: try wideFile(item)) }
+    check(shown() == .spotlight(entries(continuing, suggested)), "restore every wide image")
+
+    // A file another app wrote into a shared group: nothing in it that the app would not have published is shown.
+    let remoteWide = "https://fixture.invalid/wide/forged.jpg"
+    let pendingWide = wideDirectory.appendingPathComponent("forged.part", isDirectory: false)
+    try jpegBytes.write(to: pendingWide)
+    let seventh = try storingWide(slotItem(107))
+    let eighth = try storingWide(slotItem(108, type: "series"))
+    let ninth = try storingWide(slotItem(109))
+    let longTitle = scalars(5_000)
+    func forge(items: [TopShelfSnapshot.Item], recommended: [TopShelfSnapshot.Item]) throws {
+        try encoder.encode(TopShelfSnapshot.Payload(version: TopShelfSnapshot.currentVersion, writtenAt: Date(), items: items,
+                                                    recommended: recommended, layout: "spotlight",
+                                                    labels: .init(continueWatching: longTitle, recommended: longTitle)))
+            .write(to: snapshot)
+    }
+    try forge(items: [continuing[0].replacingWide(remoteWide), continuing[1].replacingWide(pendingWide.absoluteString)],
+              recommended: [continuing[0].replacingProgress(0)] + suggested + [seventh, ninth])
+    if case let .rows(first, second, titles) = shown() {
+        check(first == [bare(continuing[0]), bare(continuing[1])],
+              "a remote address and a temporary name are never shown as wide art, so those in-progress titles are rows")
+        check(second == suggested + [seventh],
+              "the recommended row that repeats a Continue Watching title and the ninth recommended row are not shown")
+        check(titles == english, "a section title of 5,000 characters is not shown")
+    } else {
+        check(false, "a forged file with unusable wide art for its in-progress titles is shown as rows")
+    }
+    try forge(items: [], recommended: [suggested[0], suggested[1].replacingWide(remoteWide),
+                                       suggested[2].replacingWide(pendingWide.absoluteString), suggested[3], suggested[4],
+                                       suggested[5], seventh, eighth, ninth])
+    check(shown() == .spotlight(entries([], [suggested[0], suggested[3], suggested[4], suggested[5]])),
+          "a forged spotlight shows only titles whose wide image is a stored .jpg, and never a title past the slots")
+
+    check(TopShelfSnapshot.writeResult(.init(items: [], recommended: [], layout: .spotlight, labels: labels),
+                                       inContainer: container) == .written,
+          "publish an empty content and leave the wide images behind")
+    check(shown() == .none && (continuing + suggested).allSatisfy { (try? wideFile($0)).map(onDisk) == true },
+          "an empty content with leftover wide files renders nothing")
+} catch {
+    check(false, "disposable presentation fixture failed: \(error)")
+}
+
 // MARK: Result
 
 print("\n\(checks - failures)/\(checks) checks passed")

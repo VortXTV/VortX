@@ -1070,6 +1070,76 @@ enum TopShelfSnapshot {
         return (first, second)
     }
 
+    // MARK: Presentation
+
+    /// The most items one spotlight holds, and the fewest it is shown with. Below the fewest the shelf is rows.
+    static let maxSpotlightItems = 10, minSpotlightItems = 3
+
+    /// The slots in-progress titles keep when recommended titles could fill every other slot, and the most
+    /// slots recommended titles ever take.
+    private static let reservedContinueWatchingSlots = 4, maxRecommendedSlots = 6
+
+    /// Which part of a publication a spotlight item came from. The extension gives the two kinds different
+    /// buttons, and the app uses the same value to say which slots it stores wide art for.
+    enum SpotlightKind: String, Sendable { case continueWatching, recommended }
+
+    /// One slot of a spotlight: the row, and the part it came from.
+    struct SpotlightEntry: Equatable, Sendable {
+        let item: Item
+        let kind: SpotlightKind
+    }
+
+    /// The slots of a spotlight in the order they are shown: in-progress titles first, then recommended ones.
+    ///
+    /// Normally four in-progress titles and six recommended. In-progress titles take more than four slots
+    /// only when there are too few recommended titles to fill the rest, never more than eight, and the
+    /// whole list never passes `maxSpotlightItems`. A title is given one slot: a row that repeats an earlier
+    /// row's type and id is left out before the slots are counted. This looks at no wide art and at nothing
+    /// outside its arguments, so the app and the extension name the same slots for the same two lists.
+    static func spotlightOrder(continueWatching: [Item], recommended: [Item]) -> [SpotlightEntry] {
+        let rows = uniqueRows(continueWatching: continueWatching, recommended: recommended)
+        let continueCount = min(rows.continueWatching.count, maxItems,
+                                max(reservedContinueWatchingSlots, maxSpotlightItems - rows.recommended.count))
+        let recommendedCount = min(rows.recommended.count, maxRecommendedSlots, maxSpotlightItems - continueCount)
+        return rows.continueWatching.prefix(continueCount).map { SpotlightEntry(item: $0, kind: .continueWatching) }
+            + rows.recommended.prefix(recommendedCount).map { SpotlightEntry(item: $0, kind: .recommended) }
+    }
+
+    /// What the extension shows for one read.
+    enum Presentation: Equatable, Sendable {
+        /// No shelf content: the system shows the app's static image.
+        case none
+        /// Up to two sections of posters, each at most eight titles, under these section titles.
+        case rows(continueWatching: [Item], recommended: [Item], labels: Labels)
+        /// A carousel of these items in this order. Every one has a wide image.
+        case spotlight([SpotlightEntry])
+    }
+
+    /// The single place that decides between nothing, rows and a spotlight.
+    ///
+    /// - Nothing, when neither part has a row. Leftover files in the wide folder change nothing here.
+    /// - A spotlight, only when the file asks for one, every in-progress title in a slot has a wide image
+    ///   and at least `minSpotlightItems` slots have one. A recommended title without a wide image is left
+    ///   out. An in-progress title is never left out: if one in a slot has no wide image the shelf is rows.
+    /// - Rows otherwise, with a section title that is missing or unusable replaced by its English literal.
+    ///
+    /// The decision is made from the rows of the result alone, with no clock, disk or stored setting, so the
+    /// same result always gives the same answer. A `wide` value in a result from `readResult` has already
+    /// been checked against the disk by `displayable`, which is what makes a non-nil value mean a stored image.
+    static func presentation(for result: ReadResult) -> Presentation {
+        let rows = uniqueRows(continueWatching: result.items, recommended: result.recommended)
+        guard !rows.continueWatching.isEmpty || !rows.recommended.isEmpty else { return .none }
+        if result.layout == .spotlight {
+            let slots = spotlightOrder(continueWatching: rows.continueWatching, recommended: rows.recommended)
+            let shown = slots.filter { $0.item.wide != nil }
+            let everyContinueWatchingSlotIsShown = slots.allSatisfy { $0.kind == .recommended || $0.item.wide != nil }
+            if everyContinueWatchingSlotIsShown, shown.count >= minSpotlightItems { return .spotlight(shown) }
+        }
+        return .rows(continueWatching: Array(rows.continueWatching.prefix(maxItems)),
+                     recommended: Array(rows.recommended.prefix(maxRecommended)),
+                     labels: displayLabels(result.labels))
+    }
+
     private static func readPayload(from url: URL) -> Payload? {
         inspectPayload(from: url).payload
     }
