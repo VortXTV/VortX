@@ -951,6 +951,423 @@ def _() -> None:
     rejects(store_contract, changed(store, STORE_FOLDER, 'URL(fileURLWithPath: "/var/tmp")'))
 
 
+# The extension: one synchronous map from the presentation to what the system draws
+
+PROVIDER = ROOT / "app/SourcesTV/TopShelfExtension/ContentProvider.swift"
+LOAD = "override func loadTopShelfContent("
+CAROUSEL_ITEM = "private func carouselItem("
+SECTIONED_ITEM = "private func sectionedItem("
+KIND_SWITCH = "switch entry.kind"
+PRESENTATION_CALL = re.compile(r"TopShelfSnapshot\.presentation\(\s*for:")
+HANDLER_CALL = re.compile(r"(?<![A-Za-z0-9_.])completionHandler\(")
+HOPS = ("Task", "DispatchQueue", "OperationQueue", "Thread", "RunLoop", "Timer", "MainActor", "await", "async",
+        "detached", "asyncAfter", "DispatchGroup", "DispatchSemaphore", "DispatchWorkItem", "NotificationCenter",
+        "withCheckedContinuation", "withUnsafeContinuation", "performSelector")
+EARLY_EXITS = ("return", "throw", "try", "guard", "fatalError", "preconditionFailure", "exit", "abort")
+NEVER_SET = ("previewVideoURL", "cinemagraphURL", "mediaOptions", "namedAttributes", "duration", "creationDate",
+             "expirationDate")
+NEVER_USED = ("URLSession", "UserDefaults")
+CAROUSEL = re.compile(r"TVTopShelfCarouselContent\(")
+DETAILS = re.compile(r"TVTopShelfCarouselContent\(\s*style:\s*\.details\s*,\s*items:")
+SECTIONED = re.compile(r"TVTopShelfSectionedContent\(\s*sections:")
+OPEN_ACTION = re.compile(r"let open = ([^\n]*)")
+DISPLAY_OPEN = re.compile(r"\.displayAction\s*=\s*open(?![A-Za-z0-9_])")
+PLAY_OPEN = re.compile(r"\.playAction\s*=\s*open(?![A-Za-z0-9_])")
+PLAY_TRAILER = re.compile(r"\.playAction\s*=\s*TopShelfSnapshot\.trailerURL\(")
+EXTENSION_IMPORTS = ("Foundation", "TVServices", "os")
+PROVIDER_LOG = re.compile(r"(?<![A-Za-z0-9_])log\.[A-Za-z]+\(")
+OTHER_LOGS = ("print", "debugPrint", "dump", "NSLog", "os_log")
+LOG_LAYOUT = "layout=\\(rendered.shown.rawValue,"
+LOG_RECOMMENDED = "rec=\\(rendered.recommended,"
+LOG_NAMES = ("Self", "log", "info", "privacy", "public", "result", "status", "rawValue", "rendered", "shown",
+             "continueWatching", "recommended", "output", "TopShelfSnapshot", "appGroupSource",
+             "appGroupResolutionSource", "appGroupResolutionDecision", "appGroupCandidateCount")
+SHOWN_WORDS = "private enum Shown: String"
+WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+LOAD_START = "        let result = TopShelfSnapshot.readResult()\n"
+LOAD_RENDER = "let rendered = render(TopShelfSnapshot.presentation(for: result))\n"
+LOAD_END = "        completionHandler(rendered.content)\n"
+SLOT_GENRE = "        shelf.genre = item.genre\n"
+SLOT_DISPLAY = "        shelf.displayAction = open\n"
+SLOT_RESUME = "            shelf.playAction = open\n"
+SLOT_TRAILER = ("            shelf.playAction = TopShelfSnapshot.trailerURL(type: item.type, id: item.id)"
+                ".map(TVTopShelfAction.init)\n")
+SLOT_IMAGE = "if let wide = item.wide, let url = URL(string: wide) {\n"
+POSTER_PLAY = "        shelf.playAction = open      // play/pause pressed while focused\n"
+STYLE = "TVTopShelfCarouselContent(style: .details,"
+PROVIDER_IMPORT = "import TVServices\n"
+
+
+def uses(code: str, name: str) -> int:
+    """How often `name` stands in `code` as a whole word, so `playAction` is not counted inside `displayAction`."""
+    return len(re.findall(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", code))
+
+
+def callback_contract(provider: str) -> None:
+    """The provider asks the shared decision once and answers the system once, in the same call.
+
+    What is shown is decided by `presentation(for:)`, the function the app composes with, so the two cannot
+    disagree. The system waits for the callback and shows its static image if none comes, so the callback is
+    the last statement of the entry point, stands in no branch or closure, has no way out before it, and is
+    named nowhere else: it is never stored, passed on or captured. Nothing in the file starts a task or
+    crosses to another queue, because the content it hands over may not cross one.
+    """
+    code = scan(provider, keep_literals=False)
+    if len(PRESENTATION_CALL.findall(code)) != 1:
+        raise ValueError("the provider does not ask presentation(for:) exactly once")
+    for name in HOPS:
+        if mentions(code, name):
+            raise ValueError(f"the provider uses {name}")
+    body = block(code, LOAD)
+    calls = [match.start() for match in HANDLER_CALL.finditer(body)]
+    if len(calls) != 1:
+        raise ValueError("the entry point does not call the completion handler exactly once")
+    before = body[:calls[0]]
+    if before.count("{") != before.count("}"):
+        raise ValueError("the completion handler is called inside a branch or a closure")
+    if body[closing(body, body.index("(", calls[0]), "()") + 1:].strip():
+        raise ValueError("the completion handler call is not the last statement of the entry point")
+    for name in EARLY_EXITS:
+        if mentions(body, name):
+            raise ValueError(f"the entry point can leave through {name} before it calls back")
+    if uses(code, "completionHandler") != 2:
+        raise ValueError("the completion handler is named somewhere other than its parameter and its one call")
+
+
+def rendering_contract(provider: str) -> None:
+    """A spotlight is the details carousel over still art, and rows are sectioned content.
+
+    Nothing that plays or claims a fact the shelf cannot vouch for is set: no video, media option, named
+    attribute, duration or date. The provider reads no preference and opens no connection. A spotlight item
+    shows the wide image and never the poster, and a poster in rows never the wide image.
+    """
+    code = scan(provider, keep_literals=False)
+    for name in NEVER_SET + NEVER_USED:
+        if mentions(code, name):
+            raise ValueError(f"the provider uses {name}")
+    if len(CAROUSEL.findall(code)) != 1 or len(DETAILS.findall(code)) != 1:
+        raise ValueError("the provider does not build exactly one carousel, in the details style")
+    if len(SECTIONED.findall(code)) != 1:
+        raise ValueError("the provider does not build exactly one sectioned content")
+    slot = block(code, CAROUSEL_ITEM)
+    poster = block(code, SECTIONED_ITEM)
+    if not mentions(slot, "setImageURL") or not mentions(slot, "wide") or mentions(slot, "poster"):
+        raise ValueError("a spotlight item does not take its image from the wide file alone")
+    if not mentions(poster, "setImageURL") or not mentions(poster, "poster") or mentions(poster, "wide"):
+        raise ValueError("a poster in rows does not take its image from the poster alone")
+
+
+def actions_contract(provider: str) -> None:
+    """Every spotlight item opens its title page from More Info, and only a recommended one plays a trailer.
+
+    The display action of every slot is the open link. The play action is chosen by the part the slot came
+    from, in a switch with one arm for each kind and no catch-all: the open link for a title in progress, the
+    trailer link for a recommended one. A poster in rows carries the open link for both actions. The trailer
+    link is built in that one arm and nowhere else in the extension.
+    """
+    code = scan(provider, keep_literals=False)
+    slot = block(code, CAROUSEL_ITEM)
+    kinds = block(slot, KIND_SWITCH)
+    outside = slot.replace(kinds, "", 1)
+    built = OPEN_ACTION.findall(outside)
+    if len(built) != 1 or not mentions(built[0], "openURL") or mentions(built[0], "trailerURL"):
+        raise ValueError("a spotlight item does not build its open action from openURL")
+    if len(DISPLAY_OPEN.findall(outside)) != 1 or uses(slot, "displayAction") != 1:
+        raise ValueError("a spotlight item's display action is not the open link, set once for every kind")
+    if mentions(outside, "playAction") or mentions(outside, "trailerURL"):
+        raise ValueError("a spotlight item's play action is set outside the switch over its kind")
+    if mentions(kinds, "default") or "@unknown" in kinds:
+        raise ValueError("the switch over a slot's kind has a catch-all")
+    seen: List[str] = []
+    for arm in CASE.split(kinds)[1:]:
+        pattern, _, statements = arm.partition(":")
+        named = re.findall(r"\.([A-Za-z]+)", pattern)
+        if named == ["continueWatching"]:
+            if len(PLAY_OPEN.findall(statements)) != 1 or mentions(statements, "trailerURL"):
+                raise ValueError("a title in progress does not play through the open link")
+        elif named == ["recommended"]:
+            if (len(PLAY_TRAILER.findall(statements)) != 1 or mentions(statements, "open")
+                    or mentions(statements, "openURL")):
+                raise ValueError("a recommended title does not play through the trailer link")
+        else:
+            raise ValueError(f"an arm of the switch over a slot's kind names {named}")
+        if uses(statements, "playAction") != 1:
+            raise ValueError("an arm sets the play action more than once")
+        seen += named
+    if sorted(seen) != ["continueWatching", "recommended"]:
+        raise ValueError("the switch over a slot's kind does not have one arm for each kind")
+    poster = block(code, SECTIONED_ITEM)
+    opened = OPEN_ACTION.findall(poster)
+    if len(opened) != 1 or not mentions(opened[0], "openURL"):
+        raise ValueError("a poster in rows does not build its open action from openURL")
+    if len(DISPLAY_OPEN.findall(poster)) != 1 or len(PLAY_OPEN.findall(poster)) != 1:
+        raise ValueError("a poster in rows does not carry the open link for both actions")
+    if uses(poster, "displayAction") != 1 or uses(poster, "playAction") != 1:
+        raise ValueError("a poster in rows sets an action more than once")
+    if uses(code, "trailerURL") != 1:
+        raise ValueError("the trailer link is built somewhere other than the one arm for a recommended title")
+
+
+def extension_imports_contract(source: str) -> None:
+    """A file the extension compiles imports Foundation, TVServices and os, and nothing else.
+
+    The extension runs in its own small process on the system's schedule. A user interface, image or network
+    framework there would be work it must never do.
+    """
+    imports = IMPORTS.findall(scan(source, keep_literals=False))
+    if not imports:
+        raise ValueError("found no import to check")
+    for name in imports:
+        if name not in EXTENSION_IMPORTS:
+            raise ValueError(f"a file of the extension imports {name}")
+
+
+def provider_log_contract(provider: str) -> None:
+    """The provider logs one line of closed words and bounded counts, and nothing that names a title.
+
+    The line says which layout was handed to the system and how many titles of each part it held. Every name
+    used inside it is on a short list of statuses, counts and group classes, so no title, id, address or path
+    can be written, and the layout word comes from an enum whose cases are the only words there are.
+    """
+    code = scan(provider, keep_literals=False)
+    for name in OTHER_LOGS:
+        if mentions(code, name):
+            raise ValueError(f"the provider logs through {name}")
+    if SHOWN_WORDS not in code:
+        raise ValueError("the layout word is no longer a case of the closed enum")
+    text = scan(provider, keep_literals=True)
+    calls = [match.start() for match in PROVIDER_LOG.finditer(text)]
+    if len(calls) != 1:
+        raise ValueError("expected exactly one log line in the provider")
+    statement = text[calls[0]:closing(text, text.index("(", calls[0]), "()") + 1]
+    for field in (LOG_LAYOUT, LOG_RECOMMENDED):
+        if field not in statement:
+            raise ValueError(f"the log line has no {field.split('=')[0]}= field of the expected value")
+    for name in WORD.findall(scan(statement, keep_literals=False)):
+        if name not in LOG_NAMES:
+            raise ValueError(f"the log line uses {name}")
+
+
+@check("the provider asks presentation(for:) and calls back exactly once, last, with no task or queue hop")
+def _() -> None:
+    callback_contract(read(PROVIDER))
+
+
+@check("a provider that decides the layout itself is refused")
+def _() -> None:
+    own = "let rendered = render(result.items.isEmpty ? .none : .spotlight([]))\n"
+    rejects(callback_contract, changed(read(PROVIDER), LOAD_RENDER, own))
+
+
+@check("a provider that can leave before it calls back is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    for leave in ("        guard result.status == .ready else { return }\n",
+                  "        if result.items.isEmpty { return }\n"):
+        rejects(callback_contract, changed(provider, LOAD_START, LOAD_START + leave))
+
+
+@check("a provider that calls back twice, or only inside a branch, is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    rejects(callback_contract, changed(provider, LOAD_END, LOAD_END + LOAD_END))
+    early = "        if rendered.content == nil { completionHandler(nil) }\n"
+    rejects(callback_contract, changed(provider, LOAD_END, early + LOAD_END))
+    branch = "        if rendered.content != nil {\n    " + LOAD_END + "        }\n"
+    rejects(callback_contract, changed(provider, LOAD_END, branch))
+
+
+@check("a provider that calls back from a task or another queue, or keeps the handler, is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    for hop in ("        Task { completionHandler(rendered.content) }\n",
+                "        DispatchQueue.main.async { completionHandler(rendered.content) }\n",
+                "        OperationQueue.main.addOperation { completionHandler(rendered.content) }\n"):
+        rejects(callback_contract, changed(provider, LOAD_END, hop))
+    kept = "        let later = completionHandler\n"
+    rejects(callback_contract, changed(provider, LOAD_END, kept + LOAD_END))
+
+
+@check("a provider that does other work after it called back is refused")
+def _() -> None:
+    after = LOAD_END + "        _ = TopShelfSnapshot.readResult()\n"
+    rejects(callback_contract, changed(read(PROVIDER), LOAD_END, after))
+
+
+@check("the provider sets no video, media option, named attribute, duration or date and uses the details style")
+def _() -> None:
+    rendering_contract(read(PROVIDER))
+
+
+@check("a provider that sets a preview, a media option, a duration or a date is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    values = {"previewVideoURL": "nil", "cinemagraphURL": "nil", "mediaOptions": "[.videoResolutionHD]",
+              "namedAttributes": "[]", "duration": "0", "creationDate": "nil", "expirationDate": "nil"}
+    if sorted(values) != sorted(NEVER_SET):
+        raise ValueError("the broken copies no longer cover every field the provider must not set")
+    for name, value in values.items():
+        rejects(rendering_contract, changed(provider, SLOT_GENRE, SLOT_GENRE + f"        shelf.{name} = {value}\n"))
+
+
+@check("a provider that reads a preference or opens a session is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    for probe in ("        _ = UserDefaults.standard.bool(forKey: \"shelf\")\n", "        _ = URLSession.shared\n"):
+        rejects(rendering_contract, changed(provider, LOAD_START, LOAD_START + probe))
+
+
+@check("a carousel in the actions style, or a second carousel, is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    rejects(rendering_contract, changed(provider, STYLE, STYLE.replace(".details", ".actions")))
+    second = "        _ = TVTopShelfCarouselContent(style: .actions, items: [])\n"
+    rejects(rendering_contract, changed(provider, LOAD_START, LOAD_START + second))
+
+
+@check("a spotlight item that shows a poster, or falls back to one, is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    rejects(rendering_contract, changed(provider, SLOT_IMAGE, SLOT_IMAGE.replace("wide", "poster")))
+    fallback = SLOT_IMAGE.replace("item.wide", "item.wide ?? item.poster")
+    rejects(rendering_contract, changed(provider, SLOT_IMAGE, fallback))
+
+
+@check("every spotlight item opens its page, a title in progress plays through open and a recommended one through trailer")
+def _() -> None:
+    actions_contract(read(PROVIDER))
+
+
+@check("a recommended slot that plays through the open link is refused")
+def _() -> None:
+    rejects(actions_contract, changed(read(PROVIDER), SLOT_TRAILER, SLOT_RESUME))
+
+
+@check("a slot in progress that plays through the trailer link is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    arm = "        case .continueWatching:\n"
+    rejects(actions_contract, changed(provider, arm + SLOT_RESUME, arm + SLOT_TRAILER))
+
+
+@check("a spotlight item whose display action is the trailer link, or is missing, is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    trailer = SLOT_DISPLAY.replace("= open", "= TopShelfSnapshot.trailerURL(type: item.type, id: item.id)"
+                                   ".map(TVTopShelfAction.init)")
+    rejects(actions_contract, changed(provider, SLOT_DISPLAY, trailer))
+    rejects(actions_contract, changed(provider, SLOT_DISPLAY, ""))
+
+
+@check("a switch over the slot kind with a catch-all, or one arm for both kinds, is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    rejects(actions_contract, changed(provider, "        case .recommended:\n", "        default:\n"))
+    both = "        case .continueWatching, .recommended:\n"
+    merged = changed(provider, "        case .recommended:\n" + SLOT_TRAILER, "")
+    rejects(actions_contract, changed(merged, "        case .continueWatching:\n", both))
+
+
+@check("a poster in rows that plays through the trailer link is refused")
+def _() -> None:
+    trailer = SLOT_TRAILER.replace("            shelf", "        shelf")
+    rejects(actions_contract, changed(read(PROVIDER), POSTER_PLAY, trailer))
+
+
+@check("the provider and the snapshot contract import nothing beyond Foundation, TVServices and os")
+def _() -> None:
+    extension_imports_contract(read(PROVIDER))
+    extension_imports_contract(read(SNAPSHOT))
+
+
+@check("an extension file that imports a user interface or image framework is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    for added in ("import UIKit\n", "import ImageIO\n", "@preconcurrency import AVFoundation\n"):
+        rejects(extension_imports_contract, changed(provider, PROVIDER_IMPORT, PROVIDER_IMPORT + added))
+    snapshot = read(SNAPSHOT)
+    rejects(extension_imports_contract, changed(snapshot, "import Foundation\n", "import Foundation\nimport CryptoKit\n"))
+
+
+@check("the provider's one log line carries layout= and rec= and only closed words and counts")
+def _() -> None:
+    provider_log_contract(read(PROVIDER))
+
+
+@check("a provider log line that writes a title, an id or a wide address is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    for leak in ("result.items.first?.title ?? \"\"", "result.items.first?.id ?? \"\"",
+                 "result.recommended.first?.wide ?? \"\"", "rendered.content.debugDescription"):
+        written = LOG_RECOMMENDED + " privacy: .public) first=\\(" + leak + ","
+        rejects(provider_log_contract, changed(provider, LOG_RECOMMENDED, written))
+
+
+@check("a provider log line without the layout or the recommended count, or a second log line, is refused")
+def _() -> None:
+    provider = read(PROVIDER)
+    rejects(provider_log_contract, changed(provider, LOG_LAYOUT, "shown=\\(rendered.shown.rawValue,"))
+    rejects(provider_log_contract, changed(provider, LOG_RECOMMENDED, "more=\\(rendered.recommended,"))
+    asked = LOG_LAYOUT.replace("rendered.shown.rawValue", "result.layout.rawValue")
+    rejects(provider_log_contract, changed(provider, LOG_LAYOUT, asked))
+    second = "        Self.log.debug(\"first=\\(result.items.first?.title ?? \"\", privacy: .public)\")\n"
+    rejects(provider_log_contract, changed(provider, LOAD_END, second + LOAD_END))
+    printed = "        print(result.items)\n"
+    rejects(provider_log_contract, changed(provider, LOAD_END, printed + LOAD_END))
+
+
+# The workflow runs this contract
+
+WORKFLOW = ROOT / ".github/workflows/source-contracts.yml"
+THIS_CONTRACT = "scripts/tests/test_top_shelf_plus_contract.py"
+NEIGHBOUR_CONTRACT = "scripts/tests/test_tv_hidden_up_reveal.py"
+PATH_FILTER = '      - "{}"\n'
+RUN_LINE = "      - run: python3 {}\n"
+
+
+def workflow_contract(workflow: str) -> None:
+    """The source-contracts workflow starts when this file changes, and runs it.
+
+    The file is listed under both path filters, for a pull request and for a push, and is run once, under the
+    same condition as the Python contract beside it. A contract that no workflow runs protects nothing.
+    """
+    if workflow.count(PATH_FILTER.format(THIS_CONTRACT)) != 2:
+        raise ValueError("the workflow does not list this contract under both of its path filters")
+    lines = workflow.split("\n")
+
+    def condition(contract: str) -> str:
+        runs = [i for i, line in enumerate(lines) if line + "\n" == RUN_LINE.format(contract)]
+        if len(runs) != 1:
+            raise ValueError(f"the workflow does not run {contract} exactly once")
+        following = "".join(lines[runs[0] + 1:runs[0] + 2])
+        if not following.strip().startswith("if:"):
+            raise ValueError(f"the run of {contract} has no condition")
+        return following
+
+    if condition(THIS_CONTRACT) != condition(NEIGHBOUR_CONTRACT):
+        raise ValueError("this contract does not run under the same condition as the contract beside it")
+
+
+@check("the source-contracts workflow lists this contract under both path filters and runs it")
+def _() -> None:
+    workflow_contract(read(WORKFLOW))
+
+
+@check("a workflow that never runs this contract, or does not start when it changes, is refused")
+def _() -> None:
+    workflow = read(WORKFLOW)
+    run = RUN_LINE.format(THIS_CONTRACT)
+    rejects(workflow_contract, changed(workflow, run, run.replace("- run: ", "# - run: ")))
+    listed = PATH_FILTER.format(THIS_CONTRACT)
+    once = workflow.replace(listed, "", 1)
+    if once.count(listed) != 1:
+        raise ValueError("expected two path filter entries to build a broken copy from")
+    rejects(workflow_contract, once)
+    always = changed(workflow, run, run + "        if: ${{ always() }}\n")
+    rejects(workflow_contract, always)
+
+
 def main() -> int:
     passed = 0
     for name, function in CHECKS:

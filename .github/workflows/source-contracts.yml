@@ -126,6 +126,7 @@ on:
       - "scripts/verify-android-release-version.sh"
       - "scripts/tests/test_android_release_version.py"
       - "scripts/tests/test_tv_hidden_up_reveal.py"
+      - "scripts/tests/test_top_shelf_plus_contract.py"
       - "workers/vortx-appcast/**"
       - "android/**/*.gradle.kts"
       - "android/gradle.properties"
@@ -257,6 +258,7 @@ on:
       - "scripts/verify-android-release-version.sh"
       - "scripts/tests/test_android_release_version.py"
       - "scripts/tests/test_tv_hidden_up_reveal.py"
+      - "scripts/tests/test_top_shelf_plus_contract.py"
       - "workers/vortx-appcast/**"
       - "android/**/*.gradle.kts"
       - "android/gradle.properties"
@@ -377,6 +379,8 @@ jobs:
       - run: python3 scripts/tests/test_android_release_version.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 scripts/tests/test_tv_hidden_up_reveal.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: python3 scripts/tests/test_top_shelf_plus_contract.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: node --test workers/vortx-appcast/test/index.test.mjs
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
