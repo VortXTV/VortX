@@ -129,6 +129,36 @@ class DebridPlaybackProvenanceTest {
     }
 
     @Test
+    fun onlyATappedSourceMayClaimTheTorBoxFallbackDownload() {
+        fun flat(path: String) = source(path).replace(Regex("\\s+"), " ")
+        // The coordinator's one entry serves taps, automatic picks, its own cached races and next-episode
+        // preparation. Only a tap may spend the one TorBox download an account gets per NZB.
+        val coordinator = flat("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
+        assertTrue("the permission is off unless a caller grants it",
+            coordinator.contains("permitsUsenetFallbackCreate: Boolean = false, ): DebridPlaybackRef? {"))
+        assertTrue("without the permission the claim is never attempted", coordinator.contains(
+            "claimFallbackCreate = { url -> permitsUsenetFallbackCreate && UsenetFallbackCreates.claim("))
+        assertFalse("the coordinator never grants the permission itself",
+            coordinator.contains("permitsUsenetFallbackCreate = true"))
+        val resolver = flat("src/main/kotlin/com/vortx/android/engine/NativePlaybackResolver.kt")
+        assertTrue("the platform resolver hands the caller's permission to the coordinator, never its own",
+            resolver.contains("playbackLifetimeIsCurrent = playbackIsCurrent, permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)"))
+        assertFalse(resolver.contains("permitsUsenetFallbackCreate = true"))
+        val repository = flat("src/main/kotlin/com/vortx/android/engine/NativeCatalogRepository.kt")
+        assertEquals("the repository grants the permission from the tapped-source entry only", 1,
+            Regex("permitsUsenetFallbackCreate = true").findAll(repository).count())
+        assertTrue(repository.contains("override suspend fun resolveExplicitPick(source: StreamSource, episode: Episode?)"))
+        // The detail page's source row is the tap. Automatic play, episode advance, play-best, downloads and
+        // in-player switches keep the plain entry.
+        val viewModel = flat("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")
+        assertEquals(1, Regex("resolveExplicitPick\\(").findAll(viewModel).count())
+        assertTrue(viewModel.contains("if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)"))
+        assertEquals("only the tapped play passes its manual flag on", 1,
+            Regex("explicitPick = ").findAll(viewModel).count())
+        assertTrue(viewModel.contains("resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)"))
+    }
+
+    @Test
     fun coordinatorTriesSavedNntpInPriorityBeforeTorBoxCloudAndDoesNotSwallowCancellation() {
         val coordinator = source("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
         val usenetBranch = coordinator.substringAfter("// USENET first:")

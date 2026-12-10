@@ -70,6 +70,16 @@ class NativeNzbRoutingTest {
         assertEquals("one TorBox download per NZB, never a second", listOf(true, false), allowed)
     }
 
+    @Test fun `a play nobody tapped reuses a TorBox job but never starts a download`() = runBlocking {
+        // Automatic picks and next-episode preparation pass no claim: the default refuses the one download.
+        val allowed = mutableListOf<Boolean>()
+        val result = NativeNzbRouting.resolve(mirrors, emptyList(), saved, null, true, isCurrent = { true },
+            local = { _, _ -> throw NativeNzbTransport.Unavailable("provider_timeout") },
+            torBox = { _, allowCreate -> allowed += allowCreate; "https://cloud.invalid/existing-job" })
+        assertEquals(listOf(false), allowed)
+        assertEquals("https://cloud.invalid/existing-job", result?.url)
+    }
+
     @Test fun `an indexer refusal never starts a TorBox download and says the indexer refused`() = runBlocking {
         var allowed: Boolean? = null
         val error = try {

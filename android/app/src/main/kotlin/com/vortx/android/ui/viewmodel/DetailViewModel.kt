@@ -1790,7 +1790,7 @@ class DetailViewModel(
                 retireRejectedPlaybackResolve(resolveLease)
                 return@launch
             }
-            val result = resolveForOwner(source, episode, actionOwner)
+            val result = resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)
             if (!canPublishPlaybackResolve(resolveLease)) {
                 result.getOrNull()?.playbackLease?.close()
                 retireRejectedPlaybackResolve(resolveLease)
@@ -2370,12 +2370,16 @@ class DetailViewModel(
         source: StreamSource,
         episode: Episode?,
         owner: DebridOwnerToken?,
+        // True only for the source row the viewer tapped on the detail page.
+        explicitPick: Boolean = false,
     ): Result<Playable> {
         val budget = automaticEpisodeBudget?.takeIf { it.first === sourceRequestFence.currentToken() }?.second ?: EpisodeResolutionBudget()
         return budget.candidate(discard = { it.getOrNull()?.playbackLease?.close() }) {
             com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission, discard = { it.playbackLease?.close() }) {
                 ownerBoundResult(expectedOwner = owner, currentOwner = debridKeys::ownerToken,
-                    discard = { it.playbackLease?.close() }) { repo.resolve(source, episode) }
+                    discard = { it.playbackLease?.close() }) {
+                    if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)
+                }
             }
         } ?: Result.failure(IllegalStateException("Source preparation timed out. Try another source."))
     }
