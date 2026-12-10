@@ -18,6 +18,8 @@
 
 VortX is a media app for **Apple TV, iPhone, iPad, Mac, Android phones, tablets and TVs**, with a **web app** in your browser. Bring your add-ons, debrid and Usenet services and personal media servers, pick a source and keep your profiles, Library and progress together with a VortX account.
 
+**VortX is Apple first.** Android is available as a technical preview, so expect missing features and rough edges compared with the Apple apps.
+
 **[Download VortX](https://github.com/VortXTV/VortX/releases/latest)** · **[Installation guide](docs/INSTALLING.md)** · **[Web app](https://web.vortx.tv)** · **[Website](https://vortx.tv)** · **[Report a problem](docs/SUPPORT.md)** · **[Community](https://www.reddit.com/r/Vortx)**
 
 ## Current release
