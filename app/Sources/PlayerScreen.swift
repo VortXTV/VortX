@@ -8693,24 +8693,31 @@ struct PlayerScreen: View {
     private func warmNextIfNeeded() {
         guard downloadedPlayback == nil else { return }
         guard let warm = warmNextEpisode, canNextEpisode, let i = episodeIndex else { return }
-        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
-        guard sourceOwner.isCurrent else { return }
         let nextID = allEpisodeRefs[i + 1].id
         guard preparingEpisodeID != nextID else { return }
+        // This runs on every accepted tick past the prepare gate. The attempt policy decides on a copy
+        // first: the source owner below snapshots every installed add-on manifest, so it is built only
+        // when the policy would launch an attempt or change its own state.
+        var evaluated = nextEpisodeAttemptPolicy
         if warmedEpisodeID == nextID,
            !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
             preparedAt: preparedEpisodeReadyAt, now: Date()
            ) {
-            nextEpisodeAttemptPolicy.preparedValueExpired()
+            evaluated.preparedValueExpired()
         }
         let now = ProcessInfo.processInfo.systemUptime
-        guard let attempt = nextEpisodeAttemptPolicy.evaluate(
+        let attempt = evaluated.evaluate(
             targetEpisodeID: nextID,
             position: currentTime,
             duration: duration,
             now: now,
             advanceInFlightTo: episodeAdvanceInFlightTarget
-        ) else { return }
+        )
+        guard attempt != nil || evaluated != nextEpisodeAttemptPolicy else { return }
+        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        guard sourceOwner.isCurrent else { return }
+        nextEpisodeAttemptPolicy = evaluated
+        guard let attempt else { return }
         let originID = curMeta?.videoId
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         let generation = nextEpisodePreparationGeneration

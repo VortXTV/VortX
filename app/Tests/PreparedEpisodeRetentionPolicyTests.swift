@@ -763,6 +763,37 @@ struct PreparedEpisodeRetentionPolicyTests {
         } else {
             expect(false, "production installs retained-lease cleanup before any resolve or stale-generation return")
         }
+        // The player evaluates on every accepted tick, on a copy. A tick that launches nothing leaves the
+        // copy equal to the policy, which is how the player knows it can skip building a source owner.
+        var ticking = PreparedEpisodeAttemptPolicy()
+        let firstAttempt = ticking.evaluate(targetEpisodeID: "show:1:2", position: 600, duration: 1_200, now: 100)
+        expect(firstAttempt != nil, "the first committed tick launches the attempt")
+        var duringAttempt = ticking
+        expect(
+            duringAttempt.evaluate(targetEpisodeID: "show:1:2", position: 620, duration: 1_200, now: 120) == nil
+                && duringAttempt == ticking,
+            "a tick during an active attempt launches nothing and changes nothing"
+        )
+        if let firstAttempt { _ = ticking.complete(firstAttempt, succeeded: true, now: 130) }
+        var whileReady = ticking
+        expect(
+            whileReady.evaluate(targetEpisodeID: "show:1:2", position: 640, duration: 1_200, now: 140) == nil
+                && whileReady == ticking,
+            "a tick with a fresh ready value launches nothing and changes nothing"
+        )
+        var whileAdvancing = ticking
+        expect(
+            whileAdvancing.evaluate(targetEpisodeID: "show:1:3", position: 640, duration: 1_200, now: 150,
+                                    advanceInFlightTo: "show:1:2") == nil && whileAdvancing == ticking,
+            "a tick during an advance launches nothing and changes nothing"
+        )
+        var expired = ticking
+        expired.preparedValueExpired()
+        expect(
+            expired != ticking
+                && expired.evaluate(targetEpisodeID: "show:1:2", position: 660, duration: 1_200, now: 160) != nil,
+            "an expired ready value changes the policy and launches its refresh"
+        )
         print("ALL PASS (\(passed) checks)")
     }
 }

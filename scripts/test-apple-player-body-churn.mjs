@@ -171,6 +171,23 @@ for (const [label, source] of [['PlayerScreen', player], ['TVPlayerView', tvPlay
   check(closes.join(',') === 'playbackReleaseSettle', `${label} closes with the short settle (found ${closes.join(', ') || 'none'})`);
 }
 
+// 8. The next-episode gate calls warmNextIfNeeded on every accepted tick past it. The attempt policy decides
+// on a copy first; the source owner (a snapshot of every installed add-on manifest, encoded under the facade
+// lock and decoded on the main actor) is built only when the policy would launch an attempt or change state.
+const warm = slice(player, '    private func warmNextIfNeeded() {', '        nextEpisodePreparationTask = Task { @MainActor in',
+  'warmNextIfNeeded');
+const evaluateAt = warm.indexOf('evaluated.evaluate(');
+const skipAt = warm.indexOf('guard attempt != nil || evaluated != nextEpisodeAttemptPolicy else { return }');
+const ownerAt = warm.indexOf('EpisodeSourceOwner(core: core, account: account)');
+const adoptAt = warm.indexOf('nextEpisodeAttemptPolicy = evaluated');
+check(warm.includes('var evaluated = nextEpisodeAttemptPolicy')
+  && evaluateAt >= 0 && evaluateAt < skipAt && skipAt < ownerAt && ownerAt < adoptAt,
+  'warmNextIfNeeded asks the attempt policy before it builds the source owner');
+check(warm.split('EpisodeSourceOwner(').length - 1 === 1 && !/nextEpisodeAttemptPolicy\.(evaluate|preparedValueExpired)\(/.test(warm),
+  'warmNextIfNeeded builds one source owner and changes the attempt policy only under a current owner');
+check(/guard sourceOwner\.isCurrent else \{ return \}\s*nextEpisodeAttemptPolicy = evaluated\s*guard let attempt else \{ return \}/.test(warm),
+  'a retired source owner leaves the attempt policy untouched');
+
 if (failures.length) {
   for (const failure of failures) console.error('FAIL ' + failure);
   process.exit(1);
