@@ -25,6 +25,14 @@ HASHES = {
 }
 UPSTREAM_HOST = "raw.githubusercontent.com"
 MAX_SOURCE_BYTES = 1024 * 1024
+# The build refuses every release ZIP that predates its own start marker. The CoreAudio lifetime fix
+# rides in Libmpv and the rebuilt FFmpeg archive in Libavformat, so both stay in this exact set.
+GATED_LIBRARIES = (
+    "Libmpv", "Libavcodec", "Libavdevice", "Libavfilter", "Libavformat", "Libavutil",
+    "Libswresample", "Libswscale", "Libplacebo", "lcms2", "Libdav1d", "Libssl", "Libcrypto",
+    "gmp", "nettle", "hogweed", "gnutls", "Libsmbclient", "Libunibreak", "Libfribidi",
+    "Libharfbuzz", "Libbluray", "Libfreetype", "Libdovi")
+GATE_HEADER = "for library in " + " ".join(GATED_LIBRARIES) + "; do"
 
 
 def verify_source(name, data):
@@ -79,17 +87,18 @@ def function(source, name):
 
 def verify_archive_gate(build_script):
     # Execute the production shell gate, not a Python imitation of its rules.
-    gate = re.search(r"^for library in Libavformat Libmpv; do\n.*?^done$",
-                     build_script, re.M | re.S).group()
+    assert build_script.count(GATE_HEADER) == 1, "production archive gate is missing or duplicated"
+    selected = re.search(rf"^{re.escape(GATE_HEADER)}\n.*?^done$", build_script, re.M | re.S)
+    assert selected, "production archive gate is not one top-level loop"
+    gate = selected.group()
     directory = BUILD / "archive-gate"
     archives = directory / "MPVKit/dist/release"
     archives.mkdir(parents=True, exist_ok=True)
     marker = directory / "started"
     marker.write_text("synthetic build marker\n")
     os.utime(marker, (1000, 1000))
-    ffmpeg = archives / "Libavformat.xcframework.zip"
-    mpv = archives / "Libmpv.xcframework.zip"
-    for path in (ffmpeg, mpv):
+    zips = {library: archives / f"{library}.xcframework.zip" for library in GATED_LIBRARIES}
+    for path in zips.values():
         path.write_bytes(b"synthetic archive, not a framework")
         os.utime(path, (1001, 1001))
     environment = dict(os.environ, WORK=str(directory / "MPVKit"), BUILD_STARTED_MARKER=str(marker))
@@ -98,15 +107,24 @@ def verify_archive_gate(build_script):
         return subprocess.run(["bash", "-eu", "-c", gate], env=environment,
                               capture_output=True, text=True)
 
+    admitted = run()
+    assert admitted.returncode == 0, admitted.stderr
+    for library, path in zips.items():
+        os.utime(path, (999, 999))
+        result = run()
+        assert result.returncode != 0 and f"refusing stale {library} ZIP" in result.stderr, (
+            library, result.stderr)
+        os.utime(path, (1001, 1001))
+    for library in ("Libmpv", "Libavformat"):
+        zips[library].unlink()
+        result = run()
+        assert result.returncode != 0 and "missing rebuilt artifact" in result.stderr, (
+            library, result.stderr)
+        zips[library].write_bytes(b"synthetic archive, not a framework")
+        os.utime(zips[library], (1001, 1001))
     assert run().returncode == 0
-    os.utime(mpv, (999, 999))
-    result = run()
-    assert result.returncode != 0 and "refusing stale Libmpv ZIP" in result.stderr
-    os.utime(mpv, (1001, 1001))
-    os.utime(ffmpeg, (999, 999))
-    result = run()
-    assert result.returncode != 0 and "refusing stale Libavformat ZIP" in result.stderr
-    print("PASS production archive gate: fresh pair admitted; stale mpv/FFmpeg independently refused")
+    print(f"PASS production archive gate: fresh set admitted; each of {len(zips)} stale ZIPs, "
+          "mpv and FFmpeg included, independently refused")
 
 
 def main():
@@ -141,7 +159,6 @@ def main():
     copy_helper = re.search(r"^copy_exact\(\) \{\n.*?^\}$", build_script, re.M | re.S).group()
     assert 'cmp -s "$source" "$destination" || fail' in copy_helper
     assert 'cp "$source" "$destination"' in copy_helper
-    assert "for library in Libavformat Libmpv; do" in build_script
     verify_archive_gate(build_script)
     if patch.exists():
         patched_root = BUILD / "patched"
