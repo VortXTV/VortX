@@ -95,6 +95,25 @@ struct VXProbeRedactionTests {
         expect(creds.contains("host.example") && creds.contains("q=1"),
                "D1: the host and the non-sensitive query survive, so the line is still worth reading")
 
+        // ---- Email addresses: an account email names the viewer ----
+        let mail = VXProbeRedaction.scrub("stremio connect email=Some.One+tv@mail.example.co.uk result=closed")
+        expect(!mail.contains("Some.One") && !mail.contains("mail.example.co.uk") && mail.contains("<email:"),
+               "D1: an account email address is redacted whole, local part and domain")
+        expect(mail.hasPrefix("stremio connect email=") && mail.hasSuffix(" result=closed"),
+               "D1: the text around an email stays readable")
+        let twice = VXProbeRedaction.scrub("a=viewer@example.org b=viewer@example.org")
+        let mailTokens = twice.split(separator: " ").map { $0.split(separator: "=").last.map(String.init) ?? "" }
+        expect(mailTokens.count == 2 && mailTokens[0] == mailTokens[1] && mailTokens[0].hasPrefix("<email:"),
+               "D1: one email yields one stable placeholder within a run")
+        let userinfo = VXProbeRedaction.scrub("open https://user:hunter2@host.example/file.mkv")
+        expect(!userinfo.contains("hunter2") && userinfo.contains("host.example") && !userinfo.contains("<email:"),
+               "D1: URL userinfo stays a credential, not an email, and the host stays readable")
+        expect(VXProbeRedaction.scrub("follow @vortx on example") == "follow @vortx on example",
+               "D1: a bare handle without a domain is not an email")
+        let mailStarted = Date()
+        _ = VXProbeRedaction.redactAll(String(repeating: "x.y-z@a-b.c-d.", count: 15_000))
+        expect(Date().timeIntervalSince(mailStarted) < 10, "D1: the email rule stays bounded on a 210 KB line of near-addresses")
+
         // ---- Line length is capped ----
         let huge = VXProbeRedaction.scrub(String(repeating: "z", count: 200_000))
         expect(huge.utf8.count <= VXProbeRedaction.maxLineBytes,
