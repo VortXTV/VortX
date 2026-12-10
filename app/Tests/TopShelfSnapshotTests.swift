@@ -337,12 +337,12 @@ let progressPosters: [String?] = [nil, "https://fixture.invalid/poster.jpg", man
 for poster in progressPosters {
     for progress in [-Double.infinity, -Double.leastNonzeroMagnitude, -0.5, 1.0.nextUp, 1.5, Double.infinity, Double.nan] {
         let row = TopShelfSnapshot.Item(id: "tt-progress", type: "movie", title: "Progress", poster: poster, progress: progress)
-        check(TopShelfSnapshot.displayable(row, artworkDirectory: syntheticArtwork) == nil,
+        check(TopShelfSnapshot.displayable(row, artworkDirectory: syntheticArtwork, wideDirectory: nil) == nil,
               "out-of-range or non-finite progress is rejected before every poster branch")
     }
     for progress in [0.0, 0.5, 1.0] {
         let row = TopShelfSnapshot.Item(id: "tt-progress", type: "movie", title: "Progress", poster: poster, progress: progress)
-        let shown = TopShelfSnapshot.displayable(row, artworkDirectory: syntheticArtwork)
+        let shown = TopShelfSnapshot.displayable(row, artworkDirectory: syntheticArtwork, wideDirectory: nil)
         let expectedPoster = poster?.hasPrefix("http:") == true ? nil : poster
         check(shown == TopShelfSnapshot.Item(id: row.id, type: row.type, title: row.title,
                                              poster: expectedPoster, progress: progress),
@@ -1208,8 +1208,11 @@ check(richItem.replacingPoster(nil).shelfIdentifier == richItem.shelfIdentifier
 section("the existing row rebuilds keep the new fields")
 
 let insecureRich = richItem.replacingPoster("http://fixture.invalid/poster.jpg")
-check(TopShelfSnapshot.displayable(insecureRich, artworkDirectory: syntheticArtwork) == richItem.replacingPoster(nil),
-      "a refused poster is stripped while wide art, context, summary and genre stay on the row")
+// The wide address of this row names no stored file, so the reader refuses it together with the poster. The
+// same check with a wide image that really is in the managed folder is in the reader validation section.
+check(TopShelfSnapshot.displayable(insecureRich, artworkDirectory: syntheticArtwork, wideDirectory: nil)
+        == richItem.replacingPoster(nil).replacingWide(nil),
+      "a refused poster and a wide address that is not a managed file are stripped while context, summary and genre stay on the row")
 let pendingRich = [TopShelfSnapshot.Item(id: "tt0111161", type: "movie", title: "A Title", poster: nil, progress: 0.88,
                                          wide: "file:///fixture/top-shelf-wide/a.jpg", context: "Continue Watching",
                                          summary: "A short summary.", genre: "Drama")]
@@ -1559,6 +1562,406 @@ do {
           "the container clear path empties both parts")
 } catch {
     check(false, "disposable content envelope fixture failed: \(error)")
+}
+
+// MARK: Wide-art folder and reader validation
+
+section("wide art has its own managed folder, and every stored name ends in .jpg")
+
+// Fixtures from here on live under the system temporary directory, so a run started from the source tree
+// creates nothing beside the sources.
+func disposableDirectory(_ name: String) throws -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("vortx-top-shelf-\(name)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+func onDisk(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+func samePath(_ candidate: URL?, _ expected: URL) -> Bool {
+    candidate?.standardizedFileURL.path == expected.standardizedFileURL.path
+}
+func scalars(_ count: Int) -> String { String(repeating: "x", count: count) }
+// The contract never decodes an image, so a few bytes that start like a JPEG stand in for one.
+let jpegBytes = Data([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+let wideSource = "https://images.fixture.invalid/background/medium/tt0111161/img"
+let syntheticWide = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: syntheticContainer)
+
+check(TopShelfSnapshot.wideArtworkDirectoryName == "top-shelf-wide" && TopShelfSnapshot.maxWideArtworkBytes == 4 * 1024 * 1024,
+      "the wide folder is named top-shelf-wide and one stored image is at most 4 MiB")
+check(samePath(syntheticWide, TopShelfSnapshot.storageDirectoryURL(inContainer: syntheticContainer)
+                .appendingPathComponent("top-shelf-wide", isDirectory: true))
+        && samePath(syntheticWide.deletingLastPathComponent(),
+                    TopShelfSnapshot.artworkDirectoryURL(inContainer: syntheticContainer).deletingLastPathComponent()),
+      "the wide folder sits beside the poster folder in the group's cache folder")
+if let wideFile = TopShelfSnapshot.wideArtworkURL(for: wideSource, in: syntheticWide),
+   let widePart = TopShelfSnapshot.temporaryWideArtworkURL(for: wideSource, in: syntheticWide) {
+    check(wideFile.pathExtension == "jpg" && samePath(wideFile.deletingLastPathComponent(), syntheticWide),
+          "a source address with no extension maps to a .jpg name directly inside the wide folder")
+    let otherSources = ["https://fixture.invalid/a.webp", "https://fixture.invalid/a.png", "https://fixture.invalid/a.part",
+                        "https://fixture.invalid/a.jpg?size=large", "https://fixture.invalid/a"]
+    check(otherSources.allSatisfy { TopShelfSnapshot.wideArtworkURL(for: $0, in: syntheticWide)?.pathExtension == "jpg" },
+          "whatever extension the source address has, the stored name ends in .jpg")
+    check(TopShelfSnapshot.wideArtworkURL(for: wideSource, in: syntheticWide) == wideFile
+            && TopShelfSnapshot.wideArtworkURL(for: wideSource + "2", in: syntheticWide) != wideFile,
+          "one source address always maps to the same file, and another address to another file")
+    check(widePart.pathExtension == "part"
+            && widePart.deletingPathExtension().lastPathComponent == wideFile.deletingPathExtension().lastPathComponent
+            && samePath(widePart.deletingLastPathComponent(), syntheticWide),
+          "the temporary name is the same key with the extension .part, in the same folder")
+    check(TopShelfSnapshot.localArtworkURL(for: wideSource, in: syntheticArtwork)?.deletingPathExtension().lastPathComponent
+            == wideFile.deletingPathExtension().lastPathComponent,
+          "the wide name is built on the key the poster name already uses")
+} else {
+    check(false, "wide art names are computed without touching the disk")
+}
+check(TopShelfSnapshot.wideArtworkURL(for: "", in: syntheticWide) == nil
+        && TopShelfSnapshot.temporaryWideArtworkURL(for: "", in: syntheticWide) == nil,
+      "an empty source address has no wide file name")
+check(TopShelfSnapshot.maxContextScalars == 80 && TopShelfSnapshot.maxSummaryScalars == 400
+        && TopShelfSnapshot.maxGenreScalars == 80 && TopShelfSnapshot.maxLabelScalars == 60,
+      "the string bounds are 80 scalars for a context label, 400 for a summary, 80 for a genre and 60 for a section title")
+
+section("a wide image is committed by renaming its temporary file, and only inside the managed folder")
+
+do {
+    let container = try disposableDirectory("wide-commit")
+    let elsewhere = try disposableDirectory("wide-elsewhere")
+    let linkedContainer = try disposableDirectory("wide-linked")
+    defer { for directory in [container, elsewhere, linkedContainer] { try? FileManager.default.removeItem(at: directory) } }
+    let wideDirectory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+    guard let finalURL = TopShelfSnapshot.wideArtworkURL(for: wideSource, in: wideDirectory),
+          let partURL = TopShelfSnapshot.temporaryWideArtworkURL(for: wideSource, in: wideDirectory) else {
+        throw CocoaError(.fileNoSuchFile)
+    }
+    func commit(_ temporary: URL) -> URL? {
+        TopShelfSnapshot.commitWideArtwork(temporary: temporary, for: wideSource, inContainer: container)
+    }
+    func bytes(_ url: URL) -> Data? { try? Data(contentsOf: url) }
+
+    check(commit(partURL) == nil && !onDisk(wideDirectory), "a commit with nothing to store does not create the wide folder")
+    try FileManager.default.createDirectory(at: wideDirectory, withIntermediateDirectories: true)
+    check(commit(partURL) == nil && !onDisk(finalURL), "a missing temporary file commits nothing")
+
+    try jpegBytes.write(to: partURL)
+    check(samePath(commit(partURL), finalURL) && !onDisk(partURL) && bytes(finalURL) == jpegBytes,
+          "a temporary file is renamed to the final .jpg name of its source address")
+    let newer = jpegBytes + Data([0x01])
+    try newer.write(to: partURL)
+    check(samePath(commit(partURL), finalURL) && !onDisk(partURL) && bytes(finalURL) == newer,
+          "a later commit for the same source address replaces the stored image in one rename")
+
+    try Data().write(to: partURL)
+    check(commit(partURL) == nil && bytes(finalURL) == newer && onDisk(partURL),
+          "an empty temporary file is refused: the stored image stays and the temporary file is left to its owner")
+    try Data(count: TopShelfSnapshot.maxWideArtworkBytes + 1).write(to: partURL)
+    check(commit(partURL) == nil && bytes(finalURL) == newer && onDisk(partURL),
+          "a temporary file one byte over the cap never replaces a stored image")
+    try Data(count: TopShelfSnapshot.maxWideArtworkBytes).write(to: partURL)
+    check(samePath(commit(partURL), finalURL) && bytes(finalURL)?.count == TopShelfSnapshot.maxWideArtworkBytes,
+          "a temporary file exactly at the cap is stored")
+    try newer.write(to: partURL)
+    check(samePath(commit(partURL), finalURL) && bytes(finalURL) == newer, "restore the small stored image")
+
+    // Only a regular .part file that sits directly in the managed folder is ever renamed.
+    let strayPart = elsewhere.appendingPathComponent("stray.part", isDirectory: false)
+    try jpegBytes.write(to: strayPart)
+    check(commit(strayPart) == nil && onDisk(strayPart), "a temporary file outside the managed folder is refused and left alone")
+    let wrongName = wideDirectory.appendingPathComponent("pending.tmp", isDirectory: false)
+    try jpegBytes.write(to: wrongName)
+    check(commit(wrongName) == nil && onDisk(wrongName), "a file in the folder that is not a .part file is refused")
+    let subfolder = wideDirectory.appendingPathComponent("sub", isDirectory: true)
+    try FileManager.default.createDirectory(at: subfolder, withIntermediateDirectories: false)
+    let nestedPart = subfolder.appendingPathComponent("deep.part", isDirectory: false)
+    try jpegBytes.write(to: nestedPart)
+    check(commit(nestedPart) == nil && onDisk(nestedPart), "a temporary file in a subfolder is refused")
+    let linkedPart = wideDirectory.appendingPathComponent("linked.part", isDirectory: false)
+    try FileManager.default.createSymbolicLink(at: linkedPart, withDestinationURL: strayPart)
+    check(commit(linkedPart) == nil && onDisk(strayPart) && bytes(finalURL) == newer,
+          "a link named like a temporary file is refused, so nothing outside the folder is ever moved in")
+    let folderPart = wideDirectory.appendingPathComponent("folder.part", isDirectory: true)
+    try FileManager.default.createDirectory(at: folderPart, withIntermediateDirectories: false)
+    check(commit(folderPart) == nil && onDisk(folderPart), "a folder named like a temporary file is refused")
+    try jpegBytes.write(to: partURL)
+    check(TopShelfSnapshot.commitWideArtwork(temporary: partURL, for: "", inContainer: container) == nil && onDisk(partURL),
+          "an empty source address has no final name, so nothing is renamed")
+    check(TopShelfSnapshot.commitWideArtwork(temporary: partURL, for: wideSource, inContainer: elsewhere) == nil && onDisk(partURL),
+          "a temporary file is committed only into the container whose folder holds it")
+
+    // A link where the folder should be is never followed.
+    try FileManager.default.createDirectory(at: TopShelfSnapshot.storageDirectoryURL(inContainer: linkedContainer),
+                                            withIntermediateDirectories: true)
+    let linkedWide = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: linkedContainer)
+    try FileManager.default.createSymbolicLink(at: linkedWide, withDestinationURL: wideDirectory)
+    if let throughLink = TopShelfSnapshot.temporaryWideArtworkURL(for: wideSource, in: linkedWide) {
+        check(onDisk(throughLink)
+                && TopShelfSnapshot.commitWideArtwork(temporary: throughLink, for: wideSource, inContainer: linkedContainer) == nil
+                && onDisk(partURL) && bytes(finalURL) == newer,
+              "nothing is committed through a wide folder that is a link to another folder")
+    } else {
+        check(false, "name a temporary file through the linked folder")
+    }
+} catch {
+    check(false, "disposable wide commit fixture failed: \(error)")
+}
+
+section("the reader accepts a wide image only as a regular .jpg file inside the managed wide folder")
+
+do {
+    let container = try disposableDirectory("wide-reader")
+    let neighbour = try disposableDirectory("wide-neighbour")
+    let linkedContainer = try disposableDirectory("wide-reader-linked")
+    defer { for directory in [container, neighbour, linkedContainer] { try? FileManager.default.removeItem(at: directory) } }
+    let caches = TopShelfSnapshot.storageDirectoryURL(inContainer: container)
+    let artworkDirectory = TopShelfSnapshot.artworkDirectoryURL(inContainer: container)
+    let wideDirectory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+    let neighbourWide = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: neighbour)
+    let subfolder = wideDirectory.appendingPathComponent("sub", isDirectory: true)
+    for directory in [artworkDirectory, wideDirectory, neighbourWide, subfolder,
+                      wideDirectory.appendingPathComponent("folder.jpg", isDirectory: true),
+                      TopShelfSnapshot.storageDirectoryURL(inContainer: linkedContainer)] {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    func stored(_ name: String, in directory: URL) throws -> URL {
+        let url = directory.appendingPathComponent(name, isDirectory: false)
+        try jpegBytes.write(to: url)
+        return url
+    }
+    func linked(_ name: String, to target: URL) throws -> URL {
+        let url = wideDirectory.appendingPathComponent(name, isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: target)
+        return url
+    }
+    let real = try stored("real.jpg", in: wideDirectory)
+    let outside = try stored("outside.jpg", in: neighbour)
+    let pending = try stored("pending.part", in: wideDirectory)
+    let refused: [(String, String)] = try [
+        ("https://fixture.invalid/wide/a.jpg", "a remote https address"),
+        ("http://fixture.invalid/wide/a.jpg", "a remote http address"),
+        ("", "an empty string"),
+        (real.path, "a bare path with no file scheme"),
+        ("file://fixture.invalid" + real.path, "a file address that names a host"),
+        (real.absoluteString + "?v=2", "a file address with a query"),
+        (real.absoluteString + "#top", "a file address with a fragment"),
+        (outside.absoluteString, "a .jpg outside the container"),
+        (stored("poster.jpg", in: artworkDirectory).absoluteString, "a .jpg in the poster folder"),
+        (stored("beside.jpg", in: caches).absoluteString, "a .jpg beside the wide folder"),
+        (wideDirectory.appendingPathComponent("../beside.jpg", isDirectory: false).absoluteString,
+         "a path that leaves the folder through two dots"),
+        (stored("other.jpg", in: neighbourWide).absoluteString, "a .jpg in another container's wide folder"),
+        (linked("escape.jpg", to: outside).absoluteString, "a link in the folder that points outside it"),
+        (linked("dangling.jpg", to: wideDirectory.appendingPathComponent("gone.jpg", isDirectory: false)).absoluteString,
+         "a link to nothing"),
+        (linked("renamed.jpg", to: pending).absoluteString, "a link in the folder that points at a temporary file"),
+        (wideDirectory.appendingPathComponent("missing.jpg", isDirectory: false).absoluteString, "a missing file"),
+        (pending.absoluteString, "a .part file in the folder"),
+        (stored("earlier.image", in: wideDirectory).absoluteString, "a .image file in the folder"),
+        (stored("photo.jpeg", in: wideDirectory).absoluteString, "a .jpeg file in the folder"),
+        (stored("LOUD.JPG", in: wideDirectory).absoluteString, "an upper-case extension"),
+        (stored("plain", in: wideDirectory).absoluteString, "a file with no extension"),
+        (wideDirectory.appendingPathComponent("folder.jpg", isDirectory: false).absoluteString, "a folder named like an image"),
+        (stored("nested.jpg", in: subfolder).absoluteString, "a .jpg in a subfolder"),
+    ]
+    func row(wide: String?) -> TopShelfSnapshot.Item {
+        TopShelfSnapshot.Item(id: "tt0111161", type: "movie", title: "A Title", poster: "https://fixture.invalid/poster.jpg",
+                              progress: 0.42, wide: wide, context: "Continue Watching", summary: "A short summary.", genre: "Drama")
+    }
+    func shown(_ wide: String, in directory: URL?) -> TopShelfSnapshot.Item? {
+        TopShelfSnapshot.displayable(row(wide: wide), artworkDirectory: artworkDirectory, wideDirectory: directory)
+    }
+    for (wide, name) in refused {
+        check(shown(wide, in: wideDirectory) == row(wide: nil), "\(name) is not wide art: the field is removed and the row is kept")
+    }
+    check(shown(real.absoluteString, in: wideDirectory) == row(wide: real.absoluteString),
+          "a real .jpg file in the managed wide folder is kept, and its address is not rewritten")
+    check(shown(real.absoluteString, in: nil) == row(wide: nil), "without a wide folder no wide art is accepted")
+    check(shown(real.absoluteString, in: neighbourWide) == row(wide: nil),
+          "a file is wide art only for the container whose folder holds it")
+    let alias = try linked("alias.jpg", to: real)
+    check(shown(alias.absoluteString, in: wideDirectory) == row(wide: alias.absoluteString),
+          "a link that stays in the folder and ends at a real .jpg is the file it points at")
+    let respelled = URL(fileURLWithPath: "/private" + real.path, isDirectory: false)
+    if onDisk(respelled) {
+        check(shown(respelled.absoluteString, in: wideDirectory) == row(wide: respelled.absoluteString),
+              "the same file reached through another spelling of the container path is still inside the folder")
+    }
+    let richStored = richItem.replacingWide(real.absoluteString)
+    check(TopShelfSnapshot.displayable(richStored.replacingPoster("http://fixture.invalid/poster.jpg"),
+                                       artworkDirectory: artworkDirectory, wideDirectory: wideDirectory) == richStored.replacingPoster(nil),
+          "a refused poster is stripped while a managed wide image, context, summary and genre stay on the row")
+    check(TopShelfSnapshot.displayable(row(wide: real.absoluteString).replacingProgress(2),
+                                       artworkDirectory: artworkDirectory, wideDirectory: wideDirectory) == nil,
+          "a row whose progress is out of range is still refused whole, whatever art it names")
+
+    // A link where the folder should be is never followed, even to a folder that holds a real image.
+    let linkedWide = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: linkedContainer)
+    try FileManager.default.createSymbolicLink(at: linkedWide, withDestinationURL: wideDirectory)
+    let throughLink = linkedWide.appendingPathComponent("real.jpg", isDirectory: false)
+    check(onDisk(throughLink)
+            && TopShelfSnapshot.displayable(row(wide: throughLink.absoluteString), artworkDirectory: nil, wideDirectory: linkedWide)
+                == row(wide: nil),
+          "a wide folder that is itself a link to another folder gives no wide art")
+
+    section("the reader bounds every string a row carries")
+
+    let accent = "e\u{0301}"   // one character, two Unicode scalars
+    func bounded(context: String? = "Continue Watching", summary: String? = "A short summary.",
+                 genre: String? = "Drama") -> TopShelfSnapshot.Item? {
+        TopShelfSnapshot.displayable(TopShelfSnapshot.Item(id: "tt0111161", type: "movie", title: "A Title", poster: nil, progress: 0.42,
+                                                           context: context, summary: summary, genre: genre),
+                                     artworkDirectory: nil, wideDirectory: nil)
+    }
+    check(bounded(context: scalars(80))?.context == scalars(80), "a context label of exactly 80 scalars is kept")
+    let longContext = bounded(context: scalars(81))
+    check(longContext != nil && longContext?.context == nil && longContext?.summary == "A short summary." && longContext?.genre == "Drama",
+          "an over-long context label is dropped: the row, its summary and its genre stay")
+    check(bounded(context: String(repeating: accent, count: 40))?.context != nil
+            && bounded(context: String(repeating: accent, count: 41)).map { $0.context == nil } == true,
+          "a bound counts Unicode scalars, not characters")
+    check(bounded(summary: scalars(400))?.summary == scalars(400), "a summary of exactly 400 scalars is kept whole")
+    let cutSummary = bounded(summary: scalars(401))
+    check(cutSummary?.summary == scalars(400) && cutSummary?.context == "Continue Watching" && cutSummary?.genre == "Drama",
+          "an over-long summary is truncated to its first 400 scalars and nothing else on the row changes")
+    let accented = bounded(summary: "S" + String(repeating: accent, count: 10_000))?.summary
+    check(accented?.unicodeScalars.count == 400 && accented?.hasPrefix("S" + accent) == true,
+          "a summary of combining marks is cut by scalars, so it cannot stay long by being few characters")
+    check(bounded(genre: scalars(80))?.genre == scalars(80), "a genre of exactly 80 scalars is kept")
+    let longGenre = bounded(genre: scalars(81))
+    check(longGenre != nil && longGenre?.genre == nil && longGenre?.context == "Continue Watching" && longGenre?.summary == "A short summary.",
+          "an over-long genre is dropped: the row, its context label and its summary stay")
+    check(bounded(context: "", summary: "", genre: "")
+            == TopShelfSnapshot.Item(id: "tt0111161", type: "movie", title: "A Title", poster: nil, progress: 0.42,
+                                     context: "", summary: "", genre: ""),
+          "empty strings are inside every bound and pass unchanged")
+
+    section("the reader applies the row rules to a whole file, drops repeated titles, and never repairs the file")
+
+    let labels = TopShelfSnapshot.Labels(continueWatching: "Continue Watching", recommended: "Recommended")
+    let snapshot = TopShelfSnapshot.snapshotFileURL(inContainer: container)
+    func entry(_ id: String, _ type: String, _ title: String, progress: Double = 0, wide: String? = nil, context: String? = nil,
+               summary: String? = nil, genre: String? = nil) -> TopShelfSnapshot.Item {
+        TopShelfSnapshot.Item(id: id, type: type, title: title, poster: nil, progress: progress, wide: wide, context: context,
+                              summary: summary, genre: genre)
+    }
+    let continuing = [
+        entry("tt0000001", "movie", "Stored", progress: 0.25, wide: real.absoluteString, context: "Continue Watching"),
+        entry("tt0000002", "series", "Remote", progress: 0.5, wide: "https://fixture.invalid/wide/b.jpg", context: scalars(81),
+              summary: scalars(5_000), genre: scalars(81)),
+        entry("tt0000003", "movie", "Pending", progress: 0.75, wide: pending.absoluteString),
+    ]
+    let suggested = [
+        entry("tt0000001", "movie", "Repeats a Continue Watching title"),
+        entry("tt0000001", "series", "Same id, other type"),
+        entry("tt0000004", "movie", "Pick", wide: real.absoluteString),
+        entry("tt0000004", "movie", "Pick again"),
+        entry("tt0000002", "series", "Repeats another Continue Watching title"),
+    ]
+    check(TopShelfSnapshot.writeResult(.init(items: continuing, recommended: suggested, layout: .spotlight, labels: labels),
+                                       inContainer: container) == .written,
+          "publish a file with unusable wide addresses, over-long strings and repeated titles")
+    let publishedBytes = try Data(contentsOf: snapshot)
+    let read = TopShelfSnapshot.readResult(inContainer: container)
+    check(read.status == .ready && read.items.map(\.id) == ["tt0000001", "tt0000002", "tt0000003"],
+          "a row is never dropped for its wide art or its strings")
+    check(read.items.map(\.wide) == [real.absoluteString, nil, nil],
+          "only the stored .jpg survives as wide art: a remote address and a temporary name are removed")
+    check(read.items.count == 3 && read.items[1].context == nil && read.items[1].summary == scalars(400) && read.items[1].genre == nil,
+          "the string bounds apply to a row read from a file")
+    check(read.recommended.map(\.title) == ["Same id, other type", "Pick"],
+          "a recommended row equal to a Continue Watching row by type and id is dropped, and a repeated recommended row is kept once")
+    check(read.recommended.last?.wide == real.absoluteString, "a recommended row passes the same wide art check")
+    check(try Data(contentsOf: snapshot) == publishedBytes, "refusing parts of a file never rewrites, repairs or deletes it")
+
+    let refusedRow = [entry("tt0000009", "movie", "Out of range", progress: 2)]
+    let sameTitle = [entry("tt0000009", "movie", "Still suggested")]
+    check(TopShelfSnapshot.writeResult(.init(items: refusedRow, recommended: sameTitle, layout: .rows, labels: nil),
+                                       inContainer: container) == .written,
+          "publish a refused Continue Watching row beside a recommended row for the same title")
+    let afterRefusal = TopShelfSnapshot.readResult(inContainer: container)
+    check(afterRefusal.items.isEmpty && afterRefusal.recommended == sameTitle,
+          "a recommended row stays when the Continue Watching row with its identity was itself refused")
+
+    func readLabels(_ written: TopShelfSnapshot.Labels?) -> TopShelfSnapshot.Labels? {
+        _ = TopShelfSnapshot.writeResult(.init(items: [continuing[0]], recommended: [], layout: .rows, labels: written),
+                                         inContainer: container)
+        return TopShelfSnapshot.readResult(inContainer: container).labels
+    }
+    check(readLabels(.init(continueWatching: scalars(60), recommended: "Empfohlen"))
+            == .init(continueWatching: scalars(60), recommended: "Empfohlen"),
+          "section titles of at most 60 scalars are read as written")
+    check(readLabels(.init(continueWatching: "Weiterschauen", recommended: scalars(5_000)))
+            == .init(continueWatching: "Weiterschauen", recommended: "Recommended"),
+          "a section title of 5,000 characters falls back to the English literal and the other title is kept")
+    check(readLabels(.init(continueWatching: scalars(61), recommended: ""))
+            == .init(continueWatching: "Continue Watching", recommended: "Recommended"),
+          "a title one scalar over the bound and an empty title both fall back to the English literals")
+    check(readLabels(nil) == nil, "a file without labels still reads as having none")
+
+    check(TopShelfSnapshot.writeResult(.init(items: [], recommended: [], layout: .spotlight, labels: labels),
+                                       inContainer: container) == .written,
+          "publish an empty content while images are still in the wide folder")
+    let emptied = TopShelfSnapshot.readResult(inContainer: container)
+    check(emptied.status == .empty && emptied.items.isEmpty && emptied.recommended.isEmpty,
+          "both parts empty reads as empty, whatever layout and labels the file carries")
+    check(onDisk(real) && onDisk(pending) && onDisk(alias),
+          "an empty content with files left in the wide folder still reads as empty: the reader lists and removes nothing there")
+} catch {
+    check(false, "disposable wide reader fixture failed: \(error)")
+}
+
+section("pruning and clearing wide art touch the wide folder and nothing else")
+
+do {
+    let container = try disposableDirectory("wide-prune")
+    let target = try disposableDirectory("wide-prune-target")
+    defer { for directory in [container, target] { try? FileManager.default.removeItem(at: directory) } }
+    let artworkDirectory = TopShelfSnapshot.artworkDirectoryURL(inContainer: container)
+    let wideDirectory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+    func stored(_ name: String, in directory: URL) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(name, isDirectory: false)
+        try jpegBytes.write(to: url)
+        return url
+    }
+    let keptA = try stored("a.jpg", in: wideDirectory)
+    let keptB = try stored("b.jpg", in: wideDirectory)
+    let stale = try stored("stale.jpg", in: wideDirectory)
+    let leftover = try stored("leftover.part", in: wideDirectory)
+    let poster = try stored("poster.webp", in: artworkDirectory)
+    let bystander = try stored("another-app.plist", in: container)
+    let snapshot = TopShelfSnapshot.snapshotFileURL(inContainer: container)
+    check(TopShelfSnapshot.writeResult([TopShelfSnapshot.Item(id: "tt1", type: "movie", title: "Row", poster: nil, progress: 0.5)],
+                                       inContainer: container) == .written, "publish a row beside the art folders")
+
+    let respelledB = wideDirectory.appendingPathComponent("sub/../b.jpg", isDirectory: false)
+    TopShelfSnapshot.pruneWideArtwork(keeping: [keptA, respelledB], inContainer: container)
+    check(onDisk(keptA) && onDisk(keptB), "a prune keeps every named file, however its path is spelled")
+    check(!onDisk(stale) && !onDisk(leftover), "a prune removes every other entry, a leftover temporary file included")
+    check(onDisk(wideDirectory) && onDisk(poster) && onDisk(snapshot) && onDisk(bystander),
+          "a prune leaves the folder itself, the poster folder, the snapshot and other files alone")
+    TopShelfSnapshot.pruneWideArtwork(keeping: [], inContainer: container)
+    check(!onDisk(keptA) && !onDisk(keptB) && onDisk(wideDirectory), "a prune that keeps nothing empties the folder and leaves it in place")
+
+    let again = try stored("a.jpg", in: wideDirectory)
+    TopShelfSnapshot.clearArtworkCache(inContainer: container)
+    check(!onDisk(artworkDirectory) && onDisk(again), "clearing the poster folder leaves wide art alone")
+    TopShelfSnapshot.clearWideArtworkCache(inContainer: container)
+    check(!onDisk(wideDirectory) && onDisk(snapshot) && onDisk(bystander), "clearing wide art removes the wide folder and nothing else")
+    TopShelfSnapshot.pruneWideArtwork(keeping: [keptA], inContainer: container)
+    TopShelfSnapshot.clearWideArtworkCache(inContainer: container)
+    check(!onDisk(wideDirectory) && onDisk(snapshot) && onDisk(bystander), "pruning or clearing a folder that is not there does nothing")
+
+    // A link put where the folder should be is never followed: what it points at is not ours to delete.
+    let precious = try stored("precious.jpg", in: target)
+    try FileManager.default.createSymbolicLink(at: wideDirectory, withDestinationURL: target)
+    TopShelfSnapshot.pruneWideArtwork(keeping: [], inContainer: container)
+    check(onDisk(precious) && !onDisk(wideDirectory),
+          "a prune removes a link put where the folder should be and leaves the folder it pointed at untouched")
+    try FileManager.default.createSymbolicLink(at: wideDirectory, withDestinationURL: target)
+    TopShelfSnapshot.clearWideArtworkCache(inContainer: container)
+    check(onDisk(precious) && onDisk(target) && !onDisk(wideDirectory),
+          "clearing removes such a link and never the folder behind it")
+} catch {
+    check(false, "disposable wide prune fixture failed: \(error)")
 }
 
 // MARK: Result

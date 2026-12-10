@@ -392,6 +392,12 @@ enum TopShelfSnapshot {
     /// single grapheme with thousands of combining marks; ordinary publications are not truncated.
     static let maxOverflowTitleScalars = 512
 
+    /// Longest text the reader shows beside a title, counted in Unicode scalars so that one character built
+    /// from many combining marks cannot pass as short. The file is untrusted, so the reader applies these on
+    /// every read: a context label or a genre over its bound is removed, a summary over its bound is cut to
+    /// its first scalars, and a section title over its bound is replaced by its English literal.
+    static let maxContextScalars = 80, maxSummaryScalars = 400, maxGenreScalars = 80, maxLabelScalars = 60
+
     /// Payload schema version. Bumped when the shape changes so an OLD extension paired with a NEW
     /// app (or the reverse, mid-update) rejects a payload it cannot read instead of mis-rendering it.
     /// A version mismatch reads as "no content", which shows the static image: the correct degrade.
@@ -482,6 +488,16 @@ enum TopShelfSnapshot {
         }
 
         func replacingSummary(_ summary: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        func replacingContext(_ context: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        func replacingGenre(_ genre: String?) -> Item {
             Item(id: id, type: type, title: title, poster: poster, progress: progress,
                  wide: wide, context: context, summary: summary, genre: genre)
         }
@@ -803,6 +819,121 @@ enum TopShelfSnapshot {
         try? FileManager.default.removeItem(at: artworkDirectoryURL(inContainer: container))
     }
 
+    // MARK: Managed wide artwork
+
+    /// Exact App Group subfolder for the 16:9 images a spotlight shows, beside the poster folder. The app is
+    /// its only writer. The reader accepts a row's wide address only when it names a file in this folder and
+    /// never lists the folder, so a file that no row names is never shown.
+    static let wideArtworkDirectoryName = "top-shelf-wide"
+
+    /// Most bytes one stored wide image may have. A larger temporary file is never renamed into place.
+    static let maxWideArtworkBytes = 4 * 1024 * 1024
+
+    private static let wideArtworkExtension = "jpg"
+    private static let temporaryWideArtworkExtension = "part"
+
+    static func wideArtworkDirectoryURL(inContainer container: URL) -> URL {
+        storageDirectoryURL(inContainer: container).appendingPathComponent(wideArtworkDirectoryName, isDirectory: true)
+    }
+
+    /// The file one source address is stored at: the key the poster names use, always with the extension
+    /// `jpg`, because a stored wide image is a JPEG whatever its source address ends in. It depends on the
+    /// address alone, so publishing the same titles again names the same files and changes nothing. This only
+    /// computes a path; it does not create the folder or touch the disk.
+    static func wideArtworkURL(for sourceURL: String, in directory: URL) -> URL? {
+        guard !sourceURL.isEmpty else { return nil }
+        return directory.appendingPathComponent("\(artworkKey(sourceURL)).\(wideArtworkExtension)", isDirectory: false)
+    }
+
+    /// Where the bytes for one source address are written before they are committed: the same key with the
+    /// extension `part`, in the same folder, so the commit is one rename. The reader never accepts this name.
+    static func temporaryWideArtworkURL(for sourceURL: String, in directory: URL) -> URL? {
+        guard !sourceURL.isEmpty else { return nil }
+        return directory.appendingPathComponent("\(artworkKey(sourceURL)).\(temporaryWideArtworkExtension)", isDirectory: false)
+    }
+
+    /// Move one finished temporary file to the final name of its source address and return that name.
+    ///
+    /// The move is a single rename inside the wide folder, so the extension sees the previous image or the
+    /// new one and never a partly written file. Nothing is moved, created or removed unless the temporary
+    /// file is a regular `.part` file directly inside this container's wide folder, that folder is a real
+    /// folder and not a link, and the file is neither empty nor larger than `maxWideArtworkBytes`. A refused
+    /// temporary file is left for the task that wrote it to delete.
+    static func commitWideArtwork(temporary: URL, for sourceURL: String, inContainer container: URL) -> URL? {
+        let directory = wideArtworkDirectoryURL(inContainer: container)
+        guard let destination = wideArtworkURL(for: sourceURL, in: directory),
+              temporary.isFileURL, temporary.pathExtension == temporaryWideArtworkExtension,
+              isRealDirectory(directory), isDirectChild(temporary, of: directory),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: temporary.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = (attributes[.size] as? NSNumber)?.int64Value,
+              size > 0, size <= Int64(maxWideArtworkBytes) else { return nil }
+        guard rename(temporary.path, destination.path) == 0 else { return nil }
+        return destination
+    }
+
+    /// Remove the wide folder with everything in it, and nothing above it. A link found in its place is
+    /// removed as a link: the folder it points at is left alone.
+    static func clearWideArtworkCache() {
+        guard let container = containerURL else { return }
+        clearWideArtworkCache(inContainer: container)
+    }
+
+    static func clearWideArtworkCache(inContainer container: URL) {
+        try? FileManager.default.removeItem(atPath: wideArtworkDirectoryURL(inContainer: container).path)
+    }
+
+    /// Remove every entry of the wide folder except the files named in `urls`. Files are matched by name, so
+    /// two spellings of one container path keep the same files. Only direct entries of the folder are removed
+    /// and the folder itself stays. A link found where the folder should be is removed as a link and never
+    /// followed. This is the app's cleanup: the reader never calls it and never lists the folder.
+    static func pruneWideArtwork(keeping urls: Set<URL>, inContainer container: URL) {
+        let directory = wideArtworkDirectoryURL(inContainer: container)
+        guard isRealDirectory(directory) else {
+            if entryType(of: directory) == .typeSymbolicLink { try? FileManager.default.removeItem(atPath: directory.path) }
+            return
+        }
+        let kept = Set(urls.map(\.lastPathComponent))
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names where !kept.contains(name) {
+            try? FileManager.default.removeItem(atPath: directory.appendingPathComponent(name, isDirectory: false).path)
+        }
+    }
+
+    /// What a path names on disk right now. The answer describes the entry itself, never the target of a
+    /// link, and is read without the per-URL resource cache, so a check made after the disk changed sees the
+    /// change.
+    private static func entryType(of url: URL) -> FileAttributeType? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+    }
+
+    /// True only for a real folder. A link put where a managed folder should be is not one, so nothing is
+    /// read, stored or removed through it.
+    private static func isRealDirectory(_ url: URL) -> Bool {
+        entryType(of: url) == .typeDirectory
+    }
+
+    /// Whether `url` names an entry directly inside `directory`. The folder's real location is compared, so
+    /// two spellings of one container path agree; the entry's own last component is not resolved.
+    private static func isDirectChild(_ url: URL, of directory: URL) -> Bool {
+        url.standardizedFileURL.deletingLastPathComponent().resolvingSymlinksInPath().path
+            == directory.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    /// Whether a row's `wide` value is an image this container's app stored: a file address with no host,
+    /// query or fragment whose name ends in `.jpg` and which resolves, links followed, to a regular `.jpg`
+    /// file directly inside the managed wide folder. A remote address, a file anywhere else, a temporary
+    /// name, a missing file and a link that leaves the folder all fail. Exactly one path is examined.
+    private static func acceptsWideArtwork(_ wide: String, wideDirectory: URL?) -> Bool {
+        guard let directory = wideDirectory, let url = URL(string: wide), url.isFileURL,
+              (url.host ?? "").isEmpty, url.query == nil, url.fragment == nil,
+              url.pathExtension == wideArtworkExtension, isRealDirectory(directory) else { return false }
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        return resolved.pathExtension == wideArtworkExtension
+            && isDirectChild(resolved, of: directory)
+            && entryType(of: resolved) == .typeRegular
+    }
+
     // MARK: Read (extension side)
 
     /// The current snapshot's items, or [] when there is nothing to show: no container, no file yet,
@@ -851,12 +982,16 @@ enum TopShelfSnapshot {
         guard let url else { return .init(status: .noContainer, items: []) }
         let result = inspectPayload(from: url)
         guard let content = result.payload?.content else { return .init(status: result.status, items: []) }
-        let directory = url.deletingLastPathComponent().appendingPathComponent(artworkDirectoryName, isDirectory: true)
+        // Both managed folders sit beside the snapshot file, so a row can only name art of its own container.
+        let storage = url.deletingLastPathComponent()
+        let artwork = storage.appendingPathComponent(artworkDirectoryName, isDirectory: true)
+        let wide = storage.appendingPathComponent(wideArtworkDirectoryName, isDirectory: true)
         // Both parts come from the same untrusted file, so a recommended row passes the same checks.
-        return .init(status: result.status,
-                     items: content.items.compactMap { displayable($0, artworkDirectory: directory) },
-                     recommended: content.recommended.compactMap { displayable($0, artworkDirectory: directory) },
-                     layout: content.layout, labels: content.labels)
+        let rows = uniqueRows(
+            continueWatching: content.items.compactMap { displayable($0, artworkDirectory: artwork, wideDirectory: wide) },
+            recommended: content.recommended.compactMap { displayable($0, artworkDirectory: artwork, wideDirectory: wide) })
+        return .init(status: result.status, items: rows.continueWatching, recommended: rows.recommended,
+                     layout: content.layout, labels: content.labels.map { displayLabels($0) })
     }
 
     /// An explicit file seam keeps fixtures out of the real App Group. Invalid input is read-only:
@@ -867,22 +1002,72 @@ enum TopShelfSnapshot {
 
     /// The snapshot file is untrusted input: under a signing service's shared group another app could have
     /// written it. A row is shown only when its action round-trips through the app's own link parser, and
-    /// its progress satisfies TVServices' 0...1 contract, and its poster is https or a file inside
-    /// the managed artwork folder. Reject malformed rows without repairing the shared cache.
-    static func displayable(_ item: Item, artworkDirectory: URL?) -> Item? {
+    /// its progress satisfies TVServices' 0...1 contract. A row that passes is never dropped for anything
+    /// else it carries; a field that fails its own check is removed alone:
+    /// - the poster must be https or a file inside the managed artwork folder;
+    /// - the wide image must be a regular `.jpg` file directly inside the managed wide folder;
+    /// - a context label or a genre over its bound is removed, and a summary over its bound is cut to it.
+    /// Reject malformed rows without repairing the shared cache.
+    static func displayable(_ item: Item, artworkDirectory: URL?, wideDirectory: URL?) -> Item? {
         guard hasValidAction(type: item.type, id: item.id),
               item.progress.isFinite, (0...1).contains(item.progress) else { return nil }
-        guard let poster = item.poster else { return item }
-        let accepted: Bool
-        if let url = URL(string: poster), url.scheme?.lowercased() == "https", url.host?.isEmpty == false {
-            accepted = true
-        } else if let url = URL(string: poster), url.isFileURL, let directory = artworkDirectory {
-            let base = directory.standardizedFileURL.resolvingSymlinksInPath().path + "/"
-            accepted = url.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(base)
-        } else {
-            accepted = false
+        var shown = item
+        if let poster = item.poster {
+            let accepted: Bool
+            if let url = URL(string: poster), url.scheme?.lowercased() == "https", url.host?.isEmpty == false {
+                accepted = true
+            } else if let url = URL(string: poster), url.isFileURL, let directory = artworkDirectory {
+                let base = directory.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+                accepted = url.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(base)
+            } else {
+                accepted = false
+            }
+            if !accepted { shown = shown.replacingPoster(nil) }
         }
-        return accepted ? item : item.replacingPoster(nil)
+        if let wide = item.wide, !acceptsWideArtwork(wide, wideDirectory: wideDirectory) {
+            shown = shown.replacingWide(nil)
+        }
+        if let context = item.context, context.unicodeScalars.count > maxContextScalars {
+            shown = shown.replacingContext(nil)
+        }
+        if let summary = item.summary, summary.unicodeScalars.count > maxSummaryScalars {
+            shown = shown.replacingSummary(clipped(summary, toScalars: maxSummaryScalars))
+        }
+        if let genre = item.genre, genre.unicodeScalars.count > maxGenreScalars {
+            shown = shown.replacingGenre(nil)
+        }
+        return shown
+    }
+
+    /// The first `limit` Unicode scalars of a text, or the whole text when it is no longer than that.
+    static func clipped(_ text: String, toScalars limit: Int) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.prefix(max(0, limit))))
+    }
+
+    /// The two section titles in English, shown for a file that carries no usable title of its own. The
+    /// extension has no string catalog, so these literals are the only text it holds itself.
+    static let fallbackLabels = Labels(continueWatching: "Continue Watching", recommended: "Recommended")
+
+    /// The section titles to show for what a file carried: each title as written when it is not empty and
+    /// within `maxLabelScalars`, otherwise its English literal. Missing labels give both literals.
+    static func displayLabels(_ labels: Labels?) -> Labels {
+        func title(_ written: String?, or literal: String) -> String {
+            guard let written, !written.isEmpty, written.unicodeScalars.count <= maxLabelScalars else { return literal }
+            return written
+        }
+        return Labels(continueWatching: title(labels?.continueWatching, or: fallbackLabels.continueWatching),
+                      recommended: title(labels?.recommended, or: fallbackLabels.recommended))
+    }
+
+    /// Both parts with every row that repeats an earlier row's shelf identifier removed, Continue Watching
+    /// rows first. The system requires each identifier to be unique among the items it is handed, so a
+    /// recommended title that is also in progress is shown once, as the row the viewer can resume.
+    private static func uniqueRows(continueWatching: [Item], recommended: [Item])
+        -> (continueWatching: [Item], recommended: [Item]) {
+        var seen = Set<String>()
+        let first = continueWatching.filter { seen.insert($0.shelfIdentifier).inserted }
+        let second = recommended.filter { seen.insert($0.shelfIdentifier).inserted }
+        return (first, second)
     }
 
     private static func readPayload(from url: URL) -> Payload? {
