@@ -1,0 +1,118 @@
+{
+  "schema": 1,
+  "about": "Shared glass tokens for every VortX app. Each platform has a parity test that reads this file and fails when its own constants drift. Values under 'platform' are deliberate per-platform differences that a later wave converges; change them here and in the code together.",
+  "tests": {
+    "apple": "app/Tests/GlassTokensParityTests.swift (scripts/test-glass-tokens.sh)",
+    "android": "android/app/src/test/kotlin/com/vortx/android/ui/theme/GlassTokensParityTest.kt",
+    "web": "webapp/src/lib/glass-tokens.test.mjs"
+  },
+  "tiers": ["solid", "tint", "frost", "liquid"],
+  "roleCaps": {
+    "chrome": "liquid",
+    "primaryAction": "liquid",
+    "panel": "frost",
+    "toast": "frost",
+    "field": "frost",
+    "content": "frost",
+    "badge": "frost",
+    "strip": "frost"
+  },
+  "color": {
+    "scrim": "#141110",
+    "inkPrimary": "#F6F1E9",
+    "rimContrast": "#BCB1A1",
+    "rimContrastAlpha": 0.70,
+    "rimBottom": [0.949, 0.925, 0.886]
+  },
+  "alpha": {
+    "bar": 0.55,
+    "pill": 0.50,
+    "card": 0.50,
+    "rowFocus": 0.64,
+    "panel": 0.74,
+    "badge": 0.72,
+    "field": 0.62,
+    "chipSelected": 0.20
+  },
+  "rim": {
+    "defaultTop": 0.14,
+    "bottomFactor": 0.42,
+    "width": 1
+  },
+  "shadowAlpha": {
+    "bar": 0.50,
+    "pill": 0.45,
+    "disc": 0.26,
+    "card": 0.28,
+    "panel": 0.55,
+    "toast": 0.40
+  },
+  "radius": {
+    "card": 16,
+    "chip": 12,
+    "control": 14
+  },
+  "legibility": {
+    "about": "The smallest scrim alpha over a pure white backdrop at which each ink still reaches 4.5:1. Liquid tints must sit at or above these floors.",
+    "worstBackdrop": "#FFFFFF",
+    "minimumRatio": 4.5,
+    "floor": {
+      "white": 0.575,
+      "inkPrimary": 0.609,
+      "inkSecondaryWeb": 0.700
+    },
+    "liquidTint": {
+      "primary": 0.61,
+      "secondary": 0.70
+    }
+  },
+  "platform": {
+    "apple": {
+      "inkSecondary": "#BCB1A1",
+      "alpha": {
+        "disc": 0.66,
+        "prominentTint": 0.90,
+        "cinemaTint": 0.10,
+        "active": 0.16
+      },
+      "sheenTop": 0.09,
+      "rimTopScale": 1.9,
+      "rimTopMax": 0.42,
+      "rimMidFactor": 0.30,
+      "shadow": {
+        "bar": { "radius": 22, "y": 14 },
+        "pill": { "radius": 16, "y": 8 },
+        "disc": { "radius": 6, "y": 3 },
+        "card": { "radius": 10, "y": 5 },
+        "panel": { "radius": 30, "y": 18 },
+        "toast": { "radius": 18, "y": 10 }
+      }
+    },
+    "android": {
+      "inkSecondary": "#BCB1A1",
+      "alpha": {
+        "prominentTint": 0.66
+      },
+      "sheenTop": 0.06,
+      "rimTopScale": 1.0,
+      "radiusPill": 999,
+      "shadowElevationDp": {
+        "bar": 20,
+        "pill": 14,
+        "disc": 5,
+        "card": 9,
+        "panel": 26,
+        "toast": 16
+      }
+    },
+    "web": {
+      "inkSecondary": "#D4CFC1",
+      "radiusPill": 999,
+      "tabBar": {
+        "fill": [33, 28, 22, 0.72],
+        "blurPx": 22,
+        "saturate": 1.3
+      }
+    }
+  }
+}
