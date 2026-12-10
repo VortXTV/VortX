@@ -356,9 +356,67 @@ extension UsenetNodeClient {
               "with own providers a failed local play never starts a new cloud download")
         let ownExplicit = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream)
         if case .failed(let message) = ownExplicit {
-            check(message == UsenetFailureMessage.forLocalReason("http_503_resource_limit"),
-                  "explicit failure explains the provider route's actual reason")
-        } else { check(false, "explicit failure explains the provider route's actual reason") }
+            check(message == UsenetFailureMessage.forLocalReason("http_503_resource_limit")! + " "
+                    + UsenetFailureMessage.torBoxNotTried,
+                  "explicit failure explains the provider route's actual reason and that TorBox wasn't tried")
+        } else { check(false, "explicit failure explains the provider route's actual reason and that TorBox wasn't tried") }
+
+        // An explicit tap on a row TorBox already has cached plays from TorBox (a cached create starts no new
+        // download) instead of trying the own providers first.
+        let cachedNZB = "https://fixture.invalid/failure"
+        let createsBeforeCachedTap = try await creates().count
+        let cachedTap = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream,
+                                                                         torBoxCachedUsenetURLs: [cachedNZB])
+        let cachedTapAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        let createsAfterCachedTap = try await creates().count
+        if case .ready(let ref) = cachedTap {
+            check(ref.usenetRoute == .torBoxCloud && cachedTapAllowedCreate == true
+                  && createsAfterCachedTap == createsBeforeCachedTap,
+                  "an explicit tap honours TorBox's cached marker without trying own providers")
+        } else { check(false, "an explicit tap honours TorBox's cached marker without trying own providers") }
+
+        // A new attempt never shows an earlier attempt's reason: here the cloud-only attempt fails on its own.
+        _ = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream)
+        await FixtureCloudResolver.shared.setError(.providerError("fixture"))
+        let staleCheck = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream,
+                                                                          torBoxCachedUsenetURLs: [cachedNZB])
+        await FixtureCloudResolver.shared.setError(nil)
+        if case .failed(let message) = staleCheck {
+            check(message != UsenetFailureMessage.forLocalReason("http_503_resource_limit")
+                  && !message.contains(UsenetFailureMessage.forLocalReason("http_503_resource_limit")!),
+                  "a new attempt clears the previous attempt's failure reason")
+        } else { check(false, "a new attempt clears the previous attempt's failure reason") }
+
+        // Own providers failing in a way TorBox can fix lets TorBox download this NZB once per account, even
+        // after the resolver is rebuilt; later taps never start another download.
+        let timeoutStream = FixtureStream(usenetURLs: ["https://fixture.invalid/provider-timeout"],
+                                          usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let firstFallback = await ownProviders.resolveExplicitUsenetPlayback(for: timeoutStream)
+        let firstFallbackAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        if case .ready(let ref) = firstFallback {
+            check(ref.usenetRoute == .torBoxCloud && firstFallbackAllowedCreate == true,
+                  "own providers timing out let TorBox download this NZB once")
+        } else { check(false, "own providers timing out let TorBox download this NZB once") }
+        let rebuiltCoordinator = CoordinatorFixture(savedServers: ownProviders.savedServers)
+        let repeatedFallback = await rebuiltCoordinator.resolveExplicitUsenetPlayback(for: timeoutStream)
+        let repeatedAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        if case .failed(let message) = repeatedFallback {
+            check(repeatedAllowedCreate == false
+                  && message.hasPrefix(UsenetFailureMessage.forLocalReason("http_504_provider_timeout")!),
+                  "a failed local try never starts repeated TorBox downloads")
+        } else { check(false, "a failed local try never starts repeated TorBox downloads") }
+
+        // An indexer refusal never starts a TorBox download (TorBox would fetch the same refused link), and the
+        // message names the indexer, not TorBox.
+        let refusedStream = FixtureStream(usenetURLs: ["https://fixture.invalid/indexer-refused"],
+                                          usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let refused = await ownProviders.resolveExplicitUsenetPlayback(for: refusedStream)
+        let refusedAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        if case .failed(let message) = refused {
+            check(refusedAllowedCreate == false
+                  && message == UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_501"),
+                  "an indexer refusal never starts a TorBox download and says the indexer refused")
+        } else { check(false, "an indexer refusal never starts a TorBox download and says the indexer refused") }
         check(UsenetFailureMessage.forLocalReason("http_504_provider_timeout")?.contains("in time") == true
               && UsenetFailureMessage.forLocalReason("selection_unmatched")?.contains("episode") == true
               && UsenetFailureMessage.forLocalReason("http_502_provider_unavailable")?.contains("couldn't fetch") == true
@@ -489,6 +547,8 @@ extension UsenetNodeClient {
         CoreBridge.shared.generation = UUID()
         await outputGate.release()
         check(await outputWait.value == nil, "actual cloud worker rejects result after original owner retires")
+        check(FixtureProbeLines.shared.snapshot.contains { $0.contains("owner check failed check=native_playback_context") },
+              "the cloud leg logs which owner check cancelled it")
 
         await FixtureCloudResolver.shared.setError(nil)
         let cloudOnlyGate = FixtureWarmGate()

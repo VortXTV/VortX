@@ -3881,7 +3881,8 @@ struct iOSDetailView: View {
         if stream.isUsenet {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=movie \(UsenetPlaybackDiagnostics.routes(stream))")
-            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(for: stream)
+            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
+                for: stream, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
             DiagnosticsLog.log("usenet", "explicit play surface=movie \(UsenetPlaybackDiagnostics.outcome(result, startedAt: started))")
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else {
@@ -6443,7 +6444,8 @@ struct iOSEpisodeStreams: View {
         if explicit, stream.isUsenet {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=episode \(UsenetPlaybackDiagnostics.routes(stream))")
-            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(for: stream, episode: ep)
+            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
+                for: stream, episode: ep, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
             DiagnosticsLog.log("usenet", "explicit play surface=episode \(UsenetPlaybackDiagnostics.outcome(result, startedAt: started))")
             guard episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
                 if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }

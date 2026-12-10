@@ -101,6 +101,10 @@ extension StreamRanking {
             stream: addon, nzb: nzb, confirmedUsenetURLs: [nzb], usenetSavedServers: []))
         check("\(label) uncached add-on NNTP retains local priority", coordinatorWouldAttemptLocal(
             stream: addon, nzb: nzb, confirmedUsenetURLs: [], usenetSavedServers: []))
+        check("\(label) a tapped row marked TorBox-cached bypasses local NNTP", !coordinatorWouldAttemptLocal(
+            stream: addon, nzb: nzb, confirmedUsenetURLs: nil, torBoxCachedUsenetURLs: [nzb], usenetSavedServers: []))
+        check("\(label) an unmarked tapped row keeps local priority", coordinatorWouldAttemptLocal(
+            stream: addon, nzb: nzb, confirmedUsenetURLs: nil, torBoxCachedUsenetURLs: [], usenetSavedServers: []))
         var environment = UsenetAdmissionEnvironment.State()
         environment.savedProvider = true
         UsenetAdmissionEnvironment.shared.set(environment)

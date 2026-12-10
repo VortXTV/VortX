@@ -192,6 +192,9 @@ enum UsenetLocalResolver {
     struct NativeOwner: Sendable {
         let credential: CredentialScopeRegistry.Capture
         let isCurrent: @Sendable () async -> Bool
+        /// Which check no longer holds ("credential", "profile" or "playback_context"), nil while current.
+        /// Fixed labels only, for diagnostics; `isCurrent` is false exactly when this is non-nil.
+        let failedCheck: @Sendable () async -> String?
 
         func validate() async throws {
             guard !Task.isCancelled, await isCurrent(), !Task.isCancelled else { throw CancellationError() }
@@ -210,12 +213,16 @@ enum UsenetLocalResolver {
     @MainActor
     static func captureNativeOwner() -> NativeOwner {
         let credential = CredentialScopeRegistry.shared.capture()
-        let check = nativeOwnerCheck(capture: credential)
+        let failure = nativeOwnerFailure(capture: credential)
         let coherent = CredentialScopeRegistry.shared.isCurrent(credential)
         return NativeOwner(credential: credential,
                            isCurrent: {
                                guard coherent else { return false }
-                               return await check()
+                               return await failure() == nil
+                           },
+                           failedCheck: {
+                               guard coherent else { return "credential" }
+                               return await failure()
                            })
     }
 
@@ -304,12 +311,20 @@ enum UsenetLocalResolver {
     /// E+1 preparation, or a source-list refresh is not an account or playback-owner retirement.
     @MainActor
     static func nativeOwnerCheck(capture: CredentialScopeRegistry.Capture) -> @Sendable () async -> Bool {
+        let failure = nativeOwnerFailure(capture: capture)
+        return { await failure() == nil }
+    }
+
+    /// The same captured authority as `nativeOwnerCheck`, naming the first check that no longer holds.
+    @MainActor
+    static func nativeOwnerFailure(capture: CredentialScopeRegistry.Capture) -> @Sendable () async -> String? {
         let target = PlaybackMutationTarget.capture(core: CoreBridge.shared)
         let profileID = ProfileStore.shared.activeID
         return { @MainActor in
-            CredentialScopeRegistry.shared.isCurrent(capture)
-                && ProfileStore.shared.activeID == profileID
-                && target.stillOwnsCurrentContext(core: CoreBridge.shared)
+            if !CredentialScopeRegistry.shared.isCurrent(capture) { return "credential" }
+            if ProfileStore.shared.activeID != profileID { return "profile" }
+            if !target.stillOwnsCurrentContext(core: CoreBridge.shared) { return "playback_context" }
+            return nil
         }
     }
 
