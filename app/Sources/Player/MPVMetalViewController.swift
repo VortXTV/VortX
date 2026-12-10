@@ -607,6 +607,7 @@ private final class MPVNativeState: Sendable {
         var probeChannel: StaticString = "player"
         var playURLHost: String?
         var decoderFailureReceipts = Set<String>()
+        var audioOutputReceipts = Set<String>()
         var lastTimePosEmit: TimeInterval = 0
         var lastCacheTimeEmit: TimeInterval = 0
         var userSeekedSinceRampSample = false
@@ -998,6 +999,16 @@ final class MPVMetalViewController: PlatformViewController {
         get { native.read { $0.decoderFailureReceipts } }
         set { native.update { $0.decoderFailureReceipts = newValue } }
     }
+    /// Event-queue owned, bounded for the controller lifetime: distinct audio-output error receipts.
+    private nonisolated var audioOutputReceipts: Set<String> {
+        get { native.read { $0.audioOutputReceipts } }
+        set { native.update { $0.audioOutputReceipts = newValue } }
+    }
+    /// The upscaling preset, scaler options and custom option keys setupMpv installed. macOS diffs
+    /// against these when a new source size arrives, so only a real change becomes a property write.
+    private var appliedVideoUpscaling = VideoUpscaling.standard
+    private var appliedVideoScalingOptions: [(key: String, value: String)] = []
+    private var appliedCustomOptionKeys: [String] = []
     private var configuredLiveMode = false
     /// The forward-cache cap (`demuxer-max-bytes`, option-string form) loadFile applied for the CURRENT
     /// file, so the paused-cache clamp can restore it on resume. nil until the first load.
@@ -1580,9 +1591,11 @@ final class MPVMetalViewController: PlatformViewController {
 #else
         // FFmpeg's AV_LOG_VERBOSE maps to mpv DEBUG, not "v". Subscribe only to decoder categories when
         // probing: global verbose logs include HTTP traffic and can flood the playback event queue.
+        // macOS also admits audio-output errors, so a CoreAudio init failure (and the fallback it
+        // causes) reaches the always-on log; see MPVOutputPolicy.releaseMessageLevel.
         checkError(mpv_set_option_string(mpv, "terminal", "no"))
         checkError(mpv_set_option_string(mpv, "msg-level",
-            VXProbe.enabled ? "all=no,vd=debug,ffmpeg/video=debug" : "all=no"))
+            MPVOutputPolicy.releaseMessageLevel(platform: .current, decoderProbe: VXProbe.enabled)))
         checkError(mpv_request_log_messages(mpv, "terminal-default"))
 #endif
 #if os(macOS)
@@ -1832,18 +1845,37 @@ final class MPVMetalViewController: PlatformViewController {
         if AudioOutputMode.current == .stereo {
             checkError(mpv_set_option_string(mpv, "audio-channels", "stereo"))
         }
+        // CoreAudio first with AVFoundation as the only, explicit fallback (no autoprobe tail). Same
+        // order as mpv's autoprobe, so this does not change which output opens; it keeps the fallback
+        // from being silent. A CoreAudio failure is logged by the ao=error log admission and the
+        // negotiated-audio poll names the fallback in use. Upstream's AVFoundation feed spin (a field
+        // CPU report: 96% over 93 s) is fixed in libmpv by scripts/mpv-avfoundation-feed-backoff.patch.
+        // A power-user `ao` custom option applied below still wins.
+        if let drivers = MPVOutputPolicy.audioOutputDrivers(platform: .macOS) {
+            checkError(mpv_set_option_string(mpv, "ao", drivers))
+        }
         #endif
 
         // Video upscaling / quality preset (Performance / Standard / High Quality / Anime4K). Applied as a
         // baseline BEFORE the power-user customMpvOptions below, so a custom snippet still wins. Standard is
         // a no-op (keeps libplacebo's sharp defaults). Takes effect on the next played file, like customMpvOptions.
+        // The source size is unknown here (0x0), so this is the preset table itself; macOS High Quality
+        // re-evaluates it per decoded size in updateVideoScalingForCurrentSource.
         let upscaling = PlaybackSettings.videoUpscaling
-        for (key, value) in upscaling.mpvOptions {
+        let customOptionKeys = PlaybackSettings.parsedCustomMpvOptions.map { $0.key }
+        let scalingBaseline = MPVOutputPolicy.videoScalingOptions(
+            preset: upscaling, platform: .current, videoWidth: 0, videoHeight: 0,
+            customOptionKeys: customOptionKeys
+        )
+        for (key, value) in scalingBaseline {
             let err = mpv_set_option_string(mpv, key, value)
             if err < 0 {
                 mpvLog.error("upscaling option rejected: \(key, privacy: .public)=\(value, privacy: .public) (\(String(cString: mpv_error_string(err)), privacy: .public))")
             }
         }
+        appliedVideoUpscaling = upscaling
+        appliedVideoScalingOptions = scalingBaseline
+        appliedCustomOptionKeys = customOptionKeys
         // Anime4K preset: the scaler prerequisites above came from mpvOptions; the glsl-shaders chain
         // itself is a list of bundle paths only knowable at runtime, so set it here. Resolved + joined
         // by anime4kShaderPaths; an empty result (preset not anime4k, or a missing/incomplete bundle)
@@ -3431,6 +3463,45 @@ final class MPVMetalViewController: PlatformViewController {
         metalLayer.setupCaptureQueue(queue)
         capturePipelineDevice = deviceID
     }
+
+    #if os(macOS)
+    /// Moves the live scaler options to what MPVOutputPolicy picks for the decoded source size: High
+    /// Quality on a UHD source gets the cheaper chroma scaler and one deband pass, and the next
+    /// smaller file (an in-place episode load) gets the preset values back. Runs on every video
+    /// reconfiguration; a settled state issues no writes. A rejected write keeps its old record.
+    private func updateVideoScalingForCurrentSource() {
+        guard let handle = mpv else { return }
+        let width = getInt("video-params/w")
+        let height = getInt("video-params/h")
+        let target = MPVOutputPolicy.videoScalingOptions(
+            preset: appliedVideoUpscaling, platform: .macOS, videoWidth: width, videoHeight: height,
+            customOptionKeys: appliedCustomOptionKeys
+        )
+        let changes = MPVOutputPolicy.scalingOptionChanges(applied: appliedVideoScalingOptions, target: target)
+        guard !changes.isEmpty else { return }
+        var applied = appliedVideoScalingOptions
+        var written: [String] = []
+        for change in changes {
+            let status = mpv_set_property_string(handle, change.key, change.value)
+            guard status >= 0 else {
+                mpvLog.error("video scaling option rejected: \(change.key, privacy: .public)=\(change.value, privacy: .public) (\(String(cString: mpv_error_string(status)), privacy: .public))")
+                continue
+            }
+            if let index = applied.firstIndex(where: { $0.key == change.key }) {
+                applied[index] = change
+            } else {
+                applied.append(change)
+            }
+            written.append("\(change.key)=\(change.value)")
+        }
+        appliedVideoScalingOptions = applied
+        guard !written.isEmpty else { return }
+        DiagnosticsLog.log(
+            "perf",
+            "video scaling preset=\(appliedVideoUpscaling.rawValue) source=\(width)x\(height) set \(written.joined(separator: " "))"
+        )
+    }
+    #endif
 
     #if os(tvOS)
     /// A successful replacement owns a fresh diagnostics generation. The old cscale is
@@ -7062,6 +7133,9 @@ final class MPVMetalViewController: PlatformViewController {
                                 callbackToken: loadToken, activeToken: self.activeLoadToken
                               ) else { return }
                         self.reapplyDynamicRange()
+                        #if os(macOS)
+                        self.updateVideoScalingForCurrentSource()
+                        #endif
                         self.updateCapturePipeline()
                         self.recordHardwareDecoderNegotiation()
                     }
@@ -7134,6 +7208,15 @@ final class MPVMetalViewController: PlatformViewController {
                            self.decoderFailureReceipts.insert(receipt).inserted {
                             DiagnosticsLog.log("decoder", receipt)
                         }
+                        // Audio-output errors (admitted on macOS by the msg-level policy): why CoreAudio
+                        // did not open, so the fallback line from pollNegotiatedAudio has a cause.
+                        if self.audioOutputReceipts.count < 8,
+                           let receipt = MPVOutputPolicy.audioOutputErrorReceipt(
+                               prefix: prefix, level: String(cString: msg.pointee.level), message: text
+                           ),
+                           self.audioOutputReceipts.insert(receipt).inserted {
+                            DiagnosticsLog.log("player", receipt)
+                        }
                         // mpv's verbose log echoes resolved URLs and request headers (Authorization / Cookie),
                         // so keep the message body private; prefix + level stay public for log filtering.
                         #if DEBUG
@@ -7182,6 +7265,10 @@ final class MPVMetalViewController: PlatformViewController {
             let aoName = ao ?? "?"
             NSLog("%@", "[#78 audio] negotiated decode=\(dec) out=\(out) ao=\(aoName)")
             VXProbe.log(self.probeChannel, "audio negotiated decode=\(dec) out=\(out) ao=\(aoName)")
+            // Always-on (not probe-gated): a macOS session that did not get CoreAudio says so.
+            if let fallback = MPVOutputPolicy.audioOutputFallbackReceipt(platform: .current, currentAO: ao) {
+                DiagnosticsLog.log("player", fallback)
+            }
         }
     }
 

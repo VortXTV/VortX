@@ -1,0 +1,201 @@
+VortX patch 0020: back off the AVFoundation audio feed while mpv has no samples.
+
+Base: mpv 8c67647b50059406c5c0444903597281b81516cf (unchanged).
+
+AVSampleBufferAudioRenderer runs the requestMediaDataWhenReadyOnQueue block
+again as soon as it returns, for as long as the renderer is ready for more
+data. feed() returns without enqueueing when ao_read_data() gives no samples
+(underrun, pause, decoder not yet ahead), so the renderer re-enters it at once
+and a core spins: every turn allocates a 100 ms buffer and reads the
+synchronizer clock. A macOS field CPU report showed 96% CPU over 93 s inside
+this loop. tvOS uses this output as its primary output.
+
+When mpv returns no samples and it is not EOF, feed() now stops the data
+request and a one-shot timer on the same serial queue re-arms it after 10 ms,
+doubling to 40 ms while mpv stays empty and resetting to 10 ms after any read
+that yields samples. EOF keeps the upstream stop-requesting path. start() and
+stop() reset the state on the queue, so a timer left from an earlier start()
+cannot re-arm a stopped renderer, and the timer is cancelled on the queue
+before priv is released (uninit and the init failure path). Pause handling,
+timestamps, the 100 ms request size and the device buffer are unchanged.
+
+Regression: python3 scripts/test-mpv-avfoundation-feed-backoff.py
+The fixture verifies the SHA-pinned source, applies THIS patch, compiles the
+actual feed/start/stop/set_pause/uninit and timer functions with ASan/UBSan
+against a fake renderer that re-enters the block while ready, and requires the
+upstream busy loop as a red control plus bounded patched polling. No
+AVFoundation, audio device, app or media is used.
+
+--- a/audio/out/ao_avfoundation.m
++++ b/audio/out/ao_avfoundation.m
+@@ -45,8 +45,23 @@ - (void)handleRestartNotification:(NSNotification*)notification;
+     CMAudioFormatDescriptionRef format_description;
+     AVObserver *observer;
+     int64_t end_time_av;
++
++    // Owned by queue. feed_armed: mpv wants the renderer fed (start() until
++    // stop() or EOF). feed_parked: the data request is stopped and waits for
++    // feed_timer, because mpv had no samples when the renderer asked.
++    dispatch_source_t feed_timer;
++    bool feed_armed;
++    bool feed_parked;
++    int64_t feed_backoff_ns;
+ };
+ 
++// While mpv has no samples (underrun, pause, waiting for the decoder) the
++// renderer keeps asking for data. Re-asking at once is a busy loop, so the
++// request is parked and re-armed after a short delay that doubles while mpv
++// stays empty. The cap stays far below the renderer's read-ahead.
++#define FEED_BACKOFF_MIN_NS (10 * 1000000LL)
++#define FEED_BACKOFF_MAX_NS (40 * 1000000LL)
++
+ static int64_t CMTimeGetNanoseconds(CMTime time)
+ {
+     time = CMTimeConvertScale(time, 1000000000, kCMTimeRoundingMethod_Default);
+@@ -58,6 +73,30 @@ static CMTime CMTimeFromNanoseconds(int64_t time)
+     return CMTimeMake(time, 1000000000);
+ }
+ 
++// Runs on queue.
++static void disarm_feed(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    p->feed_armed = false;
++    p->feed_parked = false;
++    dispatch_source_set_timer(p->feed_timer, DISPATCH_TIME_FOREVER,
++                              DISPATCH_TIME_FOREVER, 0);
++}
++
++// Runs on queue, from feed() after mpv returned no samples.
++static void park_feed(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    [p->renderer stopRequestingMediaData];
++    p->feed_parked = true;
++    dispatch_source_set_timer(p->feed_timer,
++                              dispatch_time(DISPATCH_TIME_NOW, p->feed_backoff_ns),
++                              DISPATCH_TIME_FOREVER, p->feed_backoff_ns / 4);
++    p->feed_backoff_ns = MPMIN(p->feed_backoff_ns * 2, FEED_BACKOFF_MAX_NS);
++}
++
+ static void feed(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+@@ -80,11 +119,15 @@ static void feed(struct ao *ao)
+     int real_sample_count = ao_read_data(ao, data, request_sample_count, end_time_av - cur_time_av + cur_time_mp + time_delta, &eof, false, true);
+     if (eof) {
+         [p->renderer stopRequestingMediaData];
++        disarm_feed(ao);
+         ao_stop_streaming(ao);
+     }
+     if (real_sample_count == 0) {
++        if (!eof && p->feed_armed)
++            park_feed(ao);
+         goto finish;
+     }
++    p->feed_backoff_ns = FEED_BACKOFF_MIN_NS;
+ 
+     if ((err = CMBlockBufferCreateWithMemoryBlock(
+         NULL,
+@@ -140,12 +183,64 @@ static void feed(struct ao *ao)
+     if (sample_buffer) CFRelease(sample_buffer);
+ }
+ 
++// Runs on queue: feed_timer handler. A timer left from an earlier start()
++// finds feed_parked cleared by stop()/start() and does nothing.
++static void unpark_feed(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->feed_armed || !p->feed_parked)
++        return;
++    p->feed_parked = false;
++    [p->renderer requestMediaDataWhenReadyOnQueue:p->queue usingBlock:^{
++        feed(ao);
++    }];
++}
++
++static bool feed_timer_init(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    p->feed_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, p->queue);
++    if (!p->feed_timer)
++        return false;
++    dispatch_source_set_timer(p->feed_timer, DISPATCH_TIME_FOREVER,
++                              DISPATCH_TIME_FOREVER, 0);
++    dispatch_source_set_event_handler(p->feed_timer, ^{
++        unpark_feed(ao);
++    });
++    dispatch_resume(p->feed_timer);
++    return true;
++}
++
++// Cancelled on queue, so no handler is running or can run afterwards and the
++// priv it reads may be freed.
++static void feed_timer_uninit(struct ao *ao)
++{
++    struct priv *p = ao->priv;
++
++    if (!p->feed_timer)
++        return;
++    dispatch_sync(p->queue, ^{
++        dispatch_source_cancel(p->feed_timer);
++    });
++    dispatch_release(p->feed_timer);
++    p->feed_timer = NULL;
++}
++
+ static void start(struct ao *ao)
+ {
+     struct priv *p = ao->priv;
+ 
+     p->end_time_av = -1;
+     [p->synchronizer setRate:1];
++    dispatch_sync(p->queue, ^{
++        p->feed_armed = true;
++        p->feed_parked = false;
++        p->feed_backoff_ns = FEED_BACKOFF_MIN_NS;
++        dispatch_source_set_timer(p->feed_timer, DISPATCH_TIME_FOREVER,
++                                  DISPATCH_TIME_FOREVER, 0);
++    });
+     [p->renderer requestMediaDataWhenReadyOnQueue:p->queue usingBlock:^{
+         feed(ao);
+     }];
+@@ -156,6 +251,7 @@ static void stop(struct ao *ao)
+     struct priv *p = ao->priv;
+ 
+     dispatch_sync(p->queue, ^{
++        disarm_feed(ao);
+         [p->renderer stopRequestingMediaData];
+         [p->renderer flush];
+         [p->synchronizer setRate:0];
+@@ -248,6 +344,10 @@ static int init(struct ao *ao)
+         MP_VERBOSE(ao, "dispatch_queue_create failed\n");
+         goto error;
+     }
++    if (!feed_timer_init(ao)) {
++        MP_FATAL(ao, "failed to create feed timer\n");
++        goto error;
++    }
+ 
+     if (ao->device && ao->device[0]) {
+         [p->renderer setAudioOutputDeviceUniqueID:(NSString*)cfstr_from_cstr(ao->device)];
+@@ -316,6 +416,7 @@ static int init(struct ao *ao)
+     talloc_free(layout);
+     if (p->renderer) [p->renderer release];
+     if (p->synchronizer) [p->synchronizer release];
++    feed_timer_uninit(ao);
+     if (p->queue) dispatch_release(p->queue);
+     if (p->format_description) CFRelease(p->format_description);
+ 
+@@ -334,6 +435,7 @@ static void uninit(struct ao *ao)
+     struct priv *p = ao->priv;
+ 
+     stop(ao);
++    feed_timer_uninit(ao);
+ 
+     [p->renderer release];
+     [p->synchronizer release];
