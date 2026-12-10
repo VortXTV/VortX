@@ -954,6 +954,7 @@ final class CoreBridge: ObservableObject {
                     expectedAccountGeneration: epoch, sourceAuthority: importAuthority)
                 guard nativePlaybackBinding(.native(target.binding))?.0 === facade else { throw VortxNativeError.superseded }
                 if VortxNativeSession.ownerHistoryRoutingEnabled {
+                    var stage = "capture"
                     do {
                         // A deliberate post-OWN-ACK stage. The old read/fetch lease was
                         // retired by secure selection and the accepted add-on mutation.
@@ -970,21 +971,33 @@ final class CoreBridge: ObservableObject {
                         })
                         let acknowledged = try await facade.captureOwnerHistoryLoginRead(receipt: ownAddonACK,
                             verifiedUID: uid, sourceAuthority: postOwnACK)
+                        stage = "export"
                         let account = try await VortXSyncManager.shared.prepareOwnerHistoryAccountExport(
                             capture: capture, acknowledged: acknowledged)
+                        stage = "prepare"
                         let prepared = try await OwnerHistoryLoginPreparation.prepare(acknowledged: acknowledged,
                             account: account, authKey: token)
+                        DiagnosticsLog.log("stremio-import", OwnerHistoryLoginPreparation.diagnosticSummary(prepared.outcome))
+                        stage = "commit"
                         guard try await facade.importOwnerHistory(prepared) else {
+                            DiagnosticsLog.log("stremio-import", "history=held stage=commit reason=pending_metadata")
                             throw OwnerHistoryLoginPreparation.Incomplete(reason: .pendingMetadata)
                         }
                         guard nativePlaybackBinding(.native(target.binding))?.0 === facade else {
                             throw VortxNativeError.superseded
                         }
+                        DiagnosticsLog.log("stremio-import", "history=imported")
                     } catch let incomplete as OwnerHistoryLoginPreparation.Incomplete { throw incomplete }
-                    catch { throw OwnerHistoryLoginPreparation.Incomplete(reason: .importUnavailable) }
+                    catch {
+                        DiagnosticsLog.log("stremio-import", "history=unavailable stage=\(stage) reason=\(OwnerHistoryLoginPreparation.diagnosticReason(error))")
+                        throw OwnerHistoryLoginPreparation.Incomplete(reason: .importUnavailable)
+                    }
                 }
             } catch let incomplete as OwnerHistoryLoginPreparation.Incomplete { throw incomplete }
-            catch { throw VortxNativeOwnerAddonImport.Incomplete() }
+            catch {
+                DiagnosticsLog.log("stremio-import", "addons=unavailable reason=\(OwnerHistoryLoginPreparation.diagnosticReason(error))")
+                throw VortxNativeOwnerAddonImport.Incomplete()
+            }
         }
         try refreshNativeProfiles(reloadCredentials: false)
     }
