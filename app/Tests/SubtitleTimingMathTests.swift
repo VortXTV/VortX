@@ -295,6 +295,12 @@ private let laterGroups: Set<String> = [
         checks += state.checks
         failures += state.failures
 
+        // The runner works from the repository root, which the saved timing tests read sources from.
+        let memory = try SubtitleTimingMemoryTests.run(contractData: Data(contentsOf: contractURL),
+            repositoryRoot: URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true))
+        checks += memory.checks
+        failures += memory.failures
+
         print("\(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
     }
