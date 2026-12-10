@@ -32,6 +32,10 @@ swiftc -strict-concurrency=complete -warnings-as-errors \
   app/SourcesShared/TopShelfSnapshot.swift app/Tests/TopShelfSnapshotTests.swift \
   -o "$build_dir/top-shelf"
 "$build_dir/top-shelf"
+swiftc -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/TopShelfSnapshot.swift app/SourcesShared/TopShelfPlan.swift \
+  app/Tests/TopShelfPlanTests.swift -o "$build_dir/top-shelf-plan"
+"$build_dir/top-shelf-plan"
 swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Tests/BecauseYouWatchedOwnerBoundaryContractTests.swift -o "$build_dir/watch-owner"
 "$build_dir/watch-owner" "$repo_root"

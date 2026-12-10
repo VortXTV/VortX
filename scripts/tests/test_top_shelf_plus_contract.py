@@ -375,6 +375,185 @@ def _() -> None:
     rejects(presentation_contract, changed(snapshot, signature, signature + probe))
 
 
+# The plan: app-side rules that the extension does not compile
+
+PLAN = ROOT / "app/SourcesShared/TopShelfPlan.swift"
+PROJECT = ROOT / "app/project.yml"
+PARITY = ROOT / "scripts/test-apple-parity-contracts.sh"
+PLAN_SOURCE = "app/SourcesShared/TopShelfPlan.swift"
+PLAN_TEST = "app/Tests/TopShelfPlanTests.swift"
+PLAN_IMPORTS = ("Foundation", "CryptoKit")
+LONG_DASHES = ("\u2013", "\u2014")
+PLAN_OUTSIDE_STATE = ("FileManager", "UserDefaults", "Bundle", "ProcessInfo", "URLSession", "NotificationCenter",
+                      "DispatchQueue", "Task", "MainActor", "containerURL", "appGroupID", "appGroupSource",
+                      "readResult", "writeResult")
+GATE = "static func gate(_ input: GateInput) -> Gate {\n"
+EXTENSION_TARGET = "VortXTopShelf"
+EXTENSION_SOURCES = ["SourcesTV/TopShelfExtension/ContentProvider.swift", "SourcesShared/TopShelfSnapshot.swift"]
+EXTENSION_CONTRACT_ENTRY = "      - path: SourcesShared/TopShelfSnapshot.swift\n"
+SHELF_APP_TARGETS = ("VortXTV", "VortXTVLite")
+SHARED_FOLDER = "SourcesShared"
+STRICT_FLAGS = ("-strict-concurrency=complete", "-warnings-as-errors")
+
+
+def plan_contract(plan: str) -> None:
+    """The plan is rules and nothing else.
+
+    It decides what may be written into a folder that other apps can sometimes read, so each rule has to be
+    provable from its arguments: the file reads no preference, file, bundle or network and starts no work. It
+    imports nothing with a user interface, so every Apple target that compiles the shared folder compiles it.
+    A long dash it has to match is written as a Unicode escape, never as the character.
+    """
+    for dash in LONG_DASHES:
+        if dash in plan:
+            raise ValueError("the plan holds a long dash as a character")
+    code = scan(plan, keep_literals=False)
+    imports = re.findall(r"^[ \t]*(?:@[A-Za-z_]+[ \t]+)*import[ \t]+([A-Za-z_][A-Za-z0-9_.]*)", code, flags=re.M)
+    if "Foundation" not in imports:
+        raise ValueError("the plan does not import Foundation")
+    for name in imports:
+        if name not in PLAN_IMPORTS:
+            raise ValueError(f"the plan imports {name}")
+    for name in PLAN_OUTSIDE_STATE:
+        if mentions(code, name):
+            raise ValueError(f"the plan reads {name}")
+
+
+def yaml_block(text: str, key: str, indent: int) -> str:
+    """The lines under the one `key:` line at `indent` spaces, up to the next entry indented no deeper.
+
+    This reads the layout of `app/project.yml` (block style, spaces, one key per line), not YAML in general.
+    """
+    lines = text.split("\n")
+    head = " " * indent + key + ":"
+    starts = [i for i, line in enumerate(lines) if line.split(" #")[0].rstrip() == head]
+    if len(starts) != 1:
+        raise ValueError(f"expected exactly one {key!r} entry at indent {indent}")
+    body: List[str] = []
+    for line in lines[starts[0] + 1:]:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and len(line) - len(line.lstrip(" ")) <= indent:
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def target_sources(project: str, target: str) -> List[str]:
+    """The source entries of one target, in order: a path, whether written bare or as `path:`."""
+    sources = yaml_block(yaml_block(yaml_block(project, "targets", 0), target, 2), "sources", 4)
+    entries: List[str] = []
+    for line in sources.split("\n"):
+        entry = re.match(r"      - (?:path:[ \t]*)?(\S.*)$", line)
+        if entry:
+            entries.append(entry.group(1).split(" #")[0].strip().strip("\"'"))
+    return entries
+
+
+def targets_contract(project: str) -> None:
+    """The extension compiles exactly its two files, and the tvOS apps compile the whole shared folder.
+
+    The plan reaches the writer, Home and Settings through the folder, with no entry of its own to forget.
+    The extension lists its sources one by one, so the plan stays out of it for as long as that list is these
+    two files.
+    """
+    extension = target_sources(project, EXTENSION_TARGET)
+    if extension != EXTENSION_SOURCES:
+        raise ValueError(f"the extension's sources are no longer exactly its two files: {extension}")
+    for target in SHELF_APP_TARGETS:
+        if SHARED_FOLDER not in target_sources(project, target):
+            raise ValueError(f"{target} no longer compiles the shared folder as a whole")
+
+
+def plan_build(script: str) -> Tuple[str, str, str]:
+    """The one command that compiles the plan test as written, the line after it, and the product it names."""
+    commands = script.replace("\\\n", "\0").split("\n")
+    builds = [i for i, command in enumerate(commands) if PLAN_TEST in command]
+    if len(builds) != 1:
+        raise ValueError("expected exactly one command that compiles the plan test")
+    words = commands[builds[0]].replace("\0", " ").split()
+    if "-o" not in words[:-1]:
+        raise ValueError("the plan test build names no product")
+    following = "".join(commands[builds[0] + 1:builds[0] + 2])
+    return commands[builds[0]].replace("\0", "\\\n"), following, words[words.index("-o") + 1]
+
+
+def parity_contract(script: str) -> None:
+    """The plan's slice test is compiled beside the two real sources with the strict flags, and then run."""
+    build, following, product = plan_build(script)
+    words = build.replace("\\\n", " ").split()
+    if words[0] != "swiftc":
+        raise ValueError("the plan test is not compiled by swiftc")
+    for needed in STRICT_FLAGS + ("app/SourcesShared/TopShelfSnapshot.swift", PLAN_SOURCE):
+        if needed not in words:
+            raise ValueError(f"the plan test is compiled without {needed}")
+    if following != product:
+        raise ValueError("the plan test is compiled but not run straight after")
+
+
+@check("the plan imports Foundation and CryptoKit only, reads no outside state and holds no long dash")
+def _() -> None:
+    plan_contract(read(PLAN))
+
+
+@check("a plan that imports a user interface framework is refused")
+def _() -> None:
+    plan = read(PLAN)
+    for added in ("import UIKit\n", "@preconcurrency import TVServices\n"):
+        rejects(plan_contract, changed(plan, "import Foundation\n", "import Foundation\n" + added))
+
+
+@check("a plan that reads a preference or the process's own group is refused")
+def _() -> None:
+    plan = read(PLAN)
+    opened = " { return Gate(continueWatching: true, recommendations: .all) }\n"
+    for probe in ("UserDefaults.standard.bool(forKey: \"shelf\")", "TopShelfSnapshot.appGroupSource == .canonical"):
+        rejects(plan_contract, changed(plan, GATE, GATE + "        if " + probe + opened))
+
+
+@check("a plan that holds a long dash as a character is refused")
+def _() -> None:
+    for dash in LONG_DASHES:
+        rejects(plan_contract, changed(read(PLAN), GATE, GATE + f"        // 2019{dash}2021\n"))
+
+
+@check("the extension compiles exactly its two files and the tvOS apps compile the whole shared folder")
+def _() -> None:
+    targets_contract(read(PROJECT))
+
+
+@check("an extension that also compiles the plan is refused")
+def _() -> None:
+    project = read(PROJECT)
+    added = EXTENSION_CONTRACT_ENTRY + "      - path: SourcesShared/TopShelfPlan.swift\n"
+    rejects(targets_contract, changed(project, EXTENSION_CONTRACT_ENTRY, added))
+
+
+@check("a tvOS app that lists shared files one by one is refused")
+def _() -> None:
+    project = read(PROJECT)
+    for target in SHELF_APP_TARGETS:
+        sources = yaml_block(yaml_block(project, "targets", 0), target, 2)
+        folder = "      - path: " + SHARED_FOLDER + "\n"
+        listed = changed(sources, folder, folder.replace("\n", "/TopShelfSnapshot.swift\n"))
+        rejects(targets_contract, changed(project, sources, listed))
+
+
+@check("the plan test is compiled with the strict flags beside the real sources and run")
+def _() -> None:
+    parity_contract(read(PARITY))
+
+
+@check("a plan test that is compiled without a strict flag, without the plan or never run is refused")
+def _() -> None:
+    script = read(PARITY)
+    build, _, product = plan_build(script)
+    for dropped in STRICT_FLAGS + (PLAN_SOURCE,):
+        rejects(parity_contract, changed(script, build, changed(build, dropped + " ", "")))
+    run = build + "\n" + product + "\n"
+    rejects(parity_contract, changed(script, run, build + "\n"))
+    rejects(parity_contract, changed(script, run, build + "\n: " + product + "\n"))
+
+
 def main() -> int:
     passed = 0
     for name, function in CHECKS:
