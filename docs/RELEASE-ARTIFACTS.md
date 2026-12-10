@@ -13,25 +13,23 @@ The build number appears in the GitHub release title as `(Build 302)` and as pla
 | Package pattern | Device and contents |
 | --- | --- |
 | `VortX-iOS-<tag>-ci.ipa` | iPhone and iPad, iOS/iPadOS 16+ |
-| `VortX-tvOS-<tag>-ci.ipa` | Apple TV, tvOS 18+: VortX, with the embedded native streaming transport and Top Shelf |
-| `VortX-tvOS-lite-<tag>-ci.ipa` | Apple TV, tvOS 18+: VortX Lite, Direct Links Only, no embedded transport or Top Shelf |
+| `VortX-tvOS-<tag>-ci.ipa` | Apple TV, tvOS 18+: VortX, with the built-in streaming server and Top Shelf |
+| `VortX-tvOS-lite-<tag>-ci.ipa` | Apple TV, tvOS 18+: VortX Lite, Direct Links Only, no built-in streaming server or Top Shelf |
 | `VortX-macOS-<tag>-ci.dmg` | Apple-silicon Mac, macOS 14+ |
 
-The IPAs need compatible sideload signing. The Mac app is ad-hoc signed, not notarized. VortX and VortX Lite use different application identities; they are not interchangeable in-place updates. Archive sizes are not fixed support guarantees.
+The IPAs need compatible sideload signing. The Mac app is ad-hoc signed, not notarized. VortX and VortX Lite are separate apps, so installing one does not update the other. Archive sizes are not fixed support guarantees.
 
 ## Android dimensions
 
-An Android variant describes its **player and distribution**, not a device split. Both APKs contain phone/tablet and Android TV interfaces, including the TV launcher entry.
-
-Both variants contain the phone AND the Android TV activities; neither is a device-specific build.
+An Android build is named for its **player and distribution**, not for a device. Both variants contain the phone AND the Android TV activities, including the TV launcher entry; neither is a device-specific build.
 
 | Artifact pattern | Contents |
 | --- | --- |
-| `VortX-<version>-full-mpv-universal.apk` | Sideload build with the mpv player (GPL libmpv) and Media3 routes |
-| `VortX-<version>-play-media3-universal.apk` | Media3/ExoPlayer-only build, without the GPL mpv libraries |
+| `VortX-<version>-full-mpv-universal.apk` | The mpv build: the mpv player (GPL libmpv) as well as Media3 |
+| `VortX-<version>-play-media3-universal.apk` | The Media3 build: Media3 player only, without the GPL mpv libraries |
 | `VortX-<version>-play-media3.aab` | Distribution App Bundle, not directly installable |
 
-Current APKs support Android 8.0/API 26+ and include `arm64-v8a`, `armeabi-v7a`, and `x86_64`. A Play-oriented filename does not mean a Google Play listing is available. Use the same variant and signer when updating; do not uninstall to work around a rejected update.
+Current APKs support Android 8.0/API 26+ and include `arm64-v8a`, `armeabi-v7a`, and `x86_64`. The word `play` in a filename does not mean VortX is on Google Play. Use the same variant and signer when updating; do not uninstall to work around a rejected update.
 
 There are no current phone-only or TV-only release APKs. Old filenames using those labels were misleading. Anything that pins an asset name, digest or channel has to be updated when naming changes; renaming is not automatically safe for a redirect or feed.
 

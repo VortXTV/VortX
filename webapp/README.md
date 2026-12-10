@@ -27,7 +27,7 @@ and explains the empty state when the only sources found are torrents.
 
 | Concern | Native apps | This web client (also the desktop app's UI) |
 | --- | --- | --- |
-| Add-on protocol | the VortX engine (vortx-core) | `src/lib/addon.ts` - direct `fetch()` |
+| Add-on protocol | the VortX engine | `src/lib/addon.ts` - direct `fetch()` |
 | Catalogs / meta | the VortX engine's resource host | Cinemeta + installed add-ons over HTTPS |
 | Stream ranking | `StreamRanking.swift` / Android ranking | `src/lib/streamRanking.ts` (ported) |
 | Series / episodes | native series views | `src/lib/series.ts` (ported) |

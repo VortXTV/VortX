@@ -27,7 +27,7 @@ library (task `cargoNdkBuildVortxFfi` in `android/app/build.gradle.kts`):
 
 ```sh
 export VORTX_ENGINE_CORE_DIR=<path-to-engine-checkout>   # or -Pvortx.engine.coreDir=<path>
-./gradlew :app:assembleFullDebug
+./gradlew :app:assembleDebug   # debug APKs of both the mpv and Media3 builds
 ```
 
 This needs `cargo`, `cargo-ndk`, the Rust Android targets and the NDK version set by `ndkVersion` in
