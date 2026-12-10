@@ -124,14 +124,14 @@ object VortXIcons {
     val subtitles: ImageVector = Icons.Filled.Subtitles
     val download: ImageVector = Icons.Filled.Download
 
-    /// SF `ellipsis` — the visible face of a bulk/overflow menu (S05: the season "…" mark-watched menu).
+    /// SF `ellipsis` — the visible face of a bulk/overflow menu (the season "…" mark-watched menu).
     val moreHoriz: ImageVector = Icons.Filled.MoreHoriz
 
     /// SF `eye.slash` — the spoiler-safe veil overlay on an unwatched episode thumbnail + the "Tap to
     /// reveal" hint that stands in for its withheld synopsis.
     val eyeSlash: ImageVector = Icons.Filled.VisibilityOff
 
-    // S04 (Add-ons / Library remove control) additions -- same one-object discipline as above.
+    // Add-ons / Library remove control additions -- same one-object discipline as above.
     /// SF `trash` — remove/uninstall/delete affordance (Library poster "x", Add-ons "Remove").
     val delete: ImageVector = Icons.Filled.Delete
 

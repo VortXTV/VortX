@@ -10,7 +10,7 @@ import org.json.JSONArray
 /// requires Keystore-backed storage for account/debrid credentials and PIN hashes), so search recents
 /// are fine in plain prefs.
 ///
-/// PER-PROFILE (S09): Apple keys its store `stremiox.searchHistory.<profileID-or-"default">`; this port
+/// PER-PROFILE: Apple keys its store `stremiox.searchHistory.<profileID-or-"default">`; this port
 /// keys the SAME way, bucketing by [ProfileStore.activeID] and falling back to the [DEFAULT_BUCKET] when
 /// no profile system is up (@Previews, a single-profile install before ProfileStore binds). The bucket is
 /// resolved LAZILY on every read/write via [bucketProvider], so an active-profile switch immediately

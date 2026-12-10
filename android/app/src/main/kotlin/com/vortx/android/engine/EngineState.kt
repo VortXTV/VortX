@@ -701,12 +701,12 @@ internal object EngineState {
     private fun JSONObject.streamRequestId(): String? =
         optJSONObject("request")?.optJSONObject("path")?.optStringOrNull("id")
 
-    // ---- S04: Discover / Library selectable filters, installed add-ons ----
+    // ---- Discover / Library selectable filters, installed add-ons ----
 
     /// True once every page of the `discover`/`search`-shaped field's `catalog`/`catalogs` array has
     /// settled (Ready or an engine error -- anything but still `Loading`). Unlike
     /// [parseCatalogWithFilters]'s callers (which historically used "has any items" as their readiness
-    /// gate, an acceptable fail-soft tradeoff from S03), this also recognizes a GENUINELY empty result
+    /// gate, an acceptable fail-soft tradeoff), this also recognizes a GENUINELY empty result
     /// (a genre filter with zero matches) as settled, so [NativeCatalogRepository.discover] does not
     /// have to ride the full load timeout for a catalog that already answered "nothing here".
     fun discoverCatalogSettled(json: String): Boolean {

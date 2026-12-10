@@ -39,7 +39,7 @@ import com.vortx.android.ui.theme.vortxGlassChip
 /// [accent]/[accentText] let a destructive chip (e.g. "Remove") override the ring/text color while
 /// keeping the same shape and fill logic — still never a second visual language.
 ///
-/// [onLongClick] (S05 addition, opt-in/additive: null preserves every existing call site unchanged) is
+/// [onLongClick] (opt-in/additive: null preserves every existing call site unchanged) is
 /// the discoverable-by-long-press bulk menu on a season chip (mark season/series watched/unwatched),
 /// mirroring the tvOS season chip's `.contextMenu`.
 @Composable

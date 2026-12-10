@@ -143,7 +143,7 @@ private fun CatalogRepository.releaseCalendarAccountId(): String = when (
 /// [CatalogRepository.homeUpdates] stream for the ViewModel's lifetime (not a one-shot load): the
 /// engine settles the board add-on by add-on, so rails must appear incrementally as each answers,
 /// and a sign-in/sign-out mid-session must swap the rail set live -- both of which a single
-/// `home()` call can never do (the S03 device round showed exactly that: rails empty forever).
+/// `home()` call can never do (a device test showed exactly that: rails empty forever).
 ///
 /// State contract: Loading (shimmer) until the FIRST non-empty rail set arrives; then Success,
 /// updated in place on every later change. If nothing arrives within [EMPTY_TIMEOUT_MS], Error with
@@ -999,7 +999,7 @@ internal class DiscoverPaginationState {
     fun isCurrent(token: Long): Boolean = token == generation
 }
 
-/// Discover: the engine-driven type/catalog/genre pivot (S04). REPLACES the old static-[MediaType]
+/// Discover: the engine-driven type/catalog/genre pivot. REPLACES the old static-[MediaType]
 /// chip switch: that switch dispatched the SAME `args: null` Load regardless of which chip was tapped
 /// (see [com.vortx.android.engine.EngineActions.loadDiscover]'s old doc), so every type/catalog
 /// selection rendered the exact same rail -- the "Discover chips are inert" bug this session fixes.
@@ -1196,7 +1196,7 @@ class DiscoverViewModel(
     }
 }
 
-/// Library: the engine-driven type/sort pivot + add/remove (S04). Re-loads on every filter switch and
+/// Library: the engine-driven type/sort pivot + add/remove. Re-loads on every filter switch and
 /// after a library mutation, keeping the currently applied [requestJson] so a remove doesn't silently
 /// reset the user's filter/sort choice.
 class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
@@ -1400,7 +1400,7 @@ class SearchViewModel(
     private val stateScope = scopeOverride ?: viewModelScope
 
     init {
-        // Per-profile recents (S09): re-read the ACTIVE profile's list whenever the active profile
+        // Per-profile recents: re-read the ACTIVE profile's list whenever the active profile
         // changes, so switching profiles swaps the recent-searches row to that profile's own terms
         // (the [SearchHistoryStore] bucket already keys by ProfileStore.activeID). The StateFlow emits
         // its current value immediately on collect, so the first emission is a harmless no-op reload.

@@ -36,9 +36,9 @@ import com.vortx.android.ui.theme.vortxGlassRow
 /// One episode row (DESIGN-SYSTEM.md §3 "Episode row"): a 16:9 [thumb] slot + watched check + progress
 /// stripe, `code` (S/E) + [title], [airDate], and a 2-line [overview]. Dims when [watched]. [thumb] is
 /// a placeholder-friendly slot mirroring [PosterCard]'s `art` — a real thumbnail image drops in behind
-/// it with no call-site change once Coil lands (S03).
+/// it with no call-site change once Coil lands.
 ///
-/// [onLongClick] (S05 addition, opt-in/additive: null preserves every existing call site unchanged) is
+/// [onLongClick] (opt-in/additive: null preserves every existing call site unchanged) is
 /// the per-episode "mark watched/unwatched" menu trigger, mirroring the tvOS episode row's
 /// `.contextMenu`.
 @Composable

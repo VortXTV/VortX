@@ -180,12 +180,12 @@ internal fun resolvedDetailPlayback(
 
 /// Title detail, driven by [DetailViewModel] -- movie/series per DESIGN-SYSTEM.md §4 "Detail":
 /// a fixed hero banner (backdrop + dual scrim + bottom-left title block, NOT a full-page wash, the
-/// S03 landscape height clamp preserved) over a readable content column (the hero-actions cluster:
+/// landscape height clamp preserved) over a readable content column (the hero-actions cluster:
 /// the one gold Watch/Resume [PrimaryButton] + Library/Sources chips -> synopsis -> credits ->
 /// [series: season selector + episode list]). Movie = Watch + synopsis + credits; series adds the
 /// season chips (long-press / "…" = bulk mark-watched) and the episode list (tap = choose sources for
-/// that episode, checkmark = per-episode watched toggle). Quality/ranked "All sources" stay S06 scope;
-/// this session only exposes the raw per-add-on list behind the "Sources" chip, unranked.
+/// that episode, checkmark = per-episode watched toggle). Quality/ranked "All sources" are separate;
+/// this screen only exposes the raw per-add-on list behind the "Sources" chip, unranked.
 @Composable
 fun DetailScreen(
     viewModel: DetailViewModel,
@@ -1238,7 +1238,7 @@ internal fun detailLogoUrl(raw: String?, failed: Boolean): String? =
     raw?.trim()?.takeIf { it.isNotEmpty() && !failed }
 
 /// The hero banner's height for a given measured [width]: the true 16:9-of-width height, clamped to
-/// the S03 260dp cap -- computed directly instead of via `.heightIn(max = …).aspectRatio(…)`, whose
+/// the 260dp cap -- computed directly instead of via `.heightIn(max = …).aspectRatio(…)`, whose
 /// constraint solver cannot satisfy a FIXED width (`fillMaxWidth()`) together with a capped height
 /// once the aspect-correct height would exceed that cap (see [Backdrop]'s doc comment for the full
 /// root-cause trace). A plain arithmetic min() has no such failure mode at any width.
@@ -1303,7 +1303,7 @@ private fun RatingsTokenStrip(ratings: MdbListRatings, modifier: Modifier = Modi
 }
 
 /// The hero-actions cluster (DESIGN-SYSTEM.md §4 Detail): the ONE gold Watch/Resume [PrimaryButton] +
-/// a Sources chip (toggles the raw per-add-on list below, unranked pending S06) + a Library chip
+/// a Sources chip (toggles the raw per-add-on list below, unranked) + a Library chip
 /// reflecting the engine's saved state. For a series the button label/target follows
 /// [primaryEpisode] (Resume S1 E3 vs Play S1 E1); the movie-level watched toggle rides the same
 /// checkmark affordance the episode rows use, exposed here as a small icon on the Library chip's row.

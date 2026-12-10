@@ -22,10 +22,10 @@ import com.vortx.android.ui.theme.VortXTheme
 ///
 /// Two color modes:
 ///  - [fixedBrand] = true (the default) draws the fixed brand gold gradient — for the splash/header
-///    lockups that must NOT recolor with the live accent theme (S01 handoff: "splash + app icon keep
+///    lockups that must NOT recolor with the live accent theme (DESIGN-SYSTEM.md: "splash + app icon keep
 ///    the fixed brand gold").
 ///  - [fixedBrand] = false recolors the front ribbon to the live [VortXTheme] accent (the header mark
-///    inside the app chrome, which "may recolor to the live accent" per the same handoff note).
+///    inside the app chrome, which "may recolor to the live accent" per the same design note).
 @Composable
 fun VortXMark(modifier: Modifier = Modifier, size: androidx.compose.ui.unit.Dp = 28.dp, fixedBrand: Boolean = true) {
     val accent = VortXTheme.colors.accent

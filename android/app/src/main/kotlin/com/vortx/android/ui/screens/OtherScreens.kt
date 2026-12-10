@@ -110,10 +110,10 @@ import com.vortx.android.ui.viewmodel.LibraryLandingViewModel
 import com.vortx.android.ui.viewmodel.SearchViewModel
 import com.vortx.android.update.UpdateAvailableBanner
 
-/// Discover (S04, DESIGN-SYSTEM.md §4 "Discover / Search"): type switch -> catalog chips -> genre
+/// Discover (DESIGN-SYSTEM.md §4 "Discover / Search"): type switch -> catalog chips -> genre
 /// chips (when the selected catalog declares one) -> dense poster grid -> "Load more". Every chip
 /// dispatches the engine's OWN `request` for that option (see [DiscoverViewModel.select]) -- the fix
-/// for the S03-era bug where every chip dispatched the identical default Load and nothing ever
+/// for the earlier bug where every chip dispatched the identical default Load and nothing ever
 /// actually changed on tap.
 @Composable
 fun DiscoverScreen(
@@ -280,7 +280,7 @@ private fun DiscoverFilterChips(filters: DiscoverFilters?, hideLive: Boolean, on
     }
 }
 
-/// Library (S04, DESIGN-SYSTEM.md §4 "Library"): type/sort chips over the saved poster grid with the
+/// Library (DESIGN-SYSTEM.md §4 "Library"): type/sort chips over the saved poster grid with the
 /// remove ("x") control per poster.
 /** Touch Library landing: functional large entries precede the existing filters and saved-title grid. */
 @Composable
@@ -628,10 +628,10 @@ internal fun SearchField(
 
 /// Settings: the same controls the iOS app exposes (DESIGN-SYSTEM.md §4 "Settings / Profiles"). The
 /// VortX Account row is the PRIMARY login (the E2E account + cross-device sync, opened via
-/// [onVortxAccountClick]); the Stremio row below it is real too (S03): it reflects the live engine
+/// [onVortxAccountClick]); the Stremio row below it is real too: it reflects the live engine
 /// [AuthState] and opens [AccountScreen] via
-/// [onAccountClick]. The Add-ons row (S04) opens the add-on management screen via [onAddonsClick]. In
-/// debug builds only, one extra row opens the S02 design-system gallery for visual review; the boundary
+/// [onAccountClick]. The Add-ons row opens the add-on management screen via [onAddonsClick]. In
+/// debug builds only, one extra row opens the design-system gallery for visual review; the boundary
 /// is [BuildConfig.DEBUG], not a build variant, so it never ships in a release build.
 ///
 /// The Playback row opens [PlaybackSettingsScreen]. It REPLACES two hardcoded rows ("Audio output / Auto"
@@ -881,7 +881,7 @@ internal fun PosterGrid(
     emptyHint: String,
     sectioned: Boolean = false,
     onRemove: ((String) -> Unit)? = null,
-    // S10: attach the long-press catalog quick-action menu (Add to Library / Mark Watched / Unwatched)
+    // Attach the long-press catalog quick-action menu (Add to Library / Mark Watched / Unwatched)
     // to each card and honor the item's watched flag. On for Discover/Search result cards, off for the
     // Library grid (which uses its own remove ("x") badge instead).
     showMenu: Boolean = false,
@@ -963,8 +963,8 @@ internal fun PosterGrid(
 }
 
 /// The Library grid's per-poster remove ("x") control: a small dark circular badge so it reads clearly
-/// over any poster art, tapped directly (no long-press menu yet -- S10 adds the full long-press poster
-/// menu per DESIGN-SYSTEM.md §4 "Collections").
+/// over any poster art, tapped directly (no long-press menu yet -- the full long-press poster
+/// menu is a later addition per DESIGN-SYSTEM.md §4 "Collections").
 @Composable
 private fun RemoveBadge(onClick: () -> Unit, modifier: Modifier = Modifier) {
     Box(

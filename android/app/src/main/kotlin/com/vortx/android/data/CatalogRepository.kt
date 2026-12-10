@@ -165,7 +165,7 @@ interface CatalogRepository {
     /// sign-in/sign-out swapping the whole catalog set). The engine is event-driven -- a board load is
     /// not one response but a stream of partial settlements, one per add-on -- so Home must collect
     /// this for the screen's lifetime and render incrementally; a one-shot [home] call can only ever
-    /// see whichever instant it sampled (the S03 device round proved that renders empty rails).
+    /// see whichever instant it sampled (a device test proved that renders empty rails).
     /// Emissions are conflated + deduplicated; the flow never completes (cancel via scope).
     ///
     /// Default = a single [home] emission, so the offline preview impl (and any other one-shot
@@ -217,7 +217,7 @@ interface CatalogRepository {
     fun detailUpdates(): Flow<Unit> = ctxUpdates()
 
     /// Discover: the currently selected catalog's items plus the type/catalog/genre pivot chips
-    /// (S04). [requestJson] is null for the engine's own default selection (first load), or the exact
+    /// [requestJson] is null for the engine's own default selection (first load), or the exact
     /// `request` JSON echoed back from a [DiscoverFilters] type/catalog/genre option the caller tapped
     /// -- the request must be re-dispatched byte-for-byte, never reconstructed client-side (that
     /// reconstruction gap was the "type chips are inert" bug this session fixes).
@@ -226,7 +226,7 @@ interface CatalogRepository {
     /// Load the next page of the CURRENTLY selected Discover catalog (infinite scroll / "Load more").
     suspend fun discoverNextPage(): Result<DiscoverResult>
 
-    /// The user's saved Library (bookmarked titles) plus the type/sort pivot chips (S04). [requestJson]
+    /// The user's saved Library (bookmarked titles) plus the type/sort pivot chips. [requestJson]
     /// is null for the default (all types, last-watched), or a verbatim echo of a [LibraryFilters]
     /// type/sort option's `request`.
     suspend fun library(requestJson: String? = null): Result<LibraryResult>
@@ -296,7 +296,7 @@ interface CatalogRepository {
     ): Result<ContinueWatchingSnapshot> =
         Result.failure(UnsupportedOperationException("Playback history is unavailable."))
 
-    /// Every add-on installed on the signed-in account (S04 "Add-on management"), read live from
+    /// Every add-on installed on the signed-in account ("Add-on management"), read live from
     /// `ctx.profile.addons`.
     suspend fun installedAddons(): Result<List<InstalledAddon>>
 
@@ -519,7 +519,7 @@ interface CatalogRepository {
         action: () -> Boolean,
     ): Boolean = false
 
-    // ---- S05: Detail watched-state + library mutations ----
+    // ---- Detail watched-state + library mutations ----
     //
     // Every mutation returns the freshly re-pulled [MetaDetail] so the caller can swap its state in one
     // step (ticks/progress/library-chip flip live) instead of a separate reload. Default bodies just

@@ -123,7 +123,7 @@ fun HomeScreen(
         is UiState.Success ->
             // Belt-and-braces: the ViewModel never publishes an empty Success today, but if that
             // contract ever regresses, render the composed empty state -- a bare black Home screen
-            // (the S03 device-round symptom) must be unrepresentable here.
+            // (a symptom seen on device) must be unrepresentable here.
             if (s.data.isEmpty()) {
                 EmptyState(
                     "No Home rows are visible. Turn rows back on in Settings > Appearance > Customize Home.",
@@ -372,7 +372,7 @@ private fun PhoneHeroHeader(
             .fillMaxWidth()
             // Cap the hero's height BEFORE applying the aspect ratio: on a large-screen portrait
             // window (tablet / unfolded foldable, width 800-1000dp) an unclamped 16:10 of full width
-            // is a 500-640dp block that swallows the viewport (S03 device-round finding on the Tab S11
+            // is a 500-640dp block that swallows the viewport (seen on device on the Tab S11
             // Ultra). Phones stay under the cap, so their ratio is untouched; when the cap binds, the
             // box goes full-width at 420dp tall instead.
             .heightIn(max = 420.dp)

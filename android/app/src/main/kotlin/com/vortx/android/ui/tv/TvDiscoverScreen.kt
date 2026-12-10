@@ -38,7 +38,7 @@ import kotlinx.coroutines.launch
 /// [DiscoverViewModel]. Over the engine's type / catalog / genre pivots it lays a living-backdrop hero that
 /// follows the focused grid tile (seeded from the first result when nothing is focused, mirroring tvOS
 /// `seedIfEmpty`) and a Collections hub band above the grid. Each chip dispatches the engine's OWN
-/// `requestJson` verbatim through [DiscoverViewModel.select] (never a reconstruction), so the S03-era "every
+/// `requestJson` verbatim through [DiscoverViewModel.select] (never a reconstruction), so the earlier "every
 /// chip is the same default Load" bug cannot reappear on TV either.
 @Composable
 fun TvDiscoverScreen(

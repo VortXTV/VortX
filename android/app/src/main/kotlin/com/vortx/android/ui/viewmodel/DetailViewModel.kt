@@ -528,7 +528,7 @@ internal class PlaybackBingeAudioPreference {
 /// groups stream in behind it. Both are [UiState] so a meta-add-on failure and a stream-add-on
 /// failure surface separately, exactly as the engine reports them.
 ///
-/// S05: for a series, the sources fan-out is scoped to the RESUME/PLAY target episode from the
+/// For a series, the sources fan-out is scoped to the RESUME/PLAY target episode from the
 /// start (ported from `SourcesTV/DetailView.swift`'s `seriesPrimaryEpisode` -- see [primaryEpisode]),
 /// not a bare "first episode" guess, so the hero Watch/Resume button plays the right thing on first
 /// load. Watched-state and library mutations dispatch through [repo] and swap [meta] with the
@@ -2784,7 +2784,7 @@ class DetailViewModel(
     /// [CACHED_ID_SUFFIX]).
     private fun handleOf(source: StreamSource): String = source.id.substringBefore('#')
 
-    // ---- S05: resume targeting ----
+    // ---- resume targeting ----
 
     /// The hero Watch/Resume target for a series -- the in-progress episode (a saved position, not yet
     /// watched) if one exists, else the first unwatched episode, else the first episode. Ported from
@@ -2798,10 +2798,10 @@ class DetailViewModel(
 
     private fun primaryEpisodeOf(detail: MetaDetail): Pair<Episode, Boolean>? = detailPrimaryEpisode(detail)
 
-    // ---- S05: watched-state + library mutations ----
+    // ---- watched-state + library mutations ----
     //
     // Every mutation swaps [_meta] with the engine's freshly re-pulled [MetaDetail]
-    // (see [CatalogRepository]'s S05 doc comment) so ticks/progress/the library chip update live; a
+    // (see [CatalogRepository]'s watched-state doc comment) so ticks/progress/the library chip update live; a
     // failure is surfaced via [mutationError] instead of clobbering the loaded page with [UiState.Error].
 
     /// Mark the whole title (movie, or every episode of a series) watched/unwatched.

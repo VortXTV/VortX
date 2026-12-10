@@ -26,7 +26,7 @@ import java.net.URLEncoder
  *
  * Per-profile note: Apple routes overlay profiles to a private local overlay and only the main profile to
  * the engine. Android has no profile-overlay layer yet (see [com.vortx.android.search.SearchHistoryStore]'s
- * S09 deferral); until it lands, this is single-profile (engine/account) behavior, which is exactly what a
+ * per-profile note); until it lands, this is single-profile (engine/account) behavior, which is exactly what a
  * single-profile Apple install does. Wiring the overlay branch is a follow-up for the profile layer.
  *
  * Best-effort + fail-soft throughout: any search/network miss simply leaves the raw link unsaved.

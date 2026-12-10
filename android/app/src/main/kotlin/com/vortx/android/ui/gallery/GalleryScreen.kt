@@ -54,7 +54,7 @@ import com.vortx.android.ui.theme.VortXTheme
 /// simplest wiring, no extra manifest entry, and it composes inside the existing nav stack so `onBack`
 /// is a normal back-stack pop. The accent switcher here wraps its OWN [VortXTheme] instance (local
 /// state, not persisted) so every accent + OLED + Material You can be eyeballed without touching the
-/// app-wide theme choice, which is S09's (profiles/settings persistence) scope, not this session's.
+/// app-wide theme choice, which belongs to profiles/settings persistence.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryScreen(onBack: () -> Unit) {

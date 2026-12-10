@@ -73,7 +73,7 @@ object EngineActions {
     fun loadDiscover(): String =
         envelope(FIELD_DISCOVER, action("Load", JSONObject().put("model", "CatalogWithFilters").put("args", JSONObject.NULL)))
 
-    // ---- S04: Discover type/catalog/genre pivots + pagination ----
+    // ---- Discover type/catalog/genre pivots + pagination ----
 
     /// Pivot Discover to a specific type/catalog/genre selection. [requestJson] MUST be the exact
     /// `request` object the engine handed back on a `DiscoverTypeOption`/`DiscoverCatalogOption`/
@@ -115,7 +115,7 @@ object EngineActions {
             ),
         )
 
-    // ---- S04: Library type/sort pivots + ctx library mutations ----
+    // ---- Library type/sort pivots + ctx library mutations ----
 
     /// Pivot the Library to a specific type/sort selection. [requestJson] MUST be the exact `request`
     /// object the engine handed back on a `LibraryTypeOption`/`LibrarySortOption` (see
@@ -161,7 +161,7 @@ object EngineActions {
             ),
         )
 
-    // ---- S04: add-on management (ctx.profile.addons) ----
+    // ---- add-on management (ctx.profile.addons) ----
 
     /// Install (or, for an already-installed `transportUrl`, update-in-place — the engine's
     /// `InstallAddon` reducer upserts by `transportUrl`, see stremio-core `update_profile.rs`) an
@@ -203,7 +203,7 @@ object EngineActions {
 
     fun searchUnload(): String = envelope(FIELD_SEARCH, action("Unload", null))
 
-    // ---- S09: engine local-search suggestions (the `local_search` field) ----
+    // ---- engine local-search suggestions (the `local_search` field) ----
     //
     // The lightweight as-you-type suggestion index, distinct from the full `search` (CatalogsWithExtra)
     // field. Mirrors Apple `CoreBridge.loadSearchSuggestions` / `suggestSearch` (CoreBridge.swift:1196-1207)
@@ -303,7 +303,7 @@ object EngineActions {
     /// for an explicit user sign-out, never for a profile switch) and clears `ctx.profile.auth`.
     fun logout(): String = ctxEnvelope(action("Logout", null))
 
-    // ---- S05: Detail watched-state + library mutations ----
+    // ---- Detail watched-state + library mutations ----
     //
     // Mirrors Apple `CoreBridge`'s `dispatchMetaDetails`/`dispatchCtx` exactly (verified against the
     // vendored stremio-core crate's `ActionMetaDetails`/`ActionCtx` enums, `runtime/msg/action.rs`):

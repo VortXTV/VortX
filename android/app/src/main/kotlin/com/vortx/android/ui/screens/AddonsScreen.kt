@@ -73,7 +73,7 @@ import com.vortx.android.ui.viewmodel.AddonsViewModel
 import com.vortx.android.ui.viewmodel.ADDON_ACCOUNT_SETUP_MESSAGE
 import kotlin.math.roundToInt
 
-/// Add-on management (S04, DESIGN-SYSTEM.md §4 "Add-ons"): title + a short debrid explainer ->
+/// Add-on management (DESIGN-SYSTEM.md §4 "Add-ons"): title + a short debrid explainer ->
 /// install-by-URL form -> installed list as surface-card rows. Mirrors Apple `AddonsView`'s core
 /// loop, plus two ported affordances: the per-profile on/off eye toggle per row (Apple
 /// `AddonsView.swift:424` -> `toggleAddon`) and drag-reorder priority mode (Apple
