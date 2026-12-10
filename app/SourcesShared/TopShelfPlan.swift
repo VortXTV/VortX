@@ -7,8 +7,9 @@ import Foundation
 /// and on some installs the folder it is published into can be read by other apps. So every decision about
 /// what may be written there is taken here, as a function of its arguments alone: nothing in this file reads
 /// a preference, a file, the clock, the bundle or the network. That is what lets one slice test prove each
-/// rule, and what makes a publication the same whenever its inputs are the same. The one question it puts to
-/// the snapshot contract is whether a title's link is valid, which has one answer for every viewer of an app.
+/// rule, and what makes a publication the same whenever its inputs are the same. What it asks of the snapshot
+/// contract is answered from arguments alone as well: whether a title's link is valid, which slots a
+/// spotlight has, and what the extension shows for a given content.
 ///
 /// The extension does NOT compile this file. What the reader needs lives in `TopShelfSnapshot.swift`; this
 /// file holds only what the app decides before it writes. It imports nothing with a user interface, so every
@@ -319,5 +320,237 @@ enum TopShelfPlan {
             seen.insert(TitleKey(type: candidate.type, id: candidate.id)).inserted
         }
         return Array(unique.prefix(TopShelfSnapshot.maxRecommended))
+    }
+
+    // MARK: Wide art
+
+    /// One slot of a spotlight as the wide-art pass sees it: the title, the part of the publication it
+    /// belongs to, and the addresses its 16:9 image may be asked from, in the order they are tried.
+    ///
+    /// It carries nothing that changes while a title is being watched, so a publication that only moves a
+    /// progress value names the same slots and starts no new pass.
+    struct WideSlot: Equatable, Sendable {
+        let id, type: String
+        let kind: TopShelfSnapshot.SpotlightKind
+        let candidates: [String]
+    }
+
+    /// The most addresses one slot is ever asked from.
+    static let maxWideCandidates = 2
+
+    /// The addresses one slot's wide image may be asked from: https only, at most `maxWideCandidates`, each
+    /// listed once, and never the title's poster, which is a portrait image.
+    ///
+    /// `source` is nil for a Continue Watching slot and otherwise says where a recommended title came from.
+    /// `derived` is the address built from the title's id, `routeHint` the one that arrived with the title on
+    /// the For You route, and `supplied` the one that the title's own record or the viewer's focus holds.
+    ///
+    /// - A Continue Watching slot: `derived`, then `supplied`. The scope decides which recommended titles a
+    ///   publication may carry and changes nothing about a slot of the viewer's own row.
+    /// - A recommended slot from the built-in catalog, scope `all`: `derived`, then `supplied`.
+    /// - A recommended slot from For You, scope `all`: `routeHint`, then `supplied`. `derived` is never
+    ///   listed, so the host that serves id-derived art is not told about a title that was chosen from the
+    ///   viewer's interests.
+    /// - A recommended slot, scope `common`: `derived` and nothing else. What a viewer's own focus has left
+    ///   behind differs from one viewer to the next, and nothing about the common list may. A For You title
+    ///   has no place in that scope and is given no address.
+    /// - A recommended slot, scope `none`: nothing. That scope has no recommended part.
+    static func wideCandidates(source: RecommendationSource?, scope: RecommendationScope, derived: String?,
+                               routeHint: String?, supplied: String?, poster: String?) -> [String] {
+        let offered: [String?]
+        if let source {
+            switch (scope, source) {
+            case (.none, _), (.common, .forYou): offered = []
+            case (.common, .catalogs): offered = [derived]
+            case (.all, .catalogs): offered = [derived, supplied]
+            case (.all, .forYou): offered = [routeHint, supplied]
+            }
+        } else {
+            offered = [derived, supplied]
+        }
+        var listed: [String] = []
+        for case let address? in offered where isSecureAddress(address) && address != poster && !listed.contains(address) {
+            listed.append(address)
+        }
+        return Array(listed.prefix(maxWideCandidates))
+    }
+
+    /// How the fetch of one address ended. A closed vocabulary.
+    ///
+    /// - `accepted`: the image was stored.
+    /// - `refusedStatus`, `refusedType`, `refusedShape`, `refusedSize`: a response arrived and was refused,
+    ///   for its status, for not being an image, for its pixel size or proportions, or for its byte count.
+    /// - `transportError`, `cancelled`, `budgetEnded`, `notReached`: nothing was learned about the image.
+    ///   The request failed or timed out, the pass was cancelled, the pass ran out of time during this
+    ///   fetch, or the pass ended before this address was tried.
+    enum WideFetchEnd: Equatable, Sendable {
+        case accepted, refusedStatus, refusedType, refusedShape, refusedSize
+        case transportError, cancelled, budgetEnded, notReached
+    }
+
+    /// How one slot ended: its image is in place, every address it could ask was refused, or nothing is
+    /// known yet. A closed vocabulary, safe to count in a log line.
+    enum WideOutcome: String, Sendable { case stored, rejected, undecided }
+
+    /// Whether an address is remembered as failed, so that it is not asked again for a while.
+    ///
+    /// Only a refusal is, because the same address would be refused again. A fetch that died while the
+    /// device was offline or the app was being suspended says nothing about the image, so it is never held
+    /// against the address.
+    static func entersFailedList(_ end: WideFetchEnd) -> Bool {
+        switch end {
+        case .refusedStatus, .refusedType, .refusedShape, .refusedSize: return true
+        case .accepted, .transportError, .cancelled, .budgetEnded, .notReached: return false
+        }
+    }
+
+    /// The outcome of one slot, from how each address that was tried for it ended.
+    ///
+    /// Stored when any address was accepted. Rejected when every address that was tried was refused, and
+    /// also when there was no address to try: asking again would change nothing. Undecided otherwise, so a
+    /// slot whose fetch was cut short is tried again and a shelf does not stay rows because of one bad moment.
+    static func wideOutcome(_ ends: [WideFetchEnd]) -> WideOutcome {
+        if ends.contains(.accepted) { return .stored }
+        return ends.allSatisfy({ (end: WideFetchEnd) -> Bool in entersFailedList(end) }) ? .rejected : .undecided
+    }
+
+    /// The most bytes one downloaded wide image may have, before it is encoded again for storing.
+    static let maxWideSourceBytes = 8 * 1024 * 1024
+
+    /// The narrowest image that is accepted as wide art, in pixels.
+    static let minWidePixelWidth = 1280
+
+    /// The proportions accepted as wide art: a width between 1.6 and 1.9 times the height. That admits 16:9
+    /// and its near neighbours and refuses a poster, a square and an ultrawide strip.
+    private static let wideAspectRange: ClosedRange<Double> = 1.6...1.9
+
+    /// How a fetch whose response was read ends: `accepted`, or the refusal of the first rule the response
+    /// breaks, in the order status, type, size, shape.
+    ///
+    /// The status must be 2xx. The type must be an image type and the body must have bytes. The body may
+    /// have at most `maxWideSourceBytes`. The pixel size, with any rotation already applied, must be at least
+    /// `minWidePixelWidth` wide with a width between 1.6 and 1.9 times the height, so a portrait image that
+    /// was merely stored sideways does not pass.
+    static func wideFetchEnd(statusCode: Int, mimeType: String?, byteCount: Int, pixelWidth: Int,
+                             pixelHeight: Int) -> WideFetchEnd {
+        guard (200..<300).contains(statusCode) else { return .refusedStatus }
+        guard byteCount > 0, mimeType?.lowercased().hasPrefix("image/") == true else { return .refusedType }
+        guard byteCount <= maxWideSourceBytes else { return .refusedSize }
+        guard pixelWidth >= minWidePixelWidth, pixelHeight > 0,
+              wideAspectRange.contains(Double(pixelWidth) / Double(pixelHeight)) else { return .refusedShape }
+        return .accepted
+    }
+
+    /// Whether a downloaded image may be stored as wide art: exactly when `wideFetchEnd` ends `accepted`.
+    static func acceptsWideArtwork(statusCode: Int, mimeType: String?, byteCount: Int, pixelWidth: Int,
+                                   pixelHeight: Int) -> Bool {
+        wideFetchEnd(statusCode: statusCode, mimeType: mimeType, byteCount: byteCount, pixelWidth: pixelWidth,
+                     pixelHeight: pixelHeight) == .accepted
+    }
+
+    /// How long an undecided slot waits, after a pass ends, before another pass is started for it.
+    static let widePassRetryCooldown: TimeInterval = 60
+
+    /// Whether the wide-art pass has to be started for the slots of the publication just composed.
+    ///
+    /// `previous` is the slot list the last pass was started for, whether it is still running or has ended,
+    /// and `outcomes` says how that pass left each of those slots, in the same order. A slot it has no
+    /// outcome for counts as undecided. `storedFilesPresent` is false when an image that pass stored is no
+    /// longer on disk, which happens when the system empties the cache folder.
+    ///
+    /// - No slots: never, there is nothing to fetch.
+    /// - Slots that differ from the last pass's in a title, the order or an address: always, a running pass
+    ///   included, because that pass is fetching for another list.
+    /// - The same slots while their pass is running: never.
+    /// - The same slots after their pass: when a stored image is missing; or when a slot is undecided and
+    ///   the cooldown has passed, no pass has ended yet, or `ignoreCooldown` is set, as it is when the app
+    ///   becomes active. A wait that reads negative means the clock was set back and counts as passed.
+    ///
+    /// So with every slot stored or rejected and every image in place nothing is started: a publication that
+    /// only moves progress, or publishes the same titles again, costs no request.
+    static func requiresWidePassRestart(previous: [WideSlot]?, current: [WideSlot], outcomes: [WideOutcome],
+                                        storedFilesPresent: Bool, passRunning: Bool,
+                                        secondsSinceLastPassEnded: TimeInterval?, ignoreCooldown: Bool) -> Bool {
+        guard !current.isEmpty else { return false }
+        guard let previous, previous == current else { return true }
+        if passRunning { return false }
+        if !storedFilesPresent { return true }
+        let anyUndecided = current.indices.contains { (index: Int) -> Bool in
+            index >= outcomes.count || outcomes[index] == .undecided
+        }
+        guard anyUndecided else { return false }
+        if ignoreCooldown { return true }
+        guard let waited = secondsSinceLastPassEnded else { return true }
+        return !(0..<widePassRetryCooldown).contains(waited)
+    }
+
+    // MARK: Layout
+
+    /// Why a publication has the layout it has. A closed vocabulary, safe to print in a log line, so that a
+    /// shelf which is rows by design can be told from a defect.
+    ///
+    /// - `spotlight`: the publication is a spotlight.
+    /// - `viewerChoice`: the viewer chose rows.
+    /// - `remoteOff`: the remote switch for the spotlight is off.
+    /// - `serviceSource`: the Continue Watching rows come from a service, and those rows get no wide art.
+    /// - `noWideForContinue`: an in-progress title in a slot has no stored wide image.
+    /// - `belowMinimum`: fewer slots have a stored wide image than a spotlight is shown with.
+    /// - `widePending`: the stored images do not make a spotlight yet, and a slot is still undecided.
+    /// - `empty`: there is nothing to show.
+    enum LayoutReason: String, Sendable {
+        case spotlight, viewerChoice, remoteOff, serviceSource, noWideForContinue, belowMinimum, widePending, empty
+    }
+
+    /// The layout a publication asks for, and why.
+    ///
+    /// A spotlight is asked for only when the extension would show one for the same two parts. That is not a
+    /// second copy of the extension's rule: the answer is `TopShelfSnapshot.presentation(for:)` itself, asked
+    /// about this content under the spotlight layout. So the app never asks for a spotlight the extension
+    /// would turn into rows, and never settles for rows when the stored images already make a spotlight. For
+    /// that to hold, a `wide` value in `content` has to name an image that is on disk now. The layout that
+    /// `content` itself carries is not looked at.
+    ///
+    /// Rows are forced, and the reason is the first of these that applies: there is nothing to show, the
+    /// viewer chose rows, the remote switch is off, there are Continue Watching rows and they come from a
+    /// service. `anySlotUndecided` never changes the layout. It only words the reason of a shelf that is
+    /// rows for want of wide images: `widePending` while a slot may still get one, otherwise what is missing.
+    static func layout(requested: TopShelfSnapshot.Layout, remoteSpotlightOn: Bool, continueWatchingIsLocal: Bool,
+                       content: TopShelfSnapshot.Content, anySlotUndecided: Bool)
+        -> (layout: TopShelfSnapshot.Layout, reason: LayoutReason) {
+        guard !content.items.isEmpty || !content.recommended.isEmpty else { return (.rows, .empty) }
+        guard requested == .spotlight else { return (.rows, .viewerChoice) }
+        guard remoteSpotlightOn else { return (.rows, .remoteOff) }
+        guard continueWatchingIsLocal || content.items.isEmpty else { return (.rows, .serviceSource) }
+        let asked = TopShelfSnapshot.ReadResult(status: .ready, items: content.items, recommended: content.recommended,
+                                                layout: .spotlight, labels: content.labels)
+        if case .spotlight = TopShelfSnapshot.presentation(for: asked) { return (.spotlight, .spotlight) }
+        if anySlotUndecided { return (.rows, .widePending) }
+        let slots = TopShelfSnapshot.spotlightOrder(continueWatching: content.items, recommended: content.recommended)
+        let inProgressSlotLacksWide = slots.contains { (entry: TopShelfSnapshot.SpotlightEntry) -> Bool in
+            entry.kind == .continueWatching && entry.item.wide == nil
+        }
+        return (.rows, inProgressSlotLacksWide ? .noWideForContinue : .belowMinimum)
+    }
+
+    /// The content of one publication, and the reason for its layout.
+    ///
+    /// Each part is cut to the most titles a publication carries and is otherwise written exactly as it was
+    /// given. Nothing is filtered or reordered here, so the recommended part does not depend on the progress
+    /// or the poster of an in-progress title. The layout and the reason are those of `layout` for the titles
+    /// that are written. With no title in either part the content is that of a cleared shelf, without section
+    /// titles, so composing nothing over a cleared shelf changes nothing.
+    static func compose(continueWatching: [TopShelfSnapshot.Item], recommended: [TopShelfSnapshot.Item],
+                        labels: TopShelfSnapshot.Labels, requested: TopShelfSnapshot.Layout, remoteSpotlightOn: Bool,
+                        continueWatchingIsLocal: Bool, anySlotUndecided: Bool)
+        -> (content: TopShelfSnapshot.Content, reason: LayoutReason) {
+        let items = Array(continueWatching.prefix(TopShelfSnapshot.maxItems))
+        let titles = Array(recommended.prefix(TopShelfSnapshot.maxRecommended))
+        let written: TopShelfSnapshot.Labels? = items.isEmpty && titles.isEmpty ? nil : labels
+        let parts = TopShelfSnapshot.Content(items: items, recommended: titles, layout: .rows, labels: written)
+        let decided = layout(requested: requested, remoteSpotlightOn: remoteSpotlightOn,
+                             continueWatchingIsLocal: continueWatchingIsLocal, content: parts,
+                             anySlotUndecided: anySlotUndecided)
+        return (TopShelfSnapshot.Content(items: items, recommended: titles, layout: decided.layout, labels: written),
+                decided.reason)
     }
 }

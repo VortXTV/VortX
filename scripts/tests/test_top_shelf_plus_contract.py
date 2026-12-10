@@ -641,6 +641,163 @@ def _() -> None:
     rejects(common_list_contract, changed(plan, RECOMMENDED_MARK, kept + RECOMMENDED_MARK))
 
 
+# The wide images of a spotlight: which addresses are asked, and which are remembered as failed
+
+WIDE_CANDIDATES = "static func wideCandidates("
+WIDE_SWITCH = "switch (scope, source)"
+COMMON_WIDE = "case (.common, .catalogs): offered = [derived]\n"
+FOR_YOU_WIDE = "case (.all, .forYou): offered = [routeHint, supplied]\n"
+OWN_ADDRESSES = ("supplied", "routeHint", "poster")
+FAILED_LIST = "static func entersFailedList("
+REFUSED = "case .refusedStatus, .refusedType, .refusedShape, .refusedSize: return true\n"
+NOT_REFUSED = "case .accepted, .transportError, .cancelled, .budgetEnded, .notReached: return false\n"
+REFUSALS = ("refusedStatus", "refusedType", "refusedShape", "refusedSize")
+OTHER_ENDS = ("accepted", "transportError", "cancelled", "budgetEnded", "notReached")
+CASE = re.compile(r"(?<![A-Za-z0-9_])case(?![A-Za-z0-9_])")
+
+
+def wide_candidates_contract(plan: str) -> None:
+    """The common scope asks a wide image from the id-derived address alone, and For You never from it.
+
+    A request for wide art tells a host which title it is for. In the common scope every viewer has to ask for
+    the same things, so an arm of that scope reads no address that came with a title or from the viewer's own
+    focus. A For You title was chosen from the viewer's interests, so no For You arm reads the address that is
+    built from its id.
+    """
+    code = scan(plan, keep_literals=False)
+    arms = CASE.split(block(block(code, WIDE_CANDIDATES), WIDE_SWITCH))[1:]
+    checked = set()
+    for arm in arms:
+        pattern, _, offered = arm.partition(":")
+        if ".common" in pattern:
+            for name in OWN_ADDRESSES:
+                if mentions(offered, name):
+                    raise ValueError(f"a slot of the common scope is offered {name}")
+            if mentions(offered, "derived"):
+                checked.add("common")
+        if ".forYou" in pattern:
+            if mentions(offered, "derived"):
+                raise ValueError("a For You slot is offered the id-derived address")
+            if mentions(offered, "routeHint"):
+                checked.add("forYou")
+    if checked != {"common", "forYou"}:
+        raise ValueError("found no arm that offers the common scope its address, or none that offers For You its own")
+
+
+def failed_list_contract(plan: str) -> None:
+    """Every way a fetch can end is put on one side by name, and only the four refusals are remembered.
+
+    An address on the failed list is not asked again for a while. A fetch that died while the device was
+    offline says nothing about the image, so it must never land there, and an end added later must not land
+    there by default: the switch has no catch-all and names each end exactly once.
+    """
+    body = block(scan(plan, keep_literals=False), FAILED_LIST)
+    if mentions(body, "default"):
+        raise ValueError("entersFailedList classifies an end through a catch-all")
+    for end in REFUSALS + OTHER_ENDS:
+        if len(re.findall(rf"\.{end}(?![A-Za-z0-9_])", body)) != 1:
+            raise ValueError(f"entersFailedList does not name {end} exactly once")
+    remembered = [arm.partition(":")[0] for arm in CASE.split(body)[1:] if mentions(arm, "true")]
+    if len(remembered) != 1 or sorted(re.findall(r"\.([A-Za-z]+)", remembered[0])) != sorted(REFUSALS):
+        raise ValueError("the failed list is entered by something other than the four refusals")
+
+
+@check("the common scope asks wide art from the id-derived address alone, and For You never from it")
+def _() -> None:
+    wide_candidates_contract(read(PLAN))
+
+
+@check("a common scope that also asks an address that came with the title is refused")
+def _() -> None:
+    plan = read(PLAN)
+    for own in ("[derived, supplied]", "[derived, routeHint]", "[derived, poster]"):
+        rejects(wide_candidates_contract, changed(plan, COMMON_WIDE, COMMON_WIDE.replace("[derived]", own)))
+
+
+@check("a For You slot that asks the id-derived address is refused")
+def _() -> None:
+    plan = read(PLAN)
+    for own in ("[routeHint, supplied, derived]", "[routeHint ?? derived, supplied]"):
+        asked = FOR_YOU_WIDE.replace("[routeHint, supplied]", own)
+        rejects(wide_candidates_contract, changed(plan, FOR_YOU_WIDE, asked))
+
+
+@check("wide candidates with no arm for the common scope are refused, so the check cannot pass on nothing")
+def _() -> None:
+    plan = read(PLAN)
+    rejects(wide_candidates_contract, changed(plan, COMMON_WIDE, "case (_, .catalogs): offered = [derived]\n"))
+    rejects(wide_candidates_contract, changed(plan, WIDE_SWITCH, "switch (source, scope)"))
+
+
+@check("the failed list names every end of a fetch and is entered by the four refusals only")
+def _() -> None:
+    failed_list_contract(read(PLAN))
+
+
+@check("a failed list with a catch-all is refused")
+def _() -> None:
+    plan = read(PLAN)
+    rejects(failed_list_contract, changed(plan, NOT_REFUSED, "default: return false\n"))
+    rejects(failed_list_contract, changed(plan, REFUSED, "default: return true\n"))
+
+
+@check("a failed list that remembers an end which is not a refusal, such as a transport error, is refused")
+def _() -> None:
+    plan = read(PLAN)
+    for end in OTHER_ENDS:
+        others = ", ".join("." + other for other in OTHER_ENDS if other != end)
+        moved = changed(plan, REFUSED, REFUSED.replace(".refusedSize:", f".refusedSize, .{end}:"))
+        rejects(failed_list_contract, changed(moved, NOT_REFUSED, f"case {others}: return false\n"))
+
+
+# The layout of a publication is the extension's own decision
+
+LAYOUT = "static func layout("
+COMPOSE = "static func compose("
+ASKED = "if case .spotlight = TopShelfSnapshot.presentation(for: asked) { return (.spotlight, .spotlight) }\n"
+DECIDED = "let decided = layout(requested: requested, remoteSpotlightOn: remoteSpotlightOn,\n"
+SPOTLIGHT_THRESHOLDS = ("minSpotlightItems", "maxSpotlightItems")
+LAYOUT_CALL = re.compile(r"(?<![A-Za-z0-9_.])layout\(")
+
+
+def layout_contract(plan: str) -> None:
+    """The app asks for a spotlight by asking the function the extension renders with.
+
+    If the app kept its own copy of that rule the two could drift, and the app would ask for a spotlight the
+    extension turns into rows, or settle for rows over images that already make a spotlight. So `layout` calls
+    `presentation(for:)`, the plan uses neither threshold of the spotlight itself, and `compose` takes the
+    layout it writes from `layout`.
+    """
+    code = scan(plan, keep_literals=False)
+    if not mentions(block(code, LAYOUT), "presentation"):
+        raise ValueError("layout no longer asks presentation(for:)")
+    for threshold in SPOTLIGHT_THRESHOLDS:
+        if mentions(code, threshold):
+            raise ValueError(f"the plan applies {threshold} itself")
+    if not LAYOUT_CALL.search(block(code, COMPOSE)):
+        raise ValueError("compose no longer takes its layout from layout")
+
+
+@check("the layout is decided by presentation(for:), and compose takes it from layout")
+def _() -> None:
+    layout_contract(read(PLAN))
+
+
+@check("a layout that counts wide images itself is refused")
+def _() -> None:
+    plan = read(PLAN)
+    counted = "if content.items.count + content.recommended.count >= 3 { return (.spotlight, .spotlight) }\n"
+    rejects(layout_contract, changed(plan, ASKED, counted))
+    early = "if content.items.count < TopShelfSnapshot.minSpotlightItems { return (.rows, .belowMinimum) }\n        "
+    rejects(layout_contract, changed(plan, ASKED, early + ASKED))
+
+
+@check("a compose that decides its own layout is refused")
+def _() -> None:
+    plan = read(PLAN)
+    rejects(layout_contract, changed(plan, DECIDED, DECIDED.replace("layout(", "ownLayout(")))
+
+
 def main() -> int:
     passed = 0
     for name, function in CHECKS:

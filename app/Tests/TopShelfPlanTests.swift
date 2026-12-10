@@ -1,7 +1,9 @@
 // TopShelfPlanTests: a standalone, runnable verification of the app-side Top Shelf rules in
 // `SourcesShared/TopShelfPlan.swift`: the gate that decides what a profile may put on the Apple TV Home
-// screen, the default of the recommended setting, the PIN opt-in marker, the rule for wiping wide art and
-// the selection of recommended titles, including the list that is the same for every viewer.
+// screen, the default of the recommended setting, the PIN opt-in marker, the rule for wiping wide art, the
+// selection of recommended titles, including the list that is the same for every viewer, the rules of the
+// wide-art pass (which addresses a slot may ask, which image is accepted, what is remembered as failed and
+// when the pass starts again) and the layout and composition of a publication.
 //
 // Like app/Tests/TopShelfSnapshotTests.swift this compiles the REAL sources beside it, so there is no second
 // copy of a rule to drift out of step. The plan file names types of the snapshot contract, so both are
@@ -13,8 +15,10 @@
 //         app/Tests/TopShelfPlanTests.swift -o app/build/top-shelf-plan-tests/top-shelf-plan
 //     (cd app/build/top-shelf-plan-tests && ./top-shelf-plan)
 //
-// Every rule under test is a function of its arguments alone. The fixtures touch no App Group, no file, no
-// preference and no network, a group is named only by its class, and every title, id and address is made up.
+// Every rule under test is a function of its arguments alone. The fixtures touch no App Group, no preference
+// and no network, a group is named only by its class, and every title and id is made up. The one section
+// that writes a publication and reads it back works in a disposable folder under the system temporary
+// directory and removes it, so a run leaves nothing behind.
 
 import Foundation
 
@@ -666,6 +670,716 @@ check(Source.forYou.rawValue == "forYou" && Source.catalogs.rawValue == "catalog
 let stored = (try? JSONEncoder().encode(record)) ?? Data()
 check(!stored.isEmpty && (try? JSONDecoder().decode([Candidate].self, from: stored)) == record,
       "candidates survive encoding and decoding unchanged, nil fields included")
+
+// MARK: Wide art, the addresses a slot may ask
+
+section("wideCandidates: the addresses one slot may ask for its wide image")
+
+typealias Slot = TopShelfPlan.WideSlot
+typealias Fetch = TopShelfPlan.WideFetchEnd
+typealias Outcome = TopShelfPlan.WideOutcome
+
+let derivedWide = "https://images.metahub.space/background/big/tt0111161/img"
+let hintWide = "https://route.example/t/p/w1280/hint.jpg"
+let suppliedWide = "https://addon.example/own/wide.jpg"
+let ownPoster = "https://posters.example/tt0111161.jpg"
+let everyScope: [Scope] = [.none, .common, .all]
+let everySlotSource: [Source?] = [nil, .forYou, .catalogs]
+
+/// The addresses of one slot. The defaults are a slot that was handed every kind of address, so each check
+/// names only what it changes. A nil source is a Continue Watching slot.
+func wide(_ source: Source?, _ scope: Scope, derived: String? = derivedWide, hint: String? = hintWide,
+          supplied: String? = suppliedWide, poster: String? = ownPoster) -> [String] {
+    TopShelfPlan.wideCandidates(source: source, scope: scope, derived: derived, routeHint: hint, supplied: supplied,
+                                poster: poster)
+}
+
+check(everyScope.allSatisfy { wide(nil, $0) == [derivedWide, suppliedWide] },
+      "a Continue Watching slot asks the id-derived address, then the supplied one, whatever the scope")
+check(wide(.catalogs, .all) == [derivedWide, suppliedWide],
+      "a built-in catalog slot asks the id-derived address, then the supplied one")
+check(wide(.forYou, .all) == [hintWide, suppliedWide],
+      "a For You slot asks the address that came with the title, then the supplied one")
+check(everyScope.allSatisfy { scope in
+          [String?.none, hintWide].allSatisfy { hint in
+              [String?.none, suppliedWide].allSatisfy { supplied in
+                  !wide(.forYou, scope, hint: hint, supplied: supplied).contains(derivedWide)
+              }
+          }
+      } && wide(.forYou, .all, hint: nil, supplied: nil).isEmpty,
+      "a For You slot never lists the derived address, even when it has no other")
+check(wide(nil, .all, hint: "https://route.example/only-hint.jpg", supplied: nil) == [derivedWide]
+        && wide(.catalogs, .all, hint: "https://route.example/only-hint.jpg", supplied: nil) == [derivedWide],
+      "the address that came on the For You route is asked for a For You slot only")
+
+section("wideCandidates: the common scope asks the id-derived address alone")
+
+check(wide(.catalogs, .common) == [derivedWide],
+      "in the common scope a recommended slot asks the id-derived address and nothing else")
+check(wide(.catalogs, .common, derived: nil).isEmpty,
+      "it has no second candidate: without a derived address it asks nothing")
+check([String?.none, hintWide, "https://route.example/other.jpg"].allSatisfy { hint in
+          [String?.none, suppliedWide, "https://focus.example/hero.jpg"].allSatisfy { supplied in
+              [String?.none, ownPoster, "https://addon.example/own/poster.jpg"].allSatisfy { poster in
+                  wide(.catalogs, .common, hint: hint, supplied: supplied, poster: poster) == [derivedWide]
+              }
+          }
+      },
+      "what came with the title, or from the viewer's own focus, never changes the addresses of the common scope")
+check(wide(.forYou, .common).isEmpty,
+      "For You has no slot in the common scope, so a slot named that way asks nothing")
+check(wide(.forYou, .none).isEmpty && wide(.catalogs, .none).isEmpty,
+      "with no recommended part a recommended slot asks nothing")
+
+section("wideCandidates: https only, never the poster, at most two")
+
+check(wide(nil, .all, derived: "http://images.example/wide.jpg", supplied: "file:///wide/a.jpg").isEmpty
+        && wide(.forYou, .all, hint: "ftp://route.example/a.jpg", supplied: "route.example/a.jpg").isEmpty
+        && wide(.catalogs, .all, derived: "https://", supplied: "").isEmpty
+        && wide(.catalogs, .common, derived: "http://images.example/wide.jpg").isEmpty,
+      "an address that is not https with a host is never asked")
+check(wide(nil, .all, derived: "http://images.example/wide.jpg") == [suppliedWide]
+        && wide(.forYou, .all, hint: nil) == [suppliedWide],
+      "a refused or missing address does not cost the slot its other one")
+check(wide(nil, .all, supplied: ownPoster) == [derivedWide]
+        && wide(.catalogs, .all, derived: ownPoster) == [suppliedWide]
+        && wide(.forYou, .all, hint: ownPoster, supplied: ownPoster).isEmpty
+        && wide(.catalogs, .common, derived: ownPoster).isEmpty,
+      "the poster is never asked as wide art")
+check(wide(nil, .all, poster: nil) == [derivedWide, suppliedWide],
+      "a title with no poster keeps both of its addresses")
+check(wide(nil, .all, supplied: derivedWide) == [derivedWide] && wide(.forYou, .all, supplied: hintWide) == [hintWide],
+      "an address given twice is asked once")
+
+var candidateBoundsHold = true
+var candidateLists = 0
+for source in everySlotSource {
+    for scope in everyScope {
+        for derived in [String?.none, derivedWide, ownPoster, "http://plain.example/a.jpg"] {
+            for hint in [String?.none, hintWide, derivedWide] {
+                for supplied in [String?.none, suppliedWide, hintWide, ownPoster] {
+                    candidateLists += 1
+                    let listed = wide(source, scope, derived: derived, hint: hint, supplied: supplied)
+                    if listed.count > 2 || Set(listed).count != listed.count || listed.contains(ownPoster)
+                        || !listed.allSatisfy({ $0.hasPrefix("https://") }) {
+                        candidateBoundsHold = false
+                    }
+                }
+            }
+        }
+    }
+}
+check(candidateBoundsHold && candidateLists == 432,
+      "no slot of any part and scope lists more than two addresses, an address twice, the poster or a plain http address")
+
+let slotOfOne = Slot(id: "tt0111161", type: "movie", kind: .continueWatching, candidates: [derivedWide])
+check(slotOfOne == Slot(id: "tt0111161", type: "movie", kind: .continueWatching, candidates: [derivedWide])
+        && slotOfOne != Slot(id: "tt0111161", type: "series", kind: .continueWatching, candidates: [derivedWide])
+        && slotOfOne != Slot(id: "tt0111161", type: "movie", kind: .recommended, candidates: [derivedWide])
+        && slotOfOne != Slot(id: "tt0111161", type: "movie", kind: .continueWatching, candidates: [suppliedWide]),
+      "a slot is its title, the part it belongs to and its addresses in order")
+
+// MARK: Wide art, how a fetch and a slot ended
+
+section("entersFailedList: only a refusal is remembered")
+
+let everyEnd: [Fetch] = [.accepted, .refusedStatus, .refusedType, .refusedShape, .refusedSize, .transportError,
+                         .cancelled, .budgetEnded, .notReached]
+let refusals: [Fetch] = [.refusedStatus, .refusedType, .refusedShape, .refusedSize]
+
+check(everyEnd.filter { TopShelfPlan.entersFailedList($0) } == refusals,
+      "of the nine ways a fetch can end, only the four refusals enter the failed list")
+check(!TopShelfPlan.entersFailedList(.transportError),
+      "a transport error does not enter the failed list")
+check(!TopShelfPlan.entersFailedList(.cancelled),
+      "a cancellation does not enter it")
+check(TopShelfPlan.entersFailedList(.refusedStatus),
+      "a refused status does")
+check(!TopShelfPlan.entersFailedList(.budgetEnded) && !TopShelfPlan.entersFailedList(.notReached)
+        && !TopShelfPlan.entersFailedList(.accepted),
+      "a slot the pass ran out of time for, one it never reached and a stored image do not enter it")
+
+section("wideOutcome: one slot ends stored, rejected or undecided")
+
+check(TopShelfPlan.wideOutcome([.accepted]) == .stored
+        && TopShelfPlan.wideOutcome([.refusedShape, .accepted]) == .stored
+        && TopShelfPlan.wideOutcome([.transportError, .accepted]) == .stored,
+      "a slot with an accepted image is stored, whatever its other address did")
+check(refusals.allSatisfy { TopShelfPlan.wideOutcome([$0]) == .rejected }
+        && TopShelfPlan.wideOutcome([.refusedStatus, .refusedShape]) == .rejected,
+      "a slot whose every address was refused is rejected")
+check(TopShelfPlan.wideOutcome([.refusedShape, .transportError]) == .undecided
+        && TopShelfPlan.wideOutcome([.transportError, .refusedShape]) == .undecided,
+      "a slot whose candidates ended refused and transport error is undecided")
+check([Fetch.transportError, .cancelled, .budgetEnded, .notReached].allSatisfy { TopShelfPlan.wideOutcome([$0]) == .undecided },
+      "a transport error, a cancellation, the end of the budget and a slot never reached are each undecided")
+check(TopShelfPlan.wideOutcome([]) == .rejected,
+      "a slot with no address left to ask is decided: asking again would change nothing")
+
+var outcomesHold = true
+for first in everyEnd {
+    for second in everyEnd {
+        let expected: Outcome
+        if first == .accepted || second == .accepted {
+            expected = .stored
+        } else if refusals.contains(first) && refusals.contains(second) {
+            expected = .rejected
+        } else {
+            expected = .undecided
+        }
+        if TopShelfPlan.wideOutcome([first, second]) != expected { outcomesHold = false }
+    }
+}
+check(outcomesHold,
+      "over all 81 pairs of ends: stored with any accepted image, rejected only when both were refused, else undecided")
+check([Outcome.stored, .rejected, .undecided].map(\.rawValue) == ["stored", "rejected", "undecided"],
+      "the three outcomes are closed words")
+
+section("acceptsWideArtwork: a real landscape image of a usable size")
+
+let byteCap = TopShelfPlan.maxWideSourceBytes
+
+func accepts(status: Int = 200, type: String? = "image/jpeg", bytes: Int = 300_000, _ width: Int, _ height: Int) -> Bool {
+    TopShelfPlan.acceptsWideArtwork(statusCode: status, mimeType: type, byteCount: bytes, pixelWidth: width,
+                                    pixelHeight: height)
+}
+
+func ending(status: Int = 200, type: String? = "image/jpeg", bytes: Int = 300_000, _ width: Int = 1920,
+            _ height: Int = 1080) -> Fetch {
+    TopShelfPlan.wideFetchEnd(statusCode: status, mimeType: type, byteCount: bytes, pixelWidth: width,
+                              pixelHeight: height)
+}
+
+check(accepts(1920, 1080),
+      "a 1920 by 1080 image is accepted")
+check(!accepts(600, 900),
+      "a 600 by 900 image is refused")
+check(!accepts(1000, 562),
+      "a 1000 by 562 image is refused: the shape is right and it is too small")
+check(byteCap == 8 * 1024 * 1024 && !accepts(bytes: byteCap + 1, 1920, 1080) && accepts(bytes: byteCap, 1920, 1080),
+      "over the byte cap of 8 MiB is refused")
+check(["text/html", "application/json", "application/octet-stream", "", "imagejpeg"].allSatisfy { !accepts(type: $0, 1920, 1080) }
+        && !accepts(type: nil, 1920, 1080),
+      "a non image type, or no type, is refused")
+check(["image/jpeg", "image/png", "image/webp", "IMAGE/JPEG"].allSatisfy { accepts(type: $0, 1920, 1080) },
+      "any image type is accepted, however it is capitalised")
+check([199, 300, 301, 304, 404, 500, 0, -1].allSatisfy { !accepts(status: $0, 1920, 1080) }
+        && [200, 201, 299].allSatisfy { accepts(status: $0, 1920, 1080) },
+      "a status outside 2xx is refused")
+check(TopShelfPlan.minWidePixelWidth == 1280 && accepts(1280, 720) && !accepts(1279, 720),
+      "the image must be at least 1280 pixels wide")
+check(accepts(1600, 1000) && !accepts(1599, 1000) && accepts(1900, 1000) && !accepts(1901, 1000),
+      "the width is between 1.6 and 1.9 times the height, both ends included")
+check(accepts(3840, 2160) && accepts(4000, 2250) && !accepts(2560, 1080) && !accepts(1920, 1280) && !accepts(1080, 1920),
+      "a larger 16:9 image is accepted; an ultrawide, a 3:2 and a portrait one are refused")
+check(!accepts(1920, 0) && !accepts(0, 0) && !accepts(-1920, -1080) && !accepts(1920, -1080)
+        && !accepts(bytes: 0, 1920, 1080) && !accepts(bytes: -1, 1920, 1080),
+      "an image with no size, or a response with no bytes, is refused")
+
+check(ending() == .accepted && ending(status: 404) == .refusedStatus && ending(type: "text/html") == .refusedType
+        && ending(bytes: byteCap + 1) == .refusedSize && ending(600, 900) == .refusedShape
+        && ending(1000, 562) == .refusedShape,
+      "a refused response ends as the refusal of the rule it broke")
+check(ending(status: 404, type: "text/html", bytes: byteCap + 1, 600, 900) == .refusedStatus
+        && ending(type: "text/html", bytes: byteCap + 1, 600, 900) == .refusedType
+        && ending(bytes: byteCap + 1, 600, 900) == .refusedSize
+        && ending(bytes: 0) == .refusedType,
+      "the first rule broken names the refusal: status, then type, then size, then shape")
+
+var endsAgree = true
+for status in [200, 204, 302, 404] {
+    for type in [String?.none, "image/png", "text/plain"] {
+        for bytes in [0, 1, byteCap, byteCap + 1] {
+            for size in [(1920, 1080), (1280, 720), (600, 900), (1000, 562), (0, 0)] {
+                let end = ending(status: status, type: type, bytes: bytes, size.0, size.1)
+                let accepted = accepts(status: status, type: type, bytes: bytes, size.0, size.1)
+                if accepted != (end == .accepted) || (!accepted && !refusals.contains(end)) { endsAgree = false }
+            }
+        }
+    }
+}
+check(endsAgree,
+      "a response is accepted exactly when it ends accepted, and every other response ends as one of the four refusals")
+
+// MARK: Wide art, when the pass starts again
+
+section("requiresWidePassRestart: when the wide images are fetched again")
+
+// The same fixtures as the presentation table of TopShelfSnapshotTests: in-progress titles are numbered
+// from 1 and recommended titles from 101, the number is also the title, and a title whose number is in
+// `bare` has no wide art.
+func slotItem(_ number: Int, type: String = "movie", wide: Bool = true, progress: Double = 0) -> Row {
+    Row(id: "tt\(9_000_000 + number)", type: type, title: String(number),
+        poster: "https://fixture.invalid/poster/\(number).jpg", progress: progress,
+        wide: wide ? "file:///fixture/top-shelf-wide/\(number).jpg" : nil)
+}
+
+func watching(_ count: Int, bare: Set<Int> = []) -> [Row] {
+    (0..<count).map { slotItem(1 + $0, wide: !bare.contains(1 + $0), progress: 0.5) }
+}
+
+func picks(_ count: Int, bare: Set<Int> = []) -> [Row] {
+    (0..<count).map { slotItem(101 + $0, type: $0.isMultiple(of: 2) ? "movie" : "series", wide: !bare.contains(101 + $0)) }
+}
+
+/// The slots of one publication, built the way the writer builds them: one for each slot of the spotlight
+/// order, each with the addresses `wideCandidates` allows it.
+func slots(_ continueWatching: [Row], _ recommended: [Row], source: Source = .catalogs, scope: Scope = .all) -> [Slot] {
+    TopShelfSnapshot.spotlightOrder(continueWatching: continueWatching, recommended: recommended).map { entry in
+        Slot(id: entry.item.id, type: entry.item.type, kind: entry.kind,
+             candidates: TopShelfPlan.wideCandidates(
+                source: entry.kind == .recommended ? source : nil, scope: scope,
+                derived: "https://images.metahub.space/background/big/\(entry.item.id)/img",
+                routeHint: nil, supplied: nil, poster: entry.item.poster))
+    }
+}
+
+/// One restart question. The defaults are a pass that ended long ago, for files that are all still on disk.
+func restarts(previous: [Slot]?, current: [Slot], outcomes: [Outcome], filesPresent: Bool = true,
+              running: Bool = false, since: TimeInterval? = 3_600, ignoreCooldown: Bool = false) -> Bool {
+    TopShelfPlan.requiresWidePassRestart(previous: previous, current: current, outcomes: outcomes,
+                                         storedFilesPresent: filesPresent, passRunning: running,
+                                         secondsSinceLastPassEnded: since, ignoreCooldown: ignoreCooldown)
+}
+
+let tenSlots = slots(watching(4), picks(6))
+let settled: [Outcome] = [.stored, .rejected, .stored, .stored, .rejected, .stored, .stored, .rejected, .stored, .stored]
+let manyWaits: [TimeInterval?] = [nil, -5, 0, 1, 59, 60, 61, 3_600, 86_400]
+
+check(tenSlots.count == 10 && tenSlots.prefix(4).allSatisfy { $0.kind == .continueWatching }
+        && tenSlots.allSatisfy { $0.candidates.count == 1 } && TopShelfPlan.widePassRetryCooldown == 60,
+      "the fixture is ten slots, in-progress titles first, and the cooldown is 60 seconds")
+check(restarts(previous: nil, current: tenSlots, outcomes: [], since: nil),
+      "the first slot list starts a pass")
+check(manyWaits.allSatisfy { wait in
+          [true, false].allSatisfy { ignore in
+              !restarts(previous: tenSlots, current: tenSlots, outcomes: settled, since: wait, ignoreCooldown: ignore)
+          }
+      },
+      "the same slots with every slot stored or rejected never start a pass, however long ago the last one ended")
+
+// A pass that ran out of time after its third slot: the fourth was cut off by the budget and the rest were
+// never reached.
+let budgetEnded: [Outcome] = [
+    TopShelfPlan.wideOutcome([.accepted]), TopShelfPlan.wideOutcome([.refusedShape]), TopShelfPlan.wideOutcome([.accepted]),
+    TopShelfPlan.wideOutcome([.budgetEnded]),
+] + Array(repeating: TopShelfPlan.wideOutcome([.notReached]), count: 6)
+
+check(budgetEnded[3] == .undecided && budgetEnded[4] == .undecided
+        && restarts(previous: tenSlots, current: tenSlots, outcomes: budgetEnded, since: 61)
+        && restarts(previous: tenSlots, current: tenSlots, outcomes: budgetEnded, since: 60),
+      "a pass ended by budget with slot 4 unvisited restarts after the cooldown")
+check(restarts(previous: tenSlots, current: tenSlots, outcomes: budgetEnded, since: 1, ignoreCooldown: true)
+        && restarts(previous: tenSlots, current: tenSlots, outcomes: budgetEnded, since: 0, ignoreCooldown: true),
+      "and at once when the cooldown is ignored, as it is when the app becomes active")
+check(!restarts(previous: tenSlots, current: tenSlots, outcomes: budgetEnded, since: 1)
+        && !restarts(previous: tenSlots, current: tenSlots, outcomes: budgetEnded, since: 59)
+        && !restarts(previous: tenSlots, current: tenSlots, outcomes: budgetEnded, since: 0),
+      "and does not restart inside the cooldown")
+check(restarts(previous: tenSlots, current: tenSlots, outcomes: budgetEnded, since: nil)
+        && restarts(previous: tenSlots, current: tenSlots, outcomes: budgetEnded, since: -5),
+      "an undecided slot is retried when no pass has ended yet, or when the clock has moved back past the last end")
+check(restarts(previous: tenSlots, current: tenSlots, outcomes: Array(settled.prefix(7)), since: 61)
+        && !restarts(previous: tenSlots, current: tenSlots, outcomes: Array(settled.prefix(7)), since: 10)
+        && restarts(previous: tenSlots, current: tenSlots, outcomes: [], since: 61),
+      "a slot the last pass left no outcome for counts as undecided")
+
+check(manyWaits.allSatisfy { wait in
+          [true, false].allSatisfy { ignore in
+              [true, false].allSatisfy { files in
+                  [settled, budgetEnded, []].allSatisfy { outcomes in
+                      !restarts(previous: tenSlots, current: tenSlots, outcomes: outcomes, filesPresent: files,
+                                running: true, since: wait, ignoreCooldown: ignore)
+                  }
+              }
+          }
+      },
+      "a running pass for the same slots never restarts")
+check(restarts(previous: tenSlots, current: slots(watching(5), picks(5)), outcomes: [], running: true, since: nil),
+      "a running pass for other slots is restarted for the new ones")
+
+// Twenty publications in which only the progress of an in-progress title moves.
+var progressOnlyHolds = true
+for step in 1...20 {
+    let moved = watching(4).enumerated().map { (index, row) in
+        index == step % 4 ? row.replacingProgress(Double(step) / 21) : row
+    }
+    let current = slots(moved, picks(6))
+    if moved == watching(4) || current != tenSlots { progressOnlyHolds = false }
+    for wait in manyWaits {
+        for ignore in [true, false] where restarts(previous: tenSlots, current: current, outcomes: settled, since: wait,
+                                                   ignoreCooldown: ignore) {
+            progressOnlyHolds = false
+        }
+    }
+}
+check(progressOnlyHolds,
+      "twenty progress-only changes with every slot stored or rejected never restart")
+
+let reordered = [tenSlots[1], tenSlots[0]] + tenSlots.dropFirst(2)
+let readdressed = [Slot(id: tenSlots[0].id, type: tenSlots[0].type, kind: tenSlots[0].kind, candidates: [suppliedWide])]
+    + tenSlots.dropFirst()
+check(restarts(previous: tenSlots, current: reordered, outcomes: settled, since: 1),
+      "a changed slot order does")
+check(restarts(previous: tenSlots, current: readdressed, outcomes: settled, since: 1)
+        && restarts(previous: tenSlots, current: Array(tenSlots.dropLast()), outcomes: settled, since: 1)
+        && restarts(previous: Array(tenSlots.dropLast()), current: tenSlots, outcomes: Array(settled.dropLast()), since: 1)
+        && restarts(previous: tenSlots, current: slots(watching(4), picks(6), source: .forYou), outcomes: settled, since: 1),
+      "a changed address, a slot fewer, a slot more and another source each do, without waiting for the cooldown")
+check(restarts(previous: tenSlots, current: tenSlots, outcomes: settled, filesPresent: false, since: 1),
+      "a file missing after a cache purge does")
+check(manyWaits.allSatisfy { wait in
+          [true, false].allSatisfy { running in
+              [true, false].allSatisfy { files in
+                  !restarts(previous: tenSlots, current: [], outcomes: settled, filesPresent: files, running: running,
+                            since: wait, ignoreCooldown: true)
+                      && !restarts(previous: nil, current: [], outcomes: [], filesPresent: files, running: running,
+                                   since: wait, ignoreCooldown: true)
+              }
+          }
+      },
+      "with no slots there is nothing to fetch, so no pass starts")
+
+// MARK: Layout
+
+section("layout: a spotlight only when the extension would show one")
+
+typealias Layout = TopShelfSnapshot.Layout
+typealias Reason = TopShelfPlan.LayoutReason
+typealias Shelf = TopShelfSnapshot.Content
+
+func shelf(_ continueWatching: [Row], _ recommended: [Row], _ layout: Layout = .rows) -> Shelf {
+    Shelf(items: continueWatching, recommended: recommended, layout: layout, labels: nil)
+}
+
+/// One layout decision. The defaults are the viewer's default: spotlight asked for, the remote switch on,
+/// local history, no slot still waiting.
+func decide(_ continueWatching: [Row], _ recommended: [Row], requested: Layout = .spotlight, remote: Bool = true,
+            local: Bool = true, undecided: Bool = false) -> (layout: Layout, reason: Reason) {
+    TopShelfPlan.layout(requested: requested, remoteSpotlightOn: remote, continueWatchingIsLocal: local,
+                        content: shelf(continueWatching, recommended), anySlotUndecided: undecided)
+}
+
+/// What the extension decides for one content. It hands `presentation(for:)` the two parts, the layout and
+/// the labels of the file it read, and a wide value that reaches it names a stored image.
+func extensionShows(_ content: Shelf) -> TopShelfSnapshot.Presentation {
+    TopShelfSnapshot.presentation(for: TopShelfSnapshot.ReadResult(
+        status: .ready, items: content.items, recommended: content.recommended, layout: content.layout,
+        labels: content.labels))
+}
+
+func isSpotlight(_ presentation: TopShelfSnapshot.Presentation) -> Bool {
+    if case .spotlight = presentation { return true }
+    return false
+}
+
+func isRows(_ presentation: TopShelfSnapshot.Presentation) -> Bool {
+    if case .rows = presentation { return true }
+    return false
+}
+
+// The shapes of the presentation table of TopShelfSnapshotTests, with the reason each one is given.
+let shelves: [(name: String, continueWatching: [Row], recommended: [Row], layout: Layout, reason: Reason)] = [
+    ("ten wide items are a spotlight", watching(4), picks(6), .spotlight, .spotlight),
+    ("eight in progress and eight recommended are a spotlight", watching(8), picks(8), .spotlight, .spotlight),
+    ("three in progress and two recommended are a spotlight", watching(3), picks(2), .spotlight, .spotlight),
+    ("eight in progress and no recommended are a spotlight", watching(8), [], .spotlight, .spotlight),
+    ("in-progress titles that take more slots are a spotlight", watching(8), picks(3), .spotlight, .spotlight),
+    ("exactly three wide slots are a spotlight", watching(2), picks(1), .spotlight, .spotlight),
+    ("no in-progress titles and four wide recommended are a spotlight", [], picks(4), .spotlight, .spotlight),
+    ("a recommended title without wide art does not stop a spotlight",
+     watching(4), picks(6, bare: [103]), .spotlight, .spotlight),
+    ("a skipped recommended title outside the first slot does not stop a spotlight",
+     watching(4), picks(8, bare: [101]), .spotlight, .spotlight),
+    ("an in-progress title outside the slots needs no wide art",
+     watching(8, bare: [5, 6, 7, 8]), picks(8), .spotlight, .spotlight),
+    ("in-progress titles alone are a spotlight when no recommended title has wide art",
+     watching(4), picks(6, bare: Set(101...106)), .spotlight, .spotlight),
+    ("two wide items are rows, below the minimum", watching(1), picks(1), .rows, .belowMinimum),
+    ("recommended titles that leave only two with wide art are rows, below the minimum",
+     [], picks(5, bare: [102, 104, 105]), .rows, .belowMinimum),
+    ("a Continue Watching slot without wide art is rows", watching(4, bare: [2]), picks(6), .rows, .noWideForContinue),
+    ("one in-progress title without wide art is rows however many recommended titles have it",
+     watching(1, bare: [1]), picks(8), .rows, .noWideForContinue),
+    ("nothing to show is rows, and the reason says empty", [], [], .rows, .empty),
+]
+
+for row in shelves {
+    let decided = decide(row.continueWatching, row.recommended)
+    check(decided.layout == row.layout && decided.reason == row.reason,
+          row.name + (decided.layout == row.layout && decided.reason == row.reason
+                        ? "" : " (got \(decided.layout.rawValue), \(decided.reason.rawValue))"))
+}
+
+section("layout: what forces rows, and the word that says why")
+
+let tenWide = (continueWatching: watching(4), recommended: picks(6))
+
+check(decide(tenWide.continueWatching, tenWide.recommended, requested: .rows) == (.rows, .viewerChoice),
+      "the viewer's choice of rows gives rows with reason viewerChoice")
+check(decide(tenWide.continueWatching, tenWide.recommended, remote: false) == (.rows, .remoteOff),
+      "the remote switch off forces rows with reason remoteOff")
+check(decide(tenWide.continueWatching, tenWide.recommended, local: false) == (.rows, .serviceSource),
+      "a service source forces rows with reason serviceSource")
+check(decide([], picks(4), local: false) == (.spotlight, .spotlight),
+      "with no Continue Watching part there is no service row, so recommended titles alone may be a spotlight")
+check(decide(tenWide.continueWatching, tenWide.recommended, requested: .rows, remote: false, local: false) == (.rows, .viewerChoice)
+        && decide(tenWide.continueWatching, tenWide.recommended, remote: false, local: false) == (.rows, .remoteOff),
+      "when several things force rows the reason is the first of: the viewer's choice, the remote switch, the service source")
+check([Layout.spotlight, .rows].allSatisfy { requested in
+          [true, false].allSatisfy { remote in
+              [true, false].allSatisfy { local in
+                  [true, false].allSatisfy { undecided in
+                      decide([], [], requested: requested, remote: remote, local: local, undecided: undecided) == (.rows, .empty)
+                  }
+              }
+          }
+      },
+      "nothing to show is always rows with reason empty")
+check(decide(watching(4, bare: [2]), picks(6), undecided: true) == (.rows, .widePending),
+      "an undecided Continue Watching slot gives rows with reason widePending")
+check(decide(watching(1), picks(1), undecided: true) == (.rows, .widePending)
+        && decide(watching(1), picks(1), undecided: false) == (.rows, .belowMinimum),
+      "too few wide images while a slot is still undecided is widePending, and belowMinimum once every slot is decided")
+check(decide(tenWide.continueWatching, picks(6, bare: [106]), undecided: true) == (.spotlight, .spotlight),
+      "a slot still undecided does not take away a spotlight that the stored images already allow")
+check(decide(tenWide.continueWatching, tenWide.recommended, requested: .rows, undecided: true) == (.rows, .viewerChoice)
+        && decide(tenWide.continueWatching, tenWide.recommended, remote: false, undecided: true) == (.rows, .remoteOff)
+        && decide(tenWide.continueWatching, tenWide.recommended, local: false, undecided: true) == (.rows, .serviceSource),
+      "an undecided slot never replaces the reason of a shelf that is rows by rule")
+check([Reason.spotlight, .viewerChoice, .remoteOff, .serviceSource, .noWideForContinue, .belowMinimum, .widePending, .empty]
+          .map(\.rawValue) == ["spotlight", "viewerChoice", "remoteOff", "serviceSource", "noWideForContinue", "belowMinimum",
+                               "widePending", "empty"],
+      "the reasons are the eight closed words a log line may carry")
+
+section("layout agrees with TopShelfSnapshot.presentation(for:) on the same content")
+
+for row in shelves {
+    let decided = decide(row.continueWatching, row.recommended)
+    let asked = extensionShows(shelf(row.continueWatching, row.recommended, .spotlight))
+    let written = extensionShows(shelf(row.continueWatching, row.recommended, decided.layout))
+    check((decided.layout == .spotlight) == isSpotlight(asked) && isSpotlight(written) == (decided.layout == .spotlight)
+            && (written == .none) == (decided.reason == .empty),
+          "the extension agrees: " + row.name)
+}
+
+// Every size of the two parts up to nine, with five ways of leaving titles without wide art in each part.
+let barePatterns: [(Int) -> Bool] = [{ _ in false }, { $0 == 0 }, { $0 % 2 == 1 }, { $0 >= 4 }, { _ in true }]
+var layoutAgrees = true
+var reasonsHold = true
+var forcedRowsHold = true
+var sweptShelves = 0
+for inProgress in 0...9 {
+    for recommendedCount in 0...9 {
+        for bareInProgress in barePatterns {
+            for bareRecommended in barePatterns {
+                sweptShelves += 1
+                let first = (0..<inProgress).map { slotItem(1 + $0, wide: !bareInProgress($0), progress: 0.5) }
+                let second = (0..<recommendedCount).map { slotItem(101 + $0, wide: !bareRecommended($0)) }
+                let asked = extensionShows(shelf(first, second, .spotlight))
+                let slotWithoutWide = TopShelfSnapshot.spotlightOrder(continueWatching: first, recommended: second)
+                    .contains { $0.kind == .continueWatching && $0.item.wide == nil }
+                for undecided in [false, true] {
+                    let decided = decide(first, second, undecided: undecided)
+                    let written = extensionShows(shelf(first, second, decided.layout))
+                    if (decided.layout == .spotlight) != isSpotlight(asked) { layoutAgrees = false }
+                    if isSpotlight(written) != (decided.layout == .spotlight) { layoutAgrees = false }
+                    if (decided.reason == .spotlight) != (decided.layout == .spotlight) { reasonsHold = false }
+                    if (decided.reason == .empty) != (written == .none) { reasonsHold = false }
+                    if isRows(written) {
+                        let expected: Reason = undecided ? .widePending : (slotWithoutWide ? .noWideForContinue : .belowMinimum)
+                        if decided.reason != expected { reasonsHold = false }
+                    }
+                }
+                for forced in [decide(first, second, requested: .rows), decide(first, second, remote: false),
+                               decide(first, second, local: false)] {
+                    let stillSpotlight = forced.layout == .spotlight
+                    // A service source only forces rows when there is a Continue Watching row to protect.
+                    if stillSpotlight && !(first.isEmpty && forced.reason == .spotlight) { forcedRowsHold = false }
+                    if isSpotlight(extensionShows(shelf(first, second, forced.layout))) != stillSpotlight { forcedRowsHold = false }
+                }
+            }
+        }
+    }
+}
+check(sweptShelves == 2_500 && layoutAgrees,
+      "over 2,500 shelves the app asks for a spotlight exactly when the extension shows one for the same content")
+check(reasonsHold,
+      "over the same shelves the reason is spotlight only for a spotlight, empty only for nothing, and otherwise names what is missing")
+check(forcedRowsHold,
+      "over the same shelves the viewer's choice, the remote switch and a service row never leave a spotlight")
+
+// MARK: Compose
+
+section("compose: the content of one publication")
+
+let shelfLabels = TopShelfSnapshot.Labels(continueWatching: "Weiterschauen", recommended: "Empfohlen")
+
+func composed(_ continueWatching: [Row], _ recommended: [Row], requested: Layout = .spotlight, remote: Bool = true,
+              local: Bool = true, undecided: Bool = false) -> (content: Shelf, reason: Reason) {
+    TopShelfPlan.compose(continueWatching: continueWatching, recommended: recommended, labels: shelfLabels,
+                         requested: requested, remoteSpotlightOn: remote, continueWatchingIsLocal: local,
+                         anySlotUndecided: undecided)
+}
+
+let composedTen = composed(watching(4), picks(6))
+check(composedTen.content == Shelf(items: watching(4), recommended: picks(6), layout: .spotlight, labels: shelfLabels)
+        && composedTen.reason == .spotlight,
+      "both parts as given, the section titles, and the layout the rules decide")
+
+var composeFollowsLayout = true
+for row in shelves {
+    for requested in [Layout.spotlight, .rows] {
+        for remote in [true, false] {
+            for local in [true, false] {
+                for undecided in [true, false] {
+                    let whole = composed(row.continueWatching, row.recommended, requested: requested, remote: remote,
+                                         local: local, undecided: undecided)
+                    let decided = decide(row.continueWatching, row.recommended, requested: requested, remote: remote,
+                                         local: local, undecided: undecided)
+                    if whole.content.layout != decided.layout || whole.reason != decided.reason
+                        || whole.content.items != row.continueWatching || whole.content.recommended != row.recommended {
+                        composeFollowsLayout = false
+                    }
+                    if isSpotlight(extensionShows(whole.content)) != (whole.reason == .spotlight) { composeFollowsLayout = false }
+                }
+            }
+        }
+    }
+}
+check(composeFollowsLayout,
+      "for every shelf and every setting the layout and the reason are those of layout, and the extension shows a spotlight exactly then")
+
+let composedNine = composed(watching(9), picks(9))
+check(composedNine.content.items == watching(8) && composedNine.content.recommended == picks(8)
+        && TopShelfSnapshot.maxItems == 8 && TopShelfSnapshot.maxRecommended == 8,
+      "each part is cut to the eight titles a publication carries")
+// A ninth in-progress title is cut. Here it repeats the third recommended title, so with it five recommended
+// titles would count as four, a sixth in-progress title would take a slot, and that one has no wide image.
+let withNinth = composed(watching(8, bare: [6]) + [slotItem(103, progress: 0.5)], picks(5))
+check(withNinth.content.items == watching(8, bare: [6]) && withNinth.content.layout == .spotlight
+        && withNinth.reason == .spotlight && isSpotlight(extensionShows(withNinth.content)),
+      "the layout is decided on the titles that are written, not on one that was cut")
+
+// Only the progress or the poster of an in-progress title differs, as in a progress-only merge or when a
+// stored poster replaces a remote one.
+var recommendedIsStable = true
+for step in 1...20 {
+    let moved = watching(4).enumerated().map { (index, row) in
+        index == step % 4 ? row.replacingProgress(Double(step) / 21) : row
+    }
+    let again = composed(moved, picks(6))
+    if again.content.recommended != composedTen.content.recommended || again.content.layout != .spotlight
+        || again.reason != .spotlight || again.content.items != moved {
+        recommendedIsStable = false
+    }
+}
+for poster in [String?.none, "file:///fixture/top-shelf-artwork/1.webp", "https://fixture.invalid/poster/other.jpg"] {
+    let replaced = [watching(4)[0].replacingPoster(poster)] + watching(4).dropFirst()
+    let again = composed(replaced, picks(6))
+    if again.content.recommended != composedTen.content.recommended || again.content.layout != composedTen.content.layout
+        || again.content.items != replaced {
+        recommendedIsStable = false
+    }
+}
+check(recommendedIsStable,
+      "compose returns the same recommended part when only progress or a poster of a Continue Watching item differs")
+
+let alsoInProgress = [slotItem(1), slotItem(101), slotItem(102, type: "series")]
+let overlapping = composed(watching(2), alsoInProgress)
+check(overlapping.content.recommended == alsoInProgress,
+      "a recommended title that is also in progress is written as given: compose filters nothing, selection does")
+if case let .spotlight(entries) = extensionShows(overlapping.content) {
+    check(entries.map(\.item.title) == ["1", "2", "101", "102"],
+          "and the extension shows that title once, as the row the viewer can resume")
+} else {
+    check(false, "and the extension shows that title once, as the row the viewer can resume")
+}
+
+let composedNothing = composed([], [])
+check(composedNothing.content == Shelf(items: [], recommended: [], layout: .rows, labels: nil) && composedNothing.reason == .empty
+        && composed([], [], requested: .rows, remote: false, local: false, undecided: true).content == composedNothing.content,
+      "nothing to show composes to the content of a cleared shelf: no titles, the rows layout and no section titles")
+check(composed(watching(1), []).content.labels == shelfLabels && composed([], picks(1)).content.labels == shelfLabels,
+      "a content with a title in either part carries the section titles")
+
+section("compose, written and read back: the extension shows what the app decided")
+
+/// A disposable folder under the system temporary directory, so a run creates nothing beside the sources.
+func disposableDirectory(_ name: String) throws -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("vortx-top-shelf-plan-\(name)-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+func onDisk(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+do {
+    let container = try disposableDirectory("compose")
+    defer { try? FileManager.default.removeItem(at: container) }
+    let wideDirectory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+    try FileManager.default.createDirectory(at: wideDirectory, withIntermediateDirectories: true)
+    // The contract never decodes an image, so a few bytes that start like a JPEG stand in for one.
+    let jpegBytes = Data([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+
+    func wideFile(_ row: Row) -> URL? {
+        TopShelfSnapshot.wideArtworkURL(for: "https://images.fixture.invalid/background/\(row.type)/\(row.id)", in: wideDirectory)
+    }
+    /// The row as the writer decorates it: it names its wide file only while that file is on disk.
+    func decorated(_ row: Row) -> Row {
+        guard let file = wideFile(row), onDisk(file) else { return row.replacingWide(nil) }
+        return row.replacingWide(file.absoluteString)
+    }
+    func published(_ continueWatching: [Row], _ recommended: [Row], undecided: Bool = false)
+        -> (reason: Reason, result: TopShelfSnapshot.WriteResult) {
+        let whole = composed(continueWatching.map(decorated), recommended.map(decorated), undecided: undecided)
+        return (whole.reason, TopShelfSnapshot.writeResult(whole.content, inContainer: container))
+    }
+    func shown() -> TopShelfSnapshot.Presentation {
+        TopShelfSnapshot.presentation(for: TopShelfSnapshot.readResult(inContainer: container))
+    }
+
+    check(TopShelfSnapshot.writeResult([], inContainer: container) == .written
+            && TopShelfSnapshot.writeResult(composedNothing.content, inContainer: container) == .unchanged
+            && shown() == .none,
+          "an empty composition written over a cleared shelf changes nothing")
+
+    let waiting = published(watching(4), picks(6), undecided: true)
+    check(waiting.reason == .widePending && waiting.result == .written && isRows(shown()),
+          "before any wide image is stored the titles publish as rows, and the reason says the images are pending")
+
+    for row in watching(4) + picks(6) {
+        guard let file = wideFile(row) else { throw CocoaError(.fileNoSuchFile) }
+        try jpegBytes.write(to: file)
+    }
+    let ready = published(watching(4), picks(6))
+    check(ready.reason == .spotlight && ready.result == .written,
+          "once every slot has a stored image the same titles publish as a spotlight")
+    if case let .spotlight(entries) = shown() {
+        check(entries.map(\.item.title) == (Array(1...4) + Array(101...106)).map { String($0) },
+              "and the extension shows all ten, in-progress titles first")
+    } else {
+        check(false, "and the extension shows all ten, in-progress titles first")
+    }
+    check(published(watching(4), picks(6)).result == .unchanged,
+          "publishing the same titles again writes nothing")
+
+    let moved = [watching(4)[0].replacingProgress(0.9)] + watching(4).dropFirst()
+    let progressed = published(moved, picks(6))
+    check(progressed.reason == .spotlight && progressed.result == .written && isSpotlight(shown()),
+          "a change of progress alone is written and stays a spotlight")
+
+    guard let purgedFile = wideFile(watching(4)[1]) else { throw CocoaError(.fileNoSuchFile) }
+    try FileManager.default.removeItem(at: purgedFile)
+    check(isRows(shown()),
+          "with one in-progress image purged the extension falls back to rows by itself")
+    let purged = published(moved, picks(6))
+    check(purged.reason == .noWideForContinue && purged.result == .written && isRows(shown()),
+          "and the app's next publication asks for rows, for the reason the extension fell back")
+} catch {
+    check(false, "disposable compose fixture failed: \(error)")
+}
 
 // MARK: Result
 
