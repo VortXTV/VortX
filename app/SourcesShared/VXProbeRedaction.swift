@@ -196,6 +196,9 @@ enum VXProbeRedaction {
         try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }
 
+    /// Asset and source file extensions a diagnostics line names after an `@` (see the email rule).
+    private static let fileNameExtensions = "png|jpe?g|gif|webp|hei[cf]|svg|pdf|tiff|icns|swift|plist|json|strings|xib|nib|storyboard|metal|kts?|xml|html|css|js|ts|txt|log"
+
     private static let rules: [Rule] = {
         var out: [Rule] = []
         // user:password@host in any URL.
@@ -212,7 +215,17 @@ enum VXProbeRedaction {
         // credential rule, so URL userinfo stays a credential: its placeholder ends in `>`, which the
         // local-part class excludes. Both runs are bounded (RFC 5321: 64-byte local part, 253-byte
         // domain), which keeps the match linear on a long line.
-        if let r = compile(#"[a-z0-9._%+\-]{1,64}@[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?){0,8}\.[a-z]{2,24}"#) {
+        //
+        // A file name with an @ in it is not an address: an asset scale suffix (`icon@2x.png`) or a
+        // Swift attribute (`ScrollView@MainActor.swift`). The lookahead after the @ skips exactly one
+        // shape, `label.extension` with nothing after it that could continue a domain, so an address
+        // that merely ends in an extension (`viewer@example.org.png`) is still redacted whole. The
+        // extensions are file types that are not public mail domains; `swift` is a closed brand
+        // domain, so `x@label.swift` is read as a source file. The lookahead only runs once a local
+        // part and an @ have matched, and it is as bounded as the rest of the rule.
+        if let r = compile(#"[a-z0-9._%+\-]{1,64}@(?![a-z0-9\-]{1,63}\.(?:"# + fileNameExtensions
+                           + #")(?![a-z0-9\-]|\.[a-z0-9]))"#
+                           + #"[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?){0,8}\.[a-z]{2,24}"#) {
             out.append(Rule(tag: "email", regex: r, group: 0))
         }
         // Add-on configuration in the URL PATH. Add-ons keep their whole setup, debrid keys and login
