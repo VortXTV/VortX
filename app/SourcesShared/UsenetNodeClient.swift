@@ -28,6 +28,8 @@ enum UsenetNodeClient {
         // An incomplete or damaged NZB (fixed sub-codes), and a missing article reached during playback.
         "nzb_segment_gap", "nzb_duplicate_segment", "nzb_claim_mismatch", "yenc_crc", "archive_volume_gap",
         "article_missing",
+        // Every article of the release was missing on every provider tried: the release is gone, not slow.
+        "missing_on_all_providers",
     ]
 
     /// Whether `reason` is one of the engine's fixed codes: an exact code above, or an indexer's non-2xx
@@ -131,6 +133,51 @@ enum UsenetNodeClient {
     struct CreatedStream: Sendable {
         let url: URL
         let lease: OperationLease?
+    }
+
+    /// What one create learned about the release, read only from an engine that advertises release outcomes
+    /// (`"releaseOutcomes": {"version": 1}` in `/nzb/capabilities`). The post hash names the release however
+    /// many NZB links reach it; it is a fixed-shape digest, never provider or indexer text.
+    struct ReleaseReport: Sendable, Equatable {
+        enum Remembered: String, Sendable { case dead, played }
+        /// 64 lowercase hex characters, or nil when the engine sent none or anything else.
+        let postHash: String?
+        /// The verdict the engine itself has stored for this post, when it has one.
+        let remembered: Remembered?
+        /// The engine reached the providers and every article was missing on all of them.
+        let missingOnAllProviders: Bool
+        /// The create succeeded and returned a stream key.
+        let opened: Bool
+
+        /// A release is dead only when every routed attempt reported it missing on every provider. A timeout,
+        /// an indexer refusal, an attempt with no report (an older engine) or no attempt at all keeps it alive.
+        static func deadAcrossAttempts(_ reports: [ReleaseReport?]) -> Bool {
+            !reports.isEmpty && reports.allSatisfy { $0?.missingOnAllProviders == true }
+        }
+    }
+
+    /// Whether `/nzb/capabilities` advertises release outcomes this app understands (version 1 only).
+    static func advertisesReleaseOutcomes(_ capabilities: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: capabilities) as? [String: Any],
+              let outcomes = object["releaseOutcomes"] as? [String: Any],
+              let version = outcomes["version"] as? Int else { return false }
+        return version == 1
+    }
+
+    /// The release report in one `/nzb/create` answer. Anything outside the fixed shapes is dropped.
+    static func releaseReport(statusCode: Int, body: Data) -> ReleaseReport {
+        let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let hash = (object?["postHash"] as? String).flatMap { value -> String? in
+            guard value.utf8.count == 64,
+                  value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+            return value
+        }
+        let remembered = (object?["releaseVerdict"] as? String).flatMap(ReleaseReport.Remembered.init(rawValue:))
+        let succeeded = (200...299).contains(statusCode)
+        let key = object?["key"] as? String
+        return ReleaseReport(postHash: hash, remembered: remembered,
+                             missingOnAllProviders: !succeeded && object?["error"] as? String == "missing_on_all_providers",
+                             opened: succeeded && !(key ?? "").isEmpty)
     }
 
     /// One native create, not one server. Copies of a playback reference share this lease; explicit
@@ -277,13 +324,18 @@ enum UsenetNodeClient {
 
     static func createStream(endpoint: Endpoint, nzbURLs: [String], servers: [String], session: URLSession,
                              timeout: TimeInterval, selection: Selection = Selection(),
+                             onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         try await createStream(base: endpoint.base, nzbURLs: nzbURLs, servers: servers, session: session,
-                               timeout: timeout, selection: selection, ownerIsCurrent: ownerIsCurrent)
+                               timeout: timeout, selection: selection, onRelease: onRelease,
+                               ownerIsCurrent: ownerIsCurrent)
     }
 
+    /// `onRelease` hears the release report of the create, only from an engine that advertises release outcomes;
+    /// an older engine is never read for them.
     static func createStream(base: String, nzbURLs: [String], servers: [String], session: URLSession,
                              timeout: TimeInterval, selection: Selection = Selection(),
+                             onRelease: (@Sendable (ReleaseReport) -> Void)? = nil,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         guard let origin = NativeTransportPolicy.localControlBase(base) else { throw ClientError.unsafeEndpoint }
         try Task.checkCancellation()
@@ -297,6 +349,8 @@ enum UsenetNodeClient {
         guard acceptsNativeCapabilities(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
                                         body: capabilities) else { throw ClientError.nativeUnavailable }
         try Task.checkCancellation()
+        var releaseSink: (@Sendable (ReleaseReport) -> Void)?
+        if advertisesReleaseOutcomes(capabilities) { releaseSink = onRelease }
         if (try? JSONDecoder().decode(NativeCapabilities.self, from: capabilities))?.diskPreload == true,
            let allowance = UsenetDiskAllowance.current() {
             await postDiskAllowance(origin: origin, bytes: allowance, session: session)
@@ -309,7 +363,7 @@ enum UsenetNodeClient {
                 try await lease.validateOwner()
                 try Task.checkCancellation()
                 return try await postCreate(origin: origin, nzbURLs: nzbURLs, servers: servers,
-                    session: session, timeout: timeout, selection: selection, lease: lease)
+                    session: session, timeout: timeout, selection: selection, onRelease: releaseSink, lease: lease)
             } onCancel: { lease.close() }
         } catch {
             lease.close()
@@ -331,6 +385,7 @@ enum UsenetNodeClient {
 
     private static func postCreate(origin: URL, nzbURLs: [String], servers: [String], session: URLSession,
                                    timeout: TimeInterval, selection: Selection,
+                                   onRelease: (@Sendable (ReleaseReport) -> Void)?,
                                    lease: OperationLease) async throws -> CreatedStream {
         let createURL = origin.appendingPathComponent("nzb/create")
         var body: [String: Any] = ["servers": servers, "nzbUrls": nzbURLs, "operationId": lease.id]
@@ -350,6 +405,7 @@ enum UsenetNodeClient {
         try Task.checkCancellation()
         try await lease.validateOwner()
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        onRelease?(releaseReport(statusCode: code, body: data))
         if code == 422 {
             // A 422 also covers a selector with no matching file. Do not turn every native refusal
             // into an archive diagnosis, and never log the untrusted response text.
@@ -397,6 +453,8 @@ enum UsenetLocalFailure: Equatable {
     /// The NZB is incomplete or damaged: missing or duplicate parts, a wrong part count, a corrupt article.
     case incomplete
     case providersCouldNotFetch
+    /// Every article of the release was missing on every provider tried: removed or expired everywhere.
+    case missingOnAllProviders
     case tooLarge
     case other
 
@@ -404,7 +462,9 @@ enum UsenetLocalFailure: Equatable {
                                           "nzb_claim_mismatch", "yenc_crc", "archive_volume_gap", "article_missing"]
 
     init(reason: String) {
-        if let range = reason.range(of: "nzb_indexer_error") {
+        if reason.contains("missing_on_all_providers") {
+            self = .missingOnAllProviders
+        } else if let range = reason.range(of: "nzb_indexer_error") {
             let code = reason[range.upperBound...].hasPrefix("_code_")
                 ? Int(reason[range.upperBound...].dropFirst("_code_".count)) : nil
             self = .indexerRefused(code: code, status: nil)
@@ -435,10 +495,11 @@ enum UsenetLocalFailure: Equatable {
     }
 
     /// Failures TorBox can get past (its own providers, repair, archive handling). An indexer refusal is never
-    /// one: TorBox would fetch the same refused link.
+    /// one: TorBox would fetch the same refused link. A release missing on the viewer's own providers may
+    /// still be on TorBox's.
     static func cloudCanRecover(_ reason: String) -> Bool {
         switch UsenetLocalFailure(reason: reason) {
-        case .providerTimeout, .incomplete, .unsupportedArchive: return true
+        case .providerTimeout, .incomplete, .unsupportedArchive, .missingOnAllProviders: return true
         default: return false
         }
     }
@@ -464,6 +525,8 @@ enum UsenetFailureMessage {
             return "This NZB is incomplete or damaged, so it can't be played from your usenet providers. Try another release."
         case .providersCouldNotFetch:
             return "Your usenet providers couldn't fetch this release. It may have been removed or be incomplete. Try another release."
+        case .missingOnAllProviders:
+            return "This release is no longer available on any of your usenet providers. Try another release."
         case .tooLarge:
             return "This release is too large to open on this device right now. Try another release."
         case .other:

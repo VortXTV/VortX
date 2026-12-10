@@ -203,6 +203,59 @@ enum StreamRanking {
         return 1_000_000
     }
 
+    // MARK: Remembered usenet releases
+
+    /// How far a release missing on every provider sinks: below every junk and avoid demotion and every caller
+    /// bonus, so it is tried last but stays listed (never hidden). Smaller than a pin, which is the viewer's
+    /// explicit "play THIS" and still wins, exactly as it does in add-on order.
+    static let deadReleaseSink = -500_000
+
+    /// What this device remembers about a usenet row's release; nil for every other row and whenever nothing
+    /// is remembered (always, in Lite, which never records). The off-main source-list worker passes its
+    /// captured snapshot; everything else reads the device memory.
+    static func releaseVerdict(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> UsenetReleaseMemory.Verdict? {
+        guard s.isUsenet else { return nil }
+        if let captured = snapshot ?? UsenetReleaseMemory.readingOverride.get() {
+            return captured.verdict(forNZBURLs: s.usenetURLs)
+        }
+        return UsenetReleaseMemory.shared.verdict(forNZBURLs: s.usenetURLs)
+    }
+
+    /// The row label for a remembered release: "Unavailable" when it was missing on every provider, "Played
+    /// fine" when it played on this device.
+    static func releaseLabel(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> String? {
+        switch releaseVerdict(s, in: snapshot) {
+        case .dead?: return "Unavailable"
+        case .played?: return "Played fine"
+        case nil: return nil
+        }
+    }
+
+    private static func releaseSink(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> Int {
+        releaseVerdict(s, in: snapshot) == .dead ? deadReleaseSink : 0
+    }
+
+    /// Add-on order is the viewer's "don't re-rank", so only a known-dead release moves, to the end, and the
+    /// rest keep the add-on's order.
+    private static func knownDeadLast(_ streams: [CoreStream], in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> [CoreStream] {
+        var live: [CoreStream] = []
+        var dead: [CoreStream] = []
+        for stream in streams {
+            if releaseVerdict(stream, in: snapshot) == .dead { dead.append(stream) } else { live.append(stream) }
+        }
+        return dead.isEmpty ? streams : live + dead
+    }
+
+    private static func knownDeadLast(_ groups: [CoreStreamSourceGroup],
+                                      in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> [CoreStreamSourceGroup] {
+        groups.map { CoreStreamSourceGroup(id: $0.id, addon: $0.addon, streams: knownDeadLast($0.streams, in: snapshot)) }
+    }
+
+    /// The add-on-order pick: the first playable row, skipping a known-dead release while another is left.
+    static func firstPlayable(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
+        knownDeadLast(groups.flatMap { $0.streams }).first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+    }
+
     /// The source the viewer last chose BY HAND for this show, remembered across episodes and launches
     /// (`SeriesSourceSticky`). Either signal earns the bonus ONCE: the add-on name - the app-owned identity,
     /// matched the same case-insensitive way a pin matches it - or the add-on's own bingeGroup id. A stream
@@ -299,7 +352,7 @@ enum StreamRanking {
             // Add-on order is the user's explicit "don't re-rank" choice, but a pin is an even more
             // explicit "play THIS" - so an applicable pin still wins, falling back to add-on order.
             if pin != nil, let hit = firstPinned(groups, pin: pin) { return hit }
-            return groups.flatMap { $0.streams }.first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+            return firstPlayable(groups)
         }
         let hasHint = hint?.isEmpty == false
         let hasBinge = binge?.isEmpty == false
@@ -360,9 +413,9 @@ enum StreamRanking {
             // "play THIS", so front the pinned stream ahead of add-on/list order. The URL de-dup below
             // drops the pinned stream's second appearance, so candidates.first == best()'s winner.
             if pin != nil, let hit = firstPinned(groups, pin: pin) {
-                ordered = [hit] + pairs.map { $0.stream }
+                ordered = [hit] + knownDeadLast(pairs.map { $0.stream })
             } else {
-                ordered = pairs.map { $0.stream }
+                ordered = knownDeadLast(pairs.map { $0.stream })
             }
         } else {
             ordered = pairs.enumerated()
@@ -460,8 +513,11 @@ enum StreamRanking {
         // the key and again in languageScore would cache the result under the wrong preference.
         let preferredAudioLanguages = canonicalAudioLanguagePreference()
         let preferences = ScorePreferences(SourcePreferences.reading)
+        // A remembered dead release sinks outside the memo: the memo is keyed only by stream fields and
+        // preferences, and the memory changes on its own.
         return score(s, debridCachedHashes: debridCachedHashes,
                      preferredAudioLanguages: preferredAudioLanguages, preferences: preferences)
+            + releaseSink(s)
     }
 
     /// Pure shared memo path. Both UI-live and explicit worker captures use the
@@ -1095,7 +1151,7 @@ enum StreamRanking {
     static func rankedGroups(_ groups: [CoreStreamSourceGroup], pin: ResolvedPin? = nil,
                              debridCachedHashes: Set<String> = []) -> [CoreStreamSourceGroup] {
         let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes)
-        guard !SourcePreferences.reading.useAddonOrder else { return groups }
+        guard !SourcePreferences.reading.useAddonOrder else { return knownDeadLast(groups) }
         return groups.map { group in
             var scored: [(stream: CoreStream, score: Int, index: Int)] = []
             for (i, stream) in group.streams.enumerated() {
@@ -1112,7 +1168,7 @@ enum StreamRanking {
         let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes)
         if SourcePreferences.reading.useAddonOrder {
             if pin != nil, let hit = firstPinned(groups, pin: pin) { return hit }
-            return groups.flatMap { $0.streams }.first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+            return firstPlayable(groups)
         }
         return playablePairs(groups).max { (score($0.stream, debridCachedHashes: debridCachedHashes) + pinBonus($0.stream, addon: $0.addon, pin: pin)) < (score($1.stream, debridCachedHashes: debridCachedHashes) + pinBonus($1.stream, addon: $1.addon, pin: pin)) }?.stream
     }
@@ -1155,6 +1211,8 @@ enum StreamRanking {
         let source: SourcePreferences.Snapshot
         let audioLanguages: [String]
         let isKids: Bool
+        /// The remembered usenet releases, captured with the rest; empty ranks exactly as before.
+        var releases: UsenetReleaseMemory.Snapshot = .empty
     }
 
     /// Exact SourceList presentation policy: ordinary (non-preserveChosenRelease)
@@ -1184,14 +1242,16 @@ enum StreamRanking {
         }
         // The optional fallback can restore only rows admitted by all ordinary/parental filters.
         let groups = titleMatched(admitted, target: titleMatch, threshold: titleMatchThreshold)
+        let releases = preferences.releases
         let ranked: [CoreStreamSourceGroup]
-        if prefs.useAddonOrder { ranked = groups }
+        if prefs.useAddonOrder { ranked = knownDeadLast(groups, in: releases) }
         else {
             ranked = groups.map { group in
                 var scored: [(stream: CoreStream, score: Int, index: Int)] = []
                 for (index, stream) in group.streams.enumerated() {
                     scored.append((stream, score(stream, debridCachedHashes: debridCachedHashes,
                         preferredAudioLanguages: audio, preferences: scorePreferences)
+                        + releaseSink(stream, in: releases)
                         + pinBonus(stream, addon: group.addon, pin: pin), index))
                 }
                 scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
@@ -1201,17 +1261,22 @@ enum StreamRanking {
         let best: CoreStream?
         if prefs.useAddonOrder {
             if pin != nil, let hit = firstPinned(ranked, pin: pin) { best = hit }
-            else { best = ranked.flatMap(\.streams).first { $0.playableURL != nil && !$0.isYouTubeTrailer } }
+            else {
+                best = knownDeadLast(ranked.flatMap(\.streams), in: releases)
+                    .first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+            }
         } else {
             best = playablePairs(ranked).max { lhs, rhs in
                 (score(lhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
+                    + releaseSink(lhs.stream, in: releases)
                     + callerBonuses(lhs.stream, addon: lhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
                     + pinBonus(lhs.stream, addon: lhs.addon, pin: pin)
                     + healthPenalty(addon: lhs.addon, isUnhealthy: providerPenalty))
                 < (score(rhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
+                    + releaseSink(rhs.stream, in: releases)
                     + callerBonuses(rhs.stream, addon: rhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
                     + pinBonus(rhs.stream, addon: rhs.addon, pin: pin)
@@ -1222,6 +1287,7 @@ enum StreamRanking {
         // used an empty cache set even when the main source rank used cache hits.
         let resolutions = resolutionOptions(ranked, scoring: {
             score($0, debridCachedHashes: [], preferredAudioLanguages: audio, preferences: scorePreferences)
+                + releaseSink($0, in: releases)
         })
         return (ranked, best, tiers(ranked), resolutions)
     }
@@ -1406,7 +1472,7 @@ enum StreamRanking {
     }
 
     static func sourceDetail(_ s: CoreStream) -> (tags: String, size: String?) {
-        let tags = [qualityLabel(s)] + flavorTags(s)
+        let tags = (releaseLabel(s).map { [$0] } ?? []) + [qualityLabel(s)] + flavorTags(s)
         return (tags.joined(separator: " · "), sizeText(s))
     }
 

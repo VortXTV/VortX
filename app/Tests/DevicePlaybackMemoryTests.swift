@@ -107,10 +107,14 @@ private enum Fixture {
         LastStreamStore.invalidateCache()
         _ = LastStreamStore.entry(for: "tt0001", profileID: corrupt)   // keeps the raw bytes aside
         defaults.set(handoffs, forKey: InfuseReturnPolicy.storeKey)
+        UsenetReleaseMemory.shared.recordDead(nzbURLs: [releaseLink], postHash: nil)
         for (key, value) in unrelated { defaults.set(value, forKey: key) }
         // Read once so the per-profile memo of the last stream store is populated, as it is in a running app.
         for profile in [owner, second] { _ = LastStreamStore.entry(for: "tt0001", profileID: profile) }
     }
+
+    /// A usenet release this device remembers as missing on every provider.
+    static let releaseLink = "https://indexer.example/api?t=get&id=1&apikey=KEY"
 
     static func savedKeys(ofClass prefixes: [String]) -> [String] {
         defaults.dictionaryRepresentation().keys.filter { key in prefixes.contains { key.hasPrefix($0) } }
@@ -120,6 +124,8 @@ private enum Fixture {
     static func isEmpty() -> Bool {
         savedKeys(ofClass: [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]).isEmpty
             && defaults.object(forKey: InfuseReturnPolicy.storeKey) == nil
+            && defaults.object(forKey: UsenetReleaseMemory.storeKey) == nil
+            && UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == nil
             && LastStreamStore.entry(for: "tt0001", profileID: owner) == nil
     }
 
@@ -128,6 +134,7 @@ private enum Fixture {
         LastStreamStore.entry(for: "tt0001", profileID: owner) == entry("first")
             && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults) == pick("tt0001")
             && defaults.data(forKey: InfuseReturnPolicy.storeKey) == handoffs
+            && UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == .dead
     }
 
     static var stamp: String? { defaults.string(forKey: DevicePlaybackMemory.ownerKey) }
@@ -136,6 +143,7 @@ private enum Fixture {
         let prefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]
         for key in savedKeys(ofClass: prefixes) { defaults.removeObject(forKey: key) }
         defaults.removeObject(forKey: InfuseReturnPolicy.storeKey)
+        UsenetReleaseMemory.shared.forgetAll()
         defaults.removeObject(forKey: DevicePlaybackMemory.ownerKey)
         for key in unrelated.keys { defaults.removeObject(forKey: key) }
         LastStreamStore.invalidateCache()
@@ -166,8 +174,8 @@ struct DevicePlaybackMemoryTests {
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
                "the per-profile families are the last stream and the prepared pick")
-        expect(DevicePlaybackMemory.deviceKeys == [InfuseReturnPolicy.storeKey],
-               "the device-wide family is the pending external player handoffs")
+        expect(DevicePlaybackMemory.deviceKeys == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey],
+               "the device-wide family is the pending external player handoffs and the remembered usenet releases")
 
         // 1. The account purge.
         Fixture.populate()
@@ -189,6 +197,13 @@ struct DevicePlaybackMemoryTests {
                "no saved value of the class is left for any profile, kept-aside copies included")
         expect(defaults.object(forKey: InfuseReturnPolicy.storeKey) == nil,
                "the account purge forgets the pending external player handoffs")
+        expect(defaults.object(forKey: UsenetReleaseMemory.storeKey) == nil
+                && UsenetReleaseMemory.shared.verdict(forNZBURLs: [Fixture.releaseLink]) == nil,
+               "the account purge forgets the remembered usenet releases, saved and in memory")
+        UsenetReleaseMemory.shared.recordPlayed(nzbURLs: ["https://indexer.example/nzb/after"], postHash: nil)
+        expect(UsenetReleaseMemory.shared.verdict(forNZBURLs: [Fixture.releaseLink]) == nil,
+               "a release remembered after the purge does not bring back what the purge forgot")
+        UsenetReleaseMemory.shared.forgetAll()
         expect(Fixture.unrelated.allSatisfy { defaults.string(forKey: $0.key) == $0.value },
                "source choices, pins, saved links, subtitle memory and settings survive the account purge")
 

@@ -88,15 +88,29 @@ enum UsenetProviderStore {
         guard CredentialScopeRegistry.shared.isCurrent(capture) else { return false }
         // Never overwrite an unreadable or malformed existing item during an ordinary edit.
         // Explicit clear() is the deliberate recovery path for such data.
+        let previous: [UsenetProviderServer]
         switch Keychain.confirmedString(ownerAccount) {
         case .failure: return false
         case .value(let existing):
-            guard let existingData = existing.data(using: .utf8), UsenetProviderServerList.decode(existingData) != nil else { return false }
-        case .missing: break
+            guard let existingData = existing.data(using: .utf8),
+                  let decoded = UsenetProviderServerList.decode(existingData) else { return false }
+            previous = decoded.enabledServers
+        case .missing: previous = []
         }
         let ok = Keychain.set(json, for: ownerAccount) == .success
+        // An added, edited or re-enabled provider may carry what the others lost, so releases remembered as
+        // missing everywhere are tried again. Played marks stay.
+        if ok, UsenetReleaseMemory.providersAddedOrChanged(previous: releaseIdentities(previous),
+                                                           current: releaseIdentities(list.enabledServers)) {
+            UsenetReleaseMemory.shared.clearDead()
+        }
         refreshAvailability()
         return ok
+    }
+
+    private static func releaseIdentities(_ servers: [UsenetProviderServer]) -> [String] {
+        servers.map { UsenetReleaseMemory.providerIdentity(host: $0.host, port: $0.port, username: $0.username,
+                                                           useSSL: $0.useSSL) }
     }
 
     /// Remove the current owner's saved servers and republish availability.
@@ -145,6 +159,35 @@ enum UsenetLocalResolver {
         private var value: String?
         var reason: String? { lock.withLock { value } }
         func record(_ reason: String) { lock.withLock { value = reason } }
+    }
+
+    /// The release report each routed attempt ended with (nil for an attempt whose engine sent none).
+    /// Attempts run one at a time, so one current slot is enough.
+    private final class ReleaseReports: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: UsenetNodeClient.ReleaseReport?
+        private var finished: [UsenetNodeClient.ReleaseReport?] = []
+        func begin() { lock.withLock { current = nil } }
+        func heard(_ report: UsenetNodeClient.ReleaseReport) { lock.withLock { current = report } }
+        func finish() { lock.withLock { finished.append(current) } }
+        var attempts: [UsenetNodeClient.ReleaseReport?] { lock.withLock { finished } }
+    }
+
+    /// Teach the device memory what one resolve learned. Only an engine that advertises release outcomes
+    /// sends reports, so an older engine leaves the memory untouched. A release is remembered dead only when
+    /// every route was tried (nothing excluded) and every one found it missing on all its providers.
+    static func rememberRelease(nzbURLs: [String], attempts: [UsenetNodeClient.ReleaseReport?], opened: Bool,
+                                excluding: Set<DebridUsenetRoute>, memory: UsenetReleaseMemory) {
+        let hash = attempts.compactMap { $0?.postHash }.last
+        if opened {
+            guard let report = attempts.last ?? nil, report.opened else { return }
+            memory.recordOpened(nzbURLs: nzbURLs, postHash: report.postHash)
+            if report.remembered == .played { memory.recordPlayed(nzbURLs: nzbURLs, postHash: report.postHash) }
+        } else if excluding.isEmpty, UsenetNodeClient.ReleaseReport.deadAcrossAttempts(attempts) {
+            memory.recordDead(nzbURLs: nzbURLs, postHash: hash)
+        } else if let hash {
+            memory.link(nzbURLs: nzbURLs, postHash: hash)
+        }
     }
 
     enum ResolveError: Error, Equatable {
@@ -236,6 +279,7 @@ enum UsenetLocalResolver {
                               excluding: Set<DebridUsenetRoute> = [],
                               selection: UsenetNodeClient.Selection = .init(),
                               onAttempt: @escaping @Sendable (DebridUsenetRoute, String, Int) -> Void = { _, _, _ in },
+                              releaseMemory: UsenetReleaseMemory = .shared,
                               ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> RoutedStream? {
         #if VORTX_NO_EMBEDDED_SERVER
         throw ResolveError.unavailable
@@ -260,15 +304,18 @@ enum UsenetLocalResolver {
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
         let lastFailure = LastFailure()
+        let releases = ReleaseReports()
+        let hearRelease: @Sendable (UsenetNodeClient.ReleaseReport) -> Void = { releases.heard($0) }
 
         // This is the same serial/cancellation policy exercised by the injected transport regression test.
         guard let (route, created) = try await UsenetRoutingPolicy.firstSuccessful(attempts, create: { attempt in
             let started = Date()
+            releases.begin()
             func elapsed() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
             func create(_ chosen: UsenetNodeClient.Selection) async throws -> UsenetNodeClient.CreatedStream {
                 try await UsenetNodeClient.createStream(
                     endpoint: endpoint, nzbURLs: validNZBs, servers: attempt.servers, session: session, timeout: requestTimeout,
-                    selection: chosen, ownerIsCurrent: ownerIsCurrent
+                    selection: chosen, onRelease: hearRelease, ownerIsCurrent: ownerIsCurrent
                 )
             }
             do {
@@ -293,16 +340,22 @@ enum UsenetLocalResolver {
                     result = retried
                 }
                 onAttempt(attempt.route, "ready", elapsed())
+                releases.finish()
                 return result
             } catch {
                 let reason = UsenetNodeClient.failureReason(error)
                 lastFailure.record(reason)
                 onAttempt(attempt.route, reason, elapsed())
+                releases.finish()
                 throw error
             }
         }) else {
+            rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: false,
+                            excluding: excluding, memory: releaseMemory)
             throw ResolveError.attemptsFailed(lastFailure.reason ?? "resolver_error")
         }
+        rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true,
+                        excluding: excluding, memory: releaseMemory)
         return RoutedStream(url: created.url, route: route, nativeLease: created.lease)
         #endif
     }
@@ -379,6 +432,7 @@ struct UsenetProviderView: View {
 
     @State private var statusMessage: String?
     @State private var isError = false
+    @State private var rememberedReleases = 0
 
     var body: some View {
         ScrollView {
@@ -412,6 +466,9 @@ struct UsenetProviderView: View {
                     Button("Undo remove") { undoDelete() }
                         .buttonStyle(ChipButtonStyle(selected: false))
                 }
+                #if !VORTX_NO_EMBEDDED_SERVER
+                rememberedReleasesSection
+                #endif
             }
             .padding(.horizontal, Theme.Space.screenInset)
             .padding(.vertical, Theme.Space.xl)
@@ -425,6 +482,24 @@ struct UsenetProviderView: View {
             }
         }
         .onDisappear { password = ""; pendingUndo = nil }
+    }
+
+    // MARK: Remembered releases
+
+    private var rememberedReleasesSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            Text("This device remembers releases that were missing on all your providers for 30 days, and releases that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are marked Played fine. Adding or changing a server clears the missing ones.")
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Palette.textTertiary)
+            Button("Forget remembered releases") {
+                UsenetReleaseMemory.shared.forgetAll()
+                rememberedReleases = UsenetReleaseMemory.shared.recordCount
+                isError = false
+                statusMessage = "Remembered releases forgotten."
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            .disabled(rememberedReleases == 0)
+        }
     }
 
     // MARK: Saved server list
@@ -577,6 +652,7 @@ struct UsenetProviderView: View {
             return
         }
         let stored = UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers ?? []
+        rememberedReleases = UsenetReleaseMemory.shared.recordCount
         storedPasswordIDs = Set(stored.filter { !$0.password.isEmpty }.map(\.id))
         servers = stored.map { var redacted = $0; redacted.password = ""; return redacted }
         if servers.isEmpty, !isAdding, editingID == nil { closeEditor() }

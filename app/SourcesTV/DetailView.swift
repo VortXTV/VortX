@@ -5033,6 +5033,9 @@ struct CoreStreamList: View {
         // so the hash check finds nothing; the text-marker path is what lights the badge. `signature` is the
         // public wrapper over the private `qualityText` `isCached` parses internally.
         let cached = debridCached || StreamRanking.isCached(stream, StreamRanking.signature(stream))
+        // A usenet release this device remembers: missing on every provider (listed last) or played. Compact
+        // rows already lead their detail line with it.
+        let release = compactLabels ? nil : StreamRanking.releaseLabel(stream)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 30))
@@ -5053,6 +5056,7 @@ struct CoreStreamList: View {
                     // OR the add-on already advertises the source as cached. Accent tint sets it apart from
                     // the neutral add-on/torrent badges; only shown when cached.
                     if cached { badge("⚡ CACHED", accent: true) }
+                    if let release { badge(release.uppercased()) }
                 }
                 if compactLabels {
                     // Compact rows (#117): one parsed line ("4K · Remux · DV · Atmos · 12.4 GB") from the

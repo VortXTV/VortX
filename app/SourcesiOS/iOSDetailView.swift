@@ -8502,6 +8502,8 @@ struct iOSStreamLabel: View {
             ? StreamRanking.flavorTags(stream).filter { !($0 == "Cached" && cached) }
             : []
         let size = compactLabels ? StreamRanking.sizeText(stream) : nil
+        // A usenet release this device remembers: missing on every provider (listed last) or played.
+        let release = StreamRanking.releaseLabel(stream)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 26))
@@ -8526,6 +8528,7 @@ struct iOSStreamLabel: View {
                     // OR the add-on already advertises the source as cached. Reuses the prominent (accent)
                     // badge style with a bolt glyph; only shows when cached.
                     if cached { badge("⚡ CACHED", prominent: true) }
+                    if let release { badge(release.uppercased()) }
                 }
                 // Parsed flavour tags + size, the clean line tvOS shows, minus the resolution (it is
                 // the prominent badge above), so the row never reads as a doubled "4K · 4K · HDR".

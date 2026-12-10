@@ -164,6 +164,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // signature or the list would keep serving the pre-pick order until something else moved.
         hasher.combine(sticky?.addon)
         hasher.combine(sticky?.bingeGroup)
+        // A remembered usenet release (dead or played) re-orders and re-labels rows without moving any epoch.
+        hasher.combine(UsenetReleaseMemory.shared.revision)
         let signature = Signature(streamsEpoch: core.streamsEpoch,
                                   torboxEpoch: torbox.epoch,
                                   singularityEpoch: singularity.epoch,
@@ -308,6 +310,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             mediaServers.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(),
             debridCache.$cachedHashes.map { _ in () }.eraseToAnyPublisher(), // cache awareness re-ranks
             trigger.eraseToAnyPublisher(),                                 // context change / manual nudge
+            // A usenet release remembered dead or played re-orders and re-labels rows. Posted from any thread;
+            // the throttle below delivers on main.
+            NotificationCenter.default.publisher(for: UsenetReleaseMemory.didChange)
+                .map { _ in () }.eraseToAnyPublisher(),
         ]
         if let jsProvider {
             events.append(jsProvider.$groups.map { _ in () }.eraseToAnyPublisher())         // JS provider groups replaced
@@ -523,7 +529,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             audioLanguages: TrackPreferences.$audioLanguagesOverride.withValue(ctx.sessionAudioLanguages) {
                 TrackPreferences.current.audioLanguages
             },
-            isKids: ctx.isKids)
+            isKids: ctx.isKids,
+            releases: UsenetReleaseMemory.shared.snapshot())
         // SourceListModel is a real MainActor reference (implicitly Sendable).
         // Carry only the original Bridge identity across the detached hop.
         let owner = self
