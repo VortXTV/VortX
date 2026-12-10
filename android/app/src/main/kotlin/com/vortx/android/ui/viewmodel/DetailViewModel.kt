@@ -649,6 +649,12 @@ class DetailViewModel(
 
     private val _streams = MutableStateFlow<UiState<List<StreamGroup>>>(UiState.Loading)
     val streams: StateFlow<UiState<List<StreamGroup>>> = _streams.asStateFlow()
+    /// The release memory the source list was last ranked with. Device-wide, so it is not fenced to a request;
+    /// the source rows read their release label from it and redraw when only a label changed.
+    private val _releaseMemory = MutableStateFlow(
+        UsenetReleaseMemory.installed()?.snapshot() ?: UsenetReleaseMemory.Snapshot.EMPTY,
+    )
+    val releaseMemory: StateFlow<UsenetReleaseMemory.Snapshot> = _releaseMemory.asStateFlow()
 
     /// The current playback request. null means "not playing"; a [Playable] means the player should be
     /// shown. The screen observes this and routes to the player; [clearPlayback] returns here on back.
@@ -922,6 +928,7 @@ class DetailViewModel(
         }
         viewModelScope.launch {
             sourceModel.state.collect { st ->
+                _releaseMemory.value = st.releases
                 val token = sourceRequestFence.currentToken()
                 if (
                     sourcesReady &&

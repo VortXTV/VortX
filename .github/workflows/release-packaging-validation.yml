@@ -214,6 +214,7 @@ jobs:
           --tests com.vortx.android.usenet.UsenetPlayedOnProgressTest
           --tests com.vortx.android.usenet.NativeNzbTransportTest
           --tests com.vortx.android.engine.StreamRankingUsenetVerdictTest
+          --tests com.vortx.android.engine.SourceListVerdictLabelsTest
           --tests 'com.vortx.android.engine.NativeOwnAccountSourcesTest.malformed own row is held without losing valid siblings or raw source bytes'
           --no-daemon --stacktrace
 

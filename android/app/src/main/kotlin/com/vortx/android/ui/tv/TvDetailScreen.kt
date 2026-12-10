@@ -309,6 +309,8 @@ private fun TvDetailContent(
 ) {
     val context = LocalContext.current
     val colors = VortXTheme.colors
+    // The release memory the source list was ranked with; the source rows read their release label from it.
+    val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()
     val playFocus = remember { FocusRequester() }
     val secondaryFocus = remember { FocusRequester() }
     val sourcesFocus = remember { FocusRequester() }
@@ -670,6 +672,7 @@ private fun TvDetailContent(
                 }
                 TvSourceList(
                     streamsState = streamsState,
+                    releases = releaseMemory,
                     quickFilterScope = viewModel to selectedEpisodeId,
                     currentCacheRevision = maxOf(cacheDisplayRevision, com.vortx.android.debrid.DebridKeys.credentialRevision.value),
                     best = viewModel.bestSource(),

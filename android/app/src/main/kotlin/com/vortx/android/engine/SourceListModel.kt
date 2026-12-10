@@ -357,6 +357,7 @@ class SourceListModel(
                 resolutionOptions = resolutionOptions,
                 requestGeneration = ctx.requestGeneration,
                 streamId = ctx.streamId,
+                releases = releases,
             )
         }
 
@@ -489,6 +490,10 @@ data class SourceListState(
     val communityJsEpoch: Int = 0,
     val rawGroupsHash: Int = 0,
     val mediaServerGroupsHash: Int = 0,
+    /// The release memory this list was ranked with. Rows read their "Unavailable" / "Played fine" label from it,
+    /// so a label-only change (nothing reordered) is still a new state. A snapshot is one instance per memory
+    /// revision, so an unchanged memory keeps the state equal.
+    val releases: UsenetReleaseMemory.Snapshot = UsenetReleaseMemory.Snapshot.EMPTY,
 )
 
 /** Completion is usable only after the coalescer has published every contributor's accepted epoch. */

@@ -60,6 +60,7 @@ import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.detailAudioLanguageOptions
+import com.vortx.android.usenet.UsenetReleaseMemory
 
 /// The 10-foot source-list DEPTH for the TV Detail page, the couch analogue of the phone
 /// [com.vortx.android.ui.screens.DetailScreen] `SourcesSection` and the mirror of Apple
@@ -78,6 +79,7 @@ import com.vortx.android.ui.viewmodel.detailAudioLanguageOptions
 @Composable
 fun TvSourceList(
     streamsState: UiState<List<StreamGroup>>,
+    releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
     best: StreamSource?,
@@ -107,6 +109,7 @@ fun TvSourceList(
         )
         is UiState.Success -> TvSourceListContent(
             groups = s.data,
+            releases = releases,
             quickFilterScope = quickFilterScope,
             currentCacheRevision = currentCacheRevision,
             best = best,
@@ -132,6 +135,7 @@ fun TvSourceList(
 @Composable
 private fun TvSourceListContent(
     groups: List<StreamGroup>,
+    releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
     best: StreamSource?,
@@ -262,6 +266,7 @@ private fun TvSourceListContent(
         }
         TvSourceResultsList(
             items = items,
+            releases = releases,
             listState = listState,
             total = facetCount,
             best = best,
@@ -319,6 +324,7 @@ private fun TvSourceSectionTabs(
 @Composable
 private fun TvSourceResultsList(
     items: List<TvSourceItem>,
+    releases: UsenetReleaseMemory.Snapshot,
     listState: LazyListState,
     total: Int,
     best: StreamSource?,
@@ -398,6 +404,7 @@ private fun TvSourceResultsList(
                         ?.let { SourcePinStore.matches(entry.source, entry.addon, it) } == true
                     TvSourceDepthRow(
                         source = entry.source,
+                        release = StreamRanking.releaseLabel(entry.source, releases),
                         pinned = pinned,
                         resolving = resolving,
                         pin = pin,
@@ -656,6 +663,9 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
 @Composable
 private fun TvSourceDepthRow(
     source: StreamSource,
+    // What this device remembers about a usenet release: "Unavailable" (listed last) or "Played fine", read by
+    // the caller from the list state it renders.
+    release: String?,
     pinned: Boolean,
     resolving: Boolean,
     pin: DetailViewModel.PinUi,
@@ -678,8 +688,6 @@ private fun TvSourceDepthRow(
     // Drop the plain "Cached" flavour tag when the prominent Instant badge shows, so a cached row reads as one
     // badge, not two (the same de-dup the phone row does).
     val flavorTags = StreamRanking.flavorTags(source).filter { !(it == "Cached" && cached) }
-    // What this device remembers about a usenet release: "Unavailable" (listed last) or "Played fine".
-    val release = StreamRanking.releaseLabel(source)
     Box {
         Surface(
             onClick = { onPlay(source) },
