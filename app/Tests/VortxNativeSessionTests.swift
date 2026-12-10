@@ -1456,6 +1456,9 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         if CommandLine.arguments.contains("--external-cw-host") {
             try await checkExternalCWQueryReceipts(); return
         }
+        if CommandLine.arguments.contains("--metadata-merge-admission") {
+            try await metadataLoadDuringSyncMergeIsNotDropped(); return
+        }
         try await migrationDraftProtocolTests()
         try await migrationProgressLeaseTests()
         try hydrationPreservationTests()
@@ -1466,6 +1469,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
 #endif
         try await checkpointRecoveryTests()
         try await detailFanoutTests()
+        try await metadataLoadDuringSyncMergeIsNotDropped()
         try await catalogFanoutTests()
         try await watchlistAdmissionTests()
         check(VortxNativeSyncExportPolicy.permitsStateOnlyExport(hasDirtySettings: false, hasLegacyAddonOrderIntent: false))
@@ -1919,6 +1923,90 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
 }
 
 extension VortxNativeSessionTests {
+    /// The episode page dispatches its MetaDetails Load once, on appear. A periodic same-owner sync
+    /// merge in flight at that moment must not refuse it: the Load's projection is already fenced by
+    /// account, profile and registry generation, so only an owner transition may refuse navigation.
+    static func metadataLoadDuringSyncMergeIsNotDropped() async throws {
+        let addon = VortxResourceAddon(id: "source0", transportUrl: "https://source0.fixture/manifest.json",
+            manifest: .object(["resources": .array([.string("meta"), .string("stream")])]))
+        func episodeLoad(_ id: String, episode: String) throws -> VortxJSON {
+            .object(["action": .string("Load"), "args": .object(["model": .string("MetaDetails"), "args": .object([
+                "metaPath": try VortxResourceProjection.path(.init(resource: .meta, type: "series", id: id)),
+                "streamPath": try VortxResourceProjection.path(.init(resource: .stream, type: "series", id: episode))])])])
+        }
+        func waitForBlockedWrite(_ store: SessionStore) async {
+            await withCheckedContinuation { done in
+                DispatchQueue.global().async { precondition(store.entered.wait(timeout: .now() + 5) == .success); done.resume() }
+            }
+        }
+        func makeFacade(_ account: String) async throws -> (VortxNativeCoreFacade, SessionStore, DetailFanoutTransport, VortxJSON) {
+            let transport = DetailFanoutTransport(held: [])
+            let store = SessionStore()
+            let session = try VortxNativeSession(scope: .init(account: account, ownerProfileID: "owner"), ownerName: "Owner",
+                abi: SessionABI(), store: store, transport: transport, allowNewAccount: true)
+            let facade = try await VortxNativeCoreFacade.create(session: session, registry: [addon], changed: { _ in })
+            let native = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("native_state")!)
+            let document = native["nativeSync"] ?? .object(["schemaVersion": .integer(1), "scope": .string(account),
+                "ownerProfileId": .string("owner")])
+            return (facade, store, transport, document)
+        }
+
+        // Same-owner merge in flight: the one-shot Load is admitted and lands on this episode.
+        let (facade, store, transport, document) = try await makeFacade("merge-navigation")
+        let navigation = facade.captureAcceptedNavigation(expected: facade.watchlistBinding!)!
+        store.blockNextWrite()
+        let merge = Task { try await facade.mergeSyncDocument(document) }
+        await waitForBlockedWrite(store)
+        check(facade.registryBinding == nil) // the merge still fences profile mutations
+        let receipt = facade.dispatchMetadata(try episodeLoad("same-title", episode: "same-title:1:6"), expected: navigation)
+        check(receipt != nil, "a same-owner sync merge refused the episode MetaDetails Load")
+        store.release.signal()
+        _ = try await merge.value
+        await facade.settled()
+        check(facade.acceptedNavigationIsCurrent(navigation))
+        let details = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("meta_details")!)
+        check(details["selected"]?["streamPath"]?["id"] == .string("same-title:1:6"))
+        check(details["streams"]?.array?.first?["request"]?["path"]?["id"] == .string("same-title:1:6"))
+        check(details["streams"]?.array?.first?["content"]?["type"] == .string("Ready"))
+        check(transport.started.contains("same-title:1:6/stream/source0"))
+        check(receipt.map(facade.metadataSelectionIsCurrent) == true)
+        await facade.shutdown()
+
+        // Owner transition in flight: navigation is still refused, and the refusal is named.
+        let (owned, ownedStore, ownedTransport, _) = try await makeFacade("merge-navigation-owner")
+        let ownedNavigation = owned.captureAcceptedNavigation(expected: owned.watchlistBinding!)!
+        ownedStore.blockNextWrite()
+        check(owned.dispatch(data: Data(#"{"action":"Vortx","args":{"type":"switch_profile","id":"kid"}}"#.utf8), field: nil))
+        await waitForBlockedWrite(ownedStore)
+        check(owned.dispatchMetadata(try episodeLoad("same-title", episode: "same-title:1:6"), expected: ownedNavigation) == nil)
+        check(owned.lastFailure == "profile_transition_pending")
+        check(!owned.dispatch(data: try JSONEncoder().encode(try episodeLoad("same-title", episode: "same-title:1:6")),
+            field: "meta_details"))
+        ownedStore.release.signal(); await owned.settled()
+        check(!ownedTransport.started.contains("same-title:1:6/stream/source0"))
+        await owned.shutdown()
+
+        // Identity-changing merge: the admitted Load is fenced out by the registry generation, so
+        // no stale row reaches the new owner even though admission did not wait for the merge.
+        let (changed, changedStore, _, changedDocument) = try await makeFacade("merge-navigation-identity")
+        let changedNavigation = changed.captureAcceptedNavigation(expected: changed.watchlistBinding!)!
+        guard case .object(var replacement) = changedDocument else { check(false); return }
+        replacement["addons"] = .array([.string("https://replacement.fixture/manifest.json")])
+        changedStore.blockNextWrite()
+        let changedMerge = Task { try await changed.mergeSyncDocument(.object(replacement)) }
+        await waitForBlockedWrite(changedStore)
+        let staleReceipt = changed.dispatchMetadata(try episodeLoad("same-title", episode: "same-title:1:6"), expected: changedNavigation)
+        check(staleReceipt != nil)
+        changedStore.release.signal()
+        _ = try await changedMerge.value
+        await changed.settled()
+        check(!changed.acceptedNavigationIsCurrent(changedNavigation))
+        check(staleReceipt.map(changed.metadataSelectionIsCurrent) == false)
+        check(changed.stateData("meta_details") == nil)
+        await changed.shutdown()
+        print("Native metadata admission: same-owner sync merge admits the one-shot Load, owner transitions refuse it by name, identity changes fence it out")
+    }
+
     /// Focused actual Session method test; SessionABI supplies response bytes only.
     static func checkExternalCWQueryReceipts() async throws {
         let owner = "92000000-0000-0000-0000-000000000029"
