@@ -426,8 +426,6 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let sticky: (addon: String?, bingeGroup: String?)? = ctx.streamId != nil && !ctx.metaId.isEmpty
             ? SeriesSourceSticky.preference(for: ctx.metaId)
             : nil
-        // Capture-free and lock-guarded inside, so it is safe to call from the detached rank.
-        let providerPenalty: @Sendable (String) -> Bool = { ProviderHealth.penaltyActive(addonName: $0) }
 
         guard let signature = currentPlaybackSignature(context: ctx) else { return }
         guard signature != publishedSignature, signature != pendingSignature else { return }
@@ -439,6 +437,17 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
+        // An own indexer that refused an NZB for this title today ranks below the other indexers' rows, through
+        // the same demotion as a just-failed provider. Snapshotted here; empty (and free) when nothing refused.
+        let refusedHosts: Set<String> = ctx.metaId.isEmpty ? [] : UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)
+        let refusedIndexers: Set<String> = refusedHosts.isEmpty ? [] : UsenetIndexerRefusals.refusedIndexerNames(
+            in: raw.filter { $0.id.hasPrefix(UsenetIndexerRefusals.indexerGroupPrefix) }
+                .map { (id: $0.id, addon: $0.addon, nzbURLs: $0.streams.flatMap(\.usenetURLs)) },
+            refusedHosts: refusedHosts)
+        // Capture-free and lock-guarded inside, so it is safe to call from the detached rank.
+        let providerPenalty: @Sendable (String) -> Bool = {
+            ProviderHealth.penaltyActive(addonName: $0) || refusedIndexers.contains($0.lowercased())
+        }
         let target = ctx.auxiliaryTarget
         let torboxAuthorization = SourceIndexIdentity.mergeAuthorization(
             published: torbox.publishedTarget,

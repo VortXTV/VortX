@@ -1792,9 +1792,11 @@ extension DebridCoordinator {
 
     /// Resolve a user-selected NZB without the cache gate that intentionally keeps unattended candidate
     /// selection fast.  Messages are stable and actionable, and deliberately contain no host, URL, or
-    /// credential material.
+    /// credential material. `titleID` is the source list's title, so an indexer refusal can demote that
+    /// indexer's rows for it; `torBoxCachedUsenetURLs` is the source list's TorBox cached marker.
     func resolveExplicitUsenetPlayback(for stream: CoreStream,
                                        episode: DebridEpisode? = nil,
+                                       titleID: String? = nil,
                                        torBoxCachedUsenetURLs: Set<String>? = nil) async -> ExplicitUsenetResolution {
         guard stream.isUsenet else {
             return .unsupported("This source is not an NZB stream.")
@@ -1840,6 +1842,8 @@ extension DebridCoordinator {
         let withheld = nzb.map { usenetCloudCreateWithheld.contains($0) } ?? false
         let refused = reason.map(UsenetLocalFailure.isIndexerRefusal) ?? false
         let torBoxNote = withheld && !refused ? " " + UsenetFailureMessage.torBoxNotTried : ""
+        // Other indexers' rows for this title rank first for the rest of the day.
+        if refused, let nzb, let titleID { UsenetIndexerRefusals.shared.noteRefusal(nzbURL: nzb, titleID: titleID) }
         if let message = reason.flatMap(UsenetFailureMessage.forLocalReason) {
             return .failed(message + torBoxNote)
         }

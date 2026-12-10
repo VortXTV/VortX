@@ -3882,8 +3882,8 @@ struct iOSDetailView: View {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=movie \(UsenetPlaybackDiagnostics.routes(stream))")
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
-                for: stream, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
-            DiagnosticsLog.log("usenet", "explicit play surface=movie \(UsenetPlaybackDiagnostics.outcome(result, startedAt: started))")
+                for: stream, titleID: id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+            DiagnosticsLog.log("usenet", "explicit play surface=movie \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else {
                     if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
@@ -6445,8 +6445,8 @@ struct iOSEpisodeStreams: View {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=episode \(UsenetPlaybackDiagnostics.routes(stream))")
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
-                for: stream, episode: ep, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
-            DiagnosticsLog.log("usenet", "explicit play surface=episode \(UsenetPlaybackDiagnostics.outcome(result, startedAt: started))")
+                for: stream, episode: ep, titleID: meta.id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+            DiagnosticsLog.log("usenet", "explicit play surface=episode \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             guard episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
                 if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
                 DiagnosticsLog.log("usenet", "explicit play surface=episode dropped reason=page_changed"); return

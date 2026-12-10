@@ -417,6 +417,39 @@ extension UsenetNodeClient {
                   && message == UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_501"),
                   "an indexer refusal never starts a TorBox download and says the indexer refused")
         } else { check(false, "an indexer refusal never starts a TorBox download and says the indexer refused") }
+
+        // After an indexer refusal, that indexer's rows for the title rank below other indexers' rows for the
+        // rest of the day. Only the host is kept, never the link (it carries the API key).
+        _ = await ownProviders.resolveExplicitUsenetPlayback(for: refusedStream, titleID: "tt-fixture-refused")
+        _ = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream, titleID: "tt-fixture-resource")
+        check(UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-fixture-refused") == ["fixture.invalid"]
+              && UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-fixture-other").isEmpty
+              && UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-fixture-resource").isEmpty,
+              "an indexer refusal is remembered for that title by host, and only a refusal is")
+        let indexerGroups: [(id: String, addon: String, nzbURLs: [String])] = [
+            ("nzbindexer:geek", "NZBgeek", ["https://fixture.invalid/api?t=get&id=1&apikey=fixture-secret"]),
+            ("nzbindexer:slug", "DrunkenSlug", ["https://other.invalid/getnzb/2"]),
+            ("https://addon.invalid/manifest.json", "Usenet add-on", ["https://fixture.invalid/api?t=get&id=3"]),
+        ]
+        check(UsenetIndexerRefusals.refusedIndexerNames(in: indexerGroups, refusedHosts: ["fixture.invalid"]) == ["nzbgeek"],
+              "only the refusing indexer's own rows are demoted, never another indexer or an add-on")
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let dayStore = UsenetIndexerRefusals(calendar: utc)
+        let refusedAt = Date(timeIntervalSince1970: 1_765_350_000)
+        dayStore.noteRefusal(nzbURL: "https://fixture.invalid/api?t=get&apikey=fixture-secret", titleID: "tt1", now: refusedAt)
+        check(dayStore.refusedHosts(titleID: "tt1", now: refusedAt.addingTimeInterval(3_600)) == ["fixture.invalid"]
+              && dayStore.refusedHosts(titleID: "tt1", now: refusedAt.addingTimeInterval(129_600)).isEmpty,
+              "an indexer refusal preference lasts for the rest of the day")
+
+        // Play-begin and outcome lines name the indexer host only.
+        let diagnosticStream = FixtureStream(usenetURLs: ["https://fixture.invalid/api?t=get&id=9&apikey=fixture-secret"],
+                                             usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let beginLine = UsenetPlaybackDiagnostics.routes(diagnosticStream)
+        let outcomeLine = UsenetPlaybackDiagnostics.outcome(.failed("fixture"), stream: diagnosticStream, startedAt: 0)
+        check(beginLine.contains("indexer=fixture.invalid") && outcomeLine.contains("indexer=fixture.invalid")
+              && ![beginLine, outcomeLine].contains { $0.contains("apikey") || $0.contains("fixture-secret") || $0.contains("/api") },
+              "play-begin and outcome lines name the indexer host and nothing else of the link")
         check(UsenetFailureMessage.forLocalReason("http_504_provider_timeout")?.contains("in time") == true
               && UsenetFailureMessage.forLocalReason("selection_unmatched")?.contains("episode") == true
               && UsenetFailureMessage.forLocalReason("http_502_provider_unavailable")?.contains("couldn't fetch") == true

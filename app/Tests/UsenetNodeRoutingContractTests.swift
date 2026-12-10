@@ -88,6 +88,19 @@ private enum UsenetNodeRoutingContractTests {
               && coordinator.contains("func resolveExplicitUsenetPlayback") && coordinator.contains("func resolvedPlaybackRef"))
         check("CoreBridge server data stays on the private engine-player path", bridge.contains("private func rawStreamDict")
               && bridge.contains("func loadEnginePlayer(for stream: CoreStream"))
+        let refusals = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/UsenetIndexerRefusals.swift"), encoding: .utf8)
+        let sourceList = try String(contentsOf: root.appendingPathComponent("app/SourcesShared/SourceListModel.swift"), encoding: .utf8)
+        check("an indexer refusal demotes exactly the own-indexer groups CoreBridge builds",
+              bridge.contains("id: \"nzbindexer:\" + config.id") && refusals.contains("indexerGroupPrefix = \"nzbindexer:\"")
+                && sourceList.contains("UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)")
+                && sourceList.contains("refusedIndexers.contains($0.lowercased())"))
+        for (path, title) in [("app/SourcesiOS/iOSDetailView.swift", "titleID: id,"),
+                              ("app/SourcesiOS/iOSDetailView.swift", "titleID: meta.id,"),
+                              ("app/SourcesTV/DetailView.swift", "titleID: meta?.libraryId,")] {
+            let surface = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+            check("\(path) explicit NZB tap passes its title (\(title)) and TorBox's cached marker",
+                  surface.contains(title) && surface.contains("torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs"))
+        }
 
         if failures > 0 { throw NSError(domain: "UsenetNodeRoutingContract", code: failures) }
     }
