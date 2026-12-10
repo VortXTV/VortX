@@ -45,6 +45,9 @@ const markers=['private func scheduleHide()','private var controlsAutoHideEligib
  'private func refreshControlsAutoHide()','private func startControlsHideIfNeeded()',
  'private func setVolumeEditing(','private func macPointerMoved()'];
 const holder=block(source,'private final class ControlsHideClock');
+// The harness runs on the production wait, so a changed value is exercised, not restated.
+const hideDelay=source.match(/^    private static let controlsAutoHideSeconds: TimeInterval = [0-9.]+$/m);
+if(!hideDelay)throw Error('Named control bar wait missing');
 const methods=markers.map(m=>block(source,m)).join('\n');
 if(!source.includes('.onValueChange(of: controlsAutoHideEligible) { _ in refreshControlsAutoHide() }'))throw Error('Eligibility observer disconnected');
 if(!source.includes('if case .active = phase { macPointerMoved() }'))throw Error('Pointer input disconnected');
@@ -58,7 +61,7 @@ const controlled=methods.replaceAll('ProcessInfo.processInfo.systemUptime','cloc
  .replaceAll('Task.sleep(for:','clock.sleep(for:')
  .replaceAll('private func ','func ').replaceAll('private var ','var ');
 const harness=read('app/Tests/PlayerControlsAutoHideContractTests.swift');
-const runtime=harness.replace('    // __PRODUCTION_CLOCK_HOLDER__',holder.replace('private final class','final class'))
+const runtime=harness.replace('    // __PRODUCTION_CLOCK_HOLDER__',holder.replace('private final class','final class')+'\n'+hideDelay[0].replace('private static','static'))
  .replace('    // __PRODUCTION_CONTROL_METHODS__',controlled);
 if(runtime.includes('__PRODUCTION_'))throw Error('Unfilled production marker');
 compileRun('player-controls-auto-hide',runtime);
@@ -77,7 +80,7 @@ const sdkFixture=valueChangeObservation+'\n'+pointerOwner+'\n'+
 ['controlsVisible=true','isLocked=false','playerMuted=false','playerVolume=50.0','hasStartedPlaying=false','isPaused=false','scrubbing=false','editingVolume=false',
 'panel: Int?','grabbedFrame: Int?','touchOptionsVisible=false','skipEditActive=false','loadFailed=false','playbackExited=false','showExternalChooser=false','showShare=false',
 'externalLinkDead=false','subtitleLoadFailed=false','stillWatchingPrompt=false','hideTask: Task<Void,Never>?'].map(v=>'@State private var '+v).join('\n')+'\n'+
-'@State private var controlsHideClock=ControlsHideClock()\n'+holder+'\n'+methods+'\n'+
+'@State private var controlsHideClock=ControlsHideClock()\n'+holder+'\n'+hideDelay[0]+'\n'+methods+'\n'+
 'var volumeGlyph: String { "speaker" }; func noteInteraction() {}; func togglePlayerMute() {}; func setPlayerVolume(_ value: Double) {}\n'+
 'var body: some View { Color.black\n'+observer+'\n#if os(macOS)\n'+pointer+'\n#endif\n'+
 '.overlay { Color.clear.opacity(controlsVisible && !isLocked ? 1 : 0).allowsHitTesting(controlsVisible && !isLocked) }\n}\n'+volume+'\n}';

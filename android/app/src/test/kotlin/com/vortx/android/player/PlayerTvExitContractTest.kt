@@ -61,6 +61,7 @@ class PlayerTvExitContractTest {
         assertTrue(screen.contains("effectiveError || tvControlSheetOpen) {"))
         assertTrue(screen.contains("delay(controlsAutoHideMs)"))
         assertTrue(screen.contains("TV_CONTROLS_AUTO_HIDE_MS = 3_000L"))
+        assertTrue(screen.contains("private const val CONTROLS_AUTO_HIDE_MS = 3_000L"))
     }
 
     @Test

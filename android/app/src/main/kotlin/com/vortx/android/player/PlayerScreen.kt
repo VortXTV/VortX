@@ -3450,7 +3450,8 @@ internal tailrec fun Context.findActivity(): Activity? = when (this) {
 private const val CAST_PROGRESS_WRITEBACK_MS = 5_000L
 
 /// How long the chrome stays up with no interaction while playback is rolling before it auto-hides.
-private const val CONTROLS_AUTO_HIDE_MS = 3_500L
+/// Phones, tablets and TVs wait the same 3 s, the same as the Apple clients.
+private const val CONTROLS_AUTO_HIDE_MS = 3_000L
 private const val TV_CONTROLS_AUTO_HIDE_MS = 3_000L
 
 /// How long the locked player's "Tap to unlock" pill stays up after each reveal. Shorter than the
