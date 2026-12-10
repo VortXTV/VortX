@@ -158,6 +158,21 @@ enum TopShelfSnapshotWriter {
     static func pinnedProfileVisibleKey(_ profileID: UUID) -> String {
         pinnedProfileVisibleKeyPrefix + profileID.uuidString
     }
+    /// The recommended titles this app last put in the snapshot, as `type/id` entries, at most
+    /// `TopShelfSnapshot.maxRecommended`. Device-local. A trailer link is honoured only for a title on it, because
+    /// any app on the device can call the scheme.
+    static let trailerLedgerKey = "vortx.topShelf.trailerLedger"
+
+    /// Whether `type` and `id` name a title this app itself last published as recommended.
+    static func isPublishedRecommendation(type: String, id: String) -> Bool {
+        let ledger = UserDefaults.standard.stringArray(forKey: trailerLedgerKey) ?? []
+        return ledger.prefix(TopShelfSnapshot.maxRecommended).contains(trailerLedgerEntry(type: type, id: id))
+    }
+
+    /// One entry of the published list. A type is "movie" or "series" and holds no slash, so an entry names one title.
+    private static func trailerLedgerEntry(type: String, id: String) -> String {
+        type + "/" + id
+    }
 
     /// The layout the viewer asked for. Anything but the rows value, an absent value included, is the spotlight.
     private static var requestedLayout: TopShelfSnapshot.Layout {
@@ -1413,9 +1428,32 @@ enum TopShelfSnapshotWriter {
 
     /// Writes one content and tells the system when it changed. `reason` is one closed word: the layout reason
     /// of a composition, or the reason of an empty publication.
+    /// Records the recommended titles of a publication once the snapshot holds them, the content written or
+    /// unchanged. An empty recommended part clears the list whatever the write did, because a shorter list can only
+    /// refuse more links. Keeps at most `TopShelfSnapshot.maxRecommended` entries and writes only when the list
+    /// changed, so an unchanged publication writes nothing to the settings.
+    @MainActor
+    private static func recordTrailerLedger(_ recommended: [TopShelfSnapshot.Item],
+                                            after result: TopShelfSnapshot.WriteResult) {
+        guard recommended.isEmpty || result == .written || result == .unchanged else { return }
+        var ledger: [String] = []
+        for item in recommended where ledger.count < TopShelfSnapshot.maxRecommended {
+            let entry = trailerLedgerEntry(type: item.type, id: item.id)
+            if !ledger.contains(entry) { ledger.append(entry) }
+        }
+        let defaults = UserDefaults.standard
+        guard (defaults.stringArray(forKey: trailerLedgerKey) ?? []) != ledger else { return }
+        if ledger.isEmpty {
+            defaults.removeObject(forKey: trailerLedgerKey)
+        } else {
+            defaults.set(ledger, forKey: trailerLedgerKey)
+        }
+    }
+
     @MainActor
     private static func publish(_ content: TopShelfSnapshot.Content, reason: String) {
         let result = TopShelfSnapshot.writeResult(content)
+        recordTrailerLedger(content.recommended, after: result)
         if result != .written, reportedWriteResults.insert(result).inserted {
             // Fixed first-seen status, not an error string or a claim about the signer.
             DiagnosticsLog.log("topshelf", "write=\(result.rawValue) group=\(TopShelfSnapshot.appGroupSource.rawValue)")

@@ -2582,9 +2582,9 @@ BACKUP = ROOT / "app/SourcesShared/SettingsBackup.swift"
 WRITER_SOURCE = "app/SourcesTV/TopShelfSnapshotWriter.swift"
 BACKUP_SOURCE = "app/SourcesShared/SettingsBackup.swift"
 TV_SOURCES = "app/SourcesTV/"
-SHELF_KEYS = ("showRecommendedKey", "styleKey", "pinOptInSaltKey", "pinnedProfileVisibleKeyPrefix")
+SHELF_KEYS = ("showRecommendedKey", "styleKey", "pinOptInSaltKey", "pinnedProfileVisibleKeyPrefix", "trailerLedgerKey")
 SYNCED_KEYS = ("showKey", "showRecommendedKey", "styleKey")
-DEVICE_LOCAL_KEYS = ("pinOptInSaltKey",)
+DEVICE_LOCAL_KEYS = ("pinOptInSaltKey", "trailerLedgerKey")
 DEVICE_LOCAL_PREFIXES = ("pinnedProfileVisibleKeyPrefix",)
 LOCAL_KEYS_LIST = "static let deviceLocalKeys: Set<String> = ["
 LOCAL_PREFIXES_LIST = "static let deviceLocalKeyPrefixes: [String] = ["
@@ -2982,6 +2982,284 @@ def _() -> None:
     rejects(pin_opt_in_contract, changed(writer, marker, "defaults.set(true,"))
     rejects(pin_opt_in_contract, changed(writer, "        let salt = defaults.string(forKey: pinOptInSaltKey)\n",
                                          "        let salt = pinOptInSalt()\n"))
+
+
+# Links from the shelf on Apple TV
+
+DETAIL = ROOT / "app/SourcesTV/DetailView.swift"
+SYNC_SHELL_COVER = "private func syncShellCover()"
+HOLD_LINK = "private func holdLink(_ target: DeepLinkDetailTarget)"
+DROP_LINK = "private func dropLink(_ target: DeepLinkDetailTarget)"
+KIDS_CONTINUE_WATCHING = "private func kidsContinueWatching(_ target: DeepLinkDetailTarget)"
+SHELF_TRAILER_CLAIM = "private func shelfTrailerClaim(for target: DeepLinkDetailTarget,"
+CLAIM_TRAILER = "func claimTrailer(for target: DeepLinkDetailTarget) -> Bool"
+HANDLE = "func handle(_ url: URL, applyInfuseImmediately: Bool)"
+LINK_TARGET = "struct DeepLinkDetailTarget: Identifiable, Hashable"
+LINK_TARGET_FIELDS = "let id: String let type: String let action: TopShelfPlan.LinkAction let parkedAt: Date"
+CLAIM_BODY = ("guard target.action == .trailer, detailTarget == target, claimedTrailer != target else { return false } "
+              "claimedTrailer = target return true")
+LINK_DECISION_ARGUMENTS = ('requested: target.action, isKids: isKids, selectionLoaded: kids.loaded, '
+                           'isInContinueWatching: kids.contains, isPublishedRecommendation: '
+                           'TopShelfSnapshotWriter.isPublishedRecommendation(type: target.type, id: target.id), '
+                           'trailersEnabled: RemoteConfig.snapshot.isFeatureOn("trailers", default: true)')
+LINK_DECISION_INPUTS = ("let isKids = profiles.active?.isKids == true "
+                        "let kids = isKids ? kidsContinueWatching(target) : (loaded: false, contains: false)")
+LINK_DECISION_ARMS = ("case .present(let action): linkHold = nil next = .deepLink(target, action) "
+                      "case .hold: holdLink(target) return case .drop: dropLink(target) return")
+PRESENTED_LINK = ("case .deepLink(let target, _): guard shellVisible, router.detailTarget == target else { "
+                  "beginHostDismissal(); return }")
+HOLD_BODY = ("guard let hold = linkHold, hold.target == target else { linkHold = LinkHold(target: target, since: Date()) "
+             "DispatchQueue.main.asyncAfter(deadline: .now() + Self.linkHoldLimit + 0.5) { syncShellCover() } return } "
+             "guard Date().timeIntervalSince(hold.since) > Self.linkHoldLimit else { return } dropLink(target)")
+DROP_BODY = ('linkHold = nil DiagnosticsLog.log("deeplink", "dropped for a Kids profile") '
+             "guard router.detailTarget == target else { return } router.detailTarget = nil")
+HOLD_LIMIT = "private static let linkHoldLimit: TimeInterval = 10"
+CW_OBSERVER = (".onReceive(core.$continueWatching) { _ in guard linkHold != nil else { return } "
+               "DispatchQueue.main.async { syncShellCover() } }")
+KIDS_BODY = ("let snapshot = TopShelfSnapshotWriter.publicationSnapshot(core: core, profiles: profiles) "
+             "guard snapshot.intent.isCurrent(core: core, profiles: profiles), !snapshot.selection.items.isEmpty else { "
+             "return (loaded: false, contains: false) } "
+             "let contains = snapshot.selection.items.contains { (item: CoreCWItem) -> Bool in "
+             "item.type == target.type && item.id == target.id } return (loaded: true, contains: contains)")
+LINK_COVER_ARM = "case .deepLink(let target, let action):"
+LINK_COVER = ("NavigationStack { DetailView(type: target.type, id: target.id, "
+              "shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action)) }")
+QUEUE_COVER_ARM = "case .queueDetail(let route):"
+CLAIM_HELPER_BODY = ("guard action == .trailer else { return nil } let claim: @MainActor () -> Bool = { () -> Bool in "
+                     "DeepLinkRouter.shared.claimTrailer(for: target) } return claim")
+COVER_ID = "case deepLink(type: String, id: String, action: TopShelfPlan.LinkAction)"
+COVER_ID_MAP = "case .deepLink(let target, let action): return .deepLink(type: target.type, id: target.id, action: action)"
+SHELF_CLAIM_PROPERTY = "var shelfTrailerClaim: (@MainActor () -> Bool)? = nil"
+SHELF_TASK_ID = "private var shelfTrailerTaskID: String?"
+SHELF_TASK_ID_BODY = "guard shelfTrailerClaim != nil else { return nil } return fencedMeta?.id"
+SHELF_PLAY = "private func playShelfTrailerIfClaimed() async"
+SHELF_PLAY_BODY = ("guard let claim = shelfTrailerClaim, let m = fencedMeta, hasFullTrailer(m), claim() else { return } "
+                   "await playFullTrailerInApp(m)")
+SHELF_TASK = ".task(id: shelfTrailerTaskID) { await playShelfTrailerIfClaimed() }"
+TRAILER_RESOLVERS = ("YouTubeDirectResolver", "resolveFullTrailerURL", "preferredTrailerYouTubeID", "directTrailerURL",
+                     "PlaybackRequest", "StremioServer", "presenter", "openTrailerInYouTubeApp")
+LEDGER_READ = ("let ledger = UserDefaults.standard.stringArray(forKey: trailerLedgerKey) ?? [] "
+               "return ledger.prefix(TopShelfSnapshot.maxRecommended).contains(trailerLedgerEntry(type: type, id: id))")
+LEDGER_RECORD = "private static func recordTrailerLedger(_ recommended: [TopShelfSnapshot.Item],"
+LEDGER_RECORD_BODY = ("guard recommended.isEmpty || result == .written || result == .unchanged else { return } "
+                      "var ledger: [String] = [] "
+                      "for item in recommended where ledger.count < TopShelfSnapshot.maxRecommended { "
+                      "let entry = trailerLedgerEntry(type: item.type, id: item.id) "
+                      "if !ledger.contains(entry) { ledger.append(entry) } } "
+                      "let defaults = UserDefaults.standard "
+                      "guard (defaults.stringArray(forKey: trailerLedgerKey) ?? []) != ledger else { return } "
+                      "if ledger.isEmpty { defaults.removeObject(forKey: trailerLedgerKey) } "
+                      "else { defaults.set(ledger, forKey: trailerLedgerKey) }")
+LEDGER_AFTER_WRITE = ("let result = TopShelfSnapshot.writeResult(content) "
+                      "recordTrailerLedger(content.recommended, after: result)")
+PUBLISH_FUNCTION = "private static func publish(_ content: TopShelfSnapshot.Content, reason: String)"
+IS_PUBLISHED = "static func isPublishedRecommendation(type: String, id: String) -> Bool"
+
+
+def app_calls(sources: Dict[str, str], name: str) -> List[Tuple[str, str]]:
+    """Each call of `name` in the app sources, as the file and the function it stands in.
+
+    Only a file that holds the name at all is scanned, so a file the scanner cannot read fails this only when it
+    could hold such a call.
+    """
+    found: List[Tuple[str, str]] = []
+    for path, text in sources.items():
+        if name not in text:
+            continue
+        code = scan(text, keep_literals=False)
+        found += [(path, enclosing(code, index)) for index, _ in calls(code, name)]
+    return found
+
+
+def link_decision_contract(root: str, router: str, sources: Dict[str, str]) -> None:
+    """A parked link is decided where its title page would be presented, and nowhere else.
+
+    The scheme is an open door and a link can arrive before the profile is settled, so the router only parks it with
+    the action it asked for. `syncShellCover` decides once the profile picker and a PIN have run: a trailer only for
+    a title this app itself published as recommended while trailers are on, nothing for a Kids profile outside its
+    own Continue Watching, and a wait while that profile's selection loads. A held link is looked at again when
+    Continue Watching changes and is dropped once it has waited longer than ten seconds.
+    """
+    if app_calls(sources, "linkDecision") != [("app/SourcesTV/RootTabView.swift", "syncShellCover")]:
+        raise ValueError("the link decision is not taken in syncShellCover alone")
+    text, code = scan(root, keep_literals=True), scan(root, keep_literals=False)
+    sync = block(text, SYNC_SHELL_COVER)
+    decisions = calls(sync, "TopShelfPlan.linkDecision")
+    if len(decisions) != 1 or squeeze(decisions[0][1]) != LINK_DECISION_ARGUMENTS:
+        raise ValueError("syncShellCover does not decide from the link's action, the profile and the published list")
+    squeezed = squeeze(sync)
+    for part in (LINK_DECISION_INPUTS, LINK_DECISION_ARMS, PRESENTED_LINK):
+        if part not in squeezed:
+            raise ValueError(f"syncShellCover does not hold {part[:60]!r}")
+    if len(re.findall(r"\.deepLink\(\s*target\s*,", sync)) != 1:
+        raise ValueError("a link is presented other than as decided")
+    if squeeze(block(code, HOLD_LINK)) != HOLD_BODY or HOLD_LIMIT not in squeeze(code):
+        raise ValueError("a held link is not dropped once it has waited longer than ten seconds")
+    if squeeze(block(text, DROP_LINK)) != DROP_BODY:
+        raise ValueError("a dropped link is not forgotten, or a newer parked link is cleared with it")
+    if squeeze(block(code, KIDS_CONTINUE_WATCHING)) != KIDS_BODY:
+        raise ValueError("a Kids profile is not checked against its own current Continue Watching")
+    if squeeze(code).count(CW_OBSERVER) != 1:
+        raise ValueError("a held link is not looked at again when Continue Watching changes")
+    handle = scan(block(scan(router, keep_literals=False), HANDLE), keep_literals=False)
+    for name in ("linkDecision", "isPublishedRecommendation", "isKids", "claimTrailer", "linkHold"):
+        if mentions(handle, name):
+            raise ValueError(f"the router decides a link when it arrives: it names {name}")
+
+
+def link_claim_contract(root: str, router: str, detail: str, sources: Dict[str, str]) -> None:
+    """Only a link presented as a trailer can run one, once, through the title page's own trailer action.
+
+    The cover hands the title page a claim only when the decision was a trailer. The router answers true once per
+    parked link, so the page shown again after the trailer, or after a profile change, does not replay it. The page
+    runs the trailer through `playFullTrailerInApp`, the action of its own Trailer button, after the loaded meta shows
+    a trailer exists and the claim answers, and resolves nothing itself. No link path asks a page to start playback.
+    """
+    router_code = scan(router, keep_literals=False)
+    if squeeze(block(router_code, CLAIM_TRAILER)) != CLAIM_BODY:
+        raise ValueError("the router's claim is not true once per parked trailer link")
+    if len(re.findall(r"(?<![A-Za-z0-9_.])claimedTrailer\s*=", router_code)) != 1:
+        raise ValueError("the claimed link is changed outside the claim")
+    if squeeze(block(router_code, LINK_TARGET)) != LINK_TARGET_FIELDS:
+        raise ValueError("a parked link does not carry its action and when it was parked")
+    if app_calls(sources, "claimTrailer") != [("app/SourcesTV/RootTabView.swift", "shelfTrailerClaim")]:
+        raise ValueError("the trailer claim is asked for outside the cover's claim")
+    root_code = scan(root, keep_literals=False)
+    if squeeze(block(root_code, SHELF_TRAILER_CLAIM)) != CLAIM_HELPER_BODY:
+        raise ValueError("a link not presented as a trailer hands the title page a claim")
+    if COVER_ID not in squeeze(root_code) or COVER_ID_MAP not in squeeze(root_code):
+        raise ValueError("the cover's identity does not include the presented action")
+    arms = [match.start() for match in re.finditer(re.escape(LINK_COVER_ARM) + r"\s*NavigationStack", root_code)]
+    if len(arms) != 1:
+        raise ValueError("expected exactly one cover arm for a link")
+    start = arms[0]
+    arm = root_code[start:root_code.index(QUEUE_COVER_ARM, start)]
+    if squeeze(arm[len(LINK_COVER_ARM):]) != LINK_COVER:
+        raise ValueError("a link's cover is not the title page with the claim of its decision")
+    detail_code = scan(detail, keep_literals=False)
+    for name, part in (("the link", arm), ("the router", router_code)):
+        if mentions(part, "autoPlayOnAppear"):
+            raise ValueError(f"{name} asks a title page to start playback")
+    if SHELF_CLAIM_PROPERTY not in squeeze(detail_code):
+        raise ValueError("the title page has no optional main-actor claim")
+    if squeeze(block(detail_code, SHELF_TASK_ID)) != SHELF_TASK_ID_BODY:
+        raise ValueError("the shelf trailer task is not keyed on the loaded meta, or runs without a claim")
+    if not main_actor_function(detail_code, "playShelfTrailerIfClaimed"):
+        raise ValueError("the shelf trailer does not run on the main actor")
+    play = block(detail_code, SHELF_PLAY)
+    if squeeze(play) != SHELF_PLAY_BODY:
+        raise ValueError("the shelf trailer does not wait for a trailer to exist and for the claim before it plays")
+    for name in TRAILER_RESOLVERS + ("autoPlayOnAppear",):
+        if mentions(play, name):
+            raise ValueError(f"the shelf trailer reaches {name} instead of the page's own trailer action")
+    if squeeze(detail_code).count(SHELF_TASK) != 1 or len(calls(detail_code, "playShelfTrailerIfClaimed")) != 1:
+        raise ValueError("the shelf trailer is not one task keyed on the loaded meta")
+    if len(re.findall(r"(?<![A-Za-z0-9_])shelfTrailerClaim(?![A-Za-z0-9_])", detail_code)) != 3:
+        raise ValueError("the title page uses its claim outside the shelf trailer task")
+
+
+def trailer_ledger_contract(writer: str) -> None:
+    """A trailer link is checked against what this app itself last published as recommended.
+
+    The list is recorded right after each write, from the recommended part of that content: when the snapshot holds
+    it, or when that part is empty, which can only narrow the list. It keeps at most eight entries and is written
+    only when it changed, so an unchanged publication writes nothing to the settings.
+    """
+    code = scan(writer, keep_literals=False)
+    if squeeze(block(code, IS_PUBLISHED)) != LEDGER_READ:
+        raise ValueError("a link is not checked against at most eight entries of the published list")
+    if squeeze(block(code, LEDGER_RECORD)) != LEDGER_RECORD_BODY:
+        raise ValueError("the published list is not recorded from the write, capped, and written only on a change")
+    records = calls(code, "recordTrailerLedger")
+    if len(records) != 1 or enclosing(code, records[0][0]) != "publish":
+        raise ValueError("the published list is recorded outside the one write")
+    if LEDGER_AFTER_WRITE not in squeeze(block(code, PUBLISH_FUNCTION)):
+        raise ValueError("the published list is not recorded from the result of the write it follows")
+    places = [enclosing(code, match.start()) for match in re.finditer(r"forKey:\s*trailerLedgerKey", code)]
+    if places != ["isPublishedRecommendation", "recordTrailerLedger", "recordTrailerLedger", "recordTrailerLedger"]:
+        raise ValueError("the published list is read or written outside its reader and its record")
+
+
+@check("a parked link is decided in syncShellCover, from the profile, the published list and the trailer switch")
+def _() -> None:
+    link_decision_contract(read(ROOT_TAB), read(ROUTER), app_sources())
+
+
+@check("a link decided on arrival, presented against the decision, or held without an end is refused")
+def _() -> None:
+    root, router, sources = read(ROOT_TAB), read(ROUTER), app_sources()
+    rejects(link_decision_contract, root, router, {**sources, "app/SourcesTV/DeepLinkRouter.swift": changed(
+        router, "            detailTarget = DeepLinkDetailTarget(id: id, type: type, action: .trailer, parkedAt: Date())\n",
+        "            _ = TopShelfPlan.linkDecision(requested: .trailer, isKids: false, selectionLoaded: true,"
+        " isInContinueWatching: false, isPublishedRecommendation: true, trailersEnabled: true)\n"
+        "            detailTarget = DeepLinkDetailTarget(id: id, type: type, action: .trailer, parkedAt: Date())\n")})
+    rejects(link_decision_contract, changed(root, "                next = .deepLink(target, action)\n",
+                                            "                next = .deepLink(target, target.action)\n"), router, sources)
+    rejects(link_decision_contract, changed(root, "                isPublishedRecommendation: TopShelfSnapshotWriter."
+                                                  "isPublishedRecommendation(type: target.type, id: target.id),\n",
+                                            "                isPublishedRecommendation: true,\n"), router, sources)
+    rejects(link_decision_contract, changed(root, 'trailersEnabled: RemoteConfig.snapshot.isFeatureOn("trailers", default: true)',
+                                            "trailersEnabled: true"), router, sources)
+    rejects(link_decision_contract, changed(root, "            case .hold:\n                holdLink(target)\n",
+                                            "            case .hold:\n                linkHold = nil\n"), router, sources)
+    rejects(link_decision_contract, changed(root, HOLD_LIMIT + "\n",
+                                            HOLD_LIMIT.replace("= 10", "= 60") + "\n"), router, sources)
+    rejects(link_decision_contract, changed(root, "!snapshot.selection.items.isEmpty", "true"), router, sources)
+    rejects(link_decision_contract, changed(root, "            guard linkHold != nil else { return }\n", ""), router, sources)
+    rejects(link_decision_contract, changed(root, "        guard router.detailTarget == target else { return }\n"
+                                                  "        router.detailTarget = nil\n",
+                                            "        router.detailTarget = nil\n"), router, sources)
+
+
+@check("only a link presented as a trailer runs one, once, through the title page's own trailer action")
+def _() -> None:
+    link_claim_contract(read(ROOT_TAB), read(ROUTER), read(DETAIL), app_sources())
+
+
+@check("a claim given to every link, a replayed claim, a resolver call or an autoplaying link is refused")
+def _() -> None:
+    root, router, detail, sources = read(ROOT_TAB), read(ROUTER), read(DETAIL), app_sources()
+    rejects(link_claim_contract, changed(root, "        guard action == .trailer else { return nil }\n", ""),
+            router, detail, sources)
+    rejects(link_claim_contract, root, changed(router, ", claimedTrailer != target else { return false }",
+                                               " else { return false }"), detail, sources)
+    rejects(link_claim_contract, changed(root, "shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action))",
+                                         "shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action),\n"
+                                         "                                       autoPlayOnAppear: true)"),
+            router, detail, sources)
+    rejects(link_claim_contract, root, router, changed(detail, "hasFullTrailer(m), claim() else { return }",
+                                                       "claim() else { return }"), sources)
+    rejects(link_claim_contract, root, router, changed(detail, "        await playFullTrailerInApp(m)\n    }\n\n    /// #95",
+                                                       "        _ = await resolveFullTrailerURL(m)\n    }\n\n    /// #95"),
+            sources)
+    rejects(link_claim_contract, root, router, changed(detail, "        return fencedMeta?.id\n", "        return id\n"),
+            sources)
+    rejects(link_claim_contract, root, router, detail, {**sources, "app/SourcesTV/HomeView.swift": read(HOME)
+                                                        + "\nfunc replay(_ t: DeepLinkDetailTarget) -> Bool "
+                                                          "{ DeepLinkRouter.shared.claimTrailer(for: t) }\n"})
+
+
+@check("a trailer link is checked against at most eight titles this app last published as recommended")
+def _() -> None:
+    trailer_ledger_contract(read(WRITER))
+
+
+@check("a published list recorded on a failed write, uncapped, rewritten unchanged or read past eight is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(trailer_ledger_contract, changed(writer, "        guard recommended.isEmpty || result == .written || "
+                                                     "result == .unchanged else { return }\n", ""))
+    rejects(trailer_ledger_contract, changed(writer, " where ledger.count < TopShelfSnapshot.maxRecommended", ""))
+    rejects(trailer_ledger_contract, changed(writer, "        guard (defaults.stringArray(forKey: trailerLedgerKey) ?? [])"
+                                                     " != ledger else { return }\n", ""))
+    rejects(trailer_ledger_contract, changed(writer, "return ledger.prefix(TopShelfSnapshot.maxRecommended).contains(",
+                                             "return ledger.contains("))
+    rejects(trailer_ledger_contract, changed(writer, "        recordTrailerLedger(content.recommended, after: result)\n", ""))
+
+
+@check("no deeplink log line in the shell uses a title id")
+def _() -> None:
+    log_contract(read(ROOT_TAB))
 
 
 # The workflow runs this contract

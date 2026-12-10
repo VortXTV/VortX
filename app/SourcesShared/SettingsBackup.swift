@@ -85,6 +85,9 @@ enum SettingsBackup {
         // The Apple TV Top Shelf's per-install salt of the PIN opt-in marker. It makes a marker valid on this
         // device only, so it must never leave it.
         "vortx.topShelf.pinOptInSalt",
+        // The recommended titles the Apple TV Top Shelf last published, which a trailer link from the shelf is
+        // checked against. It describes this television's shelf only.
+        "vortx.topShelf.trailerLedger",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test

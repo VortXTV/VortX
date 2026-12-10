@@ -3,9 +3,9 @@
 // screen, the default of the recommended setting, the PIN opt-in marker, the rule for wiping wide art, the
 // selection of recommended titles, including the list that is the same for every viewer, the rules of the
 // wide-art pass (which addresses a slot may ask, which image is accepted, what is remembered as failed and
-// when the pass starts again), the layout and composition of a publication, and the recommendations that
-// are retained between launches. It also verifies `SourcesTV/TopShelfRecommendationStore.swift`, the one
-// file those are kept in.
+// when the pass starts again), the layout and composition of a publication, the recommendations that are
+// retained between launches, and what the app does with a link from the shelf. It also verifies
+// `SourcesTV/TopShelfRecommendationStore.swift`, the one file those recommendations are kept in.
 //
 // Like app/Tests/TopShelfSnapshotTests.swift this compiles the REAL sources beside it, so there is no second
 // copy of a rule to drift out of step. The plan file names types of the snapshot contract and the store
@@ -1769,6 +1769,62 @@ do {
 } catch {
     check(false, "disposable store fixture failed: \(error)")
 }
+
+// MARK: Links from the shelf
+
+typealias LinkAction = TopShelfPlan.LinkAction
+
+/// The decision for one parked link. The defaults describe an ordinary profile whose selection has loaded, a
+/// title the app itself published as recommended and trailers switched on, so each check names only what it
+/// changes.
+func routeLink(_ requested: LinkAction, kids: Bool = false, loaded: Bool = true, inContinueWatching: Bool = false,
+               published: Bool = true, trailers: Bool = true) -> TopShelfPlan.LinkDecision {
+    TopShelfPlan.linkDecision(requested: requested, isKids: kids, selectionLoaded: loaded,
+                              isInContinueWatching: inContinueWatching, isPublishedRecommendation: published,
+                              trailersEnabled: trailers)
+}
+
+let everyLinkAction: [LinkAction] = [.open, .trailer]
+let everyLinkFlag = [true, false]
+
+section("linkDecision: an ordinary profile")
+
+check(routeLink(.trailer) == .present(.trailer),
+      "a trailer link for a title the app published as recommended runs the trailer on the title page")
+check(routeLink(.trailer, published: false) == .present(.open),
+      "a trailer link for a title the app did not publish as recommended only opens the title page")
+check(routeLink(.trailer, trailers: false) == .present(.open),
+      "with trailers switched off remotely a trailer link only opens the title page")
+check(routeLink(.trailer, published: false, trailers: false) == .present(.open),
+      "and with both against it, the title page only")
+check(everyLinkFlag.allSatisfy { published in everyLinkFlag.allSatisfy { trailers in
+          routeLink(.open, published: published, trailers: trailers) == .present(.open)
+      } },
+      "an open link opens the title page whatever the list and the switch say")
+check(everyLinkAction.allSatisfy { action in everyLinkFlag.allSatisfy { inContinueWatching in
+          routeLink(action, loaded: false, inContinueWatching: inContinueWatching)
+              == routeLink(action, inContinueWatching: inContinueWatching)
+      } } && routeLink(.open, loaded: false) == .present(.open),
+      "an ordinary profile presents without waiting for its selection, and an open link opens")
+
+section("linkDecision: a Kids profile")
+
+check(everyLinkAction.allSatisfy { action in everyLinkFlag.allSatisfy { inContinueWatching in
+          routeLink(action, kids: true, loaded: false, inContinueWatching: inContinueWatching) == .hold
+      } },
+      "any link on a Kids profile whose selection has not loaded is held")
+check(everyLinkAction.allSatisfy { action in everyLinkFlag.allSatisfy { published in
+          routeLink(action, kids: true, inContinueWatching: false, published: published) == .drop
+      } },
+      "any link on a Kids profile for a title outside its Continue Watching is dropped, a published recommendation included")
+check(everyLinkAction.allSatisfy { routeLink($0, kids: true, inContinueWatching: true) == .present(.open) },
+      "inside its Continue Watching the title page opens, even when a trailer was asked for")
+check(everyLinkFlag.allSatisfy { trailers in
+          routeLink(.trailer, kids: true, inContinueWatching: true, trailers: trailers) != .present(.trailer)
+      },
+      "a link never runs a trailer for a Kids profile")
+check(everyLinkAction.map(\.rawValue) == ["open", "trailer"],
+      "the two actions are named after the link's two hosts")
 
 // MARK: Result
 

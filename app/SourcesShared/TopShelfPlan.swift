@@ -648,4 +648,30 @@ enum TopShelfPlan {
         case .pending: return (retained, false)
         }
     }
+
+    // MARK: Links
+
+    /// What a link from the shelf asked for, named after the link's host.
+    enum LinkAction: String, Sendable { case open, trailer }
+
+    /// What the app does with a parked link at the moment its title page would be presented: present the page,
+    /// with its trailer run once for `.trailer`; keep the link parked and decide again later; or forget it.
+    enum LinkDecision: Equatable, Sendable { case present(LinkAction), hold, drop }
+
+    /// The decision for a parked link, taken once the profile is settled.
+    ///
+    /// Any app on the device can call the scheme, so a trailer is run only for a title this app itself last
+    /// published as recommended, and only while trailers are switched on; otherwise the link opens the title page.
+    /// A Kids profile never gets a title page from a link unless the title is in its own Continue Watching, and then
+    /// only the page: a recommended title published for another profile must not open by switching to Kids. Until
+    /// that profile's selection has loaded the link waits. An ordinary profile never waits.
+    static func linkDecision(requested: LinkAction, isKids: Bool, selectionLoaded: Bool, isInContinueWatching: Bool,
+                             isPublishedRecommendation: Bool, trailersEnabled: Bool) -> LinkDecision {
+        if isKids {
+            guard selectionLoaded else { return .hold }
+            return isInContinueWatching ? .present(.open) : .drop
+        }
+        guard requested == .trailer, isPublishedRecommendation, trailersEnabled else { return .present(.open) }
+        return .present(.trailer)
+    }
 }

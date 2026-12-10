@@ -17,6 +17,8 @@ final class DeepLinkRouter: ObservableObject {
 
     /// The title a link asked us to open, or nil. `RootView` presents this and clears it on dismiss.
     @Published var detailTarget: DeepLinkDetailTarget?
+    /// The parked trailer link whose trailer has been claimed, so its title page shown again does not replay it.
+    private var claimedTrailer: DeepLinkDetailTarget?
 
     /// Handle an inbound URL. Ignores anything that is not one of ours, so an unrelated URL handed to
     /// `onOpenURL` is a no-op.
@@ -33,18 +35,31 @@ final class DeepLinkRouter: ObservableObject {
         switch link {
         case let .open(type, id):
             DiagnosticsLog.log("deeplink", "open detail type=\(type)")
-            detailTarget = DeepLinkDetailTarget(id: id, type: type)
+            detailTarget = DeepLinkDetailTarget(id: id, type: type, action: .open, parkedAt: Date())
         case let .trailer(type, id):
-            // A trailer link parks the same title page as an open link. A link by itself starts no playback.
+            // Parked with the action it asked for. Whether that action is honoured is decided when its title page
+            // would be presented, once the profile is settled. A link by itself starts no playback.
             DiagnosticsLog.log("deeplink", "trailer detail type=\(type)")
-            detailTarget = DeepLinkDetailTarget(id: id, type: type)
+            detailTarget = DeepLinkDetailTarget(id: id, type: type, action: .trailer, parkedAt: Date())
         }
+    }
+
+    /// True once for the parked trailer link `target`, and only while it is still the parked link. The title page
+    /// asks before it runs the trailer, so the page shown again for the same link, after the trailer or after a
+    /// profile change, does not run it again. A new press on the shelf parks a new link.
+    func claimTrailer(for target: DeepLinkDetailTarget) -> Bool {
+        guard target.action == .trailer, detailTarget == target, claimedTrailer != target else { return false }
+        claimedTrailer = target
+        return true
     }
 }
 
-/// A detail page a deep link asked for. Mirrors `CWDetailTarget` (the Continue Watching rail's
-/// long-press target); kept separate so the router owns a type that is not tied to a rail's view.
+/// A detail page a deep link asked for, the action it asked for, and when it was parked, so two presses on
+/// the same title are two links. Mirrors `CWDetailTarget` (the Continue Watching rail's long-press target);
+/// kept separate so the router owns a type that is not tied to a rail's view.
 struct DeepLinkDetailTarget: Identifiable, Hashable {
     let id: String
     let type: String
+    let action: TopShelfPlan.LinkAction
+    let parkedAt: Date
 }
