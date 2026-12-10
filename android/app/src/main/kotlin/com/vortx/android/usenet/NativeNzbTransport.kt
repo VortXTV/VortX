@@ -65,6 +65,18 @@ internal class NativeNzbTransport(
     /** The engine opened the NZB but no file matched the selection (Rust `selection_unmatched`). */
     class SelectionUnmatched : IllegalStateException("No NZB file matched the selection")
 
+    /**
+     * What an engine that advertises release outcomes says about one create: the post's hash, the verdict it
+     * has stored for that post, whether every article was missing on every provider tried, and whether the
+     * release opened. Never a URL, body or credential.
+     */
+    data class ReleaseReport(
+        val postHash: String?,
+        val remembered: UsenetReleaseMemory.Verdict?,
+        val missingOnAllProviders: Boolean,
+        val opened: Boolean,
+    )
+
     data class Selection(val fileIdx: Int? = null, val fileMustInclude: String? = null,
         val season: Int? = null, val episode: Int? = null) {
         fun appendTo(value: JSONObject): JSONObject {
@@ -94,6 +106,8 @@ internal class NativeNzbTransport(
         mirrors: List<String>, servers: List<String>, timeoutMs: Long,
         selection: Selection = Selection(),
         playbackIsCurrent: (() -> Boolean)? = null,
+        /** Hears this create's release report, only from an engine that advertises release outcomes. */
+        onRelease: ((ReleaseReport) -> Unit)? = null,
         isCurrent: () -> Boolean,
     ): NativeNzbPlayback {
         require(timeoutMs > 0) { "Invalid NZB deadline" }
@@ -115,11 +129,14 @@ internal class NativeNzbTransport(
                         throw unavailable("capabilities_${capability.first}")
                     }
                     if (advertisesDiskPreload(capability.second)) diskAllowance()?.let { postDiskAllowance(base, it) }
+                    // An older engine sends none of the release fields; reading them anyway could only mislead.
+                    val releaseSink = onRelease.takeIf { advertisesReleaseOutcomes(capability.second) }
                     checkCurrent(admission)
                     val owned = Operation(base, UUID.randomUUID().toString(), playbackIsCurrent ?: isCurrent).also { operation = it }
                     payload.put("operationId", owned.id)
                     val response = request(Request.Builder().url("$base/nzb/create")
                         .post(payload.toString().toRequestBody("application/json".toMediaType())).build(), timeoutMs)
+                    releaseSink?.let { sink -> runCatching { sink(releaseReport(response.first, response.second)) } }
                     val engineBody = runCatching { JSONObject(response.second) }.getOrNull()
                     val engineError = engineBody?.optString("error").orEmpty()
                     if (response.first == 422 && engineError == "selection_unmatched") {
@@ -257,6 +274,22 @@ internal class NativeNzbTransport(
                 uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
                 uri.rawPath !in listOf("", "/") || uri.rawAuthority != "127.0.0.1:${uri.port}") throw Unavailable()
             return "http://127.0.0.1:${uri.port}"
+        }
+
+        /** True only for the release-outcome contract this app reads (version 1). */
+        fun advertisesReleaseOutcomes(raw: String): Boolean =
+            runCatching { JSONObject(raw).optJSONObject("releaseOutcomes")?.opt("version") == 1 }.getOrDefault(false)
+
+        /** The release fields of one create answer; anything malformed reads as absent. */
+        fun releaseReport(status: Int, raw: String): ReleaseReport {
+            val body = runCatching { JSONObject(raw) }.getOrNull()
+            val remembered = UsenetReleaseMemory.Verdict.entries.firstOrNull { it.wire == body?.opt("releaseVerdict") }
+            return ReleaseReport(
+                postHash = UsenetReleaseMemory.validPostHash(body?.opt("postHash") as? String),
+                remembered = remembered,
+                missingOnAllProviders = status !in 200..299 && body?.opt("error") == "missing_on_all_providers",
+                opened = status in 200..299,
+            )
         }
 
         fun advertisesDiskPreload(raw: String): Boolean =

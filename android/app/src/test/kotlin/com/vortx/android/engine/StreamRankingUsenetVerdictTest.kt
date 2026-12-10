@@ -1,0 +1,103 @@
+package com.vortx.android.engine
+
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
+import com.vortx.android.sources.ResolvedPin
+import com.vortx.android.sources.SourcePin
+import com.vortx.android.sources.SourcePinScope
+import com.vortx.android.sources.SourcePrefsSnapshot
+import com.vortx.android.usenet.UsenetReleaseMemory
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Usenet releases this device remembers: a known-missing release sinks below every other row (never
+ * hidden) and reads "Unavailable", a release that played reads "Played fine", and with nothing remembered
+ * the ranking is unchanged. Mirrors the Apple `UsenetReleaseRankingTests`.
+ */
+class StreamRankingUsenetVerdictTest {
+    private val prefs = SourcePrefsSnapshot.DEFAULT
+    private val dead = StreamSource(id = "dead", addon = "Usenet", title = "2160p REMUX HDR Atmos",
+        nzbUrl = "https://indexer.example/api?t=get&id=dead&apikey=KEY")
+    private val fine = StreamSource(id = "fine", addon = "Usenet", title = "1080p WEB-DL",
+        nzbUrl = "https://indexer.example/api?t=get&id=fine&apikey=KEY")
+    private val other = StreamSource(id = "other", addon = "Usenet", title = "720p WEB-DL",
+        nzbUrl = "https://indexer.example/api?t=get&id=other&apikey=KEY")
+    private val torrent = StreamSource(id = "torrent", addon = "Torrents", title = "480p WEB",
+        isTorrent = true, infoHash = "abcdef0123456789")
+    private val groups = listOf(StreamGroup("Usenet", listOf(dead, fine, other)), StreamGroup("Torrents", listOf(torrent)))
+
+    private fun remembered(): UsenetReleaseMemory.Snapshot {
+        var saved: String? = null
+        val memory = UsenetReleaseMemory(object : UsenetReleaseMemory.Storage {
+            override fun read(): String? = saved
+            override fun write(value: String?) { saved = value }
+        }) { 1_800_000_000_000L }
+        memory.recordDead(dead.usenetUrls, null)
+        memory.recordPlayed(fine.usenetUrls, null)
+        return memory.snapshot()
+    }
+
+    @Test
+    fun knownMissingReleasesAreListedLastButNeverHidden() {
+        val releases = remembered()
+        val before = StreamRanking.rankedGroups(groups, prefs)
+        assertEquals("nothing remembered changes nothing", "dead", before.first().streams.first().id)
+
+        val ranked = StreamRanking.rankedGroups(groups, prefs, releases = releases)
+        val usenet = ranked.first { it.addon == "Usenet" }.streams.map { it.id }
+        assertEquals(listOf("fine", "other", "dead"), usenet)
+        assertEquals(4, ranked.sumOf { it.streams.size })
+        assertEquals("fine", StreamRanking.best(groups, prefs, releases = releases)?.id)
+        assertEquals("fine", StreamRanking.best(groups, continuity = "2160p", prefs = prefs, releases = releases)?.id)
+        val candidates = StreamRanking.rankedCandidates(groups, continuity = null, prefs = prefs, releases = releases)
+        assertEquals("torrent", candidates[candidates.size - 2].id)
+        assertEquals("dead", candidates.last().id)
+        val flat = StreamRanking.rankedFlat(groups, prefs, releases = releases)
+        assertEquals("dead", flat.last().id)
+    }
+
+    @Test
+    fun addonOrderKeepsItsOrderButStillListsMissingReleasesLast() {
+        val releases = remembered()
+        val addonOrder = prefs.copy(useAddonOrder = true)
+        val ranked = StreamRanking.rankedGroups(groups, addonOrder, releases = releases)
+        assertEquals(listOf("fine", "other", "dead"), ranked.first().streams.map { it.id })
+        assertEquals("torrent", ranked.last().streams.single().id)
+        assertEquals("fine", StreamRanking.best(groups, addonOrder, releases = releases)?.id)
+        assertEquals("dead", StreamRanking.rankedCandidates(groups, continuity = null, prefs = addonOrder,
+            releases = releases).last().id)
+    }
+
+    @Test
+    fun aPinnedReleaseStillWinsBecauseTheViewerChoseIt() {
+        val releases = remembered()
+        val pin = ResolvedPin(SourcePin(addon = "Usenet", quality = "4K", flavor = "Remux"), SourcePinScope.ENTRY)
+        assertEquals("dead", StreamRanking.best(groups, prefs, pin = pin, releases = releases)?.id)
+        assertEquals("dead", StreamRanking.rankedGroups(groups, prefs, pin = pin, releases = releases)
+            .first { it.addon == "Usenet" }.streams.first().id)
+    }
+
+    @Test
+    fun aListOfOnlyMissingReleasesStillOffersOne() {
+        val releases = remembered()
+        val onlyDead = listOf(StreamGroup("Usenet", listOf(dead)))
+        assertEquals("dead", StreamRanking.best(onlyDead, prefs, releases = releases)?.id)
+        assertEquals("dead", StreamRanking.best(onlyDead, prefs.copy(useAddonOrder = true), releases = releases)?.id)
+    }
+
+    @Test
+    fun rowsSayWhatThisDeviceRemembers() {
+        val releases = remembered()
+        assertEquals("Unavailable", StreamRanking.releaseLabel(dead, releases))
+        assertEquals("Played fine", StreamRanking.releaseLabel(fine, releases))
+        assertNull(StreamRanking.releaseLabel(other, releases))
+        assertNull(StreamRanking.releaseLabel(torrent, releases))
+        assertNull(StreamRanking.releaseLabel(dead, UsenetReleaseMemory.Snapshot.EMPTY))
+        assertTrue(StreamRanking.sourceDetail(dead, releases).first.startsWith("Unavailable · "))
+        assertTrue(StreamRanking.sourceDetail(fine, releases).first.startsWith("Played fine · "))
+        assertEquals(StreamRanking.sourceDetail(other), StreamRanking.sourceDetail(other, releases))
+    }
+}

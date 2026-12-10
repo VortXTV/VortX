@@ -54,6 +54,8 @@ fun SourceRow(
     compact: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     description: String? = null,
+    /// What this device remembers about a usenet release ("Unavailable" or "Played fine"), null for none.
+    release: String? = null,
 ) {
     val colors = VortXTheme.colors
     Row(
@@ -98,6 +100,7 @@ fun SourceRow(
                 if (isTorrent) Badge("Torrent")
                 // DET-8: the instant-from-cache badge, prominent so it reads as the decisive signal.
                 if (cached) Badge("⚡ Cached", prominent = true)
+                release?.let { Badge(it) }
             }
             val detailParts = flavorTags + listOfNotNull(size) + listOfNotNull(seeders?.let { "$it seeders" })
             if (detailParts.isNotEmpty()) {

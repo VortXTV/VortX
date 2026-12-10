@@ -7,6 +7,7 @@ import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.sources.SourcePinStore
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceType
+import com.vortx.android.usenet.UsenetReleaseMemory
 import java.util.concurrent.ConcurrentHashMap
 
 /// Ranks loaded streams so the strongest source surfaces first and the hero "Watch" button can
@@ -58,6 +59,48 @@ object StreamRanking {
     /// The active reading (installed snapshot, or the empty default). Mirrors Apple `reading`.
     fun reading(): SourcePrefsSnapshot = installedReading
 
+    // ---- Remembered usenet releases ----
+
+    /// What this device remembers about usenet releases, as the source list last captured it. Empty until a
+    /// list installs one, so a rank before that (or in a unit test) is unchanged.
+    @Volatile
+    private var installedReleases: UsenetReleaseMemory.Snapshot = UsenetReleaseMemory.Snapshot.EMPTY
+
+    fun installReleases(snapshot: UsenetReleaseMemory.Snapshot) { installedReleases = snapshot }
+
+    /// A release missing on every provider sinks below junk and every bonus, yet stays listed. A pin
+    /// (+1,000,000) still wins: the viewer chose that release.
+    const val DEAD_RELEASE_SINK = -500_000
+
+    /// What this device remembers about a usenet row, null for any other row or a release it never tried.
+    fun releaseVerdict(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): UsenetReleaseMemory.Verdict? =
+        if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls)
+
+    /// The row's plain label for what this device remembers: "Unavailable" or "Played fine".
+    fun releaseLabel(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): String? =
+        when (releaseVerdict(s, releases)) {
+            UsenetReleaseMemory.Verdict.DEAD -> "Unavailable"
+            UsenetReleaseMemory.Verdict.PLAYED -> "Played fine"
+            null -> null
+        }
+
+    private fun releaseSink(s: StreamSource, releases: UsenetReleaseMemory.Snapshot): Int =
+        if (releaseVerdict(s, releases) == UsenetReleaseMemory.Verdict.DEAD) DEAD_RELEASE_SINK else 0
+
+    /// Add-on order keeps the add-on's order but still lists known-missing releases last (stable).
+    private fun knownDeadLast(streams: List<StreamSource>, releases: UsenetReleaseMemory.Snapshot): List<StreamSource> {
+        if (releases.isEmpty) return streams
+        val (dead, live) = streams.partition { releaseVerdict(it, releases) == UsenetReleaseMemory.Verdict.DEAD }
+        return live + dead
+    }
+
+    /// The first playable row in list order that is not known to be missing, else the first playable row.
+    private fun firstPlayable(groups: List<StreamGroup>, releases: UsenetReleaseMemory.Snapshot): StreamSource? {
+        val pairs = playablePairs(groups)
+        return pairs.firstOrNull { releaseVerdict(it.stream, releases) != UsenetReleaseMemory.Verdict.DEAD }?.stream
+            ?: pairs.firstOrNull()?.stream
+    }
+
     // ---- Public ranking entry points ----
 
     /// Each group's streams sorted best-first (stable within equal scores, so add-on order is preserved
@@ -69,20 +112,24 @@ object StreamRanking {
         groups: List<StreamGroup>,
         prefs: SourcePrefsSnapshot = installedReading,
         pin: ResolvedPin? = null,
+        releases: UsenetReleaseMemory.Snapshot = installedReleases,
     ): List<StreamGroup> {
         val filtered = applyUserFilters(groups, prefs)
-        if (prefs.useAddonOrder) return filtered
+        if (prefs.useAddonOrder) {
+            return if (releases.isEmpty) filtered else filtered.map { it.copy(streams = knownDeadLast(it.streams, releases)) }
+        }
         val ranked = filtered.map { group ->
             val sorted = group.streams
                 .mapIndexed { index, s ->
-                    ScoredStream(s, score(s, prefs) + pinBonus(s, group.addon, pin), index)
+                    ScoredStream(s, score(s, prefs) + pinBonus(s, group.addon, pin) + releaseSink(s, releases), index)
                 }
                 .sortedWith(compareByDescending<ScoredStream> { it.score }.thenBy { it.index })
                 .map { it.stream }
             group.copy(streams = sorted)
         }
         return ranked.sortedByDescending { g ->
-            g.streams.firstOrNull()?.let { score(it, prefs) + pinBonus(it, g.addon, pin) } ?: Int.MIN_VALUE
+            g.streams.firstOrNull()?.let { score(it, prefs) + pinBonus(it, g.addon, pin) + releaseSink(it, releases) }
+                ?: Int.MIN_VALUE
         }
     }
 
@@ -93,14 +140,15 @@ object StreamRanking {
         groups: List<StreamGroup>,
         prefs: SourcePrefsSnapshot = installedReading,
         pin: ResolvedPin? = null,
+        releases: UsenetReleaseMemory.Snapshot = installedReleases,
     ): StreamSource? {
         val filtered = applyUserFilters(groups, prefs)
         if (prefs.useAddonOrder) {
             if (pin != null) firstPinned(filtered, pin)?.let { return it }
-            return playablePairs(filtered).firstOrNull()?.stream
+            return firstPlayable(filtered, releases)
         }
         return playablePairs(filtered)
-            .maxByOrNull { score(it.stream, prefs) + pinBonus(it.stream, it.addon, pin) }
+            .maxByOrNull { score(it.stream, prefs) + pinBonus(it.stream, it.addon, pin) + releaseSink(it.stream, releases) }
             ?.stream
     }
 
@@ -116,23 +164,25 @@ object StreamRanking {
         sticky: SeriesSourceSticky.Preference? = null,
         providerPenalty: ((String) -> Boolean)? = null,
         prefs: SourcePrefsSnapshot = installedReading,
+        releases: UsenetReleaseMemory.Snapshot = installedReleases,
     ): StreamSource? {
         val filtered = applyUserFilters(groups, prefs)
         if (prefs.useAddonOrder) {
             if (pin != null) firstPinned(filtered, pin)?.let { return it }
-            return playablePairs(filtered).firstOrNull()?.stream
+            return firstPlayable(filtered, releases)
         }
         val hasHint = !continuity.isNullOrEmpty()
         val hasBinge = !binge.isNullOrEmpty()
         val hasSticky = !sticky?.addon.isNullOrEmpty() || !sticky?.bingeGroup.isNullOrEmpty()
         if (!hasHint && !hasBinge && pin == null && !hasSticky && providerPenalty == null) {
-            return best(groups, prefs, pin)
+            return best(groups, prefs, pin, releases)
         }
         return playablePairs(filtered).maxByOrNull {
             score(it.stream, prefs) +
                 callerBonuses(it.stream, it.addon, continuity, binge, sticky) +
                 pinBonus(it.stream, it.addon, pin) +
-                healthPenalty(it.addon, providerPenalty)
+                healthPenalty(it.addon, providerPenalty) +
+                releaseSink(it.stream, releases)
         }?.stream
     }
 
@@ -148,15 +198,16 @@ object StreamRanking {
         sticky: SeriesSourceSticky.Preference? = null,
         providerPenalty: ((String) -> Boolean)? = null,
         prefs: SourcePrefsSnapshot = installedReading,
+        releases: UsenetReleaseMemory.Snapshot = installedReleases,
     ): List<StreamSource> {
         val filtered = applyUserFilters(groups, prefs)
         val pairs = playablePairs(filtered)
         val ordered: List<StreamSource> = if (prefs.useAddonOrder) {
+            val inOrder = knownDeadLast(pairs.map { it.stream }, releases)
             if (pin != null) {
-                firstPinned(filtered, pin)?.let { listOf(it) + pairs.map { p -> p.stream } }
-                    ?: pairs.map { it.stream }
+                firstPinned(filtered, pin)?.let { listOf(it) + inOrder } ?: inOrder
             } else {
-                pairs.map { it.stream }
+                inOrder
             }
         } else {
             pairs.mapIndexed { offset, pair ->
@@ -166,7 +217,8 @@ object StreamRanking {
                     score(pair.stream, prefs) +
                         callerBonuses(pair.stream, pair.addon, continuity, binge, sticky) +
                         pinBonus(pair.stream, pair.addon, pin) +
-                        healthPenalty(pair.addon, providerPenalty),
+                        healthPenalty(pair.addon, providerPenalty) +
+                        releaseSink(pair.stream, releases),
                 )
             }
                 .sortedWith(compareByDescending<Triple<Int, StreamSource, Int>> { it.third }.thenBy { it.first })
@@ -183,12 +235,15 @@ object StreamRanking {
         groups: List<StreamGroup>,
         prefs: SourcePrefsSnapshot = installedReading,
         perAddonCap: Int = PER_ADDON_CAP,
+        releases: UsenetReleaseMemory.Snapshot = installedReleases,
     ): List<StreamSource> {
         val filtered = applyUserFilters(groups, prefs)
         val perAddonCount = HashMap<String, Int>()
         val seenHandles = HashSet<String>()
         return playablePairs(filtered)
-            .mapIndexed { index, pair -> ScoredStream(pair.stream, score(pair.stream, prefs), index) }
+            .mapIndexed { index, pair ->
+                ScoredStream(pair.stream, score(pair.stream, prefs) + releaseSink(pair.stream, releases), index)
+            }
             .sortedWith(compareByDescending<ScoredStream> { it.score }.thenBy { it.index })
             .map { it.stream }
             .filter { s ->
@@ -418,8 +473,11 @@ object StreamRanking {
 
     /// Everything a switcher row should say: the resolution label plus the flavor tags, and the file size
     /// when advertised. Mirrors Apple `sourceDetail`.
-    fun sourceDetail(source: StreamSource): Pair<String, String?> {
-        val tags = listOf(qualityLabel(source)) + flavorTags(source)
+    fun sourceDetail(
+        source: StreamSource,
+        releases: UsenetReleaseMemory.Snapshot = installedReleases,
+    ): Pair<String, String?> {
+        val tags = listOfNotNull(releaseLabel(source, releases), qualityLabel(source)) + flavorTags(source)
         return tags.joinToString(" · ") to sizeText(source)
     }
 

@@ -19,6 +19,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -30,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderServer
 import com.vortx.android.usenet.UsenetProviderStore
+import com.vortx.android.usenet.UsenetReleaseMemory
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 
@@ -171,6 +173,25 @@ internal fun UsenetServersSettingsScreen(
                 Button(onClick = ::saveEditor, enabled = renderedOwner != null) { Text(if (editingId == null) "Add server" else "Save changes") }
                 if (editingId != null) TextButton(onClick = { if (isRenderedCurrent()) clearEditor() }) { Text("Cancel") }
             }
+            UsenetReleaseMemory.installed()?.let { memory ->
+                RememberedReleasesSection(memory) { message = "Remembered releases forgotten." }
+            }
         }
+    }
+}
+
+/** What this device remembers about usenet releases, and the one way to forget it. */
+@Composable
+private fun RememberedReleasesSection(memory: UsenetReleaseMemory, onForgotten: () -> Unit) {
+    val revision by memory.changesFlow.collectAsState()
+    val remembered = remember(revision) { memory.recordCount }
+    Text("Remembered releases")
+    Text(
+        "This device remembers releases that were missing on all your providers for 30 days, and releases " +
+            "that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are " +
+            "marked Played fine. Adding or changing a server clears the missing ones.",
+    )
+    TextButton(enabled = remembered > 0, onClick = { memory.forgetAll(); onForgotten() }) {
+        Text("Forget remembered releases")
     }
 }

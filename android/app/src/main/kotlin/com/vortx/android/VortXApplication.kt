@@ -37,6 +37,7 @@ import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.debrid.DebridAccountOwnerState
 import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.diagnostics.CrashReporter
 import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.engine.AndroidNativePlaybackResolver
@@ -346,6 +347,13 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         wireMoatGroundwork()
         runCatching { MediaServerRepository.init(this) }
             .onFailure { Log.w(TAG, "Media-server store init failed; the feature stays dormant", it) }
+        // The device's usenet release memory loads off the main thread; ranking is unchanged until it is ready.
+        applicationScope.launch {
+            runCatching {
+                val preferences = getSharedPreferences(UsenetReleaseMemory.PREFERENCES_FILE, Context.MODE_PRIVATE)
+                UsenetReleaseMemory.install(UsenetReleaseMemory(UsenetReleaseMemory.PreferencesStorage(preferences)))
+            }.onFailure { Log.w(TAG, "Usenet release memory unavailable; sources rank as before") }
+        }
         startIPTVCleanupReplay()
         initDownloads()
         wireAccountSync()

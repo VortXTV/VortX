@@ -2598,6 +2598,7 @@ private fun StreamRowWithPinMenu(
             cached = cached,
             seeders = seeders,
             compact = compact,
+            release = StreamRanking.releaseLabel(source),
             onClick = { onPlay(source) },
             onLongClick = onOpenMenu,
         )

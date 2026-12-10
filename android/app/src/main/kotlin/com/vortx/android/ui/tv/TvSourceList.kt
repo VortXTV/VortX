@@ -678,6 +678,8 @@ private fun TvSourceDepthRow(
     // Drop the plain "Cached" flavour tag when the prominent Instant badge shows, so a cached row reads as one
     // badge, not two (the same de-dup the phone row does).
     val flavorTags = StreamRanking.flavorTags(source).filter { !(it == "Cached" && cached) }
+    // What this device remembers about a usenet release: "Unavailable" (listed last) or "Played fine".
+    val release = StreamRanking.releaseLabel(source)
     Box {
         Surface(
             onClick = { onPlay(source) },
@@ -722,11 +724,14 @@ private fun TvSourceDepthRow(
                 // Ranker-derived badges: the prominent Cached "Instant" mark, a Pinned mark, then a few flavour
                 // tags (Dolby Vision, HDR, Atmos, Remux, …), all display-only over the existing helpers. A plain
                 // row (capped) so the couch pane never has to scroll a badge strip inside a focused row.
-                if (cached || pinned || flavorTags.isNotEmpty()) {
+                if (release != null || cached || pinned || flavorTags.isNotEmpty()) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                         modifier = Modifier.padding(top = 6.dp),
                     ) {
+                        if (release != null) {
+                            TvSourceBadge(text = release, tint = colors.surface3, onTint = colors.textPrimary)
+                        }
                         if (cached) {
                             TvSourceBadge(text = "Instant", tint = colors.accentBright, onTint = colors.onAccent)
                         }

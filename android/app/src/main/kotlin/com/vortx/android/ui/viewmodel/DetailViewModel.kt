@@ -46,6 +46,7 @@ import com.vortx.android.player.PlayerSourceSwitchResolution
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexServeSource
 import com.vortx.android.trailer.TrailerCoordinator
+import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.randompick.RandomEpisodeAccess
@@ -2522,6 +2523,18 @@ class DetailViewModel(
 
     fun recordLastStreamProgress(positionMs: Long, force: Boolean = false) {
         lastStreamStore.saveProgress(id, positionMs, force)
+        rememberUsenetReleasePlayed()
+    }
+
+    /** The usenet source whose first progress this device already remembered as playing fine. */
+    @Volatile private var releasePlayedSource: StreamSource? = null
+
+    /** A usenet release reported progress, so it plays: remember it once per playing source. */
+    private fun rememberUsenetReleasePlayed() {
+        val source = lastPlayedSource?.takeIf { it.isUsenet } ?: return
+        if (releasePlayedSource === source) return
+        releasePlayedSource = source
+        UsenetReleaseMemory.installed()?.recordPlayed(source.usenetUrls, null)
     }
 
     fun clearPlayback() {

@@ -9,6 +9,7 @@ import com.vortx.android.sources.ProviderHealth
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.torbox.TorBoxSearchSource
+import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.communityjs.CommunityJsProviderSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -123,7 +124,11 @@ class SourceListModel(
             val settlementChanges = contributorChanges
                 .combine(torbox.settlement) { _, _ -> Unit }
                 .combine(singularity.settlement) { _, _ -> Unit }
-            val allChanges = communityJs?.let { js -> settlementChanges.combine(js.settled) { _, _ -> Unit } } ?: settlementChanges
+            val contributorsSettled = communityJs?.let { js -> settlementChanges.combine(js.settled) { _, _ -> Unit } } ?: settlementChanges
+            // A release this device just learned is missing or playing re-ranks the open list.
+            val allChanges = UsenetReleaseMemory.installed()?.let { memory ->
+                contributorsSettled.combine(memory.changesFlow) { _, _ -> Unit }
+            } ?: contributorsSettled
             allChanges
                 .conflate()
                 .collect {
@@ -208,6 +213,7 @@ class SourceListModel(
                 readStreams = { source.groups.value },
             )
         } ?: ContributorSnapshot(emptyList<StreamGroup>(), 0)
+        val releases = UsenetReleaseMemory.installed()?.snapshot() ?: UsenetReleaseMemory.Snapshot.EMPTY
 
         val signature = Signature(
             rawHash = raw.hashCode(),
@@ -216,13 +222,14 @@ class SourceListModel(
             singularityEpoch = singularitySnapshot.epoch,
             communityJsEpoch = jsSnapshot.epoch,
             inputsHash = inputsHash(ctx),
+            releasesRevision = releases.revision,
         )
         if (signature == publishedSignature) return // published output already correct: skip the assembly
         publishedSignature = signature
 
         // The repository has already attached any authorized pool rows to raw. A second frontend snapshot
         // carries no repository binding authority and must never be merged into the live list.
-        val assembled = assemble(raw, torboxSnapshot.streams, emptyList(), jsSnapshot.streams, media, ctx).copy(
+        val assembled = assemble(raw, torboxSnapshot.streams, emptyList(), jsSnapshot.streams, media, ctx, releases).copy(
             torboxEpoch = torboxSnapshot.epoch,
             singularityEpoch = singularitySnapshot.epoch,
             communityJsEpoch = jsSnapshot.epoch,
@@ -262,6 +269,7 @@ class SourceListModel(
         val singularityEpoch: Int,
         val communityJsEpoch: Int,
         val inputsHash: Int,
+        val releasesRevision: Long,
     )
 
     internal data class ContributorSnapshot<T>(
@@ -303,6 +311,7 @@ class SourceListModel(
             communityJsGroups: List<StreamGroup>,
             mediaServerGroups: List<StreamGroup>,
             ctx: Context,
+            releases: UsenetReleaseMemory.Snapshot = UsenetReleaseMemory.Snapshot.EMPTY,
         ): SourceListState {
             // Repository-authorized pool groups already travel in raw and remain visible. Contribution
             // eligibility is a separate boundary below, so displaying raw cannot recapture pooled rows.
@@ -327,7 +336,8 @@ class SourceListModel(
             // the explicit-prefs rankedGroups()/best() all rank against the SAME frozen copy, never a live
             // store, mirroring Apple's task-local prefs binding.
             StreamRanking.installReading(ctx.prefs)
-            val ranked = StreamRanking.rankedGroups(assembled, prefs = ctx.prefs, pin = ctx.pin)
+            StreamRanking.installReleases(releases)
+            val ranked = StreamRanking.rankedGroups(assembled, prefs = ctx.prefs, pin = ctx.pin, releases = releases)
             val best = StreamRanking.best(
                 ranked,
                 continuity = ctx.continuity,
@@ -336,6 +346,7 @@ class SourceListModel(
                 sticky = ctx.sticky,
                 providerPenalty = { addon -> addon.trim().lowercase() in ctx.unhealthyAddons },
                 prefs = ctx.prefs,
+                releases = releases,
             )
             val tiers = StreamRanking.tiers(ranked)
             val resolutionOptions = StreamRanking.resolutionOptions(ranked)
