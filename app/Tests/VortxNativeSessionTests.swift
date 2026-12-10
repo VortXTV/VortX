@@ -333,6 +333,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     private let gates: [String: DispatchSemaphore]
     private let holdFirstOnly: Bool
     private let timeouts: Set<String>
+    private let serverErrors: Set<String>
     private var requests: [String] = []
     private var budgets: [(resource: VortxResourceRequest.Resource, milliseconds: UInt64)] = []
     private var bodyLimits: [UInt64] = []
@@ -340,10 +341,11 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     private var active = 0
     private var peak = 0
     private var metaActive = 0, metaPeak = 0, streamActive = 0, streamPeak = 0
-    init(held: [String], holdFirstOnly: Bool = false, timeouts: Set<String> = []) {
+    init(held: [String], holdFirstOnly: Bool = false, timeouts: Set<String> = [], serverErrors: Set<String> = []) {
         gates = Dictionary(uniqueKeysWithValues: held.map { ($0, DispatchSemaphore(value: 0)) })
         self.holdFirstOnly = holdFirstOnly
         self.timeouts = timeouts
+        self.serverErrors = serverErrors
     }
     func budget(of key: String) -> UInt64? {
         lock.withLock { requests.firstIndex(of: key).map { budgets[$0].milliseconds } }
@@ -389,7 +391,9 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             content = .object(["streams": .array([.string("malformed")])])
         } else { content = .object(["streams": .array([.object(["url": .string("https://fixture.invalid/video.mp4?attempt=\(attempt)")])])]) }
         let groups: [VortxJSON] = request.resource == .stream && addonID == "source8" ? [] : timeouts.contains(key) ? [
-            .object(["addonId": .string(addonID), "status": .string("timeout"), "error": .object(["code": .string("timeout")])])] : [
+            .object(["addonId": .string(addonID), "status": .string("timeout"), "error": .object(["code": .string("timeout")])])] :
+            serverErrors.contains(key) ? [.object(["addonId": .string(addonID), "status": .string("error"),
+                "error": .object(["code": .string("http"), "status": .integer(522)])])] : [
             .object(["addonId": .string(addonID), "status": .string("ready"), "content": content])]
         return String(decoding: try JSONEncoder().encode(VortxJSON.object(["kind": .string("resource_result"),
             "requestId": input["requestId"]!, "generation": input["generation"]!, "request": input["request"]!,
@@ -669,33 +673,60 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         }
         check(false, line: line)
     }
-    /// Slow first open: a stream window of eight under a ten-leg cap, and a provider that recently timed out
-    /// or answered 5xx/522 waits behind healthy peers with a short budget, while rows keep install order.
+    /// Slow first open: a stream window of eight under a ten-leg cap. A provider that recently answered 5xx/522
+    /// waits behind healthy peers with a short budget; one that only timed out waits behind them with its full
+    /// budget (slow add-ons routinely answer in 25 to 35 s). Rows keep install order.
     static func providerLegSchedulingTests() async throws {
         check(VortxProviderLegPolicy.metaWindow == 2 && VortxProviderLegPolicy.streamWindow == 8)
         check(VortxProviderLegPolicy.metaWindow + VortxProviderLegPolicy.streamWindow <= VortxProviderLegPolicy.maximumConcurrentLegs)
         check(VortxProviderLegPolicy.streamOrder(count: 5, degraded: [1, 3]) == [0, 2, 4, 1, 3])
         check(VortxProviderLegPolicy.streamOrder(count: 3, degraded: []) == [0, 1, 2])
-        check(VortxProviderLegPolicy.budgetMs(.stream, degraded: false) == 40_000)
-        check(VortxProviderLegPolicy.budgetMs(.stream, degraded: true) == 8_000)
-        check(VortxProviderLegPolicy.budgetMs(.meta, degraded: true) == 20_000)
+        check(VortxProviderLegPolicy.budgetMs(.stream, health: .healthy) == 40_000)
+        check(VortxProviderLegPolicy.budgetMs(.stream, health: .slow) == 40_000, "a timeout alone never shortens the budget")
+        check(VortxProviderLegPolicy.budgetMs(.stream, health: .failing) == 8_000)
+        check(VortxProviderLegPolicy.budgetMs(.meta, health: .failing) == 20_000)
+        let full = VortxProviderLegPolicy.budgetMs(.stream, health: .healthy)
+        let memoryWindow = VortxProviderLegPolicy.degradedMemory
         var memory = VortxProviderHealthMemory()
         let now = Date(timeIntervalSince1970: 1_000)
-        memory.record(.failed(addonId: "a", failure: .init(code: "timeout")), now: now)
-        memory.record(.failed(addonId: "b", failure: .init(code: "http", status: 522)), now: now)
-        memory.record(.failed(addonId: "c", failure: .init(code: "http", status: 404)), now: now)
-        memory.record(.failed(addonId: "d", failure: .init(code: "cancelled")), now: now)
+        memory.record(.failed(addonId: "a", failure: .init(code: "timeout")), budgetMs: full, now: now)
+        memory.record(.failed(addonId: "b", failure: .init(code: "http", status: 522)), budgetMs: full, now: now)
+        memory.record(.failed(addonId: "c", failure: .init(code: "http", status: 404)), budgetMs: full, now: now)
+        memory.record(.failed(addonId: "d", failure: .init(code: "cancelled")), budgetMs: full, now: now)
+        check(memory.health("a", now: now) == .slow && memory.health("b", now: now) == .failing)
         check(memory.isDegraded("a", now: now) && memory.isDegraded("b", now: now))
         check(!memory.isDegraded("c", now: now) && !memory.isDegraded("d", now: now))
-        check(!memory.isDegraded("a", now: now.addingTimeInterval(VortxProviderLegPolicy.degradedMemory + 1)))
-        memory.record(.init(addonId: "b", status: .ready, content: .object(["streams": .array([])]), error: nil), now: now)
+        check(!memory.isDegraded("a", now: now.addingTimeInterval(memoryWindow + 1)))
+        // A failing provider that keeps timing out under its short budget never extends its own window: the
+        // short budget, not the provider, ended those legs. It gets the full budget back once the window since
+        // its original 5xx has passed, so a slow but healthy add-on cannot be starved for the whole session.
+        var starved = memory
+        var at = now.addingTimeInterval(30)
+        while at.timeIntervalSince(now) <= memoryWindow {
+            let budget = VortxProviderLegPolicy.budgetMs(.stream, health: starved.health("b", now: at))
+            check(budget == 8_000, "a failing provider runs on the short budget inside its window")
+            starved.record(.failed(addonId: "b", failure: .init(code: "timeout")), budgetMs: budget, now: at)
+            at = at.addingTimeInterval(60)
+        }
+        let recovered = now.addingTimeInterval(memoryWindow + 1)
+        check(starved.health("b", now: recovered) == .healthy, "short-budget timeouts never extend the window")
+        check(VortxProviderLegPolicy.budgetMs(.stream, health: starved.health("b", now: recovered)) == full)
+        // A 5xx answered inside the short budget is a fresh failure and does extend it.
+        var refreshed = memory
+        refreshed.record(.failed(addonId: "b", failure: .init(code: "http", status: 503)), budgetMs: 8_000,
+            now: now.addingTimeInterval(300))
+        check(refreshed.health("b", now: recovered) == .failing)
+        memory.record(.init(addonId: "b", status: .ready, content: .object(["streams": .array([])]), error: nil),
+            budgetMs: 8_000, now: now)
         check(!memory.isDegraded("b", now: now))
 
         let registry = (0..<12).map { VortxResourceAddon(id: "source\($0)", transportUrl: "https://source\($0).fixture/manifest.json",
             manifest: .object(["resources": .array([.string("meta"), .string("stream")])])) }
         let healthyFirst = [0, 2, 3, 4, 5, 6, 7, 8]
         let held = healthyFirst.map { "second:1:1/stream/source\($0)" }
-        let transport = DetailFanoutTransport(held: held, timeouts: ["first:1:1/stream/source1"])
+        let transport = DetailFanoutTransport(held: held,
+            timeouts: ["first:1:1/stream/source1", "second:1:1/stream/source9"],
+            serverErrors: ["first:1:1/stream/source9"])
         let session = try VortxNativeSession(scope: .init(account: "leg-scheduling", ownerProfileID: "owner"), ownerName: "Owner",
             abi: SessionABI(), store: SessionStore(), transport: transport, allowNewAccount: true)
         func load(_ id: String) async throws -> VortxJSON {
@@ -704,8 +735,9 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         }
         let first = try await load("first")
         check(first["streams"]?.array?[1]["content"]?["type"] == .string("Err"))
+        check(first["streams"]?.array?[9]["content"]?["type"] == .string("Err"))
         check(transport.maximumStreamActive <= 8 && transport.maximumActive <= 10)
-        // source1 timed out, so the next title queries it after every healthy peer, with a short budget.
+        // source1 timed out and source9 answered 522, so the next title queries both after every healthy peer.
         let second = Task { try await load("second") }
         try await eventually { transport.started.filter { $0.hasPrefix("second:1:1/stream/") }.count == 8 }
         let wave = transport.started.filter { $0.hasPrefix("second:1:1/stream/") }
@@ -716,16 +748,21 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(transport.budget(of: "second:1:1/stream/source0") == 40_000)
         for key in held { transport.release(key) }
         let rows = try await second.value["streams"]?.array ?? []
-        check(transport.budget(of: "second:1:1/stream/source1") == 8_000)
         let order = transport.started.filter { $0.hasPrefix("second:1:1/stream/") }
-        check(order.last == "second:1:1/stream/source1", "a degraded provider is admitted last")
+        check(Array(order.suffix(2)) == ["second:1:1/stream/source1", "second:1:1/stream/source9"],
+              "degraded providers are admitted last, in install order")
+        check(transport.budget(of: "second:1:1/stream/source1") == 40_000, "a provider that only timed out keeps its full budget")
+        check(transport.budget(of: "second:1:1/stream/source9") == 8_000, "a provider that answered 522 gets the short budget")
         check(rows.count == 12 && rows.enumerated().allSatisfy { $0.element["request"]?["base"] == .string(registry[$0.offset].transportUrl) })
-        check(rows[1]["content"]?["type"] == .string("Ready"), "a degraded provider still merges its late rows")
-        // Its success clears the memory: the third title gives it the full budget in install order.
+        check(rows[1]["content"]?["type"] == .string("Ready"), "a deprioritized provider still merges its late rows")
+        // source1 succeeded, so the third title schedules it in install order. source9 timed out on its short
+        // budget, which recorded nothing: it stays failing from its original 522 and is not marked slow anew.
         _ = try await load("third")
         check(transport.budget(of: "third:1:1/stream/source1") == 40_000)
+        check(transport.budget(of: "third:1:1/stream/source9") == 8_000)
+        check(transport.started.filter { $0.hasPrefix("third:1:1/stream/") }.last == "third:1:1/stream/source9")
         await session.close()
-        print("Native provider leg scheduling: stream window 8 under a 10-leg cap, timed-out provider admitted last with a short budget, install order kept, success clears it")
+        print("Native provider leg scheduling: stream window 8 under a 10-leg cap, degraded providers admitted last, 522 on a short budget, timeouts on the full budget, short-budget timeouts never extend the window, install order kept")
     }
     static func detailFanoutTests() async throws {
         let registry = (0..<22).map { VortxResourceAddon(id: "source\($0)", transportUrl: "https://source\($0).fixture/manifest.json",

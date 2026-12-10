@@ -1388,7 +1388,8 @@ enum VortxLegacyDeltaSummary {
 
 /// Detail-page provider leg admission. Two metadata and eight stream legs run at once, so one detail load
 /// never holds more than ten native provider connections. A provider that recently timed out or answered
-/// 5xx (including 522) is admitted after every healthy peer with a short budget; rows keep install order.
+/// 5xx (including 522) is admitted after every healthy peer; rows keep install order. Only a 5xx shortens
+/// the budget: slow but healthy add-ons routinely answer in 25 to 35 s, so a timeout alone keeps 40 s.
 enum VortxProviderLegPolicy {
     static let metaWindow = 2
     static let streamWindow = 8
@@ -1397,8 +1398,9 @@ enum VortxProviderLegPolicy {
     /// How long a degraded result is remembered for this session; a ready result clears it at once.
     static let degradedMemory: TimeInterval = 600
 
-    static func budgetMs(_ resource: VortxResourceRequest.Resource, degraded: Bool) -> UInt64 {
-        resource == .stream ? (degraded ? degradedStreamBudgetMs : 40_000) : 20_000
+    static func budgetMs(_ resource: VortxResourceRequest.Resource, health: VortxProviderHealthMemory.Health) -> UInt64 {
+        guard resource == .stream else { return 20_000 }
+        return health == .failing ? degradedStreamBudgetMs : 40_000
     }
 
     /// Healthy providers in install order, then recently degraded providers in install order.
@@ -1409,20 +1411,30 @@ enum VortxProviderLegPolicy {
 
 /// Session-scoped memory of providers whose last stream answer was a timeout or a 5xx.
 struct VortxProviderHealthMemory: Sendable {
-    private var degradedAt: [String: Date] = [:]
+    enum Health: Sendable { case healthy, slow, failing }
+    private var degraded: [String: (health: Health, since: Date)] = [:]
 
-    mutating func record(_ group: VortxResourceGroup, now: Date) {
+    /// `budgetMs` is the budget the leg actually ran with. A timeout under the short budget records nothing:
+    /// the short budget, not the provider, ended that leg, and refreshing the window from it would keep a slow
+    /// add-on on the short budget for the whole session. The window ends `degradedMemory` after the last
+    /// failure seen on a budget that could have succeeded.
+    mutating func record(_ group: VortxResourceGroup, budgetMs: UInt64, now: Date) {
         if group.status == .ready {
-            degradedAt.removeValue(forKey: group.addonId)
-        } else if group.status == .timeout || (group.error?.code == "http" && (group.error?.status ?? 0) >= 500) {
-            degradedAt[group.addonId] = now
+            degraded.removeValue(forKey: group.addonId)
+        } else if group.error?.code == "http", (group.error?.status ?? 0) >= 500 {
+            degraded[group.addonId] = (.failing, now)
+        } else if group.status == .timeout, budgetMs > VortxProviderLegPolicy.degradedStreamBudgetMs {
+            degraded[group.addonId] = (.slow, now)
         }
     }
 
-    func isDegraded(_ addonID: String, now: Date) -> Bool {
-        guard let since = degradedAt[addonID] else { return false }
-        return now.timeIntervalSince(since) <= VortxProviderLegPolicy.degradedMemory
+    func health(_ addonID: String, now: Date) -> Health {
+        guard let entry = degraded[addonID],
+              now.timeIntervalSince(entry.since) <= VortxProviderLegPolicy.degradedMemory else { return .healthy }
+        return entry.health
     }
+
+    func isDegraded(_ addonID: String, now: Date) -> Bool { health(addonID, now: now) != .healthy }
 }
 
 actor VortxNativeSession {
@@ -3454,12 +3466,13 @@ actor VortxNativeSession {
         }
         _ = try publish(logStreams: true)
         let scheduledAt = Date()
-        let degraded = Set(addons.indices.filter { providerHealth.isDegraded(addons[$0].id, now: scheduledAt) })
+        let health = addons.map { providerHealth.health($0.id, now: scheduledAt) }
+        let degraded = Set(addons.indices.filter { health[$0] != .healthy })
         let streamOrder = stream == nil ? [] : VortxProviderLegPolicy.streamOrder(count: addons.count, degraded: degraded)
         return try await withThrowingTaskGroup(of: (Int, Result<VortxResourceSnapshot, VortxResourceGroup.Failure>).self) { group in
             func schedule(_ offset: Int) {
                 let job = jobs[offset], bridge = workers[offset], addon = addons[job.0]
-                let budget = VortxProviderLegPolicy.budgetMs(job.1.resource, degraded: degraded.contains(job.0))
+                let budget = VortxProviderLegPolicy.budgetMs(job.1.resource, health: health[job.0])
                 group.addTask {
                     do { return (offset, .success(try await bridge.load(ownerID: profile, request: job.1, addons: [addon],
                         budgetMs: budget,
@@ -3507,7 +3520,8 @@ actor VortxNativeSession {
                 }
                 if job.1.resource == .meta { metas[job.0] = value } else {
                     streams[job.0] = value
-                    providerHealth.record(value, now: Date())
+                    providerHealth.record(value, budgetMs: VortxProviderLegPolicy.budgetMs(.stream, health: health[job.0]),
+                        now: Date())
                 }
                 completed += 1
                 _ = try publish(logStreams: job.1.resource == .stream)
