@@ -905,7 +905,10 @@ struct iOSDetailView: View {
                                 // source-heavy content to a readable column and center it (long lines hurt
                                 // readability). iPhone (and any narrow width) stays full-width as before.
                                 if isEpisodic {
-                                    episodeList(viewportWidth: geo.size.width, pageProxy: proxy)
+                                    PlaybackCoveredFreeze(isSuspended: episodeSectionSuspended) {
+                                        episodeList(viewportWidth: geo.size.width, pageProxy: proxy)
+                                    }
+                                    .equatable()
                                 } else {
                                     sourceSection.id(Self.sourcesAnchor)
                                         .frame(maxWidth: geo.size.width > Theme.Space.wideLayoutMinWidth ? Theme.Space.contentColumn : .infinity)
@@ -1554,7 +1557,10 @@ struct iOSDetailView: View {
                     heroBelow(width: geo.size.width) { withAnimation { proxy.scrollTo(Self.sourcesAnchor, anchor: .top) } }
                     // #9: cap the source-heavy content to a readable column and center it on a wide window.
                     if isEpisodic {
-                        episodeList(viewportWidth: geo.size.width, pageProxy: proxy)
+                        PlaybackCoveredFreeze(isSuspended: episodeSectionSuspended) {
+                            episodeList(viewportWidth: geo.size.width, pageProxy: proxy)
+                        }
+                        .equatable()
                     } else {
                         sourceSection.id(Self.sourcesAnchor)
                             .frame(maxWidth: geo.size.width > Theme.Space.wideLayoutMinWidth ? Theme.Space.contentColumn : .infinity)
@@ -1947,6 +1953,11 @@ struct iOSDetailView: View {
     /// Re-logged when the title or its trailer resolution changes, never per render.
     private var detailTrailerGateKey: String {
         "\(id)|\(detailNativeTrailerURL != nil)|\(detailTrailerYouTubeID != nil)|\(detailTrailerClipURL != nil)|\(detailTrailerBlockReason ?? "allowed")"
+    }
+    /// A player (from this page or anywhere else) or this page's trailer cover hides the page: hold the episode
+    /// section still behind it instead of re-rendering every card on each engine bump (`PlaybackCoveredFreeze`).
+    private var episodeSectionSuspended: Bool {
+        playbackGate.playerActive || presentation != nil
     }
     private var detailTrailerBlockReason: String? {
         if playbackGate.playerActive || presentation != nil { return "playback_active" }
@@ -4335,6 +4346,9 @@ struct iOSDetailView: View {
                 preferred: episodeListTarget(videos)?.id)
             let cardWidth = CinemaRailLayout.episodeWidth(viewport: viewportWidth,
                                                          inset: Theme.Space.md, spacing: Theme.Space.md)
+            // Once per render, never per card (see EpisodeCardRenderFacts).
+            let cardFacts = EpisodeCardRenderFacts(upNextEpisodeID: { upNextEpisodeID },
+                                                   seriesOrder: { sortedEpisodes(videos) })
             let pageSize = CinemaRailLayout.visibleEpisodes(viewport: viewportWidth, cardWidth: cardWidth,
                                                             inset: Theme.Space.md, spacing: Theme.Space.md)
             VStack(alignment: .leading, spacing: Theme.Space.md) {
@@ -4405,7 +4419,7 @@ struct iOSDetailView: View {
 
                 // Mac / iPad: the whole season as a grid of the same cards, read top to bottom with the page.
                 if wideDetailLayout {
-                    episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth)
+                    episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth, facts: cardFacts)
                         // The grid's counterpart of the rail's opening scroll: the page opens on the episode the
                         // viewer is on (Naruto opened on episode 1 on Mac). Same one-shot claim per season, so a
                         // late history update never moves the page again; episode 1 keeps the hero in view.
@@ -4438,7 +4452,7 @@ struct iOSDetailView: View {
                                 LazyHStack(alignment: .top, spacing: Theme.Space.md) {
                                     ForEach(visibleEpisodes, id: \.id) { v in
                                         episodeRow(v, isWatched: watched.contains(v.id), progress: episodeProgress(v),
-                                                   cardWidth: cardWidth)
+                                                   cardWidth: cardWidth, facts: cardFacts)
                                             .overlay(alignment: .bottomTrailing) {
                                                 episodeActionsOverlay(v, isWatched: watched.contains(v.id))
                                             }
@@ -4564,7 +4578,8 @@ struct iOSDetailView: View {
 
     /// Mac / iPad: the season's episodes as a grid of the same cinematic cards the phone rail scrolls through,
     /// so a whole season reads at a glance and the page's own vertical scroll replaces horizontal paging.
-    private func episodeGrid(_ episodes: [CoreVideo], watched: Set<String>, viewportWidth: CGFloat) -> some View {
+    private func episodeGrid(_ episodes: [CoreVideo], watched: Set<String>, viewportWidth: CGFloat,
+                             facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         let grid = CinemaRailLayout.episodeGrid(viewport: viewportWidth, inset: Theme.Space.md,
                                                 spacing: Theme.Space.md)
         let columns = Array(repeating: GridItem(.fixed(grid.cardWidth), spacing: Theme.Space.md, alignment: .top),
@@ -4572,7 +4587,7 @@ struct iOSDetailView: View {
         return LazyVGrid(columns: columns, alignment: .leading, spacing: Theme.Space.lg) {
             ForEach(episodes, id: \.id) { v in
                 episodeRow(v, isWatched: watched.contains(v.id), progress: episodeProgress(v),
-                           cardWidth: grid.cardWidth)
+                           cardWidth: grid.cardWidth, facts: facts)
                     .overlay(alignment: .bottomTrailing) {
                         episodeActionsOverlay(v, isWatched: watched.contains(v.id))
                     }
@@ -4720,7 +4735,7 @@ struct iOSDetailView: View {
     }
 
     @ViewBuilder private func episodeRow(_ v: CoreVideo, isWatched: Bool, progress: Double,
-                                         cardWidth: CGFloat) -> some View {
+                                         cardWidth: CGFloat, facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         #if !os(tvOS)
         // #119 multi-select mode: rows toggle membership instead of pushing the source page. An
         // already-downloaded episode is still selectable; the coordinator skips it and the summary says so.
@@ -4730,7 +4745,7 @@ struct iOSDetailView: View {
                 if isSelected { selectedEpisodeIds.remove(v.id) } else { selectedEpisodeIds.insert(v.id) }
             } label: {
                 ZStack(alignment: .topTrailing) {
-                    episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+                    episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .font(.title3)
                         .foregroundStyle(isSelected ? Theme.Palette.accent : Theme.Palette.textTertiary)
@@ -4745,26 +4760,27 @@ struct iOSDetailView: View {
             // never jump straight into a spoilery source list / backdrop. Once revealed it re-renders as the
             // normal navigation row, so a second tap opens the episode as usual.
             Button { revealedEpisodeIds.insert(v.id) } label: {
-                episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+                episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
             }
             .vortxCardButton(radius: Theme.Radius.card)
             .accessibilityValue("Spoiler hidden")
             .accessibilityHint("Reveals this episode's artwork and description")
         } else {
-            episodeRowNavigation(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+            episodeRowNavigation(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
         }
         #else
-        episodeRowNavigation(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+        episodeRowNavigation(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
         #endif
     }
 
     /// The normal (non-selecting) episode row: a NavigationLink pushing the episode's source page.
     @ViewBuilder private func episodeRowNavigation(_ v: CoreVideo, isWatched: Bool, progress: Double,
-                                                   cardWidth: CGFloat) -> some View {
+                                                   cardWidth: CGFloat,
+                                                   facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         if let m = meta {
             NavigationLink {
                 iOSEpisodeStreams(meta: m, video: v, season: v.season ?? season,
-                                  seasonEpisodes: sortedEpisodes(m.videos ?? []),
+                                  seasonEpisodes: facts.seriesOrder,
                                   initialStartAtSeconds: v.id == validInitialVideoID
                                       ? validInitialResumeSeconds
                                       : nil,
@@ -4774,7 +4790,7 @@ struct iOSDetailView: View {
                                   playbackQueueToken: playbackQueueToken?.routingToken(
                                     contentID: m.id, videoID: v.id, type: "series"))
             } label: {
-                episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+                episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
             }
             .vortxCardButton(radius: Theme.Radius.card)
             .disabled(initialTraktNextEpisodeOffer.map {
@@ -4785,7 +4801,7 @@ struct iOSDetailView: View {
                 episodeActions(v, isWatched: isWatched)
             }
         } else {
-            episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+            episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
         }
     }
 
@@ -4836,7 +4852,7 @@ struct iOSDetailView: View {
     }
 
     private func episodeRowLabel(_ v: CoreVideo, isWatched: Bool, progress: Double,
-                                 cardWidth: CGFloat) -> some View {
+                                 cardWidth: CGFloat, facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         let hidden = spoilerVeiled(v, isWatched: isWatched)
         let model = GlassEpisodeCard.Model(
             number: v.episodeNumber,
@@ -4846,7 +4862,7 @@ struct iOSDetailView: View {
             runtime: [episodeRuntimeLabel(v), episodeQualityLabel(v)].compactMap { $0 }.joined(separator: " · "),
             aired: EpisodeAirDate.short(v.released),
             isWatched: isWatched,
-            isUpNext: v.id == upNextEpisodeID,
+            isUpNext: facts.isUpNext(v.id),
             progress: progress,
             remaining: episodeRemainingLabel(v, progress: progress),
             scores: episodeRatings.season == (v.season ?? season) ? episodeRatings.byEpisode[v.episodeNumber]?.ratings : nil,
@@ -4871,6 +4887,7 @@ struct iOSDetailView: View {
     }
 
     /// The episode the page's Play target points at (resume or next unwatched): the card's Up next chip.
+    /// Read once per episode-list render through `EpisodeCardRenderFacts`, never per card.
     private var upNextEpisodeID: String? {
         guard let videos = meta?.videos, !videos.isEmpty else { return nil }
         return seriesPrimaryEpisode(videos)?.video.id
