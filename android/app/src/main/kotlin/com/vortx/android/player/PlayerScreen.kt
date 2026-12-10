@@ -503,10 +503,6 @@ fun PlayerScreen(
     // on TV any D-pad press while hidden re-reveals (consumed, so a blind press never fires an invisible
     // control). The error overlay and the selection sheets are NOT gated (see PlayerChrome).
     var controlsVisible by remember(playbackSessionKey) { mutableStateOf(true) }
-    // Dismiss the HUD on the first Back press; a subsequent Back press while hidden exits the player.
-    BackHandler(enabled = controlsVisible && !controlsLocked && !playerExitRequested) {
-        controlsVisible = false
-    }
     // Monotonic interaction counter: bumping it restarts the auto-hide countdown without toggling
     // visibility (the timer effect keys on it).
     var controlsInteractionTick by remember(playbackSessionKey) { mutableStateOf(0) }
@@ -2753,7 +2749,10 @@ fun PlayerScreen(
                     showControls()
                     true
                 } else {
-                    if (event.key == Key.Escape && !controlsLocked) {
+                    // Escape clears the visible TV chrome under the same guard as the mounted TV Back
+                    // handler above. On a phone, under a failure, in picture in picture or with an overlay
+                    // open it keeps its leave meaning.
+                    if (event.key == Key.Escape && isTvPlayer && !pip.isInPip && !effectiveError && !keyboardOverlayOpen()) {
                         controlsVisible = false
                         return@onKeyEvent true
                     }

@@ -34,6 +34,24 @@ class PlayerTvExitContractTest {
     }
 
     @Test
+    fun `chrome dismissal has one guarded TV owner and Escape follows the same guard`() {
+        val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+
+        // The startup exit handler and the mounted TV handler are the only player-level Back owners. A
+        // second handler keyed on the chrome alone would make phone Back hide the controls and would
+        // need two presses to leave a failed playback.
+        assertEquals(2, Regex("\n    BackHandler\\(").findAll(screen).count())
+        assertFalse(screen.contains("BackHandler(enabled = controlsVisible"))
+        assertTrue(
+            screen.contains(
+                "if (event.key == Key.Escape && isTvPlayer && !pip.isInPip && !effectiveError && !keyboardOverlayOpen()) {\n" +
+                    "                        controlsVisible = false\n" +
+                    "                        return@onKeyEvent true",
+            ),
+        )
+    }
+
+    @Test
     fun `TV auto-hide restarts when the control sheet closes and uses three seconds`() {
         val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
 
