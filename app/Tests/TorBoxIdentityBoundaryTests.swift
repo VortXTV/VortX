@@ -635,8 +635,8 @@ struct TorBoxIdentityBoundaryTests {
         expect(clearedSource.settlementState(for: targetA) == .inactive,
                "a cleared TorBox contributor reports inactive, not pending")
 
-        // A search host that no longer resolves is terminal for the session: every later instance and title
-        // skips it, and the contributor is inactive instead of holding the source list open.
+        // A search host that no longer resolves is retired: every later instance and title skips it, and the
+        // contributor is inactive instead of holding the source list open.
         let deadHostProbe = OutcomeProbe(result: (streams: [], failure: .network(.cannotFindHost)))
         let deadHostSource = TorBoxSearchSource(
             fetchStreams: { _, _ in await deadHostProbe.run() },
@@ -645,7 +645,7 @@ struct TorBoxIdentityBoundaryTests {
         deadHostSource.refresh(target: targetA)
         await waitUntil { await deadHostProbe.count() == 1 && !deadHostSource.ownerStateForTesting.hasTask }
         expect(deadHostSource.settlementState(for: targetA) == .inactive,
-               "a cannotFindHost answer retires TorBox Search for the session")
+               "a cannotFindHost answer retires the TorBox search host")
         let afterDeadHostProbe = OutcomeProbe(result: (streams: [rowB], failure: nil))
         let afterDeadHostSource = TorBoxSearchSource(
             fetchStreams: { _, _ in await afterDeadHostProbe.run() },
@@ -657,7 +657,25 @@ struct TorBoxIdentityBoundaryTests {
         await waitUntil { !afterDeadHostSource.ownerStateForTesting.hasTask }
         let afterDeadHostCalls = await afterDeadHostProbe.count()
         expect(afterDeadHostCalls == 0 && afterDeadHostSource.streams.isEmpty,
-               "a dead search host is never queried again in the same session")
+               "a retired search host is not queried while its retirement runs")
+        // The retirement is bounded. One failed lookup (a captive network, a VPN change, a resolver outage)
+        // must not cost the provider for as long as the app keeps running, which on a TV is days.
+        expect(TorBoxSearchSource.searchHostRetirement > 0 && TorBoxSearchSource.searchHostRetirement <= 30 * 60,
+               "a failed lookup retires the search host for minutes, never for the life of the process")
+        TorBoxSearchSource.expireSearchHostRetirementForTesting()
+        await ProviderCircuitBreaker.shared.recordSuccess(provider: "torBox", sourceID: breakerScope)
+        let recoveredHostProbe = OutcomeProbe(result: (streams: [rowB], failure: nil))
+        let recoveredHostSource = TorBoxSearchSource(
+            fetchStreams: { _, _ in await recoveredHostProbe.run() },
+            hasKey: { true }, keyProvider: { "test-key" }
+        )
+        recoveredHostSource.refresh(target: targetB)
+        expect(recoveredHostSource.settlementState(for: targetB) != .inactive,
+               "a search host whose retirement ran out contributes again")
+        await waitUntil { await recoveredHostProbe.count() == 1 && recoveredHostSource.streams == [rowB] }
+        let recoveredHostCalls = await recoveredHostProbe.count()
+        expect(recoveredHostCalls == 1 && recoveredHostSource.streams == [rowB],
+               "a search host is asked again once its retirement has run out")
         TorBoxSearchSource.resetSessionStateForTesting()
         await ProviderCircuitBreaker.shared.recordSuccess(provider: "torBox", sourceID: breakerScope)
 
