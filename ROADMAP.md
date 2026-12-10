@@ -48,7 +48,7 @@ Reduce repeated history evidence, unnecessary full-state serialization and overs
 
 Correct the release dispatch-receipt producer and complete future release preflight before starting another packaging run. Preserve protected tags and original evidence rather than relabeling old builds.
 
-[#267](https://github.com/VortXTV/VortX/issues/267) is queued for the next repair pass. It is not marked diagnosed or fixed. The 0.5.6 beta 2 publication does not close the wider audit, Swift 6 or performance work.
+[#267](https://github.com/VortXTV/VortX/issues/267) is queued for the next repair pass. It is not marked diagnosed or fixed. The 0.5.6 beta 2 publication does not close the remaining code-quality, Swift 6 or performance work.
 
 ## After the reliability work
 
