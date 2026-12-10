@@ -13,10 +13,38 @@ import subprocess
 import tempfile
 
 
-PACKAGES = {
-    "aetherengine": ("AetherEngine", "7.53.0", "4a82484b256deb70a2ae80d6923707d1fe54c6e7"),
-    "libdovi": ("LibDovi", "2.1.0", "0d7cce1d6836a30d13a3a2326e50a153af53f014"),
+UPSTREAM = "https://github.com/superuser404notfound/"
+# Reviewed SwiftPM pins per protected build ref: identity -> (checkout, repository, version, commit).
+# A ref's map never changes after its candidate is cut, so its evidence keeps its original meaning; a
+# new candidate gets a new entry. 7.53.0 receipts carry only the two pins checked at the time.
+AETHER_7_53 = {
+    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.53.0", "4a82484b256deb70a2ae80d6923707d1fe54c6e7"),
+    "libdovi": ("LibDovi", UPSTREAM + "LibDovi", "2.1.0", "0d7cce1d6836a30d13a3a2326e50a153af53f014"),
 }
+# Every package the 7.81.0 graph resolves. FFmpegBuild (the nine AetherLib* frameworks), LibDovi,
+# SMBClient and LibTrueHD are upToNextMinor ranges upstream, so each one is held to its exact commit.
+AETHER_7_81 = {
+    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.81.0", "f41a67614f567acdbed0516e3b4c3023bb4488e8"),
+    "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.1.0", "bcb6972b3182b550b1880e37e4c89e75b807a5e0"),
+    "libdovi": ("LibDovi", UPSTREAM + "LibDovi", "2.2.0", "caff700968700467c089a3f38c8b4180620518b5"),
+    # Resolved but trait-gated (TrueHDObjectAudio, off): not linked into VortX. The tag is annotated;
+    # SwiftPM records and checks out the commit it points to.
+    "libtruehd": ("LibTrueHD", UPSTREAM + "LibTrueHD", "3.2.1", "75d2090039f09a52ac7bcc81e78fb2dafb1371af"),
+    "smbclient": ("SMBClient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1",
+                  "e636c2b2458930770932a36d311ec9d478575b90"),
+}
+# The pins app/project.yml builds today.
+CURRENT_PACKAGES = AETHER_7_81
+PACKAGES_BY_REF = {
+    "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
+    "refs/tags/v0.5.6-beta.13-candidate.1": AETHER_7_53,
+    "refs/tags/v0.5.6-beta.14-candidate.2": AETHER_7_53,
+    "refs/tags/v0.5.6-beta.15-candidate.6": AETHER_7_53,
+    "refs/tags/v0.5.7": AETHER_7_53,
+    "refs/tags/v0.5.8-beta.1-candidate.1": AETHER_7_81,
+}
+# A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
+RELEASE_REF = re.compile(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?(?:-candidate\.[0-9]+)?")
 FRAMEWORKS = ("AetherLibavcodec", "AetherLibavfilter", "AetherLibavformat", "AetherLibavutil",
               "AetherLibdav1d", "AetherLibswresample", "AetherLibswscale", "AetherLibzimg", "AetherLibzvbi")
 PLATFORMS = {
@@ -76,9 +104,7 @@ def identity():
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and
             os.environ["GITHUB_REPOSITORY"] == "VortXTV/VortX" and
-            ref in ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
-                    "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
-                    "refs/tags/v0.5.7") and
+            ref in PACKAGES_BY_REF and
             re.fullmatch(r"[0-9a-f]{40}", source) and source == workflow == run("git", "rev-parse", "HEAD") and
             all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run_id, attempt)),
             "Aether evidence requires the exact candidate workflow and checkout")
@@ -86,27 +112,43 @@ def identity():
             "ref": ref, "runId": int(run_id), "attempt": int(attempt)}
 
 
+def release_build_mode():
+    """Fail closed: a dispatched release, beta or candidate build must have a reviewed package map.
+
+    Returns "protected" for a listed ref and "unprotected" for a branch test build or an operational
+    tag; raises for any other release ref, so a new tag stops the build instead of skipping the pins.
+    """
+    ref = os.environ["GITHUB_REF"]
+    release_tag = os.environ.get("RELEASE_TAG", "")
+    if not release_tag and not RELEASE_REF.fullmatch(ref):
+        return "unprotected"
+    require(ref in PACKAGES_BY_REF,
+            f"release build {ref} (release tag {release_tag or 'none'}) has no reviewed Aether package map; "
+            "add it to PACKAGES_BY_REF in scripts/verify-protected-apple-aether.py")
+    return "protected"
+
+
 def resolution(args):
+    build = identity()
     lock_bytes = read_bounded(args.lock)
     lock = json.loads(lock_bytes)
     require(lock["version"] in (2, 3), "unsupported SwiftPM lock schema")
     pins = lock["pins"]
     observed = {}
-    for key, (name, version, revision) in PACKAGES.items():
+    for key, (name, url, version, revision) in PACKAGES_BY_REF[build["ref"]].items():
         rows = [pin for pin in pins if pin["identity"] == key]
         require(len(rows) == 1, f"missing or ambiguous SwiftPM pin for {name}")
         row = rows[0]
         checkout = (args.packages / "checkouts" / name).resolve(strict=True)
         require(checkout == args.packages.resolve(strict=True) / "checkouts" / name,
                 f"{name} checkout escapes the owned SwiftPM directory")
-        url = f"https://github.com/superuser404notfound/{name}"
         require(row["kind"] == "remoteSourceControl" and row["location"].removesuffix(".git") == url and
                 row["state"] == {"revision": revision, "version": version} and
                 run("git", "-C", checkout, "rev-parse", "HEAD") == revision and
                 not run("git", "-C", checkout, "status", "--porcelain=v1", "--untracked-files=all"),
                 f"{name} checkout or lock differs from the reviewed clean pin")
         observed[key] = {"version": version, "revision": revision, "location": url}
-    return {**identity(), "packageResolvedSha256": hashlib.sha256(lock_bytes).hexdigest(), "packages": observed}
+    return {**build, "packageResolvedSha256": hashlib.sha256(lock_bytes).hexdigest(), "packages": observed}
 
 
 def admit_provider(args, architecture, map_text):
