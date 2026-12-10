@@ -131,7 +131,7 @@ grep -Fq 'patch neither applies cleanly nor is already applied' "$PATCH" || fail
 # The next fixed dependency profile retains the shipping verifier and requires
 # a source-built dav1d framework plus the two pinned Shaderc input bodies/receipt.
 grep -Fq 'native-upgrades-dav1d154-shaderc20261-hb150-v2' "$VERIFY" || fail "v2 verifier profile missing"
-grep -Fq 'for library in Libmpv Libavcodec Libavdevice Libavfilter Libavformat Libavutil Libswresample Libswscale Libplacebo lcms2 Libdav1d Libssl Libcrypto gmp nettle hogweed gnutls Libsmbclient Libunibreak Libfribidi Libharfbuzz Libbluray; do' "$BUILD" || fail "combined candidate must require all twenty-two fresh ZIPs"
+grep -Fq 'for library in Libmpv Libavcodec Libavdevice Libavfilter Libavformat Libavutil Libswresample Libswscale Libplacebo lcms2 Libdav1d Libssl Libcrypto gmp nettle hogweed gnutls Libsmbclient Libunibreak Libfribidi Libharfbuzz Libbluray Libfreetype Libdovi; do' "$BUILD" || fail "combined candidate must require all twenty-four fresh ZIPs"
 grep -Fq 'apple-shaderc-inputs "$WORK"' "$BUILD" || fail "Shaderc inputs must be compared before acceptance"
 grep -Fq 'private class BuildDav1d: BaseBuild' "$PATCH" || fail "dav1d must use exact source build route"
 grep -Fq 'static let dav1dPinnedSHA = "54706fc6bc0cdecab7e9593974a4039cc038fca7"' "$PATCH" || fail "dav1d source pin differs"
