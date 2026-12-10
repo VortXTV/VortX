@@ -553,4 +553,99 @@ enum TopShelfPlan {
         return (TopShelfSnapshot.Content(items: items, recommended: titles, layout: decided.layout, labels: written),
                 decided.reason)
     }
+
+    // MARK: Retained recommendations
+
+    /// The raw candidates one profile's two sources last gave, kept so that a publication made before the
+    /// sources have answered again still has titles to select from.
+    ///
+    /// It holds what the sources said, never what was selected from it: every use goes through `select`
+    /// again, under the scope, the settings and the watch history of that moment.
+    struct RetainedRecommendations: Codable, Equatable, Sendable {
+        let profileID: String
+        let savedAt: Date
+        let forYou: [RecommendationCandidate]
+        let catalogs: [RecommendationCandidate]
+    }
+
+    /// What one source has said since the app was opened: nothing yet, or its list, which may be empty.
+    enum Freshness: Sendable { case pending, answered([RecommendationCandidate]) }
+
+    /// The most candidates of one list that are kept.
+    static let maxRetainedCandidates = 24
+
+    /// How long after it was saved a retained copy may still be used.
+    static let retentionLifetime: TimeInterval = 7 * 24 * 60 * 60
+
+    /// How much newer an unchanged copy has to be before it is saved again.
+    static let retentionRefreshInterval: TimeInterval = 24 * 60 * 60
+
+    /// An offer as `resolve` may be handed it: the offer itself when it was made for the active profile, and
+    /// `pending` when it was made for another profile, for none, or while no profile is active.
+    ///
+    /// An offer can outlive a profile switch. Counted as an answer it would be shown to the wrong viewer, and
+    /// `resolve` would save it under the active profile's name. Counted as pending it is neither used nor
+    /// saved, and it clears nothing the active profile has retained.
+    static func currentOffer(_ offer: Freshness, madeFor offerProfileID: String?, activeProfileID: String) -> Freshness {
+        guard let offerProfileID, !activeProfileID.isEmpty, offerProfileID == activeProfileID else { return .pending }
+        return offer
+    }
+
+    /// The two raw lists one publication selects from, and the copy to keep for a later one.
+    ///
+    /// It only chooses lists. A source that has answered uses its answer, whole and unfiltered. A source that
+    /// is still pending uses the retained list of the same name, when the copy is for this profile and was
+    /// saved at most `retentionLifetime` before `now`, and otherwise nothing. A copy dated after `now` is not
+    /// used, because its age cannot be known. It takes no scope and no setting and decides nothing about
+    /// what may be shown: its two lists are the `forYou` and `catalogs` arguments of `select`, every time.
+    ///
+    /// `save` is the copy to store, or nil when there is nothing to store:
+    /// - Nil when neither source has answered, and when there is no profile to keep it under.
+    /// - Otherwise the two lists as they now stand, each cut to `maxRetainedCandidates`. A source that
+    ///   answered with nothing leaves an empty list, which is how a list is cleared.
+    /// - It is dated `now`, unless it carries a retained list for a pending source, in which case it keeps the
+    ///   retained copy's date. So a list is never used more than `retentionLifetime` after its own source
+    ///   gave it, however often the other source answers.
+    /// - Nil again when both lists equal the usable retained copy's and the date would move by less than
+    ///   `retentionRefreshInterval`, so publishing the same titles over and over writes nothing.
+    static func resolve(forYou: Freshness, catalogs: Freshness, retained: RetainedRecommendations?, profileID: String,
+                        now: Date)
+        -> (forYou: [RecommendationCandidate], catalogs: [RecommendationCandidate], save: RetainedRecommendations?) {
+        let kept = usableCopy(retained, profileID: profileID, now: now)
+        let first = list(forYou, retained: kept?.forYou ?? [])
+        let second = list(catalogs, retained: kept?.catalogs ?? [])
+        guard first.isAnswer || second.isAnswer, !profileID.isEmpty else { return (first.used, second.used, nil) }
+
+        let carriesRetainedList = (!first.isAnswer && !first.used.isEmpty) || (!second.isAnswer && !second.used.isEmpty)
+        let savedAt: Date
+        if let kept, carriesRetainedList { savedAt = kept.savedAt } else { savedAt = now }
+        let next = RetainedRecommendations(profileID: profileID, savedAt: savedAt,
+                                           forYou: Array(first.used.prefix(maxRetainedCandidates)),
+                                           catalogs: Array(second.used.prefix(maxRetainedCandidates)))
+        if let kept, next.forYou == kept.forYou, next.catalogs == kept.catalogs,
+           next.savedAt.timeIntervalSince(kept.savedAt) < retentionRefreshInterval {
+            return (first.used, second.used, nil)
+        }
+        return (first.used, second.used, next)
+    }
+
+    /// The retained copy when it may be used for this profile at this moment, with each list cut to the most
+    /// candidates a copy keeps, so a file that holds more is never read past that.
+    private static func usableCopy(_ retained: RetainedRecommendations?, profileID: String,
+                                   now: Date) -> RetainedRecommendations? {
+        guard let retained, !profileID.isEmpty, retained.profileID == profileID,
+              (0...retentionLifetime).contains(now.timeIntervalSince(retained.savedAt)) else { return nil }
+        return RetainedRecommendations(profileID: retained.profileID, savedAt: retained.savedAt,
+                                       forYou: Array(retained.forYou.prefix(maxRetainedCandidates)),
+                                       catalogs: Array(retained.catalogs.prefix(maxRetainedCandidates)))
+    }
+
+    /// The list one source contributes: its answer, or the retained list of the same name while it is pending.
+    private static func list(_ freshness: Freshness,
+                             retained: [RecommendationCandidate]) -> (used: [RecommendationCandidate], isAnswer: Bool) {
+        switch freshness {
+        case let .answered(answer): return (answer, true)
+        case .pending: return (retained, false)
+        }
+    }
 }

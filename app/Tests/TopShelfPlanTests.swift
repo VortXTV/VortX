@@ -3,22 +3,26 @@
 // screen, the default of the recommended setting, the PIN opt-in marker, the rule for wiping wide art, the
 // selection of recommended titles, including the list that is the same for every viewer, the rules of the
 // wide-art pass (which addresses a slot may ask, which image is accepted, what is remembered as failed and
-// when the pass starts again) and the layout and composition of a publication.
+// when the pass starts again), the layout and composition of a publication, and the recommendations that
+// are retained between launches. It also verifies `SourcesTV/TopShelfRecommendationStore.swift`, the one
+// file those are kept in.
 //
 // Like app/Tests/TopShelfSnapshotTests.swift this compiles the REAL sources beside it, so there is no second
-// copy of a rule to drift out of step. The plan file names types of the snapshot contract, so both are
-// compiled together. Run it with:
+// copy of a rule to drift out of step. The plan file names types of the snapshot contract and the store
+// names types of the plan, so the three are compiled together. Run it with:
 //
 //     mkdir -p app/build/top-shelf-plan-tests
 //     swiftc -strict-concurrency=complete -warnings-as-errors \
 //         app/SourcesShared/TopShelfSnapshot.swift app/SourcesShared/TopShelfPlan.swift \
+//         app/SourcesTV/TopShelfRecommendationStore.swift \
 //         app/Tests/TopShelfPlanTests.swift -o app/build/top-shelf-plan-tests/top-shelf-plan
 //     (cd app/build/top-shelf-plan-tests && ./top-shelf-plan)
 //
-// Every rule under test is a function of its arguments alone. The fixtures touch no App Group, no preference
-// and no network, a group is named only by its class, and every title and id is made up. The one section
-// that writes a publication and reads it back works in a disposable folder under the system temporary
-// directory and removes it, so a run leaves nothing behind.
+// Every rule of the plan is a function of its arguments alone: no check reads the clock, a preference or the
+// network, a group is named only by its class, and every title, id and profile id is made up. No fixture
+// touches an App Group or the app's real cache folder. The two sections that use the disk, one that writes
+// a publication and reads it back and one that exercises the store, each work in a disposable folder under
+// the system temporary directory and remove it, so a run leaves nothing behind.
 
 import Foundation
 
@@ -1379,6 +1383,391 @@ do {
           "and the app's next publication asks for rows, for the reason the extension fell back")
 } catch {
     check(false, "disposable compose fixture failed: \(error)")
+}
+
+// MARK: Retained recommendations
+
+section("resolve: the raw lists one publication selects from")
+
+typealias Retained = TopShelfPlan.RetainedRecommendations
+typealias Fresh = TopShelfPlan.Freshness
+typealias Lists = (forYou: [Candidate], catalogs: [Candidate], save: Retained?)
+
+let oneDay: TimeInterval = 24 * 60 * 60
+let sevenDays: TimeInterval = 7 * oneDay
+// The moment every resolution below happens at unless it says otherwise. No check reads the clock. The
+// fraction of a second is there so that the stored form is seen to keep it.
+let today = Date(timeIntervalSince1970: 1_796_947_200.25)
+let viewer = "5F0C2B9E-3A51-4D0B-9C1E-0123456789AB"
+let otherViewer = "A4D1E7C2-77F0-4B6A-8E55-BA9876543210"
+
+let keptInterests = [film("tt3000001"), show("tt3000002"), film("tt3000003")]
+let keptBuiltIn = [film("tt4000001"), show("tt4000002"), film("tt4000003")]
+let freshInterests = [show("tt3100001"), film("tt3100002")]
+let freshBuiltIn = [film("tt4100001"), show("tt4100002")]
+
+/// A retained copy that was saved `age` seconds before `today`. The defaults are a day-old copy for `viewer`
+/// that holds a list from each source.
+func retainedCopy(for profile: String = viewer, age: TimeInterval = oneDay, forYou: [Candidate] = keptInterests,
+                  catalogs: [Candidate] = keptBuiltIn) -> Retained {
+    Retained(profileID: profile, savedAt: today.addingTimeInterval(-age), forYou: forYou, catalogs: catalogs)
+}
+
+/// One resolution. The defaults are the active profile `viewer`, at `today`, with neither source answered yet.
+func resolved(forYou: Fresh = .pending, catalogs: Fresh = .pending, retained: Retained?, profile: String = viewer,
+              at now: Date = today) -> Lists {
+    TopShelfPlan.resolve(forYou: forYou, catalogs: catalogs, retained: retained, profileID: profile, now: now)
+}
+
+func isEmptyHanded(_ lists: Lists) -> Bool { lists.forYou.isEmpty && lists.catalogs.isEmpty && lists.save == nil }
+
+let fromCopy = resolved(retained: retainedCopy())
+check(fromCopy.forYou == keptInterests && fromCopy.catalogs == keptBuiltIn && fromCopy.save == nil,
+      "with neither source answered yet both lists come from the retained copy, and nothing new is saved")
+check(isEmptyHanded(resolved(retained: nil)),
+      "with no retained copy a pending source gives nothing")
+check(isEmptyHanded(resolved(retained: retainedCopy(for: otherViewer))),
+      "a retained copy for another profile is ignored")
+check(isEmptyHanded(resolved(retained: retainedCopy(for: viewer.lowercased())))
+        && isEmptyHanded(resolved(retained: retainedCopy(for: viewer + " ")))
+        && isEmptyHanded(resolved(retained: retainedCopy(for: "")))
+        && isEmptyHanded(resolved(retained: retainedCopy(for: ""), profile: "")),
+      "the profile id has to match exactly, and no profile at all matches no copy")
+check(isEmptyHanded(resolved(retained: retainedCopy(age: sevenDays + 1)))
+        && isEmptyHanded(resolved(retained: retainedCopy(age: 30 * oneDay))),
+      "a retained copy older than seven days is ignored")
+check(resolved(retained: retainedCopy(age: sevenDays)).forYou == keptInterests
+        && resolved(retained: retainedCopy(age: 0)).catalogs == keptBuiltIn
+        && TopShelfPlan.retentionLifetime == sevenDays,
+      "a copy that is exactly seven days old, or was saved this instant, is still used")
+check(isEmptyHanded(resolved(retained: retainedCopy(age: -1)))
+        && isEmptyHanded(resolved(retained: retainedCopy(age: -sevenDays))),
+      "a copy dated after now is ignored: its age cannot be known")
+
+let catalogsAnswered = resolved(catalogs: .answered(freshBuiltIn), retained: retainedCopy())
+let forYouAnswered = resolved(forYou: .answered(freshInterests), retained: retainedCopy())
+check(catalogsAnswered.forYou == keptInterests && catalogsAnswered.catalogs == freshBuiltIn
+        && forYouAnswered.forYou == freshInterests && forYouAnswered.catalogs == keptBuiltIn,
+      "a pending source uses its retained list and an answered source beside it uses its answer")
+let bothAnswered = resolved(forYou: .answered(freshInterests), catalogs: .answered(freshBuiltIn), retained: retainedCopy())
+check(bothAnswered.forYou == freshInterests && bothAnswered.catalogs == freshBuiltIn,
+      "when both sources have answered, nothing of the retained copy is used")
+check(resolved(forYou: .answered(freshInterests), retained: retainedCopy(for: otherViewer)).catalogs.isEmpty
+        && resolved(catalogs: .answered(freshBuiltIn), retained: retainedCopy(age: sevenDays + 1)).forYou.isEmpty,
+      "an answer does not make another profile's copy, or an expired one, usable for the source beside it")
+
+let cleared = resolved(forYou: .answered([]), retained: retainedCopy())
+check(cleared.forYou.isEmpty && cleared.catalogs == keptBuiltIn
+        && cleared.save?.forYou == [] && cleared.save?.catalogs == keptBuiltIn,
+      "a source that answered with nothing clears its list, and the list beside it is kept")
+let clearedBoth = resolved(forYou: .answered([]), catalogs: .answered([]), retained: retainedCopy())
+check(clearedBoth.forYou.isEmpty && clearedBoth.catalogs.isEmpty
+        && clearedBoth.save == Retained(profileID: viewer, savedAt: today, forYou: [], catalogs: []),
+      "two sources that answered with nothing leave an empty copy")
+
+section("resolve: an answered source asks to save")
+
+let firstAnswer = resolved(forYou: .answered(freshInterests), retained: nil)
+check(firstAnswer.save == Retained(profileID: viewer, savedAt: today, forYou: freshInterests, catalogs: []),
+      "an answered source asks to save: the copy names the profile, the moment and the raw answer")
+check(resolved(catalogs: .answered(freshBuiltIn), retained: nil).save
+        == Retained(profileID: viewer, savedAt: today, forYou: [], catalogs: freshBuiltIn)
+        && bothAnswered.save == Retained(profileID: viewer, savedAt: today, forYou: freshInterests, catalogs: freshBuiltIn),
+      "either source alone asks to save, and two answers are saved together")
+check(resolved(forYou: .answered(freshInterests), retained: retainedCopy(for: otherViewer)).save
+        == Retained(profileID: viewer, savedAt: today, forYou: freshInterests, catalogs: []),
+      "the copy that replaces another profile's carries nothing of it")
+check(resolved(retained: retainedCopy()).save == nil && resolved(retained: retainedCopy(age: 30 * oneDay)).save == nil
+        && resolved(retained: retainedCopy(age: 3 * oneDay, forYou: [], catalogs: [])).save == nil,
+      "with neither source answered there is nothing to save, whatever the retained copy is")
+
+let unfiltered = [
+    film("tt3200001"), film("tt3200001"), make("tt3200002", "movie", "No poster", poster: nil),
+    film("tt3200003", release: "2099"), make("other:77", "series", "Another catalogue", poster: "http://plain.example/p.jpg"),
+]
+let rawAnswer = resolved(forYou: .answered(unfiltered), retained: nil)
+check(rawAnswer.forYou == unfiltered && rawAnswer.save?.forYou == unfiltered,
+      "what is used and what is saved is the raw answer: resolve drops nothing, because it decides nothing")
+
+let thirty = (1...30).map { film("tt33000\($0 < 10 ? "0" : "")\($0)") }
+let longAnswer = resolved(forYou: .answered(thirty), catalogs: .answered(thirty), retained: nil)
+check(TopShelfPlan.maxRetainedCandidates == 24 && longAnswer.forYou == thirty && longAnswer.catalogs == thirty
+        && longAnswer.save?.forYou == Array(thirty.prefix(24)) && longAnswer.save?.catalogs == Array(thirty.prefix(24)),
+      "an answer is used whole, and at most 24 candidates of each list are saved")
+let longCopy = resolved(retained: retainedCopy(forYou: thirty, catalogs: thirty))
+check(longCopy.forYou == Array(thirty.prefix(24)) && longCopy.catalogs == Array(thirty.prefix(24)),
+      "a retained list that holds more than that is read up to its 24th candidate")
+
+let nobody = resolved(forYou: .answered(freshInterests), catalogs: .answered(freshBuiltIn), retained: retainedCopy(), profile: "")
+check(nobody.forYou == freshInterests && nobody.catalogs == freshBuiltIn && nobody.save == nil,
+      "with no active profile an answer is still handed on, and nothing is saved under an empty name")
+
+section("resolve: a retained list never outlives seven days")
+
+let carried = resolved(catalogs: .answered(freshBuiltIn), retained: retainedCopy(age: 3 * oneDay))
+check(carried.save == Retained(profileID: viewer, savedAt: today.addingTimeInterval(-3 * oneDay), forYou: keptInterests,
+                               catalogs: freshBuiltIn),
+      "a copy that carries a retained list for a pending source keeps that list's date")
+check(resolved(catalogs: .answered(freshBuiltIn), retained: retainedCopy(age: 3 * oneDay, forYou: [])).save?.savedAt == today
+        && resolved(catalogs: .answered(freshBuiltIn), retained: retainedCopy(age: sevenDays + 1)).save?.savedAt == today,
+      "a copy that carries nothing old is dated now")
+
+// For You answers once and then never again, while the built-in catalog answers on every later day.
+var held: Retained? = resolved(forYou: .answered(keptInterests), catalogs: .answered(keptBuiltIn), retained: nil).save
+var daysWithInterests: [Int] = []
+for dayNumber in 1...12 {
+    let later = today.addingTimeInterval(Double(dayNumber) * oneDay)
+    let answer = dayNumber.isMultiple(of: 2) ? freshBuiltIn : keptBuiltIn
+    let lists = resolved(catalogs: .answered(answer), retained: held, at: later)
+    if !lists.forYou.isEmpty { daysWithInterests.append(dayNumber) }
+    if let save = lists.save { held = save }
+}
+check(daysWithInterests == Array(1...7),
+      "a For You list carried beside a catalog that answers every day is used for seven days and no longer")
+check(held?.forYou == [] && held?.catalogs == freshBuiltIn && held?.savedAt == today.addingTimeInterval(12 * oneDay),
+      "and after that the copy holds the catalog's last answer alone, dated when it was given")
+
+section("resolve: nothing is saved when nothing changed")
+
+func sameAnswers(over copy: Retained) -> Lists {
+    resolved(forYou: .answered(keptInterests), catalogs: .answered(keptBuiltIn), retained: copy)
+}
+
+check(sameAnswers(over: retainedCopy(age: 3_600)).save == nil
+        && sameAnswers(over: retainedCopy(age: 3_600)).forYou == keptInterests,
+      "the same two answers as the copy saved an hour ago are used and not saved again")
+check(sameAnswers(over: retainedCopy(age: oneDay - 1)).save == nil
+        && sameAnswers(over: retainedCopy(age: oneDay)).save
+            == Retained(profileID: viewer, savedAt: today, forYou: keptInterests, catalogs: keptBuiltIn)
+        && TopShelfPlan.retentionRefreshInterval == oneDay,
+      "once the copy is a day old the same answers are saved again, so it does not expire while they keep arriving")
+check(resolved(forYou: .answered(keptInterests), retained: retainedCopy(age: 3 * oneDay)).save == nil,
+      "an answer equal to its retained list, beside a carried list, changes nothing and is not saved")
+let reversedInterests = Array(keptInterests.reversed())
+check(resolved(forYou: .answered(reversedInterests), catalogs: .answered(keptBuiltIn), retained: retainedCopy(age: 60)).save
+        == Retained(profileID: viewer, savedAt: today, forYou: reversedInterests, catalogs: keptBuiltIn),
+      "the same titles in another order are another answer, and are saved")
+
+var savesOverTwenty = 0
+var latest: Retained? = nil
+for second in 1...20 {
+    let lists = resolved(forYou: .answered(freshInterests), catalogs: .answered(freshBuiltIn), retained: latest,
+                         at: today.addingTimeInterval(Double(second)))
+    if let save = lists.save {
+        savesOverTwenty += 1
+        latest = save
+    }
+}
+check(savesOverTwenty == 1 && latest == Retained(profileID: viewer, savedAt: today.addingTimeInterval(1),
+                                                 forYou: freshInterests, catalogs: freshBuiltIn),
+      "twenty publications with the same answers save once")
+
+section("currentOffer: an offer counts only for the profile it was made for")
+
+func isPending(_ freshness: Fresh) -> Bool {
+    if case .pending = freshness { return true }
+    return false
+}
+
+func answer(_ freshness: Fresh) -> [Candidate]? {
+    if case let .answered(list) = freshness { return list }
+    return nil
+}
+
+check(answer(TopShelfPlan.currentOffer(.answered(freshInterests), madeFor: viewer, activeProfileID: viewer)) == freshInterests
+        && answer(TopShelfPlan.currentOffer(.answered([]), madeFor: viewer, activeProfileID: viewer)) == [],
+      "an offer made for the active profile is handed on as it is, an empty one included")
+check(isPending(TopShelfPlan.currentOffer(.pending, madeFor: viewer, activeProfileID: viewer)),
+      "an offer that has not answered stays pending")
+check(isPending(TopShelfPlan.currentOffer(.answered(freshInterests), madeFor: otherViewer, activeProfileID: viewer))
+        && isPending(TopShelfPlan.currentOffer(.answered(freshInterests), madeFor: nil, activeProfileID: viewer))
+        && isPending(TopShelfPlan.currentOffer(.answered(freshInterests), madeFor: viewer, activeProfileID: ""))
+        && isPending(TopShelfPlan.currentOffer(.answered(freshInterests), madeFor: "", activeProfileID: ""))
+        && isPending(TopShelfPlan.currentOffer(.answered([]), madeFor: otherViewer, activeProfileID: viewer)),
+      "an offer made for another profile, for no profile, or while no profile is active counts as not answered")
+
+let offerAfterSwitch = TopShelfPlan.currentOffer(.answered(freshInterests), madeFor: otherViewer, activeProfileID: viewer)
+let afterSwitch = resolved(forYou: offerAfterSwitch, retained: retainedCopy())
+check(afterSwitch.forYou == keptInterests && afterSwitch.save == nil
+        && isEmptyHanded(resolved(forYou: offerAfterSwitch, retained: nil))
+        && isEmptyHanded(resolved(forYou: offerAfterSwitch, retained: retainedCopy(for: otherViewer))),
+      "so titles offered for one profile are never used for another, and are never saved under its name")
+let emptyOfferAfterSwitch = TopShelfPlan.currentOffer(.answered([]), madeFor: otherViewer, activeProfileID: viewer)
+check(resolved(forYou: emptyOfferAfterSwitch, retained: retainedCopy()).forYou == keptInterests,
+      "and another profile's empty offer does not clear this profile's retained list")
+
+section("resolve then select: a retained list is filtered again on every use")
+
+/// The recommended titles of one publication, built the way the writer builds them: `resolve` chooses the raw
+/// lists and `select` decides what may be shown. Nothing reaches the shelf from `resolve` any other way.
+func chosen(forYou: Fresh = .pending, catalogs: Fresh = .pending, retained: Retained?, scope: Scope,
+            forYouAllowed: Bool = true, catalogsAllowed: Bool = true, continueWatching: [Row] = [],
+            watched: Set<String> = []) -> Selection {
+    let lists = resolved(forYou: forYou, catalogs: catalogs, retained: retained)
+    return pick(forYou: lists.forYou, catalogs: lists.catalogs, scope: scope, forYouAllowed: forYouAllowed,
+                catalogsAllowed: catalogsAllowed, continueWatching: continueWatching, watched: watched)
+}
+
+let fromRetained = chosen(retained: retainedCopy(), scope: .all)
+check(fromRetained.source == .forYou && fromRetained.items == keptInterests,
+      "with every rule open a retained For You list is selected like a fresh one")
+check(isNothing(chosen(retained: retainedCopy(), scope: .none)),
+      "a retained For You copy with scope none gives nothing")
+let withoutForYou = chosen(retained: retainedCopy(), scope: .all, forYouAllowed: false)
+check(withoutForYou.source == .catalogs && withoutForYou.items == keptBuiltIn
+        && keptInterests.allSatisfy { !ids(withoutForYou).contains($0.id) },
+      "with For You not allowed it gives nothing from For You")
+check(isNothing(chosen(retained: retainedCopy(), scope: .all, forYouAllowed: false, catalogsAllowed: false))
+        && isNothing(chosen(retained: retainedCopy(catalogs: []), scope: .all, forYouAllowed: false)),
+      "and nothing at all when the catalog is hidden too, or has nothing retained")
+let sinceWatched = chosen(retained: retainedCopy(), scope: .all, continueWatching: [inProgress("tt3000001", "movie")],
+                          watched: ["tt3000002"])
+check(sinceWatched.source == .forYou && ids(sinceWatched) == ["tt3000003"],
+      "a retained title that has since entered Continue Watching, or the watched set, is dropped")
+check(ids(chosen(retained: retainedCopy(), scope: .all, continueWatching: [inProgress("tt3000001", "movie")]))
+        == ["tt3000002", "tt3000003"]
+        && ids(chosen(retained: retainedCopy(), scope: .all, watched: ["tt3000002"])) == ["tt3000001", "tt3000003"],
+      "each of the two alone drops its own title")
+let everyRetainedTitleSeen = chosen(retained: retainedCopy(catalogs: []), scope: .all,
+                                    continueWatching: [inProgress("tt3000001", "movie")],
+                                    watched: ["tt3000002", "tt3000003"])
+check(isNothing(everyRetainedTitleSeen),
+      "a retained list whose every title is now in progress or watched gives nothing")
+check(isNothing(chosen(retained: retainedCopy(), scope: gate(kids: true, group: .canonical).recommendations))
+        && isNothing(chosen(retained: retainedCopy(), scope: gate(pin: true, optIn: false, group: .canonical).recommendations))
+        && isNothing(chosen(retained: retainedCopy(), scope: gate(recommended: false, group: .canonical).recommendations)),
+      "a copy retained while the profile was ordinary gives nothing once it is Kids, has a PIN without the opt-in or hides the setting")
+
+section("resolve then select, scope common: a retained For You list is never read")
+
+let commonCopies = [
+    retainedCopy(forYou: [], catalogs: record),
+    retainedCopy(forYou: keptInterests, catalogs: record),
+    retainedCopy(forYou: [film("tt5000003"), show("tt9000001")], catalogs: record),
+]
+check(commonCopies.allSatisfy { encoded(chosen(retained: $0, scope: .common)) == reference },
+      "three retained copies that differ only in their For You list give the byte-identical common list")
+check(encoded(chosen(forYou: .answered(keptInterests), retained: retainedCopy(forYou: freshInterests, catalogs: record),
+                     scope: .common)) == reference
+        && encoded(chosen(catalogs: .answered(record), retained: retainedCopy(), scope: .common)) == reference,
+      "so does a fresh For You answer over a retained catalog, and a fresh catalog answer beside a retained For You list")
+check(isNothing(chosen(retained: retainedCopy(catalogs: []), scope: .common))
+        && isNothing(chosen(forYou: .answered(keptInterests), catalogs: .answered([]),
+                            retained: retainedCopy(catalogs: record), scope: .common)),
+      "with no catalog list the common scope shows nothing, however much of For You was retained or answered")
+check(isNothing(chosen(retained: retainedCopy(for: otherViewer, catalogs: record), scope: .common)),
+      "another profile's retained catalog list is not used for the common list")
+check(encoded(chosen(retained: retainedCopy(catalogs: record), scope: gate(group: .signer).recommendations)) == reference
+        && chosen(retained: retainedCopy(catalogs: record), scope: gate(group: .canonical).recommendations).source == .forYou,
+      "a signer group's gate over a retained copy leads to the common list, where another group's leads to For You")
+
+// MARK: Retained recommendations, the file
+
+section("TopShelfRecommendationStore: one file in a folder of the app's own")
+
+typealias Store = TopShelfRecommendationStore
+
+do {
+    let root = try disposableDirectory("retained")
+    defer { try? FileManager.default.removeItem(at: root) }
+    // The folder the store is pointed at. It does not exist yet.
+    let folder = root.appendingPathComponent("Caches", isDirectory: true)
+    let file = folder.appendingPathComponent(Store.fileName, isDirectory: false)
+    func everything() -> [String] { ((try? FileManager.default.subpathsOfDirectory(atPath: root.path)) ?? []).sorted() }
+    let oneFile = ["Caches", "Caches/" + Store.fileName]
+
+    check(Store.load(inDirectory: folder) == nil && everything().isEmpty,
+          "a folder that does not exist yet reads as nothing, and reading creates nothing")
+    check(Store.clear(inDirectory: folder) && everything().isEmpty,
+          "clearing when there is nothing to clear succeeds and creates nothing")
+
+    let copy = Retained(profileID: viewer, savedAt: today, forYou: record + keptInterests, catalogs: keptBuiltIn)
+    check(Store.save(copy, inDirectory: folder) && Store.load(inDirectory: folder) == copy,
+          "a saved copy reads back equal: the profile, the moment to the fraction of a second, both lists, every nil field")
+    check(everything() == oneFile && Store.fileName == "top-shelf-recommendations.json",
+          "saving creates the folder when it is missing and leaves exactly one file in it, under the store's one name")
+    let replacement = Retained(profileID: otherViewer, savedAt: today.addingTimeInterval(60), forYou: [], catalogs: freshBuiltIn)
+    check(Store.save(replacement, inDirectory: folder) && Store.load(inDirectory: folder) == replacement
+            && everything() == oneFile,
+          "a second save replaces the first: one profile's copy at a time, and still one file")
+    check(Store.clear(inDirectory: folder) && Store.load(inDirectory: folder) == nil && everything() == ["Caches"],
+          "clear removes the file and nothing else")
+
+    let junk = Data("{\"profileID\": 7".utf8)
+    try junk.write(to: file)
+    check(Store.load(inDirectory: folder) == nil && (try? Data(contentsOf: file)) == junk,
+          "a file that is not a copy reads as nothing and is left as it was")
+    var otherShapesRefused = true
+    for text in ["", "[]", "null", "{}", "{\"profileID\":\"p\",\"forYou\":[],\"catalogs\":[]}",
+                 "{\"profileID\":\"p\",\"savedAt\":\"yesterday\",\"forYou\":[],\"catalogs\":[]}",
+                 "{\"profileID\":\"p\",\"savedAt\":1,\"forYou\":[{\"id\":\"tt1\"}],\"catalogs\":[]}"] {
+        try Data(text.utf8).write(to: file)
+        if Store.load(inDirectory: folder) != nil { otherShapesRefused = false }
+    }
+    check(otherShapesRefused,
+          "an empty file, another JSON value, a copy without its date and a candidate without its fields read as nothing")
+    check(Store.save(copy, inDirectory: folder) && Store.load(inDirectory: folder) == copy && everything() == oneFile,
+          "and the next save replaces what was there")
+
+    // The same valid copy, followed by spaces up to the bound and then one byte past it. A JSON reader takes
+    // both, so only the bound tells them apart.
+    let written = try Data(contentsOf: file)
+    try (written + Data(repeating: 0x20, count: Store.maxFileBytes - written.count)).write(to: file)
+    let atBound = Store.load(inDirectory: folder)
+    try (written + Data(repeating: 0x20, count: Store.maxFileBytes + 1 - written.count)).write(to: file)
+    let pastBound = Store.load(inDirectory: folder)
+    check(Store.maxFileBytes == 1024 * 1024 && atBound == copy && pastBound == nil,
+          "a file larger than the bound of 1 MiB is not read at all")
+
+    let heavy = Retained(profileID: viewer, savedAt: today, forYou: [
+        make("tt6000001", "movie", "Heavy", poster: nil, summary: String(repeating: "s", count: Store.maxFileBytes)),
+    ], catalogs: [])
+    check(Store.save(copy, inDirectory: folder) && !Store.save(heavy, inDirectory: folder)
+            && Store.load(inDirectory: folder) == copy && everything() == oneFile,
+          "a copy too large to store is not written, and the earlier copy stays as it was")
+
+    let blocked = root.appendingPathComponent("not-a-folder", isDirectory: false)
+    try Data("x".utf8).write(to: blocked)
+    check(!Store.save(copy, inDirectory: blocked) && Store.load(inDirectory: blocked) == nil
+            && (try? Data(contentsOf: blocked)) == Data("x".utf8) && everything() == oneFile + ["not-a-folder"],
+          "a save that cannot be written says so and changes nothing")
+    try FileManager.default.removeItem(at: blocked)
+
+    // The same valid copy under another name, and a link to it where the store's file would be.
+    let elsewhere = root.appendingPathComponent("elsewhere.json", isDirectory: false)
+    try written.write(to: elsewhere)
+    try FileManager.default.removeItem(at: file)
+    try FileManager.default.createSymbolicLink(at: file, withDestinationURL: elsewhere)
+    check(Store.load(inDirectory: folder) == nil,
+          "a link at the file's place is not followed")
+    check(Store.clear(inDirectory: folder) && everything() == ["Caches", "elsewhere.json"]
+            && (try? Data(contentsOf: elsewhere)) == written,
+          "and clear removes the link, not what it points at")
+    try FileManager.default.removeItem(at: elsewhere)
+
+    try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+    check(Store.load(inDirectory: folder) == nil && Store.clear(inDirectory: folder) && everything() == ["Caches"],
+          "a folder at the file's place reads as nothing, and clear removes it")
+
+    // One launch whose sources answer, then one that is left before they do.
+    let firstLaunch = resolved(forYou: .answered(keptInterests), catalogs: .answered(record),
+                               retained: Store.load(inDirectory: folder))
+    if let save = firstLaunch.save { Store.save(save, inDirectory: folder) }
+    let nextDay = today.addingTimeInterval(oneDay)
+    let secondLaunch = resolved(retained: Store.load(inDirectory: folder), at: nextDay)
+    check(firstLaunch.save != nil && secondLaunch.forYou == keptInterests && secondLaunch.catalogs == record
+            && secondLaunch.save == nil,
+          "what one launch asked to save is what the next launch resolves from before its sources answer")
+    let shown = pick(forYou: secondLaunch.forYou, catalogs: secondLaunch.catalogs, scope: .all,
+                     continueWatching: [inProgress("tt3000002", "series")])
+    let shownToAll = pick(forYou: secondLaunch.forYou, catalogs: secondLaunch.catalogs, scope: .common,
+                          continueWatching: [inProgress("tt3000002", "series")])
+    check(ids(shown) == ["tt3000001", "tt3000003"] && encoded(shownToAll) == reference,
+          "and what was read from the file is selected like any other list: filtered for scope all, the common list for scope common")
+    check(Store.clear(inDirectory: folder) && isEmptyHanded(resolved(retained: Store.load(inDirectory: folder), at: nextDay)),
+          "after a clear the next launch has nothing to resolve from")
+} catch {
+    check(false, "disposable store fixture failed: \(error)")
 }
 
 // MARK: Result

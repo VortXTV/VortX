@@ -382,6 +382,8 @@ PROJECT = ROOT / "app/project.yml"
 PARITY = ROOT / "scripts/test-apple-parity-contracts.sh"
 PLAN_SOURCE = "app/SourcesShared/TopShelfPlan.swift"
 PLAN_TEST = "app/Tests/TopShelfPlanTests.swift"
+STORE = ROOT / "app/SourcesTV/TopShelfRecommendationStore.swift"
+STORE_SOURCE = "app/SourcesTV/TopShelfRecommendationStore.swift"
 PLAN_IMPORTS = ("Foundation", "CryptoKit")
 LONG_DASHES = ("\u2013", "\u2014")
 PLAN_OUTSIDE_STATE = ("FileManager", "UserDefaults", "Bundle", "ProcessInfo", "URLSession", "NotificationCenter",
@@ -478,12 +480,16 @@ def plan_build(script: str) -> Tuple[str, str, str]:
 
 
 def parity_contract(script: str) -> None:
-    """The plan's slice test is compiled beside the two real sources with the strict flags, and then run."""
+    """The plan's slice test is compiled beside the real sources with the strict flags, and then run.
+
+    The real sources are the snapshot contract, the plan and the store of retained recommendations, which no
+    other slice compiles.
+    """
     build, following, product = plan_build(script)
     words = build.replace("\\\n", " ").split()
     if words[0] != "swiftc":
         raise ValueError("the plan test is not compiled by swiftc")
-    for needed in STRICT_FLAGS + ("app/SourcesShared/TopShelfSnapshot.swift", PLAN_SOURCE):
+    for needed in STRICT_FLAGS + ("app/SourcesShared/TopShelfSnapshot.swift", PLAN_SOURCE, STORE_SOURCE):
         if needed not in words:
             raise ValueError(f"the plan test is compiled without {needed}")
     if following != product:
@@ -543,11 +549,11 @@ def _() -> None:
     parity_contract(read(PARITY))
 
 
-@check("a plan test that is compiled without a strict flag, without the plan or never run is refused")
+@check("a plan test that is compiled without a strict flag, without the plan or the store, or never run is refused")
 def _() -> None:
     script = read(PARITY)
     build, _, product = plan_build(script)
-    for dropped in STRICT_FLAGS + (PLAN_SOURCE,):
+    for dropped in STRICT_FLAGS + (PLAN_SOURCE, STORE_SOURCE):
         rejects(parity_contract, changed(script, build, changed(build, dropped + " ", "")))
     run = build + "\n" + product + "\n"
     rejects(parity_contract, changed(script, run, build + "\n"))
@@ -796,6 +802,153 @@ def _() -> None:
 def _() -> None:
     plan = read(PLAN)
     rejects(layout_contract, changed(plan, DECIDED, DECIDED.replace("layout(", "ownLayout(")))
+
+
+# The recommendations retained between launches
+
+RESOLVE = "static func resolve("
+RESOLVE_HELPERS = ("private static func usableCopy(", "private static func list(")
+RESOLVE_INPUTS = "catalogs: Freshness, retained: RetainedRecommendations?, profileID: String,\n"
+RESOLVE_FIRST = "let first = list(forYou, retained: kept?.forYou ?? [])\n"
+RESOLVE_KEPT = "let kept = usableCopy(retained, profileID: profileID, now: now)\n"
+DECIDING = ("scope", "RecommendationScope", "select", "isListable", "hasValidAction", "watchedIDs", "excluding",
+            "continueWatching", "forYouAllowed", "catalogsAllowed", "Gate", "GateInput", "isKids")
+CLOCK_READS = (
+    re.compile(r"(?<![A-Za-z0-9_])Date\s*\(\s*\)"),
+    re.compile(r"\.\s*now(?![A-Za-z0-9_])"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:timeIntervalSinceNow|CFAbsoluteTimeGetCurrent|DispatchTime|ContinuousClock"
+               r"|SuspendingClock|Calendar|TimeZone)(?![A-Za-z0-9_])"),
+)
+STORE_FOLDER = "FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first"
+STORE_OUTSIDE = ("containerURL", "forSecurityApplicationGroupIdentifier", "appGroupID", "appGroupSource",
+                 "TopShelfSnapshot", "UserDefaults", "NSUbiquitousKeyValueStore", "URLSession")
+OTHER_FOLDERS = ("documentDirectory", "applicationSupportDirectory", "libraryDirectory", "temporaryDirectory",
+                 "NSTemporaryDirectory", "NSHomeDirectory", "homeDirectoryForCurrentUser")
+IMPORTS = re.compile(r"^[ \t]*(?:@[A-Za-z_]+[ \t]+)*import[ \t]+([A-Za-z_][A-Za-z0-9_.]*)", flags=re.M)
+
+
+def resolve_contract(plan: str) -> None:
+    """`resolve` only chooses lists: it is handed nothing, and reads nothing, that decides what may be shown.
+
+    A retained copy can be a week old, from before the profile became Kids, hid a rail or moved to a folder
+    other apps can read. It is safe to use only because every list `resolve` returns is filtered again by
+    `select` under today's rules. That holds for as long as `resolve` cannot filter: it takes no scope and
+    its body, and the two helpers it calls, name no rule of the selection or the gate.
+    """
+    code = scan(plan, keep_literals=False)
+    body = block(code, RESOLVE)
+    start = code.index(RESOLVE)
+    text = code[start:code.index("{", start)] + body
+    for helper in RESOLVE_HELPERS:
+        if helper.split("func ")[1] not in body:
+            raise ValueError(f"resolve no longer calls {helper}")
+        text += block(code, helper)
+    for name in DECIDING:
+        if mentions(text, name):
+            raise ValueError(f"resolve reads {name}")
+
+
+def clock_contract(plan: str) -> None:
+    """The plan never reads the clock: the moment a rule needs is one of its arguments.
+
+    The seven days a retained copy may be used and the cooldown of the wide-art pass are both measured from
+    values the caller passes in, so one slice test can stand at any moment it likes and the same inputs always
+    give the same publication.
+    """
+    code = scan(plan, keep_literals=False)
+    for reading in CLOCK_READS:
+        found = reading.search(code)
+        if found:
+            raise ValueError(f"the plan reads the clock: {found.group(0)}")
+
+
+def store_contract(store: str) -> None:
+    """The retained recommendations stay in the app's own cache folder.
+
+    They are what a viewer was recommended, so they must never be written where another app can read: the
+    store names one folder, the cache folder of the app itself, and no App Group, shared container, preference
+    store or network. It imports Foundation alone, so the plan's slice test can compile it.
+    """
+    code = scan(store, keep_literals=False)
+    if IMPORTS.findall(code) != ["Foundation"]:
+        raise ValueError("the store imports something other than Foundation")
+    for name in STORE_OUTSIDE + OTHER_FOLDERS:
+        if mentions(code, name):
+            raise ValueError(f"the store reaches {name}")
+    if "group." in scan(store, keep_literals=True):
+        raise ValueError("the store names an App Group")
+    if code.count("FileManager.default.urls(") != 1 or not mentions(code, "cachesDirectory"):
+        raise ValueError("the store no longer takes its folder from the one cache folder lookup")
+
+
+@check("resolve takes no scope and names no rule of the selection or the gate")
+def _() -> None:
+    resolve_contract(read(PLAN))
+
+
+@check("a resolve that is handed the scope is refused")
+def _() -> None:
+    plan = read(PLAN)
+    handed = RESOLVE_INPUTS.replace("profileID: String,", "profileID: String, scope: RecommendationScope,")
+    rejects(resolve_contract, changed(plan, RESOLVE_INPUTS, handed))
+
+
+@check("a resolve that filters a retained list itself, in its body or in a helper, is refused")
+def _() -> None:
+    plan = read(PLAN)
+    filtered = RESOLVE_FIRST.replace("kept?.forYou ?? []", "(kept?.forYou ?? []).filter { isListable($0) }")
+    rejects(resolve_contract, changed(plan, RESOLVE_FIRST, filtered))
+    helper = "case .pending: return (retained, false)\n"
+    inside = helper.replace("(retained,", "(retained.filter { isListable($0) },")
+    rejects(resolve_contract, changed(plan, helper, inside))
+
+
+@check("a resolve that no longer goes through its checked helpers is refused")
+def _() -> None:
+    plan = read(PLAN)
+    rejects(resolve_contract, changed(plan, RESOLVE_KEPT, "let kept = retained\n"))
+
+
+@check("the plan never reads the clock")
+def _() -> None:
+    clock_contract(read(PLAN))
+
+
+@check("a plan that asks for the current moment itself is refused")
+def _() -> None:
+    plan = read(PLAN)
+    moments = ("Date()", "Date.now", ".now", "Date(timeIntervalSinceNow: 0)", "Calendar.current.startOfDay(for: now)")
+    for moment in moments:
+        asked = RESOLVE_KEPT.replace("now: now", "now: " + moment)
+        rejects(clock_contract, changed(plan, RESOLVE_KEPT, asked))
+
+
+@check("the store keeps its one file in the app's own cache folder and reaches no group, preference or network")
+def _() -> None:
+    store_contract(read(STORE))
+
+
+@check("a store that writes into an App Group container is refused")
+def _() -> None:
+    store = read(STORE)
+    container = 'FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.0123456789abcdef.1")'
+    rejects(store_contract, changed(store, STORE_FOLDER, container))
+    beside = STORE_FOLDER + '?.appendingPathComponent("../../../Shared/AppGroup/group.0123456789abcdef.2")'
+    rejects(store_contract, changed(store, STORE_FOLDER, beside))
+    shared = "TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: FileManager.default.temporaryDirectory)"
+    rejects(store_contract, changed(store, STORE_FOLDER, shared))
+
+
+@check("a store that uses another folder, a path of its own, a preference or another framework is refused")
+def _() -> None:
+    store = read(STORE)
+    for folder in (".documentDirectory", ".applicationSupportDirectory"):
+        rejects(store_contract, changed(store, STORE_FOLDER, STORE_FOLDER.replace(".cachesDirectory", folder)))
+    preference = "        UserDefaults.standard.set(fileName, forKey: fileName)\n"
+    opening = "    private static func cacheDirectory() -> URL? {\n"
+    rejects(store_contract, changed(store, opening, opening + preference))
+    rejects(store_contract, changed(store, "import Foundation\n", "import Foundation\nimport TVServices\n"))
+    rejects(store_contract, changed(store, STORE_FOLDER, 'URL(fileURLWithPath: "/var/tmp")'))
 
 
 def main() -> int:

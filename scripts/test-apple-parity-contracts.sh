@@ -34,6 +34,7 @@ swiftc -strict-concurrency=complete -warnings-as-errors \
 "$build_dir/top-shelf"
 swiftc -strict-concurrency=complete -warnings-as-errors \
   app/SourcesShared/TopShelfSnapshot.swift app/SourcesShared/TopShelfPlan.swift \
+  app/SourcesTV/TopShelfRecommendationStore.swift \
   app/Tests/TopShelfPlanTests.swift -o "$build_dir/top-shelf-plan"
 "$build_dir/top-shelf-plan"
 swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
