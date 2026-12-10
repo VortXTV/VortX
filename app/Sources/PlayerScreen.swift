@@ -70,6 +70,24 @@ private final class TimePosClock: ObservableObject {
     @Published var position: Double = 0
 }
 
+/// The buffered-ahead edge for the seek bar's grey band. mpv reports it about twice a second; like
+/// TimePosClock it lives outside PlayerScreen's observed state and only the band leaves draw it.
+private final class PlaybackBufferClock: ObservableObject {
+    @Published private(set) var bufferedTime: Double = 0
+
+    func update(_ seconds: Double) {
+        guard seconds != bufferedTime else { return }
+        bufferedTime = seconds
+    }
+}
+
+/// Where the pointer hovers over the seek bar (macOS). Every pointer move rewrites it, so only the
+/// preview overlay leaf observes it; PlayerScreen holds it without observing.
+private final class SeekHoverPreview: ObservableObject {
+    @Published var time: Double?
+    @Published var ratio: CGFloat?
+}
+
 private struct PlayerTimeLabel: View {
     @ObservedObject var clock: TimePosClock
     var opacity: Double = 1
@@ -145,8 +163,8 @@ private struct PlayerStyledSeekSlider: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var gestureActive = false
     @State private var dragActive = false
+    @ObservedObject var buffer: PlaybackBufferClock
     let duration: Double
-    let bufferedTime: Double
     let width: CGFloat
     let accent: Color
     let animated: Bool
@@ -158,7 +176,7 @@ private struct PlayerStyledSeekSlider: View {
     var progress: Double { PlayerSeekInteractionPolicy.fraction(position, duration: duration) }
     var artwork: SeekBarTrack {
         SeekBarTrack(style: selectedStyle, progress: progress, accent: accent,
-                     buffered: scrubbing ? 0 : PlayerSeekInteractionPolicy.fraction(bufferedTime, duration: duration),
+                     buffered: scrubbing ? 0 : PlayerSeekInteractionPolicy.fraction(buffer.bufferedTime, duration: duration),
                      animated: PlayerSeekInteractionPolicy.animates(requested: animated, scrubbing: scrubbing, reduceMotion: reduceMotion))
     }
 
@@ -225,8 +243,8 @@ private struct PlayerStyledSeekSlider: View {
 
 private struct PlayerBufferedBand: View {
     @ObservedObject var clock: TimePosClock
+    @ObservedObject var buffer: PlaybackBufferClock
     let duration: Double
-    let bufferedTime: Double
     let trackWidth: CGFloat
     let sliderInset: CGFloat
     let height: CGFloat
@@ -234,7 +252,7 @@ private struct PlayerBufferedBand: View {
     var body: some View {
         if duration > 0 {
             let head = min(1, max(0, clock.position / duration))
-            let ahead = min(1, max(0, bufferedTime / duration))
+            let ahead = min(1, max(0, buffer.bufferedTime / duration))
             if ahead > head {
                 let sx = sliderInset + CGFloat(head) * trackWidth
                 let width = CGFloat(ahead - head) * trackWidth
@@ -256,7 +274,7 @@ private struct PlayerSeekSliderSurface: View {
     @Binding var scrubbing: Bool
     @Binding var scrubTarget: Double
     let duration: Double
-    let bufferedTime: Double
+    let buffer: PlaybackBufferClock
     let size: CGSize
     let chapterFractions: [Double]
     let accent: Color
@@ -271,7 +289,7 @@ private struct PlayerSeekSliderSurface: View {
     var body: some View {
         #if os(iOS) || os(macOS)
         PlayerStyledSeekSlider(clock: clock, scrubbing: $scrubbing, scrubTarget: $scrubTarget,
-                               duration: duration, bufferedTime: bufferedTime, width: size.width,
+                               buffer: buffer, duration: duration, width: size.width,
                                accent: accent, animated: animated,
                                onScrubChanged: onScrubChanged, onEditingChanged: onEditingChanged)
 #if os(macOS)
@@ -297,7 +315,7 @@ private struct PlayerSeekSliderSurface: View {
             .tint(accent)
             .overlay {
                 if !scrubbing {
-                    PlayerBufferedBand(clock: clock, duration: duration, bufferedTime: bufferedTime,
+                    PlayerBufferedBand(clock: clock, buffer: buffer, duration: duration,
                                        trackWidth: trackWidth, sliderInset: sliderInset, height: size.height)
                 }
             }
@@ -389,7 +407,7 @@ private struct PlayerSeekTimelineTrack: View {
     @Binding var scrubbing: Bool
     @Binding var scrubTarget: Double
     let duration: Double
-    let bufferedTime: Double
+    let buffer: PlaybackBufferClock
     let size: CGSize
     let chapterFractions: [Double]
     let accent: Color
@@ -398,7 +416,8 @@ private struct PlayerSeekTimelineTrack: View {
     let showSkipEditor: Bool
     let skipEditStart: Double
     let skipEditEnd: Double
-    let hoverPreviewTime: Double?
+    let hover: SeekHoverPreview
+    let thumbnails: ScrubThumbnailsStore
     let onScrubChanged: (Double) -> Void
     let onEditingChanged: (Bool) -> Void
     let onHoverPreviewChanged: (Double?) -> Void
@@ -406,7 +425,7 @@ private struct PlayerSeekTimelineTrack: View {
 
     var body: some View {
         PlayerSeekSliderSurface(clock: clock, scrubbing: $scrubbing, scrubTarget: $scrubTarget,
-                                duration: duration, bufferedTime: bufferedTime, size: size,
+                                duration: duration, buffer: buffer, size: size,
                                 chapterFractions: chapterFractions, accent: accent, animated: animated, onScrubChanged: onScrubChanged,
                                 onEditingChanged: onEditingChanged, onHoverPreviewChanged: onHoverPreviewChanged)
             #if !os(tvOS)
@@ -417,10 +436,60 @@ private struct PlayerSeekTimelineTrack: View {
             }
             #endif
             .overlay(alignment: .bottomLeading) {
-                if scrubbing || hoverPreviewTime != nil {
-                    preview(hoverPreviewTime ?? scrubTarget, size.width)
-                }
+                PlayerSeekPreviewOverlay(hover: hover, thumbnails: thumbnails, scrubbing: scrubbing,
+                                         scrubTarget: scrubTarget, width: size.width, preview: preview)
             }
+    }
+}
+
+/// Previous/next chapter in the skip editor. Which chapters exist depends on the playback position, so
+/// this leaf follows the clock itself instead of re-rendering the player body on every tick.
+private struct PlayerChapterStepButtons: View {
+    @ObservedObject var clock: TimePosClock
+    let boundaries: [Double]
+    let seek: (Double, String) -> Void
+
+    var body: some View {
+        let previous = boundaries.last(where: { $0 < clock.position - 1.0 })
+        let next = boundaries.first(where: { $0 > clock.position + 0.5 })
+        HStack(spacing: 2) {
+            Button {
+                if let previous { seek(previous, "chapter-previous") }
+            } label: {
+                Image(systemName: "backward.end.fill").font(.caption)
+                    .foregroundStyle(previous != nil ? .white : .white.opacity(0.3))
+                    .padding(4)
+            }
+            .buttonStyle(.plain).disabled(previous == nil)
+            .skipDBTooltip("Previous chapter")
+            Button {
+                if let next { seek(next, "chapter-next") }
+            } label: {
+                Image(systemName: "forward.end.fill").font(.caption)
+                    .foregroundStyle(next != nil ? .white : .white.opacity(0.3))
+                    .padding(4)
+            }
+            .buttonStyle(.plain).disabled(next == nil)
+            .skipDBTooltip("Next chapter")
+        }
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+/// The trickplay bubble above the seek bar: the only view that follows hover moves and newly decoded
+/// preview frames, so neither re-renders the bottom bar or the player body.
+private struct PlayerSeekPreviewOverlay: View {
+    @ObservedObject var hover: SeekHoverPreview
+    @ObservedObject var thumbnails: ScrubThumbnailsStore
+    let scrubbing: Bool
+    let scrubTarget: Double
+    let width: CGFloat
+    let preview: (Double, CGFloat) -> AnyView
+
+    var body: some View {
+        if scrubbing || hover.time != nil {
+            preview(hover.time ?? scrubTarget, width)
+        }
     }
 }
 
@@ -684,8 +753,11 @@ private struct PlayerBottomTimeline: View {
     let clock: TimePosClock
     let durationText: String
     let endsAtText: String?
-    let hasThumbnail: Bool
+    /// Observed here (not by PlayerScreen) so a decoded preview frame only re-renders the timeline.
+    @ObservedObject var thumbnails: ScrubThumbnailsStore
     let track: (CGSize) -> PlayerSeekTimelineTrack
+
+    private var hasThumbnail: Bool { thumbnails.image != nil }
 
     var body: some View {
         #if os(iOS)
@@ -1643,10 +1715,20 @@ struct PlayerScreen: View {
     ]
 
     @StateObject private var coordinator = MPVMetalPlayerView.Coordinator()
-    @StateObject private var scrubThumbnails = ScrubThumbnailsStore()
+    /// Held, not observed: hovering or scrubbing publishes preview frames several times per pointer move,
+    /// and only the timeline and its preview overlay leaf render them.
+    @State private var scrubThumbnails = ScrubThumbnailsStore()
     @State private var localTrickplayCaptureBreaker = TrickplayLocalCaptureBreaker()
-    @State private var hoverPreviewTime: Double?
-    @State private var hoverPreviewRatio: CGFloat?
+    /// Seek-bar pointer hover. Only PlayerSeekPreviewOverlay observes it.
+    @State private var seekHoverPreview = SeekHoverPreview()
+    private var hoverPreviewTime: Double? {
+        get { seekHoverPreview.time }
+        nonmutating set { seekHoverPreview.time = newValue }
+    }
+    private var hoverPreviewRatio: CGFloat? {
+        get { seekHoverPreview.ratio }
+        nonmutating set { seekHoverPreview.ratio = newValue }
+    }
     @State private var lastLocalTrickplayCapture = -1000.0
     @State private var localTrickplayCaptureInFlight = false
     @State private var localTrickplayCaptureGeneration: UInt64 = 0
@@ -1681,7 +1763,10 @@ struct PlayerScreen: View {
     @State private var appliedSize = false
     @State private var appliedInitialResume = false   // the launch-offset seek runs once; switches use nudgeResume
     @State private var markedWatched = false           // ~90%/EOF watched marker fires once per title (mirrors tvOS)
-    @State private var watchedDwell = WatchedPlaybackDwell<PlayerLoadToken>()
+    private var watchedDwell: WatchedPlaybackDwell<PlayerLoadToken> {
+        get { tickLedger.watchedDwell }
+        nonmutating set { tickLedger.watchedDwell = newValue }
+    }
     @State private var autoAddedThisPlayback = false    // D8/D9: the ~60s auto-add + watch-ping fires once per playback
     @AppStorage("stremiox.autoAddLibrary") private var autoAddLibrary = true   // "Auto-add watched to Library" (default ON)
     @State private var buffering = true
@@ -1689,11 +1774,24 @@ struct PlayerScreen: View {
     @State private var timePosClock = TimePosClock()
     private var currentTime: Double {
         get { timePosClock.position }
-        nonmutating set { timePosClock.position = newValue }
+        nonmutating set {
+            timePosClock.position = newValue
+            refreshUpNextRemaining()
+        }
     }
     @State private var duration = 0.0
-    @State private var completionEvidence = PlaybackCompletionEvidence<PlayerLoadToken>()
-    @State private var bufferedTime = 0.0   // buffered-ahead edge (seconds) for the YouTube-style grey scrubber band
+    private var completionEvidence: PlaybackCompletionEvidence<PlayerLoadToken> {
+        get { tickLedger.completionEvidence }
+        nonmutating set { tickLedger.completionEvidence = newValue }
+    }
+    /// Buffered-ahead edge (seconds) for the YouTube-style grey scrubber band. Only the band leaves observe it.
+    @State private var bufferClock = PlaybackBufferClock()
+    private var bufferedTime: Double {
+        get { bufferClock.bufferedTime }
+        nonmutating set { bufferClock.update(newValue) }
+    }
+    /// The Up Next countdown second, written only when it changes (see PlayerTickPresentation).
+    @State private var upNextRemainingSeconds: Int?
     /// This screen's identity in FullscreenPlaybackGate, so a repeated onAppear counts it once.
     @State private var playbackGateToken = UUID()
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
@@ -1762,6 +1860,17 @@ struct PlayerScreen: View {
         var lastPointerPresence = -Double.infinity
     }
     @State private var controlsHideClock = ControlsHideClock()
+    /// Values written on every engine tick that no view renders. A plain reference, like ControlsHideClock:
+    /// recording a tick must not invalidate this entire player. Value types and semantics are unchanged.
+    private final class PlayerTickLedger {
+        var completionEvidence = PlaybackCompletionEvidence<PlayerLoadToken>()
+        var watchedDwell = WatchedPlaybackDwell<PlayerLoadToken>()
+        var lastRawTimePos: Double = -1
+        var lastRawTimePosOwner: PlayerLoadToken?
+        var lastRawTimePosMountGeneration: UInt64 = 0
+        var autoSkipCountdown = AutoSkipCountdownState()
+    }
+    @State private var tickLedger = PlayerTickLedger()
     // Sleep timer (#5): pause playback after a set time, or stop at the end of the current episode.
     @State private var sleepMinutes: Int? = nil        // nil = off (unless sleepAtEpisodeEnd)
     @State private var sleepAtEpisodeEnd = false        // stop at episode end instead of auto-advancing
@@ -1792,6 +1901,10 @@ struct PlayerScreen: View {
     private static let idleWatchTimeout: TimeInterval = 4 * 60 * 60   // 4h of no interaction -> "Still watching?"
     private static let idleAutoAdvanceLimit = 4                       // 4 back-to-back auto-advances, zero input -> same
     @State private var showExternalChooser = false   // "Play in another app" sheet
+    /// Installed external players, looked up once per chooser opening. The dialog builders run on every
+    /// body evaluation, and each lookup is a LaunchServices query per known player.
+    private final class ExternalPlayerTargetCache { var targets: [ExternalPlayer.Target]? }
+    @State private var externalPlayerTargets = ExternalPlayerTargetCache()
     #if !os(tvOS)
     // Skip-segment editor state (iOS/Mac only). Submits keyless to skip.vortx.tv; also to skipdb.tv
     // when the user has a community key. The editor is available for any tt####### title.
@@ -1864,9 +1977,18 @@ struct PlayerScreen: View {
     @State private var retiredResumePersistenceFloor: DeferredResumeSeekReconciliationPolicy.RetiredPersistenceFloor?
     /// Latest provenance-accepted engine tick, recorded before presentation gates. The deferred-resume watchdog
     /// must reconcile against the real engine position, never the optimistic resume target shown in the UI.
-    @State private var lastRawTimePos: Double = -1
-    @State private var lastRawTimePosOwner: PlayerLoadToken?
-    @State private var lastRawTimePosMountGeneration: UInt64 = 0
+    private var lastRawTimePos: Double {
+        get { tickLedger.lastRawTimePos }
+        nonmutating set { tickLedger.lastRawTimePos = newValue }
+    }
+    private var lastRawTimePosOwner: PlayerLoadToken? {
+        get { tickLedger.lastRawTimePosOwner }
+        nonmutating set { tickLedger.lastRawTimePosOwner = newValue }
+    }
+    private var lastRawTimePosMountGeneration: UInt64 {
+        get { tickLedger.lastRawTimePosMountGeneration }
+        nonmutating set { tickLedger.lastRawTimePosMountGeneration = newValue }
+    }
     @State private var warmedEpisodeID: String?      // next-episode source already warmed this episode (F6 preload)
     @State private var preparingEpisodeID: String?
     @State private var preparedEpisode: PlayerEpisodeStream?
@@ -1882,7 +2004,9 @@ struct PlayerScreen: View {
     @State private var showWatchParty = false
     @State private var watchPartyOwnerGeneration = UUID()
     @State private var watchPartyPanelModel: WatchPartyPanelModel?
-    @ObservedObject private var watchPartyAuthOwner = VortXSyncManager.shared
+    /// Not observed: its sign-in publishers are subscribed explicitly (.onReceive), and observing the whole
+    /// manager re-rendered this player on every sync status write during playback.
+    private var watchPartyAuthOwner: VortXSyncManager { VortXSyncManager.shared }
     @State private var grabbedFrame: GrabbedFrame?   // a captured still, pending the share sheet (#24 frame grab)
     // Current-episode tracking for in-place episode switching: seeded from the launch values, updated on
     // every Next/Prev/list switch so progress, the watched marker, Continue-Watching, skip timestamps,
@@ -2292,7 +2416,17 @@ struct PlayerScreen: View {
     @State private var upNextSuppressed = false           // user tapped Watch Credits: hide the band + don't auto-advance this episode
     @State private var apiSkipCandidates: [SegmentCandidate] = []
     @State private var currentSkip: SkipSegment?
-    @State private var autoSkipCountdown = AutoSkipCountdownState()
+    /// The authoritative countdown lives in the tick ledger: `advance` writes its position on every tick.
+    /// Body reads the rendered copy, which changes only when something visible does.
+    @State private var autoSkipCountdownShown = AutoSkipCountdownState()
+    private var autoSkipCountdown: AutoSkipCountdownState {
+        get { tickLedger.autoSkipCountdown }
+        nonmutating set {
+            tickLedger.autoSkipCountdown = newValue
+            let shown = newValue.renderedState
+            if shown != autoSkipCountdownShown { autoSkipCountdownShown = shown }
+        }
+    }
     @State private var autoSkipDelaySeconds = AutoSkipSettings.delaySeconds()
     @State private var skipFetchOwner: SkipLookupRequestOwner<PlayerLoadToken>?
     @State private var skipFetchAttempt: UUID?
@@ -2359,6 +2493,8 @@ struct PlayerScreen: View {
         .onValueChange(of: allEpisodeRefs) { _ in
             consumePendingManualEpisodeNavigationIfReady()
         }
+        // Position writes refresh the countdown themselves; a new or cleared duration must too.
+        .onValueChange(of: duration) { _ in refreshUpNextRemaining() }
         .onValueChange(of: sourceSwitchGeneration) { _ in
             fetchSkipTimestamps()
             cancelDirectResumeInventoryRefresh()
@@ -2685,7 +2821,7 @@ struct PlayerScreen: View {
             // Suppressed while locked: the pill is a tap-to-seek affordance, and the whole point of the
             // lock is that no stray tap can move playback.
             if hasStartedPlaying, let seg = currentSkip,
-               !autoSkipCountdown.isSuppressed(for: seg),
+               !autoSkipCountdownShown.isSuppressed(for: seg),
                PlayerSkipChromePolicy.showsPrompt(controlsVisible: controlsVisible,
                                                  sharesChrome: skipSharesChrome),
                !isLocked, panel == nil, !loadFailed, !stillWatchingPrompt,
@@ -2818,6 +2954,8 @@ struct PlayerScreen: View {
             // the (possibly huge) meta_details payload while the covered detail page is not visible. Cleared
             // in onDisappear. Depth-counted, so a trailer-over-detail then a real player stays active.
             core.setPlayerActive(true)
+            // Progress-only sync uploads wait while this player plays; pause and close flush them.
+            VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken)
             if let downloadedPlayback {
                 #if os(macOS)
                 // A rejected new mount must still unwind the original fullscreen owner correctly.
@@ -2950,6 +3088,7 @@ struct PlayerScreen: View {
             invalidateLocalTrickplayCapture()
             cancelAssetSanityObservationDeadline()
             core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
+            VortXSyncManager.shared.releasePlaybackProgressUploads(owner: playbackGateToken)
             hideTask?.cancel(); hideTask = nil; loadTimeout?.cancel(); autoRetryTask?.cancel()
             stallWatchdog?.cancel(); recoveryDeadline?.cancel(); skipFetchTask?.cancel()
             cancelPostFrameResumeSeekWatchdog()
@@ -3008,7 +3147,7 @@ struct PlayerScreen: View {
         #endif
         .confirmationDialog("Play in another app", isPresented: $showExternalChooser,
                             titleVisibility: .visible) {
-            ForEach(ExternalPlayer.installed) { target in
+            ForEach(externalChooserTargets) { target in
                 Button(target.name) {
                     let externalHandoffURL = curURL ?? url
                     let externalHandoffSessionID = playbackSessionID
@@ -3966,6 +4105,9 @@ struct PlayerScreen: View {
                 if b { localNNTPStallRecovery.suspend() }
                 // The engine writes position ticks at most every 30 s; make the latest one durable on pause.
                 if b { core.flushNativeProgress() }
+                // A pause uploads the progress held while playing; playing again holds it once more.
+                if b { VortXSyncManager.shared.releasePlaybackProgressUploads(owner: playbackGateToken) }
+                else { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken) }
                 #if os(iOS) || os(macOS)
                 if b {
                     suspendAVReplacementFirstFrameDeadline()
@@ -4256,10 +4398,22 @@ struct PlayerScreen: View {
         }
     }
 
+    /// The chooser's installed players: none while it is closed, one LaunchServices pass per opening.
+    private var externalChooserTargets: [ExternalPlayer.Target] {
+        guard showExternalChooser else {
+            externalPlayerTargets.targets = nil   // look again next time: a player may be installed meanwhile
+            return []
+        }
+        if let cached = externalPlayerTargets.targets { return cached }
+        let installed = ExternalPlayer.installed
+        externalPlayerTargets.targets = installed
+        return installed
+    }
+
     /// Helper text for the "Play in another app" sheet, names installed players, or nudges the
     /// user to install one (in the Simulator none are installed, so this shows the install hint).
     private var externalChooserMessage: String {
-        let names = ExternalPlayer.installed.map(\.name)
+        let names = externalChooserTargets.map(\.name)
         if names.isEmpty {
             return "Send this stream elsewhere. Install Infuse or VLC to play directly from here."
         }
@@ -8275,10 +8429,15 @@ struct PlayerScreen: View {
     /// sit through the credits. nil hides the band. The EOF handler does the actual advance at 0.
     private var upNextRemaining: Int? {
         guard hasStartedPlaying, !loadFailed, canNextEpisode, !upNextSuppressed,
-              !skipEditActive, duration > 60, currentTime > 0 else { return nil }
-        let remaining = duration - currentTime
-        guard remaining > 0, remaining <= 20 else { return nil }
-        return Int(remaining.rounded(.up))
+              !skipEditActive else { return nil }
+        return upNextRemainingSeconds
+    }
+
+    /// Body renders the Up Next countdown from this whole-second state, never from the raw clock, so a
+    /// playback tick re-renders the player only when the visible second changes (the last 20 s).
+    private func refreshUpNextRemaining() {
+        let stretch = PlayerTickPresentation.upNextRemainingSeconds(duration: duration, position: timePosClock.position)
+        if upNextRemainingSeconds != stretch { upNextRemainingSeconds = stretch }
     }
     /// The label of the episode that plays next, for the Up Next band.
     private var nextEpisodeLabel: String? {
@@ -8298,7 +8457,9 @@ struct PlayerScreen: View {
     /// Watch Credits. Shown bottom-trailing in the final stretch; touch/click, so no focus wiring needed.
     private var upNextBand: some View {
         let interactionMediaID = autoSkipMediaIdentity
-        let interactionEpoch = autoSkipCountdown.epoch
+        // Read through the rendered copy: this band can show with no skip prompt, and a new epoch must
+        // re-render it so its buttons capture the current one.
+        let interactionEpoch = autoSkipCountdownShown.epoch
         return HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("UP NEXT").font(.caption2.weight(.bold)).tracking(1).foregroundStyle(.white.opacity(0.7))
@@ -9731,13 +9892,13 @@ struct PlayerScreen: View {
 
     private var bottomTimeline: PlayerBottomTimeline {
         PlayerBottomTimeline(clock: timePosClock, durationText: timeString(duration),
-                             endsAtText: endsAtClock, hasThumbnail: scrubThumbnails.image != nil) { size in
+                             endsAtText: endsAtClock, thumbnails: scrubThumbnails) { size in
             PlayerSeekTimelineTrack(
                 clock: timePosClock,
                 scrubbing: $scrubbing,
                 scrubTarget: $scrubTarget,
                 duration: duration,
-                bufferedTime: bufferedTime,
+                buffer: bufferClock,
                 size: size,
                 chapterFractions: chapterFractions,
                 accent: Theme.Palette.accent,
@@ -9746,7 +9907,8 @@ struct PlayerScreen: View {
                 showSkipEditor: skipEditorTimelineValues.visible,
                 skipEditStart: skipEditorTimelineValues.start,
                 skipEditEnd: skipEditorTimelineValues.end,
-                hoverPreviewTime: hoverPreviewTime,
+                hover: seekHoverPreview,
+                thumbnails: scrubThumbnails,
                 onScrubChanged: { scrubThumbnails.show(time: $0) },
                 onEditingChanged: { editing in
                     if editing { watchedDwell.reset() }
@@ -9885,30 +10047,10 @@ struct PlayerScreen: View {
                 .fixedSize()
 
                 if hasChapters {
-                    let boundaries = chapterFractions.map { $0 * duration }
-                    let prevCh = boundaries.last(where: { $0 < currentTime - 1.0 })
-                    let nextCh = boundaries.first(where: { $0 > currentTime + 0.5 })
-                    HStack(spacing: 2) {
-                        Button {
-                            if let t = prevCh { issueSeek(to: t, reason: "chapter-previous") }
-                        } label: {
-                            Image(systemName: "backward.end.fill").font(.caption)
-                                .foregroundStyle(prevCh != nil ? .white : .white.opacity(0.3))
-                                .padding(4)
-                        }
-                        .buttonStyle(.plain).disabled(prevCh == nil)
-                        .skipDBTooltip("Previous chapter")
-                        Button {
-                            if let t = nextCh { issueSeek(to: t, reason: "chapter-next") }
-                        } label: {
-                            Image(systemName: "forward.end.fill").font(.caption)
-                                .foregroundStyle(nextCh != nil ? .white : .white.opacity(0.3))
-                                .padding(4)
-                        }
-                        .buttonStyle(.plain).disabled(nextCh == nil)
-                        .skipDBTooltip("Next chapter")
+                    PlayerChapterStepButtons(clock: timePosClock,
+                                             boundaries: chapterFractions.map { $0 * duration }) { target, reason in
+                        issueSeek(to: target, reason: reason)
                     }
-                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                 }
             }
         )
@@ -10282,9 +10424,9 @@ struct PlayerScreen: View {
 
     private func autoSkipRemaining(for segment: SkipSegment) -> Double? {
         guard autoSkipDelaySeconds > 0,
-              !autoSkipCountdown.isSuppressed(for: segment),
-              autoSkipCountdown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
-        return max(0, autoSkipDelaySeconds - autoSkipCountdown.accruedPlaybackSeconds)
+              !autoSkipCountdownShown.isSuppressed(for: segment),
+              autoSkipCountdownShown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
+        return max(0, autoSkipDelaySeconds - autoSkipCountdownShown.accruedPlaybackSeconds)
     }
 
     private func skipImmediately(_ segment: SkipSegment) {
@@ -10322,6 +10464,7 @@ struct PlayerScreen: View {
 
     private func skipPill(_ segment: SkipSegment) -> some View {
         let interactionMediaID = autoSkipMediaIdentity
+        // The ledger and rendered epochs are equal; body already depends on the rendered copy here.
         let interactionEpoch = autoSkipCountdown.epoch
         return VStack {
             Spacer()

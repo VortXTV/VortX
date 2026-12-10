@@ -37,6 +37,7 @@ xcrun swiftc -swift-version 6 -O -parse-as-library \
   app/SourcesShared/ChipButtonStyle.swift app/SourcesShared/SkipEditPolicy.swift \
   app/SourcesShared/VisualEffects.swift app/SourcesShared/ReducedMotion.swift \
   app/Sources/Player/PlaybackMetadataFacts.swift app/Sources/Player/PlaybackMetadataPills.swift \
+  app/SourcesShared/PlayerKeyboardShortcuts.swift \
   app/Tests/PlayerSeekTimelineConstructionTests.swift -o "$timeline_test_dir/construction"
 "$timeline_test_dir/construction"
 node --test test/apple-player-timeline-boundaries.test.js
