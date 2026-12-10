@@ -26,6 +26,22 @@
 
 import Foundation
 
+/// The payload shape the reader at the previous commit decodes: three payload keys and five row keys, all
+/// with synthesized decoding. It stands in for an earlier extension reading a file this build wrote, which
+/// is what an app downgrade produces.
+private struct EarlierReaderPayload: Decodable {
+    struct Row: Decodable, Equatable {
+        let id: String
+        let type: String
+        let title: String
+        let poster: String?
+        let progress: Double
+    }
+    let version: Int
+    let writtenAt: Date
+    let items: [Row]
+}
+
 // `@main` rather than the top-level script style the other two test files use: those are ONE file run
 // with `swift <file>`, where top-level code is legal. This one compiles the real TopShelfSnapshot.swift
 // beside it, and in a multi-file build top-level code has no home, so the entry point is explicit.
@@ -1203,6 +1219,347 @@ check(mergedRich == [pendingRich[0].replacingPoster(previouslyPublished[0].poste
       "a progress-only merge carries the managed poster forward and keeps the pending row's new fields and progress")
 check(TopShelfSnapshot.PrivatePublicationPolicy.mergingCurrentProgress(pending: pendingRich, previouslyPublished: []) == pendingRich,
       "a row with no remembered managed poster is published as it is")
+
+// MARK: Content envelope
+
+section("the content envelope adds recommended titles, a layout and labels as optional keys at version 1")
+
+do {
+    let fixtureRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+    let directory = fixtureRoot.appendingPathComponent("vortx-top-shelf-envelope-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("snapshot.json", isDirectory: false)
+    func rawObject() throws -> [String: Any] {
+        try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any] ?? [:]
+    }
+    func rawPayload() throws -> TopShelfSnapshot.Payload {
+        try decoder.decode(TopShelfSnapshot.Payload.self, from: Data(contentsOf: file))
+    }
+    func withoutSummary(_ item: TopShelfSnapshot.Item) -> TopShelfSnapshot.Item {
+        TopShelfSnapshot.Item(id: item.id, type: item.type, title: item.title, poster: item.poster, progress: item.progress,
+                              wide: item.wide, context: item.context, genre: item.genre)
+    }
+
+    let continuing = (0..<3).map { index in
+        TopShelfSnapshot.Item(id: "tt000000\(index)", type: index == 1 ? "series" : "movie", title: "Continuing \(index)",
+                              poster: "https://fixture.invalid/continuing/\(index).jpg", progress: Double(index + 1) / 4,
+                              context: "Continue Watching", summary: "Summary \(index)", genre: "Drama")
+    }
+    let suggested = (0..<TopShelfSnapshot.maxRecommended).map { index in
+        TopShelfSnapshot.Item(id: "tt100000\(index)", type: index.isMultiple(of: 2) ? "movie" : "series", title: "Suggested \(index)",
+                              poster: "https://fixture.invalid/suggested/\(index).jpg", progress: 0,
+                              context: "Recommended", summary: "Suggested summary \(index)", genre: "Comedy")
+    }
+    let labels = TopShelfSnapshot.Labels(continueWatching: "Continue Watching", recommended: "Recommended")
+    let spotlight = TopShelfSnapshot.Content(items: continuing, recommended: suggested, layout: .spotlight, labels: labels)
+    check(TopShelfSnapshot.maxRecommended == 8 && suggested.count == 8, "the recommended part carries at most eight titles")
+
+    // Reading a file an earlier build wrote, and writing one an earlier build can read.
+    try earlierShape.write(to: file)
+    let earlierRead = TopShelfSnapshot.readResult(from: file)
+    check(earlierRead.status == .ready && earlierRead.items == items && earlierRead.recommended.isEmpty
+            && earlierRead.layout == .rows && earlierRead.labels == nil,
+          "a file without the new keys reads as rows with no recommended titles and no labels")
+    check(try TopShelfSnapshot.writeResult(items, to: file) == .unchanged && Data(contentsOf: file) == earlierShape,
+          "the rows an earlier build published are unchanged content for this build, so its file is not rewritten")
+    let plain = continuing.map { TopShelfSnapshot.Item(id: $0.id, type: $0.type, title: $0.title, poster: $0.poster, progress: $0.progress) }
+    check(TopShelfSnapshot.writeResult(plain, to: file) == .written, "a Continue Watching only publication replaces the earlier rows")
+    let plainObject = try rawObject()
+    check(Set(plainObject.keys) == ["version", "writtenAt", "items"]
+            && (plainObject["items"] as? [[String: Any]])?.allSatisfy { Set($0.keys) == ["id", "type", "title", "poster", "progress"] } == true,
+          "a publication with only Continue Watching rows has exactly the keys an earlier reader decodes")
+    let plainRead = TopShelfSnapshot.readResult(from: file)
+    check(plainRead.status == .ready && plainRead.items == plain && plainRead.recommended.isEmpty && plainRead.layout == .rows
+            && plainRead.labels == nil,
+          "the item-array overload publishes rows with an empty recommended part")
+
+    check(TopShelfSnapshot.writeResult(spotlight, to: file) == .written, "a content with both parts, a layout and labels publishes")
+    let bothParts = TopShelfSnapshot.readResult(from: file)
+    check(bothParts.status == .ready && bothParts.items == continuing && bothParts.recommended == suggested && bothParts.layout == .spotlight
+            && bothParts.labels == labels,
+          "both parts, the layout and the labels survive a write and a read")
+    let bothPartsObject = try rawObject()
+    check(bothPartsObject["version"] as? Int == 1 && TopShelfSnapshot.currentVersion == 1
+            && ((bothPartsObject["items"] as? [Any])?.count ?? 99) <= TopShelfSnapshot.maxItems
+            && Set(bothPartsObject.keys) == ["version", "writtenAt", "items", "recommended", "layout", "labels"]
+            && bothPartsObject["layout"] as? String == "spotlight",
+          "the encoded payload still has version 1 and at most eight items, with the additions under their own keys")
+    let downgraded = try decoder.decode(EarlierReaderPayload.self, from: Data(contentsOf: file))
+    check(downgraded.version == 1
+            && downgraded.items == continuing.map { EarlierReaderPayload.Row(id: $0.id, type: $0.type, title: $0.title, poster: $0.poster, progress: $0.progress) },
+          "an earlier reader decodes the Continue Watching rows of a file that carries every new key")
+
+    // Change detection compares the whole content.
+    let bothPartsBytes = try Data(contentsOf: file)
+    check(try TopShelfSnapshot.writeResult(spotlight, to: file) == .unchanged && Data(contentsOf: file) == bothPartsBytes,
+          "writing identical content returns unchanged and preserves the exact bytes")
+    let asRows = TopShelfSnapshot.Content(items: continuing, recommended: suggested, layout: .rows, labels: labels)
+    check(TopShelfSnapshot.writeResult(asRows, to: file) == .written && TopShelfSnapshot.readResult(from: file).layout == .rows,
+          "changing only the layout returns written")
+    check(TopShelfSnapshot.writeResult(spotlight, to: file) == .written && TopShelfSnapshot.readResult(from: file).layout == .spotlight,
+          "changing the layout back is a change again")
+    let relabelled = TopShelfSnapshot.Labels(continueWatching: "Weiterschauen", recommended: "Empfohlen")
+    check(TopShelfSnapshot.writeResult(.init(items: continuing, recommended: suggested, layout: .spotlight, labels: relabelled), to: file) == .written
+            && TopShelfSnapshot.readResult(from: file).labels == relabelled,
+          "changing only the labels returns written")
+    check(try TopShelfSnapshot.writeResult(.init(items: continuing, recommended: suggested, layout: .spotlight, labels: nil), to: file) == .written
+            && TopShelfSnapshot.readResult(from: file).labels == nil && rawObject()["labels"] == nil,
+          "removing the labels returns written and leaves no labels key")
+    check(TopShelfSnapshot.writeResult(spotlight, to: file) == .written, "restore the reference content")
+    check(TopShelfSnapshot.writeResult(.init(items: continuing, recommended: Array(suggested.reversed()), layout: .spotlight, labels: labels), to: file) == .written
+            && TopShelfSnapshot.readResult(from: file).recommended == Array(suggested.reversed()),
+          "changing only the recommended part returns written")
+    let resummarised = [withoutSummary(continuing[0])] + continuing.dropFirst()
+    check(TopShelfSnapshot.writeResult(.init(items: resummarised, recommended: Array(suggested.reversed()), layout: .spotlight, labels: labels), to: file) == .written
+            && TopShelfSnapshot.readResult(from: file).items == resummarised,
+          "changing only one new field of one row returns written")
+    let widened = [continuing[0].replacingWide("file:///fixture/top-shelf-wide/a.jpg")] + continuing.dropFirst()
+    check(try TopShelfSnapshot.writeResult(.init(items: widened, recommended: [], layout: .spotlight, labels: labels), to: file) == .written
+            && rawPayload().items == widened,
+          "a wide art address is written with its row")
+
+    // The item-array overloads are the clear paths: they must never leave recommended titles behind.
+    check(TopShelfSnapshot.writeResult(spotlight, to: file) == .written, "restore the reference content again")
+    check(TopShelfSnapshot.writeResult(continuing, to: file) == .written,
+          "the same Continue Watching rows through the item-array overload are a change while recommended titles are published")
+    let forwarded = TopShelfSnapshot.readResult(from: file)
+    check(try forwarded.items == continuing && forwarded.recommended.isEmpty && forwarded.layout == .rows && forwarded.labels == nil
+            && Set(rawObject().keys) == ["version", "writtenAt", "items"],
+          "the item-array overload forwards with an empty recommended part, the rows layout and no labels")
+    check(TopShelfSnapshot.writeResult(.init(items: continuing, recommended: [], layout: .rows, labels: nil), to: file) == .unchanged,
+          "the item-array overload and a rows content with no recommended part are one publication")
+    check(TopShelfSnapshot.writeResult(spotlight, to: file) == .written && TopShelfSnapshot.write([], to: file),
+          "an explicit empty publication replaces a content with both parts")
+    let clearedContent = TopShelfSnapshot.readResult(from: file)
+    check(clearedContent.status == .empty && clearedContent.items.isEmpty && clearedContent.recommended.isEmpty
+            && clearedContent.layout == .rows && clearedContent.labels == nil,
+          "after the clear both parts are empty and the status is empty")
+    let onlyRecommended = TopShelfSnapshot.Content(items: [], recommended: suggested, layout: .spotlight, labels: labels)
+    check(TopShelfSnapshot.writeResult(onlyRecommended, to: file) == .written, "a shelf with recommended titles only publishes")
+    let recommendedRead = TopShelfSnapshot.readResult(from: file)
+    check(recommendedRead.status == .ready && recommendedRead.items.isEmpty && recommendedRead.recommended == suggested,
+          "a shelf with recommended titles only is ready, not empty")
+    check(TopShelfSnapshot.read(from: file).isEmpty, "the items-only reader returns the Continue Watching part alone")
+    check(TopShelfSnapshot.readResult(from: nil).recommended.isEmpty && TopShelfSnapshot.readResult(from: nil).layout == .rows
+            && TopShelfSnapshot.readResult(from: nil).labels == nil,
+          "a result without a readable file has no recommended titles, the rows layout and no labels")
+
+    // Writer bounds.
+    let ten = (0..<10).map { TopShelfSnapshot.Item(id: "tt200000\($0)", type: "movie", title: "Item \($0)", poster: nil, progress: 0.5) }
+    let twelve = (0..<12).map { TopShelfSnapshot.Item(id: "tt30000\($0)", type: "series", title: "Pick \($0)", poster: nil, progress: 0) }
+    let tooMany = TopShelfSnapshot.Content(items: ten, recommended: twelve, layout: .rows, labels: nil)
+    check(TopShelfSnapshot.writeResult(tooMany, to: file) == .written, "a content with too many rows in both parts still publishes")
+    let capped = try rawPayload()
+    let cappedObject = try rawObject()
+    check(capped.version == 1 && capped.items == Array(ten.prefix(TopShelfSnapshot.maxItems))
+            && capped.recommended == Array(twelve.prefix(TopShelfSnapshot.maxRecommended))
+            && (cappedObject["items"] as? [Any])?.count == 8 && (cappedObject["recommended"] as? [Any])?.count == 8,
+          "the writer keeps version 1 and caps each part at its first eight rows")
+    check(TopShelfSnapshot.writeResult(tooMany, to: file) == .unchanged, "the capped content is compared, so the same input is unchanged")
+
+    section("a malformed addition costs that addition and never the Continue Watching rows")
+
+    // Files another writer could have left in a shared group: built from a well formed payload with one
+    // top-level key replaced (nil removes the key).
+    func referenceObject() throws -> [String: Any] {
+        let data = try encoder.encode(TopShelfSnapshot.Payload(version: TopShelfSnapshot.currentVersion, writtenAt: Date(),
+            items: continuing, recommended: suggested, layout: "spotlight", labels: labels))
+        return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+    }
+    func publish(replacing key: String, with value: Any?) throws {
+        var object = try referenceObject()
+        object[key] = value
+        try JSONSerialization.data(withJSONObject: object).write(to: file)
+    }
+    let referenceRows = (try referenceObject()["recommended"] as? [[String: Any]]) ?? []
+    check(referenceRows.count == 8, "the reference payload carries eight recommended rows")
+
+    let nineRecommended = suggested + [TopShelfSnapshot.Item(id: "tt1999999", type: "movie", title: "Ninth", poster: nil, progress: 0)]
+    let nineRecommendedBytes = try encoder.encode(TopShelfSnapshot.Payload(version: TopShelfSnapshot.currentVersion, writtenAt: Date(),
+        items: continuing, recommended: nineRecommended, layout: "spotlight", labels: labels))
+    try nineRecommendedBytes.write(to: file)
+    let ninthRead = TopShelfSnapshot.readResult(from: file)
+    check(ninthRead.status == .ready && ninthRead.items == continuing && ninthRead.recommended == suggested
+            && ninthRead.layout == .spotlight && ninthRead.labels == labels,
+          "a ninth recommended element is ignored and the first eight render")
+    check(try rawPayload().recommended?.count == TopShelfSnapshot.maxRecommended, "the decoder itself stops at eight recommended rows")
+    check(try Data(contentsOf: file) == nineRecommendedBytes, "reading an over-long recommended part does not rewrite the file")
+
+    var brokenThird = referenceRows
+    if brokenThird.count > 2 { brokenThird[2]["title"] = 9 }
+    try publish(replacing: "recommended", with: brokenThird)
+    let brokenRead = TopShelfSnapshot.readResult(from: file)
+    check(brokenRead.status == .ready && brokenRead.items == continuing && brokenRead.recommended == Array(suggested.prefix(2))
+            && brokenRead.layout == .spotlight && brokenRead.labels == labels,
+          "a malformed recommended element costs itself and what follows it, never the rows before it or the Continue Watching part")
+    var foreignFirst: [Any] = referenceRows
+    if !foreignFirst.isEmpty { foreignFirst[0] = 5 }
+    let unusableRecommended: [(Any, String)] = [(foreignFirst, "a first element that is not a row"), ("tt1000000", "a string"),
+                                                (["id": "tt1000000"], "an object"), (7, "a number")]
+    for (value, name) in unusableRecommended {
+        try publish(replacing: "recommended", with: value)
+        let read = TopShelfSnapshot.readResult(from: file)
+        check(read.status == .ready && read.items == continuing && read.recommended.isEmpty && read.layout == .spotlight && read.labels == labels,
+              "a recommended part that is \(name) reads as no recommended titles and costs nothing else")
+    }
+    try publish(replacing: "recommended", with: nil)
+    let absentRecommended = TopShelfSnapshot.readResult(from: file)
+    check(absentRecommended.status == .ready && absentRecommended.items == continuing && absentRecommended.recommended.isEmpty
+            && absentRecommended.layout == .spotlight,
+          "an absent recommended part reads as none")
+
+    let unknownLayouts: [(Any, String)] = [("carousel", "an unknown word"), ("SPOTLIGHT", "another letter case"), ("", "an empty string"),
+                                           (7, "a number"), (["spotlight"], "a list")]
+    for (value, name) in unknownLayouts {
+        try publish(replacing: "layout", with: value)
+        let read = TopShelfSnapshot.readResult(from: file)
+        check(read.status == .ready && read.layout == .rows && read.items == continuing && read.recommended == suggested && read.labels == labels,
+              "a layout that is \(name) reads as rows and costs nothing else")
+    }
+    try publish(replacing: "layout", with: nil)
+    check(TopShelfSnapshot.readResult(from: file).layout == .rows && TopShelfSnapshot.readResult(from: file).recommended == suggested,
+          "an absent layout means rows")
+
+    let unusableLabels: [(Any, String)] = [("Continue Watching", "a string"), (7, "a number"),
+                                           (["continueWatching": "Only one"], "missing one title"),
+                                           (["continueWatching": 1, "recommended": "Recommended"], "carrying a wrong-typed title"),
+                                           ([1, 2], "a list")]
+    for (value, name) in unusableLabels {
+        try publish(replacing: "labels", with: value)
+        let read = TopShelfSnapshot.readResult(from: file)
+        check(read.status == .ready && read.labels == nil && read.items == continuing && read.recommended == suggested && read.layout == .spotlight,
+              "labels that are \(name) read as no labels and cost nothing else")
+    }
+
+    // The strict parts stay strict whatever the additions say.
+    let nineItems = continuing + (0..<6).map { TopShelfSnapshot.Item(id: "tt210000\($0)", type: "movie", title: "Extra \($0)", poster: nil, progress: 0) }
+    try encoder.encode(TopShelfSnapshot.Payload(version: TopShelfSnapshot.currentVersion, writtenAt: Date(), items: nineItems,
+        recommended: suggested, layout: "spotlight", labels: labels)).write(to: file)
+    let strictRead = TopShelfSnapshot.readResult(from: file)
+    check(strictRead.status == .invalidPayload && strictRead.items.isEmpty && strictRead.recommended.isEmpty
+            && strictRead.layout == .rows && strictRead.labels == nil,
+          "a ninth Continue Watching item still rejects the whole file, recommended titles included")
+    try encoder.encode(TopShelfSnapshot.Payload(version: 2, writtenAt: Date(), items: continuing, recommended: suggested,
+        layout: "spotlight", labels: labels)).write(to: file)
+    let futureRead = TopShelfSnapshot.readResult(from: file)
+    check(futureRead.status == .unsupportedVersion && futureRead.items.isEmpty && futureRead.recommended.isEmpty,
+          "another version still reads as no content in both parts")
+
+    // Recommended rows are untrusted input like every other row.
+    let untrustedRecommended = [
+        TopShelfSnapshot.Item(id: "", type: "movie", title: "No id", poster: nil, progress: 0),
+        TopShelfSnapshot.Item(id: "tt3100001", type: "movie", title: "Plain", poster: "http://fixture.invalid/p.jpg", progress: 0),
+        TopShelfSnapshot.Item(id: "tt3100002", type: "movie", title: "Range", poster: nil, progress: 2),
+        TopShelfSnapshot.Item(id: "tt3100003", type: "channel", title: "Type", poster: nil, progress: 0),
+        TopShelfSnapshot.Item(id: "tt3100004", type: "series", title: "Outside", poster: "file:///etc/hosts", progress: 0),
+    ]
+    try encoder.encode(TopShelfSnapshot.Payload(version: TopShelfSnapshot.currentVersion, writtenAt: Date(), items: continuing,
+        recommended: untrustedRecommended)).write(to: file)
+    let untrustedRead = TopShelfSnapshot.readResult(from: file)
+    check(untrustedRead.items == continuing && untrustedRead.recommended.map(\.id) == ["tt3100001", "tt3100004"]
+            && untrustedRead.recommended.allSatisfy { $0.poster == nil },
+          "a recommended row passes the same link, progress and poster checks as a Continue Watching row")
+
+    section("overflow drops summaries, then the recommended part, then compacts the Continue Watching rows")
+
+    let longSummary = String(repeating: "s", count: 20_000)
+    let heavyItems = (0..<TopShelfSnapshot.maxItems).map { index in
+        TopShelfSnapshot.Item(id: "tt400000\(index)", type: "movie", title: "Heavy \(index)",
+                              poster: "https://fixture.invalid/heavy/\(index).jpg", progress: 0.5,
+                              wide: "file:///fixture/top-shelf-wide/heavy-\(index).jpg", context: "Continue Watching",
+                              summary: longSummary, genre: "Drama")
+    }
+    let heavyRecommended = (0..<TopShelfSnapshot.maxRecommended).map { index in
+        TopShelfSnapshot.Item(id: "tt500000\(index)", type: "series", title: "Heavy pick \(index)",
+                              poster: "https://fixture.invalid/heavy-pick/\(index).jpg", progress: 0,
+                              context: "Recommended", summary: longSummary, genre: "Comedy")
+    }
+    let heavy = TopShelfSnapshot.Content(items: heavyItems, recommended: heavyRecommended, layout: .spotlight, labels: labels)
+    check(TopShelfSnapshot.writeResult(heavy, to: file) == .written, "a content whose summaries exceed the byte ceiling still publishes")
+    let withoutSummaries = try rawPayload()
+    check(try Data(contentsOf: file).count <= TopShelfSnapshot.maxSnapshotBytes, "the first overflow step fits the byte ceiling")
+    check(withoutSummaries.items == heavyItems.map(withoutSummary) && withoutSummaries.recommended == heavyRecommended.map(withoutSummary)
+            && withoutSummaries.layout == "spotlight" && withoutSummaries.labels == labels,
+          "first every summary is dropped: both parts keep their rows, art, context, genre, layout and labels")
+    let withoutSummariesBytes = try Data(contentsOf: file)
+    check(try TopShelfSnapshot.writeResult(heavy, to: file) == .unchanged && Data(contentsOf: file) == withoutSummariesBytes,
+          "an unchanged first-step projection does not churn the cache")
+
+    let bulkyRecommended = (0..<TopShelfSnapshot.maxRecommended).map { index in
+        TopShelfSnapshot.Item(id: "tt600000\(index)", type: "movie", title: String(repeating: "r", count: 40_000),
+                              poster: "https://fixture.invalid/bulky/\(index).jpg", progress: 0,
+                              context: "Recommended", summary: "Short", genre: "Comedy")
+    }
+    let bulky = TopShelfSnapshot.Content(items: heavyItems, recommended: bulkyRecommended, layout: .spotlight, labels: labels)
+    check(TopShelfSnapshot.writeResult(bulky, to: file) == .written, "a recommended part that is too large by itself still publishes the rest")
+    let withoutRecommended = try rawPayload()
+    check(try Data(contentsOf: file).count <= TopShelfSnapshot.maxSnapshotBytes, "the second overflow step fits the byte ceiling")
+    check(try withoutRecommended.recommended == nil && rawObject()["recommended"] == nil
+            && withoutRecommended.items == heavyItems.map(withoutSummary)
+            && withoutRecommended.layout == "spotlight" && withoutRecommended.labels == labels,
+          "then the recommended part is dropped: the Continue Watching rows keep their posters, wide art, context and genre")
+    check(TopShelfSnapshot.readResult(from: file).recommended.isEmpty && TopShelfSnapshot.readResult(from: file).status == .ready,
+          "the reader sees the Continue Watching part alone after the second step")
+    check(TopShelfSnapshot.writeResult(bulky, to: file) == .unchanged, "an unchanged second-step projection does not churn the cache")
+
+    let bulkyItems = (0..<TopShelfSnapshot.maxItems).map { index in
+        TopShelfSnapshot.Item(id: "tt700000\(index)", type: index.isMultiple(of: 2) ? "movie" : "series",
+                              title: String(repeating: "t", count: 40_000), poster: "https://fixture.invalid/bulky-item/\(index).jpg",
+                              progress: Double(index) / 8, wide: "file:///fixture/top-shelf-wide/bulky-\(index).jpg", context: "Up Next",
+                              summary: "Short", genre: "Drama")
+    }
+    let overflowing = TopShelfSnapshot.Content(items: bulkyItems, recommended: suggested, layout: .spotlight, labels: labels)
+    check(TopShelfSnapshot.writeResult(overflowing, to: file) == .written, "Continue Watching rows that are too large by themselves still publish")
+    let compactedPayload = try rawPayload()
+    check(try Data(contentsOf: file).count <= TopShelfSnapshot.maxSnapshotBytes, "the last overflow step fits the byte ceiling")
+    check(compactedPayload.items == bulkyItems.map { $0.compacted(titleScalars: TopShelfSnapshot.maxOverflowTitleScalars) }
+            && compactedPayload.items.allSatisfy { $0.title.unicodeScalars.count == TopShelfSnapshot.maxOverflowTitleScalars
+                && $0.context == "Up Next" && $0.poster == nil && $0.wide == nil && $0.summary == nil && $0.genre == nil },
+          "last the Continue Watching rows are compacted: identity, progress, a bounded title and the context label stay")
+    check(try compactedPayload.recommended == nil && compactedPayload.layout == nil && compactedPayload.labels == nil
+            && Set(rawObject().keys) == ["version", "writtenAt", "items"],
+          "a compacted publication carries no recommended part, no spotlight layout and no labels")
+    let compactedRead = TopShelfSnapshot.readResult(from: file)
+    check(compactedRead.status == .ready && compactedRead.items.map(\.id) == bulkyItems.map(\.id) && compactedRead.layout == .rows,
+          "every compacted row is still an actionable row, shown as rows")
+    check(TopShelfSnapshot.writeResult(overflowing, to: file) == .unchanged, "an unchanged compacted projection does not churn the cache")
+
+    let unrepresentable = TopShelfSnapshot.Item(id: String(repeating: "i", count: TopShelfSnapshot.maxSnapshotBytes + 1), type: "movie",
+                                                title: "Identity too large", poster: nil, progress: 0)
+    check(TopShelfSnapshot.writeResult(spotlight, to: file) == .written, "publish a previous owner's content with both parts")
+    check(TopShelfSnapshot.writeResult(.init(items: [unrepresentable], recommended: suggested, layout: .spotlight, labels: labels), to: file) == .written,
+          "a content that cannot be represented still replaces the previous owner's content")
+    let emptied = TopShelfSnapshot.readResult(from: file)
+    check(emptied.status == .empty && emptied.items.isEmpty && emptied.recommended.isEmpty,
+          "an overflow that fits nothing leaves a valid empty shelf, never the previous owner's rows or recommended titles")
+    check(TopShelfSnapshot.writeResult(spotlight, to: file) == .written && TopShelfSnapshot.readResult(from: file).items == continuing
+            && TopShelfSnapshot.readResult(from: file).recommended == suggested,
+          "a normal publication after an overflow restores summaries, the recommended part, the layout and the labels")
+
+    section("a content publishes through the same group container seam as a row list")
+
+    let container = directory.appendingPathComponent("container", isDirectory: true)
+    try FileManager.default.createDirectory(at: container, withIntermediateDirectories: false)
+    let earlierRootCopy = container.appendingPathComponent("top-shelf.json", isDirectory: false)
+    try Data("{}".utf8).write(to: earlierRootCopy)
+    check(TopShelfSnapshot.writeResult(spotlight, inContainer: container) == .written
+            && FileManager.default.fileExists(atPath: TopShelfSnapshot.snapshotFileURL(inContainer: container).path),
+          "a content lands in the container's cache folder")
+    check(!FileManager.default.fileExists(atPath: earlierRootCopy.path),
+          "a content publication removes an earlier build's copy from the container root")
+    let containerRead = TopShelfSnapshot.readResult(inContainer: container)
+    check(containerRead.status == .ready && containerRead.items == continuing && containerRead.recommended == suggested
+            && containerRead.layout == .spotlight && containerRead.labels == labels,
+          "the reader finds both parts, the layout and the labels in the same cache folder")
+    check(TopShelfSnapshot.writeResult(spotlight, inContainer: container) == .unchanged, "the same content is not rewritten in the container")
+    check(TopShelfSnapshot.writeResult([], inContainer: container) == .written
+            && TopShelfSnapshot.readResult(inContainer: container).status == .empty
+            && TopShelfSnapshot.readResult(inContainer: container).recommended.isEmpty,
+          "the container clear path empties both parts")
+} catch {
+    check(false, "disposable content envelope fixture failed: \(error)")
+}
 
 // MARK: Result
 

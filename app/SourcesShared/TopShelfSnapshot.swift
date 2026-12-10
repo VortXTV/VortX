@@ -376,11 +376,16 @@ enum TopShelfSnapshot {
     /// the file passed to the extension's decoder.
     static let maxItems = 8
 
-    /// Ceiling for the complete UTF-8 JSON cache, including metadata and all eight items. A 256 KiB
-    /// budget allows roughly 32 KiB per row for existing titles/URLs without admitting an unbounded file into
-    /// the extension. This is a conservative cache policy, not a measured system memory allowance.
-    /// The producer also enforces this limit. An oversized publication becomes a compact display-only
-    /// projection, never a reason to retain the previous owner's visible cache.
+    /// Most recommended titles one publication carries beside the Continue Watching rows. The writer keeps the
+    /// first eight; the decoder stops reading there, so a longer list in a shared file costs nothing.
+    static let maxRecommended = 8
+
+    /// Ceiling for the complete UTF-8 JSON cache, including metadata and both parts (at most sixteen rows).
+    /// A 256 KiB budget allows roughly 16 KiB per row for titles, summaries and URLs without admitting an
+    /// unbounded file into the extension. This is a conservative cache policy, not a measured system memory
+    /// allowance. The producer also enforces this limit. An oversized publication gives up its summaries,
+    /// then its recommended titles, then becomes a compact display-only projection, never a reason to retain
+    /// the previous owner's visible cache.
     static let maxSnapshotBytes = 256 * 1024
 
     /// Overflow-only title allowance. Unicode scalars bound encoded bytes even for a pathological
@@ -394,8 +399,8 @@ enum TopShelfSnapshot {
 
     // MARK: Model
 
-    /// One Continue Watching entry, flattened to exactly what the Top Shelf can render and what a
-    /// tap needs to route back into the app.
+    /// One shelf row, a Continue Watching entry or a recommended title, flattened to exactly what the
+    /// Top Shelf can render and what a tap needs to route back into the app.
     struct Item: Codable, Equatable, Sendable {
         /// The engine library id (an imdb `tt…` id for most titles), used as the item's stable
         /// Top Shelf identifier and as the deep link's `id`.
@@ -476,6 +481,11 @@ enum TopShelfSnapshot {
                  wide: wide, context: context, summary: summary, genre: genre)
         }
 
+        func replacingSummary(_ summary: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
         /// The overflow projection of a row: its action identity and progress unchanged, its title cut to
         /// `titleScalars` Unicode scalars, and the short context label that says why it is shown. Art, summary
         /// and genre are dropped. A zero or negative allowance gives an empty title.
@@ -486,21 +496,78 @@ enum TopShelfSnapshot {
         }
     }
 
+    /// How the app asks the extension to present a publication. The extension still falls back to rows by
+    /// itself when a spotlight cannot be shown from what the file and the disk hold.
+    enum Layout: String, Codable, Sendable { case spotlight, rows }
+
+    /// The two section titles, already localized by the app because the extension has no string catalog.
+    struct Labels: Codable, Equatable, Sendable {
+        let continueWatching: String
+        let recommended: String
+    }
+
+    /// Everything one publication shows: the Continue Watching rows, the recommended titles after them, the
+    /// requested layout and the section titles. This is the unit the writer compares, so a publication that
+    /// changes none of it writes nothing and wakes nothing.
+    struct Content: Equatable, Sendable {
+        let items: [Item]
+        let recommended: [Item]
+        let layout: Layout
+        let labels: Labels?
+    }
+
+    /// The content of a publication that carries Continue Watching rows and nothing else. Its wire form has
+    /// exactly the keys an earlier build wrote.
+    private static func continueWatchingOnly(_ items: [Item]) -> Content {
+        Content(items: items, recommended: [], layout: .rows, labels: nil)
+    }
+
     struct Payload: Codable, Equatable, Sendable {
         let version: Int
         /// Wall-clock write time. Diagnostics only; the extension does not expire on it, because a
         /// stale resume row is still a useful row and the app rewrites on every Home refresh anyway.
         let writtenAt: Date
+        /// The Continue Watching rows. Their meaning and their cap of eight are those of every earlier build.
         let items: [Item]
+        /// Added at version 1 and optional: absent when there are no recommended titles.
+        let recommended: [Item]?
+        /// Added at version 1 and optional: a `Layout` raw value. Absent or unknown means rows.
+        let layout: String?
+        /// Added at version 1 and optional.
+        let labels: Labels?
 
-        private enum CodingKeys: String, CodingKey { case version, writtenAt, items }
+        private enum CodingKeys: String, CodingKey { case version, writtenAt, items, recommended, layout, labels }
 
-        init(version: Int, writtenAt: Date, items: [Item]) {
+        init(version: Int, writtenAt: Date, items: [Item], recommended: [Item]? = nil, layout: String? = nil,
+             labels: Labels? = nil) {
             self.version = version
             self.writtenAt = writtenAt
             self.items = items
+            self.recommended = recommended
+            self.layout = layout
+            self.labels = labels
         }
 
+        /// The wire form of one content at the current version. An empty recommended part, the rows layout and
+        /// missing labels are left out, so a publication with only Continue Watching rows has exactly the three
+        /// keys an earlier reader decodes.
+        init(content: Content, writtenAt: Date) {
+            self.init(version: TopShelfSnapshot.currentVersion, writtenAt: writtenAt, items: content.items,
+                      recommended: content.recommended.isEmpty ? nil : content.recommended,
+                      layout: content.layout == .rows ? nil : content.layout.rawValue,
+                      labels: content.labels)
+        }
+
+        /// What the payload shows, with every absent or unreadable addition at its default.
+        var content: Content {
+            Content(items: items, recommended: recommended ?? [],
+                    layout: layout.flatMap(Layout.init(rawValue:)) ?? .rows, labels: labels)
+        }
+
+        /// The three original keys are strict, as before: a ninth item or one item that does not decode fails
+        /// the payload. The keys added at version 1 are lenient, each on its own: a wrong-typed layout or labels
+        /// value reads as absent, and the recommended list ends at its first element that does not decode and
+        /// at `maxRecommended`. So nothing a new key holds can cost the Continue Watching rows.
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             version = try container.decode(Int.self, forKey: .version)
@@ -518,6 +585,18 @@ enum TopShelfSnapshot {
                 decoded.append(try rows.decode(Item.self))
             }
             items = decoded
+
+            var suggestions: [Item] = []
+            if var list = try? container.nestedUnkeyedContainer(forKey: .recommended) {
+                // A failed element does not advance the list, so reading stops there instead of skipping it.
+                while !list.isAtEnd, suggestions.count < TopShelfSnapshot.maxRecommended,
+                      let item = try? list.decode(Item.self) {
+                    suggestions.append(item)
+                }
+            }
+            recommended = suggestions.isEmpty ? nil : suggestions
+            layout = try? container.decode(String.self, forKey: .layout)
+            labels = try? container.decode(Labels.self, forKey: .labels)
         }
     }
 
@@ -741,7 +820,20 @@ enum TopShelfSnapshot {
 
     struct ReadResult: Sendable {
         let status: ReadStatus
+        /// The Continue Watching rows.
         let items: [Item]
+        let recommended: [Item]
+        let layout: Layout
+        let labels: Labels?
+
+        /// A result with no readable file has no recommended titles, the rows layout and no labels.
+        init(status: ReadStatus, items: [Item], recommended: [Item] = [], layout: Layout = .rows, labels: Labels? = nil) {
+            self.status = status
+            self.items = items
+            self.recommended = recommended
+            self.layout = layout
+            self.labels = labels
+        }
     }
 
     /// The same single bounded read used by read(); not an additional diagnostic probe.
@@ -758,9 +850,13 @@ enum TopShelfSnapshot {
     static func readResult(from url: URL?) -> ReadResult {
         guard let url else { return .init(status: .noContainer, items: []) }
         let result = inspectPayload(from: url)
+        guard let content = result.payload?.content else { return .init(status: result.status, items: []) }
         let directory = url.deletingLastPathComponent().appendingPathComponent(artworkDirectoryName, isDirectory: true)
+        // Both parts come from the same untrusted file, so a recommended row passes the same checks.
         return .init(status: result.status,
-                     items: (result.payload?.items ?? []).compactMap { displayable($0, artworkDirectory: directory) })
+                     items: content.items.compactMap { displayable($0, artworkDirectory: directory) },
+                     recommended: content.recommended.compactMap { displayable($0, artworkDirectory: directory) },
+                     layout: content.layout, labels: content.labels)
     }
 
     /// An explicit file seam keeps fixtures out of the real App Group. Invalid input is read-only:
@@ -810,7 +906,9 @@ enum TopShelfSnapshot {
                 return (nil, .invalidPayload)
             }
             guard payload.version == currentVersion else { return (nil, .unsupportedVersion) }
-            return (payload, payload.items.isEmpty ? .empty : .ready)
+            // Empty means both parts are empty: a shelf of recommended titles alone is content.
+            let isEmpty = payload.items.isEmpty && (payload.recommended ?? []).isEmpty
+            return (payload, isEmpty ? .empty : .ready)
         } catch {
             // Includes missing files, denied metadata/open and other filesystem errors.
             return (nil, .unavailableFile)
@@ -838,7 +936,7 @@ enum TopShelfSnapshot {
 
     // MARK: Write (app side)
 
-    /// Replace the snapshot with `items` (capped at `maxItems`).
+    /// Replace the snapshot with `items` (capped at `maxItems`) and no recommended titles.
     ///
     /// Pass [] to CLEAR the shelf. Clearing has to be an explicit write rather than "stop writing":
     /// the file outlives the app, so a user who turns the feature off, signs out, or switches to a
@@ -870,17 +968,29 @@ enum TopShelfSnapshot {
 
     /// Outcomes come from the actual operation. The compatibility Bool remains true ONLY for
     /// a changed successful write; unchanged content is not diagnosed as a failure.
+    ///
+    /// The three item-array forms publish Continue Watching rows with an empty recommended part, the rows
+    /// layout and no labels. They are the clear paths, so a clear can never leave recommended titles behind.
     static func writeResult(_ items: [Item]) -> WriteResult {
+        writeResult(continueWatchingOnly(items))
+    }
+
+    static func writeResult(_ items: [Item], inContainer container: URL) -> WriteResult {
+        writeResult(continueWatchingOnly(items), inContainer: container)
+    }
+
+    /// Replace the snapshot with one content: both parts, the layout and the labels.
+    static func writeResult(_ content: Content) -> WriteResult {
         guard let container = containerURL else { return .noContainer }
-        return writeResult(items, inContainer: container)
+        return writeResult(content, inContainer: container)
     }
 
     /// The app-side publication into one group container. The cache folder is created when the system has not
     /// made it yet; a failure there surfaces as the write's own `writeFailed`.
-    static func writeResult(_ items: [Item], inContainer container: URL) -> WriteResult {
+    static func writeResult(_ content: Content, inContainer container: URL) -> WriteResult {
         try? FileManager.default.createDirectory(at: storageDirectoryURL(inContainer: container),
                                                  withIntermediateDirectories: true)
-        let result = writeResult(items, to: snapshotFileURL(inContainer: container))
+        let result = writeResult(content, to: snapshotFileURL(inContainer: container))
         // Not tied to the outcome. A clear can report `unchanged` (the cache folder already holds the empty
         // shelf after a downgrade and a second update) or fail in the cache folder, and neither may leave rows
         // behind at the root. Once the copy is gone this is two lookups of names that do not exist.
@@ -902,41 +1012,71 @@ enum TopShelfSnapshot {
     }
 
     static func writeResult(_ items: [Item], to url: URL) -> WriteResult {
+        writeResult(continueWatchingOnly(items), to: url)
+    }
+
+    static func writeResult(_ content: Content, to url: URL) -> WriteResult {
         guard url.isFileURL else { return .invalidDestination }
-        var capped = Array(items.prefix(maxItems))
+        var bounded = Content(items: Array(content.items.prefix(maxItems)),
+                              recommended: Array(content.recommended.prefix(maxRecommended)),
+                              layout: content.layout, labels: content.labels)
         // Compare CONTENT, not the encoded bytes: `writtenAt` changes on every call, so comparing
-        // payloads would always report a change and defeat the point of the check.
+        // payloads would always report a change and defeat the point of the check. The whole content is
+        // compared: both parts, the layout and the labels.
         // A failed read is not evidence of an already-empty file: an explicit [] must still clear
         // a malformed/oversized prior publication on sign-out, profile change or feature-off.
-        let previous = readPayload(from: url)
-        if let previous, capped == previous.items { return .unchanged }
+        let previous = readPayload(from: url)?.content
+        if let previous, bounded == previous { return .unchanged }
         let writtenAt = Date()
-        var payload = Payload(version: currentVersion, writtenAt: writtenAt, items: capped)
-        guard var data = try? encoder.encode(payload) else { return .encodingFailed }
+        guard var data = try? encoder.encode(Payload(content: bounded, writtenAt: writtenAt)) else { return .encodingFailed }
         if data.count > maxSnapshotBytes {
-            // This file is only the system's display cache, never saved history. Keep current titles
-            // actionable where possible instead of writing bytes the extension must reject. Drop art
-            // and bound titles only on overflow; raw action identities and progress are never changed.
-            var compact: [Item] = []
-            for item in capped {
-                let candidate = item.compacted(titleScalars: maxOverflowTitleScalars)
-                let trial = Payload(version: currentVersion, writtenAt: writtenAt, items: compact + [candidate])
-                guard let bytes = try? encoder.encode(trial) else { return .encodingFailed }
-                guard bytes.count <= maxSnapshotBytes else { continue }
-                compact.append(candidate)
-            }
-            capped = compact
-            if let previous, capped == previous.items { return .unchanged }
-            payload = Payload(version: currentVersion, writtenAt: writtenAt, items: capped)
-            guard let bounded = try? encoder.encode(payload), bounded.count <= maxSnapshotBytes else {
-                return .encodingFailed
-            }
-            data = bounded
+            guard let fitted = fittingByteCeiling(bounded, writtenAt: writtenAt) else { return .encodingFailed }
+            bounded = fitted.content
+            if let previous, bounded == previous { return .unchanged }
+            data = fitted.data
         }
         // Atomic: the extension can be reading this file in another process at any moment, and a
         // torn read would decode to nothing (harmless, but it would blank the shelf for a cycle).
         do { try data.write(to: url, options: .atomic) } catch { return .writeFailed }
         return .written
+    }
+
+    /// The projection of an oversized content that fits `maxSnapshotBytes`, with its encoded bytes.
+    ///
+    /// This file is only the system's display cache, never saved history, so on overflow it gives up the least
+    /// important parts first instead of writing bytes the extension must reject:
+    /// 1. every summary, in both parts;
+    /// 2. then the whole recommended part, because the Continue Watching rows are the older promise;
+    /// 3. then the Continue Watching rows are compacted one by one (`Item.compacted`): art, genre and long
+    ///    titles go, raw action identities and progress are never changed, and a row that still does not fit
+    ///    is left out. This last form carries no layout and no labels, so it is always representable: at
+    ///    worst it is a valid empty shelf, never a reason to keep a previous owner's rows on screen.
+    /// Nil only when the encoder itself fails.
+    private static func fittingByteCeiling(_ content: Content, writtenAt: Date) -> (content: Content, data: Data)? {
+        func encoded(_ candidate: Content) -> Data? {
+            try? encoder.encode(Payload(content: candidate, writtenAt: writtenAt))
+        }
+        let withoutSummaries = Content(items: content.items.map { $0.replacingSummary(nil) },
+                                       recommended: content.recommended.map { $0.replacingSummary(nil) },
+                                       layout: content.layout, labels: content.labels)
+        guard let first = encoded(withoutSummaries) else { return nil }
+        if first.count <= maxSnapshotBytes { return (withoutSummaries, first) }
+
+        let withoutRecommended = Content(items: withoutSummaries.items, recommended: [],
+                                         layout: content.layout, labels: content.labels)
+        guard let second = encoded(withoutRecommended) else { return nil }
+        if second.count <= maxSnapshotBytes { return (withoutRecommended, second) }
+
+        var compact: [Item] = []
+        for item in content.items {
+            let candidate = item.compacted(titleScalars: maxOverflowTitleScalars)
+            guard let bytes = encoded(continueWatchingOnly(compact + [candidate])) else { return nil }
+            guard bytes.count <= maxSnapshotBytes else { continue }
+            compact.append(candidate)
+        }
+        let compacted = continueWatchingOnly(compact)
+        guard let last = encoded(compacted), last.count <= maxSnapshotBytes else { return nil }
+        return (compacted, last)
     }
 
     // MARK: Deep links
