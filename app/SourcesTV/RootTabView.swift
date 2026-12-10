@@ -320,6 +320,11 @@ struct RootView: View {
             // foreground even while its source is loading or showing an error; the queue ticket stays pending
             // because host-boundary dismissal never calls dismissRoute.
             syncShellCover()
+            // The title now playing is the one the publication on leaving the player puts first, so its wide
+            // image is asked for now. The writer decides whether this profile and group allow it.
+            if let meta = presenter.request?.meta {
+                TopShelfSnapshotWriter.prefetchWideArtwork(type: meta.type, id: meta.libraryId)
+            }
             guard presenter.request == nil else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { TabBarHealer.heal("player-closed") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { TabBarHealer.heal("player-closed+3s") }

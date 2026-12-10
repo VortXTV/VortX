@@ -1,6 +1,9 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Up Next": {"comment": "Top Shelf context label of a series whose next episode is not started yet", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Up Next"}}}},
+    "Recommended for You": {"comment": "Top Shelf context label of a title recommended from the viewer's interests", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Recommended for You"}}}},
+    "Continue Watching · %lld min left": {"comment": "Top Shelf context label of an in-progress title with the minutes left", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Continue Watching · %lld min left"}}}},
     "All genres": {"comment": "Library genre filter", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "All genres"}}}},
     "Unknown genre": {"comment": "Library genre filter", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Unknown genre"}}}},
     "Nothing matches these filters.": {"comment": "Library genre filter", "extractionState": "manual", "localizations": {"en": {"stringUnit": {"state": "translated", "value": "Nothing matches these filters."}}}},

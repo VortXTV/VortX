@@ -10,6 +10,7 @@ one `@check` for the real sources and one for each broken copy.
 """
 from pathlib import Path
 from typing import Callable, List, Tuple
+import json
 import re
 import sys
 
@@ -1497,6 +1498,719 @@ def _() -> None:
     run = build + "\n" + product + "\n"
     rejects(fetcher_parity_contract, changed(script, run, build + "\n"))
     rejects(fetcher_parity_contract, changed(script, run, build + "\n: " + product + "\n"))
+
+
+# The writer: the gate first, one composition, and the wide-art pass
+
+WRITER = ROOT / "app/SourcesTV/TopShelfSnapshotWriter.swift"
+APP_SHELL = ROOT / "app/SourcesTV/VortXTVApp.swift"
+ROOT_TAB = ROOT / "app/SourcesTV/RootTabView.swift"
+STRINGS = ROOT / "app/Resources/Localizable.xcstrings"
+PUBLISH_CURRENT = "static func publishCurrent()"
+GATE_GUARD = "guard !gate.isClosed else {"
+INTENT_GUARD = "guard snapshot.intent.isCurrent() else {"
+PUBLISH_EMPTY = "private static func publishEmpty("
+CANCEL_WARM = "private static func cancelWarm("
+CANCEL_WIDE = "private static func cancelWide("
+COMPOSE_ROWS = "private static func composeAndPublish(continueWatching:"
+COMPOSE_PARTS = "private static func composeAndPublish(_ parts:"
+RECOMMENDED_CANDIDATES = "private static func recommendedCandidates("
+COMMON_ITEMS = "private static func commonItems("
+COMMON_WIDE_SLOT = "private static func commonWide("
+BUILT_IN_CATALOGS = "private static func builtInCatalogs("
+RECOMMENDED_SWITCH = "switch gate.recommendations {"
+RECOMMENDED_ARMS = ("case .none: titles = [] case .common: titles = commonItems(picked.items) "
+                    "case .all: titles = personalItems(picked.items, source: picked.source)")
+SHELF_MARKERS = ("struct PublicationKey:", "static func publicationKey(", "static func items(\n",
+                 "private static func shelfCandidates(", "private static func snapshotItems(",
+                 "private static func shelfProgress(", "private static func shelfPoster(")
+LOCAL_ONLY_LINES = ("let localOnly = TopShelfSnapshot.appGroupSource == .signer",
+                    "HomeContinueWatchingSelection.current(core: core, profiles: profiles, localOnly: localOnly)")
+COMMIT_GUARD = "HomeContinueWatchingSelection.permitsPrivateArtworkCommit("
+SHELF_STRINGS = {"Continue Watching", "Recommended", "Up Next", "Recommended for You",
+                 "Continue Watching \u00b7 %lld min left"}
+CATALOG_NAMES = ("addonName", "transportUrl", "catalogKey", "manifest", "allCatalogs", "CatalogInfo", "engineIndex")
+WINDOW_SHELL = "private struct WindowShell: View"
+SCENE_ACTIVE = "if phase == .active"
+SCENE_BACKGROUND = "if phase == .background"
+SCENE_ACTIVE_CALL = "TopShelfSnapshotWriter.sceneDidBecomeActive()"
+PLAYER_OBSERVER = ".onChange(of: presenter.request?.id)"
+PLAYER_META = "if let meta = presenter.request?.meta"
+PREFETCH_CALL = "TopShelfSnapshotWriter.prefetchWideArtwork(type: meta.type, id: meta.libraryId)"
+START_WIDE = "private static func startWidePass("
+LEASE_CLASS = "final class WideBackgroundLease"
+LEASE_GUARD = "guard lease.id != .invalid else {"
+WIDE_TASK = "Task.detached(priority: .utility)"
+OWNS_WIDE = "private static func ownsWide("
+CLAIM_WIDE = "private static func claimWideFetch("
+COMMIT_WIDE = "private static func commitWideFetch("
+NOTE_FAILED = "private static func noteFailedWide("
+FINISH_WIDE = "private static func finishWidePass("
+PREFETCH = "static func prefetchWideArtwork("
+SCENE_DID_BECOME_ACTIVE = "static func sceneDidBecomeActive()"
+OWNS_COMPOSITION = "private static func ownsComposition("
+FENCED_CALLS = ("claimWideFetch", "commitWideFetch", "noteFailedWide", "finishWidePass")
+GENERATION_FIRST = "guard generation == wideGeneration else { return }"
+OWNERSHIP_FIRST = "guard ownsWide(generation: generation, profileID: profileID, slots: slots),"
+PASS_CONDITIONS = ("requested == .spotlight", "remoteOn", "parts.continueWatchingIsLocal", "!currentGate().isClosed")
+PREFETCH_CONDITIONS = ("group == .canonical || group == .dedicated", "currentGate().continueWatching",
+                       "requestedLayout == .spotlight", "remoteSpotlightOn", ".selection.source == .local")
+
+
+def squeeze(text: str) -> str:
+    """`text` with every run of white space made one space, for comparing short statements."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def calls(code: str, name: str) -> List[Tuple[int, str]]:
+    """Each call of `name` in comment-free code, as its position and its argument text. A declaration is no call."""
+    found: List[Tuple[int, str]] = []
+    for match in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(name)}\s*\(", code):
+        if re.search(r"func\s+$", code[:match.start()]):
+            continue
+        opening = match.end() - 1
+        found.append((match.start(), code[opening + 1:closing(code, opening, "()")]))
+    return found
+
+
+def functions(code: str) -> List[Tuple[str, int, int]]:
+    """Each function in comment-free code, as its name and the span of its body."""
+    spans: List[Tuple[str, int, int]] = []
+    for match in re.finditer(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)", code):
+        opening = code.find("{", match.end())
+        spans.append((match.group(1), opening, closing(code, opening)))
+    return spans
+
+
+def enclosing(code: str, index: int) -> str:
+    """The name of the innermost function whose body holds `index`."""
+    inner = [(opening, name) for name, opening, end in functions(code) if opening < index < end]
+    if not inner:
+        raise ValueError("a call stands outside every function")
+    return max(inner)[1]
+
+
+def main_actor_function(code: str, name: str) -> bool:
+    """Whether the one function called `name` is declared on the main actor."""
+    declarations = list(re.finditer(rf"\bfunc\s+{re.escape(name)}\s*\(", code))
+    if len(declarations) != 1:
+        raise ValueError(f"expected exactly one function {name}")
+    head = code[:declarations[0].start()]
+    return re.search(r"@MainActor\s*(?:private\s+)?(?:static\s+)?$", head) is not None
+
+
+def main_actor_runs(code: str) -> List[Tuple[int, int]]:
+    """The span of every closure handed to `MainActor.run`."""
+    spans: List[Tuple[int, int]] = []
+    for match in re.finditer(r"MainActor\s*\.\s*run\b", code):
+        opening = code.index("{", match.end())
+        spans.append((opening, closing(code, opening)))
+    return spans
+
+
+def inside(spans: List[Tuple[int, int]], index: int) -> bool:
+    return any(opening < index < end for opening, end in spans)
+
+
+def guard_condition(code: str, start: int) -> Tuple[str, int]:
+    """The condition of the first `guard` at or after `start`, and where its else block ends."""
+    guard = code.index("guard", start)
+    otherwise = code.index("else {", guard)
+    return code[guard + len("guard"):otherwise], closing(code, otherwise + len("else "))
+
+
+def gate_first_contract(writer: str) -> None:
+    """`publishCurrent` asks the gate before it selects anything, and a closed gate publishes the empty shelf.
+
+    Nothing is selected, looked up or started before the gate. The ownership check of the selection comes next,
+    with no way out in between, so it is reached whether or not Continue Watching is shown: the owner profile has
+    the same id on every account, and a recommended part is never written for a selection that is not current. A
+    selection that is not current only publishes the empty shelf for that reason, and the reason alone decides
+    what happens to the wide folder.
+    """
+    body = block(scan(writer, keep_literals=False), PUBLISH_CURRENT)
+    gate, selection, intent = body.find("TopShelfPlan.gate("), body.find("publicationSnapshot("), body.find(INTENT_GUARD)
+    if min(gate, selection, intent) < 0:
+        raise ValueError("publishCurrent no longer asks the gate, the selection and its ownership")
+    if not gate < selection < intent:
+        raise ValueError("publishCurrent does not ask the gate first and the ownership check right after the selection")
+    for name in ("publicationSnapshot", "HomeContinueWatchingSelection", "CoreBridge", "composeAndPublish",
+                 "recommendedCandidates", "Task", "warmTraktArtwork"):
+        if mentions(body[:gate], name):
+            raise ValueError(f"publishCurrent reaches {name} before the gate")
+    if squeeze(block(body, GATE_GUARD)) != "publishEmpty(.gateClosed) return":
+        raise ValueError("a closed gate does more or less than publish the empty shelf for its reason")
+    opening = body.index("{", body.index(GATE_GUARD))
+    if mentions(body[closing(body, opening) + 1:intent], "return"):
+        raise ValueError("publishCurrent can leave between the gate and the ownership check")
+    if squeeze(block(body, INTENT_GUARD)) != "publishEmpty(.staleIntent) return":
+        raise ValueError("a selection that is not current does more or less than publish the empty shelf")
+
+
+def empty_publication_contract(writer: str, plan: str) -> None:
+    """Every empty publication goes through `publishEmpty`, names its reason and clears what that reason clears.
+
+    `publishEmpty` is the only place an empty list of titles is written. It clears the private poster folder,
+    stops both passes and leaves the wide folder to `TopShelfPlan.wipesWideFolder`, so the one rule for that
+    folder is the plan's; `cancelWarm` never touches it. `publish` takes a whole content, writes it once and is
+    called by the composition and by `publishEmpty` alone, so no part is written by itself and no bare list of
+    rows reaches the file.
+    """
+    code = scan(writer, keep_literals=False)
+    declared = re.search(r"enum EmptyReason: String, Sendable \{ case ([^}]*) \}", scan(plan, keep_literals=False))
+    if not declared:
+        raise ValueError("the plan names no empty reasons")
+    reasons = {name.strip() for name in declared.group(1).split(",")}
+    empties = calls(code, "publishEmpty")
+    if not empties:
+        raise ValueError("nothing publishes the empty shelf through publishEmpty")
+    for _, argument in empties:
+        named = re.fullmatch(r"\s*\.([A-Za-z]+)\s*", argument)
+        if not named or named.group(1) not in reasons:
+            raise ValueError(f"an empty publication names no reason of the plan: {argument.strip()!r}")
+    empty = block(code, PUBLISH_EMPTY)
+    for needed in ("cancelWarm(clearArtwork: true)",
+                   "cancelWide(clear: TopShelfPlan.wipesWideFolder(onEmpty: reason, group: TopShelfSnapshot.appGroupSource))"):
+        if needed not in empty:
+            raise ValueError(f"publishEmpty does not call {needed}")
+    if code.count("items: []") != empty.count("items: []") or empty.count("items: []") != 1:
+        raise ValueError("an empty list of titles is written outside publishEmpty")
+    declarations = re.findall(r"\bfunc\s+publish\s*\(([^)]*)\)", code)
+    if len(declarations) != 1 or not declarations[0].strip().startswith("_ content: TopShelfSnapshot.Content"):
+        raise ValueError("publish is not the one function that takes a whole content")
+    if [squeeze(argument) for _, argument in calls(code, "writeResult")] != ["content"]:
+        raise ValueError("the writer writes something other than the one content publish is given")
+    for index, _ in calls(code, "publish"):
+        if enclosing(code, index) not in ("composeAndPublish", "publishEmpty"):
+            raise ValueError(f"{enclosing(code, index)} publishes outside the composition and publishEmpty")
+    warm = block(code, CANCEL_WARM)
+    if "clearArtworkCache()" not in warm or "wide" in warm.lower():
+        raise ValueError("cancelWarm does not own exactly the private poster folder")
+    wide = block(code, CANCEL_WIDE)
+    cleared = wide.find("guard clear else { return }")
+    if cleared < 0 or "TopShelfSnapshot.clearWideArtworkCache()" not in wide[cleared:]:
+        raise ValueError("cancelWide does not wipe the wide folder when it is asked to")
+
+
+def composition_contract(writer: str) -> None:
+    """The recommended part is what `TopShelfPlan.select` returned, and the common list reads no focus.
+
+    `recommendedCandidates` is the one place that asks `resolve` and `select`, and it returns the output of
+    `select` under the gate's scope or nothing at all. The scope picks how that output is written: the common
+    list of a group other apps can read is written from the candidate alone, with no hero from the viewer's focus
+    and no address but the id-derived one.
+    """
+    code = scan(writer, keep_literals=False)
+    for name in ("TopShelfPlan.resolve", "TopShelfPlan.select", "recommendedCandidates"):
+        found = calls(code, name)
+        if len(found) != 1:
+            raise ValueError(f"expected exactly one call of {name}")
+        where = enclosing(code, found[0][0])
+        if where != ("composeAndPublish" if name == "recommendedCandidates" else "recommendedCandidates"):
+            raise ValueError(f"{name} is called from {where}")
+    candidates = block(code, RECOMMENDED_CANDIDATES)
+    for statement in re.findall(r"\breturn\b[^\n]*", candidates):
+        returned = squeeze(statement).rstrip("} ")
+        if returned != "return (nil, [])" and not returned.startswith("return TopShelfPlan.select("):
+            raise ValueError(f"recommendedCandidates returns something select did not: {returned!r}")
+    selected = calls(candidates, "TopShelfPlan.select")[0][1]
+    if "scope: gate.recommendations" not in selected or "excluding: continueWatching" not in selected:
+        raise ValueError("select is not asked under the gate's scope and the Continue Watching part")
+    if squeeze(block(block(code, COMPOSE_ROWS), RECOMMENDED_SWITCH)) != RECOMMENDED_ARMS:
+        raise ValueError("a scope writes its titles from something other than what select returned")
+    for anchor in (COMMON_ITEMS, COMMON_WIDE_SLOT):
+        common = block(code, anchor)
+        for name in ("cachedHero", "FocusedItemModel", "hero", "background", "backdrop"):
+            if mentions(common, name):
+                raise ValueError(f"the common list reads {name}")
+    if "supplied: nil" not in block(code, COMMON_WIDE_SLOT):
+        raise ValueError("a common slot is asked from an address beside the id-derived one")
+
+
+def strings_contract(writer: str, catalog: str) -> None:
+    """The writer localizes exactly the shelf strings, and the string catalog holds each of them."""
+    keys = set()
+    for literal in re.findall(r'String\(localized:\s*"((?:[^"\\]|\\.)*)"\)', scan(writer, keep_literals=True)):
+        keys.add(re.sub(r"\\\([^)]*\)", "%lld", literal))
+    if keys != SHELF_STRINGS:
+        raise ValueError(f"the writer localizes {sorted(keys)} instead of the shelf strings")
+    strings = json.loads(catalog)["strings"]
+    for key in sorted(SHELF_STRINGS):
+        if key not in strings:
+            raise ValueError(f"the string catalog has no entry for {key!r}")
+
+
+def marker_blocks(writer: str) -> List[str]:
+    """The seven declarations the Continue Watching selection script slices, found as that script finds them."""
+    found: List[str] = []
+    for marker in SHELF_MARKERS:
+        if writer.count(marker) != 1:
+            raise ValueError(f"expected exactly one {marker!r} for the sliced fixture")
+        opening = writer.index("{", writer.index(marker))
+        found.append(writer[opening:closing(writer, opening) + 1])
+    return found
+
+
+def shelf_markers_contract(writer: str) -> None:
+    """The sliced declarations, the signer selection and the two private poster commit guards stay as they were.
+
+    The selection test compiles the seven marked declarations alone, so they keep their names and gain nothing
+    that needs the rest of the writer: the decoration, the hero cache and the composition stay outside them.
+    """
+    for body in marker_blocks(writer):
+        for name in ("decorate", "cachedHero", "composeAndPublish", "localized"):
+            if name in body:
+                raise ValueError(f"a sliced declaration reaches {name}")
+    for line in LOCAL_ONLY_LINES + ("lastPrivateContext == context",):
+        if line not in writer:
+            raise ValueError(f"the writer no longer holds {line!r}")
+    if writer.count(COMMIT_GUARD) != 2:
+        raise ValueError("the private poster store and its final publication no longer both call the commit guard")
+    for dash in LONG_DASHES:
+        if dash in writer:
+            raise ValueError("the writer holds a long dash as a character")
+
+
+def catalog_names_contract(writer: str) -> None:
+    """The writer reads no catalog key and no add-on name, and a built-in row gives it items, never its title."""
+    code = scan(writer, keep_literals=False)
+    for name in CATALOG_NAMES:
+        if mentions(code, name):
+            raise ValueError(f"the writer reads {name}")
+    if mentions(block(code, BUILT_IN_CATALOGS), "title"):
+        raise ValueError("the built-in catalog list reads a row's title")
+
+
+def shell_contract(app: str) -> None:
+    """The window shell still publishes on leaving for the background, and lets the writer act on becoming active."""
+    shell = block(scan(app, keep_literals=False), WINDOW_SHELL)
+    if "TopShelfSnapshotWriter.publishCurrent()" not in block(shell, SCENE_BACKGROUND):
+        raise ValueError("the background block no longer publishes the shelf")
+    if SCENE_ACTIVE_CALL not in block(shell, SCENE_ACTIVE) or shell.count(SCENE_ACTIVE_CALL) != 1:
+        raise ValueError("the active block does not call sceneDidBecomeActive exactly once")
+
+
+def prefetch_call_contract(root: str) -> None:
+    """The player observer asks for the playing title's wide image only when the request carries its meta."""
+    observer = block(scan(root, keep_literals=False), PLAYER_OBSERVER)
+    if PREFETCH_CALL not in block(observer, PLAYER_META) or observer.count("prefetchWideArtwork") != 1:
+        raise ValueError("the player observer does not prefetch exactly once, from the request's meta")
+
+
+def wide_lease_contract(writer: str) -> None:
+    """The wide-art pass is one detached utility task inside a background task that is always ended.
+
+    The background task is begun first and the pass starts only when it was granted. Its expiration cancels the
+    pass and ends the task, and the pass ends it on every other exit, as the last thing it does; the lease ends
+    it once.
+    """
+    code = scan(writer, keep_literals=False)
+    start = block(code, START_WIDE)
+    if "lease.expire()" not in block(start, "beginBackgroundTask("):
+        raise ValueError("the background task's expiration does not expire the lease")
+    lease, task = start.find(LEASE_GUARD), start.find(WIDE_TASK)
+    if lease < 0 or task < 0 or not lease < task:
+        raise ValueError("the pass is not a detached utility task started after the background task was granted")
+    if squeeze(block(start, LEASE_GUARD)) != "lastWidePassEnded = Date() return":
+        raise ValueError("a refused background task does something other than end the attempt")
+    work = squeeze(block(start, WIDE_TASK))
+    if not work.startswith("await warmWideArtwork(") or not work.endswith("await lease.finish()") or "return" in work:
+        raise ValueError("the pass does not end its background task as the last thing it does")
+    if len(calls(code, "warmWideArtwork")) != 1:
+        raise ValueError("the pass is started somewhere other than under its background task")
+    holder = block(code, LEASE_CLASS)
+    expire, finish = squeeze(block(holder, "func expire()")), squeeze(block(holder, "func finish()"))
+    if "worker?.cancel()" not in expire or not expire.endswith("finish()"):
+        raise ValueError("the lease's expiration does not cancel the pass and end the task")
+    if "if id != .invalid { app.endBackgroundTask(id); id = .invalid }" not in finish:
+        raise ValueError("the lease does not end its background task exactly once")
+
+
+def wide_fence_contract(writer: str) -> None:
+    """Every store and commit of a wide image is decided on the main actor, and no image is fetched there.
+
+    Each claim, commit, failure note and pass end runs inside a `MainActor.run` closure and first checks the
+    fence: the claim and the commit through `ownsWide`, which compares the generation, the active profile and the
+    gate; the note and the end through the generation. `commitWideArtwork` is called only by the commit, so the
+    check and the rename happen in one main-actor turn. The fetcher is never called on the main actor, and the
+    folder is pruned only at the end of a pass that still owns it.
+    """
+    code = scan(writer, keep_literals=False)
+    runs = main_actor_runs(code)
+    for name in FENCED_CALLS:
+        found = calls(code, name)
+        if not found or not all(inside(runs, index) for index, _ in found):
+            raise ValueError(f"{name} is called outside a MainActor.run closure")
+    owns = block(code, OWNS_WIDE)
+    for name in ("wideGeneration", "activeID", "currentGate"):
+        if not mentions(owns, name):
+            raise ValueError(f"the wide fence does not compare {name}")
+    for anchor in (CLAIM_WIDE, COMMIT_WIDE):
+        if not squeeze(block(code, anchor)).startswith(OWNERSHIP_FIRST):
+            raise ValueError(f"{anchor.split()[-1]} does not check the fence first")
+    for anchor in (NOTE_FAILED, FINISH_WIDE):
+        if not squeeze(block(code, anchor)).startswith(GENERATION_FIRST):
+            raise ValueError(f"{anchor.split()[-1]} does not check the generation first")
+    committed = calls(code, "TopShelfSnapshot.commitWideArtwork")
+    if len(committed) != 1 or enclosing(code, committed[0][0]) != "commitWideFetch":
+        raise ValueError("a wide image is committed outside the fenced commit")
+    for index, _ in calls(code, "TopShelfWideArtFetcher.fetch"):
+        if inside(runs, index) or main_actor_function(code, enclosing(code, index)):
+            raise ValueError("a wide image is fetched on the main actor")
+    if not calls(code, "TopShelfWideArtFetcher.fetch"):
+        raise ValueError("the writer no longer fetches through the wide-art fetcher")
+    pruned = calls(code, "TopShelfSnapshot.pruneWideArtwork")
+    finish = block(code, FINISH_WIDE)
+    if len(pruned) != 1 or enclosing(code, pruned[0][0]) != "finishWidePass" or \
+            finish.find("ownsWide(") < 0 or not finish.find("ownsWide(") < finish.find("pruneWideArtwork("):
+        raise ValueError("the wide folder is pruned somewhere other than the end of a pass that owns it")
+
+
+def wide_files_contract(writer: str) -> None:
+    """A task removes only its own temporary file, and the temporary file is the `.part` name of its address."""
+    code = scan(writer, keep_literals=False)
+    removals = calls(code, "removeItem")
+    if not removals:
+        raise ValueError("a fetch that is not committed leaves its temporary file behind")
+    for index, argument in removals:
+        if squeeze(argument) != "at: temporary" or main_actor_function(code, enclosing(code, index)):
+            raise ValueError("a task removes something other than its own temporary file")
+    for name, _, _ in functions(code):
+        if name in ("wideStep", "warmWideArtwork", "fetchWithinBudget") and not main_actor_function(code, name):
+            body = block(code, f"func {name}(")
+            for reached in ("clearWideArtworkCache", "pruneWideArtwork", "cancelWide", "wideArtworkURL"):
+                if mentions(body, reached):
+                    raise ValueError(f"{name} reaches {reached} from a task")
+    claim = squeeze(block(code, CLAIM_WIDE))
+    if "let temporary = TopShelfSnapshot.temporaryWideArtworkURL(" not in claim or "return .fetch(temporary)" not in claim:
+        raise ValueError("a fetch is handed a name other than the temporary one of its address")
+
+
+def wide_start_contract(writer: str) -> None:
+    """The pass and the prefetch start only for a local part, the spotlight, the remote switch on and an open gate.
+
+    The prefetch starts only in a group no other app can read; on a signer group it is never started.
+    """
+    code = scan(writer, keep_literals=False)
+    started = calls(code, "startWidePass")
+    if len(started) != 1 or enclosing(code, started[0][0]) != "composeAndPublish":
+        raise ValueError("the pass is started somewhere other than the composition")
+    parts = block(code, COMPOSE_PARTS)
+    start, position, conditions = parts.index("startWidePass("), parts.index("publish("), ""
+    while 0 <= parts.find("guard", position, start):
+        condition, position = guard_condition(parts, parts.find("guard", position, start))
+        conditions += squeeze(condition) + " "
+    for needed in PASS_CONDITIONS:
+        if needed not in conditions:
+            raise ValueError(f"the pass is started without {needed}")
+    prefetch = block(code, PREFETCH)
+    condition, end = guard_condition(prefetch, 0)
+    for needed in PREFETCH_CONDITIONS:
+        if needed not in squeeze(condition):
+            raise ValueError(f"the prefetch is started without {needed}")
+    if mentions(condition, "signer") or prefetch.find(WIDE_TASK) < end:
+        raise ValueError("the prefetch can start on a signer group or before its conditions")
+
+
+def scene_active_contract(writer: str) -> None:
+    """Becoming active selects nothing and clears nothing: it writes the parts last composed again.
+
+    It runs only when those parts still belong to the active profile under the same gate, and it tries undecided
+    slots again without waiting for the cooldown.
+    """
+    code = scan(writer, keep_literals=False)
+    active = block(code, SCENE_DID_BECOME_ACTIVE)
+    for body in (active, block(code, COMPOSE_PARTS), block(code, OWNS_COMPOSITION)):
+        for name in ("publicationSnapshot", "publishEmpty", "recommendedCandidates"):
+            if mentions(body, name):
+                raise ValueError(f"becoming active reaches {name}")
+    if "ownsComposition(parts)" not in active or "ignoreCooldown: true" not in active:
+        raise ValueError("becoming active writes parts it does not own, or waits for the cooldown")
+    owns = block(code, OWNS_COMPOSITION)
+    if "activeID == parts.profileID" not in owns or "currentGate() == parts.gate" not in owns:
+        raise ValueError("the parts last composed are written again without the profile and the gate they were made for")
+
+
+@check("publishCurrent asks the gate first, then the ownership check, and a closed gate publishes the empty shelf")
+def _() -> None:
+    gate_first_contract(read(WRITER))
+
+
+@check("a publishCurrent that selects before the gate, or leaves before the ownership check, is refused")
+def _() -> None:
+    writer = read(WRITER)
+    gate_then_selection = ("        let gate = TopShelfPlan.gate(gateInput(profiles: profiles))\n"
+                           "        guard !gate.isClosed else {\n            publishEmpty(.gateClosed)\n            return\n"
+                           "        }\n        let snapshot = publicationSnapshot(core: .shared, profiles: profiles)\n")
+    selection_then_gate = ("        let snapshot = publicationSnapshot(core: .shared, profiles: profiles)\n"
+                           "        let gate = TopShelfPlan.gate(gateInput(profiles: profiles))\n"
+                           "        guard !gate.isClosed else {\n            publishEmpty(.gateClosed)\n            return\n"
+                           "        }\n")
+    rejects(gate_first_contract, changed(writer, gate_then_selection, selection_then_gate))
+    rejects(gate_first_contract, changed(writer, "        let profiles = ProfileStore.shared\n        // The gate comes first",
+                                         "        let profiles = ProfileStore.shared\n        _ = CoreBridge.shared.boardRows\n"
+                                         "        // The gate comes first"))
+    rejects(gate_first_contract, changed(writer, "        " + INTENT_GUARD + "\n",
+                                         "        guard gate.continueWatching else { return }\n        " + INTENT_GUARD + "\n"))
+
+
+@check("a closed gate or a stale selection that does more than publish the empty shelf for its reason is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(gate_first_contract, changed(writer, "            publishEmpty(.gateClosed)\n            return\n        }\n        let snapshot",
+                                         "            composeAndPublish(continueWatching: [], source: nil, rows: [])\n"
+                                         "            return\n        }\n        let snapshot"))
+    rejects(gate_first_contract, changed(writer, "            publishEmpty(.staleIntent)\n",
+                                         "            TopShelfSnapshot.clearWideArtworkCache()\n            publishEmpty(.staleIntent)\n"))
+    rejects(gate_first_contract, changed(writer, "            publishEmpty(.staleIntent)\n", "            publishEmpty(.gateClosed)\n"))
+
+
+@check("every empty publication goes through publishEmpty with a reason, and only publishEmpty writes no titles")
+def _() -> None:
+    empty_publication_contract(read(WRITER), read(PLAN))
+
+
+@check("an empty publication without a reason, or one written outside publishEmpty, is refused")
+def _() -> None:
+    writer, plan = read(WRITER), read(PLAN)
+    rejects(empty_publication_contract, changed(writer, "        publishEmpty(.explicitClear)\n",
+                                                "        publishEmpty(.signedOut)\n"), plan)
+    rejects(empty_publication_contract, changed(writer, "        publishEmpty(.explicitClear)\n",
+                                                "        publish(TopShelfSnapshot.Content(items: [], recommended: [], "
+                                                "layout: .rows, labels: nil), reason: \"clear\")\n"), plan)
+    rejects(empty_publication_contract, changed(writer, "    /// The one empty publication.",
+                                                "    @MainActor\n    private static func publish(_ items: [TopShelfSnapshot.Item]) "
+                                                "{ _ = TopShelfSnapshot.writeResult(items) }\n\n    /// The one empty publication."),
+            plan)
+    rejects(empty_publication_contract, changed(writer, "        composeAndPublish(parts, ignoreCooldown: true)\n",
+                                                "        publish(TopShelfSnapshot.Content(items: parts.continueWatching, "
+                                                "recommended: parts.recommended, layout: .rows, labels: parts.labels), "
+                                                "reason: \"active\")\n"), plan)
+
+
+@check("an empty publication that keeps a folder its reason clears, or a poster cancel that wipes wide art, is refused")
+def _() -> None:
+    writer, plan = read(WRITER), read(PLAN)
+    wipe = "        cancelWide(clear: TopShelfPlan.wipesWideFolder(onEmpty: reason, group: TopShelfSnapshot.appGroupSource))\n"
+    rejects(empty_publication_contract, changed(writer, wipe, "        cancelWide(clear: false)\n"), plan)
+    rejects(empty_publication_contract, changed(writer, "        cancelWarm(clearArtwork: true)\n" + wipe,
+                                                "        cancelWarm(clearArtwork: false)\n" + wipe), plan)
+    rejects(empty_publication_contract, changed(writer, "            TopShelfSnapshot.clearArtworkCache()\n        }\n",
+                                                "            TopShelfSnapshot.clearArtworkCache()\n"
+                                                "            TopShelfSnapshot.clearWideArtworkCache()\n        }\n"), plan)
+    rejects(empty_publication_contract, changed(writer, "        wideFolderOwner = nil\n        TopShelfSnapshot.clearWideArtworkCache()\n",
+                                                "        wideFolderOwner = nil\n"), plan)
+
+
+@check("the recommended part is select's output, and the common list reads neither the hero cache nor a backdrop")
+def _() -> None:
+    composition_contract(read(WRITER))
+
+
+@check("a recommended part from anything but select, or a common list that reads the viewer's focus, is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(composition_contract, changed(writer, "        return TopShelfPlan.select(",
+                                          "        if gate.recommendations == .common { return (.catalogs, lists.catalogs) }\n"
+                                          "        return TopShelfPlan.select("))
+    rejects(composition_contract, changed(writer, "        case .common: titles = commonItems(picked.items)\n",
+                                          "        case .common: titles = personalItems(picked.items, source: picked.source)\n"))
+    rejects(composition_contract, changed(writer, "TopShelfPlan.select(forYou: lists.forYou, catalogs: lists.catalogs, "
+                                                  "scope: gate.recommendations,",
+                                          "TopShelfPlan.select(forYou: lists.forYou, catalogs: lists.catalogs, scope: .all,"))
+    rejects(composition_contract, changed(writer, "                                  summary: bounded(title.summary, toScalars: "
+                                                  "TopShelfSnapshot.maxSummaryScalars),\n",
+                                          "                                  summary: bounded(title.summary ?? cachedHero(id: title.id, "
+                                          "type: title.type)?.overview, toScalars: TopShelfSnapshot.maxSummaryScalars),\n"))
+    rejects(composition_contract, changed(writer, "                                    routeHint: nil, supplied: nil, poster: item.poster)\n",
+                                          "                                    routeHint: nil, supplied: cachedHero(id: item.id, "
+                                          "type: item.type)?.backdrop, poster: item.poster)\n"))
+
+
+@check("the writer localizes exactly the shelf strings and the string catalog holds them")
+def _() -> None:
+    strings_contract(read(WRITER), read(STRINGS))
+
+
+@check("a shelf string the catalog lacks is refused")
+def _() -> None:
+    writer, catalog = read(WRITER), read(STRINGS)
+    rejects(strings_contract, changed(writer, "String(localized: \"Up Next\")", "String(localized: \"Next Up\")"), catalog)
+    parsed = json.loads(catalog)
+    del parsed["strings"]["Recommended for You"]
+    rejects(strings_contract, writer, json.dumps(parsed))
+
+
+@check("the sliced declarations, the signer selection lines and both private poster commit guards remain")
+def _() -> None:
+    shelf_markers_contract(read(WRITER))
+
+
+@check("a renamed sliced declaration, decoration inside one, a third commit guard or a long dash is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(shelf_markers_contract, changed(writer, "private static func shelfPoster(", "private static func shelfPosterURL("))
+    rejects(shelf_markers_contract, changed(writer, "                poster: shelfPoster($0.poster, source: source),\n",
+                                            "                poster: shelfPoster($0.poster, source: source),\n"
+                                            "                context: String(localized: \"Continue Watching\"),\n"))
+    rejects(shelf_markers_contract, changed(writer, "                  let current = lastPrivatePublished else { return }\n",
+                                            "                  let current = lastPrivatePublished else { return }\n"
+                                            "            _ = " + COMMIT_GUARD + "context: context, sessionID: sessionID,\n"
+                                            "                core: CoreBridge.shared, profiles: ProfileStore.shared)\n"))
+    rejects(shelf_markers_contract, changed(writer, "Continue Watching \u00b7 \\(minutes) min left",
+                                            "Continue Watching \u2014 \\(minutes) min left"))
+
+
+@check("the writer reads no catalog key, add-on name or row title")
+def _() -> None:
+    catalog_names_contract(read(WRITER))
+
+
+@check("a writer that reads an add-on name or a built-in row's title is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(catalog_names_contract, changed(writer, "        let hidden = CatalogPrefsStore.hidden()\n",
+                                            "        let hidden = CatalogPrefsStore.hidden()\n"
+                                            "        _ = core.allCatalogs.map(\\.addonName)\n"))
+    rejects(catalog_names_contract, changed(writer, "        let films = rows.first",
+                                            "        _ = rows.first?.title\n        let films = rows.first"))
+
+
+@check("the window shell publishes on leaving and calls sceneDidBecomeActive on becoming active")
+def _() -> None:
+    shell_contract(read(APP_SHELL))
+
+
+@check("a shell without the background publication or the active call is refused")
+def _() -> None:
+    app = read(APP_SHELL)
+    rejects(shell_contract, changed(app, "                    TopShelfSnapshotWriter.publishCurrent()\n", ""))
+    rejects(shell_contract, changed(app, "                    " + SCENE_ACTIVE_CALL + "\n", ""))
+
+
+@check("the player observer prefetches the playing title's wide image from the request's meta")
+def _() -> None:
+    prefetch_call_contract(read(ROOT_TAB))
+
+
+@check("an observer that prefetches without the meta, or never, is refused")
+def _() -> None:
+    root = read(ROOT_TAB)
+    rejects(prefetch_call_contract, changed(root, "                " + PREFETCH_CALL + "\n", ""))
+    rejects(prefetch_call_contract, changed(root, "            syncShellCover()\n            // The title now playing",
+                                            "            syncShellCover()\n            TopShelfSnapshotWriter"
+                                            ".prefetchWideArtwork(type: \"movie\", id: \"\")\n            // The title now playing"))
+
+
+@check("the wide-art pass is a detached utility task inside a background task it always ends")
+def _() -> None:
+    wide_lease_contract(read(WRITER))
+
+
+@check("a pass that is not detached, starts without the background task, or does not end it is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(wide_lease_contract, changed(writer, "        let pass = " + WIDE_TASK + " {\n", "        let pass = Task {\n"))
+    rejects(wide_lease_contract, changed(writer, "        let pass = " + WIDE_TASK + " {\n",
+                                         "        let pass = Task.detached(priority: .background) {\n"))
+    rejects(wide_lease_contract, changed(writer, "        " + LEASE_GUARD + "\n            lastWidePassEnded = Date()\n"
+                                                 "            return\n        }\n", ""))
+    rejects(wide_lease_contract, changed(writer, "            Task { @MainActor in lease.expire() }\n",
+                                         "            Task { @MainActor in lease.finish() }\n"))
+    rejects(wide_lease_contract, changed(writer, "            await lease.finish()\n", ""))
+    rejects(wide_lease_contract, changed(writer, "        func expire() { worker?.cancel(); finish() }\n",
+                                         "        func expire() { finish() }\n"))
+    rejects(wide_lease_contract, changed(writer, "            if id != .invalid { app.endBackgroundTask(id); id = .invalid }\n",
+                                         "            id = .invalid\n"))
+
+
+@check("every wide store and commit checks the fence inside MainActor.run, and no image is fetched there")
+def _() -> None:
+    wide_fence_contract(read(WRITER))
+
+
+@check("a commit outside MainActor.run or without the fence, or a fetch on the main actor, is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(wide_fence_contract, changed(writer, "await MainActor.run { () -> WideCommit in\n                commitWideFetch(",
+                                         "await { () async -> WideCommit in\n                await commitWideFetch("))
+    rejects(wide_fence_contract, changed(writer, "        " + OWNERSHIP_FIRST + "\n              let container = "
+                                                 "TopShelfSnapshot.containerURL else { return .lost }\n        return "
+                                                 "TopShelfSnapshot.commitWideArtwork(",
+                                         "        guard let container = TopShelfSnapshot.containerURL else { return .lost }\n"
+                                         "        return TopShelfSnapshot.commitWideArtwork("))
+    fence = "        guard generation == wideGeneration, ProfileStore.shared.activeID == profileID else { return false }\n"
+    rejects(wide_fence_contract, changed(writer, fence, "        guard ProfileStore.shared.activeID == profileID else { return false }\n"))
+    rejects(wide_fence_contract, changed(writer, fence, "        guard generation == wideGeneration else { return false }\n"))
+    rejects(wide_fence_contract, changed(writer, "        let gate = currentGate()\n        guard let slots else",
+                                         "        let gate = TopShelfPlan.Gate(continueWatching: true, recommendations: .all)\n"
+                                         "        guard let slots else"))
+    rejects(wide_fence_contract, changed(writer, "    private static func fetchWithinBudget(",
+                                         "    @MainActor\n    private static func fetchWithinBudget("))
+    rejects(wide_fence_contract, changed(writer, "        " + GENERATION_FIRST + "\n        wideTask = nil\n",
+                                         "        wideTask = nil\n"))
+
+
+@check("a task removes only its own temporary file, named for its address")
+def _() -> None:
+    wide_files_contract(read(WRITER))
+
+
+@check("a task that removes a final file or clears the folder, or a fetch into a final name, is refused")
+def _() -> None:
+    writer = read(WRITER)
+    removal = "        try? FileManager.default.removeItem(at: temporary)\n"
+    rejects(wide_files_contract, changed(writer, removal, removal + "        if let final = TopShelfSnapshot.wideArtworkURL("
+                                         "for: address, in: temporary.deletingLastPathComponent()) { try? "
+                                         "FileManager.default.removeItem(at: final) }\n"))
+    rejects(wide_files_contract, changed(writer, removal, removal + "        TopShelfSnapshot.clearWideArtworkCache()\n"))
+    rejects(wide_files_contract, changed(writer, "let temporary = TopShelfSnapshot.temporaryWideArtworkURL(for: address, in: prepared)",
+                                         "let temporary = TopShelfSnapshot.wideArtworkURL(for: address, in: prepared)"))
+
+
+@check("the pass and the prefetch start only for a local spotlight with the remote switch on and an open gate")
+def _() -> None:
+    wide_start_contract(read(WRITER))
+
+
+@check("a pass or a prefetch that starts for a service source, rows, the switch off, a closed gate or a signer group is refused")
+def _() -> None:
+    writer = read(WRITER)
+    pass_guard = "        guard requested == .spotlight, remoteOn, parts.continueWatchingIsLocal, !currentGate().isClosed,\n"
+    for dropped in ("requested == .spotlight, ", "remoteOn, ", "parts.continueWatchingIsLocal, ", "!currentGate().isClosed,"):
+        rejects(wide_start_contract, changed(writer, pass_guard, pass_guard.replace(dropped, "", 1)))
+    rejects(wide_start_contract, changed(writer, "        guard group == .canonical || group == .dedicated,\n",
+                                         "        guard group != .none,\n"))
+    for dropped in ("              currentGate().continueWatching,\n", "              requestedLayout == .spotlight,\n",
+                    "              remoteSpotlightOn,\n"):
+        rejects(wide_start_contract, changed(writer, dropped, ""))
+    rejects(wide_start_contract, changed(writer, "              publicationSnapshot(core: .shared, profiles: profiles)"
+                                                 ".selection.source == .local else { return }\n",
+                                         "              true else { return }\n"))
+    rejects(wide_start_contract, changed(writer, "        composeAndPublish(parts, ignoreCooldown: true)\n",
+                                         "        startWidePass(slots: parts.slots, profileID: parts.profileID)\n"))
+
+
+@check("becoming active selects and clears nothing and writes only parts the same profile and gate own")
+def _() -> None:
+    scene_active_contract(read(WRITER))
+
+
+@check("a scene-active path that selects, clears, ignores the gate or waits for the cooldown is refused")
+def _() -> None:
+    writer = read(WRITER)
+    active = "        guard let parts = lastComposition, ownsComposition(parts) else { return }\n"
+    rejects(scene_active_contract, changed(writer, active, active.replace(
+        "else { return }", "else {\n            _ = publicationSnapshot(core: .shared, profiles: ProfileStore.shared)\n"
+                           "            return\n        }")))
+    rejects(scene_active_contract, changed(writer, active, active.replace("else { return }",
+                                                                          "else { publishEmpty(.staleIntent); return }")))
+    rejects(scene_active_contract, changed(writer, "        composeAndPublish(parts, ignoreCooldown: true)\n",
+                                           "        composeAndPublish(parts, ignoreCooldown: false)\n"))
+    rejects(scene_active_contract, changed(writer, " && currentGate() == parts.gate", ""))
+    rejects(scene_active_contract, changed(writer, "        let requested = requestedLayout\n",
+                                           "        let requested = requestedLayout\n"
+                                           "        _ = publicationSnapshot(core: .shared, profiles: ProfileStore.shared)\n"))
 
 
 # The workflow runs this contract

@@ -1,7 +1,9 @@
 import Foundation
 import TVServices
+import UIKit
 
-/// Publishes the Apple TV **Top Shelf** snapshot from the live Continue Watching state.
+/// Publishes the Apple TV **Top Shelf** snapshot: the live Continue Watching state, the titles VortX
+/// recommends after it, and the wide artwork a spotlight needs.
 ///
 /// This is the app-side half of the hand-off; `SourcesShared/TopShelfSnapshot.swift` is the wire
 /// contract, and the `VortXTopShelf` extension is the reader. This file is tvOS-app only and is NOT
@@ -12,6 +14,11 @@ import TVServices
 /// use their own core buckets and eligible profiles retain the saved Trakt source choice.
 /// It reads the shared singletons directly, so a call site is a bare `publishCurrent()`. Nothing in
 /// the watched / sync file set is touched.
+///
+/// Every rule about what may be written is a function of `TopShelfPlan`. This file gathers the inputs of
+/// those rules and applies their answers in a fixed order: the gate, the ownership check, the Continue
+/// Watching part, then one composition. It also owns the two background passes, the private poster warm
+/// and the wide-art pass.
 enum TopShelfSnapshotWriter {
 
     private typealias WarmCandidate = TopShelfSnapshot.PrivatePublicationPolicy.ArtworkInput
@@ -37,6 +44,43 @@ enum TopShelfSnapshotWriter {
     // Record each write status and the resolved group class once per process.
     @MainActor private static var reportedWriteResults: Set<TopShelfSnapshot.WriteResult> = []
     @MainActor private static var reportedGroupSource = false
+
+    /// The one wide-art pass in flight, if any. Its fence, `wideGeneration`, advances whenever a pass or the
+    /// playback prefetch is cancelled or replaced, so a stale task can neither store nor commit.
+    /// `lastWideSlots` is the slot list the last pass was started for, `lastWideOutcomes` how that pass left
+    /// each slot, in the same order, and `lastWidePassEnded` when it ended, which paces a retry.
+    @MainActor private static var wideTask: Task<Void, Never>?
+    @MainActor private static var wideGeneration: UInt64 = 0
+    @MainActor private static var lastWideSlots: [TopShelfPlan.WideSlot]?
+    @MainActor private static var lastWideOutcomes: [TopShelfPlan.WideOutcome] = []
+    @MainActor private static var lastWidePassEnded: Date?
+    /// The one fetch started when a title begins playing. It shares the pass's fence.
+    @MainActor private static var widePrefetchTask: Task<Void, Never>?
+    /// Image addresses that were refused, with when, so they are not asked again for a while. In memory only.
+    @MainActor private static var failedWideAddresses: [String: Date] = [:]
+    /// The profile whose titles the wide folder may hold, as `uuidString` ("" with no active profile), or nil
+    /// when it holds no composition's files. Another profile's composition wipes the folder first.
+    @MainActor private static var wideFolderOwner: String?
+    /// The parts of the last publication that had titles, so a wide commit or a return to the foreground can
+    /// write them again with the wide files on disk now, without selecting anything.
+    @MainActor private static var lastComposition: ShelfParts?
+
+    /// The For You titles Home last offered, and the profile it offered them for.
+    @MainActor private static var forYouOffer: TopShelfPlan.Freshness = .pending
+    @MainActor private static var forYouOfferProfileID: UUID?
+    /// The retained raw candidates, read from their file once per launch and replaced whenever a newer copy is
+    /// saved, so a publication reads no file.
+    @MainActor private static var retainedRecommendations: TopShelfPlan.RetainedRecommendations?
+    @MainActor private static var retainedRecommendationsLoaded = false
+
+    /// The longest a wide-art pass runs, in seconds. A pass that runs out leaves its remaining slots undecided.
+    private static let widePassBudget: TimeInterval = 60
+    /// How long a refused image address is not asked again, and how many such addresses are remembered.
+    private static let failedWideLifetime: TimeInterval = 30 * 60
+    private static let maxFailedWideAddresses = 64
+    /// The most minutes a context label names. A longer remaining time comes from a duration nobody can vouch
+    /// for, and the label then says only that the title is in progress.
+    private static let maxRemainingMinutesShown = 10_000
 
     /// Redirects are admitted only while every hop remains an exact first-party Trakt image URL. The
     /// initial URL is validated before the request starts; this delegate closes the privacy gap where a
@@ -87,38 +131,124 @@ enum TopShelfSnapshotWriter {
     static let showKey = "vortx.topShelf.showContinueWatching"
     static let showDefault = true
 
+    /// Whether Continue Watching may be shown, as the viewer set it. The gate decides what is published.
     static var isEnabled: Bool {
         UserDefaults.standard.object(forKey: showKey) as? Bool ?? showDefault
+    }
+
+    /// User setting: recommended titles after Continue Watching. Absent means the default of
+    /// `TopShelfPlan.effectiveShowRecommended`, which follows a Hide already stored for Continue Watching.
+    static let showRecommendedKey = "vortx.topShelf.showRecommended"
+    /// User setting: the layout asked for, a `TopShelfSnapshot.Layout` raw value. Absent means the spotlight.
+    static let styleKey = "vortx.topShelf.style"
+    /// The per-install salt of the PIN opt-in marker. Device-local, never synced and never written to the group.
+    static let pinOptInSaltKey = "vortx.topShelf.pinOptInSalt"
+    /// The device-local opt-in of one profile with a PIN, stored as `TopShelfPlan.pinOptInMarker` of that
+    /// profile's id (`uuidString`), its current PIN and the salt.
+    static let pinnedProfileVisibleKeyPrefix = "vortx.topShelf.pinnedProfileVisible."
+    static func pinnedProfileVisibleKey(_ profileID: UUID) -> String {
+        pinnedProfileVisibleKeyPrefix + profileID.uuidString
+    }
+
+    /// The layout the viewer asked for. Anything but the rows value, an absent value included, is the spotlight.
+    private static var requestedLayout: TopShelfSnapshot.Layout {
+        UserDefaults.standard.string(forKey: styleKey) == TopShelfSnapshot.Layout.rows.rawValue ? .rows : .spotlight
+    }
+
+    /// The remote switch for the spotlight, on unless the remote configuration says otherwise. Off means rows
+    /// for everyone without an app update.
+    private static var remoteSpotlightOn: Bool {
+        RemoteConfig.snapshot.isFeatureOn("topShelfSpotlight", default: true)
+    }
+
+    /// Everything the gate looks at, read from the stored settings and the active profile. It reads and
+    /// changes nothing else.
+    @MainActor
+    static func gateInput(profiles: ProfileStore) -> TopShelfPlan.GateInput {
+        let defaults = UserDefaults.standard
+        let active = profiles.active
+        let salt = defaults.string(forKey: pinOptInSaltKey)
+        let optedIn = active.map { (profile: UserProfile) -> Bool in
+            TopShelfPlan.pinOptInIsOn(storedMarker: defaults.string(forKey: pinnedProfileVisibleKey(profile.id)),
+                                      profileID: profile.id.uuidString, pin: profile.pin, salt: salt)
+        } ?? false
+        let showRecommended = TopShelfPlan.effectiveShowRecommended(
+            stored: defaults.object(forKey: showRecommendedKey) as? Bool,
+            showContinueWatchingStored: defaults.object(forKey: showKey) as? Bool)
+        return TopShelfPlan.GateInput(showContinueWatching: isEnabled, showRecommended: showRecommended,
+                                      profileHasPIN: active?.hasPin == true, pinOptInOn: optedIn,
+                                      isKids: active?.isKids == true, group: TopShelfSnapshot.appGroupSource)
+    }
+
+    /// The gate for the active profile as the settings stand now.
+    @MainActor
+    private static func currentGate() -> TopShelfPlan.Gate {
+        TopShelfPlan.gate(gateInput(profiles: ProfileStore.shared))
+    }
+
+    /// A Hide derived from a stored Hide of Continue Watching is stored once as the viewer's own choice, so it
+    /// syncs as one and does not flip when Continue Watching is shown again. A derived Show is never stored.
+    @MainActor
+    private static func storeDerivedHide() {
+        let defaults = UserDefaults.standard
+        guard TopShelfPlan.persistsDerivedHide(stored: defaults.object(forKey: showRecommendedKey) as? Bool,
+                                               showContinueWatchingStored: defaults.object(forKey: showKey) as? Bool)
+        else { return }
+        defaults.set(false, forKey: showRecommendedKey)
+    }
+
+    /// Home hands over the For You titles it shows for `profileID`: `.pending` while they are expected and not
+    /// there yet, otherwise the titles, which may be none. This stores the offer and publishes nothing; the
+    /// caller publishes. An offer counts only while `profileID` is the active profile, and every use of it goes
+    /// through `TopShelfPlan.select` again.
+    @MainActor
+    static func offerRecommendations(profileID: UUID?, forYou: TopShelfPlan.Freshness) {
+        switch forYou {
+        case .pending: forYouOffer = .pending
+        case let .answered(titles): forYouOffer = .answered(titles.map(boundedCandidate))
+        }
+        forYouOfferProfileID = profileID
     }
 
     /// Rebuild and publish the shelf from the CURRENT engine + profile state.
     ///
     /// Main-actor because it reads `@Published` state off `CoreBridge` / `ProfileStore`. Cheap and
-    /// idempotent: it caps at 8 items, and unchanged Home refreshes keep the retained bytes.
+    /// idempotent: each part is capped at 8 items, and unchanged Home refreshes keep the retained bytes.
     /// Only the first publication may ask tvOS to reload those bytes. Safe on every Home re-seed.
     @MainActor
     static func publishCurrent() {
         installAuthBoundaryObserver()
-        // Setting OFF publishes an EMPTY shelf rather than skipping the write. The snapshot outlives
-        // the process, so merely not refreshing would leave the last row sitting on the Home screen:
-        // the exact thing the user just asked us to stop showing.
-        guard isEnabled else {
-            cancelWarm(clearArtwork: true)
-            publish([])
+        storeDerivedHide()
+        let profiles = ProfileStore.shared
+        // The gate comes first, before anything is selected, looked up or requested. A closed gate publishes an
+        // EMPTY shelf rather than skipping the write: the snapshot outlives the process, so merely not
+        // refreshing would leave the last row sitting on the Home screen, the exact thing that must not show.
+        let gate = TopShelfPlan.gate(gateInput(profiles: profiles))
+        guard !gate.isClosed else {
+            publishEmpty(.gateClosed)
             return
         }
-
-        let profiles = ProfileStore.shared
         let snapshot = publicationSnapshot(core: .shared, profiles: profiles)
         let selection = snapshot.selection
         let context = snapshot.context
+        // Checked even when Continue Watching is hidden: the owner profile has the same id on every account, so
+        // a profile id alone cannot vouch for the recommended part either.
         guard snapshot.intent.isCurrent() else {
-            cancelWarm(clearArtwork: true); publish([]); return
+            publishEmpty(.staleIntent)
+            return
+        }
+        // Continue Watching hidden: no rows and no poster pass. Recommended titles follow their own gate.
+        guard gate.continueWatching else {
+            cancelWarm(clearArtwork: true)
+            composeAndPublish(continueWatching: [], source: nil, rows: [])
+            return
         }
         // A generic signing-service group can be shared by other apps. Publish only the current
         // profile's VortX history there. Keep this write guard even when the selector uses local-only.
         guard selection.source == .local || TopShelfSnapshot.appGroupSource != .signer else {
-            cancelWarm(clearArtwork: true); publish([]); return
+            cancelWarm(clearArtwork: true)
+            composeAndPublish(continueWatching: [], source: nil, rows: [])
+            return
         }
         let selectedRows = shelfCandidates(from: selection.items, source: selection.source)
         let pending = snapshotItems(from: selectedRows, source: selection.source, displayProgress: selection.displayProgress)
@@ -153,12 +283,12 @@ enum TopShelfSnapshotWriter {
                 previouslyPublished: previouslyPublished
             )
             lastPrivatePublished = updated
-            publish(updated)
+            composeAndPublish(continueWatching: updated, source: selection.source, rows: selectedRows)
             return
         }
         cancelWarm(clearArtwork: true)
         lastPublishedSelectionSource = selection.source
-        publish(pending)
+        composeAndPublish(continueWatching: pending, source: selection.source, rows: selectedRows)
         guard selection.source == .trakt,
               let sessionID = selection.sessionID,
               TopShelfSnapshot.containerURL != nil else { return }
@@ -181,9 +311,41 @@ enum TopShelfSnapshotWriter {
     /// Clear the shelf. Used when the shell can no longer vouch for what the shelf would say.
     @MainActor
     static func clear() {
-        cancelWarm(clearArtwork: true)
-        lastPublishedSelectionSource = nil
-        publish([])
+        publishEmpty(.explicitClear)
+    }
+
+    /// The app became active again. The parts last composed are written once more, so files a suspended pass
+    /// stored are picked up, and undecided slots are tried again without waiting for the cooldown. Nothing is
+    /// selected here, so this can neither widen nor clear the shelf: it runs only while the same profile is
+    /// active under the same gate the parts were composed for.
+    @MainActor
+    static func sceneDidBecomeActive() {
+        guard let parts = lastComposition, ownsComposition(parts) else { return }
+        composeAndPublish(parts, ignoreCooldown: true)
+    }
+
+    /// A title has started playing. Its id-derived wide image is fetched now, so it is already stored when the
+    /// publication made on leaving the player puts the title in the first slot. This changes no snapshot.
+    ///
+    /// Only for a Continue Watching part the gate allows, from local history, in a group no other app can
+    /// read, with the spotlight asked for and the remote switch on.
+    @MainActor
+    static func prefetchWideArtwork(type: String, id: String) {
+        let profiles = ProfileStore.shared
+        let group = TopShelfSnapshot.appGroupSource
+        guard group == .canonical || group == .dedicated,
+              currentGate().continueWatching,
+              requestedLayout == .spotlight,
+              remoteSpotlightOn,
+              TopShelfSnapshot.hasValidAction(type: type, id: id),
+              let address = metahubBackground(for: id),
+              publicationSnapshot(core: .shared, profiles: profiles).selection.source == .local else { return }
+        widePrefetchTask?.cancel()
+        let generation = wideGeneration
+        let profileID = profiles.activeID
+        widePrefetchTask = Task.detached(priority: .utility) {
+            _ = await wideStep(address, slots: nil, profileID: profileID, generation: generation, seconds: widePassBudget)
+        }
     }
 
     // MARK: Mapping
@@ -222,8 +384,8 @@ enum TopShelfSnapshotWriter {
     }
 
     /// Flatten one profile-aware Continue Watching selection into the wire items. A local engine row keeps
-    /// its existing raw HTTP(S) poster behavior. A Trakt selection starts with nil poster fields so a
-    /// third-party joined URL can never escape into the system Top Shelf.
+    /// its raw HTTPS poster. A Trakt selection starts with nil poster fields so a third-party joined URL
+    /// can never escape into the system Top Shelf.
     static func items(
         from cw: [CoreCWItem],
         source: TraktPlaybackShadow.ContinueWatchingSource,
@@ -299,7 +461,8 @@ enum TopShelfSnapshotWriter {
     ///     asked for it, and the shelf would be permanently art-less the moment the edge leaves
     ///     OBSERVE mode. A raw poster is un-gated, needs no headers, and does not expire.
     ///
-    /// Returns nil for a non-http(s) URL. An item with no art still renders (title + progress), so a
+    /// Returns nil for anything but an https address with a host, the reader's own rule, so the writer never
+    /// hands over a poster the reader would strip. An item with no art still renders (title + progress), so a
     /// missing poster costs a tile's picture, never the row.
     private static func shelfPoster(
         _ raw: String?,
@@ -310,10 +473,682 @@ enum TopShelfSnapshotWriter {
         // would violate Trakt's cache-before-hotlink requirement. The warmer below admits only a validated
         // first-party `*.trakt.tv/images/` URL and replaces it with a managed local file URL.
         guard source == .local else { return nil }
-        guard let raw, let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http"
+        guard let raw, let url = URL(string: raw), url.scheme?.lowercased() == "https",
+              url.host?.isEmpty == false
         else { return nil }
         return raw
+    }
+
+    // MARK: Composition
+
+    /// One composition before the wide files on disk are looked up: both parts with their text, the spotlight
+    /// slots with the addresses each may be asked from, the section titles, whether the Continue Watching part
+    /// may be a spotlight's, and the profile and gate it was composed for.
+    private struct ShelfParts: Sendable {
+        let continueWatching: [TopShelfSnapshot.Item]
+        let recommended: [TopShelfSnapshot.Item]
+        let slots: [TopShelfPlan.WideSlot]
+        let labels: TopShelfSnapshot.Labels
+        let continueWatchingIsLocal: Bool
+        let profileID: UUID?
+        let gate: TopShelfPlan.Gate
+    }
+
+    /// One spotlight slot, as a key into the wide files found on disk.
+    private struct SlotKey: Hashable {
+        let id: String
+        let type: String
+        let kind: TopShelfSnapshot.SpotlightKind
+    }
+
+    /// The one composition of a publication: the recommended part, the text of both parts and the spotlight
+    /// slots, then (in the second half below) the wide files on disk, the layout, the write and the wide-art
+    /// pass. Every publication with titles goes through here, so no part is ever written by itself.
+    ///
+    /// `continueWatching` is the part already built under the gate and the ownership check, `source` where it
+    /// came from (nil when it is empty because it is hidden or refused), and `rows` the engine rows it was built
+    /// from, which only a local part is decorated from.
+    @MainActor
+    private static func composeAndPublish(continueWatching: [TopShelfSnapshot.Item],
+                                          source: TraktPlaybackShadow.ContinueWatchingSource?,
+                                          rows: [CoreCWItem]) {
+        let profiles = ProfileStore.shared
+        let gate = TopShelfPlan.gate(gateInput(profiles: profiles))
+        guard !gate.isClosed else {
+            publishEmpty(.gateClosed)
+            return
+        }
+        // The wide folder holds one profile's titles at a time: another profile's files go before anything new.
+        let owner = profiles.activeID?.uuidString ?? ""
+        if let previous = wideFolderOwner, previous != owner { cancelWide(clear: true) }
+        let shown = gate.continueWatching ? continueWatching : []
+        // A part with no rows is no service's rows. A service part is not decorated and gets no wide art.
+        let isLocal = source == nil || source == .local || shown.isEmpty
+        let watching = isLocal ? decorate(shown, rows: rows) : shown
+        let picked = recommendedCandidates(gate: gate, continueWatching: watching)
+        let titles: [TopShelfSnapshot.Item]
+        switch gate.recommendations {
+        case .none: titles = []
+        case .common: titles = commonItems(picked.items)
+        case .all: titles = personalItems(picked.items, source: picked.source)
+        }
+        guard !watching.isEmpty || !titles.isEmpty else {
+            publishEmpty(.nothingToShow)
+            return
+        }
+        let slots = isLocal ? wideSlots(continueWatching: watching, recommended: titles, scope: gate.recommendations,
+                                        source: picked.source, candidates: picked.items) : []
+        let parts = ShelfParts(continueWatching: watching, recommended: titles, slots: slots, labels: shelfLabels(),
+                               continueWatchingIsLocal: isLocal, profileID: profiles.activeID, gate: gate)
+        lastComposition = parts
+        wideFolderOwner = owner
+        composeAndPublish(parts, ignoreCooldown: false)
+    }
+
+    /// The second half of a composition: each slot gets the wide file on disk now, the layout is decided from
+    /// those files, the content is written, and the wide-art pass is started when the plan asks for it. A wide
+    /// commit and a return to the foreground run this half alone, on the parts last composed.
+    @MainActor
+    private static func composeAndPublish(_ parts: ShelfParts, ignoreCooldown: Bool) {
+        let requested = requestedLayout
+        let remoteOn = remoteSpotlightOn
+        let directory = TopShelfSnapshot.containerURL.map { (container: URL) -> URL in
+            TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        }
+        let stored = parts.slots.map { (slot: TopShelfPlan.WideSlot) -> String? in
+            directory.flatMap { (folder: URL) -> String? in storedWide(for: slot, in: folder) }
+        }
+        var files: [SlotKey: String] = [:]
+        for (slot, file) in zip(parts.slots, stored) {
+            if let file { files[SlotKey(id: slot.id, type: slot.type, kind: slot.kind)] = file }
+        }
+        let watching = parts.continueWatching.map { (item: TopShelfSnapshot.Item) -> TopShelfSnapshot.Item in
+            item.replacingWide(files[SlotKey(id: item.id, type: item.type, kind: .continueWatching)])
+        }
+        let titles = parts.recommended.map { (item: TopShelfSnapshot.Item) -> TopShelfSnapshot.Item in
+            item.replacingWide(files[SlotKey(id: item.id, type: item.type, kind: .recommended)])
+        }
+        let sameSlots = lastWideSlots == parts.slots
+        let undecided = parts.slots.indices.contains { (index: Int) -> Bool in
+            index >= lastWideOutcomes.count || lastWideOutcomes[index] == .undecided
+        }
+        let anySlotUndecided = !parts.slots.isEmpty && (!sameSlots || wideTask != nil || undecided)
+        let composed = TopShelfPlan.compose(continueWatching: watching, recommended: titles, labels: parts.labels,
+                                            requested: requested, remoteSpotlightOn: remoteOn,
+                                            continueWatchingIsLocal: parts.continueWatchingIsLocal,
+                                            anySlotUndecided: anySlotUndecided)
+        publish(composed.content, reason: composed.reason.rawValue)
+
+        // The wide-art pass, never for a service source, the rows the viewer chose, the remote switch off or a
+        // closed gate. A pass for slots that are no longer wanted is stopped; the files it stored stay.
+        guard requested == .spotlight, remoteOn, parts.continueWatchingIsLocal, !currentGate().isClosed,
+              directory != nil, !parts.slots.isEmpty else {
+            if wideTask != nil { cancelWide(clear: false) }
+            return
+        }
+        let storedFilesPresent = !sameSlots || parts.slots.indices.allSatisfy { (index: Int) -> Bool in
+            index >= lastWideOutcomes.count || lastWideOutcomes[index] != .stored || stored[index] != nil
+        }
+        let waited = lastWidePassEnded.map { (ended: Date) -> TimeInterval in Date().timeIntervalSince(ended) }
+        guard TopShelfPlan.requiresWidePassRestart(previous: lastWideSlots, current: parts.slots,
+                                                   outcomes: lastWideOutcomes, storedFilesPresent: storedFilesPresent,
+                                                   passRunning: wideTask != nil, secondsSinceLastPassEnded: waited,
+                                                   ignoreCooldown: ignoreCooldown) else { return }
+        startWidePass(slots: parts.slots, profileID: parts.profileID)
+    }
+
+    /// Whether the parts last composed may be written again now: the same profile is active and the gate is the
+    /// one they were composed under, so writing them again shows nothing the gate no longer allows.
+    @MainActor
+    private static func ownsComposition(_ parts: ShelfParts) -> Bool {
+        ProfileStore.shared.activeID == parts.profileID && currentGate() == parts.gate && !parts.gate.isClosed
+    }
+
+    /// The recommended titles of one publication, exactly as `TopShelfPlan.select` returned them. This is the
+    /// only place that asks `TopShelfPlan.resolve` for the raw lists, and those lists go nowhere but `select`,
+    /// under the current scope, rail settings, watch history and Continue Watching part.
+    @MainActor
+    private static func recommendedCandidates(gate: TopShelfPlan.Gate, continueWatching: [TopShelfSnapshot.Item])
+        -> (source: TopShelfPlan.RecommendationSource?, items: [TopShelfPlan.RecommendationCandidate]) {
+        let profiles = ProfileStore.shared
+        guard gate.recommendations != .none, let active = profiles.activeID else { return (nil, []) }
+        let profileID = active.uuidString
+        // An offer made for another profile, or for none, is pending here: it is neither shown nor saved.
+        let offer = TopShelfPlan.currentOffer(forYouOffer, madeFor: forYouOfferProfileID?.uuidString,
+                                              activeProfileID: profileID)
+        let lists = TopShelfPlan.resolve(forYou: offer, catalogs: builtInCatalogs(), retained: retainedCopy(),
+                                         profileID: profileID, now: Date())
+        if let save = lists.save {
+            retainedRecommendations = save
+            TopShelfRecommendationStore.save(save)
+        }
+        let rails = HomeRailPreferences.shared
+        let forYouStore = ForYouStore.shared
+        // Home's own rule for showing the For You rail, read at publish time.
+        let forYouAllowed = !rails.isHidden(.forYou) && forYouStore.ready && forYouStore.profileID == active
+            && profiles.active?.isKids != true
+        return TopShelfPlan.select(forYou: lists.forYou, catalogs: lists.catalogs, scope: gate.recommendations,
+                                   forYouAllowed: forYouAllowed, catalogsAllowed: !rails.isHidden(.addonCatalogs),
+                                   excluding: continueWatching, watchedIDs: WatchedIndex.shared.ids,
+                                   currentYear: currentYear())
+    }
+
+    /// The retained copy, read from its file the first time it is needed in this launch.
+    @MainActor
+    private static func retainedCopy() -> TopShelfPlan.RetainedRecommendations? {
+        if !retainedRecommendationsLoaded {
+            retainedRecommendationsLoaded = true
+            retainedRecommendations = TopShelfRecommendationStore.load()
+        }
+        return retainedRecommendations
+    }
+
+    /// The built-in catalog as one raw list: its first visible film row and first visible series row,
+    /// interleaved. Pending while the board has no rows at all, which is a board that has not loaded yet; an
+    /// answer, possibly empty, once it has.
+    @MainActor
+    private static func builtInCatalogs() -> TopShelfPlan.Freshness {
+        let core = CoreBridge.shared
+        guard !core.boardRows.isEmpty else { return .pending }
+        // A catalog hidden since the board was built is left out at once.
+        let hidden = CatalogPrefsStore.hidden()
+        let rows = core.builtInCatalogRows().filter { (row: CoreBoardRow) -> Bool in !hidden.contains(row.id) }
+        let films = rows.first { (row: CoreBoardRow) -> Bool in row.type == "movie" }?.items ?? []
+        let series = rows.first { (row: CoreBoardRow) -> Bool in row.type == "series" }?.items ?? []
+        return .answered(TopShelfPlan.interleave(films: films.map(catalogCandidate), series: series.map(catalogCandidate)))
+    }
+
+    /// One built-in catalog record as a raw candidate, its text within the bounds the reader applies.
+    private static func catalogCandidate(_ meta: CoreMeta) -> TopShelfPlan.RecommendationCandidate {
+        TopShelfPlan.RecommendationCandidate(id: meta.id, type: meta.type, title: meta.name, poster: meta.poster,
+                                             background: meta.background,
+                                             summary: bounded(meta.description, toScalars: TopShelfSnapshot.maxSummaryScalars),
+                                             genre: bounded(genreLine(meta.genres), toScalars: TopShelfSnapshot.maxGenreScalars),
+                                             releaseInfo: meta.releaseInfo)
+    }
+
+    /// A candidate with its summary and genre within the reader's bounds. Nothing else is changed.
+    private static func boundedCandidate(_ candidate: TopShelfPlan.RecommendationCandidate)
+        -> TopShelfPlan.RecommendationCandidate {
+        TopShelfPlan.RecommendationCandidate(id: candidate.id, type: candidate.type, title: candidate.title,
+                                             poster: candidate.poster, background: candidate.background,
+                                             summary: bounded(candidate.summary, toScalars: TopShelfSnapshot.maxSummaryScalars),
+                                             genre: bounded(candidate.genre, toScalars: TopShelfSnapshot.maxGenreScalars),
+                                             releaseInfo: candidate.releaseInfo)
+    }
+
+    /// The year of `now` in UTC, the calendar the app's other release-year rule uses.
+    private static func currentYear(_ now: Date = Date()) -> Int {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? calendar.timeZone
+        return calendar.component(.year, from: now)
+    }
+
+    // MARK: Decoration
+
+    /// The context label, summary and genre of each local Continue Watching row. The label says how far the
+    /// viewer is and the genre is the row's own. The summary is the title's cached focus hero, read without a
+    /// request, and only in a group no other app can read. Each is within the reader's bounds.
+    @MainActor
+    private static func decorate(_ items: [TopShelfSnapshot.Item], rows: [CoreCWItem]) -> [TopShelfSnapshot.Item] {
+        let heroAllowed = isPrivateGroup
+        return items.map { (item: TopShelfSnapshot.Item) -> TopShelfSnapshot.Item in
+            guard let row = rows.first(where: { (row: CoreCWItem) -> Bool in row.id == item.id && row.type == item.type })
+            else { return item }
+            let hero = heroAllowed ? cachedHero(id: item.id, type: item.type) : nil
+            return item
+                .replacingContext(bounded(continueLabel(for: row), toScalars: TopShelfSnapshot.maxContextScalars))
+                .replacingSummary(bounded(hero?.overview, toScalars: TopShelfSnapshot.maxSummaryScalars))
+                .replacingGenre(bounded(genreLine(row.genres) ?? hero?.genreLine, toScalars: TopShelfSnapshot.maxGenreScalars))
+        }
+    }
+
+    /// Why an in-progress title is on the shelf: the next unstarted episode of a series, the minutes left, or
+    /// only that it is in progress when the remaining time is not known.
+    private static func continueLabel(for row: CoreCWItem) -> String {
+        if row.isUpNext { return String(localized: "Up Next") }
+        let remaining = (row.state.duration - row.state.timeOffset) / 60_000
+        guard row.state.duration > 0, remaining.isFinite, remaining > 0,
+              remaining <= Double(maxRemainingMinutesShown) else { return String(localized: "Continue Watching") }
+        let minutes = Int(remaining.rounded(.up))
+        return String(localized: "Continue Watching · \(minutes) min left")
+    }
+
+    /// The common list as rows. Everything written comes from the candidate, which in this scope is the
+    /// built-in catalog's own public record with the id-derived poster, so two viewers of the same catalog get
+    /// the same bytes. Nothing the viewer's own focus left behind is read here.
+    private static func commonItems(_ titles: [TopShelfPlan.RecommendationCandidate]) -> [TopShelfSnapshot.Item] {
+        let context = bounded(String(localized: "Recommended"), toScalars: TopShelfSnapshot.maxContextScalars)
+        return titles.map { (title: TopShelfPlan.RecommendationCandidate) -> TopShelfSnapshot.Item in
+            TopShelfSnapshot.Item(id: title.id, type: title.type, title: title.title, poster: title.poster, progress: 0,
+                                  context: context,
+                                  summary: bounded(title.summary, toScalars: TopShelfSnapshot.maxSummaryScalars),
+                                  genre: bounded(title.genre, toScalars: TopShelfSnapshot.maxGenreScalars))
+        }
+    }
+
+    /// Recommended titles for a group no other app can read. A For You title arrives with an id, a title and a
+    /// poster only, so the cached focus hero is its only summary and genre; a built-in catalog title carries its
+    /// own.
+    @MainActor
+    private static func personalItems(_ titles: [TopShelfPlan.RecommendationCandidate],
+                                      source: TopShelfPlan.RecommendationSource?) -> [TopShelfSnapshot.Item] {
+        let label = source == .forYou ? String(localized: "Recommended for You") : String(localized: "Recommended")
+        let context = bounded(label, toScalars: TopShelfSnapshot.maxContextScalars)
+        return titles.map { (title: TopShelfPlan.RecommendationCandidate) -> TopShelfSnapshot.Item in
+            let hero = source == .forYou ? cachedHero(id: title.id, type: title.type) : nil
+            return TopShelfSnapshot.Item(id: title.id, type: title.type, title: title.title, poster: title.poster,
+                                         progress: 0, context: context,
+                                         summary: bounded(title.summary ?? hero?.overview, toScalars: TopShelfSnapshot.maxSummaryScalars),
+                                         genre: bounded(title.genre ?? hero?.genreLine, toScalars: TopShelfSnapshot.maxGenreScalars))
+        }
+    }
+
+    /// The two section titles, already localized, within the reader's bound.
+    private static func shelfLabels() -> TopShelfSnapshot.Labels {
+        TopShelfSnapshot.Labels(
+            continueWatching: TopShelfSnapshot.clipped(String(localized: "Continue Watching"),
+                                                       toScalars: TopShelfSnapshot.maxLabelScalars),
+            recommended: TopShelfSnapshot.clipped(String(localized: "Recommended"),
+                                                  toScalars: TopShelfSnapshot.maxLabelScalars))
+    }
+
+    /// Up to three genres in one line, the form the focus hero shows.
+    private static func genreLine(_ genres: [String]?) -> String? {
+        guard let genres, !genres.isEmpty else { return nil }
+        return genres.prefix(3).joined(separator: " · ")
+    }
+
+    /// `text` without surrounding white space and cut to `limit` Unicode scalars, or nil when nothing is left.
+    private static func bounded(_ text: String?, toScalars limit: Int) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return TopShelfSnapshot.clipped(trimmed, toScalars: limit)
+    }
+
+    /// The title's cached focus hero, read without a request, when it describes the same type.
+    @MainActor
+    private static func cachedHero(id: String, type: String) -> FocusedHero? {
+        guard let hero = FocusedItemModel.cachedHero(for: id), hero.type == type else { return nil }
+        return hero
+    }
+
+    /// Whether the group is one no other app can read. What the viewer's own focus left behind is used only there.
+    private static var isPrivateGroup: Bool {
+        TopShelfSnapshot.appGroupSource == .canonical || TopShelfSnapshot.appGroupSource == .dedicated
+    }
+
+    // MARK: Wide art
+
+    /// The spotlight slots of one composition, in the order the extension shows them, each with the addresses
+    /// its wide image may be asked from.
+    @MainActor
+    private static func wideSlots(continueWatching: [TopShelfSnapshot.Item], recommended: [TopShelfSnapshot.Item],
+                                  scope: TopShelfPlan.RecommendationScope, source: TopShelfPlan.RecommendationSource?,
+                                  candidates: [TopShelfPlan.RecommendationCandidate]) -> [TopShelfPlan.WideSlot] {
+        TopShelfSnapshot.spotlightOrder(continueWatching: continueWatching, recommended: recommended)
+            .map { (entry: TopShelfSnapshot.SpotlightEntry) -> TopShelfPlan.WideSlot in
+                let item = entry.item
+                let addresses: [String]
+                switch (entry.kind, scope) {
+                case (.continueWatching, _):
+                    addresses = continueWide(item, scope: scope)
+                case (.recommended, .none):
+                    addresses = []
+                case (.recommended, .common):
+                    addresses = commonWide(item)
+                case (.recommended, .all):
+                    let candidate = candidates.first { (title: TopShelfPlan.RecommendationCandidate) -> Bool in
+                        title.id == item.id && title.type == item.type
+                    }
+                    addresses = personalWide(item, source: source, candidate: candidate)
+                }
+                return TopShelfPlan.WideSlot(id: item.id, type: item.type, kind: entry.kind, candidates: addresses)
+            }
+    }
+
+    /// A Continue Watching slot: the id-derived address, then, in a group no other app can read, the cached
+    /// focus hero's backdrop.
+    @MainActor
+    private static func continueWide(_ item: TopShelfSnapshot.Item, scope: TopShelfPlan.RecommendationScope) -> [String] {
+        let backdrop = isPrivateGroup ? cachedHero(id: item.id, type: item.type)?.backdrop : nil
+        return TopShelfPlan.wideCandidates(source: nil, scope: scope, derived: metahubBackground(for: item.id),
+                                           routeHint: nil, supplied: backdrop, poster: item.poster)
+    }
+
+    /// A slot of the common list: the id-derived address and nothing else, the same for every viewer.
+    private static func commonWide(_ item: TopShelfSnapshot.Item) -> [String] {
+        TopShelfPlan.wideCandidates(source: .catalogs, scope: .common, derived: metahubBackground(for: item.id),
+                                    routeHint: nil, supplied: nil, poster: item.poster)
+    }
+
+    /// A recommended slot for a group no other app can read. A For You title is asked only from the address
+    /// that came with it on its own route, then the cached focus hero's backdrop. A built-in catalog title is
+    /// asked from the id-derived address, then its record's own background, or the hero's backdrop without one.
+    @MainActor
+    private static func personalWide(_ item: TopShelfSnapshot.Item, source: TopShelfPlan.RecommendationSource?,
+                                     candidate: TopShelfPlan.RecommendationCandidate?) -> [String] {
+        guard let source else { return [] }
+        let backdrop = cachedHero(id: item.id, type: item.type)?.backdrop
+        switch source {
+        case .forYou:
+            return TopShelfPlan.wideCandidates(source: .forYou, scope: .all, derived: nil,
+                                               routeHint: candidate?.background, supplied: backdrop, poster: item.poster)
+        case .catalogs:
+            let own = candidate?.background
+            let supplied = own != nil && own != item.poster ? own : backdrop
+            return TopShelfPlan.wideCandidates(source: .catalogs, scope: .all, derived: metahubBackground(for: item.id),
+                                               routeHint: nil, supplied: supplied, poster: item.poster)
+        }
+    }
+
+    /// The address of a slot's stored wide file, when one of its addresses has one on disk now.
+    private static func storedWide(for slot: TopShelfPlan.WideSlot, in directory: URL) -> String? {
+        for address in slot.candidates {
+            if let file = TopShelfSnapshot.wideArtworkURL(for: address, in: directory), isStoredWideFile(file) {
+                return file.absoluteString
+            }
+        }
+        return nil
+    }
+
+    /// Whether `file` is a regular file now. A link in its place is not one.
+    private static func isStoredWideFile(_ file: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: file.path))?[.type] as? FileAttributeType == .typeRegular
+    }
+
+    /// The wide folder of `container`, made a real folder when it is missing. Anything else found in its place,
+    /// such as a link, is removed first, so nothing is ever written through it.
+    private static func preparedWideDirectory(inContainer container: URL) -> URL? {
+        let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        func isFolder() -> Bool {
+            (try? FileManager.default.attributesOfItem(atPath: directory.path))?[.type] as? FileAttributeType == .typeDirectory
+        }
+        if !isFolder() {
+            TopShelfSnapshot.clearWideArtworkCache(inContainer: container)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        return isFolder() ? directory : nil
+    }
+
+    /// Starts the wide-art pass for `slots` in place of any earlier one, under a background task, so a pass
+    /// started as the app leaves the foreground has the seconds it needs. Without that grant no pass starts and
+    /// the slots stay undecided for the next trigger.
+    @MainActor
+    private static func startWidePass(slots: [TopShelfPlan.WideSlot], profileID: UUID?) {
+        cancelWide(clear: false)
+        let generation = wideGeneration
+        lastWideSlots = slots
+        lastWideOutcomes = []
+        let app = UIApplication.shared
+        let lease = WideBackgroundLease(app: app)
+        lease.id = app.beginBackgroundTask(withName: "vortx.topShelf.wideArt") {
+            Task { @MainActor in lease.expire() }
+        }
+        guard lease.id != .invalid else {
+            lastWidePassEnded = Date()
+            return
+        }
+        let pass = Task.detached(priority: .utility) {
+            await warmWideArtwork(slots: slots, profileID: profileID, generation: generation)
+            await lease.finish()
+        }
+        lease.worker = pass
+        wideTask = pass
+    }
+
+    /// Stops the wide-art pass and the playback prefetch and advances their fence, so neither stores nor commits
+    /// anything after this. `clear` also forgets every outcome and failed address and removes the wide folder;
+    /// without it the stored files stay for the next publication.
+    @MainActor
+    private static func cancelWide(clear: Bool) {
+        wideGeneration &+= 1
+        if let running = wideTask {
+            running.cancel()
+            wideTask = nil
+            // A cancelled pass never reports, so nothing is known about the slots it was fetching.
+            lastWideSlots = nil
+            lastWideOutcomes = []
+        }
+        widePrefetchTask?.cancel()
+        widePrefetchTask = nil
+        guard clear else { return }
+        lastWideSlots = nil
+        lastWideOutcomes = []
+        lastWidePassEnded = nil
+        failedWideAddresses = [:]
+        wideFolderOwner = nil
+        TopShelfSnapshot.clearWideArtworkCache()
+    }
+
+    /// The background task one wide-art pass runs under. The system's expiration cancels the pass, which then
+    /// commits nothing, and ends the task; the pass ends it itself on every other exit. It is ended once.
+    @MainActor private final class WideBackgroundLease {
+        let app: UIApplication
+        var id: UIBackgroundTaskIdentifier = .invalid
+        var worker: Task<Void, Never>?
+        init(app: UIApplication) { self.app = app }
+        func expire() { worker?.cancel(); finish() }
+        func finish() {
+            if id != .invalid { app.endBackgroundTask(id); id = .invalid }
+            worker = nil
+        }
+    }
+
+    /// What the main actor answers before one address is fetched.
+    private enum WideClaim: Sendable {
+        /// The pass or the prefetch no longer owns what it would store.
+        case lost
+        /// The address's image is already stored.
+        case stored
+        /// The address was refused a short while ago and is not asked again yet.
+        case failed
+        /// The wide folder cannot be made, so nothing can be stored.
+        case unavailable
+        /// Fetch into this temporary file.
+        case fetch(URL)
+    }
+
+    /// What the main actor answers after one image was fetched.
+    private enum WideCommit: Sendable { case stored, refused, lost }
+
+    /// How one address ended for the task that asked it.
+    private enum WideStep: Sendable {
+        /// The fetch of the address ended so.
+        case ended(TopShelfPlan.WideFetchEnd)
+        /// The address was not asked: it was refused a short while ago.
+        case skipped
+        /// The task no longer owns what it would store, or was cancelled: it stops and commits nothing.
+        case lost
+    }
+
+    /// Whether a pass for `slots`, or with nil the playback prefetch, still owns what it would store: its own
+    /// generation, the same active profile and a gate that allows it. A pass also needs its slot list to be the
+    /// current one; the prefetch needs Continue Watching allowed in a group no other app can read.
+    @MainActor
+    private static func ownsWide(generation: UInt64, profileID: UUID?, slots: [TopShelfPlan.WideSlot]?) -> Bool {
+        guard generation == wideGeneration, ProfileStore.shared.activeID == profileID else { return false }
+        let gate = currentGate()
+        guard let slots else { return gate.continueWatching && isPrivateGroup }
+        return !gate.isClosed && lastWideSlots == slots
+    }
+
+    /// Before one fetch, on the main actor: the ownership check, then whether the image is stored already or was
+    /// refused a short while ago, then the temporary file to fetch into, in a wide folder that exists.
+    @MainActor
+    private static func claimWideFetch(_ address: String, generation: UInt64, profileID: UUID?,
+                                       slots: [TopShelfPlan.WideSlot]?) -> WideClaim {
+        guard ownsWide(generation: generation, profileID: profileID, slots: slots),
+              let container = TopShelfSnapshot.containerURL else { return .lost }
+        let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        if let file = TopShelfSnapshot.wideArtworkURL(for: address, in: directory), isStoredWideFile(file) {
+            return .stored
+        }
+        if isFailedWide(address) { return .failed }
+        guard let prepared = preparedWideDirectory(inContainer: container),
+              let temporary = TopShelfSnapshot.temporaryWideArtworkURL(for: address, in: prepared) else {
+            return .unavailable
+        }
+        return .fetch(temporary)
+    }
+
+    /// After one accepted fetch, on the main actor: the ownership check, then the rename of the temporary file to
+    /// its final name in the same turn, so nothing can clear the folder between the two.
+    @MainActor
+    private static func commitWideFetch(temporary: URL, for address: String, generation: UInt64, profileID: UUID?,
+                                        slots: [TopShelfPlan.WideSlot]?) -> WideCommit {
+        guard ownsWide(generation: generation, profileID: profileID, slots: slots),
+              let container = TopShelfSnapshot.containerURL else { return .lost }
+        return TopShelfSnapshot.commitWideArtwork(temporary: temporary, for: address, inContainer: container) == nil
+            ? .refused : .stored
+    }
+
+    /// Whether `address` was refused less than `failedWideLifetime` ago.
+    @MainActor
+    private static func isFailedWide(_ address: String) -> Bool {
+        guard let failedAt = failedWideAddresses[address] else { return false }
+        let age = Date().timeIntervalSince(failedAt)
+        return age >= 0 && age < failedWideLifetime
+    }
+
+    /// Remembers that `address` was refused, while the task that asked it still holds the fence. The list keeps
+    /// only live entries and at most `maxFailedWideAddresses` of them, the oldest leaving first.
+    @MainActor
+    private static func noteFailedWide(_ address: String, generation: UInt64) {
+        guard generation == wideGeneration else { return }
+        let now = Date()
+        var kept = failedWideAddresses.filter { (entry: (key: String, value: Date)) -> Bool in
+            let age = now.timeIntervalSince(entry.value)
+            return age >= 0 && age < failedWideLifetime
+        }
+        kept[address] = now
+        while kept.count > maxFailedWideAddresses {
+            let oldest = kept.min { (first: (key: String, value: Date), second: (key: String, value: Date)) -> Bool in
+                first.value < second.value
+            }
+            guard let oldest else { break }
+            kept.removeValue(forKey: oldest.key)
+        }
+        failedWideAddresses = kept
+    }
+
+    /// One address, for the pass or the prefetch: claimed on the main actor, fetched off it, and committed on it
+    /// after the same ownership check. A fetch that is not committed leaves nothing behind: its own temporary
+    /// file is removed, and no final file is ever removed from here. Only a refusal is remembered as failed.
+    private static func wideStep(_ address: String, slots: [TopShelfPlan.WideSlot]?, profileID: UUID?,
+                                 generation: UInt64, seconds: TimeInterval) async -> WideStep {
+        let claim: WideClaim = await MainActor.run { () -> WideClaim in
+            claimWideFetch(address, generation: generation, profileID: profileID, slots: slots)
+        }
+        let temporary: URL
+        switch claim {
+        case .lost: return .lost
+        case .stored: return .ended(.accepted)
+        case .failed: return .skipped
+        case .unavailable: return .ended(.transportError)
+        case let .fetch(url): temporary = url
+        }
+        var end = await fetchWithinBudget(address, to: temporary, seconds: seconds)
+        var owned = true
+        if end == .accepted {
+            let committed: WideCommit = await MainActor.run { () -> WideCommit in
+                commitWideFetch(temporary: temporary, for: address, generation: generation, profileID: profileID,
+                                slots: slots)
+            }
+            switch committed {
+            case .stored: return .ended(.accepted)
+            case .refused: end = .transportError
+            case .lost: owned = false
+            }
+        }
+        try? FileManager.default.removeItem(at: temporary)
+        if TopShelfPlan.entersFailedList(end) {
+            await MainActor.run { () -> Void in noteFailedWide(address, generation: generation) }
+        }
+        return owned && end != .cancelled ? .ended(end) : .lost
+    }
+
+    /// The wide-art pass: the slots in order, at most two addresses each, within `widePassBudget` seconds.
+    ///
+    /// Each slot ends stored, rejected or undecided, and a slot the pass did not reach stays undecided. A pass
+    /// that ends by itself, its slots all decided or its time used up, records how each slot ended and commits.
+    /// A cancelled pass, or one that lost ownership, commits nothing; what it stored is picked up by the next
+    /// composition.
+    private static func warmWideArtwork(slots: [TopShelfPlan.WideSlot], profileID: UUID?, generation: UInt64) async {
+        let started = ProcessInfo.processInfo.systemUptime
+        var outcomes: [TopShelfPlan.WideOutcome] = []
+        var owned = true
+        var budgetUsed = false
+        for slot in slots {
+            if !owned || budgetUsed { break }
+            var ends: [TopShelfPlan.WideFetchEnd] = []
+            for address in slot.candidates {
+                if Task.isCancelled { owned = false; break }
+                let remaining = widePassBudget - (ProcessInfo.processInfo.systemUptime - started)
+                if remaining <= 0 { budgetUsed = true; ends.append(.budgetEnded); break }
+                switch await wideStep(address, slots: slots, profileID: profileID, generation: generation,
+                                      seconds: remaining) {
+                case .lost: owned = false
+                case .skipped: continue
+                case let .ended(end):
+                    ends.append(end)
+                    if end == .budgetEnded { budgetUsed = true }
+                }
+                if !owned || budgetUsed || ends.last == .accepted { break }
+            }
+            outcomes.append(ends.isEmpty && (!owned || budgetUsed) ? .undecided : TopShelfPlan.wideOutcome(ends))
+        }
+        let unreached = Array(repeating: TopShelfPlan.wideOutcome([.notReached]), count: slots.count - outcomes.count)
+        let ended = outcomes + unreached
+        let commit = owned && !Task.isCancelled
+        await MainActor.run { () -> Void in
+            finishWidePass(slots: slots, outcomes: ended, profileID: profileID, generation: generation, commit: commit)
+        }
+    }
+
+    /// One fetch, cut short when the pass's remaining time runs out. Ends `budgetEnded` when the time ran out
+    /// first and `cancelled` when the task itself was cancelled; otherwise as the fetch ended.
+    private static func fetchWithinBudget(_ address: String, to temporary: URL,
+                                          seconds: TimeInterval) async -> TopShelfPlan.WideFetchEnd {
+        let limit = UInt64(min(max(seconds, 0), widePassBudget) * 1_000_000_000)
+        let first = await withTaskGroup(of: TopShelfPlan.WideFetchEnd?.self,
+                                        returning: TopShelfPlan.WideFetchEnd?.self) {
+            (group: inout TaskGroup<TopShelfPlan.WideFetchEnd?>) async -> TopShelfPlan.WideFetchEnd? in
+            group.addTask { () async -> TopShelfPlan.WideFetchEnd? in
+                await TopShelfWideArtFetcher.fetch(address, to: temporary)
+            }
+            group.addTask { () async -> TopShelfPlan.WideFetchEnd? in
+                try? await Task.sleep(nanoseconds: limit)
+                return nil
+            }
+            let winner: TopShelfPlan.WideFetchEnd? = await group.next() ?? nil
+            group.cancelAll()
+            return winner
+        }
+        if Task.isCancelled { return .cancelled }
+        return first ?? .budgetEnded
+    }
+
+    /// The end of a pass, on the main actor. Only the pass that still holds the fence records anything. A pass
+    /// that commits and still owns its slots prunes the wide folder to the files its slots can name, then writes
+    /// the parts last composed again with the files now on disk.
+    @MainActor
+    private static func finishWidePass(slots: [TopShelfPlan.WideSlot], outcomes: [TopShelfPlan.WideOutcome],
+                                       profileID: UUID?, generation: UInt64, commit: Bool) {
+        guard generation == wideGeneration else { return }
+        wideTask = nil
+        lastWideOutcomes = outcomes
+        lastWidePassEnded = Date()
+        guard commit, ownsWide(generation: generation, profileID: profileID, slots: slots),
+              let container = TopShelfSnapshot.containerURL else { return }
+        let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        let kept = Set(slots.flatMap { (slot: TopShelfPlan.WideSlot) -> [URL] in
+            slot.candidates.compactMap { (address: String) -> URL? in
+                TopShelfSnapshot.wideArtworkURL(for: address, in: directory)
+            }
+        })
+        TopShelfSnapshot.pruneWideArtwork(keeping: kept, inContainer: container)
+        guard let parts = lastComposition, parts.slots == slots, ownsComposition(parts) else { return }
+        composeAndPublish(parts, ignoreCooldown: false)
     }
 
     // MARK: Publish
@@ -357,10 +1192,9 @@ enum TopShelfSnapshotWriter {
               ) else { return }
 
         // Only an obsolete private owner is cleared. A stale auth event never reaches this branch, and a
-        // local overlay publication is left intact rather than replaced by an empty shelf.
-        cancelWarm(clearArtwork: true)
-        lastPublishedSelectionSource = nil
-        publish([])
+        // local overlay publication is left intact rather than replaced by an empty shelf. The clear does not
+        // republish by itself; the next trigger composes again.
+        publishEmpty(.authBoundary)
     }
 
     @MainActor
@@ -421,7 +1255,7 @@ enum TopShelfSnapshotWriter {
 
         guard !Task.isCancelled else { return }
         let replacementURLs = replacements
-        await MainActor.run {
+        await MainActor.run { () -> Void in
             guard generation == publicationGeneration,
                   TraktAuth.storedSessionID == sessionID,
                   lastPrivateContext == context,
@@ -441,7 +1275,8 @@ enum TopShelfSnapshotWriter {
                 return item.replacingPoster(local)
             }
             lastPrivatePublished = updated
-            publish(updated)
+            // Service rows: the composition writes them as they are, with no decoration and no wide art.
+            composeAndPublish(continueWatching: updated, source: .trakt, rows: [])
         }
     }
 
@@ -488,9 +1323,22 @@ enum TopShelfSnapshotWriter {
         }
     }
 
+    /// The one empty publication. Every reason clears the private poster folder and stops both passes. The wide
+    /// folder is removed or kept as `TopShelfPlan.wipesWideFolder` says, so on a group other apps can read no
+    /// file that names a title outlives the titles it was stored for.
     @MainActor
-    private static func publish(_ items: [TopShelfSnapshot.Item]) {
-        let result = TopShelfSnapshot.writeResult(items)
+    private static func publishEmpty(_ reason: TopShelfPlan.EmptyReason) {
+        cancelWarm(clearArtwork: true)
+        cancelWide(clear: TopShelfPlan.wipesWideFolder(onEmpty: reason, group: TopShelfSnapshot.appGroupSource))
+        lastComposition = nil
+        publish(TopShelfSnapshot.Content(items: [], recommended: [], layout: .rows, labels: nil), reason: reason.rawValue)
+    }
+
+    /// Writes one content and tells the system when it changed. `reason` is one closed word: the layout reason
+    /// of a composition, or the reason of an empty publication.
+    @MainActor
+    private static func publish(_ content: TopShelfSnapshot.Content, reason: String) {
+        let result = TopShelfSnapshot.writeResult(content)
         if result != .written, reportedWriteResults.insert(result).inserted {
             // Fixed first-seen status, not an error string or a claim about the signer.
             DiagnosticsLog.log("topshelf", "write=\(result.rawValue) group=\(TopShelfSnapshot.appGroupSource.rawValue)")
@@ -505,8 +1353,11 @@ enum TopShelfSnapshotWriter {
             DiagnosticsLog.log("topshelf", "refresh requested for retained snapshot")
             return
         }
-        // Overflow may compact/drop unrepresentable cache rows. Do not report the input count
-        // as the number actually written, and do not re-read the file just for logging.
-        DiagnosticsLog.log("topshelf", "published snapshot")
+        // Closed words and counts only, never a title, an id or an address. The counts are those of the composed
+        // content; an overflow can write fewer, and the reader's own log line says what it shows.
+        let wide = (content.items + content.recommended).filter { (item: TopShelfSnapshot.Item) -> Bool in
+            item.wide != nil
+        }.count
+        DiagnosticsLog.log("topshelf", "published snapshot layout=\(content.layout.rawValue) reason=\(reason) cw=\(content.items.count) rec=\(content.recommended.count) wide=\(wide)")
     }
 }
