@@ -114,10 +114,11 @@ enum DownloadAccountBoundary {
     }
 
     /// Whether a transfer may start, resume or reconnect while `owner` owns the device. Nil when the launch
-    /// could not read the saved session: that proves nothing about who owns the device, so nothing is held
-    /// back.
+    /// could not read the saved session: that proves nothing about who owns the device, so every account's
+    /// transfer, every held one and every one whose owner is unknown waits until a boundary names the owner.
+    /// Only what the signed-out device queued itself runs meanwhile.
     static func mayTransfer(_ item: Item, under owner: Owner?) -> Bool {
-        guard let owner else { return true }
+        guard let owner else { return item.ownerAccountID == nil && item.queuedSignedOut && !item.isHeld }
         guard let queuedBy = item.ownerAccountID else { return item.queuedSignedOut }
         guard case .account(let account) = owner else { return false }
         return queuedBy == account

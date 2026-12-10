@@ -50,10 +50,12 @@ check(models.includes('    var heldForOwner: Bool? = nil\n'),
   'a download record can say a boundary held it for the account that queued it');
 
 // A request captures the account owner of the device when it is made, and allows nothing once that owner
-// is replaced. Every caller already checks `allows` before and after it resolves a source.
+// is replaced. Every caller already checks `allows` before and after it resolves a source. The same owner
+// bound again (a delayed restore bind, or the same account signing in again) is still that owner.
 const requestOwner = slice(manager, 'struct NativeDownloadOwner {', '\n}\n');
 check(requestOwner.includes('    let deviceOwner = CredentialScopeRegistry.shared.capture()\n')
-  && ordered(requestOwner, ['var ownsDevice: Bool {', 'CredentialScopeRegistry.shared.isCurrent(deviceOwner)'])
+  && ordered(requestOwner, ['var ownsDevice: Bool {', 'CredentialScopeRegistry.shared.capture().scope == deviceOwner.scope'])
+  && !requestOwner.includes('isCurrent(deviceOwner)')
   && ordered(requestOwner, ['var accountID: String? {', 'guard case .account(let id) = deviceOwner.scope else { return nil }', 'id.uuidString.lowercased()'])
   && ordered(requestOwner, ['func allows(_ stream: CoreStream) -> Bool {', 'ownsDevice && (!stream.isUsenet || isCurrent)']),
   'a request carries the account owner it was made for and allows nothing once another owner took the device');
@@ -117,11 +119,54 @@ check(ordered(item, [
 const hold = slice(apply, 'for id in plan.hold {', '\n        }\n');
 check(ordered(hold, ['pause(id: id)', 'if store.record(id: id)?.state == .downloading {', '$0.state = .paused', 'leavesSystemTask = true']),
   'holding a transfer the system runs outside this process pauses its record and asks the reconnection pass to stop it');
-check(ordered(apply, ['if leavesSystemTask { reconnectInFlightDownloads(for: nil, hasInFlightRecords: true) }']),
-  'a boundary that leaves a system task behind runs the reconnection pass');
+check(ordered(apply, [
+  'let ownerChanged = boundaryOwner != owner',
+  'boundaryOwner = owner',
+  'guard !plan.isEmpty else {',
+  'if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }',
+  'boundaryHoldsAdmission = true',
+  'for id in plan.retire + plan.hold where store.record(id: id)?.state == .queued {',
+  'for id in plan.resumeHeld {',
+  'boundaryHoldsAdmission = false',
+  'let admissionAsked = boundaryDeferredAdmission || ownerChanged',
+  'admitAfterBoundary(leavesSystemTask: leavesSystemTask, admissionAsked: admissionAsked)',
+]), 'a boundary starts nothing while it applies; it admits once afterwards, also when only the owner changed');
+const admit = slice(manager, '    private func admitAfterBoundary(leavesSystemTask: Bool, admissionAsked: Bool) {', '\n    }\n');
+check(ordered(admit, [
+  'if schedulerCoordinator.pendingReconciliationCallbacks > 0 {',
+  '} else if leavesSystemTask || (admissionAsked && store.records.contains(where: awaitsReconnection)) {',
+  'reconnectInFlightDownloads(for: nil, hasInFlightRecords: true)',
+  '} else if admissionAsked {',
+  'fillAvailableSlots()',
+]), 'the admission after a boundary waits for the reconnection pass to adopt what the system kept running');
+check(manager.includes('    private func fillAvailableSlots() {\n        settleLaunchBoundary()\n        guard !boundaryHoldsAdmission else {\n            boundaryDeferredAdmission = true\n            return\n        }\n        guard schedulerCoordinator.beginDrain() else { return }\n'),
+  'while a boundary applies, a freed slot starts nothing and the boundary admits once when it is done');
+check(count(manager, 'boundaryHoldsAdmission = ') === 3 && count(manager, 'boundaryDeferredAdmission = ') === 3,
+  'only the boundary holds admission, and it always releases it');
+const awaits = slice(manager, '    private func awaitsReconnection(_ record: DownloadRecord) -> Bool {', '\n    }\n');
+check(ordered(awaits, ['guard record.state == .downloading, taskForRecord[record.id] == nil else { return false }', 'return true']),
+  'a record the system still runs with no task in this process waits for the reconnection pass');
 check(manager.includes('        guard candidate.downloading, !candidate.isTorrent else { return false }\n')
   && slice(manager, '    private func recoveryCandidate(for record: DownloadRecord)', '\n    }\n').includes('downloading: record.state == .downloading)'),
   'the reconnection pass never takes up a task for a paused record, so a held transfer is never reconnected');
+const finished = slice(manager, '                                didFinishDownloadingTo location: URL) {', '\n    /// Error path');
+check(ordered(finished, [
+  'guard let self else { return }',
+  'guard let id = self.recoverRecordID(for: downloadTask, on: session, filename: taskFilename) else {',
+  'if let dest, nativeStaging == nil { self.discardUnrecordedFile(dest) }',
+  'return',
+  'if let record = self.store.record(id: id), self.queuedByAnotherAccount(record) {',
+  'self.cancel(id: id)',
+  'if let dest, nativeStaging == nil { self.discardUnrecordedFile(dest) }',
+  'return',
+  'if let source = self.nativeSources[id]',
+]), 'bytes the system finishes for a removed record, or for another account\'s record, are deleted before anything else reads them');
+const discard = slice(manager, '    private func discardUnrecordedFile(_ file: URL) {', '\n    }\n');
+check(ordered(discard, ['guard !store.records.contains(where: {', '$0.localFilename == file.lastPathComponent', 'try? FileManager.default.removeItem(at: file)']),
+  'a finished file is deleted only when no record holds it');
+const another = slice(manager, '    private func queuedByAnotherAccount(_ record: DownloadRecord) -> Bool {', '\n    }\n');
+check(ordered(another, ['guard case .account(let account)? = boundaryOwner, let queuedBy = record.ownerAccountID else { return false }', 'return queuedBy != account']),
+  'another account\'s record is one the account that owns the device did not queue');
 const forget = slice(manager, '    private func forgetAddress(id: UUID) {', '\n    }\n');
 check(ordered(forget, ['$0.headers = nil', 'if $0.remoteURL != Self.nativeSourceMarker { $0.remoteURL = "" }']),
   'forgetting an address drops the request headers and the resolved address, and keeps the marker that holds none');
@@ -155,8 +200,15 @@ check(ordered(resume, ['settleLaunchBoundary()', 'guard let record = store.recor
   'resuming applies the launch owner, then changes nothing for a transfer the owner of the device may not run');
 check(manager.includes('    private func fillAvailableSlots() {\n        settleLaunchBoundary()\n'),
   'the one task starter applies the launch boundary before it starts anything');
-check(manager.includes('        barrier: HLSBackgroundEventBarrier? = nil\n    ) {\n        settleLaunchBoundary()\n'),
-  'reconnecting the transfers the system kept running applies the launch boundary first');
+const reconnectPass = slice(manager, '        barrier: HLSBackgroundEventBarrier? = nil\n    ) {\n', '\n    }\n');
+check(ordered(reconnectPass, [
+  'guard !sessions.isEmpty else {',
+  'fillAvailableSlots()',
+  'schedulerCoordinator.beginReconciliation(callbackCount: sessions.count)',
+  'settleLaunchBoundary()',
+  'for session in sessions { reconnect(session: session, barrier: barrier) }',
+]) && !reconnectPass.slice(0, reconnectPass.indexOf('schedulerCoordinator.beginReconciliation')).includes('settleLaunchBoundary()'),
+  'reconnecting closes admission before it applies the launch boundary, so the boundary admits only after adoption');
 check(count(manager, 'settleLaunchBoundary()') === 5 && count(manager, 'applyAccountBoundary(') === 2,
   'the download manager applies no boundary of its own beyond the launch owner the session manager read');
 
@@ -196,6 +248,74 @@ check(count(sync, 'applyAccountBoundary(') === 2 && count(sync, 'reconcileDownlo
 for (const file of ['app/SourcesiOS/DownloadQualityPickerView.swift', 'app/SourcesiOS/iOSBatchDownloadCoordinator.swift']) {
   check(count(read(file), 'if record.state == .failed || DownloadStore.shared.record(id: record.id)?.state == .failed {') === 1,
     `${file} counts a refused request as not queued`);
+}
+
+// A retry swap drops the failed original only once its replacement was really queued. A refused request's
+// row was never saved, so the stored lookup alone cannot tell it from a queued one.
+const batch = read('app/SourcesiOS/iOSBatchDownloadCoordinator.swift');
+const swap = slice(batch, '    private func performRetrySwap(failedRecordID id: UUID, plan: RetryPlan) {', '\n    private func finish(');
+check(ordered(swap, [
+  'let record = await DownloadManager.shared.download(',
+  'record.state != .failed && DownloadStore.shared.record(id: record.id)?.state != .failed else { return }',
+  'DownloadManager.shared.cancel(id: id)',
+]), 'a batch retry swap never drops the failed original for a refused replacement that was never saved');
+
+// A download from a listed source belongs to the owner the list was requested for. The owner is captured
+// when the sources are requested and checked at the tap, never captured fresh at the tap.
+const picker = read('app/SourcesiOS/DownloadQualityPickerView.swift');
+const pickerRequest = slice(picker, 'struct DownloadPickerRequest: Identifiable {', '\n}\n');
+check(pickerRequest.includes('    let owner: NativeDownloadOwner\n') && pickerRequest.includes('self.owner = owner'),
+  'a picker request carries the owner its sources were listed for');
+check(count(picker, 'meta: request.meta, episode: request.episode, owner: request.owner)') === 1,
+  'the picker starts a download for the owner its request was built for');
+const pickStart = slice(picker, '    func startDownload(chosen: CoreStream, rankedCandidates: [CoreStream],', '\n    }\n');
+check(ordered(pickStart, ['owner: NativeDownloadOwner', 'guard owner.ownsDevice else { return }', 'owner: owner)'])
+  && !pickStart.includes('NativeDownloadOwner()'),
+  'the picker refuses at the tap once the owner its list was built for left');
+const ios = read('app/SourcesiOS/iOSDetailView.swift');
+check(count(ios, '@State private var sourcesOwner = NativeDownloadOwner()') === 2 && count(ios, 'sourcesOwner = NativeDownloadOwner()') === 7,
+  'the movie page and the episode page each keep the owner their sources were requested for');
+check(ordered(slice(ios, '    private func loadMovieStreamsIfNeeded() {', '\n    }\n'),
+  ['sourcesOwner = NativeDownloadOwner()', 'core.loadMeta(type: effectiveType, id: metaRequestID, streamType: effectiveType, streamId: streamId)'])
+  && ordered(slice(ios, '    private func refindMovieSources() {', '\n    }\n'), ['sourcesOwner = NativeDownloadOwner()', 'core.refindSources(']),
+  'the movie page captures the owner as it requests its sources');
+const episodeStreams = slice(ios, 'struct iOSEpisodeStreams: View {', '\n}\n\n');
+const episodeLoads = episodeStreams.split('core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId:').length - 1;
+const episodeRefinds = episodeStreams.split('core.refindSources(type: "series"').length - 1;
+const episodeCaptured = episodeStreams.split(/sourcesOwner = NativeDownloadOwner\(\)\n\s+(?:currentVideo = moved\n\s+)?core\.(?:loadMeta\(type: "series", id: meta\.id, streamType: "series", streamId:|refindSources\(type: "series")/).length - 1;
+check(episodeLoads === 2 && episodeRefinds === 1 && episodeCaptured === 3,
+  `the episode page captures the owner right before each request for its sources (loads ${episodeLoads}, refinds ${episodeRefinds}, captured ${episodeCaptured})`);
+for (const handler of ['movieDownloadHandler', 'episodeDownloadHandler', 'episodeDownloadWithAddonHandler']) {
+  const body = slice(ios, `    private var ${handler}:`, '\n    }\n');
+  check(ordered(body, ['let owner = sourcesOwner', 'guard owner.ownsDevice else { return }', 'owner: owner)']) && !body.includes('NativeDownloadOwner()'),
+    `${handler} downloads for the owner its source list was requested for and refuses once that owner left`);
+}
+check(slice(ios, '    private func presentMovieDownloadPicker() {', '\n    }\n').includes('owner: sourcesOwner'),
+  'the movie picker carries the owner the movie sources were requested for');
+check(ordered(slice(ios, '    private func presentSeriesDownloadPicker(_ video: CoreVideo) async {', '\n    }\n'),
+  ['let owner = NativeDownloadOwner()', 'core.loadMeta(type: "series", id: m.id, streamType: "series", streamId: video.id)', 'owner: owner)']),
+  'the series picker captures the owner before it requests the episode sources');
+const tv = read('app/SourcesTV/DetailView.swift');
+check(count(tv, '@State private var sourcesOwner = NativeDownloadOwner()') === 1 && !tv.includes('let owner = NativeDownloadOwner()'),
+  'the Apple TV source list keeps the owner its sources were requested for and never captures one at the tap');
+check(ordered(tv, ['downloadChip(ready: watchReady) {', 'let owner = sourcesOwner', 'guard owner.ownsDevice else { return }', 'requestDownload { Task { await downloadBest(best, owner: owner) } }']),
+  'Apple TV Download best refuses once the owner its list was requested for left');
+check(tv.includes('        .onAppear {\n            sourcesOwner = NativeDownloadOwner()\n            sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,')
+  && tv.includes('        .onChange(of: mediaServerTarget, initial: false) { _, _ in\n            sourcesOwner = NativeDownloadOwner()\n')
+  && ordered(slice(tv, '    private func refindSources() {', '\n    }\n'), ['sourcesOwner = NativeDownloadOwner()', 'performRefindLoad?()']),
+  'the Apple TV source list captures the owner as it requests its sources');
+
+// A transfer held for its account says why it waits, on every row that shows it.
+const heldLine = 'Paused until the account that started it signs in again.';
+check(manager.includes(`    static let heldForAccountNote = String(localized: "${heldLine}")\n`) && !/[\u2013\u2014]/.test(heldLine),
+  'the held line is one plain sentence kept with the download manager\'s other row strings');
+for (const [file, line] of [
+  ['app/SourcesiOS/DownloadQueueView.swift', 'record.heldForOwner == true ? DownloadManager.heldForAccountNote : (record.errorText ?? String(localized: "Paused at \\(pct)%"))'],
+  ['app/SourcesiOS/iOSRootView.swift', 'record.heldForOwner == true ? DownloadManager.heldForAccountNote : (record.errorText ?? String(localized: "Paused"))'],
+  ['app/SourcesTV/TVDownloadsView.swift', 'record.heldForOwner == true ? DownloadManager.heldForAccountNote : String(localized: "Paused")'],
+]) {
+  const body = read(file);
+  check(ordered(body, ['case .paused:', line]), `${file} shows the held line on a paused row held for its account`);
 }
 
 // Nothing else applies a boundary.

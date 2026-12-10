@@ -82,7 +82,7 @@ struct DownloadQualityPickerView: View {
     private func sourceRow(_ stream: CoreStream, isRecommended: Bool) -> some View {
         Button {
             DownloadPickCoordinator.shared.startDownload(chosen: stream, rankedCandidates: candidates,
-                                                         meta: request.meta, episode: request.episode)
+                                                         meta: request.meta, episode: request.episode, owner: request.owner)
             dismiss()
         } label: {
             HStack(alignment: .top, spacing: Theme.Space.md) {
@@ -191,9 +191,13 @@ struct DownloadPickerRequest: Identifiable {
     let cachedHashes: Set<String>
     /// Optional heading subtitle (e.g. an "S1E5" episode label); defaults to the title name.
     var subtitle: String?
+    /// The account owner of the device when these sources were requested. Their addresses and headers were
+    /// resolved for it, so a pick downloads for it and nothing starts once another owner took the device.
+    let owner: NativeDownloadOwner
 
     init(meta: PlaybackMeta, episode: DebridEpisode?, groups: [CoreStreamSourceGroup],
-         continuity: String?, pin: ResolvedPin?, cachedHashes: Set<String>, subtitle: String? = nil) {
+         continuity: String?, pin: ResolvedPin?, cachedHashes: Set<String>, subtitle: String? = nil,
+         owner: NativeDownloadOwner) {
         self.meta = meta
         self.episode = episode
         self.groups = groups
@@ -201,6 +205,7 @@ struct DownloadPickerRequest: Identifiable {
         self.pin = pin
         self.cachedHashes = cachedHashes
         self.subtitle = subtitle
+        self.owner = owner
     }
 }
 
@@ -250,11 +255,12 @@ final class DownloadPickCoordinator: ObservableObject {
     /// Start downloading `chosen`, arming the ranked tail (the candidates AFTER the chosen one, best-first) as
     /// automatic next-best swaps if the transfer fails. `rankedCandidates` is the full best-first list from
     /// the picker; the chosen source is filtered out of the fallback tail by playable URL so it is never
-    /// retried against itself.
+    /// retried against itself. `owner` is the account owner the candidates were listed for; once another
+    /// owner took the device the tap starts nothing.
     func startDownload(chosen: CoreStream, rankedCandidates: [CoreStream],
-                       meta: PlaybackMeta, episode: DebridEpisode?) {
+                       meta: PlaybackMeta, episode: DebridEpisode?, owner: NativeDownloadOwner) {
+        guard owner.ownsDevice else { return }
         let fallbacks = rankedCandidates.filter { !sameSource($0, chosen) }
-        let owner = NativeDownloadOwner()
         Task { @MainActor [weak self] in
             await self?.launch([chosen] + fallbacks, meta: meta, episode: episode, replacing: nil, owner: owner)
         }

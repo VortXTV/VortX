@@ -3667,7 +3667,9 @@ struct DownloadsView: View {
                 let pct = Int(record.fractionComplete * 100)
                 return [String(localized: "Downloading \(pct)%"), record.retryNote].compactMap { $0 }
             case .paused:
-                return [record.errorText ?? String(localized: "Paused"), record.retryNote].compactMap { $0 }
+                // Held for the account that started it: resume waits for that account, so say so.
+                return [record.heldForOwner == true ? DownloadManager.heldForAccountNote : (record.errorText ?? String(localized: "Paused")),
+                        record.retryNote].compactMap { $0 }
             case .failed:
                 // Keep the honest retry note alongside the failure, so a doubly-failed batch episode reads
                 // "Failed · Retried with next-best source", not a bare "Failed" that hides the auto-swap (#119).

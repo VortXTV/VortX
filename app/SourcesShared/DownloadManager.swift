@@ -106,9 +106,11 @@ struct NativeDownloadOwner {
         return !Task.isCancelled && target.stillOwnsCurrentContext(core: CoreBridge.shared)
     }
 
-    /// True while the account owner that made the request still owns the device.
+    /// True while the account owner that made the request still owns the device. The owner, not one binding
+    /// of its credentials: the same account bound again (a restore bind that lands late, or the same account
+    /// signing in again) still owns what it requested, while a sign-out or another account does not.
     var ownsDevice: Bool {
-        CredentialScopeRegistry.shared.isCurrent(deviceOwner)
+        CredentialScopeRegistry.shared.capture().scope == deviceOwner.scope
     }
 
     /// The account the request was made under, nil on a signed-out device.
@@ -206,11 +208,17 @@ final class DownloadManager: NSObject, ObservableObject {
     private var launchBoundarySettled = false
     /// The owner the last account boundary named. Only a transfer it may run starts or resumes. Nil before
     /// any boundary, and after a launch that could not read the saved session: that proves nothing about
-    /// who owns the device, so nothing is held back.
+    /// who owns the device, so only what the signed-out device queued runs until a boundary names the owner.
     private var boundaryOwner: DownloadAccountBoundary.Owner?
+    /// While a boundary applies, a slot it frees starts nothing. It admits once when it is done, and only
+    /// after the reconnection pass adopted any transfer the system kept running, so the cap counts those.
+    private var boundaryHoldsAdmission = false
+    private var boundaryDeferredAdmission = false
     static let nativeSourceMarker = "vortx-native-usenet:reselect-required"
     private static let nativeSourceExpired = "This native download source is no longer available. Select the source again to download."
     private static let requestOwnerLeft = "The account that asked for this download is no longer signed in here."
+    /// The row line of a transfer held for the account that started it while that account is away.
+    static let heldForAccountNote = String(localized: "Paused until the account that started it signs in again.")
 
     /// A session-namespaced task key. The foreground (torrent) and background (debrid) byte sessions both start
     /// taskIdentifiers at 1, so a bare-Int `recordForTask` / `destinations` collided: a CONCURRENT torrent +
@@ -474,17 +482,27 @@ final class DownloadManager: NSObject, ObservableObject {
         // The owner this boundary names replaces whatever the saved session named at launch, and from here
         // on decides which transfer may start or resume.
         launchBoundarySettled = true
+        // A new owner may run what the last one could not: an account's transfer that waited because the
+        // launch could not read the saved session. That alone asks for the free slots to be filled.
+        let ownerChanged = boundaryOwner != owner
         boundaryOwner = owner
         let items = store.records.map { boundaryItem($0) }
         let plan = DownloadAccountBoundary.plan(for: owner, items: items, atLaunch: atLaunch)
-        guard !plan.isEmpty else { return }
+        guard !plan.isEmpty else {
+            if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }
+            return
+        }
+        // Each removal, pause and restart below asks for a free slot to be filled. None is filled while the
+        // boundary applies: a transfer the system kept running from before a relaunch is not counted until
+        // the reconnection pass adopts it, so filling here could start more than the cap allows.
+        boundaryHoldsAdmission = true
         // A transfer the system kept running across a relaunch has no task in this process yet, so
         // removing its record leaves the task to be found and cancelled by the reconnection pass.
         var leavesSystemTask = plan.retire.contains { id in
-            store.record(id: id)?.state == .downloading && taskForRecord[id] == nil
+            store.record(id: id).map(awaitsReconnection) == true
         }
-        // Each removal or pause frees a slot and starts the next queued transfer, so every transfer this
-        // boundary ends or holds is taken out of the queue first: its address is not requested again here.
+        // Every transfer this boundary ends or holds is taken out of the queue first, so its address is
+        // not requested again here.
         for id in plan.retire + plan.hold where store.record(id: id)?.state == .queued {
             store.update(id: id) { $0.state = .paused; $0.taskIdentifier = nil }
         }
@@ -514,7 +532,51 @@ final class DownloadManager: NSObject, ObservableObject {
             // One that failed while held (a native source that closed) keeps its own retry state.
             if store.record(id: id)?.state == .paused { resume(id: id) }
         }
-        if leavesSystemTask { reconnectInFlightDownloads(for: nil, hasInFlightRecords: true) }
+        boundaryHoldsAdmission = false
+        let admissionAsked = boundaryDeferredAdmission || ownerChanged
+        boundaryDeferredAdmission = false
+        admitAfterBoundary(leavesSystemTask: leavesSystemTask, admissionAsked: admissionAsked)
+    }
+
+    /// The one admission after a boundary. It waits for the transfers the system kept running to be adopted
+    /// and counted against the cap, so a slot the boundary freed never starts more than the cap allows.
+    private func admitAfterBoundary(leavesSystemTask: Bool, admissionAsked: Bool) {
+        if schedulerCoordinator.pendingReconciliationCallbacks > 0 {
+            // A reconnection pass is under way. It adopts or cancels what the system runs, then admits once.
+        } else if leavesSystemTask || (admissionAsked && store.records.contains(where: awaitsReconnection)) {
+            // Adopt what the system kept running first, so the one admission after it counts those transfers.
+            reconnectInFlightDownloads(for: nil, hasInFlightRecords: true)
+        } else if admissionAsked {
+            fillAvailableSlots()
+        }
+    }
+
+    /// A record the system marks as running that has no task in this process: a transfer from before a
+    /// relaunch that the reconnection pass has not adopted yet.
+    private func awaitsReconnection(_ record: DownloadRecord) -> Bool {
+        guard record.state == .downloading, taskForRecord[record.id] == nil else { return false }
+        #if os(iOS)
+        if assetTaskForRecord[record.id] != nil { return false }
+        #endif
+        #if os(macOS)
+        if macExternalTasks[record.id] != nil { return false }
+        #endif
+        return true
+    }
+
+    /// Whether this record was queued by an account other than the one the last boundary named.
+    private func queuedByAnotherAccount(_ record: DownloadRecord) -> Bool {
+        guard case .account(let account)? = boundaryOwner, let queuedBy = record.ownerAccountID else { return false }
+        return queuedBy != account
+    }
+
+    /// Delete a finished transfer's file when no record holds it: its record was removed while the system
+    /// finished the transfer outside this process.
+    private func discardUnrecordedFile(_ file: URL) {
+        guard !store.records.contains(where: {
+            $0.macDownloadLocationID == nil && $0.localFilename == file.lastPathComponent
+        }) else { return }
+        try? FileManager.default.removeItem(at: file)
     }
 
     private func boundaryItem(_ record: DownloadRecord) -> DownloadAccountBoundary.Item {
@@ -711,6 +773,10 @@ final class DownloadManager: NSObject, ObservableObject {
     /// Rejected and deferred records do not stop later queued work from using an available slot.
     private func fillAvailableSlots() {
         settleLaunchBoundary()
+        guard !boundaryHoldsAdmission else {
+            boundaryDeferredAdmission = true
+            return
+        }
         guard schedulerCoordinator.beginDrain() else { return }
         defer {
             if schedulerCoordinator.finishDrain() {
@@ -1220,7 +1286,6 @@ final class DownloadManager: NSObject, ObservableObject {
         hasInFlightRecords: Bool? = nil,
         barrier: HLSBackgroundEventBarrier? = nil
     ) {
-        settleLaunchBoundary()
         #if os(iOS)
         let hlsIdentifier = Self.hlsSessionIdentifier
         #else
@@ -1237,7 +1302,12 @@ final class DownloadManager: NSObject, ObservableObject {
             Self.finishBackgroundEventWork(barrier)
             return
         }
+        // Admission closes before the launch boundary applies, so a slot that boundary frees starts nothing
+        // until this pass adopted the transfers the system kept running and counts them against the cap.
+        // A record another owner left still reads as in flight above, so its system task is found and
+        // cancelled by this pass.
         schedulerCoordinator.beginReconciliation(callbackCount: sessions.count)
+        settleLaunchBoundary()
         for session in sessions { reconnect(session: session, barrier: barrier) }
     }
 
@@ -1662,7 +1732,19 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 if let nativeStaging { try? FileManager.default.removeItem(at: nativeStaging) }
                 Self.finishBackgroundEventWork(barrier)
             }
-            guard let self, let id = self.recoverRecordID(for: downloadTask, on: session, filename: taskFilename) else { return }
+            guard let self else { return }
+            guard let id = self.recoverRecordID(for: downloadTask, on: session, filename: taskFilename) else {
+                // The system finished a transfer whose record is gone: removed, or ended by an account
+                // boundary, while it ran outside this process. Nothing keeps its file.
+                if let dest, nativeStaging == nil { self.discardUnrecordedFile(dest) }
+                return
+            }
+            if let record = self.store.record(id: id), self.queuedByAnotherAccount(record) {
+                // Found again by its file name, but another account queued it: it ends here, file included.
+                self.cancel(id: id)
+                if let dest, nativeStaging == nil { self.discardUnrecordedFile(dest) }
+                return
+            }
             if let source = self.nativeSources[id], source.lease.isClosed || !source.owner.isCurrent {
                 self.failNativeSource(id: id)
                 self.fillAvailableSlots()

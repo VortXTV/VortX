@@ -162,8 +162,14 @@ struct DownloadAccountBoundaryTests {
         expect(!DownloadAccountBoundary.mayTransfer(unknown, under: .account("account-a"))
                 && !DownloadAccountBoundary.mayTransfer(unknown, under: .signedOut),
                "a transfer nobody can name never runs while the owner of the device is known")
-        expect([mine, theirs, guest, unknown].allSatisfy { DownloadAccountBoundary.mayTransfer($0, under: nil) },
-               "a launch that could not read who owns the device holds nothing back")
+        // A launch that could not read the saved session knows nothing about who owns the device: every
+        // account's transfer waits for a boundary to name the owner, and only the signed-out device's own runs.
+        let heldMine = Item(id: mineUnfinished, ownerAccountID: "account-a", isFinished: false, isHeld: true, holdsAddress: true)
+        let heldGuest = Item(id: guestUnfinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: false, isHeld: true, holdsAddress: true)
+        expect(DownloadAccountBoundary.mayTransfer(guest, under: nil),
+               "a launch that could not read who owns the device still runs what the signed-out device queued")
+        expect(![mine, theirs, unknown, heldMine, heldGuest].contains { DownloadAccountBoundary.mayTransfer($0, under: nil) },
+               "a launch that could not read who owns the device runs no account's transfer, no held one and none whose owner is unknown")
 
         // Nothing to do is nothing done.
         let settled = [

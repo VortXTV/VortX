@@ -617,6 +617,10 @@ struct iOSDetailView: View {
     /// eval (the Mac force-quit / dead-keyboard root cause). Serves BOTH the movie and the live page
     /// (a screen is one or the other; rankedGroups ignores continuity, so the group order is shared).
     @StateObject private var sourceList = SourceListModel()
+    /// The account owner of the device when this page requested its sources. The listed addresses and headers
+    /// were resolved for it, so a download from the list belongs to it and starts nothing once another owner
+    /// took the device.
+    @State private var sourcesOwner = NativeDownloadOwner()
     @State private var season = 1
     @State private var didApplySeason = false   // once the initial-season hint lands (or the user taps a season), stop re-applying it
     @State private var episodeTopOffset: CGFloat = .greatestFiniteMagnitude
@@ -3049,7 +3053,8 @@ struct iOSDetailView: View {
         return nil
         #else
         return { stream, url in
-            let owner = NativeDownloadOwner()
+            let owner = sourcesOwner
+            guard owner.ownsDevice else { return }
             Task { await downloadStream(stream, url: url, owner: owner) }
         }
         #endif
@@ -3100,6 +3105,7 @@ struct iOSDetailView: View {
                 "stream type corrected guess=\(type) meta=\(effectiveType) id=\(VXProbeRedaction.identityToken(metaRequestID))"
             )
         }
+        sourcesOwner = NativeDownloadOwner()
         core.loadMeta(type: effectiveType, id: metaRequestID, streamType: effectiveType, streamId: streamId)
     }
 
@@ -3119,6 +3125,7 @@ struct iOSDetailView: View {
         mediaServers.invalidateCache()
         sourceIndex.clearResults()
         sourceList.beginRefresh()
+        sourcesOwner = NativeDownloadOwner()
         core.refindSources(type: effectiveType, id: metaRequestID,
                            streamType: effectiveType, streamId: movieStreamId)
     }
@@ -4091,7 +4098,8 @@ struct iOSDetailView: View {
     private func presentMovieDownloadPicker() {
         downloadPicker = DownloadPickerRequest(
             meta: moviePlaybackMeta, episode: nil, groups: rankedMovie().groups,
-            continuity: rememberedQuality, pin: sourcePin, cachedHashes: debridCache.cachedHashes)
+            continuity: rememberedQuality, pin: sourcePin, cachedHashes: debridCache.cachedHashes,
+            owner: sourcesOwner)
     }
 
     /// Present the pre-download quality picker for a SERIES' primary episode (#30 follow-up), the series twin
@@ -4103,6 +4111,8 @@ struct iOSDetailView: View {
     /// owns the transfer + automatic next-best fallback; nothing here writes to the account / libraryItem docs.
     private func presentSeriesDownloadPicker(_ video: CoreVideo) async {
         guard let m = meta else { return }
+        // The episode sources requested below are resolved for the owner of the device now.
+        let owner = NativeDownloadOwner()
         let settlementStartedAt = Date()
         core.loadMeta(type: "series", id: m.id, streamType: "series", streamId: video.id)
         var groups: [CoreStreamSourceGroup] = []
@@ -4127,7 +4137,8 @@ struct iOSDetailView: View {
         downloadPicker = DownloadPickerRequest(
             meta: pm, episode: ep, groups: groups,
             continuity: rememberedQuality, pin: sourcePin, cachedHashes: debridCache.cachedHashes,
-            subtitle: video.season.flatMap { s in video.episode.map { "S\(s)E\($0)" } })
+            subtitle: video.season.flatMap { s in video.episode.map { "S\(s)E\($0)" } },
+            owner: owner)
     }
     #endif
 
@@ -5667,6 +5678,9 @@ struct iOSEpisodeStreams: View {
     /// `SourceListModel`): the body reads only the published output, scoped to this episode's stream
     /// id, so CoreBridge bumps while the list is open no longer rebuild it per body eval.
     @StateObject private var sourceList = SourceListModel()
+    /// The account owner of the device when this episode's sources were requested. A download from the list
+    /// belongs to it and starts nothing once another owner took the device.
+    @State private var sourcesOwner = NativeDownloadOwner()
     @State private var lastBinge: String?   // release-group of the last pick; biases the next episode's source (#3 sticky autoplay)
     @State private var torrentPrime: Task<Void, Never>?  // outstanding torrent /create retry loop, cancelled on disappear / new pick
     @State private var sourceRefreshDebounce: Task<Void, Never>? = nil
@@ -5788,6 +5802,7 @@ struct iOSEpisodeStreams: View {
             // identical meta+stream load, so this is cheap when the right streams are already present.
             let hasThisEpisodeStreams = core.metaDetails?.allStreamGroups.contains { $0.request.path.id == shownVideo.id } ?? false
             if core.metaDetails?.meta?.id != meta.id || !hasThisEpisodeStreams {
+                sourcesOwner = NativeDownloadOwner()
                 core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: shownVideo.id)
             }
             // Smart Source Selection (Lane A) and Cinema quick-view Watch both use the same one-shot command.
@@ -5986,6 +6001,7 @@ struct iOSEpisodeStreams: View {
             attemptedLibraryID: attempted?.libraryId, attemptedVideoID: attempted?.videoId)
         guard let id, id != shownVideo.id, let moved = inventory.first(where: { $0.id == id }) else { return }
         episodeTargetGeneration &+= 1
+        sourcesOwner = NativeDownloadOwner()
         currentVideo = moved
         core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: moved.id)
     }
@@ -6207,6 +6223,7 @@ struct iOSEpisodeStreams: View {
         mediaServers.invalidateCache()
         sourceIndex.clearResults()
         sourceList.beginRefresh()
+        sourcesOwner = NativeDownloadOwner()
         core.refindSources(type: "series", id: meta.id, streamType: "series", streamId: shownVideo.id)
     }
 
@@ -6665,14 +6682,16 @@ struct iOSEpisodeStreams: View {
     /// same way `play` does and queues a download for THIS episode, with the episode's `PlaybackMeta`.
     private var episodeDownloadHandler: ((CoreStream, URL) -> Void)? {
         { stream, url in
-            let owner = NativeDownloadOwner()
+            let owner = sourcesOwner
+            guard owner.ownsDevice else { return }
             Task { await downloadStream(stream, url: url, owner: owner) }
         }
     }
 
     private var episodeDownloadWithAddonHandler: ((CoreStream, URL, String) -> Void)? {
         { stream, url, addon in
-            let owner = NativeDownloadOwner()
+            let owner = sourcesOwner
+            guard owner.ownsDevice else { return }
             Task { await downloadStream(stream, url: url, sourceAddon: addon, owner: owner) }
         }
     }
