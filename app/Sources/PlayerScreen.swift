@@ -2624,6 +2624,10 @@ struct PlayerScreen: View {
                   audioSidecar: mpvSurfacePlayback.audioSidecar,
                   isDolbyVision: mpvSurfacePlayback.isDolbyVision)
             .live(mpvSurfacePlayback.live)
+            // Open a resumed start at its origin instead of at zero plus a post-first-frame seek (~4 s on
+            // a resumed 4K start). Same origin the asset-sanity attempt records for this mount, so the
+            // duration handler sees an owned origin and skips the deferred libmpv resume seek.
+            .startOrigin(hasStartedPlaying ? nil : (avSurfaceResumeOrigin ?? resumeSeconds))
             .initiallyPaused(enginePauseForSurface(engine: .libmpv))
             .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
             .ignoresSafeArea()
