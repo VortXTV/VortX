@@ -16,7 +16,7 @@
 
 # VortX
 
-VortX is a media app for **Apple TV, iPhone, iPad, Mac, Android phones, tablets and TVs**, with a **web app** in your browser. Bring your add-ons, debrid and Usenet services and personal media servers, pick a source and keep your profiles, Library and progress together with a VortX account. The Apple apps are built with SwiftUI and the Android app with Jetpack Compose, both with native players.
+VortX is a media app for **Apple TV, iPhone, iPad, Mac, Android phones, tablets and TVs**, with a **web app** in your browser. Bring your add-ons, debrid and Usenet services and personal media servers, pick a source and keep your profiles, Library and progress together with a VortX account.
 
 **[Download VortX](https://github.com/VortXTV/VortX/releases/latest)** · **[Installation guide](docs/INSTALLING.md)** · **[Web app](https://web.vortx.tv)** · **[Website](https://vortx.tv)** · **[Report a problem](docs/SUPPORT.md)** · **[Community](https://www.reddit.com/r/Vortx)**
 
@@ -43,7 +43,7 @@ See the [changelog](CHANGELOG.md) for everything in this release and the [roadma
 | Android phone, tablet and TV | `...-mpv-universal.apk` (mpv player) or `...-play-media3-universal.apk` (Media3 player) | Android 8.0 (API 26) |
 | Any modern browser | [web.vortx.tv](https://web.vortx.tv), nothing to install | |
 
-The Apple IPAs need a sideloading tool that can sign them. The Mac app is ad-hoc signed and not notarized. Each Android APK contains both the phone and the TV interface, so there is no separate phone or TV download. The `.aab` file is for store distribution and cannot be installed directly.
+The Apple IPAs need a sideloading tool that can sign them. Apple has not checked the Mac app, so macOS warns you the first time you open it; the [Mac guide](https://github.com/VortXTV/VortX/wiki/Install-on-Mac) shows how to get past that. Each Android APK contains both the phone and the TV interface, so there is no separate phone or TV download. The `.aab` file is for store distribution and cannot be installed directly.
 
 ### Apple TV: VortX or VortX Lite?
 
@@ -165,7 +165,7 @@ xattr -dr com.apple.quarantine /Applications/VortX.app
 
 This only removes the download flag. It does not notarize the app or prove that it is safe.
 
-Update feeds, the website and `dl.vortx.tv` can point to a different release from a named beta. To try a specific version, download that release's own files.
+`dl.vortx.tv`, the website and in-app update notices can point to a different release from the one you want. To get a specific version, including a beta, download it from that release's own page.
 
 ## Security and privacy
 
@@ -178,7 +178,7 @@ Report security problems through [private vulnerability reporting](https://githu
 
 ## Development and documentation
 
-The Apple apps use Swift and SwiftUI, the VortX engine, libmpv through MPVKit, AVPlayer and AetherEngine. AetherEngine lives in its own framework so its media libraries stay separate from the libmpv player. The Android app uses Kotlin and Jetpack Compose with the same engine. The [web app](webapp/README.md) plays in the browser and cannot do everything the apps can.
+The Apple apps use Swift and SwiftUI, the VortX engine, libmpv through MPVKit, AVPlayer and AetherEngine. The Android app uses Kotlin and Jetpack Compose with the same engine. The [web app](webapp/README.md) plays in the browser and cannot do everything the apps can.
 
 - [Documentation index](docs/README.md)
 - [Installation](docs/INSTALLING.md) and [help and diagnostics](docs/SUPPORT.md)
@@ -190,10 +190,10 @@ The Apple apps use Swift and SwiftUI, the VortX engine, libmpv through MPVKit, A
 
 - [Stremio](https://www.stremio.com/) and its contributors, for the add-on ecosystem and foundational work used by earlier versions.
 - [mpv](https://mpv.io/) and [MPVKit](https://github.com/mpvkit/MPVKit), for the player.
-- [nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile), for the embedded runtime used by earlier releases. Current native release packages omit that legacy runtime.
+- [nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile), for the embedded runtime used by earlier releases. It is no longer included.
 - [OrigamiSpace](https://github.com/OrigamiSpace), for QR sign-in, live playback, search, resume/watched controls, TV focus, release verification, Direct Links Only, Lite and continued community contributions.
 - [jbecker-it](https://github.com/jbecker-it), for the player reliability work around pause handling, progress, seeking, audio and Continue Watching.
-- [SkipDB](https://skipdb.tv) and TheIntroDB community, including [OrigamiSpace](https://github.com/OrigamiSpace)'s SkipDB work, for community skip data. Lookup and contribution paths depend on the provider and configuration; not every submission is forwarded to every service.
+- [SkipDB](https://skipdb.tv) and TheIntroDB community, including [OrigamiSpace](https://github.com/OrigamiSpace)'s SkipDB work, for community skip data.
 - Everyone who reports bugs, shares carefully redacted diagnostics, translates or contributes fixes.
 
 See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party notices. Credits for historical components do not imply those components remain in current packages.
