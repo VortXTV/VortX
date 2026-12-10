@@ -67,7 +67,10 @@ const pointer=source.match(/        \.onContinuousHover \{ phase in\n[^\n]+\n   
 const volume=source.slice(source.indexOf('    private var volumeControl:'),source.indexOf('    private var centerTransport:'));
 const slider=block(read('app/SourcesShared/VortXControls.swift'),'struct VortXSlider:');
 const valueChangeObservation=read('app/SourcesShared/ValueChangeObservation.swift');
-const sdkFixture=valueChangeObservation+'\n'+
+// The typecheck sees the real Mac pointer owner; the runtime harness above counts calls with a stand-in.
+const pointerOwner=read('app/Sources/Player/MacPlayerPointer.swift');
+if(!methods.includes('controlsVisible = false }\n                #if os(macOS)\n                MacPlayerPointer.hideWithChrome()\n                #endif'))throw Error('Auto-hide no longer takes the pointer through its owner');
+const sdkFixture=valueChangeObservation+'\n'+pointerOwner+'\n'+
 'enum Theme { enum Palette { static let textPrimary=Color.white; static let accent=Color.orange }; enum Motion { static let state=Animation.easeOut(duration: 0.18) } }\n'+
 '@propertyWrapper struct ReducedMotion: DynamicProperty { var wrappedValue: Bool { false } }\n'+slider+'\n'+
 '@MainActor struct ModifierProbe: View {\n'+
