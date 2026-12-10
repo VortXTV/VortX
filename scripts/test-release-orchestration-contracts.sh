@@ -1103,8 +1103,9 @@ node --test "$REPO_ROOT/scripts/tests/release-upload-provenance.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/release-source-recovery-contract.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/engine-cache-scope.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/android-feed-055-alias.test.mjs"
-# Protected Aether pins: every package is held to its reviewed commit per release ref, the next
-# candidate is listed, and any unlisted release, beta or candidate build fails before resolving.
+# Protected Aether pins: every linked package is held to its reviewed commit per release ref, the
+# trait-gated LibTrueHD is absent or exact, the next candidate is listed, and any unlisted release,
+# beta or candidate build fails before resolving.
 python3 -B "$REPO_ROOT/scripts/tests/test_protected_apple_aether.py"
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
