@@ -81,6 +81,10 @@ enum TopShelfSnapshotWriter {
     /// What the last publication was decided under, which the settings observer compares with.
     @MainActor private static var lastSettings: ShelfSettings?
     @MainActor private static var settingsObserverInstalled = false
+    /// The remote spotlight switch as the last composition read it, which the remote configuration observer
+    /// compares with.
+    @MainActor private static var lastRemoteSpotlightOn: Bool?
+    @MainActor private static var remoteConfigObserverInstalled = false
 
     /// The longest a wide-art pass runs, in seconds. A pass that runs out leaves its remaining slots undecided.
     private static let widePassBudget: TimeInterval = 60
@@ -285,6 +289,22 @@ enum TopShelfSnapshotWriter {
         }
     }
 
+    /// Publishes again when a newly installed remote configuration turns the spotlight switch away from the value
+    /// the last composition read, so the change shows without waiting for the titles to change. A configuration
+    /// that leaves the switch as it was, such as the one installed at every launch, publishes nothing.
+    @MainActor
+    private static func installRemoteConfigObserver() {
+        guard !remoteConfigObserverInstalled else { return }
+        remoteConfigObserverInstalled = true
+        NotificationCenter.default.addObserver(forName: RemoteConfig.didInstall, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { () -> Void in
+                // Stays in this main-queue delivery turn, as the settings observer does.
+                guard let used = lastRemoteSpotlightOn, used != remoteSpotlightOn else { return }
+                publishCurrent()
+            }
+        }
+    }
+
     /// Home hands over the For You titles it shows for `profileID`: `.pending` while they are expected and not
     /// there yet, otherwise the titles, which may be none. This stores the offer and publishes nothing; the
     /// caller publishes. An offer counts only while `profileID` is the active profile, and every use of it goes
@@ -307,6 +327,7 @@ enum TopShelfSnapshotWriter {
     static func publishCurrent() {
         installAuthBoundaryObserver()
         installSettingsObserver()
+        installRemoteConfigObserver()
         storeDerivedHide()
         let profiles = ProfileStore.shared
         let input = gateInput(profiles: profiles)
@@ -400,10 +421,28 @@ enum TopShelfSnapshotWriter {
         }
     }
 
-    /// Clear the shelf. Used when the shell can no longer vouch for what the shelf would say.
+    /// Clears the shelf and everything kept for it, when an account signs out. The empty publication stops the
+    /// wide-art pass and the playback prefetch, removes the wide folder and the private poster folder, and empties
+    /// the list of published recommended titles. Then the For You titles Home last offered, the retained
+    /// recommendation candidates, every PIN profile's choice to appear on the Home screen and the salt of those
+    /// choices are forgotten, so nothing kept for the account serves the next one, even under a profile with the
+    /// same id. It does not publish again: the next trigger composes the shelf afresh.
     @MainActor
     static func clear() {
         publishEmpty(.explicitClear)
+        forYouOffer = .pending
+        forYouOfferProfileID = nil
+        retainedRecommendations = nil
+        retainedRecommendationsLoaded = true
+        if !TopShelfRecommendationStore.clear() {
+            DiagnosticsLog.log("topshelf", "retained recommendations not removed")
+        }
+        let defaults = UserDefaults.standard
+        // Only stored keys are removed, so a clear with nothing kept writes nothing to the settings.
+        for key in defaults.dictionaryRepresentation().keys
+        where key.hasPrefix(pinnedProfileVisibleKeyPrefix) || key == pinOptInSaltKey {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     /// The app became active again. The parts last composed are written once more, so files a suspended pass
@@ -644,6 +683,7 @@ enum TopShelfSnapshotWriter {
     private static func composeAndPublish(_ parts: ShelfParts, ignoreCooldown: Bool) {
         let requested = requestedLayout
         let remoteOn = remoteSpotlightOn
+        lastRemoteSpotlightOn = remoteOn
         let directory = TopShelfSnapshot.containerURL.map { (container: URL) -> URL in
             TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
         }
@@ -1252,7 +1292,9 @@ enum TopShelfSnapshotWriter {
         SIMKLAuthBoundary.observe(key: "simkl-top-shelf") { emittedSessionID in
             Task { @MainActor in
                 guard SIMKLAuth.storedSessionID == emittedSessionID else { return }
-                if lastPublishedSelectionSource == .simkl { clear(); publishCurrent() }
+                // A SIMKL session change empties the shelf for that reason only. What the viewer chose for the
+                // shelf, and the candidates kept for it, stay: `clear()` is for a sign-out of the account.
+                if lastPublishedSelectionSource == .simkl { publishEmpty(.authBoundary); publishCurrent() }
             }
         }
         TraktAuthBoundary.observe(key: "trakt-top-shelf") { emittedSessionID in

@@ -2959,10 +2959,12 @@ def _() -> None:
     writer = read(WRITER)
     rejects(settings_observer_contract, changed(writer, "                guard let used = lastSettings, used != "
                                                         "currentSettings() else { return }\n", ""))
-    rejects(settings_observer_contract, changed(writer, "object: nil, queue: .main) { _ in\n",
-                                                "object: nil, queue: nil) { _ in\n"))
-    rejects(settings_observer_contract, changed(writer, "            MainActor.assumeIsolated { () -> Void in\n",
-                                                "            Task { @MainActor () -> Void in\n"))
+    rejects(settings_observer_contract, changed(writer, "UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in\n",
+                                                "UserDefaults.didChangeNotification, object: nil, queue: nil) { _ in\n"))
+    in_turn = ("            MainActor.assumeIsolated { () -> Void in\n"
+               "                // Stays in this main-queue delivery turn, as the sync manager's settings observer does.\n")
+    rejects(settings_observer_contract, changed(writer, in_turn, in_turn.replace(
+        "MainActor.assumeIsolated { () -> Void in", "Task { @MainActor () -> Void in")))
     rejects(settings_observer_contract, changed(writer, "        " + GATE_FROM_INPUT + "\n",
                                                 "        let gate = TopShelfPlan.gate(gateInput(profiles: profiles))\n"))
     rejects(settings_observer_contract, changed(writer, "style: requestedLayout)\n    }\n",
@@ -3260,6 +3262,304 @@ def _() -> None:
 @check("no deeplink log line in the shell uses a title id")
 def _() -> None:
     log_contract(read(ROOT_TAB))
+
+
+# Signing out clears the shelf, and the remote spotlight switch reaches the writer
+
+SYNC_MANAGER = ROOT / "app/SourcesShared/VortXSyncManager.swift"
+STREMIO_ACCOUNT = ROOT / "app/SourcesShared/StremioAccount.swift"
+REMOTE_CONFIG = ROOT / "app/SourcesShared/RemoteConfig.swift"
+SYNC_MANAGER_SOURCE = "app/SourcesShared/VortXSyncManager.swift"
+STREMIO_ACCOUNT_SOURCE = "app/SourcesShared/StremioAccount.swift"
+WRITER_TYPE = "TopShelfSnapshotWriter"
+CLEAR = "static func clear()"
+CLEAR_CALL = "TopShelfSnapshotWriter.clear"
+SIGN_OUT_PATHS = [(STREMIO_ACCOUNT_SOURCE, "signOut"), (SYNC_MANAGER_SOURCE, "completeSignOut")]
+SIGN_OUT = "func signOut() {"
+COMPLETE_SIGN_OUT = "private func completeSignOut(fence: AuthOperationCapture) -> Bool"
+SIGNED_OUT_STATE = "publishSignedOutState:"
+SIGNED_OUT_FLAG = "self.isSignedIn = false"
+TVOS_ONLY = "#if os(tvOS)"
+DIRECTIVE = re.compile(r"^[ \t]*#(if|elseif|else|endif)(?![A-Za-z0-9_])[^\n]*", flags=re.M)
+BARE_CLEAR = re.compile(r"(?<![A-Za-z0-9_.])clear\s*\(")
+FORGOTTEN = ("forYouOffer = .pending", "forYouOfferProfileID = nil", "retainedRecommendations = nil",
+             "retainedRecommendationsLoaded = true")
+KEY_LOOP = re.compile(r"let defaults = UserDefaults\.standard for key in defaults\.dictionaryRepresentation\(\)\.keys "
+                      r"where (.+?) \{ defaults\.removeObject\(forKey: key\) \}")
+REMOVED_KEYS = {"key.hasPrefix(pinnedProfileVisibleKeyPrefix)", "key == pinOptInSaltKey"}
+WIPES = "static func wipesWideFolder("
+EMPTY_CONTENT = "TopShelfSnapshot.Content(items: [], recommended: [], layout: .rows, labels: nil)"
+FEATURES = "struct Features: Decodable"
+FEATURES_MAP = "if let f = data.features"
+SPOTLIGHT_KEY = "topShelfSpotlight"
+FEATURE_READ = re.compile(r'isFeatureOn\(\s*"([^"]*)"\s*,\s*default:\s*([A-Za-z]+)\s*\)')
+FEATURE_PUT = re.compile(r'put\(\s*"([^"]*)"\s*,\s*f\.([A-Za-z_][A-Za-z0-9_]*)\s*\)')
+REMOTE_SWITCH = "private static var remoteSpotlightOn: Bool"
+INSTALL_AND_ANNOUNCE = "private func installAndAnnounce(_ resolved: ResolvedConfig) async"
+DID_INSTALL = 'static let didInstall = Notification.Name("vortx.remoteConfig.didInstall")'
+DID_INSTALL_POST = "NotificationCenter.default.post(name: Self.didInstall, object: nil)"
+SOURCE_INDEX_POST = "name: Self.sourceIndexFeatureDidInstall,"
+INSTALL_REMOTE = "private static func installRemoteConfigObserver()"
+REMOTE_OBSERVER = ("guard !remoteConfigObserverInstalled else { return } remoteConfigObserverInstalled = true "
+                   "NotificationCenter.default.addObserver(forName: RemoteConfig.didInstall, object: nil, "
+                   "queue: .main) { _ in MainActor.assumeIsolated { () -> Void in guard let used = "
+                   "lastRemoteSpotlightOn, used != remoteSpotlightOn else { return } publishCurrent() } }")
+REMOTE_RECORD = re.compile(r"(?<![A-Za-z0-9_.])lastRemoteSpotlightOn\s*=(?!=)")
+REMOTE_USED = "let remoteOn = remoteSpotlightOn"
+REMOTE_KEPT = "lastRemoteSpotlightOn = remoteOn"
+SYNC_CLEAR = ("                #if os(tvOS)\n"
+              "                // The Home screen shelf is visible without opening VortX. It is cleared here, where the\n"
+              "                // signed-out state is published, and not at signOut()'s entry, which can return before a\n"
+              "                // retry completes the sign-out.\n"
+              "                TopShelfSnapshotWriter.clear()\n"
+              "                #endif\n")
+ACCOUNT_CLEAR = ("        #if os(tvOS)\n"
+                 "        // The Home screen shelf is visible without opening VortX: nothing kept for this account stays.\n"
+                 "        TopShelfSnapshotWriter.clear()\n"
+                 "        #endif\n")
+
+
+def tvos_only(code: str, index: int) -> bool:
+    """Whether `index` stands directly inside a `#if os(tvOS)` branch, so the iPhone, iPad and Mac apps never build it."""
+    directives = list(DIRECTIVE.finditer(code))
+    before = [match for match in directives if match.start() < index]
+    after = [match for match in directives if match.start() > index]
+    return (bool(before) and squeeze(before[-1].group(0)) == TVOS_ONLY
+            and bool(after) and after[0].group(1) == "endif")
+
+
+def clear_contract(writer: str, plan: str, sources: Dict[str, str]) -> None:
+    """`clear()` empties the shelf and forgets everything kept for it, and only a sign-out asks for that.
+
+    Its empty publication, for its own reason, stops the wide-art pass and the playback prefetch, removes the wide
+    folder on every group class and empties the list of published recommended titles. `clear()` then forgets the
+    For You titles Home offered, the retained candidates in memory and on disk, every PIN profile's choice and the
+    salt of those choices, so nothing kept for one account serves the next, even under a profile with the same id.
+    It is called from the two places where a sign-out is published and from nowhere else: an auth boundary of one
+    service publishes the empty shelf for its own reason and keeps what the viewer chose.
+    """
+    code = scan(writer, keep_literals=False)
+    if not main_actor_function(code, "clear"):
+        raise ValueError("clear is not on the main actor")
+    body = block(code, CLEAR)
+    squeezed = squeeze(body)
+    if [squeeze(argument) for _, argument in calls(body, "publishEmpty")] != [".explicitClear"]:
+        raise ValueError("clear does not publish the empty shelf once, for its own reason")
+    for statement in FORGOTTEN:
+        if statement not in squeezed:
+            raise ValueError(f"clear does not do {statement!r}")
+    if len(calls(body, "TopShelfRecommendationStore.clear")) != 1:
+        raise ValueError("clear leaves the retained recommendations file")
+    loop = KEY_LOOP.search(squeezed)
+    if not loop or {part.strip() for part in loop.group(1).split("||")} != REMOVED_KEYS:
+        raise ValueError("clear does not remove every PIN profile's choice and the salt of those choices")
+    wide = block(code, CANCEL_WIDE)
+    stop = wide.find("guard clear else { return }")
+    if stop < 0 or "running.cancel()" not in wide[:stop] or "widePrefetchTask?.cancel()" not in wide[:stop]:
+        raise ValueError("cancelWide does not stop the pass and the prefetch whatever it is asked to clear")
+    plan_code = scan(plan, keep_literals=False)
+    declared = re.search(r"enum EmptyReason: String, Sendable \{ case ([^}]*) \}", plan_code)
+    if not declared:
+        raise ValueError("the plan names no empty reasons")
+    rule = block(plan_code, WIPES)
+    named = {name.strip() for name in declared.group(1).split(",") if mentions(rule, name.strip())}
+    if named != {"staleIntent"} or "reason != .staleIntent" not in squeeze(rule):
+        raise ValueError("the wide folder is kept for a reason other than a selection that is not current")
+    if EMPTY_CONTENT not in squeeze(block(code, PUBLISH_EMPTY)):
+        raise ValueError("the empty publication carries recommended titles, so the published list would stay")
+    empty_publication_contract(writer, plan)
+    trailer_ledger_contract(writer)
+    for match in BARE_CLEAR.finditer(code):
+        if not re.search(r"func\s+$", code[:match.start()]):
+            raise ValueError(f"{enclosing(code, match.start())} clears what the viewer chose without a sign-out")
+    if sorted(app_calls(sources, CLEAR_CALL)) != sorted(SIGN_OUT_PATHS):
+        raise ValueError("clear is called from somewhere other than the two sign-out paths")
+
+
+def sign_out_contract(sync_manager: str, account: str) -> None:
+    """Both sign-out paths clear the shelf, on Apple TV only, and VortX where its signed-out state is published.
+
+    VortX publishes its signed-out state in the `publishSignedOutState` closure of `completeSignOut`, the one place
+    a sign-out completes, at once or through a later retry. `signOut()` can return before that, so a clear at its
+    entry could run before a Home re-seed republishes the signed-in titles, and then never again. Stremio sign-out
+    always acts on the active profile's slot. The writer exists only in the Apple TV apps, so every mention of it in
+    these shared files stands inside `#if os(tvOS)`.
+    """
+    sync, own = scan(sync_manager, keep_literals=False), scan(account, keep_literals=False)
+    for name, code in ((SYNC_MANAGER_SOURCE, sync), (STREMIO_ACCOUNT_SOURCE, own)):
+        for match in re.finditer(rf"(?<![A-Za-z0-9_]){WRITER_TYPE}(?![A-Za-z0-9_])", code):
+            if not tvos_only(code, match.start()):
+                raise ValueError(f"{name} names the writer outside a tvOS condition")
+    complete = block(sync, COMPLETE_SIGN_OUT)
+    if complete.count(SIGNED_OUT_STATE) != 1:
+        raise ValueError("completeSignOut does not publish its signed-out state in one closure")
+    opening = complete.index("{", complete.index(SIGNED_OUT_STATE))
+    published = complete[opening + 1:closing(complete, opening)]
+    cleared = calls(published, CLEAR_CALL)
+    if len(cleared) != 1 or len(calls(sync, CLEAR_CALL)) != 1:
+        raise ValueError("VortX sign-out does not clear the shelf exactly where its signed-out state is published")
+    if not 0 <= published.find(SIGNED_OUT_FLAG) < cleared[0][0]:
+        raise ValueError("VortX sign-out clears the shelf before its signed-out state is set")
+    if mentions(block(sync, SIGN_OUT), WRITER_TYPE):
+        raise ValueError("VortX signOut clears the shelf before the sign-out has completed")
+    if len(calls(block(own, SIGN_OUT), CLEAR_CALL)) != 1 or len(calls(own, CLEAR_CALL)) != 1:
+        raise ValueError("Stremio sign-out does not clear the shelf")
+
+
+def remote_switch_contract(config: str, writer: str) -> None:
+    """The remote spotlight switch reaches the writer: one key, declared, kept and read under the same name.
+
+    The remote configuration keeps only the features its typed `Features` declares, through one `put` line each, so
+    a key with no field is dropped at decode and a read of it always returns the baked default. The writer reads
+    the switch once, with the default on, so a configuration that never arrives leaves the spotlight as shipped. A
+    new configuration is announced on the main actor beside the existing announcement, where it is installed.
+    """
+    kept = scan(writer, keep_literals=True)
+    reads = FEATURE_READ.findall(kept)
+    if reads != [(SPOTLIGHT_KEY, "true")]:
+        raise ValueError(f"the writer does not read the spotlight switch once, with the default on: {reads}")
+    if squeeze(block(kept, REMOTE_SWITCH)) != f'RemoteConfig.snapshot.isFeatureOn("{SPOTLIGHT_KEY}", default: true)':
+        raise ValueError("the spotlight switch is read somewhere other than its one property")
+    config_kept, config_code = scan(config, keep_literals=True), scan(config, keep_literals=False)
+    if len(re.findall(rf"\blet\s+{SPOTLIGHT_KEY}\s*:\s*Bool\?", block(config_code, FEATURES))) != 1:
+        raise ValueError("the remote configuration's Features does not declare the spotlight switch")
+    puts = FEATURE_PUT.findall(block(config_kept, FEATURES_MAP))
+    if [key for key, _ in puts].count(SPOTLIGHT_KEY) != 1 or (SPOTLIGHT_KEY, SPOTLIGHT_KEY) not in puts:
+        raise ValueError("the remote configuration does not keep the spotlight switch under the key the writer reads")
+    if config_kept.count(DID_INSTALL) != 1:
+        raise ValueError("the remote configuration does not name the announcement of a new configuration")
+    announce = block(config_kept, INSTALL_AND_ANNOUNCE)
+    posts = [match.start() for match in re.finditer(re.escape(DID_INSTALL_POST), announce)]
+    if config_kept.count(DID_INSTALL_POST) != 1 or len(posts) != 1:
+        raise ValueError("a new configuration is not announced exactly once, where it is installed")
+    if not any(opening < posts[0] < end and SOURCE_INDEX_POST in announce[opening:end]
+               for opening, end in main_actor_runs(announce)):
+        raise ValueError("a new configuration is not announced on the main actor beside the existing announcement")
+
+
+def remote_observer_contract(writer: str) -> None:
+    """A new remote configuration republishes only when it turns the spotlight switch the other way.
+
+    The observer has the settings observer's form: the main queue and `MainActor.assumeIsolated`. It compares the
+    switch with the value the last composition read, recorded where the layout reads it, and publishes only on a
+    difference, so the configuration installed at every launch and every refresh wakes nothing by itself.
+    """
+    code = scan(writer, keep_literals=False)
+    if not main_actor_function(code, "installRemoteConfigObserver"):
+        raise ValueError("the remote configuration observer is not installed on the main actor")
+    if squeeze(block(code, INSTALL_REMOTE)) != REMOTE_OBSERVER:
+        raise ValueError("the remote configuration observer does not republish only on a changed switch")
+    installs = calls(code, "installRemoteConfigObserver")
+    if len(installs) != 1 or enclosing(code, installs[0][0]) != "publishCurrent":
+        raise ValueError("the remote configuration observer is not installed by publishCurrent alone")
+    composed = squeeze(block(code, COMPOSE_PARTS))
+    if len(REMOTE_RECORD.findall(code)) != 1 or REMOTE_KEPT not in composed:
+        raise ValueError("the switch compared is not recorded once, where the composition reads it")
+    if not 0 <= composed.find(REMOTE_USED) < composed.find(REMOTE_KEPT) or "remoteSpotlightOn: remoteOn" not in composed:
+        raise ValueError("the switch recorded is not the one the layout was decided under")
+
+
+@check("clear() empties the shelf, forgets everything kept for it, and only the two sign-out paths call it")
+def _() -> None:
+    clear_contract(read(WRITER), read(PLAN), app_sources())
+
+
+@check("a clear that keeps an offer, a retained copy, a PIN choice, the salt or the wide folder, or a third caller, is refused")
+def _() -> None:
+    writer, plan, sources = read(WRITER), read(PLAN), app_sources()
+    for kept in ("        forYouOffer = .pending\n", "        forYouOfferProfileID = nil\n",
+                 "        retainedRecommendations = nil\n"):
+        rejects(clear_contract, changed(writer, kept, ""), plan, sources)
+    rejects(clear_contract, changed(writer, "        retainedRecommendations = nil\n        retainedRecommendationsLoaded = true\n",
+                                    "        retainedRecommendations = nil\n"), plan, sources)
+    rejects(clear_contract, changed(writer, "        if !TopShelfRecommendationStore.clear() {",
+                                    "        if !TopShelfRecommendationStore.load().isEmpty {"), plan, sources)
+    rejects(clear_contract, changed(writer, " || key == pinOptInSaltKey", ""), plan, sources)
+    rejects(clear_contract, changed(writer, "key.hasPrefix(pinnedProfileVisibleKeyPrefix) || ", ""), plan, sources)
+    rejects(clear_contract, changed(writer, "        publishEmpty(.explicitClear)\n",
+                                    "        publishEmpty(.staleIntent)\n"), plan, sources)
+    rejects(clear_contract, writer, changed(plan, "return reason != .staleIntent",
+                                            "return reason != .staleIntent && reason != .explicitClear"), sources)
+    rejects(clear_contract, changed(writer, "        widePrefetchTask?.cancel()\n        widePrefetchTask = nil\n"
+                                            "        guard clear else { return }\n",
+                                    "        guard clear else { return }\n        widePrefetchTask?.cancel()\n"
+                                    "        widePrefetchTask = nil\n"), plan, sources)
+    rejects(clear_contract, changed(writer, EMPTY_CONTENT, EMPTY_CONTENT.replace("recommended: []",
+                                                                                "recommended: lastPublishedRecommended")),
+            plan, sources)
+    rejects(clear_contract, changed(writer, "{ publishEmpty(.authBoundary); publishCurrent() }",
+                                    "{ clear(); publishCurrent() }"), plan, sources)
+    rejects(clear_contract, writer, plan, {**sources, "app/SourcesTV/HomeView.swift": read(HOME)
+                                           + "\nfunc wipeShelf() { TopShelfSnapshotWriter.clear() }\n"})
+
+
+@check("both sign-out paths clear the shelf on Apple TV only, VortX where its signed-out state is published")
+def _() -> None:
+    sign_out_contract(read(SYNC_MANAGER), read(STREMIO_ACCOUNT))
+
+
+@check("a clear outside a tvOS condition, at VortX signOut's entry, before the signed-out state, or missing, is refused")
+def _() -> None:
+    sync, account = read(SYNC_MANAGER), read(STREMIO_ACCOUNT)
+    call = "TopShelfSnapshotWriter.clear()\n"
+    rejects(sign_out_contract, changed(sync, SYNC_CLEAR, "                " + call), account)
+    rejects(sign_out_contract, changed(sync, SYNC_CLEAR, SYNC_CLEAR.replace(TVOS_ONLY, "#if !os(macOS)")), account)
+    rejects(sign_out_contract, changed(changed(sync, SYNC_CLEAR, ""), "        let fence = beginCredentialOwnerIntent()\n",
+                                       "        let fence = beginCredentialOwnerIntent()\n        #if os(tvOS)\n"
+                                       "        " + call + "        #endif\n"), account)
+    rejects(sign_out_contract, changed(changed(sync, SYNC_CLEAR, ""), "        CredentialSignOutCoordinator.complete(\n",
+                                       "        #if os(tvOS)\n        " + call + "        #endif\n"
+                                       "        CredentialSignOutCoordinator.complete(\n"), account)
+    rejects(sign_out_contract, changed(changed(sync, SYNC_CLEAR, ""), "                self.stopRealtime()\n",
+                                       "                self.stopRealtime()\n" + SYNC_CLEAR), account)
+    rejects(sign_out_contract, sync, changed(account, ACCOUNT_CLEAR, ""))
+    rejects(sign_out_contract, sync, changed(account, ACCOUNT_CLEAR, "        " + call))
+
+
+@check("the remote spotlight switch is declared, kept and read under one key with the default on, and announced")
+def _() -> None:
+    remote_switch_contract(read(REMOTE_CONFIG), read(WRITER))
+
+
+@check("a switch the configuration drops, another key, the default off or a missing announcement is refused")
+def _() -> None:
+    config, writer = read(REMOTE_CONFIG), read(WRITER)
+    read_line = f'isFeatureOn("{SPOTLIGHT_KEY}", default: true)'
+    put_line = f'            put("{SPOTLIGHT_KEY}", f.{SPOTLIGHT_KEY})\n'
+    rejects(remote_switch_contract, changed(config, f"        let {SPOTLIGHT_KEY}: Bool?",
+                                            f"        let {SPOTLIGHT_KEY}On: Bool?"), writer)
+    rejects(remote_switch_contract, changed(config, put_line, ""), writer)
+    rejects(remote_switch_contract, changed(config, put_line, put_line.replace(f'"{SPOTLIGHT_KEY}"', '"topShelfSpotLight"')),
+            writer)
+    rejects(remote_switch_contract, config, changed(writer, read_line, read_line.replace("true", "false")))
+    rejects(remote_switch_contract, config, changed(writer, read_line, read_line.replace(SPOTLIGHT_KEY, "topShelfSpotLight")))
+    rejects(remote_switch_contract, changed(config, "            " + DID_INSTALL_POST + "\n", ""), writer)
+    outside = changed(changed(config, "            " + DID_INSTALL_POST + "\n", ""),
+                      "        await MainActor.run { () -> Void in\n            NotificationCenter.default.post(\n",
+                      "        NotificationCenter.default.post(name: Self.didInstall, object: nil)\n"
+                      "        await MainActor.run { () -> Void in\n            NotificationCenter.default.post(\n")
+    rejects(remote_switch_contract, outside, writer)
+
+
+@check("a new remote configuration republishes only when the spotlight switch differs from the one last used")
+def _() -> None:
+    remote_observer_contract(read(WRITER))
+
+
+@check("an observer that republishes on every configuration, compares nothing recorded, or is never installed is refused")
+def _() -> None:
+    writer = read(WRITER)
+    compare = "                guard let used = lastRemoteSpotlightOn, used != remoteSpotlightOn else { return }\n"
+    rejects(remote_observer_contract, changed(writer, compare, ""))
+    rejects(remote_observer_contract, changed(writer, compare, compare.replace(", used != remoteSpotlightOn", "")))
+    rejects(remote_observer_contract, changed(writer, "        " + REMOTE_KEPT + "\n", ""))
+    rejects(remote_observer_contract, changed(writer, "        " + REMOTE_KEPT + "\n",
+                                              "        lastRemoteSpotlightOn = remoteSpotlightOn\n"))
+    rejects(remote_observer_contract, changed(writer, "        installRemoteConfigObserver()\n", ""))
+    rejects(remote_observer_contract, changed(writer, "            MainActor.assumeIsolated { () -> Void in\n"
+                                                      "                // Stays in this main-queue delivery turn, as the "
+                                                      "settings observer does.\n" + compare,
+                                              "            Task { @MainActor in\n" + compare))
 
 
 # The workflow runs this contract

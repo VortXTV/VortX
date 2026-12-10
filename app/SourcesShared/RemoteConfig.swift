@@ -265,6 +265,9 @@ struct RemoteConfigData: Decodable {
         // Setting this false remotely makes libmpv discard the EL and render the base layer alone,
         // i.e. exactly the pre-FEL behaviour, without shipping a build.
         let dvEnhancementLayer: Bool?
+        // The Apple TV Top Shelf spotlight. Baked ON; setting this false remotely shows the shelf as rows of
+        // posters for everyone, without shipping a build. Read only by the Apple TV app.
+        let topShelfSpotlight: Bool?
     }
     struct Player: Decodable {
         struct ReadAhead: Decodable {
@@ -675,6 +678,9 @@ actor RemoteConfig {
     static let sourceIndexFeatureDidInstall = Notification.Name("vortx.remoteConfig.sourceIndexDidInstall")
     static let sourceIndexOldValueKey = "oldSourceIndexEnabled"
     static let sourceIndexNewValueKey = "newSourceIndexEnabled"
+    /// Posted on the main actor each time a configuration is installed, the baked one at launch included. It
+    /// carries nothing: an observer reads `snapshot` and compares with the value it last used.
+    static let didInstall = Notification.Name("vortx.remoteConfig.didInstall")
 
     /// The snapshot every reader consults. Backed by a lock, not a bare `var`: a plain `static var` of a class
     /// type read on the player path while the actor swaps it would race ARC (the reader's retain-on-load vs the
@@ -755,7 +761,7 @@ actor RemoteConfig {
 
     private func installAndAnnounce(_ resolved: ResolvedConfig) async {
         let event = Self.install(resolved)
-        await MainActor.run {
+        await MainActor.run { () -> Void in
             NotificationCenter.default.post(
                 name: Self.sourceIndexFeatureDidInstall,
                 object: event.transition,
@@ -764,6 +770,7 @@ actor RemoteConfig {
                     Self.sourceIndexNewValueKey: event.newValue,
                 ]
             )
+            NotificationCenter.default.post(name: Self.didInstall, object: nil)
         }
     }
 
@@ -1088,6 +1095,7 @@ actor RemoteConfig {
             put("localizedMetadata", f.localizedMetadata)
             put("sourceIndex", f.sourceIndex)
             put("dvEnhancementLayer", f.dvEnhancementLayer)
+            put("topShelfSpotlight", f.topShelfSpotlight)
         }
 
         return ResolvedConfig(
