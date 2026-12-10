@@ -16,15 +16,20 @@ enum VortxNativeOwnerHistoryPreparation {
         let profileID: UUID
         let verifiedUID: String
         let sourceDocument: Data
-        fileprivate init(scope: String, ownerProfileID: UUID, profileID: UUID, verifiedUID: String, sourceDocument: Data) {
+        /// What the live capture left out (#304). Diagnostics only: never serialized, and a
+        /// re-decoded frame reports nothing because its bytes were already admitted.
+        let admission: Source.Admission
+        fileprivate init(scope: String, ownerProfileID: UUID, profileID: UUID, verifiedUID: String, sourceDocument: Data,
+                         admission: Source.Admission = .init()) {
             self.scope = scope; self.ownerProfileID = ownerProfileID; self.profileID = profileID
-            self.verifiedUID = verifiedUID; self.sourceDocument = sourceDocument
+            self.verifiedUID = verifiedUID; self.sourceDocument = sourceDocument; self.admission = admission
         }
     }
     struct Prepared: Sendable {
         let frame: Frame
         let archive: Data
         let evidence: Data
+        fileprivate(set) var admission = Source.Admission()
         /// Only live preparation and complete offline re-decode construct this value.
         fileprivate init(frame: Frame, archive: Data, evidence: Data) {
             self.frame = frame; self.archive = archive; self.evidence = evidence
@@ -36,12 +41,30 @@ enum VortxNativeOwnerHistoryPreparation {
         let archiveCandidate: Data
         let unresolvedMetadataCount: Int
         let heldProjectionCount: Int
-        fileprivate init(frame: Frame, archiveCandidate: Data, unresolvedMetadataCount: Int, heldProjectionCount: Int) {
+        let admission: Source.Admission
+        fileprivate init(frame: Frame, archiveCandidate: Data, unresolvedMetadataCount: Int, heldProjectionCount: Int,
+                         admission: Source.Admission) {
             self.frame = frame; self.archiveCandidate = archiveCandidate
             self.unresolvedMetadataCount = unresolvedMetadataCount; self.heldProjectionCount = heldProjectionCount
+            self.admission = admission
         }
     }
-    enum Outcome: Sendable { case prepared(Prepared), pending(Pending) }
+    enum Outcome: Sendable {
+        case prepared(Prepared), pending(Pending)
+        var admission: Source.Admission {
+            switch self {
+            case .prepared(let prepared): prepared.admission
+            case .pending(let pending): pending.admission
+            }
+        }
+    }
+    /// Metadata fetches may complete concurrently; counts only.
+    private final class AdmissionTally: @unchecked Sendable {
+        private let lock = NSLock()
+        private var total = Source.Admission()
+        func add(_ admission: Source.Admission) { lock.withLock { total = total + admission } }
+        var value: Source.Admission { lock.withLock { total } }
+    }
 
     static func fetch(capture: Source.Capture, authKey: String, authority: any VortxMutationAuthority,
                       verify: Source.Verify = { try await LinkAuthService.authenticatedIdentity(authKey: $0).uid },
@@ -56,17 +79,20 @@ enum VortxNativeOwnerHistoryPreparation {
         let response = try await send(request)
         try check(authority)
         guard (200..<300).contains(response.statusCode) else { throw Failure.malformedFrame }
-        try validateAddons(response.data, prohibitedCredential: authKey)
+        var admission = library.admission
+        let addons = try Source.admittingAddonCollection(response.data, prohibitedCredential: authKey, admission: &admission)
+        try validateAddons(addons, prohibitedCredential: authKey)
         let frame = try encode([
             "schemaVersion": 1, "kind": "vortx.owner-history.source/1", "scope": capture.scope,
             "ownerProfileId": capture.ownerProfileID.uuidString, "profileId": capture.profileID.uuidString,
             "verifiedStreamingUid": capture.verifiedUID, "libraryResponseBase64": library.response.base64EncodedString(),
-            "addonsResponseBase64": response.data.base64EncodedString()
+            "addonsResponseBase64": addons.base64EncodedString()
         ])
         let result = try decodeFrame(frame, scope: capture.scope, ownerProfileID: capture.ownerProfileID,
                                     profileID: capture.profileID, verifiedUID: capture.verifiedUID)
         try check(authority)
-        return result
+        return Frame(scope: result.scope, ownerProfileID: result.ownerProfileID, profileID: result.profileID,
+                     verifiedUID: result.verifiedUID, sourceDocument: result.sourceDocument, admission: admission)
     }
 
     static func decodeFrame(_ bytes: Data, scope: String, ownerProfileID: UUID, profileID: UUID, verifiedUID: String) throws -> Frame {
@@ -100,16 +126,23 @@ enum VortxNativeOwnerHistoryPreparation {
             let record = try VortxProfileOverlayWitness.decodeObject(json: bytes)
             _ = try Source.credentialFreeObject(raw(record, "metadataResponseBase64"), prohibitedCredential: nil)
         }
+        let tally = AdmissionTally()
         let metadata = try await Migration.prepareOwnerHistory(accountID: frame.scope, ownerProfileID: frame.ownerProfileID,
             profileID: frame.profileID, verifiedUID: frame.verifiedUID, sourceDocument: frame.sourceDocument,
             archivedEvidence: archivedMetadata, isCurrent: current, fetch: { request in
                 try check(authority)
                 let response = try await fetchMetadata(request)
                 try check(authority)
-                _ = try Source.credentialFreeObject(response.raw, prohibitedCredential: nil)
-                return response
+                // Display deep links (stremio:///...?genre=) and query-string images must not hold
+                // a series' watched episodes pending forever (#304); only those values are left out.
+                var admission = Source.Admission()
+                let raw = try Source.admittingSupportedURLs(response.raw, prohibitedCredential: nil, admission: &admission)
+                _ = try Source.credentialFreeObject(raw, prohibitedCredential: nil)
+                tally.add(admission)
+                return raw == response.raw ? response : .init(request: response.request, raw: raw)
             })
         try check(authority)
+        let admission = frame.admission + tally.value
         let projected = try project(frame, rows: metadata.rows)
         guard metadata.unresolved.isEmpty && projected.held.isEmpty else {
             let candidate = try encode([
@@ -122,7 +155,8 @@ enum VortxNativeOwnerHistoryPreparation {
             guard candidate.count <= maximumArchiveBytes else { throw Failure.excessive }
             try check(authority)
             return .pending(Pending(frame: frame, archiveCandidate: candidate,
-                unresolvedMetadataCount: metadata.unresolved.count, heldProjectionCount: projected.held.count))
+                unresolvedMetadataCount: metadata.unresolved.count, heldProjectionCount: projected.held.count,
+                admission: admission))
         }
         let archive = try encode([
             "schemaVersion": 1, "kind": "vortx.owner-history.archive/1",
@@ -130,8 +164,9 @@ enum VortxNativeOwnerHistoryPreparation {
             "metadataEvidenceBase64": ordered(metadata.archives).map { $0.base64EncodedString() }
         ])
         // Full offline replay on the exact bytes destined for the journal, including metadata.
-        let accepted = try replay(archive: archive, scope: frame.scope, ownerProfileID: frame.ownerProfileID,
+        var accepted = try replay(archive: archive, scope: frame.scope, ownerProfileID: frame.ownerProfileID,
             profileID: frame.profileID, verifiedUID: frame.verifiedUID, authority: authority)
+        accepted.admission = admission
         try check(authority)
         return .prepared(accepted)
     }

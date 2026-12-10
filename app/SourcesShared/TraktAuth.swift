@@ -851,7 +851,7 @@ actor TraktAuth {
             throw TraktAuthError.sessionChanged
         }
         DiagnosticsLog.log("trakt-auth", "broker device/start -> HTTP \(status)")
-        guard status == 200 else { throw Self.brokerFault(status: status) }
+        guard status == 200 else { throw Self.brokerFault(status: status, upstream: Self.upstreamStatus(in: data)) }
         let code = try decode(TraktDeviceCode.self, from: data)
         guard !code.session.isEmpty, !code.userCode.isEmpty,
               Self.validateVerificationURL(code.verificationURL),
@@ -915,7 +915,7 @@ actor TraktAuth {
         guard loginAttempts.owns(code: session, generation: loginGeneration) else {
             throw TraktAuthError.sessionChanged
         }
-        guard status == 200 else { throw Self.brokerFault(status: status) }
+        guard status == 200 else { throw Self.brokerFault(status: status, upstream: Self.upstreamStatus(in: data)) }
         let response = try decode(BrokerPollResponse.self, from: data)
         switch response.status {
         case "authorized":
@@ -975,8 +975,8 @@ actor TraktAuth {
         case "denied":
             throw TraktAuthError.denied
         default:
-            DiagnosticsLog.log("trakt-auth", "broker device/poll -> unknown status")
-            throw Self.brokerFault(status: 200)
+            DiagnosticsLog.log("trakt-auth", "broker device/poll -> \(response.status == "unavailable" ? "unavailable" : "unknown status")")
+            throw Self.brokerFault(status: 200, upstream: Self.upstreamStatus(in: data))
         }
     }
 
@@ -1206,7 +1206,7 @@ actor TraktAuth {
         try Task.checkCancellation()
         guard CredentialScopeRegistry.shared.isCurrent(capture),
               currentSessionID(ownerNamespace: capture.namespace) == expectedSession else { throw TraktAuthError.sessionChanged }
-        guard status == 200 else { throw Self.brokerFault(status: status) }
+        guard status == 200 else { throw Self.brokerFault(status: status, upstream: Self.upstreamStatus(in: data)) }
         let response = try decode(BrokerRefreshResponse.self, from: data)
         if response.status == "ok" {
             guard let token = response.token,
@@ -1233,8 +1233,8 @@ actor TraktAuth {
             return token
         }
         guard response.status == "invalid_grant" else {
-            DiagnosticsLog.log("trakt-auth", "broker refresh -> unknown status")
-            throw Self.brokerFault(status: 200)
+            DiagnosticsLog.log("trakt-auth", "broker refresh -> \(response.status == "unavailable" ? "unavailable" : "unknown status")")
+            throw Self.brokerFault(status: 200, upstream: Self.upstreamStatus(in: data))
         }
         // Only the broker's explicit invalid_grant verdict may end the session. Before clearing it, look for
         // a concurrent local or cross-device refresh winner exactly as the pre-broker durable flow did.
@@ -1923,10 +1923,23 @@ actor TraktAuth {
         return .configuration(reason)
     }
 
-    private static func brokerFault(status: Int) -> TraktAuthError {
+    private static func brokerFault(status: Int, upstream: Int? = nil) -> TraktAuthError {
         let error = TraktAuthError.brokerUnavailable(status: status)
-        DiagnosticsLog.log("trakt-auth", "event=broker_failure stage=http reason=\(error.brokerDiagnosticReason) status=\(status)")
+        let upstreamField = upstream.map { " upstream_status=\($0)" } ?? ""
+        DiagnosticsLog.log("trakt-auth", "event=broker_failure stage=http reason=\(error.brokerDiagnosticReason) status=\(status)\(upstreamField)")
         return error
+    }
+
+    /// Trakt's own HTTP status for a refused exchange, as the broker reports it. Integer only: no
+    /// other response value is read, so nothing token-bearing can reach the log.
+    static func upstreamStatus(in data: Data) -> Int? {
+        guard data.count <= 64 * 1024,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let number = object["upstream_status"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let value = number.intValue
+        guard number.doubleValue == Double(value), (100...599).contains(value) else { return nil }
+        return value
     }
 
     private func send(_ request: URLRequest) async throws -> (Data, Int) {

@@ -208,6 +208,13 @@ enum VXProbeRedaction {
         // the N16 case in VXProbeRedactionTests, which feeds an unbounded 200 KB line to `redactAll` under a
         // watchdog. No real scheme is longer than a handful of characters, so the bound costs nothing.
         if let r = compile(#"[a-z][a-z0-9+.\-]{0,15}://([^\s/@]+)@"#) { out.append(Rule(tag: "cred", regex: r, group: 1)) }
+        // Email addresses name the viewer (a Stremio or VortX account email is the account). After the
+        // credential rule, so URL userinfo stays a credential: its placeholder ends in `>`, which the
+        // local-part class excludes. Both runs are bounded (RFC 5321: 64-byte local part, 253-byte
+        // domain), which keeps the match linear on a long line.
+        if let r = compile(#"[a-z0-9._%+\-]{1,64}@[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?){0,8}\.[a-z]{2,24}"#) {
+            out.append(Rule(tag: "email", regex: r, group: 0))
+        }
         // Add-on configuration in the URL PATH. Add-ons keep their whole setup, debrid keys and login
         // tokens included, between the host and the resource name: `/sort=size|realdebrid=KEY/manifest.json`,
         // `/%7B%22auth_token%22...%7D/manifest.json`, `/enc:BLOB/stream/...`. None of those shapes are hex,
