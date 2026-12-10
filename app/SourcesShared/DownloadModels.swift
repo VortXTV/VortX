@@ -277,9 +277,14 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     var remoteURL: String
 
     /// The account that queued this download: an unfinished transfer does not outlive that account's
-    /// ownership of the device. Nil when no account was signed in, and for an index written before this
-    /// field (Codable-compatible).
+    /// ownership of the device. Nil when no account was signed in (then `queuedSignedOut` is set), and for
+    /// an index written before this field (Codable-compatible).
     var ownerAccountID: String? = nil
+
+    /// Set when the download was queued while no account was signed in. Every download queued since owners
+    /// are recorded names its account or carries this mark, so a record with neither was written before:
+    /// nobody knows who queued it, and an account boundary ends it while it is unfinished.
+    var queuedSignedOut: Bool? = nil
 
     /// On-disk filename (`<id>.<ext>`), relative to the Downloads directory. The full `URL` is rebuilt
     /// from the current container path so a relocated container can't strand the file. Unused for an HLS

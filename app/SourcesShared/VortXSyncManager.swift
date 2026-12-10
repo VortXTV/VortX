@@ -3535,13 +3535,20 @@ final class VortXSyncManager: ObservableObject {
         scheduleRestoreCredentialOwnerRetry(intent, fence: fence, startingAt: 2)
     }
 
+    /// The owner the saved session named at launch, for the downloads on this device: its account, or none.
+    /// Nil before the launch read it and when the saved session could not be read, which proves nothing.
+    private(set) var launchDownloadOwner: DownloadAccountBoundary.Owner?
+
     /// `restore()` runs inside this manager's initializer, and the download manager must not be created
-    /// from there. The saved owner read at launch is applied on the next main turn instead, and only
-    /// when this device holds a download at all.
+    /// from there. The owner is kept in the turn that reads it, and the download manager applies it before
+    /// it first starts, resumes or reconnects a transfer, so a transfer another owner left is never
+    /// started first. When nothing does that, the next main turn applies it, only when this device holds
+    /// a download at all.
     private func reconcileDownloadsAtLaunch(_ owner: DownloadAccountBoundary.Owner) {
+        launchDownloadOwner = owner
         Task { @MainActor in
             guard !DownloadStore.shared.records.isEmpty else { return }
-            DownloadManager.shared.applyAccountBoundary(owner)
+            DownloadManager.shared.settleLaunchBoundary()
         }
     }
 

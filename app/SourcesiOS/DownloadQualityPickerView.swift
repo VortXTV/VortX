@@ -312,8 +312,9 @@ final class DownloadPickCoordinator: ObservableObject {
                                                          requiresNativeOwner: nativeOrigin, replacingDownloadID: failedID)
             guard !nativeOrigin || owner.isCurrent else { return }
             // download() can refuse synchronously (an HLS source on a device that can't save HLS, or a storage
-            // shortfall): that record is born `.failed`. Discard it and try the next candidate.
-            if DownloadStore.shared.record(id: record.id)?.state == .failed {
+            // shortfall): that record is born `.failed`. Discard it and try the next candidate. A request whose
+            // account no longer owns the device gets a failed row that was never saved, and stops here.
+            if record.state == .failed || DownloadStore.shared.record(id: record.id)?.state == .failed {
                 guard owner.allows(head) else { return }
                 DownloadManager.shared.cancel(id: record.id)
                 continue

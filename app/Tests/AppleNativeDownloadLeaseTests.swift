@@ -106,7 +106,7 @@ enum AppleNativeDownloadLeaseTests {
             for marker in ["private func releaseNativeSource(", "private func nativeSourceDidClose(", "private func failNativeSource(",
                            "nonisolated static func nativeDownloadFailureDetail(", "private func startMacExternalTask(",
                            "private func parkMacDownload(", "private func finishMacExternalTask(",
-                           "private static func queueingAccountID(", "func applyAccountBoundary(", "private func forgetAddress("] {
+                           "func settleLaunchBoundary(", "func applyAccountBoundary(", "private func forgetAddress("] {
                 source += try function(manager, marker) + "\n"
             }
         }
@@ -192,10 +192,22 @@ enum EpisodePlaybackIdentity {
 }
 func prepareTorrentStream(_ stream: CoreStream) -> Task<Void, Never>? { nil }
 @MainActor final class CoreBridge { static let shared = CoreBridge(); var generation: Int? = 1 }
+enum CredentialScope: Equatable, Sendable { case signedOutDevice; case account(UUID) }
+final class CredentialScopeRegistry: @unchecked Sendable {
+    struct Capture: Equatable, Sendable { let scope: CredentialScope; let generation: UInt64 }
+    static let shared = CredentialScopeRegistry()
+    private let lock = NSLock(); private var scope = CredentialScope.signedOutDevice; private var generation: UInt64 = 0
+    func capture() -> Capture { lock.withLock { Capture(scope: scope, generation: generation) } }
+    func isCurrent(_ capture: Capture) -> Bool { lock.withLock { capture == Capture(scope: scope, generation: generation) } }
+    func bind(_ newScope: CredentialScope) { lock.withLock { scope = newScope; generation &+= 1 } }
+}
 @MainActor final class VortXSyncManager {
-    struct Account { let id: String }
-    static let shared = VortXSyncManager(); var isSignedIn = false; var account: Account?
-    func sign(in id: String?) { isSignedIn = id != nil; account = id.map(Account.init(id:)) }
+    static let shared = VortXSyncManager()
+    #if !BASELINE
+    var launchDownloadOwner: DownloadAccountBoundary.Owner?
+    #endif
+    /// An account taking the device, or a published sign-out: the credential owner changes with the session.
+    func sign(in id: UUID?) { CredentialScopeRegistry.shared.bind(id.map(CredentialScope.account) ?? .signedOutDevice) }
 }
 @MainActor enum StremioServer { static var nativeTransportSelected = true }
 struct PlaybackMutationTarget {
@@ -481,7 +493,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         MacDownloadLocations.shared.roots = [locationA: driveA, locationB: driveB]
         MacDownloadLocations.shared.selectedLocationID = locationA
         let external = await mac.download(stream: CoreStream(), meta: meta(), resolvedURL: mediaURL,
-                                          sourceName: nil, qualityText: nil)
+                                          sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
         let oldAttempt = mac.macExternalTasks[external.id]!
         let reservedFirst = await oldAttempt.transfer.reserveFile()
         check("external row freezes the chosen drive and bypasses the OS temp download task",
@@ -511,7 +523,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
               previousCompletion.macDownloadFilename == previousCompletion.localFilename)
 
         let removed = await mac.download(stream: CoreStream(), meta: meta(), resolvedURL: mediaURL,
-                                         sourceName: nil, qualityText: nil)
+                                         sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
         let pendingRemoval = mac.macExternalTasks[removed.id]!
         mac.cancel(id: removed.id)
         check("cancel retains attempt and slot until the writer acknowledges closure",
@@ -524,7 +536,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
 
         MacDownloadLocations.shared.roots[locationB] = nil
         let disconnected = await mac.download(stream: CoreStream(), meta: meta(), resolvedURL: mediaURL,
-                                              sourceName: nil, qualityText: nil)
+                                              sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
         check("disconnected location pauses without falling back to the Mac disk",
               mac.store.record(id: disconnected.id)?.state == .paused &&
               mac.macExternalTasks[disconnected.id] == nil && mac.taskForRecord[disconnected.id] == nil)
@@ -552,7 +564,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("retired native-origin retry cannot start a cloud/direct replacement", staleReplacement.state == .failed && manager.taskForRecord[staleReplacement.id] == nil)
 
         let nativeLease = makeLease(); let native = await admit(nativeLease)
-        let http = await manager.download(stream: direct, meta: meta(), resolvedURL: URL(string: "https://invalid.example/file.mp4")!, sourceName: nil, qualityText: nil)
+        let http = await manager.download(stream: direct, meta: meta(), resolvedURL: URL(string: "https://invalid.example/file.mp4")!, sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
         let httpTask = manager.taskForRecord[http.id]!
         check("ordinary direct download retains required headers", http.headers?["Authorization"] == "ordinary-direct-header" && httpTask.request?.value(forHTTPHeaderField: "Authorization") == "ordinary-direct-header")
         // Explicitly use an equal ID in another session, matching the genuine per-session numbering.
@@ -570,8 +582,11 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
 
         // Account boundary: a download belongs to the account that queued it.
         func queue(_ boundary: DownloadManager, _ name: String) async -> DownloadRecord {
-            await boundary.download(stream: direct, meta: meta(), resolvedURL: URL(string: "https://invalid.example/\(name).mp4")!, sourceName: nil, qualityText: nil)
+            await boundary.download(stream: direct, meta: meta(), resolvedURL: URL(string: "https://invalid.example/\(name).mp4")!, sourceName: nil, qualityText: nil,
+                                    nativeOwner: NativeDownloadOwner())
         }
+        func accountID(_ account: UUID) -> String { account.uuidString.lowercased() }
+        let accountA = UUID(), accountB = UUID()
         func asked(_ boundary: DownloadManager) -> Int { boundary.foregroundSession.requests.count + boundary.backgroundSession.requests.count }
         func finish(_ boundary: DownloadManager, _ record: DownloadRecord) throws {
             boundary.taskForRecord[record.id]?.cancel(); boundary.taskForRecord[record.id] = nil
@@ -581,13 +596,13 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         var boundary = reset()
         let guest = await queue(boundary, "guest")
         check("a signed-out device queues a download with no owner", guest.ownerAccountID == nil)
-        VortXSyncManager.shared.sign(in: "account-a")
+        VortXSyncManager.shared.sign(in: accountA)
         boundary = reset(); boundary.maxConcurrentDownloads = 1
         let running = await queue(boundary, "running"), waiting = await queue(boundary, "waiting"), last = await queue(boundary, "last")
         let kept = await queue(boundary, "kept"); try finish(boundary, kept)
         let nativeKept = await queue(boundary, "native-kept"); try finish(boundary, nativeKept)
         boundary.store.update(id: nativeKept.id) { $0.headers = nil; $0.remoteURL = DownloadManager.nativeSourceMarker }
-        check("a signed-in account's download records that account", [running, waiting, last, kept].allSatisfy { $0.ownerAccountID == "account-a" })
+        check("a signed-in account's download records that account", [running, waiting, last, kept].allSatisfy { $0.ownerAccountID == accountID(accountA) })
         let runningTask = boundary.taskForRecord[running.id]
         check("one transfer runs and the rest wait", runningTask?.started == true && boundary.taskForRecord[waiting.id] == nil && boundary.taskForRecord[last.id] == nil)
         let askedBefore = asked(boundary)
@@ -606,19 +621,19 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         let previous = await queue(boundary, "previous"), previousWaiting = await queue(boundary, "previous-waiting")
         VortXSyncManager.shared.sign(in: nil)
         let unowned = await queue(boundary, "unowned")
-        VortXSyncManager.shared.sign(in: "account-b")
+        VortXSyncManager.shared.sign(in: accountB)
         let own = await queue(boundary, "own")
         let previousTask = boundary.taskForRecord[previous.id]
-        boundary.applyAccountBoundary(.account("account-b"))
+        boundary.applyAccountBoundary(.account(accountID(accountB)))
         check("another account taking the device removes the previous account's unfinished transfers",
               boundary.store.record(id: previous.id) == nil && boundary.store.record(id: previousWaiting.id) == nil && previousTask?.cancelled == true)
         check("the adopting account keeps its own transfer with its address and headers",
               boundary.store.record(id: own.id)?.remoteURL == "https://invalid.example/own.mp4" && boundary.store.record(id: own.id)?.headers?["Authorization"] == "ordinary-direct-header")
-        check("a transfer queued with no owner becomes the adopting account's",
-              boundary.store.record(id: unowned.id)?.ownerAccountID == "account-b" && boundary.store.record(id: unowned.id)?.remoteURL == "https://invalid.example/unowned.mp4")
+        check("a transfer the signed-out device queued becomes the adopting account's",
+              boundary.store.record(id: unowned.id)?.ownerAccountID == accountID(accountB) && boundary.store.record(id: unowned.id)?.remoteURL == "https://invalid.example/unowned.mp4")
         check("no request carries a removed transfer's address after the boundary",
               !(boundary.foregroundSession.requests + boundary.backgroundSession.requests).dropFirst(1).contains { $0.url?.lastPathComponent.hasPrefix("previous") == true })
-        boundary.applyAccountBoundary(.account("account-b"))
+        boundary.applyAccountBoundary(.account(accountID(accountB)))
         check("the same account arriving again changes nothing", boundary.store.records.map(\.id) == [unowned.id, own.id] || Set(boundary.store.records.map(\.id)) == [unowned.id, own.id])
 
         boundary = reset(); boundary.maxConcurrentDownloads = 0
@@ -630,6 +645,119 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("a launch with no saved account removes an account's unfinished transfer and keeps a guest's",
               boundary.store.record(id: orphaned.id) == nil && boundary.store.record(id: guestQueued.id)?.ownerAccountID == nil && boundary.store.record(id: guestQueued.id)?.remoteURL == "https://invalid.example/guest-queued.mp4")
         check("a transfer the system still runs outside this process is handed to the reconnection pass", boundary.reconnections == 1)
+
+        // A request belongs to the account owner that made it. Everything its caller resolved was resolved for
+        // that owner, so once another owner takes the device nothing more is resolved, queued or requested.
+        VortXSyncManager.shared.sign(in: accountA)
+        let requested = reset()
+        let requester = NativeDownloadOwner()
+        check("a request is open while the account that made it owns the device", requester.allows(direct))
+        VortXSyncManager.shared.sign(in: accountB)
+        check("a request made before another account took the device allows nothing more",
+              !requester.allows(direct) && !requester.allows(CoreStream()))
+        let resolvedBeforeRequest = DebridCoordinator.shared.lastOperationID
+        await MovieCaller().downloadStream(direct, url: URL(string: "https://invalid.example/movie-request.mp4")!, owner: requester)
+        check("the movie caller resolves nothing for a request whose account left",
+              DebridCoordinator.shared.lastOperationID == resolvedBeforeRequest && requested.store.records.isEmpty)
+        let leftRequest = await requested.download(stream: direct, meta: meta(), resolvedURL: URL(string: "https://invalid.example/refused.mp4")!,
+                                                   sourceName: nil, qualityText: nil, nativeOwner: requester)
+        check("an address resolved for one account is never queued after another account took the device",
+              requested.store.records.isEmpty && asked(requested) == 0 && requested.taskForRecord.isEmpty)
+        check("the refused request gets back a failed row that holds no address",
+              leftRequest.state == .failed && leftRequest.remoteURL.isEmpty && leftRequest.headers == nil)
+        let leftLease = makeLease()
+        let leftNative = await requested.download(stream: nativeStream, meta: meta(), resolvedURL: mediaURL, sourceName: nil, qualityText: nil,
+                                                  nativeUsenetLease: leftLease, nativeOwner: requester)
+        check("a refused native request closes the operation it resolved and queues nothing",
+              leftLease.isClosed && requested.store.record(id: leftNative.id) == nil && requested.store.records.isEmpty)
+        let current = await queue(requested, "current-request")
+        check("a request made by the account that owns the device is queued for that account",
+              current.ownerAccountID == accountID(accountB) && requested.store.record(id: current.id) != nil)
+
+        // Launch: the saved session decides before this process starts, resumes or reconnects anything.
+        VortXSyncManager.shared.sign(in: accountA)
+        var launch = reset(); launch.maxConcurrentDownloads = 0
+        let departed = await queue(launch, "launch-departed")
+        VortXSyncManager.shared.sign(in: accountB)
+        let staying = await queue(launch, "launch-staying")
+        let savedIndex = launch.store.records
+        // The next launch reads B's saved session while the session manager initializes.
+        VortXSyncManager.shared.launchDownloadOwner = .account(accountID(accountB))
+        launch = reset(); launch.store.records = savedIndex
+        launch.resume(id: staying.id)
+        check("the first start after a launch applies the saved session's owner before anything starts",
+              launch.store.record(id: departed.id) == nil && launch.taskForRecord[staying.id]?.started == true)
+        check("no request after a launch carries an address another account resolved",
+              !(launch.foregroundSession.requests + launch.backgroundSession.requests).contains { $0.url?.lastPathComponent == "launch-departed.mp4" })
+        // A saved session for A, then B adopting the device before anything starts: B's own transfer stays.
+        launch = reset(); launch.maxConcurrentDownloads = 0
+        let adoptedOwn = await queue(launch, "adopted-own")
+        let adoptedIndex = launch.store.records
+        VortXSyncManager.shared.launchDownloadOwner = .account(accountID(accountA))
+        launch = reset(); launch.store.records = adoptedIndex
+        launch.applyAccountBoundary(.account(accountID(accountB)))
+        launch.resume(id: adoptedOwn.id)
+        check("a boundary applied before the first start replaces what the saved session said at launch",
+              launch.store.record(id: adoptedOwn.id)?.ownerAccountID == accountID(accountB)
+                && launch.taskForRecord[adoptedOwn.id]?.started == true)
+        VortXSyncManager.shared.sign(in: nil)
+        launch = reset()
+        launch.applyAccountBoundary(.signedOut)
+        let afterSignOut = await queue(launch, "after-sign-out")
+        check("a download queued after a sign-out stays the signed-out device's and starts",
+              launch.store.record(id: afterSignOut.id)?.ownerAccountID == nil && launch.taskForRecord[afterSignOut.id]?.started == true)
+        VortXSyncManager.shared.launchDownloadOwner = nil
+
+        // Who queued a record: an account, the signed-out device (marked when it is queued), or nobody knows,
+        // for a record written before owners were recorded.
+        func encoded(_ record: DownloadRecord) throws -> [String: Any] {
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as? [String: Any] ?? [:]
+        }
+        func legacy(_ record: DownloadRecord) throws -> DownloadRecord {
+            var fields = try encoded(record)
+            fields["ownerAccountID"] = nil; fields["queuedSignedOut"] = nil
+            return try JSONDecoder().decode(DownloadRecord.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        VortXSyncManager.shared.sign(in: nil)
+        let marks = reset(); marks.maxConcurrentDownloads = 0
+        let deviceQueued = await queue(marks, "device-queued")
+        let deviceFields = try encoded(deviceQueued)
+        check("a download queued while signed out is marked as the signed-out device's when it is queued",
+              deviceQueued.ownerAccountID == nil && deviceFields["queuedSignedOut"] as? Bool == true)
+        VortXSyncManager.shared.sign(in: accountA)
+        let accountQueued = await queue(marks, "account-queued")
+        let accountFields = try encoded(accountQueued)
+        check("a download queued under an account names that account and carries no signed-out mark",
+              accountQueued.ownerAccountID == accountID(accountA) && accountFields["queuedSignedOut"] == nil)
+        let unknownQueued = await queue(marks, "unknown-unfinished")
+        let unknownUnfinished = try legacy(unknownQueued)
+        let unknownSource = await queue(marks, "unknown-finished"); try finish(marks, unknownSource)
+        let unknownFinished = try legacy(marks.store.record(id: unknownSource.id)!)
+        for record in [unknownUnfinished, unknownFinished] { marks.store.upsert(record) }
+        let unknownFields = [try encoded(unknownUnfinished), try encoded(unknownFinished)]
+        check("a record written before owners were recorded names neither an account nor the signed-out device",
+              unknownUnfinished.ownerAccountID == nil && unknownFinished.ownerAccountID == nil
+                && unknownFields.allSatisfy { $0["queuedSignedOut"] == nil })
+        marks.applyAccountBoundary(.account(accountID(accountA)))
+        check("an account never takes an unfinished transfer whose owner is unknown",
+              marks.store.record(id: unknownUnfinished.id) == nil)
+        let unknownAfter = marks.store.record(id: unknownFinished.id)
+        check("a finished download whose owner is unknown stays with its file and only forgets its address and headers",
+              unknownAfter?.state == .completed && FileManager.default.fileExists(atPath: marks.store.fileURL(for: unknownFinished).path)
+                && unknownAfter?.remoteURL == "" && unknownAfter?.headers == nil)
+        let claimed = marks.store.record(id: deviceQueued.id)
+        let claimedFields = try claimed.map(encoded)
+        check("an account still takes the transfer the signed-out device queued, and the mark goes with the claim",
+              claimed?.ownerAccountID == accountID(accountA) && claimed?.remoteURL == "https://invalid.example/device-queued.mp4"
+                && claimedFields != nil && claimedFields?["queuedSignedOut"] == nil)
+        let unknownLater = await queue(marks, "unknown-again")
+        let unknownAgain = try legacy(unknownLater); marks.store.upsert(unknownAgain)
+        VortXSyncManager.shared.sign(in: nil)
+        let deviceKept = await queue(marks, "device-kept")
+        marks.applyAccountBoundary(.noAccount)
+        check("a launch with no saved account ends an unfinished transfer whose owner is unknown and keeps the device's own",
+              marks.store.record(id: unknownAgain.id) == nil
+                && marks.store.record(id: deviceKept.id)?.remoteURL == "https://invalid.example/device-kept.mp4")
         print("Native download fixture: \(failures) failures")
         exit(failures == 0 ? 0 : 1)
         #endif

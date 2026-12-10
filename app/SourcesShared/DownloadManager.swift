@@ -93,17 +93,32 @@ enum DownloadSourceClassifier {
 }
 
 /// Resolution/fallback intent belongs to the caller that requested the download, including retries
-/// after its view disappeared. It must not acquire a successor profile's native NNTP authority.
+/// after its view disappeared. It must not acquire a successor profile's native NNTP authority, and what
+/// it resolves belongs to the account owner of the device when it was requested: once another owner takes
+/// the device (a sign-out, or another account), the request resolves and queues nothing more.
 @MainActor
 struct NativeDownloadOwner {
     private let target = PlaybackMutationTarget.capture(core: CoreBridge.shared)
+    /// The owner of the device when the download was requested: an account, or the signed-out device.
+    let deviceOwner = CredentialScopeRegistry.shared.capture()
 
     var isCurrent: Bool {
         return !Task.isCancelled && target.stillOwnsCurrentContext(core: CoreBridge.shared)
     }
 
+    /// True while the account owner that made the request still owns the device.
+    var ownsDevice: Bool {
+        CredentialScopeRegistry.shared.isCurrent(deviceOwner)
+    }
+
+    /// The account the request was made under, nil on a signed-out device.
+    var accountID: String? {
+        guard case .account(let id) = deviceOwner.scope else { return nil }
+        return id.uuidString.lowercased()
+    }
+
     func allows(_ stream: CoreStream) -> Bool {
-        !stream.isUsenet || isCurrent
+        ownsDevice && (!stream.isUsenet || isCurrent)
     }
 }
 
@@ -186,8 +201,12 @@ final class DownloadManager: NSObject, ObservableObject {
         let owner: NativeDownloadOwner
     }
     private var nativeSources: [UUID: NativeSource] = [:]
+    /// Whether the owner the saved session named at launch is applied, or replaced by a later boundary.
+    /// Nothing in this process starts, resumes or reconnects a transfer before it is.
+    private var launchBoundarySettled = false
     static let nativeSourceMarker = "vortx-native-usenet:reselect-required"
     private static let nativeSourceExpired = "This native download source is no longer available. Select the source again to download."
+    private static let requestOwnerLeft = "The account that asked for this download is no longer signed in here."
 
     /// A session-namespaced task key. The foreground (torrent) and background (debrid) byte sessions both start
     /// taskIdentifiers at 1, so a bare-Int `recordForTask` / `destinations` collided: a CONCURRENT torrent +
@@ -345,17 +364,30 @@ final class DownloadManager: NSObject, ObservableObject {
     func download(stream: CoreStream, meta: PlaybackMeta, resolvedURL: URL,
                   sourceName: String?, qualityText: String?,
                   nativeUsenetLease: UsenetNodeClient.OperationLease? = nil,
-                  nativeOwner: NativeDownloadOwner? = nil,
+                  nativeOwner: NativeDownloadOwner,
                   requiresNativeOwner: Bool = false,
                   replacingDownloadID: UUID? = nil) async -> DownloadRecord {
         let seasonBoundaryOwner = meta.usesSeriesLifecycle ? PlaybackMutationTarget.capture(core: CoreBridge.shared) : nil
-        var nativeAdmissionFailed = requiresNativeOwner && nativeOwner?.isCurrent != true
+        var nativeAdmissionFailed = requiresNativeOwner && !nativeOwner.isCurrent
         if let nativeUsenetLease {
             do { try await nativeUsenetLease.validateOwner() }
             catch { nativeAdmissionFailed = true }
             // Recheck the original caller synchronously after the async lease validation hop.
-            if nativeOwner?.isCurrent != true { nativeUsenetLease.close(); nativeAdmissionFailed = true }
+            if !nativeOwner.isCurrent { nativeUsenetLease.close(); nativeAdmissionFailed = true }
         }
+        // The caller resolved this address for the account owner that requested it. If another owner took
+        // the device since, nothing is queued or resumed for it: no row, no address, no request.
+        guard nativeOwner.ownsDevice else {
+            if let nativeUsenetLease, !nativeSources.values.contains(where: { $0.lease === nativeUsenetLease }) {
+                nativeUsenetLease.close()
+            }
+            return DownloadRecord(
+                contentId: meta.libraryId, videoId: meta.videoId, type: meta.type, name: meta.name,
+                poster: meta.poster, season: meta.season, episode: meta.episode, sourceName: sourceName,
+                qualityText: qualityText, isTorrent: stream.isTorrent, headers: nil, remoteURL: "",
+                localFilename: "", state: .failed, errorText: Self.requestOwnerLeft)
+        }
+        settleLaunchBoundary()
         if let existing = store.records.first(where: { $0.videoId == meta.videoId && $0.state != .failed }) {
             // A repeated tap resolves a fresh operation. Never close the already accepted operation if
             // a caller happens to hand the same reference back, and never replace its owner with this tap.
@@ -393,8 +425,8 @@ final class DownloadManager: NSObject, ObservableObject {
             state: nativeAdmissionFailed ? .failed : .queued,
             errorText: nativeAdmissionFailed ? Self.nativeSourceExpired : nil,
             macDownloadLocationID: location)
-        record.ownerAccountID = Self.queueingAccountID()
-        if let nativeUsenetLease, let nativeOwner, !nativeAdmissionFailed {
+        if let account = nativeOwner.accountID { record.ownerAccountID = account } else { record.queuedSignedOut = true }
+        if let nativeUsenetLease, !nativeAdmissionFailed {
             nativeSources[id] = NativeSource(url: resolvedURL, lease: nativeUsenetLease, owner: nativeOwner)
             nativeUsenetLease.onClose { [weak self] in
                 Task { @MainActor [weak self] in self?.nativeSourceDidClose(id: id) }
@@ -418,19 +450,27 @@ final class DownloadManager: NSObject, ObservableObject {
         return DownloadSchedulerCoordinator.postMutationValue(record) { self.store.record(id: record.id) }
     }
 
-    /// The account a new download is queued for: the signed-in account, or none on a signed-out device.
-    private static func queueingAccountID() -> String? {
-        let session = VortXSyncManager.shared
-        return session.isSignedIn ? session.account?.id : nil
+    /// The launch boundary. The session manager reads the saved session while it initializes, where this
+    /// manager must not be created, and keeps the owner it read. That owner is applied here once: before this
+    /// process first starts, resumes or reconnects a transfer, or on the next main turn after launch when
+    /// nothing did. A boundary applied since the launch replaced it, and an unreadable saved session named
+    /// no owner, so neither applies anything here.
+    func settleLaunchBoundary() {
+        guard !launchBoundarySettled else { return }
+        launchBoundarySettled = true
+        guard let owner = VortXSyncManager.shared.launchDownloadOwner else { return }
+        applyAccountBoundary(owner)
     }
 
     /// An account boundary, applied by the session manager where the owner of this device changes or is
     /// read back at launch. Unfinished transfers another owner queued go through the same removal as the
     /// remove control; finished downloads stay and only forget their address and headers.
     func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {
+        // The owner this boundary names replaces whatever the saved session named at launch.
+        launchBoundarySettled = true
         let plan = DownloadAccountBoundary.plan(for: owner, items: store.records.map { record in
             DownloadAccountBoundary.Item(
-                id: record.id, ownerAccountID: record.ownerAccountID,
+                id: record.id, ownerAccountID: record.ownerAccountID, queuedSignedOut: record.queuedSignedOut == true,
                 isFinished: record.state == .completed,
                 holdsAddress: record.headers != nil
                     || !(record.remoteURL.isEmpty || record.remoteURL == Self.nativeSourceMarker))
@@ -453,7 +493,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         for id in plan.forgetAddress { forgetAddress(id: id) }
         if case .account(let account) = owner {
-            for id in plan.claim { store.update(id: id) { $0.ownerAccountID = account } }
+            for id in plan.claim { store.update(id: id) { $0.ownerAccountID = account; $0.queuedSignedOut = nil } }
         }
         if leavesSystemTask { reconnectInFlightDownloads(for: nil, hasInFlightRecords: true) }
     }
@@ -634,6 +674,7 @@ final class DownloadManager: NSObject, ObservableObject {
     /// The sole media-task starter. One ordered pass starts every item admitted by the aggregate weighted cap.
     /// Rejected and deferred records do not stop later queued work from using an available slot.
     private func fillAvailableSlots() {
+        settleLaunchBoundary()
         guard schedulerCoordinator.beginDrain() else { return }
         defer {
             if schedulerCoordinator.finishDrain() {
@@ -1141,6 +1182,7 @@ final class DownloadManager: NSObject, ObservableObject {
         hasInFlightRecords: Bool? = nil,
         barrier: HLSBackgroundEventBarrier? = nil
     ) {
+        settleLaunchBoundary()
         #if os(iOS)
         let hlsIdentifier = Self.hlsSessionIdentifier
         #else

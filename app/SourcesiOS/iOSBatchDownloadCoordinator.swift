@@ -409,8 +409,9 @@ final class BatchDownloadCoordinator: ObservableObject {
                                                      qualityText: StreamRanking.signature(best),
                                                      nativeUsenetLease: selected.ref?.nativeUsenetLease, nativeOwner: job.downloadOwner)
         // download() can refuse synchronously (an HLS source on a device that can't save HLS, a storage
-        // shortfall): that episode was NOT queued, so report it as skipped, not as a success.
-        if DownloadStore.shared.record(id: record.id)?.state == .failed { return .noSource }
+        // shortfall, or a request whose account no longer owns the device): that episode was NOT queued, so
+        // report it as skipped, not as a success.
+        if record.state == .failed || DownloadStore.shared.record(id: record.id)?.state == .failed { return .noSource }
         // #119 remainder: arm ONE auto-swap to the next-best DISTINCT source if this download later fails its
         // byte transfer. Same ranking the batch just used (rankedCandidates mirrors best()); a nil alternate
         // (nothing else playable) arms no plan, so that episode simply fails honestly as before.

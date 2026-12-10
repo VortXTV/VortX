@@ -103,6 +103,18 @@ check(ordered(restore, [
   'completeRestoredSession(intent, capture: boundCapture, fence: fence)',
 ]), 'a launch reconciles the memory against the saved account before that account is bound or published');
 check(count(restore, 'DevicePlaybackMemory.') === 3, 'the launch reconciles on exactly its three saved-session outcomes');
+// The downloads on this device are reconciled against the same saved-session outcome as the memory, and
+// their owner is recorded in the same turn: nothing about the launch waits for a later main turn, in which
+// a transfer could already start or be reconnected under the owner the device had before.
+for (const [from, to] of [['case .missing:', 'case let .value(value):'], ['!p.token.isEmpty else {', '\n        }']]) {
+  check(ordered(slice(restore, from, to), ['DevicePlaybackMemory.reconcile(savedAccountID: nil)', 'reconcileDownloadsAtLaunch(.noAccount)', 'return']),
+    `the launch settles the memory and the downloads against no owner together (${from.trim()})`);
+}
+check(ordered(restore, ['DevicePlaybackMemory.reconcile(savedAccountID: p.account.id)', 'reconcileDownloadsAtLaunch(.account(p.account.id))', 'bindCredentialOwner(scope)']),
+  'the launch settles the memory and the downloads against the saved account together, before that account is bound');
+const launchDownloads = slice(sync, '    private func reconcileDownloadsAtLaunch(_ owner: DownloadAccountBoundary.Owner) {', '\n    }\n');
+check(ordered(launchDownloads, ['launchDownloadOwner = owner', 'Task { @MainActor in']),
+  'the downloads\' launch owner is recorded in the turn that reconciles the memory, not on a later one');
 check(ordered(slice(sync, '    private init() {\n        restore()', '\n    }\n'), ['restore()'])
   && count(sync, ' restore()\n') === 1, 'the launch reconcile runs once, from the initializer');
 
