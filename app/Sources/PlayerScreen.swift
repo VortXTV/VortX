@@ -496,9 +496,18 @@ private struct PlayerControlSurfaceModifier<S: InsettableShape>: ViewModifier {
             } else {
                 if #available(iOS 26.0, macOS 26.0, *) {
                     // Clear Liquid Glass tinted with the profile accent, so the edges and refraction carry it.
+                    // macOS keeps the same glass without the interactive variant: its pointer tracking ran a
+                    // per-frame interaction update on the main thread for every visible control during
+                    // playback. The pressed state still reads through `active` and the button style.
+                    #if os(macOS)
+                    shape.fill(.clear)
+                        .glassEffect(.clear.tint(Theme.Palette.playerGlassAccent.opacity(active ? 0.45 : 0.30)), in: shape)
+                        .environment(\.colorScheme, .dark)
+                    #else
                     shape.fill(.clear)
                         .glassEffect(.clear.tint(Theme.Palette.playerGlassAccent.opacity(active ? 0.45 : 0.30)).interactive(), in: shape)
                         .environment(\.colorScheme, .dark)
+                    #endif
                 } else {
                     shape.fill(.ultraThinMaterial)
                         .environment(\.colorScheme, .dark)

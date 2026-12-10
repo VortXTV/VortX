@@ -359,11 +359,17 @@ enum VortXGlass {
             // in place. VortX's tint + highlight + shadow still layer on top, so identity is preserved.
             // For the prominent path `glassTint` colors the glass itself so ember reads through the gloss.
             if let glassTint {
+                // macOS draws the same tinted glass without the interactive variant: pointer tracking ran a
+                // per-frame interaction update on the main thread for every visible control.
+                #if os(macOS)
+                shape.fill(.clear).glassEffect(.regular.tint(glassTint), in: shape)
+                #else
                 if interactive {
                     shape.fill(.clear).glassEffect(.regular.tint(glassTint).interactive(), in: shape)
                 } else {
                     shape.fill(.clear).glassEffect(.regular.tint(glassTint), in: shape)
                 }
+                #endif
             } else {
                 shape.fill(.clear).glassEffect(.regular, in: shape)
             }
