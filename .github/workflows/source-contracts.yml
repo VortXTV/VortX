@@ -43,6 +43,8 @@ on:
       - "scripts/test-player-tick-state.sh"
       - "scripts/test-playback-progress-hold.sh"
       - "scripts/test-main-thread-hang-watchdog.sh"
+      - "scripts/test-featured-hero-playback-quiet.sh"
+      - "scripts/test-mac-shell-quiet.sh"
       - "scripts/test-issue240-playback-failures.sh"
       - "scripts/test-source-continuity-and-seek-intent.sh"
       - "scripts/test-hls-seek-producer-gate.sh"
@@ -168,6 +170,8 @@ on:
       - "scripts/test-player-tick-state.sh"
       - "scripts/test-playback-progress-hold.sh"
       - "scripts/test-main-thread-hang-watchdog.sh"
+      - "scripts/test-featured-hero-playback-quiet.sh"
+      - "scripts/test-mac-shell-quiet.sh"
       - "scripts/test-issue240-playback-failures.sh"
       - "scripts/test-source-continuity-and-seek-intent.sh"
       - "scripts/test-hls-seek-producer-gate.sh"
@@ -496,6 +500,10 @@ jobs:
       - run: bash scripts/test-playback-progress-hold.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-main-thread-hang-watchdog.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: /bin/zsh scripts/test-featured-hero-playback-quiet.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: /bin/zsh scripts/test-mac-shell-quiet.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: swift app/Tests/MacSettingsShellContractTests.swift
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
