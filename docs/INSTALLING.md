@@ -7,11 +7,11 @@ Download only from the [official VortX releases](https://github.com/VortXTV/Vort
 | Device | Download | Requirements |
 | --- | --- | --- |
 | iPhone / iPad | `VortX-iOS-<tag>-ci.ipa` | iOS / iPadOS 16+, compatible sideload signing |
-| Apple TV | `VortX-tvOS-<tag>-ci.ipa` | tvOS 18+, compatible sideload signing |
-| Apple TV Lite | `VortX-tvOS-lite-<tag>-ci.ipa` | tvOS 18+, direct/resolved sources only, no Top Shelf |
+| Apple TV, VortX | `VortX-tvOS-<tag>-ci.ipa` | tvOS 18+, compatible sideload signing |
+| Apple TV, VortX Lite | `VortX-tvOS-lite-<tag>-ci.ipa` | tvOS 18+, direct links and debrid sources only, no Top Shelf |
 | Mac | `VortX-macOS-<tag>-ci.dmg` | Apple silicon, macOS 14+ |
-| Android | `VortX-<version>-full-mpv-universal.apk` | Android 8.0+, MPV variant |
-| Android Media3 | `VortX-<version>-play-media3-universal.apk` | Android 8.0+, Media3-only variant |
+| Android, mpv build | the APK ending in `-mpv-universal.apk` | Android 8.0+, mpv and Media3 players |
+| Android, Media3 build | the APK ending in `-play-media3-universal.apk` | Android 8.0+, Media3 player only |
 
 Names describe the current package layout; older releases can use different names. Both Android APKs include phone/tablet and Android TV interfaces. An `.aab` is for a distribution workflow, not direct installation. See [Release artifacts](RELEASE-ARTIFACTS.md).
 
@@ -23,7 +23,7 @@ The release IPAs are unsigned and require compatible sideloading/signing. Choose
 2. Sign and install it using your chosen compatible tool. Follow that tool's device-pairing and trust instructions.
 3. Open VortX and sign into your VortX account, or use the available local setup.
 
-Full TV includes embedded native streaming transport and Top Shelf. Lite enforces Direct Links Only and has neither. They use different app identities; moving between them is not an in-place upgrade.
+VortX on Apple TV includes the built-in streaming server and Top Shelf. VortX Lite always uses Direct Links Only and has neither. They are separate apps, so installing one does not update or replace the other.
 
 Re-signing can change access to Keychain/app-group data and extensions. Keep the same app variant and signing identity for updates where possible. No signing method guarantees that every credential or device-local setting will survive an identity change. Export a backup first if the current app can open, and do not uninstall simply to update.
 
@@ -43,11 +43,11 @@ Replace the app in Applications when updating. A changed ad-hoc signature can ca
 
 ## Android phone, tablet and TV
 
-1. Download the APK variant you intend to use. Full MPV includes the native MPV player; Media3 omits it.
+1. Download the build you want. The mpv build includes the mpv player as well as Media3; the Media3 build uses only Android's Media3 player.
 2. Open the APK and allow installation from that browser/file manager if Android asks.
-3. Open VortX. Both APK variants contain the phone and TV interfaces.
+3. Open VortX. Both builds contain the phone and TV interfaces.
 
-To update, install the newer APK over the existing app, keeping the same variant and release signer. If Android rejects the update, record the exact message rather than uninstalling and losing local data. `dl.vortx.tv` is a convenience route, not a guarantee that it points to a particular beta.
+To update, install the newer APK of the same build over the existing app. If Android rejects the update, record the exact message rather than uninstalling and losing local data. `dl.vortx.tv` is a shortcut and can point to an older release, so check the version on the release page before you install.
 
 ## After installation
 
