@@ -7203,7 +7203,7 @@ final class VortXSyncManager: ObservableObject {
         if pendingSyncCapture != capture {
             pendingSync?.cancel()
             pendingSync = nil
-            nativePushQueue = .init()
+            nativePushQueue = nativePushQueue.resetKeepingPlaybackHolds()
         }
         nativePushQueue.request(progressOnly: progressOnly)
         nativeDurablePushPending = true
@@ -7233,10 +7233,13 @@ final class VortXSyncManager: ObservableObject {
             }
             var failureBackoff: TimeInterval?
             while self.isSignedIn, self.isCurrent(capture), !Task.isCancelled {
+                // A playing player holds progress-only work; its pause or close starts a new worker.
+                if self.nativePushQueue.waitsForPlayback(at: Date()) { return }
                 guard let delay = self.nativePushQueue.nextUploadDelay(now: Date(), failureBackoff: failureBackoff) else { return }
                 self.pendingSyncAwaitsProgressWindow = !self.nativePushQueue.hasUrgentPush
                 do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
                 guard self.isCurrent(capture), self.pendingSyncID == workerID else { return }
+                if self.nativePushQueue.waitsForPlayback(at: Date()) { return }
                 // Newer progress moves a quiet window later; wait out the remainder first.
                 if failureBackoff == nil, let remaining = self.nativePushQueue.nextUploadDelay(now: Date(), failureBackoff: nil),
                    remaining > 0.05, !self.nativePushQueue.hasUrgentPush { continue }
@@ -7256,6 +7259,26 @@ final class VortXSyncManager: ObservableObject {
                 if !self.realtimeActive { return }
             }
         }
+    }
+
+    /// A playing player holds progress-only uploads: each one pulls, merges and re-encrypts the whole
+    /// account on the main actor, which hitched playback every `progressMaxWait`. Real edits still upload.
+    func holdPlaybackProgressUploads(owner: UUID) {
+        nativePushQueue.holdForPlayback(owner: owner)
+    }
+
+    /// Pause or close: the progress held through playback uploads after a short settle.
+    func releasePlaybackProgressUploads(owner: UUID) {
+        guard nativePushQueue.releasePlayback(owner: owner) else { return }
+        // A worker still sleeping on the old progress window would wait it out; the flush replaces it.
+        // An executing upload is never cancelled (it clears this flag before uploading).
+        if pendingSync != nil, pendingSyncAwaitsProgressWindow {
+            pendingSync?.cancel()
+            pendingSync = nil
+            pendingSyncID = nil
+            pendingSyncAwaitsProgressWindow = false
+        }
+        requestSyncSoon(progressOnly: true)
     }
 
     /// Run a SYNCHRONOUS block of UserDefaults writes that should NOT arm an auto-push: applying a remote

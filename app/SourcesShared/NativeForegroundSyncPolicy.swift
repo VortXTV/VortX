@@ -37,6 +37,10 @@ enum NativeForegroundSyncPolicy {
     /// the whole account document (megabytes, seconds of CPU). Progress-only work therefore waits until
     /// playback goes quiet (pause/exit) or `progressMaxWait` passes: other devices may see a position up
     /// to five minutes old while this one is still playing. Any other edit keeps the immediate cadence.
+    ///
+    /// A playing player holds progress-only work entirely (`holdForPlayback`): that upload runs on the main
+    /// actor and hitched the picture every five minutes. Pause or close releases the hold and flushes the
+    /// held progress after `playbackReleaseSettle`. A real edit never waits for playback.
     struct PushQueue: Equatable {
         static let urgentDelay: TimeInterval = 2.5
         static let maxFailureBackoff: TimeInterval = 30
@@ -54,8 +58,48 @@ enum NativeForegroundSyncPolicy {
         /// First and latest progress reports not yet covered by an accepted upload.
         private var progressSince: Date?
         private var progressLatest: Date?
+        /// Same cadence as a real edit: a quick pause and resume re-engages the hold before it uploads.
+        static let playbackReleaseSettle: TimeInterval = urgentDelay
+        /// A player that never released (a missed disappear) cannot strand progress for a whole session.
+        static let maxPlaybackHold: TimeInterval = 4 * 60 * 60
+        /// Players currently playing. Device state, not account state: kept across `resetKeepingPlaybackHolds`.
+        private var playbackHolds: Set<UUID> = []
+        private var playbackHoldSince: Date?
+        /// Progress pending by this time (held through playback, or the player's own pause flush landing
+        /// inside the settle window) uploads at it. Later progress uses the ordinary quiet window.
+        private var playbackFlushDue: Date?
 
         var hasUrgentPush: Bool { urgentGeneration != nil }
+
+        mutating func holdForPlayback(owner: UUID, at now: Date = Date()) {
+            if playbackHolds.isEmpty { playbackHoldSince = now }
+            playbackHolds.insert(owner)
+            playbackFlushDue = nil
+        }
+
+        /// Pause or close. True when this ended the last hold with work pending, so a worker must start.
+        @discardableResult
+        mutating func releasePlayback(owner: UUID, at now: Date = Date()) -> Bool {
+            guard playbackHolds.remove(owner) != nil, playbackHolds.isEmpty else { return false }
+            playbackHoldSince = nil
+            playbackFlushDue = now.addingTimeInterval(Self.playbackReleaseSettle)
+            return hasPendingPush
+        }
+
+        /// Progress-only work waits while a player is playing. The upload worker exits instead of sleeping
+        /// and the release starts a new one.
+        func waitsForPlayback(at now: Date) -> Bool {
+            guard hasPendingPush, !hasUrgentPush, let since = playbackHoldSince else { return false }
+            return now.timeIntervalSince(since) < Self.maxPlaybackHold
+        }
+
+        /// A credential change drops the old account's pending work but not this device's playback.
+        func resetKeepingPlaybackHolds() -> PushQueue {
+            var fresh = PushQueue()
+            fresh.playbackHolds = playbackHolds
+            fresh.playbackHoldSince = playbackHoldSince
+            return fresh
+        }
 
         mutating func request(progressOnly: Bool = false, at now: Date = Date()) {
             generation &+= 1
@@ -79,6 +123,7 @@ enum NativeForegroundSyncPolicy {
             hasPendingPush = false
             progressSince = nil
             progressLatest = nil
+            playbackFlushDue = nil
         }
 
         /// Seconds until the next upload attempt, or nil when nothing is pending. A progress
@@ -88,7 +133,10 @@ enum NativeForegroundSyncPolicy {
             guard !hasUrgentPush, let since = progressSince, let latest = progressLatest else {
                 return failureBackoff ?? Self.urgentDelay
             }
-            let due = min(latest.addingTimeInterval(Self.progressQuiet), since.addingTimeInterval(Self.progressMaxWait))
+            // Held progress has outlived its own windows by design; the release settle alone decides it,
+            // so a quick pause and resume can re-engage the hold before anything uploads.
+            let due = playbackFlushDue.flatMap { since <= $0 ? $0 : nil }
+                ?? min(latest.addingTimeInterval(Self.progressQuiet), since.addingTimeInterval(Self.progressMaxWait))
             return max(due.timeIntervalSince(now), failureBackoff ?? 0)
         }
 
