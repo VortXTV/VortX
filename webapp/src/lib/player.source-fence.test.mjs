@@ -26,6 +26,7 @@ const mocks = {
   "./settings": "export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'always', subtitleLang: globalThis.__playerSourceFence.preferredSubtitleLanguage ?? '' });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
+  "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
   "./playerControls": `export function mountControls(host, video, ctx) {
     const control = { ctx, video, hls: undefined, disposed: false, setHls(value) { this.hls = value; }, dispose() { this.disposed = true; }, refreshSubtitles() {}, setAutoMuted() {}, consumeAutoMuted() { return false; }, toast() {}, notice() {}, setSkipSegments() {} };
     globalThis.__playerSourceFence.controls.push(control); return control;
@@ -33,9 +34,9 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, and the timing contract it imports)
-  // resolve to their .ts source.
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|subtitleCues)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, ./subtitleTiming, and the timing
+  // contract they import) resolve to their .ts source.
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|subtitleCues|subtitleTiming)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
@@ -56,7 +57,7 @@ state.host = { children: [], classList: { add: (value) => classes.add(value), re
 globalThis.HTMLElement = class extends EventTarget {};
 globalThis.document = new EventTarget();
 document.createElement = (tag) => {
-  if (tag === "track") return { track: { mode: "showing" } }; // model a browser-selected default
+  if (tag === "track") return { track: { mode: "showing" }, addEventListener() {} }; // model a browser-selected default
   assert.equal(tag, "video");
   return new Video();
 };

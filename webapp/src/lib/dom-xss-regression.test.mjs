@@ -178,6 +178,15 @@ test("subtitle file text becomes escaped cue text and the player pipeline never 
   assert.doesNotMatch(pipeline, /innerHTML|outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.write/);
 });
 
+// Subtitle timing (design S5, task W4): retiming an add-on file moves its cue times in place. Cue text stays
+// what the browser parsed from the escaped WebVTT, and nothing in the timing layer makes markup or sends data.
+test("timing a subtitle track only moves cue times: no cue text, markup, track source or network write", () => {
+  const timing = sourcePart("./player.ts", "// ---- Subtitle timing", "export const __playerTestHooks");
+  assert.match(timing, /cue\.startTime = startTime/, "the extraction covers the cue rewrite");
+  assert.doesNotMatch(timing, /innerHTML|outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.|getCueAsHTML/);
+  assert.doesNotMatch(timing, /\.text\s*=[^=]|\.src\s*=[^=]|\bfetch\(|sendBeacon|XMLHttpRequest|WebSocket/);
+});
+
 // Subtitle cues (design S3 and S5, task W1): the timing tools list cue text, so a parsed cue must be plain
 // text that only ever reaches markup through escapeHtml, and the cue module itself has no DOM sink.
 test("parsed subtitle cues are plain text whatever markup the file carries", async () => {
