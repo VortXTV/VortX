@@ -1,10 +1,10 @@
 # VortX: Legal and Disclaimer
 
-_Last updated: 2026-06-16. This is a general disclaimer, not legal advice._
+_Last updated: 2026-12-11. This is a general disclaimer, not legal advice._
 
 ## What VortX is
 
-VortX is a free, open-source, client-side application for Apple devices. It browses metadata and plays media that the user supplies through:
+VortX is a client application for Apple devices, Android and the web, with open-source application code. It browses metadata and plays media that the user supplies through:
 
 - add-ons the user chooses to install, and
 - sources (direct links, magnets, or a streaming server) the user provides.
@@ -21,9 +21,11 @@ It is intended for content the user owns or is otherwise authorized to access.
 
 Add-ons and sources are created and operated by third parties, entirely outside VortX. VortX has no control over, and accepts no responsibility for, what any add-on returns or what any source hosts. Whether a given stream is lawful to access depends on the source and on the laws where the user lives, and is the user's responsibility.
 
-## The embedded streaming server
+## The built-in streaming server
 
-The Full builds bundle Stremio's streaming server file (`server.js`), distributed unmodified, only so that torrent and proxy playback work out of the box. VortX claims no rights to it; it remains under its owner's terms. The Lite build omits it entirely.
+VortX on Apple TV, iPhone, iPad, Mac and Android includes the VortX streaming server, which is part of the VortX engine, so that torrent and proxy playback work out of the box. VortX Lite on Apple TV does not include it, and the web app cannot run one.
+
+Earlier releases bundled Stremio's streaming server file (`server.js`) unmodified. Current releases do not include it.
 
 ## Copyright and DMCA
 
@@ -33,4 +35,4 @@ For copyright concerns about **this repository's own contents** (its source code
 
 ## Licensing
 
-VortX is released under GPL-3.0 (see [LICENSE](../LICENSE)). Third-party components retain their own licenses; see [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md).
+The public application code is released under GPL-3.0 (see [LICENSE](../LICENSE)). The VortX engine is not part of this repository and has its own terms. Third-party components retain their own licenses; see [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md).
