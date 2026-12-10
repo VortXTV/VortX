@@ -67,9 +67,15 @@ jobs:
           toolchain: 1.97.1
           components: clippy, rustfmt
 
+      # Cargo clones the PRIVATE engine into ~/.cargo/git and compiles it into target/, and rust-cache
+      # saves both (non-workspace crates are kept). Save from release tags only: every pull_request
+      # run, fork PRs included, can restore caches saved under its base branch and the default branch
+      # by the key printed in the public log, so a save from main or beta would expose the engine
+      # source to them. This workflow runs on branches, so it restores but does not save.
       - uses: swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           workspaces: "desktop/src-tauri -> target"
+          save-if: ${{ startsWith(github.ref, 'refs/tags/') }}
 
       - name: Stage mpv
         working-directory: desktop
