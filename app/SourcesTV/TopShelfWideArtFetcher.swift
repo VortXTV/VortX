@@ -1,0 +1,238 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+
+/// Downloads one wide image for the Apple TV Top Shelf spotlight, checks it, and writes it as a JPEG to the
+/// temporary file the writer names, for the writer to commit.
+///
+/// What it guarantees about a file it writes: the response came over https, through at most three https
+/// redirects; it was a 2xx image of at most `maxSourceBytes`; its pixel size, read from the image header with
+/// the orientation applied, passed the plan's rule for wide art (`TopShelfPlan.wideFetchEnd`); and the file
+/// holds one fresh JPEG encode, no wider than `maxPixelWidth`, with no orientation left to apply, that fits the
+/// stored-image cap `commitWideArtwork` checks. The system therefore never decodes a downloaded byte itself.
+///
+/// It holds no state but one cookie-free session, has no main-actor state and imports no user interface
+/// framework. It writes only the temporary file it is given and never renames, commits or removes anything:
+/// the wide folder, the ownership checks and the commit all belong to the writer.
+enum TopShelfWideArtFetcher {
+
+    /// The most bytes read from one response: the plan's cap, so the fetcher and the rule cannot disagree.
+    static let maxSourceBytes = TopShelfPlan.maxWideSourceBytes
+
+    /// The widest stored image, in pixels.
+    static let maxPixelWidth = 3840
+
+    /// The most pixels a downloaded image may have before it is decoded, the bound the app already applies to
+    /// other artwork it decodes. A small body can declare a huge image, so this is checked from the header,
+    /// before anything is decoded. A 4K backdrop is well inside it.
+    static let maxSourcePixels = 16_777_216
+
+    /// The image types decoded at all. Anything else is refused from its header.
+    private static let decodableTypes: Set<String> = [
+        "public.jpeg", "public.png", "org.webmproject.webp", "public.heic", "public.heif",
+    ]
+
+    private static let jpegType = "public.jpeg"
+    private static let jpegQuality = 0.85
+
+    /// EXIF orientations 5 to 8 turn the stored pixels a quarter turn, so the image as shown has its width
+    /// and height swapped.
+    private static let quarterTurnOrientations: ClosedRange<Int> = 5...8
+
+    /// How many body bytes are read between two looks at cancellation.
+    private static let cancellationStride = 64 * 1024
+
+    /// Admits a redirect only when the next hop is https with a host and `TraktArtworkPolicy.RedirectBudget`
+    /// still admits a hop for the task. A refused hop is not counted against the budget. A refused redirect
+    /// ends the request with the redirect response itself, which is then refused for its status. Its one stored
+    /// value is the budget, which guards its own counts with a lock, so the session may call it on any queue.
+    final class RedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let redirects = TraktArtworkPolicy.RedirectBudget()
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let url = request.url, TopShelfWideArtFetcher.isSecure(url),
+                  redirects.admit(taskID: task.taskIdentifier) else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            redirects.finish(taskID: task.taskIdentifier)
+        }
+    }
+
+    /// The one session every wide image is asked through: ephemeral, no cookies and no cache, so a request
+    /// carries nothing about the viewer and leaves nothing behind; one connection per host; 8 seconds for a
+    /// request and 10 for a whole fetch, so one slow host cannot hold a pass.
+    static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 1
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 10
+        configuration.waitsForConnectivity = false
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: configuration, delegate: RedirectDelegate(), delegateQueue: nil)
+    }()
+
+    /// Whether an address may be asked at all: https, with a host.
+    private static func isSecure(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && url.host?.isEmpty == false
+    }
+
+    // MARK: Image header and re-encode
+
+    /// An image source over `data` when it is one this fetcher decodes, with its pixel size as shown, read
+    /// from the header alone. Nothing is decoded here.
+    private static func inspected(_ data: Data) -> (source: CGImageSource, width: Int, height: Int)? {
+        let options = [kCGImageSourceShouldCache: false] as [CFString: Any] as CFDictionary
+        guard !data.isEmpty, data.count <= maxSourceBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, options),
+              CGImageSourceGetCount(source) == 1,
+              let type = CGImageSourceGetType(source) as String?, decodableTypes.contains(type),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else { return nil }
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        if quarterTurnOrientations.contains(orientation) { return (source, height, width) }
+        return (source, width, height)
+    }
+
+    /// The pixel size of an image as it is shown, read from its header with the orientation applied, so
+    /// landscape pixels tagged to show as portrait read as portrait. Nil for bytes that are not an image this
+    /// fetcher decodes.
+    static func pixelSize(of data: Data) -> (width: Int, height: Int)? {
+        guard let image = inspected(data) else { return nil }
+        return (image.width, image.height)
+    }
+
+    /// One ImageIO thumbnail of `data` with the orientation applied, encoded as JPEG, no wider than
+    /// `maxPixelWidth` and never enlarged. Nil when `data` is not an image this fetcher decodes, has more pixels
+    /// than `maxSourcePixels`, or cannot be encoded.
+    static func encodeJPEG(_ data: Data, maxPixelWidth: Int) -> Data? {
+        guard maxPixelWidth > 0, let image = inspected(data),
+              image.width <= maxSourcePixels / image.height else { return nil }
+        // The bound applies to the longer side. Capping it at that side keeps a smaller image at its size,
+        // and for a landscape image the longer side is the width.
+        let options = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(maxPixelWidth, max(image.width, image.height)),
+        ] as [CFString: Any] as CFDictionary
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(image.source, 0, options),
+              thumbnail.width <= maxPixelWidth else { return nil }
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(output as CFMutableData, jpegType as CFString, 1,
+                                                                 nil) else { return nil }
+        let properties = [kCGImageDestinationLossyCompressionQuality: jpegQuality] as [CFString: Any] as CFDictionary
+        CGImageDestinationAddImage(destination, thumbnail, properties)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
+    }
+
+    // MARK: Deciding a response
+
+    /// The refusal the head of a response already shows, or nil when its body is worth reading.
+    ///
+    /// The plan's rule is asked with the declared length and the shape of a 16:9 image of the minimum width.
+    /// Its order is status, type, size, shape, so only the status, the type and a declared length over the
+    /// cap can refuse here. An unknown length is read under the cap.
+    static func headRefusal(statusCode: Int, mimeType: String?, expectedLength: Int64) -> TopShelfPlan.WideFetchEnd? {
+        let declared = expectedLength > 0 ? Int(clamping: expectedLength) : 1
+        let end = TopShelfPlan.wideFetchEnd(statusCode: statusCode, mimeType: mimeType, byteCount: declared,
+                                            pixelWidth: TopShelfPlan.minWidePixelWidth,
+                                            pixelHeight: TopShelfPlan.minWidePixelWidth * 9 / 16)
+        return end == .accepted ? nil : end
+    }
+
+    /// How a response ends once its whole body has been read, and the JPEG to store when it is accepted.
+    ///
+    /// The plan's rule decides from the status, the type, the byte count and the pixel size read from the
+    /// header. A body that is not an image this fetcher decodes is refused for its type, an image with more
+    /// pixels than `maxSourcePixels` for its shape, and a JPEG over `TopShelfSnapshot.maxWideArtworkBytes`
+    /// for its size. The body is decoded only once all of that has passed.
+    static func examine(statusCode: Int, mimeType: String?, body: Data) -> (end: TopShelfPlan.WideFetchEnd, jpeg: Data?) {
+        let size = pixelSize(of: body)
+        let end = TopShelfPlan.wideFetchEnd(statusCode: statusCode, mimeType: mimeType, byteCount: body.count,
+                                            pixelWidth: size?.width ?? 0, pixelHeight: size?.height ?? 0)
+        // Status, type and size are judged before the shape, so a refusal other than the shape stands.
+        guard end == .accepted || end == .refusedShape else { return (end, nil) }
+        guard let size else { return (.refusedType, nil) }
+        guard end == .accepted, size.width <= maxSourcePixels / size.height else { return (.refusedShape, nil) }
+        guard let jpeg = encodeJPEG(body, maxPixelWidth: maxPixelWidth) else { return (.refusedType, nil) }
+        guard jpeg.count <= TopShelfSnapshot.maxWideArtworkBytes else { return (.refusedSize, nil) }
+        return (.accepted, jpeg)
+    }
+
+    // MARK: Fetching
+
+    /// Ask `address` for its image and, when it is accepted, write the JPEG to `temporary`.
+    ///
+    /// Returns `accepted` only after the whole JPEG is in `temporary`. Every other end leaves `temporary` as
+    /// it was. An address that is not https with a host is never asked and is refused for its status, as a
+    /// redirect to one is. A request that fails or times out, or a temporary file that cannot be written,
+    /// ends `transportError`; a cancelled task ends `cancelled`. Neither says anything about the image. The
+    /// caller decides what a cancellation means for its pass, and whether a slot was reached at all.
+    static func fetch(_ address: String, to temporary: URL) async -> TopShelfPlan.WideFetchEnd {
+        if Task.isCancelled { return .cancelled }
+        guard let url = URL(string: address), isSecure(url) else { return .refusedStatus }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("image/*", forHTTPHeaderField: "Accept")
+        let http: HTTPURLResponse
+        var body = Data()
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let reply = response as? HTTPURLResponse, let final = reply.url, isSecure(final) else {
+                return .refusedStatus
+            }
+            if let refusal = headRefusal(statusCode: reply.statusCode, mimeType: reply.mimeType,
+                                         expectedLength: reply.expectedContentLength) { return refusal }
+            if reply.expectedContentLength > 0 {
+                body.reserveCapacity(Int(clamping: min(reply.expectedContentLength, Int64(maxSourceBytes))))
+            }
+            for try await byte in bytes {
+                // Leaving the sequence ends the request, so a body that runs past the cap is never read whole.
+                guard body.count < maxSourceBytes else { return .refusedSize }
+                if body.count % cancellationStride == 0, Task.isCancelled { return .cancelled }
+                body.append(byte)
+            }
+            http = reply
+        } catch {
+            return failedRequestEnd(error)
+        }
+        if Task.isCancelled { return .cancelled }
+        let examined = examine(statusCode: http.statusCode, mimeType: http.mimeType, body: body)
+        guard examined.end == .accepted else { return examined.end }
+        guard let jpeg = examined.jpeg else { return .refusedType }
+        if Task.isCancelled { return .cancelled }
+        do {
+            try jpeg.write(to: temporary, options: .atomic)
+        } catch {
+            return .transportError
+        }
+        return .accepted
+    }
+
+    /// How a request that threw ends: `cancelled` when the task was cancelled, otherwise `transportError`.
+    private static func failedRequestEnd(_ error: Error) -> TopShelfPlan.WideFetchEnd {
+        if Task.isCancelled || error is CancellationError { return .cancelled }
+        if let failure = error as? URLError, failure.code == .cancelled { return .cancelled }
+        return .transportError
+    }
+}

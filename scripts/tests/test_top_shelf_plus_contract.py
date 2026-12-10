@@ -466,17 +466,22 @@ def targets_contract(project: str) -> None:
             raise ValueError(f"{target} no longer compiles the shared folder as a whole")
 
 
-def plan_build(script: str) -> Tuple[str, str, str]:
-    """The one command that compiles the plan test as written, the line after it, and the product it names."""
+def slice_build(script: str, test: str) -> Tuple[str, str, str]:
+    """The one command that compiles `test` as written, the line after it, and the product it names."""
     commands = script.replace("\\\n", "\0").split("\n")
-    builds = [i for i, command in enumerate(commands) if PLAN_TEST in command]
+    builds = [i for i, command in enumerate(commands) if test in command]
     if len(builds) != 1:
-        raise ValueError("expected exactly one command that compiles the plan test")
+        raise ValueError(f"expected exactly one command that compiles {test}")
     words = commands[builds[0]].replace("\0", " ").split()
     if "-o" not in words[:-1]:
-        raise ValueError("the plan test build names no product")
+        raise ValueError(f"the build of {test} names no product")
     following = "".join(commands[builds[0] + 1:builds[0] + 2])
     return commands[builds[0]].replace("\0", "\\\n"), following, words[words.index("-o") + 1]
+
+
+def plan_build(script: str) -> Tuple[str, str, str]:
+    """The one command that compiles the plan test as written, the line after it, and the product it names."""
+    return slice_build(script, PLAN_TEST)
 
 
 def parity_contract(script: str) -> None:
@@ -1315,6 +1320,183 @@ def _() -> None:
     rejects(provider_log_contract, changed(provider, LOAD_END, second + LOAD_END))
     printed = "        print(result.items)\n"
     rejects(provider_log_contract, changed(provider, LOAD_END, printed + LOAD_END))
+
+
+# The wide-art fetcher: one session, one temporary file, nothing else
+
+FETCHER = ROOT / "app/SourcesTV/TopShelfWideArtFetcher.swift"
+FETCHER_SOURCE = "app/SourcesTV/TopShelfWideArtFetcher.swift"
+FETCHER_TEST = "app/Tests/TopShelfWideArtFetcherTests.swift"
+FETCHER_SLICE = ("app/SourcesShared/TopShelfSnapshot.swift", PLAN_SOURCE, "app/SourcesShared/TraktArtworkPolicy.swift",
+                 FETCHER_SOURCE)
+FETCHER_IMPORTS = ("Foundation", "ImageIO", "CoreGraphics")
+FETCHER_NEVER = ("MainActor", "DispatchQueue", "OperationQueue", "Thread", "NotificationCenter", "detached",
+                 "UserDefaults", "Bundle", "ProcessInfo", "containerURL", "appGroupID", "appGroupSource", "FileManager",
+                 "removeItem", "moveItem", "copyItem", "replaceItemAt", "rename", "unlink", "createDirectory",
+                 "commitWideArtwork", "pruneWideArtwork", "clearWideArtworkCache", "storeArtwork", "writeResult",
+                 "TopShelfSnapshotWriter")
+TASK_STARTED = re.compile(r"(?<![A-Za-z0-9_.])Task\s*[({]")
+SHARED_SESSION = re.compile(r"URLSession\s*\.\s*shared(?![A-Za-z0-9_])")
+SESSION_MADE = re.compile(r"(?<![A-Za-z0-9_.])URLSession\s*\(")
+FETCHER_SESSION = "URLSession(configuration: configuration, delegate: RedirectDelegate(), delegateQueue: nil)"
+EPHEMERAL = "URLSessionConfiguration.ephemeral"
+REQUEST_CALL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(?:bytes|data|download|upload)\s*\(\s*(?:for|from|with)\s*:")
+WRITE_CALL = re.compile(r"\.\s*write\s*\(\s*to\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*[,)]")
+REDIRECT_CLASS = "final class RedirectDelegate"
+REDIRECT_HOP = "willPerformHTTPRedirection"
+REDIRECT_END = "didCompleteWithError"
+FETCHER_IMPORT = "import ImageIO\n"
+FETCH = "    static func fetch(_ address: String, to temporary: URL) async -> TopShelfPlan.WideFetchEnd {\n"
+FETCH_WRITE = "            try jpeg.write(to: temporary, options: .atomic)\n"
+FETCH_REQUEST = "            let (bytes, response) = try await session.bytes(for: request)\n"
+HOP_SECURE = "guard let url = request.url, TopShelfWideArtFetcher.isSecure(url),\n"
+HOP_BUDGET = "redirects.admit(taskID: task.taskIdentifier) else {\n"
+HOP_FINISH = "            redirects.finish(taskID: task.taskIdentifier)\n"
+
+
+def fetcher_contract(fetcher: str) -> None:
+    """The fetcher downloads through its one session and writes the one temporary file it is given.
+
+    It runs wherever its caller runs, never on the main actor by its own choice, starts no task and keeps no
+    variable, so a pass can cancel it and two passes cannot share state through it. It reads no preference and
+    no group, and renames, commits or removes nothing: the wide folder and every decision about what is shown
+    belong to the writer. It imports no user interface framework, only what reads and encodes an image.
+    """
+    code = scan(fetcher, keep_literals=False)
+    imports = IMPORTS.findall(code)
+    if "Foundation" not in imports or "ImageIO" not in imports:
+        raise ValueError("the fetcher does not import Foundation and ImageIO")
+    for name in imports:
+        if name not in FETCHER_IMPORTS:
+            raise ValueError(f"the fetcher imports {name}")
+    for name in FETCHER_NEVER:
+        if mentions(code, name):
+            raise ValueError(f"the fetcher uses {name}")
+    if TASK_STARTED.search(code) or STATIC_VARIABLE.search(code):
+        raise ValueError("the fetcher starts a task or keeps a static variable")
+    if SHARED_SESSION.search(code) or code.count(EPHEMERAL) != 1:
+        raise ValueError("the fetcher does not build its own ephemeral session")
+    made = [code[m.start():closing(code, code.index("(", m.start()), "()") + 1] for m in SESSION_MADE.finditer(code)]
+    if made != [FETCHER_SESSION]:
+        raise ValueError("the fetcher's one session is not built with its redirect delegate")
+    if [m.group(1) for m in REQUEST_CALL.finditer(code)] != ["session"]:
+        raise ValueError("the fetcher does not make exactly one request, through its own session")
+    if [m.group(1) for m in WRITE_CALL.finditer(code)] != ["temporary"]:
+        raise ValueError("the fetcher writes something other than the one temporary file it is given")
+
+
+def redirect_contract(fetcher: str) -> None:
+    """A redirect is followed only to an https address with a host, and only while the shared budget admits it.
+
+    The delegate counts hops in `TraktArtworkPolicy.RedirectBudget`, refuses by handing back nil, and forgets a
+    task's count when the task ends.
+    """
+    code = scan(fetcher, keep_literals=False)
+    delegate = block(code, REDIRECT_CLASS)
+    if not re.search(r"TraktArtworkPolicy\s*\.\s*RedirectBudget\s*\(\s*\)", delegate):
+        raise ValueError("the redirect delegate does not count hops in the shared budget")
+    hop = block(delegate, REDIRECT_HOP)
+    for name in ("isSecure", "admit"):
+        if not mentions(hop, name):
+            raise ValueError(f"a redirect is followed without {name}")
+    if not re.search(r"completionHandler\s*\(\s*nil\s*\)", hop):
+        raise ValueError("a refused redirect is not handed back as nil")
+    if not mentions(block(delegate, REDIRECT_END), "finish"):
+        raise ValueError("a finished task's hops are never forgotten")
+
+
+def fetcher_parity_contract(script: str) -> None:
+    """The fetcher's slice test is compiled beside the real sources with the strict flags, and then run."""
+    build, following, product = slice_build(script, FETCHER_TEST)
+    words = build.replace("\\\n", " ").split()
+    if words[0] != "swiftc":
+        raise ValueError("the fetcher test is not compiled by swiftc")
+    for needed in STRICT_FLAGS + FETCHER_SLICE:
+        if needed not in words:
+            raise ValueError(f"the fetcher test is compiled without {needed}")
+    if following != product:
+        raise ValueError("the fetcher test is compiled but not run straight after")
+
+
+@check("the fetcher asks through its one ephemeral session and writes only the temporary file it is given")
+def _() -> None:
+    fetcher_contract(read(FETCHER))
+
+
+@check("a fetcher that imports a user interface or shelf framework is refused")
+def _() -> None:
+    fetcher = read(FETCHER)
+    for added in ("import UIKit\n", "import TVServices\n", "@preconcurrency import SwiftUI\n"):
+        rejects(fetcher_contract, changed(fetcher, FETCHER_IMPORT, FETCHER_IMPORT + added))
+
+
+@check("a fetcher that runs on the main actor, starts a task or keeps a variable is refused")
+def _() -> None:
+    fetcher = read(FETCHER)
+    rejects(fetcher_contract, changed(fetcher, FETCH, "    @MainActor\n" + FETCH))
+    for added in ("        Task { }\n", "        _ = Task.detached { }\n"):
+        rejects(fetcher_contract, changed(fetcher, FETCH, FETCH + added))
+    rejects(fetcher_contract, changed(fetcher, FETCH, "    static var attempts = 0\n" + FETCH))
+
+
+@check("a fetcher that renames, commits or removes a file, or reads a group or a preference, is refused")
+def _() -> None:
+    fetcher = read(FETCHER)
+    for added in ("            _ = TopShelfSnapshot.commitWideArtwork(temporary: temporary, for: address,"
+                  " inContainer: temporary)\n",
+                  "            try? FileManager.default.removeItem(at: temporary)\n",
+                  "            _ = rename(temporary.path, temporary.path)\n",
+                  "            _ = TopShelfSnapshot.containerURL\n",
+                  "            _ = UserDefaults.standard.bool(forKey: \"shelf\")\n"):
+        rejects(fetcher_contract, changed(fetcher, FETCH_WRITE, FETCH_WRITE + added))
+
+
+@check("a fetcher that asks outside its session, or through a session with no redirect delegate, is refused")
+def _() -> None:
+    fetcher = read(FETCHER)
+    rejects(fetcher_contract, changed(fetcher, FETCH_REQUEST, FETCH_REQUEST.replace("session.", "URLSession.shared.")))
+    second = "            _ = try await session.data(for: request)\n"
+    rejects(fetcher_contract, changed(fetcher, FETCH_REQUEST, FETCH_REQUEST + second))
+    rejects(fetcher_contract, changed(fetcher, FETCHER_SESSION, FETCHER_SESSION.replace("RedirectDelegate()", "nil")))
+    rejects(fetcher_contract, changed(fetcher, EPHEMERAL, "URLSessionConfiguration.default"))
+
+
+@check("a fetcher that writes anywhere but its temporary file is refused")
+def _() -> None:
+    fetcher = read(FETCHER)
+    rejects(fetcher_contract, changed(fetcher, FETCH_WRITE, FETCH_WRITE.replace("to: temporary", "to: url")))
+    rejects(fetcher_contract, changed(fetcher, FETCH_WRITE, FETCH_WRITE + "            try body.write(to: temporary)\n"))
+
+
+@check("a redirect is followed only to https and only while the shared budget admits it")
+def _() -> None:
+    redirect_contract(read(FETCHER))
+
+
+@check("a redirect delegate without the https check, the budget or its cleanup is refused")
+def _() -> None:
+    fetcher = read(FETCHER)
+    rejects(redirect_contract, changed(fetcher, HOP_SECURE, HOP_SECURE.replace("TopShelfWideArtFetcher.isSecure(url)",
+                                                                               "url.host != nil")))
+    rejects(redirect_contract, changed(fetcher, HOP_BUDGET, HOP_BUDGET.replace(
+        "redirects.admit(taskID: task.taskIdentifier)", "true")))
+    rejects(redirect_contract, changed(fetcher, HOP_FINISH, ""))
+
+
+@check("the fetcher test is compiled with the strict flags beside the real sources and run")
+def _() -> None:
+    fetcher_parity_contract(read(PARITY))
+
+
+@check("a fetcher test that is compiled without a strict flag or a real source, or never run, is refused")
+def _() -> None:
+    script = read(PARITY)
+    build, _, product = slice_build(script, FETCHER_TEST)
+    for dropped in STRICT_FLAGS + FETCHER_SLICE:
+        rejects(fetcher_parity_contract, changed(script, build, changed(build, dropped + " ", "")))
+    run = build + "\n" + product + "\n"
+    rejects(fetcher_parity_contract, changed(script, run, build + "\n"))
+    rejects(fetcher_parity_contract, changed(script, run, build + "\n: " + product + "\n"))
 
 
 # The workflow runs this contract

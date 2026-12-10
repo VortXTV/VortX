@@ -37,6 +37,11 @@ swiftc -strict-concurrency=complete -warnings-as-errors \
   app/SourcesTV/TopShelfRecommendationStore.swift \
   app/Tests/TopShelfPlanTests.swift -o "$build_dir/top-shelf-plan"
 "$build_dir/top-shelf-plan"
+swiftc -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/TopShelfSnapshot.swift app/SourcesShared/TopShelfPlan.swift \
+  app/SourcesShared/TraktArtworkPolicy.swift app/SourcesTV/TopShelfWideArtFetcher.swift \
+  app/Tests/TopShelfWideArtFetcherTests.swift -o "$build_dir/top-shelf-wide-art"
+"$build_dir/top-shelf-wide-art"
 swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Tests/BecauseYouWatchedOwnerBoundaryContractTests.swift -o "$build_dir/watch-owner"
 "$build_dir/watch-owner" "$repo_root"

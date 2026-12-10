@@ -1,0 +1,311 @@
+// TopShelfWideArtFetcherTests: a standalone, runnable verification of `SourcesTV/TopShelfWideArtFetcher.swift`,
+// the piece of the Apple TV Top Shelf that downloads one wide image, checks it and writes it as a JPEG for the
+// writer to commit. It proves the parts that decide anything without a request: the size read from an image's
+// header with its orientation applied, the one re-encode to JPEG and its width bound, how a response's head and
+// its whole body end, the session the fetcher asks through, and the delegate that admits a redirect.
+//
+// Like the other Top Shelf slices this compiles the REAL sources beside it. The fetcher names the snapshot
+// contract, the plan's rule for a wide image and the shared redirect budget, so all four are compiled together.
+// Run it with:
+//
+//     mkdir -p app/build/top-shelf-wide-art-tests
+//     swiftc -strict-concurrency=complete -warnings-as-errors \
+//         app/SourcesShared/TopShelfSnapshot.swift app/SourcesShared/TopShelfPlan.swift \
+//         app/SourcesShared/TraktArtworkPolicy.swift app/SourcesTV/TopShelfWideArtFetcher.swift \
+//         app/Tests/TopShelfWideArtFetcherTests.swift -o app/build/top-shelf-wide-art-tests/top-shelf-wide-art
+//     (cd app/build/top-shelf-wide-art-tests && ./top-shelf-wide-art)
+//
+// No check makes a request or touches the disk. Every image is drawn in memory with CoreGraphics and encoded
+// with ImageIO. The redirect checks hand the delegate tasks that were created and never started, on hosts
+// under the reserved `.invalid` name, and `fetch` itself is never called.
+
+import CoreGraphics
+import Foundation
+import ImageIO
+
+@main
+@MainActor
+enum TopShelfWideArtFetcherTests {
+
+    static var failures = 0
+    static var checks = 0
+
+    static func check(_ condition: Bool, _ what: String) {
+        checks += 1
+        if condition {
+            print("  ok    \(what)")
+        } else {
+            failures += 1
+            print("  FAIL  \(what)")
+        }
+    }
+
+    static func section(_ title: String) { print("\n\(title)") }
+
+    static func main() {
+
+typealias Fetcher = TopShelfWideArtFetcher
+typealias End = TopShelfPlan.WideFetchEnd
+
+/// An image of `width` by `height` stored pixels, in the given type, with an EXIF orientation when one is
+/// given. The pixels are a two-colour split so an encoder has something to compress. Nil only when the
+/// system cannot draw or encode it, which every check below treats as a failure of its own.
+func image(_ width: Int, _ height: Int, type: String = "public.png", orientation: Int? = nil) -> Data? {
+    guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    context.setFillColor(red: 0.1, green: 0.2, blue: 0.6, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    context.setFillColor(red: 0.9, green: 0.5, blue: 0.1, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width / 2, height: height / 3))
+    guard let drawn = context.makeImage() else { return nil }
+    let output = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(output as CFMutableData, type as CFString, 1, nil) else {
+        return nil
+    }
+    let properties: [CFString: Any] = orientation.map { (value: Int) -> [CFString: Any] in
+        [kCGImagePropertyOrientation: value]
+    } ?? [:]
+    CGImageDestinationAddImage(destination, drawn, properties as CFDictionary)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return output as Data
+}
+
+/// The type, stored pixel size and orientation tag of encoded bytes, read back with ImageIO.
+func inspect(_ data: Data?) -> (type: String, width: Int, height: Int, orientation: Int)? {
+    guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let type = CGImageSourceGetType(source) as String?,
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = properties[kCGImagePropertyPixelWidth] as? Int,
+          let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+    return (type, width, height, properties[kCGImagePropertyOrientation] as? Int ?? 1)
+}
+
+func size(_ data: Data?) -> (width: Int, height: Int)? {
+    data.flatMap { Fetcher.pixelSize(of: $0) }
+}
+
+func same(_ size: (width: Int, height: Int)?, _ width: Int, _ height: Int) -> Bool {
+    size?.width == width && size?.height == height
+}
+
+func isJPEG(_ data: Data?) -> Bool {
+    guard let data, data.count > 3 else { return false }
+    return data.prefix(3) == Data([0xff, 0xd8, 0xff]) && inspect(data)?.type == "public.jpeg"
+}
+
+let landscape = image(1920, 1080)
+let large = image(4000, 2250)
+let poster = image(600, 900)
+let narrow = image(1000, 562)
+let turnedToPortrait = image(1920, 1080, type: "public.jpeg", orientation: 6)
+let turnedToLandscape = image(1080, 1920, type: "public.jpeg", orientation: 8)
+let upsideDown = image(1920, 1080, type: "public.jpeg", orientation: 3)
+let animatedType = image(1920, 1080, type: "com.compuserve.gif")
+let tiff = image(1920, 1080, type: "public.tiff")
+let notAnImage = Data("<html><body>Not found</body></html>".utf8)
+
+section("fixtures")
+check(landscape != nil && large != nil && poster != nil && narrow != nil && turnedToPortrait != nil
+          && turnedToLandscape != nil && upsideDown != nil && animatedType != nil && tiff != nil,
+      "every fixture image is drawn and encoded in memory")
+check(inspect(turnedToPortrait).map { $0.width == 1920 && $0.height == 1080 && $0.orientation == 6 } == true,
+      "the turned fixture stores landscape pixels with an orientation tag that shows them as portrait")
+
+// MARK: Bounds
+
+section("bounds")
+check(Fetcher.maxSourceBytes == 8 * 1024 * 1024, "at most 8 MiB is read from one response")
+check(Fetcher.maxSourceBytes == TopShelfPlan.maxWideSourceBytes,
+      "the read cap is the plan's cap, so the fetcher and the rule agree on what is too large")
+check(Fetcher.maxPixelWidth == 3840, "a stored image is at most 3840 pixels wide")
+check(Fetcher.maxSourcePixels > 4000 * 2250 && Fetcher.maxSourcePixels < 7680 * 4320,
+      "a 4K backdrop is decoded and an 8K one is refused before it is decoded")
+
+// MARK: Pixel size
+
+section("pixel size, read from the header with the orientation applied")
+check(same(size(landscape), 1920, 1080), "a 1920 by 1080 PNG reads 1920 by 1080")
+check(same(size(poster), 600, 900), "a 600 by 900 poster reads 600 by 900")
+check(same(size(turnedToPortrait), 1080, 1920),
+      "landscape pixels tagged to show as portrait read as portrait")
+check(same(size(turnedToLandscape), 1920, 1080),
+      "portrait pixels tagged to show as landscape read as landscape")
+check(same(size(upsideDown), 1920, 1080), "a half turn keeps the width and the height")
+check(size(notAnImage) == nil, "bytes that are not an image give no size")
+check(size(Data()) == nil, "no bytes give no size")
+check(landscape.map { size($0.prefix(24)) == nil } == true, "a PNG cut off inside its header gives no size")
+check(size(tiff) == nil, "a type the fetcher does not decode gives no size")
+check(size(animatedType) == nil, "an animated image type gives no size")
+
+// MARK: Re-encoding
+
+section("one re-encode to JPEG, no wider than the bound, orientation applied")
+let encodedLandscape = landscape.flatMap { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth) }
+check(isJPEG(encodedLandscape), "a 1920 by 1080 PNG comes back as JPEG")
+check(inspect(encodedLandscape).map { $0.width == 1920 && $0.height == 1080 } == true,
+      "an image narrower than the bound keeps its size and is never enlarged")
+let encodedLarge = large.flatMap { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth) }
+check(isJPEG(encodedLarge), "a 4000 by 2250 image comes back as JPEG")
+check(inspect(encodedLarge).map { $0.width == 3840 && $0.height == 2160 } == true,
+      "a 4000 by 2250 image comes back 3840 by 2160")
+let encodedTurned = turnedToLandscape.flatMap { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth) }
+check(inspect(encodedTurned).map { $0.width == 1920 && $0.height == 1080 && $0.orientation == 1 } == true,
+      "portrait pixels tagged as landscape are turned into landscape pixels with no orientation left to apply")
+let smaller = landscape.flatMap { Fetcher.encodeJPEG($0, maxPixelWidth: 1280) }
+check(inspect(smaller).map { $0.width == 1280 && $0.height == 720 } == true,
+      "the bound is the one the caller passes")
+check(landscape.map { Fetcher.encodeJPEG($0, maxPixelWidth: 0) == nil } == true, "a bound of zero encodes nothing")
+check(Fetcher.encodeJPEG(notAnImage, maxPixelWidth: Fetcher.maxPixelWidth) == nil, "bytes that are not an image encode nothing")
+check(tiff.map { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth) == nil } == true,
+      "a type the fetcher does not decode encodes nothing")
+
+// MARK: The head of a response
+
+section("the head of a response")
+check(Fetcher.headRefusal(statusCode: 404, mimeType: "image/jpeg", expectedLength: 1000) == .refusedStatus,
+      "a missing image is refused before its body is read")
+check(Fetcher.headRefusal(statusCode: 302, mimeType: "image/jpeg", expectedLength: 0) == .refusedStatus,
+      "a redirect that was not followed is refused for its status")
+check(Fetcher.headRefusal(statusCode: 200, mimeType: "text/html", expectedLength: 1000) == .refusedType,
+      "a page that is not an image is refused before its body is read")
+check(Fetcher.headRefusal(statusCode: 200, mimeType: nil, expectedLength: 1000) == .refusedType,
+      "a response with no type is refused")
+check(Fetcher.headRefusal(statusCode: 200, mimeType: "image/jpeg",
+                          expectedLength: Int64(Fetcher.maxSourceBytes) + 1) == .refusedSize,
+      "a declared length over the cap is refused before its body is read")
+check(Fetcher.headRefusal(statusCode: 200, mimeType: "image/jpeg", expectedLength: -1) == nil,
+      "an image of unknown length is read, under the cap")
+check(Fetcher.headRefusal(statusCode: 200, mimeType: "IMAGE/PNG",
+                          expectedLength: Int64(Fetcher.maxSourceBytes)) == nil,
+      "an image of exactly the cap is read")
+
+// MARK: A whole response
+
+section("a whole response")
+func examined(_ body: Data?, status: Int = 200, type: String? = "image/png") -> (end: End, jpeg: Data?) {
+    Fetcher.examine(statusCode: status, mimeType: type, body: body ?? Data())
+}
+let accepted = examined(landscape)
+check(accepted.end == .accepted && isJPEG(accepted.jpeg), "a generated 1920 by 1080 PNG is accepted and comes back as JPEG")
+check(inspect(accepted.jpeg).map { $0.width <= Fetcher.maxPixelWidth } == true,
+      "the accepted JPEG is no wider than 3840")
+let acceptedLarge = examined(large)
+check(acceptedLarge.end == .accepted && inspect(acceptedLarge.jpeg)?.width == 3840,
+      "a 4000 by 2250 image is accepted and comes back 3840 wide")
+check(acceptedLarge.jpeg.map { $0.count <= TopShelfSnapshot.maxWideArtworkBytes } == true,
+      "the accepted JPEG fits the stored-image cap that the commit checks")
+let refusedPoster = examined(poster)
+check(refusedPoster.end == .refusedShape && refusedPoster.jpeg == nil, "a 600 by 900 image is refused for its shape")
+check(examined(narrow).end == .refusedShape, "a 1000 by 562 image is refused as too small")
+let refusedTurned = examined(turnedToPortrait, type: "image/jpeg")
+check(refusedTurned.end == .refusedShape && refusedTurned.jpeg == nil,
+      "an image whose stored pixels are landscape but whose orientation makes it portrait is refused")
+check(examined(turnedToLandscape, type: "image/jpeg").end == .accepted,
+      "an image whose stored pixels are portrait but whose orientation makes it landscape is accepted")
+let refusedPage = examined(notAnImage, type: "image/jpeg")
+check(refusedPage.end == .refusedType && refusedPage.jpeg == nil,
+      "bytes that are not an image are refused for their type, whatever the header says")
+check(examined(tiff, type: "image/tiff").end == .refusedType, "a type the fetcher does not decode is refused")
+check(examined(landscape, type: "text/plain").end == .refusedType, "an image sent as text is refused for its type")
+check(examined(landscape, status: 404).end == .refusedStatus, "an image sent with a failure status is refused")
+check(examined(Data(count: Fetcher.maxSourceBytes + 1), type: "image/jpeg").end == .refusedSize,
+      "a body over the cap is refused for its size before it is decoded")
+check(examined(Data()).end == .refusedType, "an empty body is refused")
+let huge = image(5600, 3150)
+check(huge != nil && same(size(huge), 5600, 3150), "a 5600 by 3150 image is drawn and its header read")
+check(huge.map { Fetcher.examine(statusCode: 200, mimeType: "image/png", body: $0).end == .refusedShape } == true,
+      "an image with more pixels than the decode bound is refused from its header")
+check(huge.map { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth) == nil } == true,
+      "an image with more pixels than the decode bound is never decoded")
+let ends: [End] = [accepted.end, refusedPoster.end, refusedTurned.end, refusedPage.end]
+check(ends.map { TopShelfPlan.entersFailedList($0) } == [false, true, true, true],
+      "a refusal of a whole response enters the failed list and an acceptance does not")
+
+// MARK: The session
+
+section("the session")
+let configuration = Fetcher.session.configuration
+check(configuration.httpShouldSetCookies == false && configuration.httpCookieAcceptPolicy == .never
+          && configuration.httpCookieStorage == nil,
+      "the session sends and keeps no cookies")
+check(configuration.urlCache == nil && configuration.requestCachePolicy == .reloadIgnoringLocalCacheData,
+      "the session has no cache")
+check(configuration.httpMaximumConnectionsPerHost == 1, "the session opens one connection per host")
+check(configuration.timeoutIntervalForRequest == 8 && configuration.timeoutIntervalForResource == 10,
+      "the session gives a request 8 seconds and a whole fetch 10")
+check(configuration.waitsForConnectivity == false, "the session does not wait for a network to appear")
+check(Fetcher.session.delegate is Fetcher.RedirectDelegate, "the session admits redirects through the fetcher's delegate")
+
+// MARK: Redirects
+
+section("redirects")
+/// What one call of the delegate handed back. The delegate answers in the call itself.
+final class Answer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var request: URLRequest?
+    private var answered = false
+
+    func set(_ value: URLRequest?) {
+        lock.lock()
+        defer { lock.unlock() }
+        request = value
+        answered = true
+    }
+
+    var followed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return answered && request != nil
+    }
+
+    var refused: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return answered && request == nil
+    }
+}
+
+let tasks = URLSession(configuration: .ephemeral)
+let delegate = Fetcher.RedirectDelegate()
+let start = URL(string: "https://art.invalid/backdrop") ?? URL(fileURLWithPath: "/")
+func hop(_ task: URLSessionTask, to address: String) -> Answer {
+    // An answer that is never set is neither followed nor refused, so a fixture that cannot be built fails.
+    let answer = Answer()
+    guard let response = HTTPURLResponse(url: start, statusCode: 302, httpVersion: "HTTP/1.1",
+                                         headerFields: ["Location": address]) else { return answer }
+    let next = URL(string: address) ?? start
+    delegate.urlSession(tasks, task: task, willPerformHTTPRedirection: response, newRequest: URLRequest(url: next),
+                        completionHandler: { (request: URLRequest?) -> Void in answer.set(request) })
+    return answer
+}
+// Created and never resumed: a task that is not started makes no request.
+let first = tasks.dataTask(with: start)
+let second = tasks.dataTask(with: start)
+let third = tasks.dataTask(with: start)
+check(first.state == .suspended && second.state == .suspended && third.state == .suspended,
+      "the tasks handed to the delegate were never started")
+check(hop(first, to: "http://art.invalid/backdrop").refused, "an http hop is refused")
+check(hop(first, to: "https:///backdrop").refused, "a hop with no host is refused")
+check(hop(first, to: "ftp://art.invalid/backdrop").refused, "a hop to another scheme is refused")
+let admitted = (1...3).map { (index: Int) -> Bool in hop(first, to: "https://art\(index).invalid/backdrop").followed }
+check(admitted == [true, true, true], "three https hops are followed, the refused hops having used none of them")
+check(hop(first, to: "https://art4.invalid/backdrop").refused, "a fourth hop is refused")
+check(hop(second, to: "https://art.invalid/other").followed, "another task has hops of its own")
+let fourth = (1...4).map { (index: Int) -> Bool in hop(third, to: "https://art\(index).invalid/backdrop").followed }
+check(fourth == [true, true, true, false], "a task with no refused hop is still cut at its fourth")
+delegate.urlSession(tasks, task: third, didCompleteWithError: nil)
+check(hop(third, to: "https://art.invalid/again").followed, "a finished task's count is forgotten")
+tasks.invalidateAndCancel()
+
+// MARK: Result
+
+print("\n\(checks - failures)/\(checks) checks passed")
+if failures > 0 {
+    print("FAILED: \(failures)")
+    exit(1)
+}
+print("OK")
+
+    }
+}
