@@ -24,7 +24,6 @@ coroutines = "1.11.0"
 media3 = "1.11.1"
 securityCrypto = "1.1.0"
 tink = "1.24.0"
-mpvLibmpv = "1.0.0"
 tvMaterial = "1.1.0"
 tvProvider = "1.1.0"
 coil = "3.6.3"
@@ -62,8 +61,6 @@ media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", versi
 media3-exoplayer-hls = { group = "androidx.media3", name = "media3-exoplayer-hls", version.ref = "media3" }
 media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
-
-mpv-libmpv = { group = "dev.jdtech.mpv", name = "libmpv", version.ref = "mpvLibmpv" }
 
 tv-material = { group = "androidx.tv", name = "tv-material", version.ref = "tvMaterial" }
 tv-provider = { group = "androidx.tvprovider", name = "tvprovider", version.ref = "tvProvider" }

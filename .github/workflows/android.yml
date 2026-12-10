@@ -76,7 +76,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Acquire reviewed Android mpv component (baseline is a no-op)
+      - name: Acquire reviewed Android mpv component (required, no Maven fallback)
         run: /usr/bin/python3 -I scripts/acquire-android-mpv-component.py
 
       # ---- Private engine fetch (moved out of the public tree in 33ff9b5) --------------------------

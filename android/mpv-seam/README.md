@@ -93,11 +93,12 @@ Everything not listed above in `main.cpp`, `event.*`, `property.cpp`, `render.cp
 ## Supply chain: what is built vs consumed
 
 - **Built from source here:** only the thin glue, `libvortx_mpv_seam.so`.
-- **Never rebuilt or vendored:** libmpv + ffmpeg. The heavy `.so` set still comes exclusively from
-  the pinned `dev.jdtech.mpv:libmpv:1.0.0` Maven artifact (same coordinate, version catalog pin,
-  and licensing confinement to the `full` flavor as before). The module resolves that same AAR at
-  build time ONLY to extract `libmpv.so` / `libavcodec.so` as linker inputs
-  (`extractMpvAarJniLibs` task); nothing lands in git, nothing extra is packaged.
+- **Never rebuilt or vendored:** libmpv + ffmpeg. The heavy `.so` set comes exclusively from the one
+  reviewed component AAR named by URL and SHA-256 in `android/mpv-component.properties` (confined
+  to the `full` flavor). The `dev.jdtech.mpv:libmpv` Maven artifact is no longer a fallback; an
+  empty descriptor fails the build. The module resolves that same AAR at build time ONLY to extract
+  `libmpv.so` / `libavcodec.so` as linker inputs (`extractMpvAarJniLibs` task); nothing lands in
+  git, nothing extra is packaged.
 - `src/main/cpp/include/mpv/*.h` are the public client-API headers copied verbatim from mpv tag
   `v0.41.0` -- the exact release bundled inside the AAR (see `include/mpv/README.md`; ISC license).
   Compile-time inputs only.

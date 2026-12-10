@@ -25,7 +25,7 @@ interaction, VortX idiom for look).
   the Apple `CoreBridge`. `EngineStremioRepository` translates engine state → UI models. A
   `cargoNdkBuild` gradle task cross-compiles when Rust+NDK exist (CI: `.github/workflows/android.yml`).
 - **Player seam:** `player/PlayerEngine.kt` interface, `ExoPlayerEngine` (Media3 1.9.4),
-  `PlayerEngineRouter`, and in the `full` flavor `mpv/` (dev.jdtech.mpv:libmpv 1.0.0, `MpvConfig`
+  `PlayerEngineRouter`, and in the `full` flavor `mpv/` (reviewed libmpv component AAR, `MpvConfig`
   ported from the Apple player) with per-flavor `MpvEngineFactory`.
 - **Debrid seam:** `debrid/DebridKeys.kt` (EncryptedSharedPreferences), `DebridResolver.kt`.
 - Apple reference implementation: `app/SourcesShared/` (~110 files, all features),

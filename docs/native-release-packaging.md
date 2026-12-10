@@ -105,10 +105,12 @@ staged output after normalizing both with the pinned NDK strip tool, and records
 features and per-ABI hashes. Production signer, version, Play GPL boundary and draft gates remain.
 
 Full runtime and its native seam consume the same checksum-addressed Android player AAR declared
-in `android/mpv-component.properties`. Its source/provenance manifest records the successful
-`5774f40f` producer and original dependency source kit. It aligns mpv/libplacebo with the Apple
-player and carries FFmpeg9.0.2. Selecting it is not a device playback or live TLS result; the
-final app must still pass the native seam, ABI, signing and packaged-content gates.
+in `android/mpv-component.properties`. There is no Maven libmpv fallback: an empty or partial
+descriptor fails Gradle configuration and the acquisition script. Its source/provenance manifest
+records the successful `5774f40f` producer and original dependency source kit. It aligns
+mpv/libplacebo with the Apple player and carries FFmpeg9.0.2. Selecting it is not a device
+playback or live TLS result; the final app must still pass the native seam, ABI, signing and
+packaged-content gates.
 
 Optional Stremio protocol/account import remains a separate host integration requirement. Native
 catalog selection must not route that account flow through the legacy data engine or hide it.

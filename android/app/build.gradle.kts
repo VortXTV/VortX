@@ -174,8 +174,8 @@ android {
     }
 
     // Product flavors split by DISTRIBUTION + LICENSING boundary, per the Android plan §1.3 / §3.
-    //   - `full`  = the sideloaded VortX release. Carries libmpv (the GPLv3 mpv/ffmpeg native .so via
-    //               dev.jdtech.mpv:libmpv, scoped to `fullImplementation` in dependencies {}), so
+    //   - `full`  = the sideloaded VortX release. Carries libmpv (the GPL mpv/ffmpeg native .so via
+    //               the reviewed component AAR, scoped to `fullImplementation` in dependencies {}), so
     //               libmpv is the PRIMARY player with Media3/ExoPlayer as the DV/Atmos fallback. This
     //               is the flavor we ship FIRST (mirrors the Apple sideload-IPA model).
     //   - `play`  = a lean Play-Store/Google-TV-bound build with NO GPL native libs (ExoPlayer only).
@@ -317,23 +317,20 @@ dependencies {
     // publisher fail-softs (every ContentResolver call is guarded).
     implementation(libs.tv.provider)
 
-    // libmpv (PRIMARY player, sideloaded `full` flavor ONLY). The maven artifact ships the libmpv +
-    // ffmpeg + player native .so set built from the mpv-android buildscripts: mpv 0.41.0 (the SAME
-    // 0.41.0 line the Apple MPVKit-GPL build runs), ffmpeg 8.1 (--enable-gpl --enable-version3,
-    // mediacodec + jni hwaccel), libplacebo 7.360.1 (the gpu-next renderer), dav1d 1.5.3.
+    // libmpv (PRIMARY player, sideloaded `full` flavor ONLY). The native .so set (libmpv, FFmpeg,
+    // libplacebo and friends) comes from ONE reviewed component AAR selected by URL and SHA-256 in
+    // android/mpv-component.properties and re-hashed on every consuming build (root build.gradle.kts).
+    // There is no Maven fallback: without that exact component the Full build fails.
     //
-    // Since W1-B (AND-PLY-01) this artifact is consumed for its PREBUILT NATIVE SET ONLY: the
-    // source-built :mpv-seam module (fullImplementation below) replaces the artifact's JNI glue
+    // Since W1-B (AND-PLY-01) the AAR is consumed for its PREBUILT NATIVE SET ONLY: the
+    // source-built :mpv-seam module (fullImplementation below) replaces the AAR's JNI glue
     // class + libplayer.so with an auditable fork that carries mpv_event_end_file reason/error to
     // Kotlin, so dev.jdtech.mpv classes are no longer referenced by app code and libplayer.so is
     // excluded from packaging further down (packaging {}).
     //
-    // LICENSING: the mpv/ffmpeg native code is GPLv3 (ffmpeg built --enable-gpl --enable-version3),
-    // so this dependency is confined to the `full` (sideload) flavor via `fullImplementation` and is
-    // NEVER pulled into the `play` (Play-Store) flavor. This mirrors the Apple sideloaded MPVKit-GPL
-    // distribution model. Coordinate resolves from mavenCentral() (already in settings.gradle.kts).
-    // Shared root selection: original Maven baseline OR one SHA-pinned component AAR.
-    // Local component bytes never impersonate dev.jdtech.mpv:libmpv:1.0.0.
+    // LICENSING: the mpv/ffmpeg native code is GPL, so this dependency is confined to the `full`
+    // (sideload) flavor via `fullImplementation` and is NEVER pulled into the `play` (Play-Store)
+    // flavor. This mirrors the Apple sideloaded MPVKit-GPL distribution model.
     "fullImplementation"(checkNotNull(rootProject.extra["vortxMpvAarDependency"]))
 
     // The W1-B terminal seam itself: the source-built fork of the upstream JNI glue that exposes
