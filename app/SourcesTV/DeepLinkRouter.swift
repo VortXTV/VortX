@@ -27,9 +27,16 @@ final class DeepLinkRouter: ObservableObject {
             DiagnosticsLog.log("deeplink", "ignored (not ours): \(url.scheme ?? "-")://\(url.host ?? "-")")
             return
         }
+        // Every case is named and there is no catch-all, so a new kind of link cannot compile until it is
+        // routed here. The log names the action and the type and never the title: a link says what a
+        // viewer chose.
         switch link {
         case let .open(type, id):
-            DiagnosticsLog.log("deeplink", "open detail type=\(type) id=\(id)")
+            DiagnosticsLog.log("deeplink", "open detail type=\(type)")
+            detailTarget = DeepLinkDetailTarget(id: id, type: type)
+        case let .trailer(type, id):
+            // A trailer link parks the same title page as an open link. A link by itself starts no playback.
+            DiagnosticsLog.log("deeplink", "trailer detail type=\(type)")
             detailTarget = DeepLinkDetailTarget(id: id, type: type)
         }
     }

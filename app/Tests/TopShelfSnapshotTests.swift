@@ -2223,6 +2223,77 @@ do {
     check(false, "disposable presentation fixture failed: \(error)")
 }
 
+// MARK: Trailer link
+
+section("a trailer link is built and parsed by the same grammar as an open link")
+
+func parsed(_ text: String) -> TopShelfSnapshot.Link? { URL(string: text).flatMap(TopShelfSnapshot.parse) }
+let trailerLink = TopShelfSnapshot.trailerURL(type: "movie", id: "tt0111161")
+check(trailerLink?.absoluteString == "vortx://trailer?type=movie&id=tt0111161",
+      "trailerURL uses the bundle scheme, the host trailer and the two query names of an open link")
+check(trailerLink.flatMap(TopShelfSnapshot.parse) == .trailer(type: "movie", id: "tt0111161"),
+      "the new builder round-trips through parse")
+check(trailerLink.flatMap(TopShelfSnapshot.parse) != .open(type: "movie", id: "tt0111161")
+        && TopShelfSnapshot.openURL(type: "movie", id: "tt0111161").flatMap(TopShelfSnapshot.parse) == .open(type: "movie", id: "tt0111161"),
+      "the two kinds of link for one title never parse as each other")
+let awkwardIDs = ["tmdb:1396", "kitsu:1:2", "a&b=c d", "id?x#y", "s\u{00e9}rie/1", String(repeating: "x", count: 256)]
+check(awkwardIDs.allSatisfy { id in
+          TopShelfSnapshot.trailerURL(type: "series", id: id).flatMap(TopShelfSnapshot.parse) == .trailer(type: "series", id: id)
+              && TopShelfSnapshot.openURL(type: "series", id: id).flatMap(TopShelfSnapshot.parse) == .open(type: "series", id: id)
+      },
+      "ids with separators, spaces and other reserved characters round-trip in both kinds of link")
+
+// One query, both hosts: the expected type and id, or nil when the link must be refused.
+let exact256 = String(repeating: "x", count: 256)
+let grammar: [(String, String, (type: String, id: String)?)] = [
+    ("a film", "?type=movie&id=tt0111161", ("movie", "tt0111161")),
+    ("a series", "?type=series&id=tt0903747", ("series", "tt0903747")),
+    ("either order of the query", "?id=tt0111161&type=movie", ("movie", "tt0111161")),
+    ("an upper-case type", "?type=MOVIE&id=tt0111161", ("movie", "tt0111161")),
+    ("an id with a colon", "?type=movie&id=tmdb:1396", ("movie", "tmdb:1396")),
+    ("an id with spaces around it", "?type=movie&id=%20tt1%20", ("movie", "tt1")),
+    ("an id of exactly 256 characters", "?type=movie&id=\(exact256)", ("movie", exact256)),
+    ("an id over 256 characters", "?type=movie&id=\(exact256)x", nil),
+    ("another type", "?type=channel&id=tt1", nil),
+    ("a live type", "?type=tv&id=tt1", nil),
+    ("a path where the type should be", "?type=../../etc&id=tt1", nil),
+    ("a missing id", "?type=movie", nil),
+    ("a missing type", "?id=tt1", nil),
+    ("an empty id", "?type=movie&id=", nil),
+    ("an id of spaces", "?type=movie&id=%20%20", nil),
+    ("a repeated id", "?type=movie&id=tt1&id=tt2", ("movie", "tt1")),
+    ("a repeated type", "?type=movie&type=series&id=tt1", ("movie", "tt1")),
+    ("no query", "", nil),
+]
+for (name, query, expected) in grammar {
+    let open = parsed("vortx://open" + query)
+    let trailer = parsed("vortx://trailer" + query)
+    check(open == expected.map { TopShelfSnapshot.Link.open(type: $0.type, id: $0.id) }
+            && trailer == expected.map { TopShelfSnapshot.Link.trailer(type: $0.type, id: $0.id) },
+          "\(name) gets the same answer in a trailer link as in an open link")
+}
+check(parsed("VORTX://TRAILER?type=Series&id=tt0903747") == .trailer(type: "series", id: "tt0903747"),
+      "the scheme and the host of a trailer link are case-insensitive, as for open")
+check(parsed("vortx://play?type=movie&id=tt1") == nil && parsed("vortx://resume?type=movie&id=tt1") == nil,
+      "hosts play and resume are rejected")
+check(parsed("vortx://trailers?type=movie&id=tt1") == nil && parsed("vortx://open.trailer?type=movie&id=tt1") == nil
+        && parsed("vortx:///trailer?type=movie&id=tt1") == nil && parsed("vortx:trailer?type=movie&id=tt1") == nil,
+      "a host that only resembles trailer, a path named trailer and a link with no host are rejected")
+check(parsed("https://vortx.tv/trailer?type=movie&id=tt1") == nil && parsed("vortx-lite://trailer?type=movie&id=tt1") == nil
+        && parsed("other-app://trailer?type=movie&id=tt1") == nil,
+      "a foreign scheme is still ignored, whatever its host")
+check(TopShelfSnapshot.hasValidAction(type: "movie", id: "tt0111161") && TopShelfSnapshot.hasValidAction(type: "series", id: "tmdb:1396")
+        && !TopShelfSnapshot.hasValidAction(type: "channel", id: "tt1") && !TopShelfSnapshot.hasValidAction(type: "movie", id: "")
+        && !TopShelfSnapshot.hasValidAction(type: "movie", id: exact256 + "x") && !TopShelfSnapshot.hasValidAction(type: "Movie", id: "tt1"),
+      "hasValidAction is unchanged: it is still the open link of the exact type and id that must round-trip")
+check((awkwardIDs + ["", " tt1 ", exact256 + "x"]).allSatisfy { id in
+          ["movie", "series", "channel", "Movie"].allSatisfy { type in
+              TopShelfSnapshot.hasValidAction(type: type, id: id)
+                  == (TopShelfSnapshot.trailerURL(type: type, id: id).flatMap(TopShelfSnapshot.parse) == .trailer(type: type, id: id))
+          }
+      },
+      "a title has a trailer link that parses back to it exactly when it has a valid action")
+
 // MARK: Result
 
 print("\n\(checks - failures)/\(checks) checks passed")

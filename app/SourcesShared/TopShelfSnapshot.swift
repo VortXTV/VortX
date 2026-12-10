@@ -1353,13 +1353,28 @@ enum TopShelfSnapshot {
     enum Link: Equatable {
         /// Open a title's detail page.
         case open(type: String, id: String)
+        /// Ask for a title's trailer. The link names the title and nothing else: what the app presents for
+        /// it is the app's decision, taken when the link is handled.
+        case trailer(type: String, id: String)
     }
+
+    private static let openHost = "open", trailerHost = "trailer"
 
     /// `vortx://open?type=<movie|series>&id=<id>` for a title's detail page.
     static func openURL(type: String, id: String) -> URL? {
+        linkURL(host: openHost, type: type, id: id)
+    }
+
+    /// `vortx://trailer?type=<movie|series>&id=<id>` for a title's trailer. It differs from an open link in
+    /// its host alone, so both kinds are built and validated by the same code.
+    static func trailerURL(type: String, id: String) -> URL? {
+        linkURL(host: trailerHost, type: type, id: id)
+    }
+
+    private static func linkURL(host: String, type: String, id: String) -> URL? {
         var c = URLComponents()
         c.scheme = urlScheme
-        c.host = "open"
+        c.host = host
         c.queryItems = [URLQueryItem(name: "type", value: type), URLQueryItem(name: "id", value: id)]
         return c.url
     }
@@ -1372,8 +1387,8 @@ enum TopShelfSnapshot {
 
     /// Content types a link may address. A URL scheme is an OPEN door: any app on the device can send
     /// us one, so what arrives is untrusted input and is validated against what we actually emit
-    /// rather than passed through. The shelf only ever carries Continue Watching, which is movies and
-    /// series, so nothing else is accepted and no third party can drive arbitrary engine lookups
+    /// rather than passed through. The shelf only ever carries movies and series, in progress or
+    /// recommended, so nothing else is accepted and no third party can drive arbitrary engine lookups
     /// through our front door. Widen this deliberately if a later link type needs it.
     private static let allowedTypes: Set<String> = ["movie", "series"]
 
@@ -1386,7 +1401,8 @@ enum TopShelfSnapshot {
     /// Checks the scheme (so an unrelated URL handed to `onOpenURL` is ignored), the host, that both
     /// query values are present, that the type is one we serve, and that the id is a sane length.
     /// Anything failing those is dropped rather than routed, so a malformed or hostile link can never
-    /// open a blank or unexpected page.
+    /// open a blank or unexpected page. The hosts `open` and `trailer` pass through one validation, so
+    /// neither kind of link accepts a type or an id the other refuses.
     static func parse(_ url: URL) -> Link? {
         guard url.scheme?.lowercased() == urlScheme.lowercased(),
               let c = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -1395,12 +1411,14 @@ enum TopShelfSnapshot {
         // name, and the strict initializer TRAPS on a duplicate key. That would turn a hand-crafted
         // `vortx://open?id=a&id=b` into a crash, from an input any app on the device can send.
         let q = Dictionary((c.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
-        switch url.host?.lowercased() {
-        case "open":
-            let type = (q["type"] ?? "").lowercased()
-            let id = (q["id"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard allowedTypes.contains(type), !id.isEmpty, id.count <= maxIDLength else { return nil }
+        let type = (q["type"] ?? "").lowercased()
+        let id = (q["id"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard allowedTypes.contains(type), !id.isEmpty, id.count <= maxIDLength else { return nil }
+        switch url.host?.lowercased() ?? "" {
+        case openHost:
             return .open(type: type, id: id)
+        case trailerHost:
+            return .trailer(type: type, id: id)
         default:
             return nil
         }
