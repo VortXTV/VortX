@@ -375,11 +375,42 @@ extension UsenetNodeClient {
                   "an explicit tap honours TorBox's cached marker without trying own providers")
         } else { check(false, "an explicit tap honours TorBox's cached marker without trying own providers") }
 
-        // A new attempt never shows an earlier attempt's reason: here the cloud-only attempt fails on its own.
-        _ = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream)
+        // TorBox failing a row it marked cached still leaves the viewer's own providers: one more try, local only.
+        let markedReady = [stream.usenetURLs[0]]
         await FixtureCloudResolver.shared.setError(.providerError("fixture"))
-        let staleCheck = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream,
-                                                                          torBoxCachedUsenetURLs: [cachedNZB])
+        let cloudBeforeMarkedFailure = await FixtureCloudResolver.shared.calls
+        let markedFailure = await ownProviders.resolveExplicitUsenetPlayback(for: stream, episode: .init(season: 0, episode: 4),
+                                                                             torBoxCachedUsenetURLs: Set(markedReady))
+        let cloudAfterMarkedFailure = await FixtureCloudResolver.shared.calls
+        await FixtureCloudResolver.shared.setError(nil)
+        if case .ready(let ref) = markedFailure {
+            check(ref.usenetRoute != .torBoxCloud && ref.nativeUsenetLease != nil
+                  && cloudAfterMarkedFailure == cloudBeforeMarkedFailure + 1,
+                  "a TorBox failure on a marked row falls back to own providers without asking TorBox again")
+            ref.nativeUsenetLease?.close()
+        } else { check(false, "a TorBox failure on a marked row falls back to own providers without asking TorBox again") }
+        // A stale marker: TorBox acknowledged a download that is still preparing. Own providers still play it.
+        await FixtureCloudResolver.shared.setExistingJob(true)
+        await FixtureCloudResolver.shared.setError(.notReady)
+        let markedPreparing = await ownProviders.resolveExplicitUsenetPlayback(for: stream, episode: .init(season: 0, episode: 4),
+                                                                               torBoxCachedUsenetURLs: Set(markedReady))
+        await FixtureCloudResolver.shared.setError(nil)
+        await FixtureCloudResolver.shared.setExistingJob(false)
+        if case .ready(let ref) = markedPreparing {
+            check(ref.usenetRoute != .torBoxCloud && ref.nativeUsenetLease != nil,
+                  "a marked row TorBox is still preparing plays from own providers")
+            ref.nativeUsenetLease?.close()
+        } else { check(false, "a marked row TorBox is still preparing plays from own providers") }
+
+        // A new attempt never shows an earlier attempt's reason: the first try records the add-on server's
+        // reason, then a cloud-only attempt (no provider left to retry) fails on its own.
+        let staleCoordinator = CoordinatorFixture()
+        _ = await staleCoordinator.resolveExplicitUsenetPlayback(for: failureStream)
+        let cloudOnlyStream = FixtureStream(usenetURLs: failureStream.usenetURLs, usenetServers: [],
+                                            fileIdx: nil, fileMustInclude: nil)
+        await FixtureCloudResolver.shared.setError(.providerError("fixture"))
+        let staleCheck = await staleCoordinator.resolveExplicitUsenetPlayback(for: cloudOnlyStream,
+                                                                              torBoxCachedUsenetURLs: [cachedNZB])
         await FixtureCloudResolver.shared.setError(nil)
         if case .failed(let message) = staleCheck {
             check(message != UsenetFailureMessage.forLocalReason("http_503_resource_limit")

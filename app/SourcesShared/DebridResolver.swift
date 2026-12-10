@@ -1816,20 +1816,47 @@ extension DebridCoordinator {
             return .unsupported("NZB playback needs a Usenet provider, a supported add-on server, or a TorBox account.")
             #endif
         }
+        // One owner for the whole tap, so the own-provider retry below never runs under a later owner.
+        let nativeOwner = await UsenetLocalResolver.captureNativeOwner()
         // The tapped row's TorBox cached marker sends it straight to TorBox. It is not a cache gate
         // (`confirmedUsenetURLs` stays nil), so an uncached row keeps every route, and a failure TorBox can
         // fix may start one TorBox download for this NZB.
-        if let ref = await resolvedPlaybackRef(for: stream, episode: episode,
-                                               confirmedCachedHashes: nil,
-                                               confirmedUsenetURLs: nil,
-                                               torBoxCachedUsenetURLs: torBoxCachedUsenetURLs,
-                                               waitForLocalUsenetNode: true,
-                                               usenetResolveTimeout: .seconds(35),
-                                               permitsUsenetFallbackCreate: true) {
+        if let ref = await resolvePlaybackRef(for: stream, episode: episode,
+                                              confirmedCachedHashes: nil,
+                                              confirmedUsenetURLs: nil,
+                                              torBoxCachedUsenetURLs: torBoxCachedUsenetURLs,
+                                              waitForLocalUsenetNode: true,
+                                              usenetResolveTimeout: .seconds(35),
+                                              nativeOwner: nativeOwner,
+                                              permitsUsenetFallbackCreate: true) {
             return .ready(ref)
         }
         guard !Task.isCancelled else { return .failed("NZB playback was cancelled.") }
         let nzb = TorBoxUsenetCacheGate.preferredNZB(stream.usenetURLs, confirmed: nil, marked: torBoxCachedUsenetURLs)
+        // The NZB the own providers last tried, which keys their failure reason.
+        let localNZB: String?
+        #if VORTX_NO_EMBEDDED_SERVER
+        localNZB = nzb
+        #else
+        // TorBox could not play a row it marked cached (an error, a stale marker still preparing, the deadline).
+        // The viewer's own providers still get one try, with TorBox excluded so it is never asked twice.
+        if localAvailable, let nzb, TorBoxUsenetCacheGate.isCached(nzb, confirmed: nil, marked: torBoxCachedUsenetURLs) {
+            DebridProbe.log("resolve", "usenet nzb=\(DebridProbe.h8(nzb)) TorBox cached marker did not play -> trying own providers")
+            if let ref = await resolvePlaybackRef(for: stream, episode: episode,
+                                                  confirmedCachedHashes: nil,
+                                                  confirmedUsenetURLs: nil,
+                                                  waitForLocalUsenetNode: true,
+                                                  usenetResolveTimeout: .seconds(35),
+                                                  excludingUsenetRoutes: [.torBoxCloud],
+                                                  nativeOwner: nativeOwner) {
+                return .ready(ref)
+            }
+            guard !Task.isCancelled else { return .failed("NZB playback was cancelled.") }
+            localNZB = TorBoxUsenetCacheGate.preferredNZB(stream.usenetURLs, confirmed: nil, marked: nil)
+        } else {
+            localNZB = nzb
+        }
+        #endif
         if let capture = currentAuthorityCapture(), let nzb {
             let revision = latestCredentialRevision
             let waiting = await torboxUsenet?.isWaiting(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true
@@ -1837,13 +1864,13 @@ extension DebridCoordinator {
                 return .failed("TorBox is still preparing this NZB. Select this source again to check the same download without starting it over.")
             }
         }
-        let reason = nzb.flatMap { lastLocalUsenetFailure[$0] }
+        let reason = localNZB.flatMap { lastLocalUsenetFailure[$0] }
         // TorBox would fetch the same refused link, so an indexer refusal never mentions TorBox.
         let withheld = nzb.map { usenetCloudCreateWithheld.contains($0) } ?? false
         let refused = reason.map(UsenetLocalFailure.isIndexerRefusal) ?? false
         let torBoxNote = withheld && !refused ? " " + UsenetFailureMessage.torBoxNotTried : ""
         // Other indexers' rows for this title rank first for the rest of the day.
-        if refused, let nzb, let titleID { UsenetIndexerRefusals.shared.noteRefusal(nzbURL: nzb, titleID: titleID) }
+        if refused, let localNZB, let titleID { UsenetIndexerRefusals.shared.noteRefusal(nzbURL: localNZB, titleID: titleID) }
         if let message = reason.flatMap(UsenetFailureMessage.forLocalReason) {
             return .failed(message + torBoxNote)
         }
@@ -1992,7 +2019,9 @@ extension DebridCoordinator {
             // Retry continues a cloud job already chosen for this source. Repeating failed native
             // probes would delay an already-completed cloud download and restart the route sequence.
             let resolverAtCapture = torboxUsenet
-            let resumingCloudJob = await resolverAtCapture?.hasJob(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true
+            let hasCloudJob = await resolverAtCapture?.hasJob(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true
+            // With TorBox excluded (the own-provider retry after a marked row) there is no cloud job to continue.
+            let resumingCloudJob = hasCloudJob && !excludingUsenetRoutes.contains(.torBoxCloud)
             guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision) else { return nil }
             // With their own providers configured, a play never starts a new TorBox download; an existing
             // or already-finished TorBox job for this NZB is still used. TorBox-only users are unchanged.
