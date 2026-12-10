@@ -137,6 +137,8 @@ enum TopShelfSnapshotWriter {
            lastPublishedSelectionSource == .trakt,
            lastPrivateContext == context,
            let previouslyPublished = lastPrivatePublished,
+           // The cache folder can be emptied under a live process; a missing poster means warm again.
+           TopShelfSnapshot.PrivatePublicationPolicy.retainsManagedArtwork(previouslyPublished: previouslyPublished),
            !TopShelfSnapshot.PrivatePublicationPolicy.requiresWarmRestart(
                previousSessionRaw: lastPrivateSessionID?.rawValue,
                currentSessionRaw: sessionID.rawValue,
