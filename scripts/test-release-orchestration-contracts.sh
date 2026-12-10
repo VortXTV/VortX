@@ -335,6 +335,8 @@ require_grep "version evidence requires two APKs and one AAB" \
     'apk_count.*= 2.*bundle_count.*= 1' "$VERSION_CHECK"
 require_grep "secretless packaging runs version evidence fixtures" \
     'python3 scripts/tests/test_android_release_version.py' "$VALIDATION_WF"
+require_grep "secretless packaging runs the resolved OkHttp blocklist floor test" \
+    '^[[:space:]]+--tests com\.vortx\.android\.net\.OkHttpCertificateBlocklistFloorTest$' "$VALIDATION_WF"
 
 require_grep "SHA256SUMS covers the full-mpv universal APK" \
     'full-mpv-universal\.apk' "$RELEASE_WF"
