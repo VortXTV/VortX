@@ -5,8 +5,8 @@ name: Release apps (iOS + tvOS + macOS)
 # and subtitle fonts (this repo's vendor release) are public; the ENGINE workspace (vortx-core) is
 # PRIVATE (moved out of the public tree in 33ff9b5) and is fetched below at a pinned
 # commit with the ENGINE_REPO_TOKEN secret. Bumping an engine pin means editing
-# this file, which is itself a path trigger, so the old `core/**` path filters
-# are gone (that dir no longer exists in the public tree).
+# this file; the old `core/**` path filters are gone (that dir no longer exists in
+# the public tree).
 # The macOS app ships as a drag-to-install .dmg (ad-hoc signed, not notarized).
 #
 # No `pull_request` trigger, DELIBERATELY: this job holds ENGINE_REPO_TOKEN (plus the
@@ -17,15 +17,18 @@ name: Release apps (iOS + tvOS + macOS)
 # push-to-branch; PR contracts run in separate SECRETLESS validation lanes (no engine fetch or secrets),
 # not in this release build. Do not re-add `pull_request` -- and
 # never `pull_request_target` -- to THIS workflow.
+#
+# Engine cache scope: the cargo dependency cache of the private engine, the vortx-ffi xcframework and
+# its engine-prelocalize archives (full engine symbols) are SAVED ONLY from release-tag runs
+# (github.ref = refs/tags/*). GitHub lets every pull_request run, fork PRs included, restore caches
+# saved under its base branch and under the default branch, and actions/cache prints each key in the
+# public run log, so a PR-supplied workflow can restore any branch-scoped entry by its literal key. A
+# tag scope is readable only by runs on that same tag. Restores therefore come from the same tag
+# (re-runs and re-dispatches of one candidate) and a new tag builds the engine cold once. There is
+# deliberately no `push` trigger: it existed only to seed these caches in the default-branch scope.
+# Never re-add it, and never save an engine-derived cache from a branch ref.
 
 on:
-  # Release-tag caches are isolated per tag, so seed the same exact cache key on
-  # main where later release runs can restore it from the default-branch scope.
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/release-tvos.yml"
-      - "scripts/**"
   release:
     types: [published]
   workflow_dispatch:
@@ -202,7 +205,7 @@ jobs:
     # Cold native SDK, simulator and four device-app builds can exceed 150 minutes.
     timeout-minutes: 210
     env:
-      # Push events have no dispatch inputs. The dispatch input is kept for compatibility with the
+      # Non-dispatch events have no dispatch inputs. The dispatch input is kept for compatibility with the
       # release tooling; an explicit false is rejected before anything is fetched or built.
       VORTX_NATIVE_ONLY: ${{ github.event_name != 'workflow_dispatch' || inputs.native_only }}
       BUILD_SOURCE_SHA: ${{ inputs.recovery_source_commit || github.sha }}
@@ -684,20 +687,15 @@ jobs:
           rustup +nightly-2026-07-19 target add aarch64-apple-ios aarch64-apple-ios-sim
 
       - name: Cache cargo
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-cargo
+        # Restore only. The matching save runs after the last cargo build below and only on release
+        # tags (see the header): the dependency set is the private engine's, and a branch-scoped
+        # entry would be restorable by any pull request through its key printed in the public log.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # Cache ONLY the public dependency downloads under ~/.cargo. The private-engine BUILD
-          # intermediates (vortx-core/target) are DELIBERATELY excluded: this cache
-          # carries a broad restore-keys prefix (cargo-<os>-) and its default-branch copy is
-          # restorable from ANY ref in the repo, so caching compiled private-engine objects here
-          # would let an untrusted-ref run (e.g. a future secretless PR workflow) restore them.
-          # The engine's compiled output lives only in the xcframework cache below, which is
-          # exact-key-only (content-addressed to the private source via hashFiles, with NO
-          # restore-keys fallback), so a run without the private source cannot reconstruct their key
-          # and cannot restore them. Excluding the target dirs costs a recompile only on an
-          # xcframework-cache MISS (rare: a miss means the private source changed, which also rolls
-          # the xcframework key); on the common hit the engine build steps are skipped and these
-          # target dirs are never produced or needed.
+          # Cache ONLY the dependency downloads under ~/.cargo. The private-engine BUILD
+          # intermediates (vortx-core/target) are DELIBERATELY excluded; the engine's compiled
+          # output is cached only as the release-tag-scoped xcframework below.
           path: |
             ~/.cargo/registry
             ~/.cargo/git
@@ -715,14 +713,17 @@ jobs:
       # workspace lives elsewhere. The step fails fast with a clear message if crates/ffi is missing.
       - name: Cache vortx-ffi xcframework
         id: cache-ffi-xcframework
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        # Restore only: actions/cache would also save from its post step in whatever scope the run
+        # has, branches included. The one save is the release-tag-only step after verification below.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # Cache the xcframework AND its five retained pre-localization archives under the SAME exact
           # key, so a warm hit restores BOTH together: every FFI slice is localized, and the localized
           # objects' OSO/debug-maps point at engine-prelocalize/VortxEngine/<triple>, which must survive
           # to the app's dsymutil time even when the build step is skipped. Exact-key-only, no
-          # restore-keys (content-addressed to the private source via hashFiles), so a run without the
-          # private source cannot reconstruct the key and cannot restore these engine-derived objects.
+          # restore-keys, so only an entry for this exact private source can be restored. The key is NOT
+          # a secret (it is printed in the public run log); confidentiality comes from saving it only in
+          # release-tag scopes, which no pull request can read.
           path: |
             app/Vendor/VortxEngine.xcframework
             app/Vendor/engine-prelocalize/VortxEngine
@@ -773,8 +774,10 @@ jobs:
 
       # Persist only the already-proved native SDK component, not an app/test result.
       # All ABI/runtime/package checks below remain mandatory on restored SDK bytes.
+      # Release tags only (see the header): this holds the engine-prelocalize archives with every
+      # engine symbol, and a branch-scoped entry would be restorable by pull requests.
       - name: Save verified native SDK component before unrelated later gates
-        if: steps.cache-ffi-xcframework.outputs.cache-hit != 'true'
+        if: startsWith(github.ref, 'refs/tags/') && steps.cache-ffi-xcframework.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0, exact existing cache action source
         with:
           path: |
@@ -798,6 +801,17 @@ jobs:
           VORTX_FFI_HEADER="$PWD/app/Vendor/VortxEngine.xcframework/macos-arm64/Headers/vortx/vortx_ffi.h" \
             VORTX_FFI_LIBRARY="$PWD/vortx-core/target/aarch64-apple-darwin/release/libvortx_ffi.dylib" \
             bash scripts/test-native-cutover-live-abi.sh
+
+      # The last cargo build of this job is done, so every engine dependency download is present.
+      # Release tags only (see the header), under the exact key the restore step computed.
+      - name: Save cargo dependency cache (release tags only)
+        if: startsWith(github.ref, 'refs/tags/') && steps.cache-cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0, exact existing cache action source
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.cache-cargo.outputs.cache-primary-key }}
 
       # BEGIN protected account backup ABI gates
       # Historical recovery may omit these features. Normal source and any recovery

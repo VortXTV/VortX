@@ -183,9 +183,16 @@ jobs:
       # exact hit and not via the lockfile-dropped prefix fallback. Include the fetched private
       # source content in that prefix too: even a same-ref engine update must not restore old
       # private targets. Public app-only edits can still reuse identical engine/dependency work.
+      #
+      # SAVE SCOPE: release tags only. A key is not a secret (rust-cache prints it in the public log)
+      # and every pull_request run, fork PRs included, can restore caches saved under its base branch
+      # and the default branch, so a save from main or beta would hand these private-engine targets
+      # to any PR. A tag scope is readable only by runs on that same tag. This workflow runs on
+      # branches, so it restores but does not save unless it is dispatched on a v* tag.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           key: ${{ github.ref_name }}-native-${{ env.VORTX_ENGINE_SOURCE_SHA }}-${{ hashFiles('vortx-core/Cargo.*', 'vortx-core/rust-toolchain.toml', 'vortx-core/.cargo/**', 'vortx-core/crates/**', 'android/app/build.gradle.kts') }}
+          save-if: ${{ startsWith(github.ref, 'refs/tags/') }}
           workspaces: |
             vortx-core -> target-andx
 

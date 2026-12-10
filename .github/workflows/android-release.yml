@@ -162,6 +162,9 @@ jobs:
           # `key` remains in the action's restore prefix; private source changes cannot fall
           # back to an older same-ref native target cache. The checkout exists before hashing.
           key: ${{ github.ref_name }}-native-${{ env.VORTX_ENGINE_SOURCE_SHA }}-${{ hashFiles('vortx-core/Cargo.*', 'vortx-core/rust-toolchain.toml', 'vortx-core/.cargo/**', 'vortx-core/crates/**', 'android/app/build.gradle.kts') }}
+          # Save private-engine targets from release tags only: a dispatch from a branch ref would
+          # save them where any pull request can restore them by the key printed in the public log.
+          save-if: ${{ startsWith(github.ref, 'refs/tags/') }}
           workspaces: |
             vortx-core -> target-andx
 

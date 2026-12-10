@@ -102,6 +102,9 @@ on:
       - "scripts/verify-native-engine-abi.sh"
       - "scripts/verify-native-android-artifacts.sh"
       - "scripts/tests/release-source-recovery-contract.test.mjs"
+      - "scripts/tests/engine-cache-scope.test.mjs"
+      - "scripts/tests/pinned-ripgrep.test.mjs"
+      - "scripts/install-pinned-ripgrep.sh"
       - "scripts/generate-native-apple-project.rb"
       - "scripts/native-apple-swift6-policy.rb"
       - "scripts/test-native-apple-project.rb"
@@ -220,6 +223,9 @@ on:
       - "scripts/verify-native-engine-abi.sh"
       - "scripts/verify-native-android-artifacts.sh"
       - "scripts/tests/release-source-recovery-contract.test.mjs"
+      - "scripts/tests/engine-cache-scope.test.mjs"
+      - "scripts/tests/pinned-ripgrep.test.mjs"
+      - "scripts/install-pinned-ripgrep.sh"
       - "scripts/generate-native-apple-project.rb"
       - "scripts/native-apple-swift6-policy.rb"
       - "scripts/test-native-apple-project.rb"
@@ -273,12 +279,8 @@ jobs:
       - name: Ensure ripgrep is available
         id: apple_tools
         shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v rg >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install ripgrep
-          fi
-          rg --version
+        # Pinned release binary, SHA-256 verified; the script says why Homebrew is not used.
+        run: bash scripts/install-pinned-ripgrep.sh
       - name: Check release orchestration with a bounded process group
         id: release_orchestration
         if: ${{ !cancelled() && steps.apple_tools.outcome == 'success' }}
@@ -502,12 +504,8 @@ jobs:
           persist-credentials: false
       - name: Ensure focused test prerequisites
         shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v rg >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install ripgrep
-          fi
-          rg --version
+        # Pinned release binary, SHA-256 verified; the script says why Homebrew is not used.
+        run: bash scripts/install-pinned-ripgrep.sh
       - name: Focused Apple recovery regressions
         shell: bash
         run: |
