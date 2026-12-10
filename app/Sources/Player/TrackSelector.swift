@@ -135,7 +135,7 @@ enum TrackSelector {
         }
     }
 
-    private static func isRejected(_ track: MPVTrack, _ reject: [String]) -> Bool {
+    static func isRejected(_ track: MPVTrack, _ reject: [String]) -> Bool {
         let title = track.title.lowercased()
         return reject.contains { !$0.isEmpty && title.contains($0.lowercased()) }
     }

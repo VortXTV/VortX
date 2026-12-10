@@ -114,6 +114,13 @@ interface PlayerEngine {
     /** Background preparation witness only; final commands still require the concrete engine gate. */
     fun isSubtitlePreparationCurrent(request: PlayerSubtitleSelection): Boolean = false
     fun selectSubtitleTrack(id: Int?, request: PlayerSubtitleSelection): Boolean = false
+
+    /**
+     * Applies a load-time subtitle decision. libmpv holds [track] selected and switches only its visibility, so a
+     * later On never reselects a demuxer stream; other engines select [track] when [visible], else Off.
+     */
+    fun applySubtitleDecision(track: Int?, visible: Boolean, request: PlayerSubtitleSelection): Boolean =
+        selectSubtitleTrack(track?.takeIf { visible && it >= 0 }, request)
     fun addExternalSubtitle(url: String, request: PlayerSubtitleSelection): Boolean = false
 
     /** Mount the requested file first; unsupported/unmatched alignment keeps that ordinary selection. */

@@ -128,6 +128,8 @@ object SettingsBackup {
     private val DEVICE_LOCAL_KEY_PREFIXES = listOf(
         "vortx.sync.",
         "kcinvalidated.",
+        // Per-profile, per-series subtitle On/Off memory (SeriesSubtitleMemory); device-local like Apple's.
+        "stremiox.seriesSubtitleMemory.",
     )
 
     /** Old Keychain fallback slots contain credentials and must be scrubbed from pulled blobs. */

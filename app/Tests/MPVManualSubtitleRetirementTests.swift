@@ -143,6 +143,15 @@ private struct PendingSubtitle: Sendable {
     private nonisolated func setString(_ name: String, _ value: String, handle: OpaquePointer) {
         NativeRegistry.port(handle).set(name, value)
     }
+    // Reads resolve to the same checked recorder: the queue-owned overload sees every earlier queued write,
+    // and the main-actor reads (used before enqueueing) see what has already landed.
+    private nonisolated func getInt(_ name: String, handle: OpaquePointer) -> Int {
+        Int(NativeRegistry.port(handle).snapshot.properties[name] ?? "") ?? 0
+    }
+    private func getInt(_ name: String) -> Int { Int(port.snapshot.properties[name] ?? "") ?? 0 }
+    private func diagnosticFlag(_ name: String) -> Bool? {
+        port.snapshot.properties[name].map { $0 == "yes" }
+    }
     private nonisolated func checkError(_ status: Int32) { _ = status }
     var snapshot: NativePort.Snapshot { port.snapshot }
     func replaceLoad() {
@@ -212,7 +221,13 @@ private struct PendingSubtitle: Sendable {
         await controller.settleQueue()
         check(!accepted, name + ": queued external is retired by the actual manual setter")
         check(controller.snapshot.commands.isEmpty, name + ": stale result never issues sub-add")
-        check(controller.snapshot.properties[MPVProperty.sid] == (id < 0 ? "no" : String(id)), name + ": manual property remains final")
+        if id < 0 {
+            check(controller.snapshot.properties[MPVProperty.subVisibility] == "no"
+                  && controller.snapshot.properties[MPVProperty.sid] == nil, name + ": manual Off hides without a sid write")
+        } else {
+            check(controller.snapshot.properties[MPVProperty.sid] == String(id)
+                  && controller.snapshot.properties[MPVProperty.subVisibility] == "yes", name + ": manual property remains final")
+        }
     }
     static func main() async {
         await lateApplyAfterSelection(-1, name: "pending-then-Off")
@@ -336,14 +351,52 @@ private struct PendingSubtitle: Sendable {
             controller.setSubtitleTrack(7)
             await controller.settleQueue()
             check(controller.secondarySubtitleID == -1, "primary matching secondary clears the overlapping slot")
-            check(controller.snapshot.writes == ["secondary-sid=7", "secondary-sub-pos=0", "secondary-sid=no", "sid=7"], "secondary clear occurs before the retained primary property write")
+            check(controller.snapshot.writes == ["secondary-sid=7", "secondary-sub-pos=0", "secondary-sid=no", "sid=7", "sub-visibility=yes"], "secondary clear occurs before the retained primary property write")
             controller.setSecondarySubtitleTrack(9)
             controller.setSubtitleTrack(4)
             await controller.settleQueue()
             check(controller.secondarySubtitleID == 9 && controller.snapshot.properties[MPVProperty.secondarySid] == "9", "nonoverlapping secondary selection is retained")
             controller.setSubtitleTrack(-1)
             await controller.settleQueue()
-            check(controller.snapshot.properties[MPVProperty.sid] == "no", "Off still writes the literal no property")
+            check(controller.snapshot.properties[MPVProperty.subVisibility] == "no"
+                  && controller.snapshot.properties[MPVProperty.sid] == "4", "Off hides the primary and keeps its demuxer stream")
+            check(controller.secondarySubtitleID == 9 && controller.snapshot.properties[MPVProperty.secondarySid] == "9", "primary Off leaves the secondary subtitle alone")
+        }
+        do {
+            // A wiped forward cache (the white preload bar) plus a ~3 s stall followed every embedded On: writing
+            // `sid` mid-play makes mpv run a demuxer refresh-seek. Off and On of the selected track must therefore
+            // be visibility-only writes.
+            let controller = MPVMetalViewController()
+            controller.setSubtitleTrack(3)
+            await controller.settleQueue()
+            let beforeOff = controller.snapshot.writes.count
+            controller.setSubtitleTrack(-1)
+            await controller.settleQueue()
+            check(Array(controller.snapshot.writes.dropFirst(beforeOff)) == ["sub-visibility=no"], "Off writes sub-visibility and never sid")
+            let beforeOn = controller.snapshot.writes.count
+            controller.setSubtitleTrack(3)
+            await controller.settleQueue()
+            check(Array(controller.snapshot.writes.dropFirst(beforeOn)) == ["sub-visibility=yes"], "On of the held track writes sub-visibility and never sid")
+            let beforeOther = controller.snapshot.writes.count
+            controller.setSubtitleTrack(5)
+            await controller.settleQueue()
+            check(Array(controller.snapshot.writes.dropFirst(beforeOther)) == ["sid=5", "sub-visibility=yes"], "a different embedded track is the only sid write")
+        }
+        do {
+            // A same-source reload replaces the load without re-running the subtitle decision (the runner also
+            // proves loadFile never writes visibility). The hidden track stays hidden, and On afterwards is still
+            // a visibility-only write under the new load's guard.
+            let controller = MPVMetalViewController()
+            controller.setSubtitleTrack(3)
+            controller.setSubtitleTrack(-1)
+            await controller.settleQueue()
+            controller.replaceLoad()
+            check(controller.snapshot.properties[MPVProperty.subVisibility] == "no"
+                  && controller.snapshot.properties[MPVProperty.sid] == "3", "Off survives a same-source reload")
+            let beforeOn = controller.snapshot.writes.count
+            controller.setSubtitleTrack(3)
+            await controller.settleQueue()
+            check(Array(controller.snapshot.writes.dropFirst(beforeOn)) == ["sub-visibility=yes"], "On after a reload writes sub-visibility and never sid")
         }
         do {
             let controller = MPVMetalViewController()

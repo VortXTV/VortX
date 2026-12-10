@@ -82,6 +82,7 @@ on:
       - "scripts/test-addon-stream-publication.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
+      - "scripts/test-series-subtitle-continuity.sh"
       - "scripts/test-ranking-cache-concurrency.sh"
       - "test/mpv-bounded-child.mjs"
       - "test/cw-worker-currentness.mjs"
@@ -200,6 +201,7 @@ on:
       - "scripts/test-addon-stream-publication.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
+      - "scripts/test-series-subtitle-continuity.sh"
       - "scripts/test-ranking-cache-concurrency.sh"
       - "test/mpv-bounded-child.mjs"
       - "test/cw-worker-currentness.mjs"
@@ -460,6 +462,8 @@ jobs:
       - run: bash scripts/test-ranking-cache-concurrency.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-binge-language-continuity.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-series-subtitle-continuity.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 scripts/tests/test_embed_aether_permissions.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
