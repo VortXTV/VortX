@@ -176,13 +176,13 @@ jobs:
       # Second workspace line: the vortx-ffi cross-build's CARGO_TARGET_DIR is pinned by the gradle
       # task to <engine>/target-andx (build.gradle.kts:407), not the default target/.
       #
-      # Ref-scoped cache key (private-intermediate containment): the workspace `target` dirs cached
-      # here hold compiled output of the PRIVATE engine crates. `key` is folded into rust-cache's
-      # cache key (and into its restore-key prefixes), so each ref gets its OWN cache partition and a
-      # run on one branch cannot restore another branch's private-engine intermediates -- not via an
-      # exact hit and not via the lockfile-dropped prefix fallback. Include the fetched private
-      # source content in that prefix too: even a same-ref engine update must not restore old
-      # private targets. Public app-only edits can still reuse identical engine/dependency work.
+      # Cache key: the workspace `target` dirs cached here hold compiled output of the PRIVATE
+      # engine crates. `key` is folded into rust-cache's cache key and into its restore-key
+      # prefixes, so a run matches only an entry for its own ref name and the same fetched engine
+      # source, by an exact hit or by the lockfile-dropped prefix fallback. That keeps a run from
+      # reusing targets built for another ref or for older engine source, while public app-only
+      # edits still reuse identical engine and dependency work. The key selects an entry; it does
+      # not control who may read one. Who can read these targets is decided by the save scope.
       #
       # SAVE SCOPE: release tags only. A key is not a secret (rust-cache prints it in the public log)
       # and every pull_request run, fork PRs included, can restore caches saved under its base branch

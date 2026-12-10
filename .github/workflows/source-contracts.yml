@@ -128,6 +128,7 @@ on:
       - "scripts/tests/test_tv_hidden_up_reveal.py"
       - "workers/vortx-appcast/**"
       - "android/**/*.gradle.kts"
+      - "android/gradle.properties"
       - ".github/workflows/**"
   push:
     branches: [main]
@@ -258,6 +259,7 @@ on:
       - "scripts/tests/test_tv_hidden_up_reveal.py"
       - "workers/vortx-appcast/**"
       - "android/**/*.gradle.kts"
+      - "android/gradle.properties"
       - ".github/workflows/**"
   workflow_dispatch:
     inputs:

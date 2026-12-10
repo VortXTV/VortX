@@ -146,6 +146,68 @@ test('engine workflows save engine-derived caches from release tags only', () =>
   assertEngineCacheScope();
 });
 
+// The path lists of a workflow's pull_request and push triggers, quotes removed.
+function triggerPaths(text) {
+  const lists = {};
+  let trigger = null, inPaths = false;
+  for (const line of text.split('\n')) {
+    if (isBlankOrComment(line)) continue;
+    const lead = indentOf(line);
+    if (lead === 0) { if (trigger && !/^on:\s*$/.test(line)) break; trigger = /^on:\s*$/.test(line) ? '' : null; continue; }
+    if (trigger === null) continue;
+    if (lead === 2) { trigger = line.trim().replace(/:.*$/, ''); inPaths = false; continue; }
+    if (lead === 4) { inPaths = /^ {4}paths:\s*$/.test(line); if (inPaths) lists[trigger] = []; continue; }
+    const item = inPaths && line.match(/^ {6}- ["']?([^"']+)["']?\s*$/);
+    if (item) lists[trigger].push(item[1]);
+  }
+  return lists;
+}
+
+// GitHub path filter: `**` crosses directories, `*` stays inside one.
+const pathFilterMatches = (pattern, path) => new RegExp(`^${pattern.split('**').map(part =>
+  part.split('*').map(text => text.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*')}$`).test(path);
+
+// This contract runs in the source-contracts workflow. A change to any file it reads must run it,
+// on the pull request and again on main, or that change could reopen a cache scope unchecked.
+function assertContractRunsForItsInputs(sourceContracts = read('.github/workflows/source-contracts.yml')) {
+  const inputs = ['scripts/tests/engine-cache-scope.test.mjs', 'android/gradle.properties',
+    ...ENGINE_WORKFLOWS.map(name => `.github/workflows/${name}`)];
+  const lists = triggerPaths(sourceContracts);
+  for (const trigger of ['pull_request', 'push']) {
+    assert(lists[trigger]?.length, `source-contracts.yml: ${trigger} has no path filter`);
+    for (const input of inputs) {
+      assert(lists[trigger].some(pattern => pathFilterMatches(pattern, input)),
+        `source-contracts.yml: a ${trigger} change to ${input} must run the cache scope contract`);
+    }
+  }
+}
+
+test('every file the cache scope contract reads re-runs it', () => {
+  assert.deepEqual(triggerPaths('on:\n  pull_request:\n    paths:\n      - "a/**"\n      # note\n      - b.yml\n  push:\n'
+    + '    branches: [main]\n    paths:\n      - \'c/*.kts\'\n  workflow_dispatch:\njobs:\n  x:\n    paths:\n      - "no"\n'),
+    { pull_request: ['a/**', 'b.yml'], push: ['c/*.kts'] });
+  assert(pathFilterMatches('.github/workflows/**', '.github/workflows/android.yml'));
+  assert(pathFilterMatches('android/**/*.gradle.kts', 'android/app/build.gradle.kts'));
+  assert(!pathFilterMatches('android/**/*.gradle.kts', 'android/gradle.properties'));
+  assert(!pathFilterMatches('android/*.properties', 'android/app/gradle.properties'));
+  assert(!pathFilterMatches('android/gradle.properties', 'android/gradle-properties'));
+  assertContractRunsForItsInputs();
+  const current = read('.github/workflows/source-contracts.yml');
+  for (const [name, before, after] of [
+    ['gradle.properties dropped from pull requests', '      - "android/gradle.properties"\n', ''],
+    ['the contract itself dropped from pull requests', '      - "scripts/tests/engine-cache-scope.test.mjs"\n', ''],
+    ['workflows dropped from pull requests', '      - ".github/workflows/**"\n', ''],
+  ]) {
+    const changed = current.replace(before, after);
+    assert(changed !== current, `${name}: mutation must alter the workflow`);
+    assert.throws(() => assertContractRunsForItsInputs(changed), name);
+    // The same entry in the push list: drop the second occurrence only.
+    const at = current.lastIndexOf(before);
+    assert(at > current.indexOf(before), `${name}: the push list needs its own entry`);
+    assert.throws(() => assertContractRunsForItsInputs(current.slice(0, at) + current.slice(at + before.length)), `${name} (push)`);
+  }
+});
+
 test('the trigger and step parsers see the real workflow shapes', () => {
   assert.deepEqual(triggers('name: x\non:\n  # note\n  push:\n    branches: [main]\n# top comment\n  workflow_dispatch:\njobs:\n'),
     ['push', 'workflow_dispatch']);
