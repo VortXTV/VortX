@@ -5,16 +5,15 @@ import Foundation
 /// The in-app "What's New" screen (Settings > What's New) renders the full bundled CHANGELOG.md and only falls
 /// back to these highlights when that resource is absent. Pure logic so it compiles on every target.
 enum WhatsNew {
-    static let version = "0.5.6"
+    static let version = "0.5.7"
     static let highlights: [String] = [
-        "Beta 11: the AetherEngine player to try on iPhone, iPad and Mac, Trakt stays signed in on all your devices, and Trakt Continue Watching on the Apple TV Top Shelf.",
-        "Beta 10: accounts open even when one saved value is unreadable, sign-ins refresh themselves, Google Cast on iPhone and iPad, add-on subtitles in the built-in players, saved playlists, and a new AetherEngine player to try on Apple TV.",
-        "A faster start: VortX opens your account from this device straight away and catches up with the cloud right after.",
-        "Much less background uploading while you watch, and Top Shelf that follows Continue Watching after re-signing.",
-        "Mac playback resumes properly after a pause, Skip Intro and Skip Credits stay visible above the controls, and the controls are translucent.",
-        "Self-hosted add-ons on your home network or Tailscale install normally.",
-        "Stremio library and watch history carry over, and Collections gain nested groups, artwork and optional Xperience import.",
-        "Playback badges show what is actually playing, including the selected audio language."
+        "Tools on the profile picker: back up, repair, restore and verify your account, or export diagnostics, without opening a profile.",
+        "AetherEngine comes to iPhone and iPad on iOS or iPadOS 18 or later and to Mac on macOS 15 or later, alongside Apple TV.",
+        "Saved playlists and playback queues, with Play next and a queue you can manage in the player.",
+        "Play downloaded movies and episodes from the title page, with Continue Watching and autoplay working offline.",
+        "Google Cast on iPhone and iPad, keyboard shortcuts in the player, and add-on subtitles in the built-in players.",
+        "Surprise me picks, a richer Quick View, nested Collections and Library genre filters.",
+        "Your Stremio library and watch history carry over, and Trakt stays signed in across your devices."
     ]
 
     // Kept as release-history fallback text for older bundled changelogs. The current screen uses
