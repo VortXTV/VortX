@@ -127,7 +127,7 @@ and end-to-end automatic alignment remain unproved by this fixture.
 
 ## Hidden-reference v2 public fixture successor
 
-The current public_reader_fixture.c is the reviewed v2 successor of the
+The current public_reader_fixture.c is the v2 successor of the
 original public source described above; the 165-check result applies only to
 that original v1 source, not to v2. New mapping_media.inc is a literal
 memory-only mux/demux helper included by this main. Keep it in this directory;

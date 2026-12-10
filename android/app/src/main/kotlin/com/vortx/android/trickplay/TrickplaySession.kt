@@ -423,7 +423,7 @@ class TrickplaySession(context: Context) {
      * JPEG-compresses to tens of KB while a truly black one compresses to ~2-4 KB, so a frame at or above
      * [NON_BLACK_BYTE_FLOOR] is definitely real no matter what the pixel sampler reads, and we only drop
      * when BOTH the sampler says black AND the encoded size is small. Apple learned that the hard way:
-     * an over-eager sampler silently discarded every frame on the owner's device.
+     * an over-eager sampler silently discarded every frame on a tester's device.
      *
      * Runs the decode off the main thread. Logs every frame's fate so a silent pool stays traceable from
      * `adb logcat -s trickplay` alone, matching the Apple probe.

@@ -28,7 +28,7 @@ final class FeaturedHeroModel: ObservableObject {
     @Published private(set) var pageCount = 0
     @Published private(set) var page = 0
 
-    /// Ambient auto-advance cadence. 12s: each hero holds 12 seconds (the owner's ask, raised from 10s);
+    /// Ambient auto-advance cadence. 12s: each hero holds 12 seconds (raised from 10s);
     /// with the ~0.4s clip reveal the visible clip window is the interval minus the reveal delay, so 12s
     /// here lands ~11-12s of visible clip. (was 10s; #53 earlier raised it from 3.5s via 7s.)
     static let heroRotateInterval: Duration = .seconds(12)
