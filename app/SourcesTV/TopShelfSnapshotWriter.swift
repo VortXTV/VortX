@@ -73,6 +73,15 @@ enum TopShelfSnapshotWriter {
     @MainActor private static var retainedRecommendations: TopShelfPlan.RetainedRecommendations?
     @MainActor private static var retainedRecommendationsLoaded = false
 
+    /// The settings one publication was decided under: the whole gate input and the layout asked for.
+    private struct ShelfSettings: Equatable {
+        let gate: TopShelfPlan.GateInput
+        let style: TopShelfSnapshot.Layout
+    }
+    /// What the last publication was decided under, which the settings observer compares with.
+    @MainActor private static var lastSettings: ShelfSettings?
+    @MainActor private static var settingsObserverInstalled = false
+
     /// The longest a wide-art pass runs, in seconds. A pass that runs out leaves its remaining slots undecided.
     private static let widePassBudget: TimeInterval = 60
     /// How long a refused image address is not asked again, and how many such addresses are remembered.
@@ -197,6 +206,70 @@ enum TopShelfSnapshotWriter {
         defaults.set(false, forKey: showRecommendedKey)
     }
 
+    /// Whether the profile `profileID` has chosen to appear on the Home screen under the PIN it has now. Off for no
+    /// profile, for one that is not in the roster and for one without a PIN, and off again once its PIN changes.
+    @MainActor
+    static func isPinnedProfileVisible(_ profileID: UUID?) -> Bool {
+        guard let profileID,
+              let profile = ProfileStore.shared.profiles.first(where: { (candidate: UserProfile) -> Bool in
+                  candidate.id == profileID
+              }) else { return false }
+        let defaults = UserDefaults.standard
+        return TopShelfPlan.pinOptInIsOn(storedMarker: defaults.string(forKey: pinnedProfileVisibleKey(profileID)),
+                                         profileID: profileID.uuidString, pin: profile.pin,
+                                         salt: defaults.string(forKey: pinOptInSaltKey))
+    }
+
+    /// Stores the choice of the profile `profileID` as the marker of the PIN it has now, or removes it. Show is
+    /// stored only for a profile that has a PIN, so the choice ends by itself when the PIN changes or goes. The
+    /// caller publishes.
+    @MainActor
+    static func setPinnedProfileVisible(_ visible: Bool, profileID: UUID?) {
+        guard let profileID else { return }
+        let defaults = UserDefaults.standard
+        let key = pinnedProfileVisibleKey(profileID)
+        let profile = ProfileStore.shared.profiles.first { (candidate: UserProfile) -> Bool in candidate.id == profileID }
+        guard visible, let pin = profile?.pin, !pin.isEmpty else {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        defaults.set(TopShelfPlan.pinOptInMarker(profileID: profileID.uuidString, pin: pin, salt: pinOptInSalt()),
+                     forKey: key)
+    }
+
+    /// The per-install salt of the opt-in marker, made the first time a choice is stored. It never leaves the device.
+    @MainActor
+    private static func pinOptInSalt() -> String {
+        let defaults = UserDefaults.standard
+        if let salt = defaults.string(forKey: pinOptInSaltKey), !salt.isEmpty { return salt }
+        let salt = UUID().uuidString
+        defaults.set(salt, forKey: pinOptInSaltKey)
+        return salt
+    }
+
+    /// The settings the next publication would be decided under, as they are stored now.
+    @MainActor
+    private static func currentSettings() -> ShelfSettings {
+        ShelfSettings(gate: gateInput(profiles: ProfileStore.shared), style: requestedLayout)
+    }
+
+    /// Publishes again when the stored settings would decide the shelf differently, while the app runs: a setting
+    /// changed on another Apple TV and synced here, a PIN added or removed, a profile made Kids. It compares the whole
+    /// gate input and the layout with what the last publication was decided under, and publishes only on a change, so
+    /// a write that changes neither, such as the one store of a derived Hide, wakes nothing and cannot loop.
+    @MainActor
+    private static func installSettingsObserver() {
+        guard !settingsObserverInstalled else { return }
+        settingsObserverInstalled = true
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { () -> Void in
+                // Stays in this main-queue delivery turn, as the sync manager's settings observer does.
+                guard let used = lastSettings, used != currentSettings() else { return }
+                publishCurrent()
+            }
+        }
+    }
+
     /// Home hands over the For You titles it shows for `profileID`: `.pending` while they are expected and not
     /// there yet, otherwise the titles, which may be none. This stores the offer and publishes nothing; the
     /// caller publishes. An offer counts only while `profileID` is the active profile, and every use of it goes
@@ -218,12 +291,16 @@ enum TopShelfSnapshotWriter {
     @MainActor
     static func publishCurrent() {
         installAuthBoundaryObserver()
+        installSettingsObserver()
         storeDerivedHide()
         let profiles = ProfileStore.shared
+        let input = gateInput(profiles: profiles)
+        // Recorded before anything is decided, so any later change to these settings publishes again.
+        lastSettings = ShelfSettings(gate: input, style: requestedLayout)
         // The gate comes first, before anything is selected, looked up or requested. A closed gate publishes an
         // EMPTY shelf rather than skipping the write: the snapshot outlives the process, so merely not
         // refreshing would leave the last row sitting on the Home screen, the exact thing that must not show.
-        let gate = TopShelfPlan.gate(gateInput(profiles: profiles))
+        let gate = TopShelfPlan.gate(input)
         guard !gate.isClosed else {
             publishEmpty(.gateClosed)
             return

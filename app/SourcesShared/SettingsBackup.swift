@@ -82,6 +82,9 @@ enum SettingsBackup {
         // Network shares are addresses on this device's network, and their passwords stay in this
         // device's Keychain, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",
+        // The Apple TV Top Shelf's per-install salt of the PIN opt-in marker. It makes a marker valid on this
+        // device only, so it must never leave it.
+        "vortx.topShelf.pinOptInSalt",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
@@ -144,6 +147,9 @@ enum SettingsBackup {
         "vortx.collections.discoverBackdropsAt.",
         "vortx.collections.providers.v2.",
         "vortx.collections.providersAt.v2.",
+        // A PIN profile's choice to appear on THIS Apple TV's Home screen, one key per profile id. The shelf is
+        // visible without the PIN, so the choice belongs to the television it was made on and never travels.
+        "vortx.topShelf.pinnedProfileVisible.",
     ]
 
     /// SECRETS, which must never leave this device in any form. Kept as its OWN list rather than folded into

@@ -9,7 +9,7 @@ checking anything fails here instead of passing quietly. To add a contract, writ
 one `@check` for the real sources and one for each broken copy.
 """
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import Callable, Dict, List, Tuple
 import json
 import re
 import sys
@@ -1939,17 +1939,17 @@ def _() -> None:
 @check("a publishCurrent that selects before the gate, or leaves before the ownership check, is refused")
 def _() -> None:
     writer = read(WRITER)
-    gate_then_selection = ("        let gate = TopShelfPlan.gate(gateInput(profiles: profiles))\n"
+    gate_then_selection = ("        let gate = TopShelfPlan.gate(input)\n"
                            "        guard !gate.isClosed else {\n            publishEmpty(.gateClosed)\n            return\n"
                            "        }\n        let snapshot = publicationSnapshot(core: .shared, profiles: profiles)\n")
     selection_then_gate = ("        let snapshot = publicationSnapshot(core: .shared, profiles: profiles)\n"
-                           "        let gate = TopShelfPlan.gate(gateInput(profiles: profiles))\n"
+                           "        let gate = TopShelfPlan.gate(input)\n"
                            "        guard !gate.isClosed else {\n            publishEmpty(.gateClosed)\n            return\n"
                            "        }\n")
     rejects(gate_first_contract, changed(writer, gate_then_selection, selection_then_gate))
-    rejects(gate_first_contract, changed(writer, "        let profiles = ProfileStore.shared\n        // The gate comes first",
+    rejects(gate_first_contract, changed(writer, "        let profiles = ProfileStore.shared\n        let input =",
                                          "        let profiles = ProfileStore.shared\n        _ = CoreBridge.shared.boardRows\n"
-                                         "        // The gate comes first"))
+                                         "        let input ="))
     rejects(gate_first_contract, changed(writer, "        " + INTENT_GUARD + "\n",
                                          "        guard gate.continueWatching else { return }\n        " + INTENT_GUARD + "\n"))
 
@@ -2573,6 +2573,415 @@ def _() -> None:
                                            'cp "$dir/preview.swift" "$dir/rows/"'), test, workflow)
     rejects(for_you_test_contract, script, changed(test, "landing.interestRowItems(from: rows,",
                                                    "landing.interestRowItems(from: landing.interestRows,"), workflow)
+
+
+# The shelf's settings on Apple TV
+
+SETTINGS = ROOT / "app/SourcesTV/SettingsView.swift"
+BACKUP = ROOT / "app/SourcesShared/SettingsBackup.swift"
+WRITER_SOURCE = "app/SourcesTV/TopShelfSnapshotWriter.swift"
+BACKUP_SOURCE = "app/SourcesShared/SettingsBackup.swift"
+TV_SOURCES = "app/SourcesTV/"
+SHELF_KEYS = ("showRecommendedKey", "styleKey", "pinOptInSaltKey", "pinnedProfileVisibleKeyPrefix")
+SYNCED_KEYS = ("showKey", "showRecommendedKey", "styleKey")
+DEVICE_LOCAL_KEYS = ("pinOptInSaltKey",)
+DEVICE_LOCAL_PREFIXES = ("pinnedProfileVisibleKeyPrefix",)
+LOCAL_KEYS_LIST = "static let deviceLocalKeys: Set<String> = ["
+LOCAL_PREFIXES_LIST = "static let deviceLocalKeyPrefixes: [String] = ["
+APPEARANCE = "private var appearanceSection: some View"
+TOP_SHELF_SETTINGS = "private var topShelfSettings: some View"
+SHIPS_TOP_SHELF = "private static let shipsTopShelf = TopShelfSnapshot.topShelfBundle(for: .main) != nil"
+SHIPPED_BRANCH = "if Self.shipsTopShelf {"
+PIN_BRANCH = "if profiles.active?.hasPin == true {"
+CW_LABEL = "Continue Watching on the TV Home screen"
+RECOMMENDED_LABEL = "Recommended on the TV Home screen"
+STYLE_LABEL = "TV Home screen style"
+PIN_LABEL = "Show this profile on the TV Home screen"
+CW_CAPTION = ("Puts what you are part-way through on the Apple TV Home screen, above the apps, so it is one press "
+              "away. Hide it to keep your viewing off that screen.")
+RECOMMENDED_CAPTION = ("Adds titles from your For You interests, or from the built-in catalog, next to what you are "
+                       "watching. They show on the Apple TV Home screen without opening VortX, where anyone in the room "
+                       "can see them. Kids profiles never show these.")
+STYLE_CAPTION = ("Spotlight shows one large title at a time with wide artwork. Rows shows posters in a line with a "
+                 "progress stripe. VortX uses Rows by itself whenever it does not have wide artwork for your titles.")
+PIN_CAPTION = ("This profile has a PIN, and the TV Home screen is visible without it. VortX keeps this profile off that "
+               "screen unless you choose Show. Changing or removing the PIN turns this off again.")
+LITE_LINE = "The TV Home screen shelf is part of VortX. VortX Lite does not include it."
+STYLE_CHOICES = ("Spotlight", "Rows")
+NEW_SETTINGS_STRINGS = (RECOMMENDED_LABEL, RECOMMENDED_CAPTION, STYLE_LABEL, STYLE_CAPTION, PIN_LABEL, PIN_CAPTION,
+                        LITE_LINE) + STYLE_CHOICES
+SETTINGS_STORAGE = ("@AppStorage(TopShelfSnapshotWriter.showKey) private var topShelfCWStored: Bool?",
+                    "@AppStorage(TopShelfSnapshotWriter.showRecommendedKey) private var topShelfRecommended: Bool?",
+                    "@AppStorage(TopShelfSnapshotWriter.styleKey) private var topShelfStyle = "
+                    "TopShelfSnapshot.Layout.spotlight.rawValue")
+RECOMMENDED_GET = ('() -> String in TopShelfPlan.effectiveShowRecommended(stored: topShelfRecommended, '
+                   'showContinueWatchingStored: topShelfCWStored) ? "1" : "0"')
+PIN_GET = ('() -> String in _ = topShelfPinRevision return TopShelfSnapshotWriter.isPinnedProfileVisible('
+           'profiles.activeID) ? "1" : "0"')
+PIN_SET = ('(choice: String) -> Void in TopShelfSnapshotWriter.setPinnedProfileVisible(choice == "1", '
+           'profileID: profiles.activeID) topShelfPinRevision &+= 1 TopShelfSnapshotWriter.publishCurrent()')
+PUBLISH = "TopShelfSnapshotWriter.publishCurrent()"
+VARIANT_WORDS = re.compile(r"(?i)(?<![A-Za-z0-9])(?:full|lite|pro|plus|premium|max|basic)(?![A-Za-z0-9])")
+LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+INSTALL_SETTINGS = "private static func installSettingsObserver()"
+CURRENT_SETTINGS = "private static func currentSettings()"
+SHELF_SETTINGS = "private struct ShelfSettings: Equatable"
+SETTINGS_OBSERVER = ("guard !settingsObserverInstalled else { return } settingsObserverInstalled = true "
+                     "NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, "
+                     "queue: .main) { _ in MainActor.assumeIsolated { () -> Void in guard let used = lastSettings, "
+                     "used != currentSettings() else { return } publishCurrent() } }")
+GATE_INPUT = "let input = gateInput(profiles: profiles)"
+RECORD_SETTINGS = "lastSettings = ShelfSettings(gate: input, style: requestedLayout)"
+GATE_FROM_INPUT = "let gate = TopShelfPlan.gate(input)"
+PIN_VISIBLE = "static func isPinnedProfileVisible("
+SET_PIN_VISIBLE = "static func setPinnedProfileVisible("
+PIN_SALT = "private static func pinOptInSalt()"
+
+
+def app_sources() -> Dict[str, str]:
+    """Every Swift source the apps and the extension compile, by its path from the repository root."""
+    return {path.relative_to(ROOT).as_posix(): read(path) for path in sorted(ROOT.glob("app/Sources*/**/*.swift"))}
+
+
+def writer_key(writer: str, name: str) -> str:
+    """The value of the one `static let <name> = "..."` declaration of the writer."""
+    found = re.findall(rf'static let {name} = "([^"]+)"', scan(writer, keep_literals=True))
+    if len(found) != 1:
+        raise ValueError(f"the writer does not declare {name} exactly once")
+    return found[0]
+
+
+def list_literals(code: str, anchor: str) -> List[str]:
+    """The string literals of the one array or set literal that opens with `anchor`, in comment-free code."""
+    if code.count(anchor) != 1:
+        raise ValueError(f"expected exactly one {anchor!r}")
+    opening = code.index(anchor) + len(anchor) - 1
+    return LITERAL.findall(code[opening:closing(code, opening, "[]")])
+
+
+def shelf_keys_contract(writer: str, settings: str, sources: Dict[str, str]) -> None:
+    """Each shelf key is typed once, in the writer, and every other tvOS source refers to it by name.
+
+    The settings screen reads the two synced settings through the writer's constants. A tvOS file that types a key
+    again can drift from the one the writer reads. No source outside tvOS names a shelf key, except the sync lists
+    in `SettingsBackup.swift`, which every platform compiles and which keep the device-local ones off the account:
+    the iPhone, iPad and Mac apps have no Top Shelf and gain no row for it.
+    """
+    for name in SHELF_KEYS:
+        value = writer_key(writer, name)
+        quoted = '"' + value + ('' if value.endswith(".") else '"')
+        if writer.count(quoted) != 1:
+            raise ValueError(f"the writer types {value!r} more than once")
+        for path, text in sources.items():
+            if path == WRITER_SOURCE or quoted not in text:
+                continue
+            if path.startswith(TV_SOURCES):
+                raise ValueError(f"{path} types the shelf key {value!r} instead of naming the writer's constant")
+            if path != BACKUP_SOURCE:
+                raise ValueError(f"{path}, outside tvOS, names the shelf key {value!r}")
+    storage = squeeze(scan(settings, keep_literals=False))
+    for line in SETTINGS_STORAGE:
+        if squeeze(line) not in storage:
+            raise ValueError(f"the settings screen does not store through {line!r}")
+
+
+def backup_contract(writer: str, backup: str) -> None:
+    """The salt and every profile's opt-in stay on this device; the two new settings sync like the existing one.
+
+    The salt and the opt-in markers describe this Apple TV only, and an opt-in that travelled would put a PIN profile
+    on another television's Home screen. The show and style settings are the viewer's choices and sync, so two Apple
+    TVs on one account agree.
+    """
+    code = scan(backup, keep_literals=True)
+    local = set(list_literals(code, LOCAL_KEYS_LIST))
+    prefixes = list_literals(code, LOCAL_PREFIXES_LIST)
+    for name in DEVICE_LOCAL_KEYS:
+        if writer_key(writer, name) not in local:
+            raise ValueError(f"{name} is not in deviceLocalKeys")
+    for name in DEVICE_LOCAL_PREFIXES:
+        if writer_key(writer, name) not in prefixes:
+            raise ValueError(f"{name} is not in deviceLocalKeyPrefixes")
+    for name in SYNCED_KEYS:
+        value = writer_key(writer, name)
+        if value in local or any(value.startswith(prefix) for prefix in prefixes):
+            raise ValueError(f"the synced setting {name} is kept device-local")
+
+
+def binding_closures(text: str, label: str) -> Tuple[str, str]:
+    """The get and the set closure of the one choice row labelled `label`, read from text that keeps literals."""
+    anchor = f'choiceRow(String(localized: "{label}")'
+    if text.count(anchor) != 1:
+        raise ValueError(f"expected exactly one choice row labelled {label!r}")
+    opening = text.index(anchor) + len("choiceRow")
+    call = text[opening:closing(text, opening, "()") + 1]
+    parts: List[str] = []
+    for name in ("get:", "set:"):
+        if call.count(name) != 1:
+            raise ValueError(f"the row {label!r} has no single {name} closure")
+        start = call.index("{", call.index(name))
+        parts.append(call[start + 1:closing(call, start)])
+    return parts[0], parts[1]
+
+
+def branches(body: str) -> Tuple[str, str]:
+    """The two branches of the one `if Self.shipsTopShelf { } else { }` that makes up `body`."""
+    if not body.strip().startswith(SHIPPED_BRANCH):
+        raise ValueError("the shelf settings are not one choice between the shelf's rows and the VortX Lite line")
+    opening = body.index("{", body.index(SHIPPED_BRANCH))
+    end = closing(body, opening)
+    rest = body[end + 1:].strip()
+    if not rest.startswith("else {"):
+        raise ValueError("the shelf settings have no line for an app without the shelf")
+    other = rest.index("{")
+    finish = closing(rest, other)
+    if rest[finish + 1:].strip():
+        raise ValueError("the shelf settings show something beside the choice between rows and the VortX Lite line")
+    return body[opening + 1:end], rest[other + 1:finish]
+
+
+def product_words_contract(text: str) -> None:
+    """`text` holds no long dash and names no product but VortX and VortX Lite, and no variant word."""
+    for dash in LONG_DASHES:
+        if dash in text:
+            raise ValueError(f"a shelf setting holds a long dash: {text!r}")
+    rest = re.sub(r"VortX Lite(?![A-Za-z0-9])", " ", text)
+    if re.search(r"VortX[A-Za-z0-9]", rest):
+        raise ValueError(f"a shelf setting names a product other than VortX and VortX Lite: {text!r}")
+    rest = re.sub(r"VortX(?![A-Za-z0-9])", " ", rest)
+    if VARIANT_WORDS.search(rest):
+        raise ValueError(f"a shelf setting uses a variant word: {text!r}")
+
+
+def settings_rows_contract(settings: str, catalog: str) -> None:
+    """The shelf's rows, their captions and the VortX Lite line, exactly as the design gives them.
+
+    VortX shows four rows: Continue Watching, Recommended, the style and, only while the active profile has a PIN,
+    that profile's own choice. VortX Lite ships no extension and shows one line saying so instead of controls that
+    would do nothing. Every row publishes from its setter, so nothing is chained on a section body. The recommended
+    row reads the plan's default, which follows a Hide already stored for Continue Watching. The PIN row reads the
+    active profile inside both of its closures, because the shell is mounted once and a value captured when this
+    view was made could address the previous profile's choice. The strings are in the string catalog.
+    """
+    text, code = scan(settings, keep_literals=True), scan(settings, keep_literals=False)
+    if SHIPS_TOP_SHELF not in squeeze(code):
+        raise ValueError("the settings screen does not decide the shelf rows by whether the app ships the extension")
+    if len(calls(code, "topShelfBundle")) != 1:
+        raise ValueError("the settings screen asks for the extension's bundle more than once")
+    if block(code, APPEARANCE).count("topShelfSettings") != 1 or code.count("topShelfSettings") != 2:
+        raise ValueError("the shelf settings are not shown once, in the Appearance section")
+    body = block(text, TOP_SHELF_SETTINGS)
+    shipped, lite = branches(body)
+    if LITERAL.findall(lite) != [LITE_LINE] or mentions(lite, "choiceRow") or mentions(lite, "Binding"):
+        raise ValueError("an app without the shelf shows something other than the one VortX Lite line")
+    for literal in LITERAL.findall(body):
+        product_words_contract(literal)
+    for label in (CW_LABEL, RECOMMENDED_LABEL, STYLE_LABEL, PIN_LABEL):
+        if text.count('"' + label + '"') != 1 or f'choiceRow(String(localized: "{label}")' not in shipped:
+            raise ValueError(f"the row {label!r} is missing, or shown outside the shelf settings")
+    for caption in (CW_CAPTION, RECOMMENDED_CAPTION, STYLE_CAPTION, PIN_CAPTION):
+        if text.count('"' + caption + '"') != 1 or f'Text("{caption}")' not in shipped:
+            raise ValueError(f"the caption {caption[:40]!r} is not shown verbatim, once, under its row")
+    for choice in STYLE_CHOICES:
+        if f'String(localized: "{choice}")' not in shipped:
+            raise ValueError(f"the style row has no localized choice {choice!r}")
+    if shipped.count(PIN_BRANCH) != 1:
+        raise ValueError("the PIN row is not shown only while the active profile has a PIN")
+    pin = block(shipped, PIN_BRANCH)
+    if f'choiceRow(String(localized: "{PIN_LABEL}")' not in pin or f'Text("{PIN_CAPTION}")' not in pin:
+        raise ValueError("the PIN row is shown while the active profile has no PIN")
+    for label in (CW_LABEL, RECOMMENDED_LABEL, STYLE_LABEL, PIN_LABEL):
+        if PUBLISH not in binding_closures(shipped, label)[1]:
+            raise ValueError(f"the row {label!r} does not publish from its setter")
+    get, put = binding_closures(shipped, RECOMMENDED_LABEL)
+    if squeeze(get) != RECOMMENDED_GET or not re.search(r"\btopShelfRecommended\s*=", put):
+        raise ValueError("the recommended row does not read the plan's default or does not store its choice")
+    get, put = binding_closures(shipped, STYLE_LABEL)
+    if "TopShelfSnapshot.Layout.rows.rawValue" not in get or not re.search(r"\btopShelfStyle\s*=", put):
+        raise ValueError("the style row does not read and store the layout the writer reads")
+    get, put = binding_closures(shipped, PIN_LABEL)
+    if squeeze(get) != PIN_GET or squeeze(put) != PIN_SET:
+        raise ValueError("the PIN row does not read the active profile inside both of its closures")
+    for name in ("onChange", "onReceive", "task", "onAppear"):
+        if re.search(rf"\.\s*{name}\s*\(", scan(body, keep_literals=False)):
+            raise ValueError(f"the shelf settings chain .{name} instead of publishing from their setters")
+    if re.search(r"\.\s*(?:onChange|onReceive)\s*\(\s*(?:of:\s*)?topShelf", code):
+        raise ValueError("a shelf setting is observed by a chained modifier")
+    strings = json.loads(catalog)["strings"]
+    for key in NEW_SETTINGS_STRINGS:
+        if key not in strings:
+            raise ValueError(f"the string catalog has no entry for {key[:40]!r}")
+
+
+def settings_observer_contract(writer: str) -> None:
+    """A change to the effective settings while the app runs republishes, and nothing else does.
+
+    The observer is the form the sync manager already uses: the main queue and `MainActor.assumeIsolated`, so it
+    stays in the delivery turn. It compares the whole gate input and the requested layout with what the last
+    publication recorded, before that publication decided anything, and publishes only on a difference. A write
+    that changes neither, such as the one store of a derived Hide, therefore cannot loop.
+    """
+    code = scan(writer, keep_literals=False)
+    if not main_actor_function(code, "installSettingsObserver"):
+        raise ValueError("the settings observer is not installed on the main actor")
+    if squeeze(block(code, INSTALL_SETTINGS)) != SETTINGS_OBSERVER:
+        raise ValueError("the settings observer is not the main-queue observer that republishes only on a change")
+    installs = calls(code, "installSettingsObserver")
+    if len(installs) != 1 or enclosing(code, installs[0][0]) != "publishCurrent":
+        raise ValueError("the settings observer is not installed by publishCurrent alone")
+    if squeeze(block(code, CURRENT_SETTINGS)) != "ShelfSettings(gate: gateInput(profiles: ProfileStore.shared), " \
+                                                 "style: requestedLayout)":
+        raise ValueError("the settings compared are not the whole gate input and the requested layout")
+    if squeeze(block(code, SHELF_SETTINGS)) != "let gate: TopShelfPlan.GateInput let style: TopShelfSnapshot.Layout":
+        raise ValueError("the recorded settings are not the gate input and the layout")
+    current = block(code, PUBLISH_CURRENT)
+    places = [current.find(line) for line in (GATE_INPUT, RECORD_SETTINGS, GATE_FROM_INPUT)]
+    if min(places) < 0 or places != sorted(places):
+        raise ValueError("publishCurrent does not record the settings it gates on before it decides anything")
+    if len(re.findall(r"(?<![A-Za-z0-9_.])lastSettings\s*=", code)) != 1:
+        raise ValueError("the recorded settings are written outside publishCurrent")
+
+
+def pin_opt_in_contract(writer: str) -> None:
+    """A PIN profile's choice is stored as the marker of its current PIN, or removed, and read back the same way.
+
+    A plain flag would outlive the PIN it was given under. The salt is made in one place, once.
+    """
+    code = scan(writer, keep_literals=False)
+    if "TopShelfPlan.pinOptInIsOn(" not in block(code, PIN_VISIBLE):
+        raise ValueError("a PIN profile's choice is not read as the marker of its current PIN")
+    setter = block(code, SET_PIN_VISIBLE)
+    if "TopShelfPlan.pinOptInMarker(" not in setter or "defaults.removeObject(forKey: key)" not in setter:
+        raise ValueError("a PIN profile's choice is not stored as the marker of its PIN, or not removed")
+    if re.search(r"\.\s*set\s*\(\s*(?:true|false)\b", setter):
+        raise ValueError("a PIN profile's choice is stored as a plain flag")
+    for index, _ in calls(code, "pinOptInSalt"):
+        if enclosing(code, index) != "setPinnedProfileVisible":
+            raise ValueError("the salt is asked for outside the store of a choice")
+    writes = [match.start() for match in re.finditer(r"forKey:\s*pinOptInSaltKey", code)]
+    if [enclosing(code, index) for index in writes] not in (["gateInput", "isPinnedProfileVisible", "pinOptInSalt",
+                                                              "pinOptInSalt"],):
+        raise ValueError("the salt is read or written outside the opt-in and the gate")
+
+
+@check("each shelf key is typed once, in the writer, and named by every other tvOS file; no other platform names one")
+def _() -> None:
+    shelf_keys_contract(read(WRITER), read(SETTINGS), app_sources())
+
+
+@check("a tvOS file that types a shelf key, or an iPhone, iPad or Mac file that names one, is refused")
+def _() -> None:
+    writer, settings, sources = read(WRITER), read(SETTINGS), app_sources()
+    retyped = changed(settings, "@AppStorage(TopShelfSnapshotWriter.styleKey)", '@AppStorage("vortx.topShelf.style")')
+    rejects(shelf_keys_contract, writer, retyped, {**sources, "app/SourcesTV/SettingsView.swift": retyped})
+    mirrored = 'let shelfStyle = "vortx.topShelf.style"\n'
+    rejects(shelf_keys_contract, writer, settings, {**sources, "app/SourcesiOS/iOSSettingsView.swift": mirrored})
+    shared = 'let salt = "vortx.topShelf.pinOptInSalt"\n'
+    rejects(shelf_keys_contract, writer, settings, {**sources, "app/SourcesShared/ProfilesView.swift": shared})
+    twice = writer + '\nlet again = "vortx.topShelf.showRecommended"\n'
+    rejects(shelf_keys_contract, twice, settings, sources)
+
+
+@check("the salt and every profile's opt-in stay on the device, and the show and style settings sync")
+def _() -> None:
+    backup_contract(read(WRITER), read(BACKUP))
+
+
+@check("a sync list that lets the salt or an opt-in travel, or keeps a synced setting local, is refused")
+def _() -> None:
+    writer, backup = read(WRITER), read(BACKUP)
+    rejects(backup_contract, writer, changed(backup, '        "vortx.topShelf.pinOptInSalt",\n', ""))
+    rejects(backup_contract, writer, changed(backup, '        "vortx.topShelf.pinnedProfileVisible.",\n', ""))
+    rejects(backup_contract, writer, changed(backup, '        "vortx.topShelf.pinOptInSalt",\n',
+                                             '        "vortx.topShelf.pinOptInSalt",\n        "vortx.topShelf.style",\n'))
+    rejects(backup_contract, writer, changed(backup, '        "vortx.topShelf.pinnedProfileVisible.",\n',
+                                             '        "vortx.topShelf.pinnedProfileVisible.",\n        "vortx.topShelf.",\n'))
+
+
+@check("the shelf rows and captions are verbatim, publish from their setters, and VortX Lite shows one line instead")
+def _() -> None:
+    settings_rows_contract(read(SETTINGS), read(STRINGS))
+
+
+@check("a caption reworded, a variant word, a long dash or a row without its publication is refused")
+def _() -> None:
+    settings, catalog = read(SETTINGS), read(STRINGS)
+    rejects(settings_rows_contract, changed(settings, "Kids profiles never show these.", "Kids profiles never see these."),
+            catalog)
+    rejects(settings_rows_contract, changed(settings, '            Text("' + STYLE_CAPTION + '")\n',
+                                            '            Text("' + STYLE_CAPTION + '")\n'
+                                            '            Text("The Pro shelf comes with VortX Plus.")\n'), catalog)
+    rejects(settings_rows_contract, changed(settings, "VortX uses Rows by itself", "VortX uses Rows by itself \u2014"),
+            catalog)
+    for label in (RECOMMENDED_LABEL, STYLE_LABEL, PIN_LABEL):
+        get, put = binding_closures(scan(settings, keep_literals=True), label)
+        rejects(settings_rows_contract, changed(settings, put, put.replace(PUBLISH, "_ = ()")), catalog)
+    rejects(settings_rows_contract, settings, catalog.replace('"' + PIN_CAPTION + '"', '"A PIN caption"', 1))
+
+
+@check("a recommended row that ignores the default, a PIN row that captures its profile, or a chained observer is refused")
+def _() -> None:
+    settings, catalog = read(SETTINGS), read(STRINGS)
+    rejects(settings_rows_contract, changed(settings, "showContinueWatchingStored: topShelfCWStored)",
+                                            "showContinueWatchingStored: nil)"), catalog)
+    rejects(settings_rows_contract, changed(settings, "TopShelfPlan.effectiveShowRecommended(stored: topShelfRecommended,",
+                                            "(topShelfRecommended ?? true) || TopShelfPlan.effectiveShowRecommended("
+                                            "stored: topShelfRecommended,"), catalog)
+    rejects(settings_rows_contract, changed(settings, "TopShelfSnapshotWriter.isPinnedProfileVisible(profiles.activeID)",
+                                            "TopShelfSnapshotWriter.isPinnedProfileVisible(pinProfile)"), catalog)
+    rejects(settings_rows_contract, changed(settings, 'choice == "1", profileID: profiles.activeID)',
+                                            'choice == "1", profileID: pinProfile)'), catalog)
+    rejects(settings_rows_contract, changed(settings, "            " + PIN_BRANCH + "\n", "            if true {\n"), catalog)
+    rejects(settings_rows_contract, changed(settings, "            topShelfSettings\n",
+                                            "            topShelfSettings\n"
+                                            "                .onChange(of: topShelfStyle) { TopShelfSnapshotWriter.publishCurrent() }\n"),
+            catalog)
+
+
+@check("an app without the extension that shows controls, or no VortX Lite line, is refused")
+def _() -> None:
+    settings, catalog = read(SETTINGS), read(STRINGS)
+    rejects(settings_rows_contract, changed(settings, SHIPS_TOP_SHELF, SHIPS_TOP_SHELF.replace(" != nil", " == nil || true")),
+            catalog)
+    lite = '            Text("' + LITE_LINE + '")\n'
+    rejects(settings_rows_contract, changed(settings, lite, lite + "            choiceRow(String(localized: \"Lite\"), "
+                                                                   "[(\"1\", \"Show\")], selection: .constant(\"1\"))\n"),
+            catalog)
+    rejects(settings_rows_contract, changed(settings, lite, '            Text("Coming soon.")\n'), catalog)
+
+
+@check("a settings change while the app runs republishes, compared over the whole gate input and the style")
+def _() -> None:
+    settings_observer_contract(read(WRITER))
+
+
+@check("an observer that republishes on every write, off the delivery turn, or against a partial record is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(settings_observer_contract, changed(writer, "                guard let used = lastSettings, used != "
+                                                        "currentSettings() else { return }\n", ""))
+    rejects(settings_observer_contract, changed(writer, "object: nil, queue: .main) { _ in\n",
+                                                "object: nil, queue: nil) { _ in\n"))
+    rejects(settings_observer_contract, changed(writer, "            MainActor.assumeIsolated { () -> Void in\n",
+                                                "            Task { @MainActor () -> Void in\n"))
+    rejects(settings_observer_contract, changed(writer, "        " + GATE_FROM_INPUT + "\n",
+                                                "        let gate = TopShelfPlan.gate(gateInput(profiles: profiles))\n"))
+    rejects(settings_observer_contract, changed(writer, "style: requestedLayout)\n    }\n",
+                                                "style: .spotlight)\n    }\n"))
+    rejects(settings_observer_contract, changed(writer, "        installSettingsObserver()\n", ""))
+
+
+@check("a PIN profile's choice is the marker of its current PIN, never a plain flag")
+def _() -> None:
+    pin_opt_in_contract(read(WRITER))
+
+
+@check("a PIN choice stored as a flag, or a salt made outside the store of a choice, is refused")
+def _() -> None:
+    writer = read(WRITER)
+    marker = "defaults.set(TopShelfPlan.pinOptInMarker(profileID: profileID.uuidString, pin: pin, salt: pinOptInSalt()),"
+    rejects(pin_opt_in_contract, changed(writer, marker, "defaults.set(true,"))
+    rejects(pin_opt_in_contract, changed(writer, "        let salt = defaults.string(forKey: pinOptInSaltKey)\n",
+                                         "        let salt = pinOptInSalt()\n"))
 
 
 # The workflow runs this contract
