@@ -79,7 +79,25 @@ enum ProfileMutationPresentationTests {
         precondition(view.contains("if let route = toolsRoute { closeTools(route.id) }"))
         precondition(view.contains("accountHelpDiagnosticGrant = nil"))
         precondition(view.contains("toolsRoute = nil\n        profileAction.cancel()"))
-        precondition(view.contains("action.errorMessage != nil || sync.accountRestoreState == .failed"))
+        // A failed or incomplete restore cannot prove the roster has no PIN-protected profile, so failure
+        // state narrows the diagnostic grant to recovery-only and never widens it to the device-wide export.
+        let readyRosterExport: String = [
+            "    private var exportAllowedBeforeProfile: Bool {",
+            "        nativeSync.isSignedIn && nativeSync.accountRestoreState == .ready &&",
+            "            !nativeSync.accountReconnectRequired && profileAction.errorMessage == nil &&",
+            "            !store.profiles.isEmpty && !store.profiles.contains { $0.pin != nil }",
+            "    }",
+            "",
+        ].joined(separator: "\n")
+        precondition(view.contains(readyRosterExport))
+        precondition(view.contains("let recoveryOnly = !exportAllowedBeforeProfile"))
+        precondition(view.contains("return .init(allowed: permitted, credential: credential, recoveryOnly: recoveryOnly, admission: { [self] in"))
+        precondition(view.contains("manualAdmission() && self.pinTarget == nil && (recoveryOnly || self.exportAllowedBeforeProfile)"))
+        precondition(!view.contains("errorMessage != nil { return true }") && !view.contains(".failed { return true }"))
+        // The live failure state still decides only where focus lands: Tools and the tvOS recovery focus.
+        let failureFocus: String = "nativeSync.accountReconnectRequired || profileAction.errorMessage != nil || nativeSync.accountRestoreState == .failed"
+        precondition(view.components(separatedBy: failureFocus).count == 3)
+        precondition(view.contains("focusDiagnostics: " + failureFocus + ","))
         print("PASS actual profile mutation presentation: acknowledgement, failure, retry, duplicate taps, cancelled late completion, captured native UI targets")
     }
 
