@@ -1701,6 +1701,7 @@ class VortXSyncManager internal constructor(
         operations.snapshot { bindLibraryAccount(session?.account?.id) }
         AddonTombstones.activateAccount(session?.account?.id)
         AddonPrefsStore.activateAccount(session?.account?.id)
+        com.vortx.android.profile.LastStreamStore.activateAccount(session?.account?.id)
     }
 
     /**
@@ -1740,6 +1741,7 @@ class VortXSyncManager internal constructor(
             bindLibraryAccount(persisted?.account?.id)
             AddonTombstones.activateAccount(persisted?.account?.id)
             AddonPrefsStore.activateAccount(persisted?.account?.id)
+            com.vortx.android.profile.LastStreamStore.activateAccount(persisted?.account?.id)
             _account.value = persisted?.account
         } else if (
             !sessionTruthMatches(live, persisted) ||
@@ -2460,6 +2462,7 @@ class VortXSyncManager internal constructor(
                 bindLibraryAccount(null)
                 AddonTombstones.activateAccount(null)
                 AddonPrefsStore.activateAccount(null)
+                com.vortx.android.profile.LastStreamStore.activateAccount(null)
                 _account.value = null
                 publishSessionUiState(SessionUiState.SignedOut)
                 nativeGateway?.retire()
@@ -2497,6 +2500,7 @@ class VortXSyncManager internal constructor(
         bindLibraryAccount(testSession.account.id)
         AddonTombstones.activateAccount(testSession.account.id)
         AddonPrefsStore.activateAccount(testSession.account.id)
+        com.vortx.android.profile.LastStreamStore.activateAccount(testSession.account.id)
         _account.value = testSession.account
         publishSessionUiState(SessionUiState.SignedIn(testSession.account))
         syncState.setLastVersion(testSession.account.id, highWaterVersion)
@@ -2661,6 +2665,7 @@ class VortXSyncManager internal constructor(
             _account.value = session.account
             AddonTombstones.activateAccount(session.account.id)
             AddonPrefsStore.activateAccount(session.account.id)
+            com.vortx.android.profile.LastStreamStore.activateAccount(session.account.id)
         }
     }
 
@@ -5048,6 +5053,7 @@ class VortXSyncManager internal constructor(
                         bindLibraryAccount(account.id)
                         AddonTombstones.activateAccount(account.id)
                         AddonPrefsStore.activateAccount(account.id)
+                        com.vortx.android.profile.LastStreamStore.activateAccount(account.id)
                         _account.value = account
                         publishSessionUiState(SessionUiState.SignedIn(account))
                         completion?.record(capturePickerCompletionOwner())
