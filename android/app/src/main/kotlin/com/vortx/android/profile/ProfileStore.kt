@@ -824,6 +824,7 @@ class ProfileStore private constructor(context: Context) {
     /** Remove a profile (never the last one). Mirrors Apple `remove`. */
     fun remove(profile: UserProfile): SwitchOutcome? = withDirectProfileWrite {
         applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))
+        com.vortx.android.player.subtitles.SubtitleTimingMemory.purgeProfile(prefs, profile.id)
         SwitchOutcome.SameAccount
     }
 

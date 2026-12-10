@@ -130,6 +130,8 @@ object SettingsBackup {
         "kcinvalidated.",
         // Per-profile, per-series subtitle On/Off memory (SeriesSubtitleMemory); device-local like Apple's.
         "stremiox.seriesSubtitleMemory.",
+        // Per-profile hand subtitle timing (SubtitleTimingMemory), device-local on every app.
+        "vortx.subtitleTiming.v3.",
     )
 
     /** Old Keychain fallback slots contain credentials and must be scrubbed from pulled blobs. */
