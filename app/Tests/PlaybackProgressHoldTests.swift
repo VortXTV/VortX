@@ -15,6 +15,10 @@ struct PlaybackProgressHoldTests {
         releaseWithoutPendingWorkDoesNothing()
         everyPlayerMustRelease()
         quickPauseResumeKeepsHolding()
+        shortPauseThenResumeUploadsNothing()
+        longPauseUploadsExactlyOnce()
+        closeKeepsTheShortSettle()
+        closingAPausedPlayerBringsTheFlushForward()
         laterProgressUsesTheQuietWindow()
         flushCoversAnEngineFlushInTheSettleWindow()
         failureBackoffIsNeverShortened()
@@ -98,6 +102,105 @@ struct PlaybackProgressHoldTests {
         precondition(queue.waitsForPlayback(at: at(31 + Queue.playbackReleaseSettle)))
         precondition(queue.releasePlayback(owner: player, at: at(90)))
         precondition(queue.nextUploadDelay(now: at(90), failureBackoff: nil) == Queue.playbackReleaseSettle)
+    }
+
+    /// The production upload worker's decisions (VortXSyncManager.requestSyncSoon) with time as a fixture:
+    /// exit while playback holds, sleep the queue's delay, check again, then upload and acknowledge.
+    /// `resume` is the viewer pressing play at that time; it lands only if the worker is still asleep then.
+    /// Returns the upload times.
+    static func runWorker(_ queue: inout Queue, from start: TimeInterval,
+                          resume: (at: TimeInterval, owner: UUID)? = nil) -> [TimeInterval] {
+        var now = start
+        var uploads: [TimeInterval] = []
+        var resume = resume
+        while true {
+            if queue.waitsForPlayback(at: at(now)) { return uploads }
+            guard let delay = queue.nextUploadDelay(now: at(now), failureBackoff: nil) else { return uploads }
+            now += delay
+            if let play = resume, play.at <= now {
+                queue.holdForPlayback(owner: play.owner, at: at(play.at))
+                resume = nil
+            }
+            if queue.waitsForPlayback(at: at(now)) { return uploads }
+            if let remaining = queue.nextUploadDelay(now: at(now), failureBackoff: nil),
+               remaining > 0.05, !queue.hasUrgentPush { continue }
+            uploads.append(now)
+            queue.acknowledge(queue.generation, accepted: true)
+            if !queue.hasPendingPush { return uploads }
+        }
+    }
+
+    static func shortPauseThenResumeUploadsNothing() {
+        let player = UUID()
+        var queue = Queue()
+        queue.holdForPlayback(owner: player, at: t0)
+        queue.request(progressOnly: true, at: at(20))
+        precondition(queue.releasePlayback(owner: player, settle: Queue.playbackPauseSettle, at: at(30)))
+        precondition(queue.nextUploadDelay(now: at(30), failureBackoff: nil) == Queue.playbackPauseSettle)
+        // The viewer plays again three seconds later, while the pause worker is still asleep.
+        let uploads = runWorker(&queue, from: 30, resume: (at: 33, owner: player))
+        precondition(uploads.isEmpty, "a three second pause must not upload the account")
+        precondition(queue.hasPendingPush && queue.waitsForPlayback(at: at(30 + Queue.playbackPauseSettle)))
+        // Playback reports keep arriving; each later worker exits on the hold without uploading.
+        queue.request(progressOnly: true, at: at(53))
+        precondition(runWorker(&queue, from: 53).isEmpty)
+    }
+
+    static func longPauseUploadsExactlyOnce() {
+        precondition(Queue.playbackPauseSettle == 30)
+        let player = UUID()
+        var queue = Queue()
+        queue.holdForPlayback(owner: player, at: t0)
+        queue.request(progressOnly: true, at: at(20))
+        precondition(queue.releasePlayback(owner: player, settle: Queue.playbackPauseSettle, at: at(30)))
+        // The engine's own pause flush commits the paused position just after the release.
+        queue.request(progressOnly: true, at: at(30.5))
+        precondition(runWorker(&queue, from: 30.5) == [30 + Queue.playbackPauseSettle], "one upload, at the pause settle")
+        precondition(!queue.hasPendingPush && queue.nextUploadDelay(now: at(600), failureBackoff: nil) == nil)
+        // Playing again after the long pause holds as before; the next pause uploads once more.
+        queue.holdForPlayback(owner: player, at: at(900))
+        queue.request(progressOnly: true, at: at(920))
+        precondition(runWorker(&queue, from: 920).isEmpty)
+        precondition(queue.releasePlayback(owner: player, settle: Queue.playbackPauseSettle, at: at(930)))
+        precondition(runWorker(&queue, from: 930) == [930 + Queue.playbackPauseSettle])
+    }
+
+    static func closeKeepsTheShortSettle() {
+        precondition(Queue.playbackReleaseSettle == Queue.urgentDelay && Queue.playbackReleaseSettle < Queue.playbackPauseSettle)
+        let player = UUID()
+        var queue = Queue()
+        queue.holdForPlayback(owner: player, at: t0)
+        queue.request(progressOnly: true, at: at(20))
+        precondition(queue.releasePlayback(owner: player, settle: Queue.playbackReleaseSettle, at: at(30)))
+        precondition(runWorker(&queue, from: 30) == [30 + Queue.playbackReleaseSettle])
+    }
+
+    static func closingAPausedPlayerBringsTheFlushForward() {
+        let player = UUID(), other = UUID()
+        var queue = Queue()
+        queue.holdForPlayback(owner: player, at: t0)
+        queue.request(progressOnly: true, at: at(20))
+        precondition(queue.releasePlayback(owner: player, settle: Queue.playbackPauseSettle, at: at(30)))
+        // Closed five seconds into the pause: the close settle wins and a worker must restart for it.
+        precondition(queue.releasePlayback(owner: player, settle: Queue.playbackReleaseSettle, at: at(35)))
+        precondition(runWorker(&queue, from: 35) == [35 + Queue.playbackReleaseSettle])
+        // The flush is done: a later close of the same paused player has nothing to bring forward.
+        precondition(!queue.releasePlayback(owner: player, settle: Queue.playbackReleaseSettle, at: at(50)))
+
+        // A close never moves a flush later, and never flushes under another playing player.
+        var late = Queue()
+        late.holdForPlayback(owner: player, at: t0)
+        late.request(progressOnly: true, at: at(20))
+        _ = late.releasePlayback(owner: player, settle: Queue.playbackPauseSettle, at: at(30))
+        precondition(!late.releasePlayback(owner: player, settle: Queue.playbackReleaseSettle, at: at(59)))
+        precondition(late.nextUploadDelay(now: at(59), failureBackoff: nil) == 1)
+        var shared = Queue()
+        shared.holdForPlayback(owner: player, at: t0)
+        shared.holdForPlayback(owner: other, at: t0)
+        shared.request(progressOnly: true, at: at(20))
+        precondition(!shared.releasePlayback(owner: player, settle: Queue.playbackPauseSettle, at: at(30)))
+        precondition(!shared.releasePlayback(owner: player, settle: Queue.playbackReleaseSettle, at: at(35)))
+        precondition(shared.waitsForPlayback(at: at(35)), "the other player is still playing")
     }
 
     static func laterProgressUsesTheQuietWindow() {

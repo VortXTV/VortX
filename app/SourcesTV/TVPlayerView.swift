@@ -2071,7 +2071,8 @@ struct TVPlayerView: View {
         let integrityOwner = exitAcceptedLoadToken ?? coordinator.player?.activeLoadToken
         let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: integrityOwner)
         core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
-        VortXSyncManager.shared.releasePlaybackProgressUploads(owner: progressUploadHoldToken)
+        VortXSyncManager.shared.releasePlaybackProgressUploads(
+            owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
         LoopbackPlaybackAssertion.end()   // #130: release the loopback-playback background assertion
         invalidateNextEpisodePreparation(reason: "player view disappeared")
         invalidateLocalTrickplayCapture()
@@ -2340,8 +2341,10 @@ struct TVPlayerView: View {
                     }
                     // The engine writes position ticks at most every 30 s; make this one durable now.
                     core.flushNativeProgress()
-                    // A pause uploads the progress held while playing (held again on play, above).
-                    VortXSyncManager.shared.releasePlaybackProgressUploads(owner: progressUploadHoldToken)
+                    // A pause uploads the progress held while playing once it has lasted the pause settle
+                    // (held again on play, above, so a short pause uploads nothing).
+                    VortXSyncManager.shared.releasePlaybackProgressUploads(
+                        owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
                 } else if pendingBoundaryAdvanceAfterPlay {
                     pendingBoundaryAdvanceAfterPlay = false
                     autoAdvance()

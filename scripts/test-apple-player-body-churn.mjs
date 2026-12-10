@@ -128,14 +128,27 @@ check(/func waitsForPlayback\(at now: Date\) -> Bool/.test(pushQueue), 'PushQueu
 const worker = slice(sync, '    func requestSyncSoon(progressOnly: Bool = false) {', '\n    }\n');
 const waits = worker.split('self.nativePushQueue.waitsForPlayback(at: Date())').length - 1;
 check(waits === 2, `the upload worker must check the playback hold before and after sleeping (found ${waits})`);
-check(/func holdPlaybackProgressUploads\(owner: UUID\)/.test(sync) && /func releasePlaybackProgressUploads\(owner: UUID\)/.test(sync),
-  'sync manager exposes hold/release');
+check(/func holdPlaybackProgressUploads\(owner: UUID\)/.test(sync)
+  && /func releasePlaybackProgressUploads\(owner: UUID, settle: TimeInterval\)/.test(sync),
+  'sync manager exposes hold/release, and every release states its settle');
+check(/static let playbackPauseSettle: TimeInterval = 30\b/.test(pushQueue), 'a pause settles for 30 s before it uploads');
+check(/static let playbackReleaseSettle: TimeInterval = urgentDelay\b/.test(pushQueue), 'a close keeps the short settle');
+// The pause handler releases with the pause settle; the disappear teardown with the close settle.
+const teardown = {
+  PlayerScreen: slice(player, '            let disappearingOwner = coordinator.player?.activeLoadToken', '\n        }\n', 'PlayerScreen onDisappear'),
+  TVPlayerView: slice(tvPlayer, '    private func handlePlayerDisappear() {', '\n    }\n'),
+};
 for (const [label, source] of [['PlayerScreen', player], ['TVPlayerView', tvPlayer]]) {
   const owners = [...source.matchAll(/holdPlaybackProgressUploads\(owner: (\w+)\)/g)].map(m => m[1]);
   check(owners.length >= 2 && new Set(owners).size === 1,
     `${label} holds progress uploads at appear and on play, with one owner (found ${owners.join(', ') || 'none'})`);
-  const releases = source.split(`releasePlaybackProgressUploads(owner: ${owners[0]})`).length - 1;
-  check(releases >= 2, `${label} releases progress uploads on pause and on close (found ${releases})`);
+  const releases = [...source.matchAll(/releasePlaybackProgressUploads\(\s*owner: (\w+), settle: NativeForegroundSyncPolicy\.PushQueue\.(\w+)\)/g)];
+  const settles = releases.filter(m => m[1] === owners[0]).map(m => m[2]).sort();
+  check(settles.join(',') === 'playbackPauseSettle,playbackReleaseSettle',
+    `${label} releases once on pause and once on close (found ${settles.join(', ') || 'none'})`);
+  check(source.split('releasePlaybackProgressUploads(').length - 1 === 2, `${label} has an unrecognised release`);
+  const closes = [...teardown[label].matchAll(/settle: NativeForegroundSyncPolicy\.PushQueue\.(\w+)\)/g)].map(m => m[1]);
+  check(closes.join(',') === 'playbackReleaseSettle', `${label} closes with the short settle (found ${closes.join(', ') || 'none'})`);
 }
 
 if (failures.length) {

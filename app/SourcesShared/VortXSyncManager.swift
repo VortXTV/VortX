@@ -7267,9 +7267,10 @@ final class VortXSyncManager: ObservableObject {
         nativePushQueue.holdForPlayback(owner: owner)
     }
 
-    /// Pause or close: the progress held through playback uploads after a short settle.
-    func releasePlaybackProgressUploads(owner: UUID) {
-        guard nativePushQueue.releasePlayback(owner: owner) else { return }
+    /// Pause or close: the progress held through playback uploads after `settle`
+    /// (`PushQueue.playbackPauseSettle` for a pause, `PushQueue.playbackReleaseSettle` for a close).
+    func releasePlaybackProgressUploads(owner: UUID, settle: TimeInterval) {
+        guard nativePushQueue.releasePlayback(owner: owner, settle: settle) else { return }
         // A worker still sleeping on the old progress window would wait it out; the flush replaces it.
         // An executing upload is never cancelled (it clears this flag before uploading).
         if pendingSync != nil, pendingSyncAwaitsProgressWindow {

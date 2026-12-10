@@ -40,7 +40,8 @@ enum NativeForegroundSyncPolicy {
     ///
     /// A playing player holds progress-only work entirely (`holdForPlayback`): that upload runs on the main
     /// actor and hitched the picture every five minutes. Pause or close releases the hold and flushes the
-    /// held progress after `playbackReleaseSettle`. A real edit never waits for playback.
+    /// held progress after its settle: `playbackPauseSettle` for a pause, so a short pause uploads nothing,
+    /// and `playbackReleaseSettle` for a close. A real edit never waits for playback.
     struct PushQueue: Equatable {
         static let urgentDelay: TimeInterval = 2.5
         static let maxFailureBackoff: TimeInterval = 30
@@ -58,8 +59,11 @@ enum NativeForegroundSyncPolicy {
         /// First and latest progress reports not yet covered by an accepted upload.
         private var progressSince: Date?
         private var progressLatest: Date?
-        /// Same cadence as a real edit: a quick pause and resume re-engages the hold before it uploads.
+        /// Closing the player flushes at the cadence of a real edit.
         static let playbackReleaseSettle: TimeInterval = urgentDelay
+        /// Most pauses end within seconds. Playing again inside this window re-engages the hold, so the
+        /// account is not uploaded (on the main actor) just as the picture restarts.
+        static let playbackPauseSettle: TimeInterval = 30
         /// A player that never released (a missed disappear) cannot strand progress for a whole session.
         static let maxPlaybackHold: TimeInterval = 4 * 60 * 60
         /// Players currently playing. Device state, not account state: kept across `resetKeepingPlaybackHolds`.
@@ -77,12 +81,22 @@ enum NativeForegroundSyncPolicy {
             playbackFlushDue = nil
         }
 
-        /// Pause or close. True when this ended the last hold with work pending, so a worker must start.
+        /// Pause or close; held progress uploads `settle` later. True when a worker must start for it:
+        /// this ended the last hold, or brought an earlier release's flush forward, with work pending.
         @discardableResult
-        mutating func releasePlayback(owner: UUID, at now: Date = Date()) -> Bool {
-            guard playbackHolds.remove(owner) != nil, playbackHolds.isEmpty else { return false }
+        mutating func releasePlayback(owner: UUID, settle: TimeInterval = Self.playbackReleaseSettle,
+                                      at now: Date = Date()) -> Bool {
+            let due = now.addingTimeInterval(settle)
+            guard playbackHolds.remove(owner) != nil else {
+                // Closing a paused player: its pause already released the hold. The close settle may only
+                // bring that flush forward, never under another playing player.
+                guard playbackHolds.isEmpty, let pending = playbackFlushDue, due < pending else { return false }
+                playbackFlushDue = due
+                return hasPendingPush
+            }
+            guard playbackHolds.isEmpty else { return false }
             playbackHoldSince = nil
-            playbackFlushDue = now.addingTimeInterval(Self.playbackReleaseSettle)
+            playbackFlushDue = due
             return hasPendingPush
         }
 

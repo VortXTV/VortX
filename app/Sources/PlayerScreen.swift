@@ -3106,7 +3106,8 @@ struct PlayerScreen: View {
             invalidateLocalTrickplayCapture()
             cancelAssetSanityObservationDeadline()
             core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
-            VortXSyncManager.shared.releasePlaybackProgressUploads(owner: playbackGateToken)
+            VortXSyncManager.shared.releasePlaybackProgressUploads(
+                owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
             hideTask?.cancel(); hideTask = nil; loadTimeout?.cancel(); autoRetryTask?.cancel()
             stallWatchdog?.cancel(); recoveryDeadline?.cancel(); skipFetchTask?.cancel()
             cancelPostFrameResumeSeekWatchdog()
@@ -4125,9 +4126,12 @@ struct PlayerScreen: View {
                 if b { localNNTPStallRecovery.suspend() }
                 // The engine writes position ticks at most every 30 s; make the latest one durable on pause.
                 if b { core.flushNativeProgress() }
-                // A pause uploads the progress held while playing; playing again holds it once more.
-                if b { VortXSyncManager.shared.releasePlaybackProgressUploads(owner: playbackGateToken) }
-                else { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken) }
+                // A pause uploads the progress held while playing once it has lasted the pause settle;
+                // playing again holds it once more, so a short pause uploads nothing.
+                if b {
+                    VortXSyncManager.shared.releasePlaybackProgressUploads(
+                        owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
+                } else { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken) }
                 #if os(iOS) || os(macOS)
                 if b {
                     suspendAVReplacementFirstFrameDeadline()
