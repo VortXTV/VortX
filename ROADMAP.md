@@ -1,62 +1,96 @@
 # VortX roadmap
 
-This page separates what is available from what still needs work. It is a direction, not a promise of dates or version numbers. Released changes belong in the [changelog](CHANGELOG.md); an implemented source change is not automatically a published or device-verified fix.
+Where VortX is today, what is being built now, and roughly when the rest should arrive. The time windows are estimates, not promises. Each item ships when it works on the devices it is planned for, and the [changelog](CHANGELOG.md) lists what has actually been released.
 
-## Available now
+## Done
 
-- Native Apple TV, iPhone, iPad and Apple-silicon Mac packages.
-- Android phone, tablet and TV packages, still a technical preview.
-- VortX accounts with encrypted sync, profiles, optional Stremio import and Trakt/SIMKL integrations.
-- Cinematic browsing, Continue Watching, episode progress, catalog management, ranked sources and quality choices.
-- Per-profile interests, For You rows and smart collections. Basic Home/catalog hiding and reordering already exist.
-- Debrid, supported torrent and Usenet paths, personal media servers, network shares and bring-your-own live channels.
-- Backup/restore, library import/export and diagnostic export, including recovery entry points before normal browsing is available.
+Available now in [VortX 0.5.7](https://github.com/VortXTV/VortX/releases/tag/v0.5.7):
 
-These features do not imply identical behavior on every platform, provider or playback route. See [package differences](docs/RELEASE-ARTIFACTS.md).
+- Apps for Apple TV (VortX and VortX Lite), iPhone, iPad, Apple-silicon Mac and Android phones, tablets and TVs, plus the [web app](https://web.vortx.tv).
+- VortX accounts with end-to-end encrypted sync, profiles with optional PINs, and **Tools** in the profile picker to back up, repair, restore and verify an account or export diagnostics.
+- Cinematic Home, Discover, Library and Search, Continue Watching, For You rows, smart and nested Collections, saved playlists and **Surprise me** picks.
+- Add-ons (including self-hosted ones), debrid services, torrents in builds with the streaming server, Usenet, Plex, Jellyfin, Emby, network shares and your own live channels.
+- Ranked sources with quality details and filters, and player controls that hide three seconds after your last press.
+- AetherEngine as a player choice on Apple devices, add-on subtitles with automatic timing on the mpv player, audio presets and keyboard shortcuts.
+- Playback queues, offline playback of downloads, Google Cast, Trakt and SIMKL, and optional Stremio import.
 
-## Next priorities
+## In progress now (December 2026)
 
-### 1. Account recovery and saved-data safety
+We keep at most three pieces of work in progress at a time, so each one gets finished properly.
 
-Continue closing the reported profile/import failures, including [#262](https://github.com/VortXTV/VortX/issues/262) and [#265](https://github.com/VortXTV/VortX/issues/265), without discarding histories, pending edits, unknown legacy fields or encryption material. Finish the remaining household key-delivery and backup-ownership work with coordinated client/server validation.
+- **Subtitle timing you can see and fix.** Fix subtitle timing in seconds on every device: pick the line you just heard or tap twice, add your own subtitle file, see when VortX corrected the timing by itself, and get your timing back next time.
+- **Usenet that remembers.** Usenet releases that turned out to be dead are remembered and marked, and ones that played fine are marked too, so you stop retrying broken releases.
+- **One home layout everywhere.** Arrange your home rows once and see them the same way everywhere: hide, move and rename any catalog per profile, with a separate order for search results.
 
-Recovery must distinguish missing data from data that cannot be read. A loading or migration state should explain what is happening, retry safely and open the chosen profile when ready. It must not turn a failed read into an empty replacement account.
+## Early 2027
 
-### 2. Player responsiveness and reliable recovery
+**Player**
+- Player upgrades: see the time remaining or when a title ends, an optional clock, press and hold to speed up, swipe for brightness and volume on touch screens, and scroll to seek with a mouse or trackpad.
+- Better sound and picture: dialogue boost and night mode saved per profile, centre and bass controls, volume boost, audio delay remembered for each headphone or speaker, sound format controls for receivers, and automatic anime upscaling when it helps.
 
-Prioritize Apple TV control reveal and remote response, repeated native track work, visible-row updates and playback-queue contention. Continue the Mac seek/skip-credits EOF investigation without falsely marking unfinished episodes watched or advancing past them.
+**Usenet**
+- Usenet playback checks a release before it starts, plays through tiny gaps, uses backup providers only when needed, and moves on to the next working release at the same spot if one fails.
+- Set up Usenet with confidence: one button tests your providers and indexers, finds the best number of connections, shows how many searches you have left, and shows how well each provider and indexer performs.
 
-The 0.5.6 beta 2 recovery cap and reduced Up Next work are scoped improvements, not the end of the performance effort. Measure response time and smoothness on real hardware alongside synthetic tests.
+**Sources**
+- Cleaner source lists that match on every device: duplicate copies merge into one row, and detailed rules for movies, series and anime work the same everywhere, with a preview of what each rule hides.
 
-### 3. Apple integration and Swift 6
+**Profiles and devices**
+- The account owner can set app settings for any profile or for everyone at once, lock the ones that matter, and choose which profiles may add or remove add-ons.
+- Set up your TV from your phone: scan a code on the TV to send Usenet details, add-on links, keys and subtitle files, even when the phone is not on the same Wi-Fi.
 
-Complete the first-party Swift 6 migration across iOS, Mac, Full TV, Lite TV, helpers and their callers. Some isolated units and targets have migrated; the main apps are not all on Swift 6 yet.
+## Spring 2027
 
-Finish actor ownership, storage and queue integration against the actual SDK and app composition. Compiler-mode checks on a standalone unit do not establish that the entire app has migrated.
+**Subtitles**
+- Subtitles your way: choose which subtitle types come first, set position, boldness, outline and opacity, import your own fonts, keep your choice per series on every device, and keep subtitles with your downloads.
+- Automatic subtitle timing on every player and in the browser, checked against the whole film, including picture-based subtitles.
 
-### 4. Shared UI and maintainable code
+**Usenet**
+- Usenet releases are checked in the background while you watch, and small damaged spots play through smoothly instead of stopping playback.
+- Play Usenet releases packed in more archive formats, including encrypted, nested and oddly named ones, and play archive links offered by add-ons.
+- More ways to play Usenet: built-in search for supported Usenet services, cloud downloads that start playing as soon as they are ready, and sending to your own download server.
 
-Consolidate repeated controls, appearance rules and presentation logic so a shared change reaches all intended surfaces. Keep platform-specific focus, accessibility and player lifecycle behavior where it belongs.
+**Sources**
+- Source rows can show the real audio and subtitle tracks found in that exact file, marked as verified.
+- Make source lists your own: custom badges and rules, a choice of row layouts, search inside the source list, and saved quick filters that follow you to every device.
 
-Continue checking tint coverage, glass eligibility, Effects Off behavior, navigation backgrounds and disabled states. Avoid a cleanup that merely moves duplication or suppresses concurrency warnings.
+## Later in 2027
 
-### 5. Large libraries and engine efficiency
+**Faster starts and Usenet**
+- Faster, steadier starts: the quickest working copy wins, other copies of the same release are tried first if one stalls, and the next episode can be ready before you get there.
+- Damaged Usenet releases are repaired while you watch, using the recovery data that comes with them.
+- Dead releases reported by other viewers disappear from your list before you try them, without sharing anything about you.
 
-Reduce repeated history evidence, unnecessary full-state serialization and oversized deltas without trimming users' saved histories. Use bounded work, explicit ownership and measured allocation/latency checks. Complete the remaining database/service audit coverage; sampled or unread areas stay open.
+**Subtitles**
+- Subtitles get timed by listening to the dialogue, even when the video has no subtitle track to compare against.
+- Subtitles that fit your exact video are marked, a better fitting one can be chosen for you, and timing fixes are shared so the next viewer gets them right away.
+- Word-accurate subtitle timing from speech recognised on your device, including translated subtitles.
 
-### 6. Release reliability and queued reports
+**Devices together**
+- Use any of your devices as a remote for another: start a title on the TV from your phone, change tracks, and move playback between devices.
+- Share links that open VortX straight to a title or episode, and external players get your subtitles and skip markers.
+- Watch together with chat, reactions and who is ready, switch titles together, and chat from your phone while watching on the TV.
+- Use a game controller across the app, and show what you are watching as your status in your chat app.
 
-Correct the release dispatch-receipt producer and complete future release preflight before starting another packaging run. Preserve protected tags and original evidence rather than relabeling old builds.
+**Tracking, home and look**
+- Track what you watch with tracking add-ons and list services: your lists appear in your library and your progress syncs, with a clear consent screen for each.
+- A simple mode with fewer settings for anyone who wants it, and an idle screen on TVs that shows your shows and resumes with one press.
+- Custom themes: change colours, shapes and depth across every app, share them by file, link or code, and add your own styles on the web.
+- Optional content warnings at the start of a title, tied to profile age limits.
 
-[#267](https://github.com/VortXTV/VortX/issues/267) is queued for the next repair pass. It is not marked diagnosed or fixed. The 0.5.6 beta 2 publication does not close the remaining code-quality, Swift 6 or performance work.
+**Live TV and streams**
+- Live TV upgrades: favourites, recent channels, channel numbers, previous channel, a preview above the guide, start over, catch-up and reminders.
+- Play protected streams whose keys come from your add-ons.
 
-## After the reliability work
+## What some devices cannot do
 
-- Deeper rule-based collections and a more flexible dashboard, extending the existing interests and For You features.
-- Better source and metadata controls, accessible navigation and clearer provider failures.
-- Broader platform coverage, desktop packaging and physical-device QA for the webOS/Tizen projects.
-- Further live-TV/IPTV expansion after the higher-priority reliability and playback work. Existing playlist/guide support is not a promise of recording, timeshift or multiview.
+A few of these features cannot work everywhere, and we would rather say so now:
+
+- **Usenet in a web browser.** A web page cannot open the connections Usenet needs, so the Usenet items above come to the VortX apps, not to [web.vortx.tv](https://web.vortx.tv). Some of them also need the built-in streaming server, which VortX Lite on Apple TV does not include.
+- **Other browser limits.** A browser cannot send Dolby or DTS sound to a receiver unchanged, cannot change screen brightness with a swipe, and has no offline downloads.
+- **Apple TV limits.** Apple TV has no file picker, so you send your own subtitle files from a phone instead. Live TV reminders on Apple TV appear inside the app rather than as system notifications.
+- **Chat app status.** Apple TV and web browsers cannot show your status in a chat app directly; another of your signed-in devices shows it for them.
 
 ## Suggest or report
 
-Use [Discussions](https://github.com/VortXTV/VortX/discussions) for ideas and [Issues](https://github.com/VortXTV/VortX/issues) for bugs. For a failure, include the installed version/build, device, reproduction steps and a carefully reviewed diagnostic export. See [Help and diagnostics](docs/SUPPORT.md).
+Use [Discussions](https://github.com/VortXTV/VortX/discussions) for ideas and [Issues](https://github.com/VortXTV/VortX/issues) for bugs. For a problem, include the installed version and build, your device, the steps that cause it and a diagnostic export, checked first for anything private. See [Help and diagnostics](docs/SUPPORT.md).
