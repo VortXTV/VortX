@@ -24,6 +24,18 @@ class VideoQualityFooterTest {
     }
 
     @Test
+    fun `the footer names the player without naming an engine`() {
+        val withAnime4K = videoQualityFooter(VideoUpscaling.entries.toList())
+        val withoutAnime4K = videoQualityFooter(VideoUpscaling.entries.filterNot { it == VideoUpscaling.ANIME4K })
+
+        for (footer in listOf(withAnime4K, withoutAnime4K)) {
+            assertFalse(footer.contains("libmpv", ignoreCase = true))
+            assertFalse(footer.contains("mpv", ignoreCase = true))
+            assertTrue(footer.contains("VortX Player"))
+        }
+    }
+
+    @Test
     fun `this build's footer matches the presets it offers`() {
         val footer = videoQualityFooter()
 

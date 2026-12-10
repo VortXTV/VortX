@@ -813,7 +813,7 @@ private fun SubtitlePreview(style: SubtitleStyle) {
  * shader chain (MpvPlayer), and the play flavour has no libmpv and offers no Anime4K.
  */
 internal fun videoQualityFooter(choices: List<VideoUpscaling> = VideoUpscaling.androidChoices): String {
-    val applied = "Applied by the built-in libmpv player on the next load."
+    val applied = "Applied by VortX Player on the next load."
     if (VideoUpscaling.ANIME4K !in choices) return applied
     return "$applied Anime4K runs on that player with its bundled shaders; if they cannot load, playback " +
         "keeps the standard picture."
