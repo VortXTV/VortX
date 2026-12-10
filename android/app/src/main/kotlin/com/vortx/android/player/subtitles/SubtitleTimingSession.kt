@@ -3,8 +3,16 @@ package com.vortx.android.player.subtitles
 /**
  * One source-session's constant subtitle offset, not speech/FPS/drift alignment. The host owns current
  * source/profile/account admission and live engine support. This policy has no Android classes or IO.
+ *
+ * The session is the one arbiter and attempt fence for subtitle timing. [timing] delegates the subtitle-aware
+ * state to [SubtitleTimingMachine] (design 5.2 to 5.4) under the same lock and retirement as the one-offset
+ * calls below, which stay for the current host until it moves to [timing].
  */
-internal class SubtitleTimingSession(savedManualSeconds: Double?) {
+internal class SubtitleTimingSession(
+    savedManualSeconds: Double?,
+    timingContext: SubtitleTimingContext = SubtitleTimingContext.UNKNOWN_PLAYER,
+) {
+    private val machine = SubtitleTimingMachine(context = timingContext)
     private val initial = SubtitleAutoResync.resolve(savedManualSeconds, null, false)
     private var seeded = initial.seeded
     private var offsetSource = initial.source
@@ -38,6 +46,28 @@ internal class SubtitleTimingSession(savedManualSeconds: Double?) {
     }
 
     @Synchronized fun retire() { retired = true }
+
+    /** The subtitle timing state of this playback, read under the session lock. */
+    val timingState: SubtitleTimingState @Synchronized get() = machine.state
+
+    /** Status line text for the Timing page, filled from [template] (the contract text by default). */
+    @Synchronized fun timingStatusText(template: (SubtitleTimingCopy) -> String = { it.template }): String =
+        machine.statusText(template)
+
+    /** True only for the attempt whose verdict may still change the state; a retired session has none. */
+    @Synchronized fun isLiveTimingAttempt(attempt: Int): Boolean = !retired && machine.liveAttempt == attempt
+
+    /** What the player and settings allow now; takes effect from the next event. */
+    @Synchronized fun updateTimingContext(context: SubtitleTimingContext) { machine.context = context }
+
+    /**
+     * Applies one timing event and returns the effects the host runs in order. A retired session, or one the
+     * host no longer admits for the current source, profile and account, changes nothing and runs nothing.
+     */
+    @Synchronized fun timing(event: SubtitleTimingEvent, admit: () -> Boolean = { true }): List<SubtitleTimingEffect> {
+        if (retired || !admit()) return emptyList()
+        return machine.apply(event)
+    }
 
     /** At most one community application per source scope; a saved/manual decision always wins. */
     fun applyCommunity(

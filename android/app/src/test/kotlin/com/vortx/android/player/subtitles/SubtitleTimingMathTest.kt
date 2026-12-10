@@ -1,6 +1,6 @@
 package com.vortx.android.player.subtitles
 
-import java.io.File
+import com.vortx.android.player.subtitles.SubtitleTimingFixtures.keyNames
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -13,16 +13,18 @@ import org.junit.Test
  * the Android math. The same file is replayed by the Apple and web tests, so the three apps cannot drift.
  */
 class SubtitleTimingMathTest {
-    private val vectors = JSONObject(fixture("subtitle-timing-vectors.json").readText())
+    private val vectors = SubtitleTimingFixtures.vectors
     private val tolerance = vectors.getJSONObject("conventions").getDouble("secondsTolerance")
 
     @Test fun everyVectorGroupHasAnAndroidOwner() {
         val metadata = setOf("schema", "version", "contract", "conventions", "vocabulary", "requiredCoverage")
         val groups = vectors.keyNames() - metadata
-        // Pure math is replayed here. The tool event sequences belong to the tool task, the ledger, the
-        // timing page and the transition table to the state machine task; a new group needs an owner.
-        val laterTasks = setOf("lineTool", "earTool", "mountLedger", "timingPage", "transitions")
-        assertEquals(MATH_GROUPS + laterTasks, groups)
+        // Pure math is replayed here; SubtitleMountLedgerTest replays the ledger and SubtitleTimingMachineTest
+        // the timing page and the transition table. The tool event sequences belong to the tool task. A new
+        // group needs an owner.
+        val stateGroups = setOf("mountLedger", "timingPage", "transitions")
+        val laterTasks = setOf("lineTool", "earTool")
+        assertEquals(MATH_GROUPS + stateGroups + laterTasks, groups)
         MATH_GROUPS.forEach { assertTrue("$it has vectors", vectors.getJSONArray(it).length() > 0) }
     }
 
@@ -130,14 +132,6 @@ class SubtitleTimingMathTest {
     private fun cuesOrNull(value: Any?): List<TimedCue>? = (value as? JSONArray)?.let(::cues)
 
     private companion object {
-        /** Android's compile-time JSONObject has no keySet; read the key iterator instead. */
-        fun JSONObject.keyNames(): Set<String> = keys().asSequence().toSet()
-
         val MATH_GROUPS = setOf("formatDelay", "lineAnchorHand", "earHand", "ratio", "retime", "srt", "observedCorrection", "lineWindow")
-
-        /** The shared fixtures live at the repository root; Gradle runs unit tests from the module directory. */
-        fun fixture(name: String): File = generateSequence(File(System.getProperty("user.dir")).absoluteFile) { it.parentFile }
-            .map { File(it, "scripts/tests/fixtures/$name") }
-            .firstOrNull(File::isFile) ?: error("Shared subtitle timing fixture $name is unavailable")
     }
 }
