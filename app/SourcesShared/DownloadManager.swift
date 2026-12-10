@@ -383,7 +383,7 @@ final class DownloadManager: NSObject, ObservableObject {
         #else
         let location: UUID? = nil
         #endif
-        let record = DownloadRecord(
+        var record = DownloadRecord(
             id: id, contentId: meta.libraryId, videoId: meta.videoId, type: meta.type,
             name: meta.name, poster: meta.poster, season: meta.season, episode: meta.episode,
             sourceName: sourceName, qualityText: qualityText, isTorrent: stream.isTorrent,
@@ -393,6 +393,7 @@ final class DownloadManager: NSObject, ObservableObject {
             state: nativeAdmissionFailed ? .failed : .queued,
             errorText: nativeAdmissionFailed ? Self.nativeSourceExpired : nil,
             macDownloadLocationID: location)
+        record.ownerAccountID = Self.queueingAccountID()
         if let nativeUsenetLease, let nativeOwner, !nativeAdmissionFailed {
             nativeSources[id] = NativeSource(url: resolvedURL, lease: nativeUsenetLease, owner: nativeOwner)
             nativeUsenetLease.onClose { [weak self] in
@@ -415,6 +416,53 @@ final class DownloadManager: NSObject, ObservableObject {
         try? DownloadStore.ensureDownloadsDirectoryExists()
         fillAvailableSlots()
         return DownloadSchedulerCoordinator.postMutationValue(record) { self.store.record(id: record.id) }
+    }
+
+    /// The account a new download is queued for: the signed-in account, or none on a signed-out device.
+    private static func queueingAccountID() -> String? {
+        let session = VortXSyncManager.shared
+        return session.isSignedIn ? session.account?.id : nil
+    }
+
+    /// An account boundary, applied by the session manager where the owner of this device changes or is
+    /// read back at launch. Unfinished transfers another owner queued go through the same removal as the
+    /// remove control; finished downloads stay and only forget their address and headers.
+    func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {
+        let plan = DownloadAccountBoundary.plan(for: owner, items: store.records.map { record in
+            DownloadAccountBoundary.Item(
+                id: record.id, ownerAccountID: record.ownerAccountID,
+                isFinished: record.state == .completed,
+                holdsAddress: record.headers != nil
+                    || !(record.remoteURL.isEmpty || record.remoteURL == Self.nativeSourceMarker))
+        })
+        guard !plan.isEmpty else { return }
+        // A transfer the system kept running across a relaunch has no task in this process yet, so
+        // removing its record leaves the task to be found and cancelled by the reconnection pass.
+        let leavesSystemTask = plan.retire.contains { id in
+            store.record(id: id)?.state == .downloading && taskForRecord[id] == nil
+        }
+        // Each removal frees a slot and starts the next queued transfer, so every transfer this boundary
+        // ends is taken out of the queue first: the departing owner's address is never requested again.
+        for id in plan.retire where store.record(id: id)?.state == .queued {
+            store.update(id: id) { $0.state = .paused; $0.taskIdentifier = nil }
+        }
+        for id in plan.retire {
+            cancel(id: id)
+            // A record whose removal is still pending, or was refused, must not be resumable meanwhile.
+            forgetAddress(id: id)
+        }
+        for id in plan.forgetAddress { forgetAddress(id: id) }
+        if case .account(let account) = owner {
+            for id in plan.claim { store.update(id: id) { $0.ownerAccountID = account } }
+        }
+        if leavesSystemTask { reconnectInFlightDownloads(for: nil, hasInFlightRecords: true) }
+    }
+
+    private func forgetAddress(id: UUID) {
+        store.update(id: id) {
+            $0.headers = nil
+            if $0.remoteURL != Self.nativeSourceMarker { $0.remoteURL = "" }
+        }
     }
 
     func pause(id: UUID) {
@@ -762,7 +810,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     private func isHLSRecord(_ record: DownloadRecord) -> Bool {
-        if record.localFilename.hasSuffix(".movpkg") { return true }
+        if record.isHLSOffline || record.localFilename.hasSuffix(".movpkg") { return true }
         guard let url = URL(string: record.remoteURL) else { return false }
         return DownloadSourceClassifier.classify(url: url, hintedFilename: nil) == .hls
     }

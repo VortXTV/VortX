@@ -3146,7 +3146,11 @@ final class VortXSyncManager: ObservableObject {
                 self.backupUploadReconnectFailureCapture = nil
                 // The next account lands on the same owner profile id. Nothing this account resolved may
                 // wait there for it, so the purge belongs to this publication and not to the sign-out entry.
-                DevicePlaybackMemory.purge()
+                // What the signed-out device remembers from here on is recorded as its own.
+                DevicePlaybackMemory.purgeForSignOut()
+                // The same holds for a transfer this account left unfinished: resuming it would request
+                // the address this account resolved. Finished downloads stay on the device.
+                DownloadManager.shared.applyAccountBoundary(.signedOut)
                 self.token = nil
                 self.account = nil
                 self.dataKey = nil
@@ -3493,8 +3497,14 @@ final class VortXSyncManager: ObservableObject {
         let persisted: String
         switch Keychain.confirmedString(kcAccount) {
         case .failure:
+            // An unreadable Keychain proves nothing about who owns this device, so nothing is forgotten.
             return
         case .missing:
+            // No account owns this device. A sign-out whose saved session was deleted but whose
+            // completion never published before the app quit must not leave its memory for a guest;
+            // what the signed-out device remembered itself stays.
+            DevicePlaybackMemory.reconcile(savedAccountID: nil)
+            reconcileDownloadsAtLaunch(.noAccount)
             return
         case let .value(value):
             persisted = value
@@ -3507,8 +3517,14 @@ final class VortXSyncManager: ObservableObject {
             // An invalid persisted owner cannot safely select a credential namespace. Drop only this
             // unusable VortX session; leave unrelated signed-out provider state untouched.
             _ = Keychain.set(nil, for: kcAccount)
+            DevicePlaybackMemory.reconcile(savedAccountID: nil)
+            reconcileDownloadsAtLaunch(.noAccount)
             return
         }
+        // The saved session is the durable owner. An adoption that saved this account and was cut short
+        // before it claimed the memory leaves another account's entries here; they go before the bind.
+        DevicePlaybackMemory.reconcile(savedAccountID: p.account.id)
+        reconcileDownloadsAtLaunch(.account(p.account.id))
         let intent = RestoredSessionIntent(persisted: p, dataKey: dk, scope: scope)
         let fence = currentCredentialOwnerIntent()
         if let boundCapture = bindCredentialOwner(scope),
@@ -3517,6 +3533,16 @@ final class VortXSyncManager: ObservableObject {
         }
         logCredentialOwnerAcquisitionDenied("restore", attempt: 1)
         scheduleRestoreCredentialOwnerRetry(intent, fence: fence, startingAt: 2)
+    }
+
+    /// `restore()` runs inside this manager's initializer, and the download manager must not be created
+    /// from there. The saved owner read at launch is applied on the next main turn instead, and only
+    /// when this device holds a download at all.
+    private func reconcileDownloadsAtLaunch(_ owner: DownloadAccountBoundary.Owner) {
+        Task { @MainActor in
+            guard !DownloadStore.shared.records.isEmpty else { return }
+            DownloadManager.shared.applyAccountBoundary(owner)
+        }
     }
 
     func signOut() {
@@ -3632,18 +3658,24 @@ final class VortXSyncManager: ObservableObject {
                 if self.requiresSameAccountReauthentication(for: operation.credential) {
                     guard self.isSignedIn, self.account?.id == id, self.dataKey == dataKey else { return .failure }
                 }
-                return self.persist(token: token, account: candidateAccount, dataKey: dataKey)
+                // Another account adopting this device must not inherit what the previous owner left on
+                // it, whether that owner signed out here, lost its saved session or is being replaced in
+                // place. The decision sits ahead of the durable save: once the new session is saved, no
+                // later guard, crash or quit may leave it next to the previous owner's memory. The account
+                // the memory already belongs to keeps it.
+                DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: candidateAccount.id)
+                let saved = self.persist(token: token, account: candidateAccount, dataKey: dataKey)
+                if saved == .success { DevicePlaybackMemory.claim(accountID: candidateAccount.id) }
+                return saved
             }
         ) else { return false }
         guard operation.generation == authOperationGeneration,
               isCurrent(adoptedCapture) else { return false }
         guard establishCredentialOwner(adoptedCapture) else { return false }
-        // Another account adopting this device must not inherit what the previous owner left on it,
-        // whether that owner signed out here, lost its saved session or is being replaced in place.
-        // The same account signing in again while it is still signed in keeps its own memory.
-        DevicePlaybackMemory.purgeForAdoption(
-            signedInAccountID: isSignedIn ? account?.id : nil,
-            adoptingAccountID: candidateAccount.id)
+        // An unfinished transfer another account queued ends here; this account keeps its own. A crash
+        // or an early return before this line is settled by the launch reconcile, which reads the same
+        // saved owner on each record.
+        DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))
         SourceIndexLifecycleScope.shared.sessionWillMutate()
         self.token = token
         self.dataKey = dataKey

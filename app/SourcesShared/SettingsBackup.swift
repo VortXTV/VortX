@@ -79,6 +79,9 @@ enum SettingsBackup {
         "vortx.effects.artwork",
         // Infuse launches waiting for Infuse's callback on this device; meaningless anywhere else.
         "vortx.infuse.handoffs",
+        // Which account this device's last streams, prepared picks and pending handoffs belong to. It
+        // describes values that never leave the device, so it must not arrive from another one either.
+        "vortx.devicePlaybackMemory.owner",
         // Network shares are addresses on this device's network, and their passwords stay in this
         // device's Keychain, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",

@@ -101,6 +101,7 @@ on:
       - "scripts/test-next-preparation-attempt.sh"
       - "scripts/test-prepared-episode-retention.sh"
       - "scripts/test-device-playback-memory.sh"
+      - "scripts/test-download-account-boundary.sh"
       - "test/apple-player-timeline-boundaries.test.js"
       - "test/apple-session-renewal/**"
       - "test/native-callback-generation.mjs"
@@ -235,6 +236,7 @@ on:
       - "scripts/test-next-preparation-attempt.sh"
       - "scripts/test-prepared-episode-retention.sh"
       - "scripts/test-device-playback-memory.sh"
+      - "scripts/test-download-account-boundary.sh"
       - "test/apple-player-timeline-boundaries.test.js"
       - "test/apple-session-renewal/**"
       - "test/native-callback-generation.mjs"
@@ -373,6 +375,8 @@ jobs:
       - run: bash scripts/test-prepared-episode-retention.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-device-playback-memory.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-download-account-boundary.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 scripts/tests/test_native_builder_startup.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

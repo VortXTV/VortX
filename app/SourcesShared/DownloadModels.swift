@@ -268,11 +268,18 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
 
     /// `behaviorHints.proxyHeaders.request` the source declared, applied to the download request, since
     /// some CDNs 403 without a specific Referer / User-Agent (the player applies the same headers).
-    let headers: [String: String]?
+    /// Forgotten at the next account boundary once the download is finished.
+    var headers: [String: String]?
 
     /// The resolved remote URL the download fetched (debrid/direct https, or the loopback torrent URL).
-    /// Kept for diagnostics / a future re-download; playback never uses it once `state == .completed`.
-    let remoteURL: String
+    /// Playback never uses it once `state == .completed`, so a finished download forgets it at the next
+    /// account boundary (see `DownloadAccountBoundary`).
+    var remoteURL: String
+
+    /// The account that queued this download: an unfinished transfer does not outlive that account's
+    /// ownership of the device. Nil when no account was signed in, and for an index written before this
+    /// field (Codable-compatible).
+    var ownerAccountID: String? = nil
 
     /// On-disk filename (`<id>.<ext>`), relative to the Downloads directory. The full `URL` is rebuilt
     /// from the current container path so a relocated container can't strand the file. Unused for an HLS

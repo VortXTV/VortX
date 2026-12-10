@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Device-local playback memory (last stream, prepared next-episode pick, pending external player handoffs):
 # the one purge against the real stores, then the account and profile boundaries that call it. No app
-# build, network, player or saved app data: the stores run on this test process's own defaults.
+# build, network, player or saved app data: the stores run on this test process's own defaults, which are
+# removed again when the script ends, along with the build directory when this run created it empty.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p app/build
 memory_dir=$(mktemp -d "$PWD/app/build/device-playback-memory.XXXXXX")
-trap 'rm -rf "$memory_dir"' EXIT
+cleanup() {
+  rm -rf "$memory_dir"
+  rmdir app/build 2>/dev/null || true
+  defaults delete device-playback-memory-tests >/dev/null 2>&1 || true
+  rm -f "$HOME/Library/Preferences/device-playback-memory-tests.plist"
+}
+trap cleanup EXIT
 nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors -j 2 \
   app/SourcesShared/NextEpisodePreparationWork.swift \
   app/SourcesShared/PreparedEpisodeRetentionPolicy.swift \
@@ -45,33 +52,67 @@ const sync = read('app/SourcesShared/VortXSyncManager.swift');
 // denied and finishes through the retry purges too, and a sign-out that never completes purges nothing.
 const completeSignOut = slice(sync, '    private func completeSignOut(fence: AuthOperationCapture) -> Bool {', '\n    }\n');
 const published = slice(completeSignOut, 'publishSignedOutState: {', '\n            })');
-check(ordered(published, ['DevicePlaybackMemory.purge()', 'self.token = nil', 'self.account = nil', 'self.isSignedIn = false']),
+check(ordered(published, ['DevicePlaybackMemory.purgeForSignOut()', 'self.token = nil', 'self.account = nil', 'self.isSignedIn = false']),
   'the signed-out publication purges device playback memory before it publishes the signed-out state');
+check(count(published, 'DevicePlaybackMemory.') === 1, 'the signed-out publication purges through the one sign-out entry');
 const signOut = slice(sync, '    func signOut() {', '\n    }\n');
 check(ordered(signOut, ['if completeSignOut(fence: fence)', 'scheduleSignOutCredentialOwnerRetry(fence: fence, startingAt: 2)']),
   'sign-out still finishes through the published completion or its retry');
 check(!signOut.includes('DevicePlaybackMemory'), 'the sign-out entry itself purges nothing');
 
-// Account adoption: every sign-in, registration, recovery and pairing funnels through adopt. The purge sits
-// after the adopted owner is established and before the new account is published.
+// Account adoption: every sign-in, registration, recovery and pairing funnels through adopt. The purge is
+// decided inside the step that saves the new session and ahead of that save, so no later guard, crash or
+// quit can leave the new account saved next to the previous account's memory. The claim follows the save.
 const adopt = slice(sync, '    private func adopt(', '\n    enum AuthResult');
+const certifying = slice(adopt, 'certifying: {', '\n        ) else { return false }');
+check(ordered(certifying, [
+  'guard self.isSignedIn, self.account?.id == id, self.dataKey == dataKey else { return .failure }',
+  'DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: candidateAccount.id)',
+  'let saved = self.persist(token: token, account: candidateAccount, dataKey: dataKey)',
+  'if saved == .success { DevicePlaybackMemory.claim(accountID: candidateAccount.id) }',
+  'return saved',
+]), 'an adoption decides the purge before the new session is saved and claims the memory once it is');
+check(count(adopt, 'DevicePlaybackMemory.') === 2 && count(adopt, 'self.persist(') === 1,
+  'the adoption purge and claim sit with the one durable save and nowhere after it');
 check(ordered(adopt, [
+  'certifying: {',
   'guard establishCredentialOwner(adoptedCapture) else { return false }',
-  'DevicePlaybackMemory.purgeForAdoption(',
-  'signedInAccountID: isSignedIn ? account?.id : nil',
-  'adoptingAccountID: candidateAccount.id)',
   'self.token = token',
   'self.account = candidateAccount',
   'self.isSignedIn = true',
-]), 'an adopting account purges device playback memory unless the same account is still signed in');
+]), 'the adopted account is published only after the step that saved it');
 check(count(sync, 'guard await adopt(token:') === 4, 'register, sign-in, recovery and pairing all adopt through the one path');
 
-// Nothing else in the session lifecycle purges: a relaunch restore, a session renewal, a sync retry and a
-// reconnect of the same account keep the profile-keyed memory.
-check(count(sync, 'DevicePlaybackMemory.') === 2, 'the sync manager purges at sign-out publication and adoption only');
+// Launch: the saved session decides, not what the last run managed to publish. An unreadable Keychain
+// proves nothing; a confirmed missing or unusable session leaves no owner; a saved account keeps only the
+// memory recorded as its own. This runs once, from the manager's initializer, before any owner is bound.
+const restore = slice(sync, '    private func restore() {', '\n    }\n');
+const unreadable = slice(restore, 'case .failure:', 'case .missing:');
+check(unreadable.includes('return') && !unreadable.includes('DevicePlaybackMemory'),
+  'a launch that cannot read the saved session forgets nothing');
+check(ordered(slice(restore, 'case .missing:', 'case let .value(value):'),
+  ['DevicePlaybackMemory.reconcile(savedAccountID: nil)', 'return']),
+  'a launch with no saved session reconciles the memory against no owner');
+check(ordered(slice(restore, '!p.token.isEmpty else {', '\n        }'),
+  ['Keychain.set(nil, for: kcAccount)', 'DevicePlaybackMemory.reconcile(savedAccountID: nil)', 'return']),
+  'a launch that drops an unusable saved session reconciles the memory against no owner');
+check(ordered(restore, [
+  '!p.token.isEmpty else {',
+  'DevicePlaybackMemory.reconcile(savedAccountID: p.account.id)',
+  'bindCredentialOwner(scope)',
+  'completeRestoredSession(intent, capture: boundCapture, fence: fence)',
+]), 'a launch reconciles the memory against the saved account before that account is bound or published');
+check(count(restore, 'DevicePlaybackMemory.') === 3, 'the launch reconciles on exactly its three saved-session outcomes');
+check(ordered(slice(sync, '    private init() {\n        restore()', '\n    }\n'), ['restore()'])
+  && count(sync, ' restore()\n') === 1, 'the launch reconcile runs once, from the initializer');
+
+// Nothing else in the session lifecycle purges: the retried restore completion, a session renewal, a sync
+// retry and a reconnect of the same account keep the profile-keyed memory.
+check(count(sync, 'DevicePlaybackMemory.') === 6,
+  'the sync manager touches the memory at sign-out publication, adoption and launch only');
 const restored = slice(sync, '    private func completeRestoredSession(', '\n    }\n');
 check(restored.includes('isSignedIn = true') && !restored.includes('DevicePlaybackMemory'),
-  'restoring the saved session on relaunch purges nothing');
+  'publishing the restored session decides nothing: the launch already reconciled from the saved session');
 
 // Profile deletion: only that profile's entries, only after the deletion was acknowledged.
 const profiles = read('app/SourcesShared/Profiles.swift');
@@ -118,9 +159,27 @@ for (const [file, declaration] of [
 }
 const handoffKey = literal('app/SourcesShared/InfuseReturn.swift', 'static let storeKey');
 check(handoffKey !== '' && localKeys.includes(`"${handoffKey}"`), 'settings sync keeps the pending handoffs on the device');
+const ownerKey = literal('app/SourcesShared/DevicePlaybackMemory.swift', 'static let ownerKey');
+check(ownerKey !== '' && localKeys.includes(`"${ownerKey}"`), 'settings sync keeps the memory owner record on the device');
 const coordinator = read('app/SourcesShared/InfuseReturnCoordinator.swift');
-check(coordinator.includes('InfuseReturnPolicy.storeKey') && !coordinator.includes(`"${handoffKey}"`),
-  'the handoff coordinator saves under the one key the purge removes');
+check(coordinator.includes('\n    private static let storeKey = InfuseReturnPolicy.storeKey\n')
+  && !coordinator.includes(`"${handoffKey}"`)
+  && count(coordinator, 'forKey:') === 3 && count(coordinator, 'forKey: storeKey') === 3,
+  'the handoff coordinator reads and saves under exactly the one key the purge removes');
+
+// A handoff holds the resolved address, so it is saved only for the owner that started it: the credential
+// owner is captured before the one wait (for the resume point) and must still be current when the handoff
+// is saved. A sign-out or another account taking the device replaces that owner. The capture does not
+// depend on the playback engine being mounted, so a launch made while it mounts still gets its handoff.
+const launch = slice(coordinator, '    static func launchURL(', '\n    }\n');
+check(ordered(launch, [
+  'let owner = CredentialScopeRegistry.shared.capture()',
+  'await CoreBridge.shared.nativeResumeSeconds(',
+  'guard CredentialScopeRegistry.shared.isCurrent(owner)',
+  'save(InfuseReturnPolicy.pruned(load() + [handoff], now: Date()))',
+]) && count(launch, 'CredentialScopeRegistry.shared.capture()') === 1 && count(launch, 'await ') === 1
+  && count(launch, 'save(') === 1,
+  'a handoff is saved only while the owner that started the launch is still current');
 
 if (failures.length) {
   for (const failure of failures) console.error('FAIL ' + failure);
