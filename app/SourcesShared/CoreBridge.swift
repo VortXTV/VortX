@@ -98,10 +98,9 @@ final class CoreBridge: ObservableObject {
     @MainActor private var ownedMetadataTask: Task<Void, Never>?
     @MainActor private var ownedMetadataOverlayDecode = UUID()
     @MainActor private var ownedMetadataOverlayTask: Task<Void, Never>?
-    /// One recovery per cause for a host request: refusal retry and identity-change replay.
+    /// One recovery per cause for a host request (refusal retry and identity-change replay), plus the
+    /// refusal retry still owed until native mutation settlement or an admission by any path.
     @MainActor private var ownedMetadataRedispatch = MetadataRedispatchBudget()
-    /// Host request whose refused dispatch waits for native mutation settlement before its one retry.
-    @MainActor private var ownedMetadataRetryPending: UUID?
     private var nativeFacadeStorage: VortxNativeCoreFacade?
     private var nativeCredentialCapture: CredentialScopeRegistry.Capture?
     private var nativeInstallGeneration = UUID()
@@ -7844,6 +7843,7 @@ extension CoreBridge {
         guard nativeMetadataIntentIsCurrent(intent),
               intent.owner.facade.metadataSelectionIsCurrent(selection) else { return false }
         ownedMetadataSelection = selection
+        ownedMetadataRedispatch.admitted(request: intent.host.request)
         VXProbe.log("engine", "admitted \(name) -> meta_details")
         // HOST no-op seed has explicit original host authority. It never upgrades
         // a callback into a newer task, and must join its retained producing ticket.
@@ -7859,15 +7859,15 @@ extension CoreBridge {
     /// Native admission refused this request while an owner transition was pending. A page dispatches its
     /// Load once (on appear), so nothing else would replay it: wait for the facade's mutation FIFO to settle,
     /// then re-dispatch the SAME host request once under a freshly captured owner. Covers Load, Unload and
-    /// the re-find phases alike; a newer request, profile or credential wins.
+    /// the re-find phases alike; a newer request, profile or credential wins. If the identity-change replay
+    /// admitted the request meanwhile, the retry is spent without detaching the admitted legs.
     @MainActor private func retryRefusedOwnedMetadataIntent(_ intent: NativeMetadataIntent) {
-        guard ownedMetadataRedispatch.claim(.refusedForOwnerTransition, request: intent.host.request) else { return }
-        ownedMetadataRetryPending = intent.host.request
+        guard ownedMetadataRedispatch.scheduleRefusalRetry(request: intent.host.request) else { return }
         let facade = intent.owner.facade
         Task { @MainActor [weak self] in
             await facade.settleNativeMutations()
-            guard let self, self.ownedMetadataRetryPending == intent.host.request else { return }
-            self.ownedMetadataRetryPending = nil
+            guard let self, self.ownedMetadataRedispatch.takeRefusalRetry(request: intent.host.request,
+                admitted: self.ownedMetadataLoadIsAdmitted(request: intent.host.request)) else { return }
             self.redispatchOwnedMetadataIntent(intent, cause: "owner-transition-settled")
         }
     }
@@ -7897,12 +7897,15 @@ extension CoreBridge {
         guard ownedMetadataHostRequestIsCurrent(intent.host) else { return false }
         return startOwnedMetadataIntent(intent.host, owner: owner, refresh: intent.refresh, refind: intent.refind)
     }
-    /// Whether the page's current host request has an admitted, still-current selection or a pending retry.
-    @MainActor private func ownedMetadataLoadIsInFlight(request: UUID) -> Bool {
-        if ownedMetadataRetryPending == request { return true }
+    /// Whether the page's current host request has an admitted, still-current selection.
+    @MainActor private func ownedMetadataLoadIsAdmitted(request: UUID) -> Bool {
         guard let intent = ownedMetadataIntent, intent.host.request == request,
               let selection = ownedMetadataSelection else { return false }
         return intent.owner.facade.metadataSelectionIsCurrent(selection)
+    }
+    /// Whether the page's current host request is admitted or still owed its refusal retry.
+    @MainActor private func ownedMetadataLoadIsInFlight(request: UUID) -> Bool {
+        ownedMetadataRedispatch.retryIsPending(request: request) || ownedMetadataLoadIsAdmitted(request: request)
     }
 
     @MainActor private func continueOwnedMetadataIntent(_ intent: NativeMetadataIntent,

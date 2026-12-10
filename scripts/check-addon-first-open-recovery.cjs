@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Source contract for the first-open add-on recovery path. The episode page dispatches its MetaDetails Load
 // once; these checks keep every place that could drop it wired to a bounded recovery:
-//   - a refusal for a pending owner transition waits for native settlement and re-dispatches once;
+//   - a refusal for a pending owner transition waits for native settlement and re-dispatches once, unless
+//     another path (the identity-change replay) admitted the request meanwhile;
 //   - a committed identity change replays the current Load once under the new owner;
 //   - the source list names an undispatched Load and re-issues it once instead of settling empty;
 //   - late rows keep merging after the settlement deadline.
@@ -45,14 +46,21 @@ check(ordered(dispatch, 'facade.dispatchMetadata(', 'refused \\(name) -> meta_de
   'a refused owned metadata dispatch is logged with its reason and retried for a pending owner transition');
 check(ordered(dispatch, 'ownedMetadataSelection = selection', 'admitted \\(name) -> meta_details'),
   'the admitted probe line is written only after native admission accepted the selection');
+check(ordered(dispatch, 'ownedMetadataSelection = selection', 'ownedMetadataRedispatch.admitted(request: intent.host.request)'),
+  'any admission of the request (first dispatch, replay or retry) settles its owed refusal retry');
 check(body(bridge, 'func prepareOwnedMetadataRequest(').includes('"request \\(load ? "Load MetaDetails" : "Unload") -> meta_details"'),
   'the pre-admission probe names a host request, not a dispatch');
 
 const retry = body(bridge, 'private func retryRefusedOwnedMetadataIntent(');
-check(ordered(retry, 'ownedMetadataRedispatch.claim(.refusedForOwnerTransition, request: intent.host.request)',
-  'ownedMetadataRetryPending = intent.host.request', 'await facade.settleNativeMutations()',
-  'self.ownedMetadataRetryPending == intent.host.request', 'redispatchOwnedMetadataIntent(intent'),
-  'a refusal retries once, after the native mutation FIFO settles, only while that request is current');
+check(ordered(retry, 'ownedMetadataRedispatch.scheduleRefusalRetry(request: intent.host.request)',
+  'await facade.settleNativeMutations()', 'ownedMetadataRedispatch.takeRefusalRetry(request: intent.host.request',
+  'admitted: self.ownedMetadataLoadIsAdmitted(request: intent.host.request)', 'redispatchOwnedMetadataIntent(intent'),
+  'a refusal retries once, after the native mutation FIFO settles, only if nothing admitted the request meanwhile');
+check(!bridge.includes('ownedMetadataRetryPending'),
+  'the owed refusal retry lives only in the tested redispatch budget (no parallel bridge flag)');
+check(body(bridge, 'private func ownedMetadataLoadIsInFlight(').includes(
+  'ownedMetadataRedispatch.retryIsPending(request: request) || ownedMetadataLoadIsAdmitted(request: request)'),
+  'an owed retry or an admitted current selection keeps the Load in flight');
 
 const replay = body(bridge, 'private func replayOwnedMetadataAfterIdentityChange(');
 check(ordered(replay, 'intent.host.action["action"] == .string("Load")', '!nativeMetadataOwnerIsCurrent(intent.owner)',

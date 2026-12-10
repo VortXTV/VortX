@@ -101,12 +101,39 @@ struct MetadataRedispatchBudget: Equatable, Sendable {
 
     private(set) var request: UUID?
     private(set) var spent: Set<Cause> = []
+    /// Request whose refused dispatch still owes its one retry once native mutations settle.
+    private(set) var retryOwed: UUID?
 
     mutating func claim(_ cause: Cause, request: UUID) -> Bool {
         if self.request != request {
             self.request = request
             spent = []
+            retryOwed = nil
         }
         return spent.insert(cause).inserted
+    }
+
+    /// Claims the refusal cause and records the retry as owed until settlement or admission.
+    mutating func scheduleRefusalRetry(request: UUID) -> Bool {
+        guard claim(.refusedForOwnerTransition, request: request) else { return false }
+        retryOwed = request
+        return true
+    }
+
+    func retryIsPending(request: UUID) -> Bool { retryOwed == request }
+
+    /// Native admission accepted the request by any path (for example the identity-change replay), so the
+    /// owed refusal retry has nothing left to recover. Settling it here keeps that retry from detaching and
+    /// restarting the admitted legs. A replay that is itself refused leaves the retry owed.
+    mutating func admitted(request: UUID) {
+        if retryOwed == request { retryOwed = nil }
+    }
+
+    /// Native mutations settled: true only when the retry is still owed for this request and the request is
+    /// not already admitted. Either way the owed retry is spent.
+    mutating func takeRefusalRetry(request: UUID, admitted: Bool) -> Bool {
+        guard retryOwed == request else { return false }
+        retryOwed = nil
+        return !admitted
     }
 }

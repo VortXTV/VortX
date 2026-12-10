@@ -162,6 +162,44 @@ enum SourceSettlementPolicyTests {
                "a new host request starts with a fresh budget")
         expect(!budget.claim(.refusedForOwnerTransition, request: second),
                "the fresh budget is still one per cause")
+
+        // Replay then retry: a refused Load waits for native settlement, but the identity-change replay
+        // admits it first. The settled retry must not detach and re-dispatch the admitted Load.
+        let refused = UUID()
+        var order = MetadataRedispatchBudget(), dispatches = 0
+        expect(order.scheduleRefusalRetry(request: refused) && order.retryIsPending(request: refused),
+               "a refusal for a pending owner transition owes one retry after settlement")
+        expect(!order.scheduleRefusalRetry(request: refused),
+               "a second refusal of the same request schedules no second retry")
+        if order.claim(.identityChanged, request: refused) { dispatches += 1; order.admitted(request: refused) }
+        expect(!order.retryIsPending(request: refused), "admission by the replay settles the owed retry")
+        if order.takeRefusalRetry(request: refused, admitted: true) { dispatches += 1 }
+        expect(dispatches == 1, "replay then settled retry dispatches the request exactly once")
+
+        // Admission observed only through the live selection still cancels the owed retry.
+        let observed = UUID()
+        var live = MetadataRedispatchBudget()
+        _ = live.scheduleRefusalRetry(request: observed)
+        expect(!live.takeRefusalRetry(request: observed, admitted: true) && !live.retryIsPending(request: observed),
+               "a request already admitted when settlement arrives is not re-dispatched")
+
+        // A replay that is itself refused leaves the retry owed, so the request is never stranded.
+        let stranded = UUID()
+        var again = MetadataRedispatchBudget()
+        _ = again.scheduleRefusalRetry(request: stranded)
+        expect(again.claim(.identityChanged, request: stranded) && !again.scheduleRefusalRetry(request: stranded),
+               "a refused replay spends its own cause and cannot schedule a second retry")
+        expect(again.takeRefusalRetry(request: stranded, admitted: false),
+               "the owed retry still runs once settlement arrives without any admission")
+        expect(!again.takeRefusalRetry(request: stranded, admitted: false), "the owed retry runs at most once")
+
+        // A newer host request retires the older request's owed retry.
+        let older = UUID(), newer = UUID()
+        var superseded = MetadataRedispatchBudget()
+        _ = superseded.scheduleRefusalRetry(request: older)
+        _ = superseded.claim(.identityChanged, request: newer)
+        expect(!superseded.takeRefusalRetry(request: older, admitted: false),
+               "a newer host request retires the older request's owed retry")
     }
 
     private static func expect(_ condition: Bool, _ message: String) {
