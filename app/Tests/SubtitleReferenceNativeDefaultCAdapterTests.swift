@@ -281,6 +281,18 @@ quoted \"words\" & second line
         .init(startMs: 254_380, endMs: 255_380), .init(startMs: 269_220, endMs: 270_220)
     ]
 
+    // Mismatched pair for the subtitle timing pre-build probe: 48 authored irregular timings that
+    // no offset within 120 s and no drift within 50,000 ppm can match to externalSRT (at most 7 of
+    // its 24 starts land within 400 ms of a reference start). Valid input on every adapter bound.
+    private static let mismatchedReference: [SubtitleReferenceNativeQuery.Timing] = [
+        43_830, 67_790, 76_770, 99_400, 119_740, 134_350, 155_250, 165_650,
+        185_720, 211_580, 224_080, 239_950, 265_170, 290_490, 301_590, 314_950,
+        337_620, 359_090, 367_530, 381_540, 405_620, 417_260, 432_880, 456_660,
+        463_690, 487_450, 496_950, 510_630, 526_990, 545_730, 557_460, 570_120,
+        588_740, 596_790, 611_720, 620_690, 641_740, 660_630, 686_310, 704_110,
+        729_150, 745_500, 753_060, 772_380, 792_280, 812_180, 837_480, 850_460
+    ].map { SubtitleReferenceNativeQuery.Timing(startMs: $0, endMs: $0 + 1_000) }
+
     private static func require(_ condition: @autoclosure () -> Bool, _ name: String) throws {
         guard condition() else { throw Failure.check(name) }
     }
@@ -322,6 +334,77 @@ quoted \"words\" & second line
               reply["result"] == nil else {
             throw Failure.check("unknown native kind was not a distinct error refusal")
         }
+    }
+
+    // The adapter's exact wire shape, authored here so the raw reply can be recorded while the
+    // query still crosses the genuine C ABI with no resolver substitute.
+    private struct ProbeExternal: Encodable {
+        let kind = "srt"
+        let text: String
+    }
+    private struct ProbePayload: Encodable {
+        let version = 1
+        let originalJob: String
+        let external: ProbeExternal
+        let referenceCues: [SubtitleReferenceNativeQuery.Timing]
+        let windowStartMs = SubtitleReferenceNativeQuery.scoringWindowStartMs
+        let windowEndMs = SubtitleReferenceNativeQuery.scoringWindowEndMs
+        let allowDrift = true
+    }
+    private struct ProbeQuery: Encodable {
+        let kind = "subtitle_reference"
+        let payload: String
+    }
+
+    private static func rawReply(external: Data, reference: [SubtitleReferenceNativeQuery.Timing]) throws -> String {
+        let encoder = JSONEncoder()
+        guard let text = String(data: external, encoding: .utf8),
+              let payload = String(data: try encoder.encode(ProbePayload(
+                  originalJob: job.uuidString, external: ProbeExternal(text: text), referenceCues: reference
+              )), encoding: .utf8),
+              let query = String(data: try encoder.encode(ProbeQuery(payload: payload)), encoding: .utf8) else {
+            throw Failure.check("probe query could not be encoded")
+        }
+        let runtime = try VortxNativeRuntime(
+            abi: VortxCABI(), ownerID: "subtitle-reference-probe", ownerName: "Mismatched pair probe"
+        )
+        defer { _ = runtime.close() }
+        return try runtime.resolve(query)
+    }
+
+    private static func replyFields(_ raw: String) throws -> (keys: Set<String>, kind: String?, result: [String: Any]?) {
+        guard let reply = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any] else {
+            throw Failure.check("probe reply was not a JSON object")
+        }
+        return (Set(reply.keys), reply["kind"] as? String, reply["result"] as? [String: Any])
+    }
+
+    private static func requireMismatchedPairProbeDefaultC() throws {
+        try require(!Thread.isMainThread, "mismatched-pair probe did not run on utility worker")
+        // Control: the matching pair through the same authored query aligns, so the query is
+        // well formed and any refusal below is about the pair, not about the query.
+        let control = try replyFields(rawReply(external: externalSRT, reference: reference))
+        try require(control.kind == "subtitle_reference" && control.result?["status"] as? String == "aligned"
+                    && control.result?["originalJob"] as? String == job.uuidString,
+                    "probe control pair did not align through the authored query")
+        let raw = try rawReply(external: externalSRT, reference: mismatchedReference)
+        print("RECORDED mismatched-pair raw reply: \(raw)")
+        // Recorded shape on the shipped engine: a decodable refusal, not the error kind. It carries
+        // only version, status and reason; it does not echo the job id and has no correction,
+        // cues, residual or work fields.
+        let mismatch = try replyFields(raw)
+        try require(mismatch.keys == ["kind", "result"] && mismatch.kind == "subtitle_reference",
+                    "mismatched pair reply was not a subtitle_reference reply")
+        guard let result = mismatch.result else { throw Failure.check("mismatched pair reply had no result object") }
+        try require(Set(result.keys) == ["version", "status", "reason"],
+                    "mismatched pair refusal fields changed from version, status and reason")
+        try require(result["version"] as? Int == 1, "mismatched pair reply version was not 1")
+        try require(result["status"] as? String == "rejected", "mismatched pair status was not rejected")
+        try require(result["reason"] as? String == "low_confidence", "mismatched pair reason was not low_confidence")
+        // Today the adapter folds this decodable refusal into the same nil as every other failure.
+        try require(SubtitleReferenceNativeQuery.align(
+            externalSRT: externalSRT, reference: mismatchedReference, originalJob: job
+        ) == nil, "adapter accepted the mismatched pair")
     }
 
     private static func requirePositiveDefaultC() throws {
@@ -506,6 +589,7 @@ quoted \"words\" & second line
             let worker: Task<Void, Error> = Task.detached(priority: .utility) {
                 try Self.requireLocalRefusals()
                 try Self.requirePositiveDefaultC()
+                try Self.requireMismatchedPairProbeDefaultC()
                 try Self.requireCompleteOutsideWindowOutput()
                 try Self.requireEqualStartWholeCueContractDefaultC()
                 try Self.requireUnknownKindRefusalOnDefaultC()
