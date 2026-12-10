@@ -1,8 +1,105 @@
 # Changelog
 
-Notable VortX changes, newest first. VortX is Apple TV first, with iPhone/iPad, Mac and Android packages. Dated entries identify publication dates; historical draft entries retain their original candidate status.
+Notable VortX changes, newest first, for Apple TV, iPhone, iPad, Mac and Android. Dated entries show when a release was published.
 
 What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or report a bug, start a [GitHub Discussion](https://github.com/VortXTV/VortX/discussions) or [open an issue](https://github.com/VortXTV/VortX/issues).
+
+## 0.5.7 - Account Recovery, Offline Playback and Better Browsing - 2026-11-17
+
+Build 302 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. This release brings together the changes since 0.5.5, including profile recovery tools, AetherEngine on more Apple devices, saved playlists, better add-on and subtitle handling, and playback straight from your downloads.
+
+### Fixed
+
+- **Older profiles that stalled at sign-in ([#262](https://github.com/VortXTV/VortX/issues/262), [#263](https://github.com/VortXTV/VortX/issues/263), [#265](https://github.com/VortXTV/VortX/issues/265)).** Recovery reads tagged names and titles such as `[RD] [4K]` and keeps valid older values. An unreadable saved preference is set aside in the repaired copy, and a name that cannot be read shows as "Untitled". Your original encrypted backup is kept, and recovery tells missing data apart from an unreadable copy.
+- **Accounts that stopped partway through setup or restore ([#263](https://github.com/VortXTV/VortX/issues/263)).** Apple and Android can reopen a matching local account from the signed-in backup. Android brings back the choice to merge, use account data or keep device data. A queued upload stays queued, and local edits survive a request to sign in again.
+- **First sign-in for accounts made on the website.** The apps look for an existing backup and its profiles before creating a first one. If another device writes during setup, the app checks the newer copy and carries on with the matching account.
+- **Staying signed in.** Apple and Android renew a VortX session while you use it and keep the new one. Android keeps a saved session through a realtime connection failure. When a fresh sign-in is needed, profiles and Library show how to continue.
+- **Android account setup and Add-ons ([#270](https://github.com/VortXTV/VortX/issues/270), [#277](https://github.com/VortXTV/VortX/issues/277)).** Sign-in, profile setup and sync do more of their work away from the screen. If setup needs attention, Add-ons opens VortX Account and keeps the manifest URL you entered.
+- **Mac password and QR sign-in ([#296](https://github.com/VortXTV/VortX/issues/296)).** The app can save your sign-in when the streaming server has already created the app's support folder.
+- **QR approval and retry.** On Android, a temporary lookup failure after approval can be retried, and you can keep using the same code.
+- **Settings and Watchlist dates written differently.** On Apple, settings written by a browser with a different number format sync correctly, including For You and collection rules. Apple and Android accept different decimal spellings of the same Watchlist time.
+- **Encrypted backups.** Cloud reads accept larger backups and keep your account's encryption format. Incomplete repairs and reads keep the last complete copy, newer edits, pending history and unknown saved fields.
+- **Switching accounts and profiles.** A late catalog, episode, source, settings, Continue Watching or Watch Stats response stays with the account and profile that asked for it. Live updates and progress sync keep working for the profile you select.
+- **Stremio library and history ([#267](https://github.com/VortXTV/VortX/issues/267)).** Connected Stremio accounts bring saved titles and eligible watched history into the Library, and Library, Continue Watching, filters, search and title pages all use the same result. Removed titles stay removed, movies and series that share an ID keep separate resume points, **Refresh Stremio import** works after reopening the app, and an interrupted import can retry.
+- **Trakt connection and renewal ([#187](https://github.com/VortXTV/VortX/issues/187), [#271](https://github.com/VortXTV/VortX/issues/271)).** Compressed connection replies are accepted. When another device has just renewed a shared Trakt session, the app waits for it before asking you to sign in again. Watched history reads every page before replacing the saved list.
+- **SIMKL and provider updates.** A cancelled refresh keeps the last complete history. On Android, pending Watchlist changes retry under the account that made them, and debrid and Usenet credential edits stay with the account whose settings you opened.
+- **Recovery Tools on Apple.** Mac opens the panel at a usable size. On Apple TV, **Back**, backup actions and **Diagnostics** are within reach of the remote. Cancelling a file choice returns control, messages explain the next step, and a sole profile can open Tools, including a PIN-protected profile after unlocking it.
+- **Recovery Tools on Android.** Tools and the account controls stay reachable while profiles load or are unavailable. Status, file choices and errors are easier to read, Android TV focus reaches the next file action, and an interrupted recovery can show its last restore status after reopening.
+- **Safer diagnostic exports.** Limited diagnostics are available from the profile picker when profiles fail to open. Add-on addresses in exports hide the parts that can contain configuration secrets, and ordinary Mac quits are recorded as normal.
+- **Home and Continue Watching artwork.** A real wide backdrop comes first, with the original poster or catalog artwork as a fallback. Apple wide cards fit portrait posters without cropping the title or hiding the rating badge.
+- **Mac and iOS catalog grids.** Wide cards and their columns use the same width, so labels and artwork no longer overlap, including in filmographies.
+- **Discover with your own TMDB key.** If a request with your key fails or times out, Trending, Popular, Genres, Streaming Services, For You and backdrops can use the VortX catalog service instead. Your key stays on the direct TMDB request.
+- **Retrying catalog pages.** On Mac, iPhone, iPad and Apple TV, leaving a catalog or switching its category retires the old request. A temporary failure offers **Try Again** for that page and keeps titles that already loaded.
+- **Library refresh.** Results stay visible while refreshing, filters no longer change whether a title shows as saved, and downloaded episodes stay visible when season details are incomplete.
+- **For You and Collections.** The interests editor stays with the profile you opened it from. Unreadable local Collections stay on disk, an older import cannot overwrite recent changes, and one broken add-on catalog leaves the other collections available.
+- **Opening a title on iPhone ([#279](https://github.com/VortXTV/VortX/issues/279)).** Large title pages no longer build all their information at once, which fixes a crash when tapping some movies.
+- **Apple TV search from your iPhone ([#274](https://github.com/VortXTV/VortX/pull/274)).** Remote keyboard input keeps the text you typed while results update.
+- **Add-ons configured more than once.** Each configured copy of the same add-on keeps its own source section and filters, even when they share a name, and an opened stream stays tied to the copy that returned it.
+- **Add-ons that need more time.** Stream requests on Apple and Android can take up to 40 seconds. Fast results still appear as they arrive, and details keep their own shorter limit.
+- **Updating and managing add-ons.** **Refresh manifest** fetches the current configuration and **Update URL** changes the address, with the active add-on kept until the update is confirmed. Turning an add-on off keeps it in the list, and reinstalled add-ons are no longer hidden by old removal records.
+- **Self-hosted add-ons.** Add-ons on your home network, on localhost or on Tailscale can be installed, loaded and restored on Apple and Android. Certificate and response checks still apply.
+- **Community sources on Apple.** Eligible torrent rows can resolve through your connected debrid account before they have a stream link, episode picks keep the right season and episode, and the source list can page past the first 100 results.
+- **Retrying subtitle add-ons.** Reopening the subtitle menu retries a provider that failed, and tracks that already loaded stay available.
+- **Subtitle switching and timing.** Your own choice wins over late automatic results, subtitle preparation follows the current playback and track after an engine switch, and timing changes keep overlapping lines. Android keeps embedded and external tracks when adding a subtitle file or playing a download.
+- **Saved seek previews.** A blank capture no longer replaces a good saved preview. Android ties preview work to the right stream and limits download and image sizes.
+- **Pause, resume and seek recovery.** Mac playback resumes in place after replacing a stream. Apple seek and mid-play recovery share a retry limit, so one failing point cannot reopen forever, and an unfinished episode keeps its place.
+- **Short add-on error clips.** A short clip sent in place of the real movie or episode no longer marks it watched, clears its resume point or moves to the next episode.
+- **Trailers during playback.** On Apple, Home and title pages stop trailer work while a video plays, late results are dropped when you leave a title, and a trailer that keeps stalling stops sooner and leaves the artwork visible.
+- **Skip Intro, recap and credits ([#266](https://github.com/VortXTV/VortX/issues/266)).** Apple and Android use IntroDB v4 and apply it to the right episode. On Mac, **Skip** stays above the player controls when the pointer moves.
+- **Player controls.** Apple controls follow what you are doing. On Apple TV, Up shows the controls promptly and Up Next is prepared when the prompt can appear. Track badges wait for the current track list.
+- **Android TV Back and controls ([#297](https://github.com/VortXTV/VortX/issues/297)).** Back hides visible controls before leaving the player. During playback, controls hide after three seconds and stay while a control sheet is open, with both the mpv and Media3 players.
+- **Apple TV Top Shelf after re-signing ([#229](https://github.com/VortXTV/VortX/issues/229)).** VortX can use the shared space granted to the app and its extension and refresh from a saved snapshot, so progress, queue and artwork changes update the shelf. Trakt and SIMKL rows need a trusted shared space, and signing setups without one still show eligible local rows.
+- **Mac startup and quitting.** A crash before the profile picker is fixed, quitting waits for the streaming server to stop, and a background notification crash on Apple is fixed.
+- **Android TV Play Next and episode alerts.** Play Next and scheduled episode alerts follow the profile that started them and keep movies and episodes apart.
+- **Finding app updates.** Apple reads build numbers in GitHub release notes when an update feed is behind. The Mac update button no longer crashes, Apple TV opens the page for the selected release, and Android keeps the mpv and Media3 update choices apart.
+
+### New
+
+- **AetherEngine on more Apple devices.** The player choice from Apple TV, in both VortX and VortX Lite, now comes to iPhone and iPad with iOS or iPadOS 18 or later and to Mac with macOS 15 or later. Choose it in **Settings > Playback > Player engine**, for one source, or in the player's settings. It keeps your resume point and subtitle choice, and if it cannot play a source, VortX Player continues on the same source and position. **Auto** is the default. Picture-based PGS subtitles play with VortX Player.
+- **Add-on subtitles in the built-in players.** Installed subtitle add-ons supply tracks to Apple and Android playback, with automatic alignment against what is actually playing when timing is available. Android also offers community subtitles with consent controls.
+- **Keyboard shortcuts.** With focus in the player, **Space** or **K** plays or pauses, **J** and **L** seek, **M** mutes, **C** toggles a preferred subtitle track, **S** skips an available intro, recap or credits, **A** opens audio and **T** subtitle controls, **P** and **N** pick the previous or next episode, **I** shows playback details, **V** cycles the aspect ratio, and **[** or **]** changes speed where supported. Apple also uses **F** to fill the screen where available. Android jumps to a percentage with **0** to **9**, uses **O** for picture in picture where supported, and keeps the arrow keys for TV navigation.
+- **Session audio presets.** **Normal**, **Dialogue** and **Night** in the mpv audio controls adjust the current playback where the output supports it. Dialogue brings speech forward and Night softens loud peaks.
+- **Google Cast.** On iPhone and iPad, send playback to a Cast device and take it back. Android supports compatible self-hosted Cast sources and can cast eligible torrents through a chosen streaming server. Progress follows the active video when you come back from Cast.
+- **Play downloaded.** Open a downloaded movie or episode and choose **Play downloaded** on Apple or Android. Continue Watching resumes the local file offline, and autoplay can move through downloaded episodes, across a season when the next file is there.
+- **Choose a Mac downloads folder.** Save new downloads to a folder on your Mac or a connected drive, including supported exFAT drives. If the drive is missing, the app asks you to reconnect it before trying again.
+- **Playback queues.** Choose **Play next** or add a title to the end of the queue, then manage what is coming up in the player. Queues are saved on the device for each account and profile.
+- **Saved playlists.** Create named playlists, arrange titles and sync them with the profile on Apple and Android.
+- **Surprise me and random picks.** Home can pick an unwatched title from your recommendations and visible catalogs. Apple and Android can also pick a title from Library or an episode from a show, then open it or play it.
+- **A richer Quick View.** Mac, iPhone and iPad show bigger artwork, a title logo when there is one, short facts and genres, a cast row and **View streams**, in a wider panel on Mac and iPad. Android keeps artwork clearer in its preview.
+- **Artwork while a video opens.** The title's artwork or logo shows until playback starts, with controls, errors and Back still reachable.
+- **Playback badges.** Icons, playback details and the audio language describe what is actually playing, then reset for the next item.
+- **Library genres and source filters ([#172](https://github.com/VortXTV/VortX/issues/172)).** Filter saved titles by genre, filter sources by title match on release names, and narrow the source list without changing the stream you already picked.
+- **Richer Collections ([#269](https://github.com/VortXTV/VortX/issues/269)).** Create and browse nested groups with their own order, artwork and look. Compatible collection files can be imported or refreshed in the editor on Apple and Android, and the VortX catalog service supplies a set of default Collections.
+- **Tools in the profile picker.** Download an encrypted backup, prepare and save a separate repaired copy, restore after reviewing what it replaces, verify an uncertain restore or export diagnostics. **Sign in** and **Sign out** are separate controls. On Apple TV, scan the Tools QR code with a phone on the same home network to move backup files, then confirm the restore on the TV. Android uses the system file picker and offers backup-recovery sign-in on eligible devices with Android 14 or later.
+- **Searchable Apple TV Settings ([#268](https://github.com/VortXTV/VortX/issues/268)).** Settings is organized into focused sections and keeps search.
+
+### Changed
+
+- **Faster startup and less background work.** Accounts with a readable local copy open from it and catch up with the cloud afterwards. Apple leaves work that can wait until after the splash animation, Home, Discover, sorting, previews and episode checks repeat less work, and Android profile refresh moves off the interface thread.
+- **Fewer uploads while watching.** Progress still saves locally during playback. Cloud updates are batched in the background, and pausing or stopping sends the next update sooner so your other devices pick up your place.
+- **Lighter player glass.** On Mac, iPhone and iPad, the player controls are more see-through with clearer time labels. Disabled buttons stay readable, and Reduce Transparency and Effects Off are respected.
+- **Updated playback components.** The mpv player on Apple and Android uses the updated mpv and libplacebo with FFmpeg 9.0.2, and the Android Media3 player uses Media3 1.11.1. Subtitle, font and codec components were updated, with tighter certificate checks.
+- **The VortX engine everywhere.** Apple and Android use the VortX engine throughout. The previous engine, its Node helper and the old web host were removed from the packages. Stremio-compatible add-ons, Cinemeta and optional Stremio account import keep working.
+- **Website add-on changes.** The add-ons dashboard keeps the latest pending change for each add-on and the order you set, and shows the real backup revision. Your devices pick up saved changes on their next sync.
+- **Release checks.** Build checks now cover more packages, component sources, archive contents, signing, account recovery and the update feed for each platform.
+
+### Please test
+
+- If your account stalled at the profile picker, sign in and open **Tools** on your usual device. Try the backup or verify actions and check that your profiles, Library and add-ons load. If it fails again, share a diagnostic export before changing the account.
+- On Apple TV, check Continue Watching in Top Shelf after re-signing VortX with your usual tool. If the shelf does not change, tell us which signing tool you use. On Android TV, press Back with the playback controls open and move around Tools with the remote.
+- On Mac, check a wide catalog and Continue Watching with your usual TMDB settings. Play a downloaded movie or episode from its title page, resume it offline, and try autoplay with the next episode already downloaded.
+- While playing, press **C** for a preferred subtitle, try an add-on subtitle track, and switch between the Apple players while keeping your place.
+- On the website, add or reorder add-ons, then check that your app picks up the change on its next sync.
+
+### Install
+
+**Mac (.dmg).** Download `VortX-macOS-v0.5.7-ci.dmg` and drag VortX into Applications. The Apple-silicon app needs macOS 14 or later and is ad hoc signed without notarization. If macOS blocks the official download, use **System Settings > Privacy & Security > Open Anyway**.
+
+**iPhone, iPad and Apple TV (.ipa).** Use `VortX-iOS-v0.5.7-ci.ipa` on iPhone and iPad with iOS or iPadOS 16 or later. On Apple TV with tvOS 18 or later, use `VortX-tvOS-v0.5.7-ci.ipa` for VortX with Top Shelf or `VortX-tvOS-lite-v0.5.7-ci.ipa` for VortX Lite with direct links. The IPAs need compatible sideload signing. Update with the same app.
+
+**Android phone, tablet and TV (.apk).** Use the APK ending in `-mpv-universal.apk` for the mpv player or the one ending in `-play-media3-universal.apk` for the Media3 player. Each includes the phone, tablet and TV interfaces and needs Android 8.0 or later. Keep the same package and signer to update in place. The `.aab` file is for store distribution.
+
+`SHA256SUMS.txt` lists the checksum of every package, and `VortX-CI-Provenance.json` records the source and build behind each one. [VortX 0.5.7 release](https://github.com/VortXTV/VortX/releases/tag/v0.5.7)
 
 ## 0.5.6 beta 13 - Profile Recovery, Mac Sign-In and Subtitle Shortcuts - 2026-11-11
 
@@ -29,9 +126,9 @@ Build 285 for Apple TV, iPhone, iPad, Mac and Android. This beta makes it easier
 
 **Mac (.dmg).** Download `VortX-macOS-v0.5.6-beta.13-ci.dmg` and drag VortX into Applications. This is an Apple-silicon build for macOS 14 or later with an ad hoc signature. It is unnotarized. [Install on Mac](https://github.com/VortXTV/VortX/wiki/Install-on-Mac)
 
-**iPhone, iPad and Apple TV.** The IPAs require compatible sideload signing. Use `VortX-iOS-v0.5.6-beta.13-ci.ipa` on iPhone or iPad. On Apple TV, use `VortX-tvOS-v0.5.6-beta.13-ci.ipa` for Full with Top Shelf, or `VortX-tvOS-lite-v0.5.6-beta.13-ci.ipa` for Lite. [Installing on iPhone, iPad and Apple TV](https://github.com/VortXTV/VortX/wiki/Installing)
+**iPhone, iPad and Apple TV.** The IPAs require compatible sideload signing. Use `VortX-iOS-v0.5.6-beta.13-ci.ipa` on iPhone or iPad. On Apple TV, use `VortX-tvOS-v0.5.6-beta.13-ci.ipa` for VortX with Top Shelf, or `VortX-tvOS-lite-v0.5.6-beta.13-ci.ipa` for VortX Lite. [Installing on iPhone, iPad and Apple TV](https://github.com/VortXTV/VortX/wiki/Installing)
 
-**Android phone, tablet and TV.** Choose `VortX-0.5.6-full-mpv-universal.apk` for Full with mpv or `VortX-0.5.6-play-media3-universal.apk` for Play with Media3. The Media3 AAB is included for store distribution. Update using the same app variant.
+**Android phone, tablet and TV.** Choose `VortX-0.5.6-full-mpv-universal.apk` for the mpv player or `VortX-0.5.6-play-media3-universal.apk` for the Media3 player. The Media3 AAB is included for store distribution. Update using the same app variant.
 
 `SHA256SUMS.txt` lists package checksums. `VortX-Hosted-Direct-Beta-Provenance.json` records the original GitHub Actions builds.
 
@@ -73,7 +170,7 @@ Watch Party is built into this beta but stays switched off until its account ser
 
 ## 0.5.6 - Native all the way, safer profiles and lighter playback
 
-Build **280** across Apple and Android. This brings the 0.5.6 beta repairs together, removes the old comparison engine and Node runtime from the native apps, and keeps your add-ons, profiles and saved data on the VortX engine. Stremio-compatible add-ons, optional Stremio account/library import and Cinemeta are still supported.
+Build **280** across Apple and Android. This brings the 0.5.6 beta repairs together, removes the previous engine and Node runtime from the native apps, and keeps your add-ons, profiles and saved data on the VortX engine. Stremio-compatible add-ons, optional Stremio account/library import and Cinemeta are still supported.
 
 ### Fixed and improved
 
@@ -86,7 +183,7 @@ Build **280** across Apple and Android. This brings the 0.5.6 beta repairs toget
 - **Lighter glass on iPhone, iPad and Mac.** Player chrome is more transparent, with a deeper Crimson tint and local contrast protection around time labels. Reduce Transparency and Effects Off retain their readable fallbacks; controls stay in their existing positions.
 - **Apple TV controls and next-episode work.** Up reveals the controls before checking skip and Up Next prompts. Impossible or not-yet-due checks are rejected before building large episode inventories, and next-episode preparation remains bounded.
 - **Self-hosted add-ons.** User-selected LAN, localhost and Tailscale add-ons install, restore and receive requests normally on Apple and Android. Certificate checks, metadata-address exclusions and response limits stay in place.
-- **Top Shelf in Full TV.** The extension is part of the normal Full app installation. It follows the shared container actually granted to the signed app and extension, with bounded queue snapshots and refreshes for progress and artwork changes. The signer must still provision a matching shared capability for both targets; Lite does not include Top Shelf.
+- **Top Shelf in VortX on Apple TV.** The extension is part of the normal VortX installation. It follows the shared container actually granted to the signed app and extension, with bounded queue snapshots and refreshes for progress and artwork changes. The signer must still provision a matching shared capability for both targets; Lite does not include Top Shelf.
 - **Less background uploading.** Playback saves are batched while you watch and flushed sooner on pause or stop. History, Home and catalog operations avoid repeated work, and failed reads retain the last complete saved snapshot.
 - **Clearer recovery.** Watched-history Retry can restore a missing account session, Android diagnostics can be shared before entering Settings, and Trakt connection failures are classified without exposing credentials.
 
@@ -94,14 +191,14 @@ Build **280** across Apple and Android. This brings the 0.5.6 beta repairs toget
 
 - **Richer Collections**, with nested groups, ordering, artwork and optional Xperience import/refresh inside the existing editor. A refresh cannot overwrite newer local edits.
 - **Playback badges**, with icons, current track information and the selected audio language. Apple TV Settings has focused categories and keeps search.
-- **Updated native player inputs.** Apple and Android Full use the reviewed custom mpv/libplacebo path with FFmpeg **9.0.2**. Android Play uses **Media3 1.11.1** and retains its GPL-free packaging boundary.
-- **Native-only app composition.** The retired comparison engine, Node runtime, `server.js` and legacy web-host target are removed from Apple and Android release paths. Optional Stremio integration and compatible community add-ons are not removed.
+- **Updated native player inputs.** The mpv player on Apple and Android uses the custom mpv/libplacebo path with FFmpeg **9.0.2**. The Android Media3 package uses **Media3 1.11.1** and still contains no GPL player libraries.
+- **Native-only app composition.** The previous engine, Node runtime, `server.js` and legacy web-host target are removed from Apple and Android release paths. Optional Stremio integration and compatible community add-ons are not removed.
 
 ### Installation and remaining work
 
-Update using the same platform and variant to preserve its identity and saved data. Apple IPAs require compatible sideload signing. The Apple-silicon Mac app is ad-hoc signed, not notarized. Android remains a technical preview, with Full MPV and Play Media3 variants for phones, tablets and Android TV.
+Update using the same platform and variant to preserve its identity and saved data. Apple IPAs require compatible sideload signing. The Apple-silicon Mac app is ad-hoc signed, not notarized. Android remains a technical preview, with mpv and Media3 packages for phones, tablets and Android TV.
 
-The full first-party Swift 6 migration, wider performance/audit work and every dependency upgrade are **not** claimed complete. Codec, HDR, audio-route and Top Shelf behaviour still depend on the device, source and signing capabilities. If an account or playback still fails, export diagnostics before deleting data, resetting credentials or reinstalling.
+The Swift 6 migration, wider performance work and every dependency upgrade are **not** finished yet. Codec, HDR, audio-route and Top Shelf behaviour still depend on the device, source and signing capabilities. If an account or playback still fails, export diagnostics before deleting data, resetting credentials or reinstalling.
 
 ## 0.5.6 beta 5 - Mac playback fixes, self-hosted add-ons and lighter syncing
 
@@ -123,7 +220,7 @@ add-ons and less background work while you watch.
 ## 0.5.6 beta 4 - Faster start, working Top Shelf, safer Stremio sync and richer Collections
 
 Build **277** across Apple and Android. Beta 3 was tagged but not published; this is its corrected build. This beta opens your account from this device straight away instead
-of waiting on a full download first, carries Stremio library and watch history through the native account
+of waiting for a complete download first, carries Stremio library and watch history through the native account
 path, adds richer Collections with optional Xperience import, and shows what you are actually playing.
 
 ### Fixed and improved
@@ -133,7 +230,7 @@ path, adds richer Collections with optional Xperience import, and shows what you
 - **Older accounts carried over without losing saved data ([#262](https://github.com/VortXTV/VortX/issues/262)).** Valid older library titles are no longer mistaken for unsafe data. Unknown fields, pending changes and the original account copy are kept, and unreadable data is never treated as an empty account.
 - **Interests saved to the right profile.** Changing profile while the For You interests picker was open could save one profile's choices into another. The picker now saves only for the profile it opened for, and closes when the profile changes.
 - **Saved Collections kept when storage cannot be read.** Signed-out edits no longer replace unreadable saved Collections with an empty copy.
-- **Top Shelf stayed static after re-signing.** A signing service re-signs VortX under its own team and gives the app and its Top Shelf a shared group of its own, but VortX only looked for the group it ships with, so the two never found each other and the shelf showed the static image under every signing service. VortX now uses the group your signed copy was actually given. Movies and series that share an ID no longer collide, a long queue is trimmed to fit instead of being rejected, and progress, artwork and queue changes trigger an update. Full includes Top Shelf in the normal app; there is no separate extension to install.
+- **Top Shelf stayed static after re-signing.** A signing service re-signs VortX under its own team and gives the app and its Top Shelf a shared group of its own, but VortX only looked for the group it ships with, so the two never found each other and the shelf showed the static image under every signing service. VortX now uses the group your signed copy was actually given. Movies and series that share an ID no longer collide, a long queue is trimmed to fit instead of being rejected, and progress, artwork and queue changes trigger an update. VortX includes Top Shelf in the normal app; there is no separate extension to install.
 - **Apple TV player controls.** Up reveals the controls before checking Up Next and skip prompts, so less work runs first in the credits window.
 - **TV previews and playback audio.** Silent previews cannot reopen an audio output, and their wake-ups and recovery are bounded.
 - **History updates.** Trakt history reads follow every page before replacing the saved result, cancelled SIMKL reads keep the last complete snapshot, and account changes keep newer local edits.
@@ -160,8 +257,8 @@ The main apps are not yet fully migrated to Swift 6, some component upgrades rem
 
 Build **276** across Apple and Android. Published as [v0.5.6-beta.2](https://github.com/VortXTV/VortX/releases/tag/v0.5.6-beta.2),
 with four Apple packages, three Android packages, checksums and hosted provenance. It is an
-incremental audit repair, not completion of the full audit or the Apple Swift 6 migration.
-The earlier beta1 candidate was not published; saved-data safety checks remain intact.
+incremental repair release; the Apple Swift 6 migration is not finished.
+The earlier beta 1 build was not published.
 
 ### Fixed and improved
 
@@ -175,11 +272,9 @@ The earlier beta1 candidate was not published; saved-data safety checks remain i
 
 ### What is still being worked on
 
-The main iOS, Mac, Full TV and Lite TV apps are **not yet fully migrated to Swift 6**.
-This candidate retains the integrated Swift 6 Top Shelf and standalone Watch Stats work;
-remaining Apple caller integration, preference/UI-queue candidates, household/client and
-SDK adoption, broader cleanup and audit coverage continue after this prerelease. Isolated tests
-are not physical-device sync, playback or measured smoothness acceptance.
+The main iPhone, iPad, Mac and Apple TV apps (VortX and VortX Lite) are **not yet fully on Swift 6**.
+This beta keeps the Swift 6 Top Shelf and Watch Stats work, and broader cleanup continues after it.
+Automated tests are not the same as checking sync, playback and smoothness on real devices.
 
 This beta does not deploy backend/database changes or automatically promote stable
 update feeds. Apple IPAs require sideload signing. The Mac app is ad-hoc signed, not
@@ -329,108 +424,24 @@ The ad-hoc signed Mac app is not notarized. If macOS blocks an official release 
 xattr -dr com.apple.quarantine /Applications/VortX.app
 ```
 
-## 0.5.0-beta.1 - Draft: Native core, Cinema, and durable watch state
+## 0.5.0-beta.1 - Native core, Cinema, and durable watch state - 2026-10-09
 
-**Unpublished release candidate.** Source identity is **0.5.0**, Apple build **260** and Android
-version code **241**; final packages are not yet verified. The reviewed source since Beta 21 adds VortX's own
-native account/resource/streaming path; encrypted checkpoint-first mutation and recovery;
-merged-base-plus-one sync revisions with fresh-pull retry rather than stale wall-clock overwrite;
-profile-qualified independent streaming accounts; acknowledged per-title Watchlist edits;
-source-backed watched-bitmap migration with retained pending history and historical Retry;
-durable causal website add-on receipts in both hosts and additive explicit Apple owner/shared
-Stremio imports that preserve passive-removal protection;
-unified Cinema Home/Browse/Search/Library/History/Watchlist/Downloads navigation on Apple and
-Android; per-profile add-on visibility/ranking; bounded Continue Watching next-episode
-preparation; actual selected-audio continuity; regular-episode defaults that preserve explicit
-specials; pause and accepted resume/seek targets across replacement; a separate native-DV
-metadata deadline and exact-item decoding window; typed mpv cache statistics and owned bounded
-reanchor recovery; complete typed request-header fields admitted before source replacement;
-immutable configured Safari User-Agent restoration instead of leaking a first source's custom identity;
-source-time external-caption refresh while paused; real mpv subtitle backgrounds;
-bounded HLS startup reservation that avoids parking before the initial playlist is ready;
-native NNTP article concurrency and seek cancellation; retained Apple Trakt Continue Watching
-read choice; integrated per-profile Local/Trakt/SIMKL Continue Watching source and range
-selection; scoped Android native NNTP provider/mirror routing; and fresh FFmpeg 9 /
-Apple SecureTransport MPV build inputs with the Mac CoreAudio lifecycle repair.
+Apple build **260**, Android version code **241**. VortX moves to its own native account, catalog and streaming core, and the legacy core and embedded Node runtime leave the Apple packages. Account changes are saved before the app reports success, devices that edit at the same time merge before uploading, and each profile can keep its own streaming accounts.
 
-Existing Beta 21 player controls, integrations, downloads, catalog/source workflows and
-profile/account fixes are retained. The revised native/web protocol passed 344 targeted native
-tests and complete Linux/macOS CI; both reviewed adapters are integrated, with five actual-native
-Apple suites and 194 Android checks with zero skips. Earlier native Mac Debug compilation and
-528 combined Android tests passed. Fresh silent AVPlayer and overlapping
-mpv seek fixtures passed, as did Apple's 18 paired-base production-sync checks and Android's
-40 native / 52 explicit legacy manager checks. Header admission passed 33 actual extracted
-checks; paused caption-clock handling passed 14 actual-method checks plus recovery. User-Agent
-isolation passed 35 actual native-property checks against seven original
-wrong-default failures. It extracts actual controller setup/header/provenance code and reads
-back the selected mpv library; the successful load-command result is modeled, with no media,
-network, app, audio or decoder proof. The complete local continuity runner passed all seven
-cohorts after a stale test assertion was strengthened to bind batch resolution and retry to the
-same captured-owner-filtered candidate list; production fallback behavior was unchanged.
-The exact reviewed source-contract CI passed, including the HLS startup regression.
-Earlier Apple/Android
-pre-User-Agent candidate runs are diagnostic only, not acceptance of this repair or final packages.
-The separate encrypted Swift/Kotlin carrier fixture uses real native sessions, but its manual conflict
-recovery is not production-manager retry proof. Both watched/Watchlist hosts and native
-shipping selection and reviewed DV pre-attachment/mpv cache-map repairs are integrated.
-The website's final native projection/edit/optional-manifest source passed independent review,
-128 tests and the Astro/CSP build gate, and is now production-deployed with the exact reviewed
-tree, nine byte-matched JavaScript bundles and verified 19-page/seven-hash CSP content. This is
-not authenticated multi-device or live Stremio/provider/device proof. Apple's selected-runtime
-NZB eligibility repair and native seek diagnostics are integrated; the latter passed 32 actual
-property/wiring checks, not an original-freeze fix. The integrated Apple Home/Top Shelf Trakt
-choice repair passed 221 offline checks with a failing baseline; Android native routing passed
-44 Full/Play checks and preserves add-on providers/mirrors through scoped native operations.
-The secure indexer factory captures the actual active profile and fails closed on an unknown
-roster. The reviewed configured-indexer integration passed 96 checks; immutable Apple download
-consumers passed 43 checks (41 executed actual-method behavioral / two source-contract) and
-are integrated. Canonical Android passed 140/140 (70 Full and
-70 Play), all seven classes per flavor with zero failures/errors/skips, hash-bound to source and
-the retained earlier JNI input rather than freshly packaged shipping SDKs. Corrected Apple
-entry-capture producer checks passed 41 plus 99 admission and compatibility/routing checks,
-with four actual original-owner baseline failures. Its sixteen-hash immutable GO is integrated;
-the combined canonical 43 consumer / 41 producer / 99 admission run passed, with all three logs
-byte-identical to independently reviewed author results.
-The reviewed
-sixteen-provider transport repair passed 21 NNTP tests;
-its single complete-article deadline follow-up passed 29, after five of eight baseline regressions
-failed. The reviewed cancellable-operation follow-up passed 59 checks. Full workspace tests
-passed for the operation and RAR-directory follow-ups. The archive/lint corrections now have
-terminal full Linux/macOS native CI success across workspace/ABI/features/lint/server gates.
-Five exact shipping-input pin files and focused source contracts are integrated; the real
-SDK-archive comparison was skipped pending new bytes, so no final SDK/app/package acceptance
-is claimed. Older baseline package readbacks have bounded acceptance only;
-the Apple UTF-8 smoke-readback failure has a source repair, not final launch/package acceptance.
-The integrated HLS startup repair passed 39 startup, 16 seek and 86 producer-policy checks;
-the original startup baseline passed 23 checks but failed 13 real assertions. Its temporary
-288 MiB startup reservation borrows unused history space, then returns to the unchanged
-160 MiB producer ceiling / 136 MiB resume line, without extending readiness timing or
-raising the 1 GiB physical cap. Typed native Apple provenance plists repair a later
-pre-launch package rejection; fresh artifact/whole-app gates still need acceptance.
-A reviewed private Continue Watching follow-up retains the full resumable inventory beyond
-30 titles, including unsaved titles and cold reopening; explicit rewinds to zero, positive
-progress with unknown viewing dates and known aliases are preserved. It passed 177 focused
-checks against seven failing baseline cases; complete Linux/macOS native CI and matching
-shipping-source pins are now accepted. Fresh SDK/app packages and device proof remain pending.
-The reproduced blocked-HTTP/rapid-seek path now has a reviewed interruption and MKV-cues
-retry repair with seven actual Mac-arm64 native controls passing again from the assembled
-player package. All nine Apple slices were rebuilt and byte-verified; the reviewed internal
-vendor package is published and selected by default. This is not an app release, Android AAR
-repair, HLS/curl, provider or hardware acceptance.
-Fresh final
-SDK/optimized whole-app rebuilding, actual package versions, signing, provenance/feeds and
-physical device/provider acceptance remain pending. Infuse watched-return, mpv PiP and broader
-parity/features are not claimed complete and remain part of the active overall goal. No public release,
-installation or universal issue/playback/parity closure is established by this entry.
+- **Watchlist** is now separate from your saved Library and viewing history.
+- **Older watched history** is migrated from the original records, and anything that cannot be matched yet stays pending with **Retry** instead of disappearing.
+- **Cinema navigation** is more consistent on iPhone, iPad, Mac, Android phones and Android TV.
+- **Continue Watching** can come from Local, Trakt or SIMKL, chosen per profile.
+- **Each profile** controls which add-ons it sees and how sources are ranked, and add-on changes made on the website sync to the apps.
+- **Fixes** for next-episode preparation, regular episodes coming first, keeping your audio language, and pause and seek during recovery.
 
-See [the 0.5 Beta 1 release notes](https://github.com/VortXTV/VortX/releases/tag/v0.5.0-beta.1) for the full behavior and retained
-features.
+Requires iOS or iPadOS 16, tvOS 18, macOS 14 or Android 8.0. See [the 0.5.0 Beta 1 release notes](https://github.com/VortXTV/VortX/releases/tag/v0.5.0-beta.1) for everything in this release.
 
 ## 0.4.0-beta.21 - Profile sync, chosen-source binge playback, and recovery fixes
 
-Apple build **259**, Android version code **240**. Carries the reviewed changes since Beta 20:
+Apple build **259**, Android version code **240**. Carries the changes since Beta 20:
 cross-client profile creation/edit propagation; sparse website profile updates; owner-scoped
-add-on removal/reorder receipts; chosen add-on/release continuity for episode advance, preload
+add-on removal/reorder records; chosen add-on/release continuity for episode advance, preload
 and batch downloads; bounded source resolution; terminal playback errors with the correct failed
 episode Retry target; manual-seek retirement of stale resume work; owned preview exit; Mac native
 window controls, a single detail Back and a visible Mac Search field; owned downloaded resume;
@@ -448,7 +459,7 @@ and installation.
 
 ## 0.4.0-beta.20 - Working iPhone/iPad playback and cleaner touch controls
 
-Apple build **258**. Publishes the complete reviewed iPhone/iPad crash repair, cleaner touch player,
+Apple build **258**. Publishes the iPhone/iPad crash repair, cleaner touch player,
 all fourteen real seek-bar styles, pinch Fit/Fill, TV-inspired Mac/iPad navigation, unobscured phone
 detail controls and Search, and explicit selected add-on highlighting described below.
 Beta 19 did not publish: its Mac image ran out of space inside the automatically sized destination
@@ -456,47 +467,30 @@ filesystem even though the build runner had free space. Beta 20 uses fresh packa
 immutable tag. The Mac packager now uses the apparent source size with explicit filesystem headroom,
 checks host free space separately, and mounts the completed image read-only to verify app metadata,
 the matching signature, safe framework links and the Applications install link before release.
-The previously reviewed player and playback-engine code is unchanged by this packaging correction.
+The player and playback-engine code is unchanged by this packaging correction.
 
 See [the full Beta 20 notes](docs/releases/0.4.0-beta.20.md) for all changes, testing and installation.
 
-## 0.4.0-beta.19 - Unpublished candidate: working iPhone/iPad playback and cleaner touch controls
+## 0.4.0-beta.19 - Not published
 
-Apple build **257**. Fixes the immediate iPhone/iPad player-startup crash, retains the successful
-private build's smaller view boundaries, and redesigns the touch controls with a simpler header,
-compact transport, reachable episode navigation and secondary actions in More. The selected
-seek-bar style now drives the real draggable timeline, including Wave and all fourteen styles;
-buffer/chapter/skip markers, previews, VoiceOver adjustment and reduced-motion behavior are retained.
-Pinch-out Fill and pinch-in Fit change the existing AVPlayer or VortX Player surface without
-restarting playback, with Fit/Fill/Stretch still available in the aspect selector.
-
-Mac and wide iPad move to TV-inspired horizontal navigation; phone/narrow iPad use at most five
-navigation targets with overflow in More. The wide capsule hugs its labels, mobile chrome reserves
-real space outside detail content, and filter chips avoid doubled glass outlines.
-Touch Search owns a visible top field with inline suggestions instead of a system accessory behind
-the bottom navigation. All sources explicitly highlights the selected add-on with an accent fill,
-checkmark and accessible selected state. All Beta 18
-playback/source/account/Usenet work remains; this is an Apple-only release with no new Android APK
-or claim that every long-running playback/provider issue is resolved.
+Beta 19 was not published. Its changes shipped in 0.4.0-beta.20.
 
 ## 0.4.0-beta.18 - Playback settlement, Mac redesign, Android Usenet, and account sync
 
 Published **1 October 2026** as [Latest beta](https://github.com/VortXTV/VortX/releases/tag/v0.4.0-beta.18),
-Apple build **254**, Android version code **239**. Includes the reviewed work since
+Apple build **254**, Android version code **239**. Includes the work since
 Beta 17: owned AVPlayer recovery and subtitle settlement, the native Mac sidebar and in-window
 Settings, the iPhone hero-seam Watch action, Android Newznab indexers and prioritized NNTP servers,
 Trakt Continue Watching and manual check-in, phone Library segments, remote add-on ordering,
-cross-client Home rail backup/sync, and receipt-checked genuine native owner-library history.
+cross-client Home rail backup/sync, and verified native owner-library history.
 Also repairs the observed cache-trim/false-EOF/restart sequence, paused slow-reopen target loss,
 Android filmography selection races, deferred remove/re-add ownership and separate viewing versus
 membership clocks without fabricated progress.
 
 See [the full Beta 18 notes](docs/releases/0.4.0-beta.18.md) for the complete behavior and verification
-boundaries. Native account-library publication provenance passed its
-scoped independent review; tagged packages, signing, checksums, Latest and Apple/Android update feeds
-passed separate release gates. Publication preserved the immutable application tag and all ten accepted
-assets after a reviewed feed-transport repair. This is not a claim of universal playback closure or
-complete Android visual parity.
+boundaries. Tagged packages, signing, checksums, Latest and the Apple and Android update feeds passed
+their release checks. This is not a claim that every playback problem is solved or that Android looks
+identical to the Apple apps.
 
 ## 0.4.0-beta.17 - Resume recovery, binge playback, skip controls, and Android fixes
 
@@ -647,7 +641,7 @@ The production AVPlayer/remux harness covers audio-selection recovery, pause, ba
 
 ### Android
 
-This beta contains **Apple packages only**: iPhone/iPad, Full Apple TV, Lite Apple TV, and Mac. Android playback, interface parity, and redesign work remain a separate follow-up; no Android package is attached to this beta.
+This beta contains **Apple packages only**: iPhone/iPad, VortX and VortX Lite for Apple TV, and Mac. Android playback, interface parity, and redesign work remain a separate follow-up; no Android package is attached to this beta.
 
 ### Please test
 
@@ -661,7 +655,7 @@ This beta contains **Apple packages only**: iPhone/iPad, Full Apple TV, Lite App
 
 **Mac:** download the DMG, open it, and copy VortX to Applications.
 
-**iPhone, iPad, and Apple TV:** download the appropriate IPA and sign/install it using your sideloading method. Full Apple TV and Lite Apple TV are separate packages; choose the variant you normally use. See the [installation guide](https://github.com/VortXTV/VortX/wiki/Installing).
+**iPhone, iPad, and Apple TV:** download the appropriate IPA and sign/install it using your sideloading method. VortX and VortX Lite for Apple TV are separate packages; choose the one you normally use. See the [installation guide](https://github.com/VortXTV/VortX/wiki/Installing).
 
 For feed-based updates, use the [VortX AltStore source](https://raw.githubusercontent.com/VortXTV/VortX/main/altstore/source.json). The release includes `SHA256SUMS-ci.txt`; the public [Apple release workflow](https://github.com/VortXTV/VortX/blob/main/.github/workflows/release-tvos.yml) checks the source tag, package metadata, artifact digests, and deployed feeds.
 
@@ -779,7 +773,7 @@ The release also includes `SHA256SUMS-ci.txt` so you can confirm each download m
 
 ### Android and the next parity pass
 
-**Apple and Android use the same Beta 1 release identity.** Android is rebuilt from the same tagged source with versionCode 235 and the existing production signing identity. Both Android packages contain phone/tablet and TV interfaces: Full mpv is the sideload package; Play Media3 is the Google Play-oriented engine variant. These names do not mean phone-only or TV-only packages.
+**Apple and Android use the same Beta 1 release identity.** Android is rebuilt from the same tagged source with versionCode 235 and the existing production signing identity. Both Android packages contain phone/tablet and TV interfaces: the mpv package is the sideload package; the Media3 package is the Google Play-oriented engine variant. These names do not mean phone-only or TV-only packages.
 
 **The broader Android TV redesign is planned, not claimed complete in this beta.** Apple TV is the reference for the Home hero, Detail layout, action and source placement, episode navigation, settings, and focus restoration. The new Android parity prototype is excluded while its audio-selection race findings are corrected. The follow-up is tracked in [#219](https://github.com/VortXTV/VortX/issues/219).
 
@@ -789,7 +783,7 @@ This beta contains the post-0.3.16 changes described above, not a rollback to an
 
 The historical trailer short-read and transient-window retry fixes remain present and were already included in 0.3.16. This beta does not claim a newly proven fix for every report of a trailer ending early.
 
-For Apple, choose the matching iOS IPA, Apple TV Full or Lite IPA, or Mac DMG. For Android sideloading, choose `VortX-0.4.0-full-mpv-universal.apk`; the alternate `VortX-0.4.0-play-media3-universal.apk` uses Media3. Both universal APKs support `arm64-v8a`, `armeabi-v7a`, and `x86_64`. Keep the existing package/signing lineage when upgrading, and verify the release's checksum and signing-provenance files.
+For Apple, choose the matching iOS IPA, Apple TV VortX or VortX Lite IPA, or Mac DMG. For Android sideloading, choose `VortX-0.4.0-full-mpv-universal.apk`; the alternate `VortX-0.4.0-play-media3-universal.apk` uses Media3. Both universal APKs support `arm64-v8a`, `armeabi-v7a`, and `x86_64`. Keep the existing package/signing lineage when upgrading, and verify the release's checksum and signing-provenance files.
 
 ## 0.3.16 (build 234)
 
@@ -843,7 +837,7 @@ For Apple, choose the matching iOS IPA, Apple TV Full or Lite IPA, or Mac DMG. F
 
 ### Release delivery
 
-**Apple and Android publish as one transaction.** The Android release lane builds, production-signs, verifies, and attaches the Full mpv APK, Play Media3 APK, and Play AAB to a draft. It cannot publish on its own. The Apple coordinator then builds the Apple TV Full and Lite IPAs, iPhone and iPad IPA, and Mac DMG; verifies the complete Apple and Android asset set against one tag and source commit; activates the feed; publishes the stable release last; and verifies the public result.
+**Apple and Android publish as one transaction.** The Android release lane builds, production-signs, verifies, and attaches the mpv APK, the Media3 APK, and the Media3 AAB to a draft. It cannot publish on its own. The Apple coordinator then builds the Apple TV VortX and VortX Lite IPAs, iPhone and iPad IPA, and Mac DMG; verifies the complete Apple and Android asset set against one tag and source commit; activates the feed; publishes the stable release last; and verifies the public result.
 
 **The release does not reuse 0.3.15 build output.** Build 234 is produced from the protected `v0.3.16` tag on clean GitHub runners. Release assets, checksums, signing provenance, AltStore metadata, and the in-app update feed must all bind to that exact source before publication.
 
@@ -880,7 +874,7 @@ For Apple, choose the matching iOS IPA, Apple TV Full or Lite IPA, or Mac DMG. F
 
 **Community traffic is bounded and consent-aware.** Android community trickplay capture, fetch, upload, and TMDB-to-IMDb resolution stop when consent is withdrawn, including requests already blocked in transport. Singularity contributions reserve work before delivery, retry only transient failures with bounded backoff, persist opaque completion receipts, and stop queued posts when an authentication or protocol circuit opens.
 
-**Release publication is one cross-platform transaction.** Android may build, sign, verify, and attach its Full mpv APK, Play Media3 APK, and Play AAB, but it cannot publish a partial stable release. The Apple coordinator validates the complete Apple and Android asset set, checks public bytes and the dynamic appcast, publishes stable last, marks it Latest, and verifies the result. Downloadable checksum files now use their published basenames.
+**Release publication is one cross-platform transaction.** Android may build, sign, verify, and attach its mpv APK, Media3 APK, and Media3 AAB, but it cannot publish a partial stable release. The Apple coordinator validates the complete Apple and Android asset set, checks public bytes and the dynamic appcast, publishes stable last, marks it Latest, and verifies the result. Downloadable checksum files now use their published basenames.
 
 ### Android signing migration
 
@@ -888,16 +882,16 @@ Users of the public Android packages from Beta 1, Beta 6, Beta 10, or Beta 12 mu
 
 ### Validation limits
 
-- The protected release lanes verify source and tag identity, artifact checksums, Android signer identity, required JNI exports, the three Android ABI directories, and the Play flavor's GPL boundary.
+- The protected release lanes verify source and tag identity, artifact checksums, Android signer identity, required JNI exports, the three Android ABI directories, and the Media3 flavor's GPL boundary.
 - No physical Android or Fire TV device was connected to the release machine. Fresh install, production-signed upgrade continuity, D-pad focus, HDR and Dolby Vision, torrent resume, and sustained playback still need representative device confirmation.
 - Dolby Vision fixes name the exact proven failure paths. They are not a claim that every source, display, cable, or AVPlayer stall cause is closed.
 - A stricter Android auto-delete transaction was withheld after review found destructive failure ordering and a local-play completion regression. The existing opt-in behavior remains, while the transactional repair stays on the follow-up list.
 
 ## 0.3.14 Beta 31 (Android versionCode 189)
 
-### Android: signed Full and Play beta
+### Android: signed mpv and Media3 beta
 
-**Android now has a production-signed release lane.** Beta 31 produces a sideloadable Full APK with the mpv engine, a Play APK with the Media3 engine, and a Play AAB. Every artifact is bound to the release tag and source commit, checked against the pinned production certificate, and published with checksums and signing provenance. The Play artifacts continue to exclude GPL player libraries.
+**Android now has a production-signed release lane.** Beta 31 produces a sideloadable APK with the mpv engine, an APK with the Media3 engine, and a Media3 AAB. Every artifact is bound to the release tag and source commit, checked against the pinned production certificate, and published with checksums and signing provenance. The Play artifacts continue to exclude GPL player libraries.
 
 **The universal APK now includes 32-bit Fire TV support.** All required native layers are built and verified for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, including both Rust engines, libmpv, the mpv seam, and the community-provider JNI library. The `armeabi-v7a` slice targets 32-bit Fire TV devices that meet the Android 8 / API 26 minimum.
 
@@ -905,7 +899,7 @@ Users of the public Android packages from Beta 1, Beta 6, Beta 10, or Beta 12 mu
 
 ### Validation status
 
-Protected CI builds both Android flavors, verifies all three ABI directories and required JNI exports, scans the Play flavor for forbidden GPL native libraries, and exercises the production signing identity. This is the Android phone, Android TV, and Fire TV hardware-validation candidate. No physical Android or Fire TV device was connected to the release machine, so install, upgrade, remote-focus, HDR/Dolby Vision, torrent resume, and sustained playback checks remain device-test follow-up rather than completed claims.
+Protected CI builds both Android flavors, verifies all three ABI directories and required JNI exports, scans the Media3 flavor for forbidden GPL native libraries, and exercises the production signing identity. This is the Android phone, Android TV, and Fire TV hardware-validation candidate. No physical Android or Fire TV device was connected to the release machine, so install, upgrade, remote-focus, HDR/Dolby Vision, torrent resume, and sustained playback checks remain device-test follow-up rather than completed claims.
 
 Apple TV, iPhone, iPad, and Mac remain on Beta 30 build 232; Beta 31 adds Android artifacts and does not replace the Apple packages.
 
@@ -977,7 +971,7 @@ Apple TV, iPhone, iPad, and Mac remain on Beta 30 build 232; Beta 31 adds Androi
 
 ### Under the hood
 
-- The Apple app audit wave closed nine half-wired findings: stale media-server docs, a silent community-subtitle failure on tvOS, a defensive-guard drift, a dead SDR-tonemap setting, and cross-platform subtitle panel drift.
+- Nine half-finished Apple app details were closed: stale media-server docs, a silent community-subtitle failure on tvOS, a defensive-guard drift, a dead SDR-tonemap setting, and cross-platform subtitle panel drift.
 
 
 ## 0.3.14 Beta 26 (build 228)
@@ -2490,7 +2484,7 @@ The native iPhone, iPad, and Mac apps reach Apple TV parity, and VortX expands t
 
 - **Native iPhone, iPad, and Mac apps at Apple TV parity.** The cinematic detail page with the backdrop, the per-add-on source list with the two-level quality picker, full Settings (Profiles, Account, Playback, Streams, Streaming Server, Appearance, Audio and Subtitles, Subtitle Style), and a custom bottom tab bar so iPhone shows every tab instead of collapsing them into "More".
 - **An interactive featured hero on Home, Library, and Discover.** It auto-rotates the top titles, shows the logo, rating, year, runtime, genres, and synopsis over the artwork, and plays a muted trailer behind it; tap a poster to feature it, tap again to open. Reduced-motion aware.
-- **Trailers on every Apple device.** A Trailer button on the detail page and the muted in-hero autoplay; Apple TV plays trailers through the embedded server, iPhone, iPad, and Mac through an in-app player. (Full build only.)
+- **Trailers on every Apple device.** A Trailer button on the detail page and the muted in-hero autoplay; Apple TV plays trailers through the embedded server, iPhone, iPad, and Mac through an in-app player. (VortX only, not VortX Lite.)
 - **Series done right on iPhone, iPad, and Mac.** Tapping an episode opens its own ranked source list with the quality picker; watched ticks, progress stripes, mark-watched (episode, season, whole series), a Resume S#E# button, and the first-unwatched season selected on open.
 - **Torrents on Mac.** The Mac app bundles the streaming server, so it plays torrents, not just debrid and direct links.
 - **Continue Watching one-tap resume** straight into the player at your saved position, poster long-press menus, Library type and sort filters, and grouped search with suggestions and a "play a link or magnet" entry.
@@ -2513,7 +2507,7 @@ The native iPhone, iPad, and Mac apps reach Apple TV parity, and VortX expands t
 
 - Subtitle fine-size control. A Smaller / Bigger stepper in Settings and in the player's subtitle options nudges subtitle size around the chosen preset; the size follows your profile.
 - The external-player handoff lists more players (Infuse, VLC, Sen Player, OutPlayer, nPlayer, MX Player), and if none are detected it shows the full list so you can still pick the one you have.
-- Header-gated add-on streams route through the embedded streaming server. Some add-ons front CDNs that only answer requests carrying a specific referer or browser identity and reject plain players; those streams now play by going through the same server-side proxy the official app uses. (Full build only; the Lite build keeps the direct path.)
+- Header-gated add-on streams route through the embedded streaming server. Some add-ons front CDNs that only answer requests carrying a specific referer or browser identity and reject plain players; those streams now play by going through the same server-side proxy the official app uses. (VortX only; VortX Lite keeps the direct path.)
 - Language-aware ranking. When a source clearly advertises a foreign audio language and you have a preferred audio language set, it ranks below a same-quality-tier source in your language, so a 1080p English source can be chosen over a 4K source in another language. Cached and your source-type order still come first.
 
 ## 0.2.48 - 2026-06-12
@@ -2568,7 +2562,7 @@ The 0.2.45 through 0.2.48 prereleases, consolidated.
 
 ### Changed
 
-- The Lite build's identifier is now `com.stremiox.tv.lite`, and the CI artifacts follow. Installing 0.2.44 Lite over the previous Lite build creates a fresh app rather than updating in place. The Full build is unaffected.
+- The Lite build's identifier is now `com.stremiox.tv.lite`, and the CI artifacts follow. Installing 0.2.44 Lite over the previous Lite build creates a fresh app rather than updating in place. The main VortX build is unaffected.
 
 ## 0.2.43 - 2026-06-11
 
