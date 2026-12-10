@@ -90,7 +90,11 @@ enum DevicePlaybackMemory {
         // The last stream store keeps a per-profile view in memory and writes the whole value back through
         // it, so the view must go with the saved value or the next write would restore what was purged.
         LastStreamStore.invalidateCache()
-        // The release memory writes its whole value back the same way.
-        if defaults === UserDefaults.standard { UsenetReleaseMemory.shared.reload() }
+        // The release memory writes its whole value back the same way, from its own save queue. Forgetting
+        // through it orders that save after any it already queued, so an older save cannot put back what this
+        // removed.
+        if defaults === UserDefaults.standard, isOwned(UsenetReleaseMemory.storeKey) {
+            UsenetReleaseMemory.shared.forgetAll()
+        }
     }
 }

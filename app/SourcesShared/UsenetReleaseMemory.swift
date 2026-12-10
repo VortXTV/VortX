@@ -12,7 +12,8 @@ import Foundation
 /// Per device, never synced. Only digests are saved: an NZB link can carry an indexer API key, so neither a
 /// link nor its host is ever written. Dead verdicts are cleared when a usenet provider is added or changed
 /// (a new provider may carry what the old ones lost), and the whole memory goes at an account boundary with
-/// the rest of the device playback memory. Thread-safe; reads never block on disk.
+/// the rest of the device playback memory. Thread-safe; reads never block on disk, and no thread ever waits
+/// on a save while holding the memory's lock (see `scheduleSave`).
 final class UsenetReleaseMemory: @unchecked Sendable {
     enum Verdict: String, Codable, Sendable {
         case dead, played
@@ -62,9 +63,14 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     }
 
     private let defaults: UserDefaults
+    /// Guards `state` and `changes` only. Never held across a UserDefaults call (see `scheduleSave`).
     private let lock = NSLock()
     private var state: State
     private var changes = 0
+    /// Saves run here, one at a time and in order, outside `lock`.
+    private let saver = DispatchQueue(label: "vortx.usenetReleaseMemory.save", qos: .utility)
+    /// The revision the last save wrote. Read and written only on `saver`.
+    private var savedRevision = 0
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
@@ -118,13 +124,13 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         mutate { state in state = State() }
     }
 
-    /// Re-read the saved value after something outside this store removed it (the account boundary purge).
-    func reload() {
-        lock.withLock {
-            state = Self.load(defaults)
-            changes &+= 1
+    /// Returns once every change made before the call is saved. It suspends instead of blocking a thread, so it
+    /// is safe on the main actor. Tests use it before reading the saved value or opening a second memory on the
+    /// same defaults; the app never needs to wait for a save.
+    func savesWritten() async {
+        await withCheckedContinuation { (finished: CheckedContinuation<Void, Never>) in
+            saver.async { finished.resume() }
         }
-        NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
     // MARK: Provider changes
@@ -222,16 +228,34 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     }
 
     private func mutate(_ change: (inout State) -> Void) {
-        lock.withLock {
+        let changed: Bool = lock.withLock {
             var next = state
             change(&next)
             next = Self.pruned(next, now: Date().timeIntervalSince1970)
-            guard next != state else { return }
+            guard next != state else { return false }
             state = next
             changes &+= 1
-            Self.save(next, to: defaults)
+            return true
         }
+        guard changed else { return }
+        scheduleSave()
         NotificationCenter.default.post(name: Self.didChange, object: nil)
+    }
+
+    /// CRITICAL (the Beta 10 Apple TV launch freeze, Keychain.swift): a UserDefaults write posts
+    /// `UserDefaults.didChangeNotification`, and the settings sync observes it on the main queue, so the writing
+    /// thread waits until the main thread has run that observer. The routed resolver changes this memory off the
+    /// main thread while the main thread reads it under `lock` for every source row. A write made under `lock`
+    /// would wait for a main thread that is itself waiting for `lock`. So every save runs here, on `saver`,
+    /// outside `lock`, and writes the newest state: saves never land out of order, and a burst of changes is
+    /// written once. Nothing ever waits on `saver` synchronously.
+    private func scheduleSave() {
+        saver.async { [self] in
+            let (latest, revision) = lock.withLock { (state, changes) }
+            guard revision != savedRevision else { return }
+            savedRevision = revision
+            Self.save(latest, to: defaults)
+        }
     }
 
     /// Drops expired outcomes and links, then keeps the newest `capacity` of each. Pruning uses the wall clock

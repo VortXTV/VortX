@@ -53,6 +53,13 @@ private final class Reports: @unchecked Sendable {
     var all: [UsenetNodeClient.ReleaseReport] { lock.withLock { values } }
 }
 
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raised = false
+    func raise() { lock.withLock { raised = true } }
+    var isRaised: Bool { lock.withLock { raised } }
+}
+
 @main @MainActor
 private enum UsenetReleaseMemoryTests {
     static var failures = 0
@@ -64,9 +71,10 @@ private enum UsenetReleaseMemoryTests {
         vocabulary()
         reportParsing()
         await wire()
-        memory()
+        await memory()
         resolverOutcomes()
         providerChanges()
+        await backgroundChangeWhileMainReads()
         if failures > 0 {
             print("\(failures) usenet release memory check(s) failed")
             exit(1)
@@ -169,7 +177,7 @@ private enum UsenetReleaseMemoryTests {
         check(olderReports.all.isEmpty, "an engine that does not advertise release outcomes is never read for them")
     }
 
-    static func memory() {
+    static func memory() async {
         let suite = "usenet-release-memory-tests"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
@@ -189,6 +197,7 @@ private enum UsenetReleaseMemoryTests {
               "a second indexer's link to the same post shares the dead verdict")
         check(memory.verdict(forNZBURLs: [third], now: start) == nil, "another release is unaffected")
 
+        await memory.savesWritten()
         let restarted = UsenetReleaseMemory(defaults: defaults)
         check(restarted.verdict(forNZBURLs: [second], now: start.addingTimeInterval(day)) == .dead,
               "the verdict survives an app restart")
@@ -219,6 +228,7 @@ private enum UsenetReleaseMemoryTests {
               && restarted.verdict(forNZBURLs: [third], now: start.addingTimeInterval(400)) == .played
               && restarted.revision != before,
               "clearing dead verdicts keeps played marks")
+        await restarted.savesWritten()
         check(UsenetReleaseMemory(defaults: defaults).verdict(forNZBURLs: [first], now: start.addingTimeInterval(400)) == nil,
               "cleared verdicts stay cleared after a restart")
 
@@ -228,6 +238,7 @@ private enum UsenetReleaseMemoryTests {
               "no NZB link or indexer key is ever saved")
 
         restarted.forgetAll()
+        await restarted.savesWritten()
         check(restarted.verdict(forNZBURLs: [third], now: start.addingTimeInterval(400)) == nil
               && defaults.data(forKey: UsenetReleaseMemory.storeKey) == nil,
               "forgetting remembered releases removes everything")
@@ -236,6 +247,7 @@ private enum UsenetReleaseMemoryTests {
             restarted.recordDead(nzbURLs: ["https://indexer.example/nzb/\(index)"], postHash: nil,
                                  now: start.addingTimeInterval(TimeInterval(index)))
         }
+        await restarted.savesWritten()
         let capped = UsenetReleaseMemory(defaults: defaults)
         let last = UsenetReleaseMemory.capacity + 49
         check(capped.verdict(forNZBURLs: ["https://indexer.example/nzb/\(last)"], now: start.addingTimeInterval(day)) == .dead
@@ -278,6 +290,44 @@ private enum UsenetReleaseMemoryTests {
         check(memory.verdict(forNZBURLs: link) == nil, "a release that opened on a later route is no longer dead")
         UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [playedBefore], opened: true, excluding: [], memory: memory)
         check(memory.verdict(forNZBURLs: link) == .played, "the engine's stored played verdict is kept")
+    }
+
+    /// The Beta 10 Apple TV launch freeze, in this memory's shape. The routed resolver records outcomes off the
+    /// main thread while the main thread reads the memory for every source row, and the settings sync observes
+    /// UserDefaults changes on the main queue, so a save posts a notification the writing thread waits on until
+    /// main runs it. A save made while holding the memory's lock would therefore wait for a main thread that is
+    /// itself waiting for that lock. A deadlock never returns, so a watchdog thread reports it and ends the run.
+    static func backgroundChangeWhileMainReads() async {
+        let suite = "usenet-release-memory-tests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        let link = ["https://indexer.example/api?t=get&id=background&apikey=KEY"]
+        let settingsSync = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in }
+        let finished = Flag()
+        let watchdog = Thread {
+            Thread.sleep(forTimeInterval: 15)
+            guard !finished.isRaised else { return }
+            print("FAIL: a change made off the main thread finishes while the main thread reads the memory (deadlock)")
+            exit(1)
+        }
+        watchdog.start()
+        DispatchQueue.global(qos: .userInitiated).async {
+            memory.recordDead(nzbURLs: link, postHash: nil)
+            finished.raise()
+        }
+        // The main thread keeps reading, as a redrawing source list does, without ever running its queue.
+        let deadline = Date().addingTimeInterval(10)
+        while !finished.isRaised, Date() < deadline { _ = memory.verdict(forNZBURLs: link) }
+        check(finished.isRaised, "a change made off the main thread finishes while the main thread reads the memory")
+        check(memory.verdict(forNZBURLs: link) == .dead, "the change made off the main thread is remembered")
+        // Suspending lets the main queue run what the save posted, so the save finishes before the suite goes.
+        await memory.savesWritten()
+        check(UsenetReleaseMemory(defaults: defaults).verdict(forNZBURLs: link) == .dead,
+              "the change made off the main thread is saved")
+        NotificationCenter.default.removeObserver(settingsSync)
+        defaults.removePersistentDomain(forName: suite)
     }
 
     static func providerChanges() {

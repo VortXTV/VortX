@@ -120,11 +120,11 @@ private enum Fixture {
         defaults.dictionaryRepresentation().keys.filter { key in prefixes.contains { key.hasPrefix($0) } }
     }
 
-    /// True when nothing of the class is left for any profile, in the saved values or the in-memory view.
+    /// True when nothing of the class is left for any profile, in the saved values or the in-memory view. The
+    /// release memory saves from its own queue, so its saved value is checked after its saves are written (1).
     static func isEmpty() -> Bool {
         savedKeys(ofClass: [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]).isEmpty
             && defaults.object(forKey: InfuseReturnPolicy.storeKey) == nil
-            && defaults.object(forKey: UsenetReleaseMemory.storeKey) == nil
             && UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == nil
             && LastStreamStore.entry(for: "tt0001", profileID: owner) == nil
     }
@@ -153,7 +153,7 @@ private enum Fixture {
 @main
 struct DevicePlaybackMemoryTests {
     @MainActor
-    static func main() {
+    static func main() async {
         var passed = 0
         var failed = 0
         func expect(_ condition: Bool, _ message: String) {
@@ -197,6 +197,7 @@ struct DevicePlaybackMemoryTests {
                "no saved value of the class is left for any profile, kept-aside copies included")
         expect(defaults.object(forKey: InfuseReturnPolicy.storeKey) == nil,
                "the account purge forgets the pending external player handoffs")
+        await UsenetReleaseMemory.shared.savesWritten()
         expect(defaults.object(forKey: UsenetReleaseMemory.storeKey) == nil
                 && UsenetReleaseMemory.shared.verdict(forNZBURLs: [Fixture.releaseLink]) == nil,
                "the account purge forgets the remembered usenet releases, saved and in memory")
@@ -328,6 +329,7 @@ struct DevicePlaybackMemoryTests {
 
         // `exit` skips deferred work, so the values this run wrote are removed here on both outcomes.
         Fixture.removeEverything()
+        await UsenetReleaseMemory.shared.savesWritten()
         print("")
         print(failed == 0 ? "ALL PASS (\(passed) checks)" : "FAILURES: \(failed) of \(passed + failed) checks")
         if failed != 0 { exit(1) }
