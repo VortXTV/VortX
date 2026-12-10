@@ -1870,10 +1870,15 @@ struct PlayerScreen: View {
     @State private var warmedEpisodeID: String?      // next-episode source already warmed this episode (F6 preload)
     @State private var preparingEpisodeID: String?
     @State private var preparedEpisode: PlayerEpisodeStream?
+    /// Wall-clock time the retained value was prepared; consumption rejects it after thirty minutes.
+    @State private var preparedEpisodeReadyAt: Date?
     @State private var preparedEpisodeSourceOwner: EpisodeSourceOwner?
     @State private var isolatedEpisodeSources: [String: [CoreStreamSourceGroup]] = [:]
     @State private var isolatedEpisodeSourceOwner: EpisodeSourceOwner?
     @State private var episodeSourceHydrationTask: Task<Void, Never>?
+    /// Alternate-source hydration parked by an issued advance until the incoming file's first frame (or its
+    /// first load failure), so the add-on fan-out does not compete with the cold open.
+    @State private var deferredEpisodeSourceHydration: (meta: PlaybackMeta, owner: EpisodeSourceOwner)?
     @State private var episodeSourceHydrationGeneration = UUID()
     @State private var nextEpisodePreparationTask: Task<Void, Never>?
     @State private var nextEpisodePreparationGeneration = 0
@@ -3847,12 +3852,14 @@ struct PlayerScreen: View {
                     // Halfway through a series episode, prepare and retain the NEXT episode's exact settled
                     // source. Auto-advance consumes that generation-owned value without a cold re-rank, then
                     // advances CoreBridge's episode identity before issuing the already selected stream.
-                    // Past the halfway mark when the duration is known, or after ~2 min of playback when it
-                    // ISN'T: many debrid MKVs never emit mpv's `duration`, so the duration>60 trigger alone
-                    // never fired for them and the next episode never pre-heated (the "next episode cold-starts"
-                    // case). The attempt policy bounds retries and reserves one final credits recovery.
+                    // Past forty percent when the duration is known, or after 90 s of playback when it ISN'T
+                    // (the tvOS gate): many debrid MKVs never emit mpv's `duration`, so the duration>60 trigger
+                    // alone never fired for them and the next episode never pre-heated (the "next episode
+                    // cold-starts" case). The attempt policy bounds retries, re-warms once late in the
+                    // episode, refreshes an expired value, and reserves one final credits recovery.
                     if assetSanityAccepted, !effectivelyLive,
-                       ((duration > 60 && d / duration >= 0.5) || (duration <= 0 && d >= 120)) {
+                       ((duration > 60 && d / duration >= PreparedEpisodeAttemptPolicy.halfwayFraction)
+                        || (duration <= 0 && d >= PreparedEpisodeAttemptPolicy.durationlessStartSeconds)) {
                         warmNextIfNeeded()
                     }
                 }
@@ -5335,6 +5342,8 @@ struct PlayerScreen: View {
             return
         }
         srcProbe("handleLoadFailure ENTER msg=\(msg.isEmpty ? "-" : msg)")
+        // A prepared advance that fails before its first frame needs alternates for the failover hop below.
+        startDeferredEpisodeSourceHydration(for: pendingAdvance?.meta.videoId)
         loadErrorMsg = msg
         loadTimeout?.cancel()
         if curIsTorrent {
@@ -8487,21 +8496,42 @@ struct PlayerScreen: View {
     private func goToNextEpisode() { requestManualEpisodeNavigation(.next) }
     private func goToPrevEpisode() { requestManualEpisodeNavigation(.previous) }
 
+    /// The episode an in-flight advance is loading, from the moment `goToEpisode` takes the retained value
+    /// until the incoming file's first frame commits it. `curMeta` still names the outgoing episode for that
+    /// whole window, so next-episode preparation must not run from it.
+    private var episodeAdvanceInFlightTarget: String? {
+        if let pending = pendingAdvance { return pending.meta.videoId }
+        // The resolution owner outlives a successful admission, so it is not itself an in-flight signal.
+        if switchingEpisode || episodeResolveGeneration != nil {
+            return episodeResolutionTargetVideoID ?? curMeta?.videoId ?? ""
+        }
+        return nil
+    }
+
     /// Prepare the next episode through a bounded retry policy. Playback ticks may call this repeatedly,
-    /// but only one active attempt, two delayed retries, and one final credits attempt can be admitted.
+    /// but only one active attempt, two delayed retries, and one final credits attempt can be admitted. A
+    /// ready value is re-resolved once in the late re-warm window and refreshed once it is thirty minutes old;
+    /// the old value stays retained until a refresh succeeds.
     private func warmNextIfNeeded() {
         guard downloadedPlayback == nil else { return }
         guard let warm = warmNextEpisode, canNextEpisode, let i = episodeIndex else { return }
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         guard sourceOwner.isCurrent else { return }
         let nextID = allEpisodeRefs[i + 1].id
-        guard warmedEpisodeID != nextID, preparingEpisodeID != nextID else { return }
+        guard preparingEpisodeID != nextID else { return }
+        if warmedEpisodeID == nextID,
+           !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
+            preparedAt: preparedEpisodeReadyAt, now: Date()
+           ) {
+            nextEpisodeAttemptPolicy.preparedValueExpired()
+        }
         let now = ProcessInfo.processInfo.systemUptime
         guard let attempt = nextEpisodeAttemptPolicy.evaluate(
             targetEpisodeID: nextID,
             position: currentTime,
             duration: duration,
-            now: now
+            now: now,
+            advanceInFlightTo: episodeAdvanceInFlightTarget
         ) else { return }
         let originID = curMeta?.videoId
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
@@ -8519,7 +8549,7 @@ struct PlayerScreen: View {
                 && mountIsOnDevice
         )
         preparingEpisodeID = nextID
-        DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N")")
+        DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N") refresh=\(attempt.refreshesReadyValue ? "Y" : "N")")
         nextEpisodePreparationTask = Task { @MainActor in
             guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice) else {
                 if generation == nextEpisodePreparationGeneration, preparingEpisodeID == nextID {
@@ -8563,15 +8593,22 @@ struct PlayerScreen: View {
                 DiagnosticsLog.log("binge", "next prepare empty target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) outcome=\(String(describing: completion))")
                 return
             }
-            if preparedEpisode?.torrentPreparationLease !== result.torrentPreparationLease {
-                retirePreparedTorrentEngine(
-                    preparedEpisode?.torrentPreparationLease,
-                    reason: "replacement prepared value"
-                )
+            if let previousLease = preparedEpisode?.torrentPreparationLease,
+               previousLease !== result.torrentPreparationLease {
+                if let refreshedLease = result.torrentPreparationLease,
+                   refreshedLease.hash.caseInsensitiveCompare(previousLease.hash) == .orderedSame {
+                    // A refresh of the same raw torrent re-created the same engine under its new lease.
+                    // Retire only the old receipt; removing the engine would strand the refreshed value.
+                    previousLease.abandon()
+                } else {
+                    retirePreparedTorrentEngine(previousLease, reason: "replacement prepared value")
+                }
             }
             preparedEpisode?.preparedRemux?.abandon(reason: "replacement prepared episode")
             warmedEpisodeID = nextID
             preparedEpisode = result
+            preparedEpisodeReadyAt = Date()
+            persistPreparedPick(result, originVideoID: originID, choice: choice)
             preparedEpisodeSourceOwner = sourceOwner
             preparedEpisodeChoice = choice
             DiagnosticsLog.log("binge", "next prepare ready target=\(VXProbeRedaction.identityToken(nextID)) host=\(result.url.host ?? "-") generation=\(generation)")
@@ -8583,7 +8620,16 @@ struct PlayerScreen: View {
 
     private func takePreparedEpisode(for videoID: String) -> PlayerEpisodeStream? {
         let choiceIsCurrent = preparedEpisodeChoice == seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
-        let result = choiceIsCurrent && preparedEpisodeSourceOwner?.isCurrent == true && PreparedEpisodeRetentionPolicy.consumes(
+        // A value prepared long ago (the player sat paused, or the Mac slept) carries a link and a ranking
+        // that may no longer hold. Past thirty minutes it is never consumed; the cold resolver runs instead.
+        let fresh = PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
+            preparedAt: preparedEpisodeReadyAt, now: Date()
+        )
+        if preparedEpisode != nil, !fresh {
+            let age = preparedEpisodeReadyAt.map { Int(Date().timeIntervalSince($0)) } ?? -1
+            DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(videoID)) age=\(age)s; resolving cold")
+        }
+        let result = fresh && choiceIsCurrent && preparedEpisodeSourceOwner?.isCurrent == true && PreparedEpisodeRetentionPolicy.consumes(
             requestedEpisodeID: videoID,
             preparedEpisodeID: preparedEpisode?.meta.videoId
         ) ? preparedEpisode : nil
@@ -8599,17 +8645,57 @@ struct PlayerScreen: View {
         nextEpisodePreparationTask = nil
         preparingEpisodeID = nil
         preparedEpisode = nil
+        preparedEpisodeReadyAt = nil
         preparedEpisodeSourceOwner = nil
         preparedEpisodeChoice = nil
         warmedEpisodeID = nil
         nextEpisodeAttemptPolicy.reset()
         if result != nil {
+            // Consumed in session. If this advance never plays, Up next resolves cold rather than retrying it.
+            removePersistedPreparedPick()
             DiagnosticsLog.log("binge", "next prepare consumed target=\(VXProbeRedaction.identityToken(videoID))")
         }
         return result
     }
 
-    private func invalidatePreparedEpisode(reason: String) {
+    /// Keep the ready value for Continue Watching "Up next" after this player exits (iOS and macOS). Only a
+    /// remote link with its own episode identity is kept, device-local and per profile.
+    private func persistPreparedPick(
+        _ prepared: PlayerEpisodeStream,
+        originVideoID: String?,
+        choice: SeriesSourceSticky.Snapshot?
+    ) {
+        guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let originVideoID, let choice, choice.seriesKey == prepared.meta.libraryId,
+              !prepared.url.isFileURL else { return }
+        let ref = prepared.debridRef
+        let rawTorrent = ref == nil && prepared.stream.isTorrent
+        PreparedEpisodePickStore.record(PreparedEpisodePick(
+            seriesID: prepared.meta.libraryId, originVideoID: originVideoID,
+            videoID: prepared.meta.videoId, url: prepared.url.absoluteString, title: prepared.title,
+            name: prepared.meta.name, type: prepared.meta.type,
+            season: prepared.meta.season, episode: prepared.meta.episode, poster: prepared.meta.poster,
+            qualityText: StreamRanking.signature(prepared.stream),
+            bingeGroup: prepared.stream.behaviorHints?.bingeGroup,
+            headers: prepared.stream.requestHeaders, torrent: rawTorrent,
+            infoHash: rawTorrent ? prepared.stream.infoHash : ref?.infoHash,
+            fileIdx: rawTorrent ? prepared.stream.fileIdx : ref?.fileIdx,
+            debridService: ref?.service.rawValue, debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
+            preparedAt: Date(),
+            stickyAddon: choice.addon, stickyBingeGroup: choice.bingeGroup,
+            stickyAudioLanguage: choice.audioLanguage, stickyResolution: choice.resolution
+        ), profileID: ProfileStore.shared.activeID)
+    }
+
+    private func removePersistedPreparedPick() {
+        guard let key = seriesStickyKey, !playbackExited,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        PreparedEpisodePickStore.remove(seriesID: key, profileID: ProfileStore.shared.activeID)
+    }
+
+    private func invalidatePreparedEpisode(reason: String, keepPersistedPick: Bool = false) {
+        // Every in-session reason (source, audio, continuity, owner change) also retires the persisted pick.
+        if !keepPersistedPick { removePersistedPreparedPick() }
         nextEpisodePreparationGeneration &+= 1
         nextEpisodePreparationTask?.cancel()
         nextEpisodePreparationTask = nil
@@ -8617,6 +8703,7 @@ struct PlayerScreen: View {
         retirePreparedTorrentEngine(preparedEpisode?.torrentPreparationLease, reason: reason)
         preparedEpisode?.preparedRemux?.abandon(reason: reason)
         preparedEpisode = nil
+        preparedEpisodeReadyAt = nil
         preparedEpisodeSourceOwner = nil
         preparedEpisodeChoice = nil
         warmedEpisodeID = nil
@@ -8740,7 +8827,8 @@ struct PlayerScreen: View {
         failedEpisodeResolutionID = nil
         switchingEpisode = false
         coordinator.player?.invalidateLoadToken()
-        invalidatePreparedEpisode(reason: "player exit")
+        // Exit keeps the persisted pick: it is what Continue Watching "Up next" starts directly.
+        invalidatePreparedEpisode(reason: "player exit", keepPersistedPick: true)
     }
 
     private func currentEpisodeSourceSnapshot() -> EpisodeSourceSnapshot {
@@ -9071,7 +9159,9 @@ struct PlayerScreen: View {
                 let fallback = [CoreStreamSourceGroup(id: es.engineAddonBase ?? "prepared",
                     addon: choice?.addon ?? "", streams: [es.stream])]
                 retainEpisodeSources(sourceReceipt.groups ?? fallback, videoID: es.meta.videoId, owner: sourceOwner)
-                if sourceReceipt.groups == nil { hydrateEpisodeSources(es.meta, owner: sourceOwner) }
+                // Prepared admission has no alternates yet. Collect them after the first frame (or at the first
+                // load failure, where failover needs them) instead of racing the incoming file's cold open.
+                deferredEpisodeSourceHydration = sourceReceipt.groups == nil ? (meta: es.meta, owner: sourceOwner) : nil
             }
             if issued, resumeAfterLanguageRetry {
                 resumeAfterLanguageRetry = false
@@ -9138,6 +9228,7 @@ struct PlayerScreen: View {
             srcProbe("binge COMMIT MISMATCH: pending url \(u.lastPathComponent) != curURL \(curURL?.lastPathComponent ?? "nil")")
         }
         srcProbe("binge advance committed at first frame -> \(pending.meta.videoId) (label/selector/store now agree)")
+        startDeferredEpisodeSourceHydration(for: pending.meta.videoId)
         return true
     }
 
@@ -12179,6 +12270,14 @@ struct PlayerScreen: View {
             ? isolatedEpisodeSources.filter { $0.key == curMeta?.videoId } : [:]
         isolatedEpisodeSources[videoID] = groups
         isolatedEpisodeSourceOwner = owner
+    }
+
+    /// Run the hydration an advance parked at issue, only for the episode it was parked for.
+    private func startDeferredEpisodeSourceHydration(for videoID: String?) {
+        guard let deferred = deferredEpisodeSourceHydration else { return }
+        deferredEpisodeSourceHydration = nil
+        guard let videoID, deferred.meta.videoId == videoID else { return }
+        hydrateEpisodeSources(deferred.meta, owner: deferred.owner)
     }
 
     /// This task is deliberately separate from episode admission: prepared media issues first. A late

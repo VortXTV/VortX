@@ -5128,6 +5128,40 @@ extension View {
     }
 }
 
+/// The successor a player prepared before exiting, in the remembered-link shape the direct resume plays.
+/// Nil (with one diagnostics line) keeps the Up next detail-page path.
+@MainActor
+private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) -> LastStreamStore.Entry? {
+    let pick = PreparedEpisodePickStore.pick(for: item.id, profileID: pid)
+    let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)
+    let decision = PreparedEpisodePickPolicy.upNextDecision(
+        pick: pick, seriesID: item.id,
+        finishedVideoID: item.cwVideoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
+        stickyMatches: pick.map {
+            $0.stickyAddon == sticky.addon && $0.stickyBingeGroup == sticky.bingeGroup
+                && $0.stickyAudioLanguage == sticky.audioLanguage && $0.stickyResolution == sticky.resolution
+        } ?? false,
+        torrentsDisabled: PlaybackSettings.torrentsDisabled,
+        now: Date()
+    )
+    guard decision == .startDirectly, let pick else {
+        if case .fallback(let reason) = decision {
+            LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
+        }
+        return nil
+    }
+    LastStreamStore.logResume("upNextPrepared", libraryId: item.id, profileID: pid)
+    return LastStreamStore.Entry(
+        videoId: pick.videoID, url: pick.url, title: pick.title,
+        season: pick.season, episode: pick.episode, name: pick.name,
+        poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
+        bingeGroup: pick.bingeGroup, torrent: pick.torrent, savedAt: pick.preparedAt,
+        headers: pick.headers, debridService: pick.debridService, infoHash: pick.infoHash,
+        debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
+        fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
+    )
+}
+
 /// Resume the EXACT link a Continue-Watching title last played, straight into the player, instead of
 /// routing through the detail page and re-resolving sources, the touch/Mac twin of the tvOS
 /// `CoreContinueWatchingRow.directResume`. Returns nil (caller then opens detail) when no remembered
@@ -5143,11 +5177,17 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
     let pid = ProfileStore.shared.activeID
     let accountBoundary = account.credentialBoundaryGeneration
-    // Up next: the remembered link is the finished episode. Detail picks the next one.
+    // Up next: the remembered link is the finished episode. A pick the player prepared for its successor
+    // starts directly; without a valid one, detail picks the next episode as before.
+    var startsPreparedUpNext = false
+    let remembered: LastStreamStore.Entry?
     if item.cwUpNext {
-        LastStreamStore.logResume("upNext", libraryId: item.id, profileID: pid); return nil
+        guard let upNext = iOSPreparedUpNextEntry(for: item, profileID: pid) else { return nil }
+        remembered = upNext
+        startsPreparedUpNext = true
+    } else {
+        remembered = LastStreamStore.entry(for: item.id, profileID: pid)
     }
-    let remembered = LastStreamStore.entry(for: item.id, profileID: pid)
     let rememberedURL = remembered.flatMap { URL(string: $0.url) }
     if expectedTraktSession == nil, ConnectivityMonitor.shared.hasConfirmedOfflinePath,
        remembered == nil || rememberedURL?.isFileURL == false,
@@ -5198,7 +5238,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         videoID: entry.videoId
     )
     let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
-    if hasEpisodicPhysicalIdentity, let cwVideo = item.cwVideoId, cwVideo != entry.videoId {
+    if !startsPreparedUpNext, hasEpisodicPhysicalIdentity, let cwVideo = item.cwVideoId, cwVideo != entry.videoId {
         LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return nil
     }
     LastStreamStore.logResume("hit", libraryId: item.id, profileID: pid)

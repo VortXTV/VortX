@@ -1,10 +1,9 @@
 // Standalone strict-concurrency contract for retained next-episode identity.
 //
-//   xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-//     -o /tmp/prepared-episode-retention \
-//     app/SourcesShared/NextEpisodePreparationWork.swift \
-//     app/SourcesShared/PreparedEpisodeRetentionPolicy.swift \
-//     app/Tests/PreparedEpisodeRetentionPolicyTests.swift && /tmp/prepared-episode-retention
+//   bash scripts/test-prepared-episode-retention.sh
+//
+// which compiles NextEpisodePreparationWork.swift, the tvOS NextEpisodePreloadPolicy.swift (parity
+// reference), PreparedEpisodeRetentionPolicy.swift and this file with strict concurrency.
 
 import Foundation
 
@@ -138,9 +137,17 @@ struct PreparedEpisodeRetentionPolicyTests {
             second.map { retry.complete($0, succeeded: true, now: 22) } == .ready,
             "a successful retry becomes the retained ready value"
         )
+        let rewarmOnly = retry.evaluate(
+            targetEpisodeID: "show:1:2", position: 99, duration: 100, now: 500
+        )
         expect(
-            retry.evaluate(targetEpisodeID: "show:1:2", position: 99, duration: 100, now: 500) == nil,
-            "a ready target never launches another preparation"
+            rewarmOnly?.refreshesReadyValue == true && rewarmOnly?.nearCredits == false,
+            "a ready target launches only its one transport re-warm, never another regular preparation"
+        )
+        expect(
+            rewarmOnly.map { retry.complete($0, succeeded: true, now: 501) } == .ready
+                && retry.evaluate(targetEpisodeID: "show:1:2", position: 99.5, duration: 100, now: 600) == nil,
+            "after its re-warm a ready target stays quiet"
         )
 
         var exhausted = PreparedEpisodeAttemptPolicy()
@@ -178,14 +185,14 @@ struct PreparedEpisodeRetentionPolicyTests {
         expect(
             !PreparedEpisodeAttemptPolicy.shouldRearmAfterSourceSwitch(
                 hasPendingAdvance: false, isEpisodePlayback: true,
-                position: 49, duration: 100
+                position: 39, duration: 100
             ),
-            "a source switch before halfway cannot start preparation"
+            "a source switch before the preparation gate cannot start preparation"
         )
         expect(
             PreparedEpisodeAttemptPolicy.shouldRearmAfterSourceSwitch(
                 hasPendingAdvance: false, isEpisodePlayback: true,
-                position: 50, duration: 100
+                position: 40, duration: 100
             ),
             "a source switch after the gate can invalidate and immediately re-arm preparation"
         )
@@ -195,6 +202,227 @@ struct PreparedEpisodeRetentionPolicyTests {
                 position: 90, duration: 100
             ),
             "an in-flight episode advance cannot re-arm from the outgoing episode identity"
+        )
+
+        // Gate parity with the tvOS preload policy: preparation starts at forty percent (ninety seconds for
+        // a durationless stream), and the transport re-warm window is the same 75 % / last 180 s band.
+        expect(
+            PreparedEpisodeAttemptPolicy.halfwayFraction == NextEpisodePreloadPolicy.halfwayFraction
+                && PreparedEpisodeAttemptPolicy.halfwayFraction == 0.4
+                && PreparedEpisodeAttemptPolicy.durationlessStartSeconds
+                    == NextEpisodePreloadPolicy.durationlessStartSeconds,
+            "Mac and iOS start next-episode preparation at the tvOS forty percent gate"
+        )
+        expect(
+            PreparedEpisodeAttemptPolicy.transportRewarmFraction == NextEpisodePreloadPolicy.transportWarmFraction
+                && PreparedEpisodeAttemptPolicy.transportRewarmRemainingSeconds
+                    == NextEpisodePreloadPolicy.transportWarmRemainingSeconds
+                && PreparedEpisodeAttemptPolicy.durationlessTransportRewarmSeconds
+                    == NextEpisodePreloadPolicy.durationlessTransportWarmSeconds,
+            "the re-warm window matches the tvOS transport warm window"
+        )
+        var gate = PreparedEpisodeAttemptPolicy()
+        expect(
+            gate.evaluate(targetEpisodeID: "show:1:2", position: 39.9, duration: 100, now: 0) == nil,
+            "nothing is prepared before forty percent"
+        )
+        expect(
+            gate.evaluate(targetEpisodeID: "show:1:2", position: 40, duration: 100, now: 1)?.sequence == 1,
+            "forty percent launches the first preparation"
+        )
+        var durationlessGate = PreparedEpisodeAttemptPolicy()
+        expect(
+            durationlessGate.evaluate(targetEpisodeID: "show:1:2", position: 89, duration: 0, now: 0) == nil
+                && durationlessGate.evaluate(
+                    targetEpisodeID: "show:1:2", position: 90, duration: 0, now: 1
+                ) != nil,
+            "a durationless stream starts preparation after ninety seconds"
+        )
+        for (position, duration, eligible, label) in [
+            (2_024.0, 2_700.0, false, "before 75 %"),
+            (2_025.0, 2_700.0, true, "at 75 %"),
+            (2_519.0, 2_700.0, true, "inside the last 180 s"),
+            (1_000.0, 2_700.0, false, "early in a long episode"),
+            (239.0, 0.0, false, "durationless before 240 s"),
+            (240.0, 0.0, true, "durationless at 240 s"),
+            (Double.nan, 100.0, false, "an invalid position"),
+        ] {
+            expect(
+                PreparedEpisodeAttemptPolicy.isTransportRewarmEligible(
+                    position: position, duration: duration
+                ) == eligible,
+                "re-warm eligibility \(label) is \(eligible)"
+            )
+        }
+
+        // The in-flight guard (forensics: a stale generation re-prepared the episode already being advanced
+        // to, wasting 19.9 s). During an advance curMeta still names the outgoing episode, so the computed
+        // next target is either the episode already loading or derived from stale identity.
+        var inFlight = PreparedEpisodeAttemptPolicy()
+        inFlight.reset()
+        expect(
+            inFlight.evaluate(
+                targetEpisodeID: "show:2:11", position: 1_390, duration: 1_396.5, now: 1_000,
+                advanceInFlightTo: "show:2:11"
+            ) == nil,
+            "no preparation is admitted for the episode an in-flight advance is already loading"
+        )
+        expect(
+            inFlight.evaluate(
+                targetEpisodeID: "show:2:12", position: 1_390, duration: 1_396.5, now: 1_001,
+                advanceInFlightTo: "show:2:11"
+            ) == nil,
+            "no preparation is derived from the outgoing identity while an advance is in flight"
+        )
+        expect(
+            inFlight.activeAttempt == nil && inFlight.regularAttempts == 0,
+            "a blocked evaluation spends no attempt budget"
+        )
+        expect(
+            inFlight.evaluate(
+                targetEpisodeID: "show:2:12", position: 600, duration: 1_396.5, now: 1_002
+            )?.sequence == 1,
+            "after the first-frame commit the new episode's successor is admitted"
+        )
+
+        // Transport re-warm: one re-resolve of a value prepared early, keeping the old value on failure.
+        var rewarm = PreparedEpisodeAttemptPolicy()
+        let rewarmFirst = rewarm.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0
+        )!
+        expect(
+            rewarm.complete(rewarmFirst, succeeded: true, now: 10) == .ready,
+            "the forty percent preparation becomes the ready value"
+        )
+        expect(
+            rewarm.evaluate(targetEpisodeID: "show:1:2", position: 600, duration: 1_000, now: 300) == nil,
+            "a ready value stays quiet before the re-warm window"
+        )
+        let rewarmAttempt = rewarm.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 500
+        )
+        expect(
+            rewarmAttempt?.refreshesReadyValue == true && rewarmAttempt?.sequence == 2
+                && rewarmAttempt?.nearCredits == false,
+            "the re-warm window admits one re-resolve of the ready value"
+        )
+        expect(rewarm.ready, "the previous value stays ready while the re-warm runs")
+        expect(
+            rewarm.evaluate(targetEpisodeID: "show:1:2", position: 761, duration: 1_000, now: 501) == nil,
+            "ticks cannot duplicate an active re-warm"
+        )
+        expect(
+            rewarmAttempt.map { rewarm.complete($0, succeeded: false, now: 520) } == .keptPrevious,
+            "a failed re-warm keeps the previously prepared value"
+        )
+        expect(
+            rewarm.ready
+                && rewarm.evaluate(targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 900) == nil,
+            "the re-warm runs once per target"
+        )
+        var lateRewarm = PreparedEpisodeAttemptPolicy()
+        let lateFirst = lateRewarm.evaluate(
+            targetEpisodeID: "show:1:2", position: 800, duration: 1_000, now: 0
+        )!
+        _ = lateRewarm.complete(lateFirst, succeeded: true, now: 5)
+        expect(
+            lateRewarm.evaluate(targetEpisodeID: "show:1:2", position: 801, duration: 1_000, now: 6) == nil
+                && lateRewarm.evaluate(
+                    targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 300
+                ) == nil,
+            "a value prepared inside the re-warm window is not resolved a second time"
+        )
+
+        // Thirty-minute freshness (forensics: a prepared value was consumed 7 h 26 m stale).
+        let preparedAt = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        expect(
+            PreparedEpisodeAttemptPolicy.preparedValueMaxAge == 30 * 60,
+            "prepared values expire after thirty minutes"
+        )
+        expect(
+            PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
+                preparedAt: preparedAt, now: preparedAt.addingTimeInterval(29 * 60)
+            ),
+            "a value prepared 29 minutes ago is fresh"
+        )
+        expect(
+            !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
+                preparedAt: preparedAt, now: preparedAt.addingTimeInterval(31 * 60)
+            ),
+            "a value prepared 31 minutes ago is stale"
+        )
+        expect(
+            !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
+                preparedAt: preparedAt, now: preparedAt.addingTimeInterval(7 * 3_600 + 26 * 60)
+            ),
+            "a value prepared 7 h 26 m ago is never consumed"
+        )
+        expect(
+            !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(preparedAt: nil, now: preparedAt),
+            "a value with no preparation time cannot vouch for itself"
+        )
+        expect(
+            !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
+                preparedAt: preparedAt, now: preparedAt.addingTimeInterval(-120)
+            ),
+            "a wall clock that moved backwards cannot vouch for a value"
+        )
+        var ttl = PreparedEpisodeAttemptPolicy()
+        ttl.preparedValueExpired()
+        expect(!ttl.ready && ttl.evaluate(
+            targetEpisodeID: "show:1:2", position: 10, duration: 1_000, now: 0
+        ) == nil, "expiry before any ready value is inert")
+        let ttlFirst = ttl.evaluate(targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0)!
+        _ = ttl.complete(ttlFirst, succeeded: true, now: 10)
+        ttl.preparedValueExpired()
+        let ttlRefresh = ttl.evaluate(
+            targetEpisodeID: "show:1:2", position: 500, duration: 1_000, now: 1_800
+        )
+        expect(
+            ttlRefresh?.refreshesReadyValue == true,
+            "an expired ready value is re-resolved before it can be used"
+        )
+        expect(
+            ttlRefresh.map { ttl.complete($0, succeeded: false, now: 1_810) } == .keptPrevious,
+            "a failed refresh keeps the old value for the consumer's own freshness check"
+        )
+        expect(
+            ttl.evaluate(targetEpisodeID: "show:1:2", position: 510, duration: 1_000, now: 1_820) == nil,
+            "a failed refresh backs off instead of relaunching on every tick"
+        )
+        let ttlRetry = ttl.evaluate(
+            targetEpisodeID: "show:1:2", position: 600, duration: 1_000,
+            now: 1_810 + PreparedEpisodeAttemptPolicy.refreshRetryDelay
+        )
+        expect(ttlRetry?.refreshesReadyValue == true, "the refresh retries after its backoff")
+        expect(
+            ttlRetry.map { ttl.complete($0, succeeded: true, now: 2_000) } == .ready,
+            "a successful refresh replaces the ready value"
+        )
+        expect(
+            ttl.evaluate(targetEpisodeID: "show:1:2", position: 700, duration: 1_000, now: 2_100) == nil,
+            "a refreshed value stays quiet until it expires again"
+        )
+        var ttlBounded = PreparedEpisodeAttemptPolicy()
+        let boundedFirst = ttlBounded.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0
+        )!
+        _ = ttlBounded.complete(boundedFirst, succeeded: true, now: 0)
+        var refreshLaunches = 0
+        var clock: TimeInterval = 2_000
+        for _ in 0 ..< 10 {
+            ttlBounded.preparedValueExpired()
+            if let attempt = ttlBounded.evaluate(
+                targetEpisodeID: "show:1:2", position: 500, duration: 1_000, now: clock
+            ) {
+                refreshLaunches += 1
+                _ = ttlBounded.complete(attempt, succeeded: false, now: clock)
+            }
+            clock += PreparedEpisodeAttemptPolicy.refreshRetryDelay + 1
+        }
+        expect(
+            refreshLaunches == PreparedEpisodeAttemptPolicy.maxRefreshFailures,
+            "repeated refresh failures are bounded"
         )
 
         let torrentRequest = NextEpisodePreparationRequest(
