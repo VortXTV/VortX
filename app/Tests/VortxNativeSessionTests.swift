@@ -332,6 +332,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     private let lock = NSLock()
     private let gates: [String: DispatchSemaphore]
     private let holdFirstOnly: Bool
+    private let timeouts: Set<String>
     private var requests: [String] = []
     private var budgets: [(resource: VortxResourceRequest.Resource, milliseconds: UInt64)] = []
     private var bodyLimits: [UInt64] = []
@@ -339,9 +340,13 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
     private var active = 0
     private var peak = 0
     private var metaActive = 0, metaPeak = 0, streamActive = 0, streamPeak = 0
-    init(held: [String], holdFirstOnly: Bool = false) {
+    init(held: [String], holdFirstOnly: Bool = false, timeouts: Set<String> = []) {
         gates = Dictionary(uniqueKeysWithValues: held.map { ($0, DispatchSemaphore(value: 0)) })
         self.holdFirstOnly = holdFirstOnly
+        self.timeouts = timeouts
+    }
+    func budget(of key: String) -> UInt64? {
+        lock.withLock { requests.firstIndex(of: key).map { budgets[$0].milliseconds } }
     }
     var started: [String] { lock.withLock { requests } }
     var requestBudgets: [(resource: VortxResourceRequest.Resource, milliseconds: UInt64)] { lock.withLock { budgets } }
@@ -383,7 +388,8 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         } else if addonID == "source7" {
             content = .object(["streams": .array([.string("malformed")])])
         } else { content = .object(["streams": .array([.object(["url": .string("https://fixture.invalid/video.mp4?attempt=\(attempt)")])])]) }
-        let groups: [VortxJSON] = request.resource == .stream && addonID == "source8" ? [] : [
+        let groups: [VortxJSON] = request.resource == .stream && addonID == "source8" ? [] : timeouts.contains(key) ? [
+            .object(["addonId": .string(addonID), "status": .string("timeout"), "error": .object(["code": .string("timeout")])])] : [
             .object(["addonId": .string(addonID), "status": .string("ready"), "content": content])]
         return String(decoding: try JSONEncoder().encode(VortxJSON.object(["kind": .string("resource_result"),
             "requestId": input["requestId"]!, "generation": input["generation"]!, "request": input["request"]!,
@@ -663,10 +669,68 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         }
         check(false, line: line)
     }
+    /// Slow first open: a stream window of eight under a ten-leg cap, and a provider that recently timed out
+    /// or answered 5xx/522 waits behind healthy peers with a short budget, while rows keep install order.
+    static func providerLegSchedulingTests() async throws {
+        check(VortxProviderLegPolicy.metaWindow == 2 && VortxProviderLegPolicy.streamWindow == 8)
+        check(VortxProviderLegPolicy.metaWindow + VortxProviderLegPolicy.streamWindow <= VortxProviderLegPolicy.maximumConcurrentLegs)
+        check(VortxProviderLegPolicy.streamOrder(count: 5, degraded: [1, 3]) == [0, 2, 4, 1, 3])
+        check(VortxProviderLegPolicy.streamOrder(count: 3, degraded: []) == [0, 1, 2])
+        check(VortxProviderLegPolicy.budgetMs(.stream, degraded: false) == 40_000)
+        check(VortxProviderLegPolicy.budgetMs(.stream, degraded: true) == 8_000)
+        check(VortxProviderLegPolicy.budgetMs(.meta, degraded: true) == 20_000)
+        var memory = VortxProviderHealthMemory()
+        let now = Date(timeIntervalSince1970: 1_000)
+        memory.record(.failed(addonId: "a", failure: .init(code: "timeout")), now: now)
+        memory.record(.failed(addonId: "b", failure: .init(code: "http", status: 522)), now: now)
+        memory.record(.failed(addonId: "c", failure: .init(code: "http", status: 404)), now: now)
+        memory.record(.failed(addonId: "d", failure: .init(code: "cancelled")), now: now)
+        check(memory.isDegraded("a", now: now) && memory.isDegraded("b", now: now))
+        check(!memory.isDegraded("c", now: now) && !memory.isDegraded("d", now: now))
+        check(!memory.isDegraded("a", now: now.addingTimeInterval(VortxProviderLegPolicy.degradedMemory + 1)))
+        memory.record(.init(addonId: "b", status: .ready, content: .object(["streams": .array([])]), error: nil), now: now)
+        check(!memory.isDegraded("b", now: now))
+
+        let registry = (0..<12).map { VortxResourceAddon(id: "source\($0)", transportUrl: "https://source\($0).fixture/manifest.json",
+            manifest: .object(["resources": .array([.string("meta"), .string("stream")])])) }
+        let healthyFirst = [0, 2, 3, 4, 5, 6, 7, 8]
+        let held = healthyFirst.map { "second:1:1/stream/source\($0)" }
+        let transport = DetailFanoutTransport(held: held, timeouts: ["first:1:1/stream/source1"])
+        let session = try VortxNativeSession(scope: .init(account: "leg-scheduling", ownerProfileID: "owner"), ownerName: "Owner",
+            abi: SessionABI(), store: SessionStore(), transport: transport, allowNewAccount: true)
+        func load(_ id: String) async throws -> VortxJSON {
+            try await session.loadMeta(request: .init(resource: .meta, type: "series", id: id),
+                stream: .init(resource: .stream, type: "series", id: id + ":1:1"), addons: registry, expectedProfileID: "owner")
+        }
+        let first = try await load("first")
+        check(first["streams"]?.array?[1]["content"]?["type"] == .string("Err"))
+        check(transport.maximumStreamActive <= 8 && transport.maximumActive <= 10)
+        // source1 timed out, so the next title queries it after every healthy peer, with a short budget.
+        let second = Task { try await load("second") }
+        try await eventually { transport.started.filter { $0.hasPrefix("second:1:1/stream/") }.count == 8 }
+        let wave = transport.started.filter { $0.hasPrefix("second:1:1/stream/") }
+        check(Set(wave) == Set(held), "the first stream wave admits eight healthy providers")
+        check(!transport.started.contains("second:1:1/stream/source1"))
+        check(!transport.started.contains("second:1:1/stream/source9"))
+        check(transport.maximumStreamActive == 8 && transport.maximumActive <= 10)
+        check(transport.budget(of: "second:1:1/stream/source0") == 40_000)
+        for key in held { transport.release(key) }
+        let rows = try await second.value["streams"]?.array ?? []
+        check(transport.budget(of: "second:1:1/stream/source1") == 8_000)
+        let order = transport.started.filter { $0.hasPrefix("second:1:1/stream/") }
+        check(order.last == "second:1:1/stream/source1", "a degraded provider is admitted last")
+        check(rows.count == 12 && rows.enumerated().allSatisfy { $0.element["request"]?["base"] == .string(registry[$0.offset].transportUrl) })
+        check(rows[1]["content"]?["type"] == .string("Ready"), "a degraded provider still merges its late rows")
+        // Its success clears the memory: the third title gives it the full budget in install order.
+        _ = try await load("third")
+        check(transport.budget(of: "third:1:1/stream/source1") == 40_000)
+        await session.close()
+        print("Native provider leg scheduling: stream window 8 under a 10-leg cap, timed-out provider admitted last with a short budget, install order kept, success clears it")
+    }
     static func detailFanoutTests() async throws {
         let registry = (0..<22).map { VortxResourceAddon(id: "source\($0)", transportUrl: "https://source\($0).fixture/manifest.json",
             manifest: .object(["resources": .array([.string("meta"), .string("stream")])])) }
-        let blocked = (0..<4).map { "title:1:1/stream/source\($0)" }
+        let blocked = (0..<8).map { "title:1:1/stream/source\($0)" }
         let blockedMeta = (0..<4).map { "title/meta/source\($0)" }
         let transport = DetailFanoutTransport(held: blocked + blockedMeta)
         let session = try VortxNativeSession(scope: .init(account: "detail-fanout", ownerProfileID: "owner"), ownerName: "Owner",
@@ -683,13 +747,13 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             target.stateData("meta_details").flatMap { try? JSONDecoder().decode(VortxJSON.self, from: $0) }
         }
         try load(facade, "title")
-        try await eventually { transport.started.count == 6 && transport.started.filter { $0.contains("/stream/") }.count == 4 }
-        check(transport.maximumActive == 6 && transport.started.count == 6)
+        try await eventually { transport.started.count == 10 && transport.started.filter { $0.contains("/stream/") }.count == 8 }
+        check(transport.maximumActive == 10 && transport.started.count == 10)
         let initialBudgets = transport.requestBudgets
         check(initialBudgets.filter { $0.resource == .meta }.count == 2)
-        check(initialBudgets.filter { $0.resource == .stream }.count == 4)
+        check(initialBudgets.filter { $0.resource == .stream }.count == 8)
         check(initialBudgets.allSatisfy { $0.milliseconds == ($0.resource == .stream ? 40_000 : 20_000) })
-        check(!transport.started.contains("title:1:1/stream/source4"))
+        check(!transport.started.contains("title:1:1/stream/source8"))
         check(state(facade)?["streams"]?.array?.count == 22)
         // Profile/sync admission needs only native FIFO settlement, never these held resources.
         let nativeSettled = MutationCounter()
@@ -700,19 +764,19 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         transport.release(blocked[2])
         try await eventually { state(facade)?["streams"]?.array?[2]["content"]?["type"] == .string("Ready") }
         check(state(facade)?["streams"]?.array?[0]["content"]?["type"] == .string("Loading"))
-        try await eventually { transport.started.contains("title:1:1/stream/source4") }
+        try await eventually { transport.started.contains("title:1:1/stream/source8") }
         check(!transport.started.contains("title/meta/source2")) // slow metadata cannot occupy stream slots
         check(transport.requestBudgets.allSatisfy {
             $0.milliseconds == ($0.resource == .stream ? 40_000 : 20_000)
-        }) // the fifth stream receives its own full 40-second budget after queue admission
-        for index in [0, 1, 3] { transport.release(blocked[index]) }
+        }) // the ninth stream receives its own full 40-second budget after queue admission
+        for index in [0, 1, 3, 4, 5, 6, 7] { transport.release(blocked[index]) }
         try await eventually { transport.started.filter { $0.contains("/stream/") }.count == 22 }
         check(state(facade)?["metaItems"]?.array?[0]["content"]?["type"] == .string("Loading"))
         for key in blockedMeta { transport.release(key) }
         await facade.settled()
         let result = state(facade)!, rows = result["streams"]!.array!
-        check(transport.started.count == 44 && transport.maximumActive == 6)
-        check(transport.maximumMetaActive == 2 && transport.maximumStreamActive == 4)
+        check(transport.started.count == 44 && transport.maximumActive == 10)
+        check(transport.maximumMetaActive == 2 && transport.maximumStreamActive == 8)
         check(transport.requestBodyLimits.allSatisfy { $0 == 8_388_608 })
         check(transport.requestTotalLimits.allSatisfy { $0 == 33_554_432 })
         check(rows.count == 22 && result["metaItems"]?.array?.count == 22)
@@ -788,7 +852,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             }
             await scoped.close()
         }
-        print("Native detail fanout: all22 providers, singleton stream40s/meta20s budgets, meta2/stream4 bounds,32MiB aggregate/resource, early partial/order/failure/empty rows and latest-request/owner cancellation passed")
+        print("Native detail fanout: all22 providers, singleton stream40s/meta20s budgets, meta2/stream8 bounds,32MiB aggregate/resource, early partial/order/failure/empty rows and latest-request/owner cancellation passed")
     }
     static func catalogFanoutTests() async throws {
         let ids = ["slow", "failure", "fast", "fourth", "fifth", "sixth", "unrequested"]
@@ -1459,6 +1523,9 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         if CommandLine.arguments.contains("--metadata-merge-admission") {
             try await metadataLoadDuringSyncMergeIsNotDropped(); return
         }
+        if CommandLine.arguments.contains("--provider-leg-scheduling") {
+            try await providerLegSchedulingTests(); return
+        }
         try await migrationDraftProtocolTests()
         try await migrationProgressLeaseTests()
         try hydrationPreservationTests()
@@ -1469,6 +1536,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
 #endif
         try await checkpointRecoveryTests()
         try await detailFanoutTests()
+        try await providerLegSchedulingTests()
         try await metadataLoadDuringSyncMergeIsNotDropped()
         try await catalogFanoutTests()
         try await watchlistAdmissionTests()

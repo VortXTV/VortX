@@ -31,6 +31,15 @@ const { extractDeclaration } = require(process.argv[2]);
 fs.writeFileSync(process.argv[4], extractDeclaration(fs.readFileSync(process.argv[3], 'utf8'),
     'enum VortxNativeError:') + '\n');
 NODE
+# The detail-load leg policy and its session health memory travel with the extracted loadMeta.
+node - "$receipt_test_dir/DeclarationExtractor.cjs" "$receipt_test_dir/VortxNativeSession.swift" \
+    "$receipt_test_dir/ActualError.swift" <<'NODE'
+const fs = require('node:fs');
+const { extractDeclaration } = require(process.argv[2]);
+const session = fs.readFileSync(process.argv[3], 'utf8');
+fs.appendFileSync(process.argv[4], ['enum VortxProviderLegPolicy {', 'struct VortxProviderHealthMemory:']
+    .map((signature) => extractDeclaration(session, signature)).join('\n') + '\n');
+NODE
 awk '/^    private static func describeResourceError\(/ {emit=1} /^    \/\/\/ Cache of the addon/ {emit=0} emit {print}' \
     "$receipt_test_dir/CoreBridge.swift" > "$receipt_test_dir/ActualFormatter.swift"
 awk '/^    private func invalidateScreens\(/ {emit=1} /^    func invalidateResources\(/ {emit=0}
