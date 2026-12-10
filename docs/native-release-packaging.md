@@ -1,117 +1,115 @@
 # Native release packaging
 
-The 0.5.6 shipping paths use only the native engine and fail closed when its required
-state or artifacts are unavailable. Source selection does not itself establish migration parity,
-physical playback, signing or publication. Both `app/project.yml` and the shipping generator use
-the native target roster; the generator binds the reviewed source/player inputs. All migration,
-independent review, full-build and artifact gates remain required before publication.
+Release packages use only the VortX engine and fail closed when its required state or artifacts
+are unavailable. Both `app/project.yml` and the shipping generator use the native target roster,
+and the generator binds the pinned source and player inputs. Choosing the native sources does not
+by itself prove playback on a device, signing or publication: every build, content and artifact
+check below must pass before a release is published.
 
 ## Pinned shipping inputs
 
-The checkout and post-checkout equality assertions in `release-tvos.yml`, `android.yml` and
-`android-release.yml` select the identical reviewed source revision
-`2ea2e0f27dd2e53b7b28228435ca35a70f92831f` for future Apple/Android builds. This is a source
-candidate, not evidence that its Android ABIs or the other Apple slices have been built. Updating
-this pin does not establish private CI, fresh cross-platform SDK, app, signing or release
-acceptance; those gates must pass against the final combined public source before shipping.
-Desktop's manifest and five resolved lock records retain their separately reviewed
-`0c30f4782aee544a2b7e33169ad60d03630d4097` pin. Desktop is not one of the seven Apple/Android
-release assets; its later source adoption requires an intentional manifest/lock update and its
-own build/runtime gates. The Stremio comparison engine and Node runtime have been removed;
-native packages must still reject either payload if it reappears.
+The checkout and post-checkout equality checks in `release-tvos.yml`, `android.yml` and
+`android-release.yml` select the same engine source revision,
+`2ea2e0f27dd2e53b7b28228435ca35a70f92831f`, for Apple and Android builds. Changing this pin does not
+by itself prove a fresh engine build, app, signing or release; those checks must pass again against
+the final combined source before shipping.
 
-For a downloaded release, read its pin from that exact source tag and immutable handoff rather
-than assuming a moving documentation page describes every older package.
+The desktop app pins its own engine revision in `desktop/src-tauri/Cargo.toml`. Desktop is not one
+of the seven Apple and Android release packages; adopting a newer engine there needs an intentional
+manifest and lock update and its own build checks. The previous engine and its Node runtime have
+been removed, and native packages must reject either payload if it reappears.
 
-Apple shipping and secretless validation use the same fresh player archive:
+For a downloaded release, read its pin from that exact source tag and its build output rather than
+assuming this page describes every older package.
+
+Apple shipping and secretless validation use the same player archive:
 
 - URL: `https://github.com/VortXTV/VortX/releases/download/vendor-mpvkit-dvfel-ffmpeg9-20261021/mpvkit-dvfel-ffmpeg-9.0.2-candidate.zip`
 - SHA-256: `f4e4fcc25a61997ee4e74a7ad155d46192f4d86d7953ce1a352da796b8765672`
 
-The FFmpeg9/SecureTransport content and architecture/floor gates remain required after extraction.
-The retired FFmpeg8/GnuTLS digest stays explicitly rejected; an override cannot bypass that rejection.
-Only public dependency downloads have broad Cargo cache fallback. Native Apple SDK caches are
-exact-key-only and content-addressed to the fetched private source and build helper, and Android's
-private build cache prefix includes its fetched source contents. Warm artifacts still undergo ABI,
-floor, link-input and packaged-content verification; an older run's SDK or APK/IPA is not proof for
-the replacement private pin.
+The FFmpeg 9 and SecureTransport content checks and the architecture and minimum-OS checks still
+run after extraction. The retired FFmpeg 8 and GnuTLS digest stays explicitly rejected, and an
+override cannot bypass that. Only public dependency downloads have a broad Cargo cache fallback.
+Native Apple SDK caches use exact, content-addressed keys tied to the fetched engine source and
+build helper, and Android's engine build cache key includes the fetched source contents. Cached
+artifacts still go through ABI, minimum-OS, link-input and packaged-content checks; an older run's
+SDK, APK or IPA is not proof for a new pin.
 
-The tagless `android.yml` candidate supplies Full and Play debug APKs plus, when signing is
-provisioned, a production-signed Full APK and Full AAB. It does not replace `android-release.yml`,
-which binds to an existing release tag and verifies production-signed Full/Play universal APKs,
-the Play AAB, normalized native payloads, signer, version, GPL boundary and retained provenance
-before draft attachment. The Android lane does not publish on its own. Normal coordinated releases
-retain cross-platform draft/feed/publication gates. Separately reviewed direct-download beta
-workflows bind their own immutable handoffs and final asset set without automatically changing
-stable feeds. See [Release artifacts](RELEASE-ARTIFACTS.md) for the current published layout.
+The tagless `android.yml` build produces debug APKs for both Android builds (mpv and Media3) and,
+when signing is configured, a production-signed mpv APK and AAB. It does not replace
+`android-release.yml`, which binds to an existing release tag and checks the production-signed
+universal APKs, the Media3 AAB, normalized native payloads, signer, version, GPL boundary and
+provenance before attaching them to a draft. The Android workflow cannot publish on its own.
+Coordinated releases keep their cross-platform draft, feed and publication checks. Direct-download
+beta workflows bind their own build output and final asset set and do not change stable update
+feeds. See [Release artifacts](RELEASE-ARTIFACTS.md) for the current published layout.
 
 ## Apple
 
 `scripts/generate-native-apple-project.rb` generates `app/.native-project.yml` from the retained
-spec. It selects native iOS, Mac, Full TV and Lite TV plus Top Shelf, with state/resource/data
-bridge and an exact native source revision. Full iOS/TV additionally select the
-real in-process server. Lite keeps its existing no-embedded-server boundary. Mac requires the
-separate native daemon and targets the reviewed arm64 SDK. The generated project omits the
-legacy core framework, NodeMobile, server.js, Node executable and Node fetch phase.
+spec. It keeps the native iOS, Mac and Apple TV app targets (VortX and VortX Lite), the Top Shelf
+extension and the `VortXAetherKit` framework that embeds the AetherEngine player, with the
+state, resource and data bridge and an exact engine source revision. The iOS app and VortX on
+Apple TV also select the in-process streaming server. VortX Lite keeps its no-embedded-server
+boundary. The Mac app uses a separate native helper process and targets the arm64 SDK. The
+generated project omits the legacy core framework, NodeMobile, `server.js`, the Node executable and
+the Node fetch phase.
 
-The generator requires an explicit path to the MPVKit package that passed the existing FFmpeg 9,
-dovi_split, architecture and SecureTransport checks. It preserves iOS 16, tvOS 18 and macOS 14
-floors. It does not change the version/build numbers from the retained spec.
+The generator requires an explicit path to an MPVKit package that passed the FFmpeg 9,
+`dovi_split`, architecture and SecureTransport checks. It keeps the iOS 16, tvOS 18 and macOS 14
+minimums and does not change the version or build numbers from the retained spec.
 
 ```sh
 ruby scripts/generate-native-apple-project.rb \
-  --engine-revision <reviewed-40-hex-native-SHA> \
-  --mpvkit <exact-verified-MPVKit-package> --output "$PWD/app/.native-project.yml"
+  --engine-revision <40-hex-engine-revision> \
+  --mpvkit <verified-MPVKit-package> --output "$PWD/app/.native-project.yml"
 (cd app && xcodegen generate --spec .native-project.yml)
 ```
 
-After the existing SDK/player content gates pass, `verify-native-apple-package.py snapshot`
-captures all five native archives and headers, every rebuilt MPV framework slice, the package
-manifest and, for Mac, the daemon. Capture it before app compilation. The `verify` command
-requires the app's exact linker map and checks the contributing static archive hashes, native
-state/resource/server symbols, source-selection metadata, platform, architecture and deployment
-floor. It rejects changed inputs and legacy core/Node contributions. The `verify-archive`
-command compares the extracted IPA or mounted DMG with the accepted app payload, allowing only
-the existing signing operation; mounted Mac apps must also pass deep, strict signature validation.
-The helper requires Python 3.9 or newer and Apple's binary/signing tools.
+After the SDK and player content checks pass, `verify-native-apple-package.py snapshot` records
+all five native archives and headers, every rebuilt MPV framework slice, the package manifest and,
+for Mac, the helper process. Take the snapshot before compiling the app. The `verify` command
+needs the app's exact linker map and checks the static archive hashes that went into the app, the
+native state, resource and server symbols, source-selection metadata, platform, architecture and
+minimum OS. It rejects changed inputs and legacy core or Node contributions. The `verify-archive`
+command compares the extracted IPA or mounted DMG with the accepted app payload, allowing only the
+expected signing step; mounted Mac apps must also pass a deep, strict signature check. The helper
+needs Python 3.9 or newer and Apple's binary and signing tools.
 
-The protected Apple workflow retains `native_only` for dispatch compatibility and requires it to
-be true. Push events also use the native selection; explicit false fails before a build. Native
-builds use the pinned reviewed MPV archive and SHA-256; an optional override must supply both and
-still passes the content gate. ABI, aggregate deployment/OSO, simulator launch/dSYM, signing,
-immutable handoff and the applicable distribution gates continue to run. Input, app and final package
-receipts travel in the immutable app handoff. Original receipt values, including an empty dispatch
-release-tag value, remain unchanged; a separate final manifest must not relabel that receipt.
+The protected Apple workflow keeps the `native_only` input for compatibility and requires it to be
+true. Push events also use the native selection; an explicit `false` fails before a build. Native
+builds use the pinned MPV archive and SHA-256; an optional override must supply both and still
+passes the content check. ABI, deployment target, simulator launch, dSYM, signing and distribution
+checks continue to run. The input, app and final package records travel with the build output,
+and later steps never rewrite them.
 
-For direct-download betas, an accepted build and a successful prepare step are still not publication.
-Review the actual final provenance before attachment, verify the complete draft by content, then
-verify unauthenticated tag-bound public downloads after publication. A historical failed verifier
-or release-event check stays a failure in the record. Do not reuse packages from another source/tag
-or weaken guards to turn it green.
+A direct-download beta is published only after its final provenance and complete draft are checked
+by content, and its public downloads are checked again after publication. Packages from another
+source or tag are never reused.
 
 ## Android
 
-Every Android build selects the native repository and `jni,server,resource-host`. The former
-`vortx.nativeEngine` and `vortx.nativeResourceHost` selectors are accepted only as explicit true
-for script compatibility; false, blank and malformed values fail configuration. There is no
-comparison BuildConfig field, legacy repository or legacy Cargo task/output. Packages reject
+Every Android build selects the native engine with `jni,server,resource-host`. The former
+`vortx.nativeEngine` and `vortx.nativeResourceHost` selectors are accepted only as an explicit
+`true` for script compatibility; `false`, blank and malformed values fail configuration. There is
+no legacy repository, legacy Cargo task or legacy output, and packages reject
 `libstremiox_core.so`.
 
-The protected Android workflows prove the immutable private source pin before promotion, build
-with `jni,server,resource-host`. The native-only archive
-checker requires exactly the three supported VortX ABI entries, callable JNI/resource/server
-exports and the absence of the legacy library. It compares the packaged code with the freshly
-staged output after normalizing both with the pinned NDK strip tool, and records the exact source,
-features and per-ABI hashes. Production signer, version, Play GPL boundary and draft gates remain.
+The protected Android workflows check the pinned engine source before promotion and build with
+`jni,server,resource-host`. The native-only archive checker requires exactly the three supported
+ABI entries, callable JNI, resource and server exports, and the absence of the legacy library. It
+compares the packaged code with the freshly built output after normalizing both with the pinned NDK
+strip tool, and records the exact source, features and per-ABI hashes. Production signer, version,
+draft checks and the check that the Media3 build carries no GPL player libraries still apply.
 
-Full runtime and its native seam consume the same checksum-addressed Android player AAR declared
-in `android/mpv-component.properties`. Its source/provenance manifest records the successful
-`5774f40f` producer and original dependency source kit. It aligns mpv/libplacebo with the Apple
-player and carries FFmpeg9.0.2. Selecting it is not a device playback or live TLS result; the
-final app must still pass the native seam, ABI, signing and packaged-content gates.
+The mpv build and its native player bridge use the same checksum-addressed Android player AAR,
+declared in `android/mpv-component.properties`. Its source and provenance manifest record the
+producer build and the original dependency sources. It uses the same mpv and libplacebo as the
+Apple player and carries FFmpeg 9.0.2. Selecting it is not a device playback or live TLS result;
+the final app must still pass the native bridge, ABI, signing and packaged-content checks.
 
-Optional Stremio protocol/account import remains a separate host integration requirement. Native
-catalog selection must not route that account flow through the legacy data engine or hide it.
+Optional Stremio account import is a separate integration in each app. Native catalog selection
+must not route that account flow through the legacy data engine or hide it.
 
 ## Proportionate checks
 
@@ -122,7 +120,7 @@ bash scripts/test-android-native-release-contracts.sh
 bash scripts/test-release-orchestration-contracts.sh
 ```
 
-`test-native-android-artifact-content.py` additionally accepts already built, reviewed JNI libraries
-and the pinned NDK tools. It exercises APK/AAB ZIP layouts and negative stale-code, extra-ABI and
+`test-native-android-artifact-content.py` also accepts already built JNI libraries and the pinned
+NDK tools. It exercises APK and AAB ZIP layouts and negative stale-code, extra-ABI and
 legacy-payload cases without compiling native source. Its ZIP fixtures are not installable apps.
-Actual optimized app builds and package receipts are still required before cutover or release.
+Real optimized app builds and package checks are still required before a release.
