@@ -11,14 +11,20 @@ const rootDirectory = "webapp";
 const buildCommand = "corepack install && corepack npm ci && corepack npm run build";
 const buildOutput = "dist";
 const skipInstall = "SKIP_DEPENDENCY_INSTALL=1";
-// The tools that build (vite) and deploy the Pages site, pinned exactly.
-const toolchainPins = { vite: "8.3.8" };
+// The tools that build (vite) and deploy (wrangler) the Pages site, pinned exactly.
+const toolchainPins = { vite: "8.3.8", wrangler: "4.173.1" };
 // Published advisories no locked copy may fall inside. Each range is [introduced, first fixed).
 const advisories = [
   {
     name: "vite",
     id: "GHSA-p4f5-76q4-ffq7",
     ranges: [["4.0.0", "6.4.6"], ["7.0.0", "7.3.8"], ["8.0.0", "8.1.7"], ["8.2.0", "8.2.5"], ["8.3.0", "8.3.7"]],
+  },
+  // Reached through wrangler's local runtime (miniflare).
+  {
+    name: "ws",
+    id: "GHSA-37g9-w4hg-h9qr",
+    ranges: [["0.0.0", "5.2.8"], ["6.0.0", "6.2.7"], ["7.0.0", "7.5.14"], ["8.0.0", "8.23.0"]],
   },
 ];
 
