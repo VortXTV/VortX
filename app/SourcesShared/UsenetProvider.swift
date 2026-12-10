@@ -384,7 +384,7 @@ struct UsenetProviderView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Usenet providers").screenTitleStyle()
-                Text("Add your own usenet provider servers to play NZB sources on this device, streamed straight from your providers. Enabled servers are tried in list order, and each one can supply the articles the others lack. Your logins stay on this device in the keychain and are never included in backups or synced. This is separate from debrid; you can use either or both.")
+                Text(UsenetProviderCopy.intro)
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
