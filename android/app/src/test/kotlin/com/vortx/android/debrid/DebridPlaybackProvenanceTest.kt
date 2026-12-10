@@ -109,6 +109,23 @@ class DebridPlaybackProvenanceTest {
             "This Usenet source is still preparing in TorBox.",
             usenetPlaybackFailure(DebridResolver.DebridException.NotReady).message,
         )
+        // An own-provider failure names its actual cause, not a generic or TorBox message.
+        val refused = com.vortx.android.usenet.NativeNzbTransport.Unavailable("nzb_indexer_error_code_501")
+        assertEquals(com.vortx.android.usenet.UsenetFailureMessages.forLocalReason("nzb_indexer_error_code_501"),
+            usenetPlaybackFailure(refused).message)
+        val bare = com.vortx.android.usenet.NativeNzbTransport.Unavailable()
+        assertTrue(bare === usenetPlaybackFailure(bare))
+    }
+
+    @Test
+    fun coordinatorClaimsOneTorBoxDownloadPerAccountAndNzb() {
+        val coordinator = source("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
+        assertTrue(coordinator.contains("UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)"))
+        val ledger = com.vortx.android.usenet.UsenetFallbackCreates
+        assertTrue(ledger.claim("owner-test-a", "key-a", "nzb-test"))
+        assertFalse(ledger.claim("owner-test-a", "key-a", "nzb-test"))
+        assertTrue("another TorBox key is another account", ledger.claim("owner-test-a", "key-b", "nzb-test"))
+        assertTrue(ledger.claim("owner-test-b", "key-a", "nzb-test"))
     }
 
     @Test
