@@ -1,6 +1,6 @@
 # VortX roadmap
 
-Where VortX is today, what is being built now, and roughly when the rest should arrive. The time windows are estimates, not promises. Each item ships when it works on the devices it is planned for, and the [changelog](CHANGELOG.md) lists what has actually been released.
+Where VortX is today, what is being built now, and roughly when the rest should arrive. The time windows are estimates, not promises, and they assume the fixes now being finished on top of 0.5.7 are released first. Each item ships when it works on the devices it is planned for, and the [changelog](CHANGELOG.md) lists what has actually been released.
 
 ## Done
 
@@ -10,22 +10,23 @@ Available now in [VortX 0.5.7](https://github.com/VortXTV/VortX/releases/tag/v0.
 - VortX accounts with end-to-end encrypted sync, profiles with optional PINs, and **Tools** in the profile picker to back up, repair, restore and verify an account or export diagnostics.
 - Cinematic Home, Discover, Library and Search, Continue Watching, For You rows, smart and nested Collections, saved playlists and **Surprise me** picks.
 - Add-ons (including self-hosted ones), debrid services, torrents in builds with the streaming server, Usenet, Plex, Jellyfin, Emby, network shares and your own live channels.
-- Ranked sources with quality details and filters, and player controls that hide three seconds after your last press.
+- Ranked sources with quality details and filters, and player controls on Android TV that hide three seconds after your last press.
 - AetherEngine as a player choice on Apple devices, add-on subtitles with automatic timing on the mpv player, audio presets and keyboard shortcuts.
 - Playback queues, offline playback of downloads, Google Cast, Trakt and SIMKL, and optional Stremio import.
 
 ## In progress now (December 2026)
 
-We keep at most three pieces of work in progress at a time, so each one gets finished properly.
-
+- **Fixes on top of 0.5.7.** Playback, subtitle, Usenet, sync and Top Shelf fixes, including player controls that hide three seconds after your last press on every device.
 - **Subtitle timing you can see and fix.** Fix subtitle timing in seconds on every device: pick the line you just heard or tap twice, add your own subtitle file, see when VortX corrected the timing by itself, and get your timing back next time.
 - **Usenet that remembers.** Usenet releases that turned out to be dead are remembered and marked, and ones that played fine are marked too, so you stop retrying broken releases.
-- **One home layout everywhere.** Arrange your home rows once and see them the same way everywhere: hide, move and rename any catalog per profile, with a separate order for search results.
 
 ## Early 2027
 
+**Home**
+- One home layout everywhere: arrange your home rows once and see them the same way on every device. Hide, move and rename any catalog per profile, with a separate order for search results.
+
 **Player**
-- Player upgrades: see the time remaining or when a title ends, an optional clock, press and hold to speed up, swipe for brightness and volume on touch screens, and scroll to seek with a mouse or trackpad.
+- Player upgrades on every device: switch between total time, time remaining and when a title ends (Apple devices already show the end time), an optional clock, press and hold to speed up, brightness and volume swipes on iPhone and iPad (Android phones already have them), and scroll to seek with a mouse or trackpad.
 - Better sound and picture: dialogue boost and night mode saved per profile, centre and bass controls, volume boost, audio delay remembered for each headphone or speaker, sound format controls for receivers, and automatic anime upscaling when it helps.
 
 **Usenet**
@@ -36,7 +37,7 @@ We keep at most three pieces of work in progress at a time, so each one gets fin
 - Cleaner source lists that match on every device: duplicate copies merge into one row, and detailed rules for movies, series and anime work the same everywhere, with a preview of what each rule hides.
 
 **Profiles and devices**
-- The account owner can set app settings for any profile or for everyone at once, lock the ones that matter, and choose which profiles may add or remove add-ons.
+- The account holder can set app settings for any profile or for everyone at once, lock the ones that matter, and choose which profiles may add or remove add-ons.
 - Set up your TV from your phone: scan a code on the TV to send Usenet details, add-on links, keys and subtitle files, even when the phone is not on the same Wi-Fi.
 
 ## Spring 2027
@@ -54,7 +55,7 @@ We keep at most three pieces of work in progress at a time, so each one gets fin
 - Source rows can show the real audio and subtitle tracks found in that exact file, marked as verified.
 - Make source lists your own: custom badges and rules, a choice of row layouts, search inside the source list, and saved quick filters that follow you to every device.
 
-## Later in 2027
+## Later in 2027 and beyond
 
 **Faster starts and Usenet**
 - Faster, steadier starts: the quickest working copy wins, other copies of the same release are tried first if one stalls, and the next episode can be ready before you get there.
