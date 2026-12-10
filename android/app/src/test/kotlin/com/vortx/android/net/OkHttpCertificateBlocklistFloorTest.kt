@@ -7,10 +7,15 @@ import org.junit.Test
 
 /**
  * OkHttp 5.5.1 is the first release that refuses the eight compromised eMudhra intermediate
- * certificates (CVE-2026-111943). Devices with Google Play Services also get a platform update, but
- * Fire TV and other AOSP builds only get that refusal from the OkHttp copy we ship. This checks the
- * version that actually resolves onto the classpath, so a transitive downgrade or a lowered catalog pin
- * fails here. The catalog pin itself is checked by scripts/tests/test_android_build_pins.py.
+ * certificates. Sources: the OkHttp 5.5.1 changelog entry
+ * (https://github.com/square/okhttp/blob/parent-5.5.1/CHANGELOG.md#version-551) and the Mozilla
+ * dev-security-policy thread it links
+ * (https://groups.google.com/a/mozilla.org/g/dev-security-policy/c/0R3XLJL6FuE/m/0XofdebrAAAJ).
+ * OkHttp published no CVE or GHSA for this change. Devices with Google Play Services also get a
+ * platform update, but Fire TV and other AOSP builds only get that refusal from the OkHttp copy we
+ * ship. This checks the version that actually resolves onto the classpath, so a transitive downgrade
+ * or a lowered catalog pin fails here. The catalog pin itself is checked by
+ * scripts/tests/test_android_build_pins.py.
  */
 class OkHttpCertificateBlocklistFloorTest {
 

@@ -25,8 +25,12 @@ GRADLE_9_FIRST_FIXED = {
     "GHSA-35pj-rg5r-8rpv": (9, 9, 2),  # daemon registry creation race exposed daemon tokens
 }
 
-# OkHttp 5.5.1 refuses the eight compromised eMudhra intermediates (CVE-2026-111943). Devices
-# without Google Play Services (Fire TV and other AOSP builds) get that refusal only from our copy.
+# OkHttp 5.5.1 refuses the eight compromised eMudhra intermediates. Sources: the OkHttp 5.5.1
+# changelog entry (https://github.com/square/okhttp/blob/parent-5.5.1/CHANGELOG.md#version-551) and
+# the Mozilla dev-security-policy thread it links
+# (https://groups.google.com/a/mozilla.org/g/dev-security-policy/c/0R3XLJL6FuE/m/0XofdebrAAAJ).
+# OkHttp published no CVE or GHSA for this change. Devices without Google Play Services (Fire TV and
+# other AOSP builds) get that refusal only from our copy.
 OKHTTP_FLOOR = (5, 5, 1)
 
 
