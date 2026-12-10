@@ -37,11 +37,14 @@ internal object NativeWebsiteRosterProjection {
             objectValue(progress["removed"]) ?: return null else null
         if (!hasNoProfileProgress(progress) || !hasNoProfileProgress(removed)) return null
 
+        // The dashboard also writes inert account siblings with no profile claim: a household key
+        // copy and the Stremio import link. Removing the only API key of a new account leaves {}.
         val hasWebsiteChannel = isArray(account["addons"]) || isObject(account["apiKeys"])
             || isArray(account["addonOrder"]) || isObject(account["removedAddons"])
             || isArray(account["webAddonRemovals"]) || isArray(vortx["deletedAddons"])
             || isObject(vortx["deletedAddonsTs"]) || isArray(progress?.get("owner"))
-            || isArray(removed?.get("owner"))
+            || isArray(removed?.get("owner")) || isObject(account["household"])
+            || isObject(account["stremio"]) || account.keys.isEmpty()
         if (!hasWebsiteChannel) return null
 
         // Encode only the NEW local row with the actual Android full-profile codec. Its explicit

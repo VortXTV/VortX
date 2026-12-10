@@ -20,6 +20,9 @@ class NativeWebsiteRosterProjectionTest {
             """{"removedAddons":{}}""", """{"webAddonRemovals":[]}""",
             """{"vortx":{"deletedAddons":[]}}""", """{"vortx":{"deletedAddonsTs":{}}}""",
             """{"webProgress":{"owner":[]}}""", """{"webProgress":{"removed":{"owner":[]}}}""",
+            // Dashboard account siblings: a household key copy, the Stremio import link, and the
+            // empty document left when the only API key is removed from a brand-new account.
+            """{"household":{}}""", """{"stremio":{}}""", "{}",
         )
         for (source in sources) {
             val candidate = OHJson.Obj(accepted(source))
@@ -84,8 +87,17 @@ class NativeWebsiteRosterProjectionTest {
         assertNull(NativeWebsiteRosterProjection.project(second))
     }
 
-    @Test fun `empty unknown-only and wrong-shaped website channels grant no owner`() {
-        val sources = listOf("{}", """{"future":[],"vortx":{"future":{}}}""",
+    @Test fun `household only dashboard backup keeps household bytes exactly`() {
+        val source = """{"household":{"wrappedHhKey":"c3ludGhldGlj","hhKeyVersion":1.0E0}}"""
+        val candidate = OHJson.Obj(accepted(source))
+        assertArrayEquals(OHJson.Obj(b(source)).raw("household"), candidate.raw("household"))
+        assertEquals(setOf("household", "vortx"), candidate.keys)
+        assertEquals(setOf("roster", "rosterModified"), candidate.obj("vortx").keys)
+    }
+
+    @Test fun `unknown-only and wrong-shaped website channels grant no owner`() {
+        val sources = listOf("""{"future":[],"vortx":{"future":{}}}""", """{"vortx":{}}""",
+            """{"household":null}""", """{"household":[]}""", """{"stremio":"linked"}""",
             """{"addons":null}""", """{"addons":{}}""", """{"apiKeys":[]}""",
             """{"addonOrder":"[]"}""", """{"removedAddons":[]}""", """{"webAddonRemovals":{}}""",
             """{"vortx":{"deletedAddons":{}}}""", """{"vortx":{"deletedAddonsTs":[]}}""",

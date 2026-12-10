@@ -174,7 +174,7 @@ internal interface VortxCheckpointStore {
     /** Whole-account checkpoint file evidence for detached website roster adoption. */
     fun inspectWebsiteRosterAbsence(
         scope: VortxAccountScope,
-        readExistingKey: (VortxAccountScope) -> SecretKey? = VortxAndroidCheckpointKey::readExistingNamed,
+        readExistingKey: (VortxAccountScope) -> SecretKey? = VortxAndroidCheckpointKey::readExistingForWebsiteRoster,
     ): AccountFileLocalPresence = AccountFileLocalPresence.UNAVAILABLE
     /** Setup-only evidence; a missing runtime is never replaced with an empty one. */
     fun readPreflight(accountID: String): NativeMigrationPreflight? = null
@@ -588,6 +588,28 @@ internal fun readVettedNamedCheckpointKey(
     return key
 }
 
+/** Website roster adoption only. Keystore2 keeps the vetted direct lookup above. An Android 8-11
+ * or OEM provider may report a backend error as a missing key, so it answers from its alias table:
+ * an absent alias is absent and a present alias must hold the AES key. Account state lives only in
+ * the checkpoint files, which the caller inventories first, and every foreign file still requires
+ * its own key, so a falsely absent alias cannot hide local account state. */
+internal fun readWebsiteRosterCheckpointKey(
+    sdk: Int,
+    providerClass: String?,
+    serviceClass: String?,
+    directGetKey: () -> java.security.Key?,
+    aliasPresent: () -> Boolean,
+): SecretKey? {
+    if (supportsNamedCheckpointKeyLookup(sdk, providerClass, serviceClass))
+        return readVettedNamedCheckpointKey(sdk, providerClass, serviceClass, directGetKey, aliasPresent)
+    if (!aliasPresent()) return null
+    val key = directGetKey()
+    require(key is SecretKey && key.algorithm.equals("AES", ignoreCase = true)) {
+        "Native checkpoint alias has an unexpected key type"
+    }
+    return key
+}
+
 internal fun boundedCompleteRestoreAliases(readCount: () -> Int,
                                            enumerate: () -> java.util.Enumeration<String>): Set<String> {
     val size = readCount()
@@ -619,12 +641,12 @@ internal object VortxAndroidCheckpointKey {
         return requireNotNull(store.getKey(alias, null) as? SecretKey)
     }
 
-    /** Existing-only AES checkpoint lookup. Legacy and unknown providers cannot certify absence. */
-    @Synchronized fun readExistingNamed(scope: VortxAccountScope): SecretKey? {
+    /** Existing-only AES checkpoint lookup for website roster adoption, on every supported SDK. */
+    @Synchronized fun readExistingForWebsiteRoster(scope: VortxAccountScope): SecretKey? {
         val provider = requireNotNull(java.security.Security.getProvider("AndroidKeyStore"))
         val alias = nativeCheckpointAlias(scope)
         val store by lazy { KeyStore.getInstance("AndroidKeyStore", provider).apply { load(null) } }
-        return readVettedNamedCheckpointKey(android.os.Build.VERSION.SDK_INT, provider.javaClass.name,
+        return readWebsiteRosterCheckpointKey(android.os.Build.VERSION.SDK_INT, provider.javaClass.name,
             provider.getService("KeyStore", "AndroidKeyStore")?.className,
             directGetKey = { store.getKey(alias, null) }, aliasPresent = { store.containsAlias(alias) })
     }
