@@ -3144,6 +3144,9 @@ final class VortXSyncManager: ObservableObject {
                 self.accountRestoreState = .idle
                 self.accountReconnectFailureCapture = nil
                 self.backupUploadReconnectFailureCapture = nil
+                // The next account lands on the same owner profile id. Nothing this account resolved may
+                // wait there for it, so the purge belongs to this publication and not to the sign-out entry.
+                DevicePlaybackMemory.purge()
                 self.token = nil
                 self.account = nil
                 self.dataKey = nil
@@ -3635,6 +3638,12 @@ final class VortXSyncManager: ObservableObject {
         guard operation.generation == authOperationGeneration,
               isCurrent(adoptedCapture) else { return false }
         guard establishCredentialOwner(adoptedCapture) else { return false }
+        // Another account adopting this device must not inherit what the previous owner left on it,
+        // whether that owner signed out here, lost its saved session or is being replaced in place.
+        // The same account signing in again while it is still signed in keeps its own memory.
+        DevicePlaybackMemory.purgeForAdoption(
+            signedInAccountID: isSignedIn ? account?.id : nil,
+            adoptingAccountID: candidateAccount.id)
         SourceIndexLifecycleScope.shared.sessionWillMutate()
         self.token = token
         self.dataKey = dataKey

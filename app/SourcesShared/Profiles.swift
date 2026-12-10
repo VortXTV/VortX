@@ -647,7 +647,12 @@ final class ProfileStore: ObservableObject {
     func removeNative(_ profile: UserProfile, target: PlaybackMutationTarget? = nil) async -> Bool {
         VortxNativeOwnAccountProducer.invalidate(slot: keychainAccount(for: profile))
         let captured = target ?? CoreBridge.shared.captureNativePlaybackTarget()
-        do { try await CoreBridge.shared.deleteNativeProfile(profile.id, target: captured); nativeProfileError = nil; return true }
+        do {
+            try await CoreBridge.shared.deleteNativeProfile(profile.id, target: captured)
+            // The deletion is acknowledged: the playback memory this device kept for the profile goes with it.
+            DevicePlaybackMemory.purge(profileID: profile.id)
+            nativeProfileError = nil; return true
+        }
         catch { CoreBridge.shared.reportNativeProfileFailure("remove", error: error); nativeProfileError = "Couldn't remove this profile. Tap again to retry."; return false }
     }
     @MainActor

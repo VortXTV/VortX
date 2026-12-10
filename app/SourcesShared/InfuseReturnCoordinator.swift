@@ -6,7 +6,7 @@ import Foundation
 /// devices pick it up like any built-in playback.
 @MainActor
 enum InfuseReturnCoordinator {
-    private static let storeKey = "vortx.infuse.handoffs"
+    private static let storeKey = InfuseReturnPolicy.storeKey
     /// A callback that cold-launches VortX arrives before the account is mounted; these spaced retries
     /// (seconds) cover a normal launch, and every return to the foreground tries again after that.
     private static let retryDelays: [UInt64] = [1, 2, 4, 8, 15, 30]
