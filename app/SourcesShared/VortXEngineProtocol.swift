@@ -87,7 +87,7 @@ enum VortXEngineProtocol {
     // MARK: - GET /engine/v1/info
 
     struct Info: Codable, Sendable, Equatable {
-        /// Human name for the host, shown in the client's pairing UI ("Daksh's Mac Studio").
+        /// Human name for the host, shown in the client's pairing UI ("Alex's Mac Studio").
         let name: String
         /// Protocol major version. A client refuses a host whose value it does not know.
         let protocolVersion: Int
