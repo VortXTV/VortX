@@ -1903,9 +1903,9 @@ fun PlayerScreen(
         val original = engine.beginSubtitleSelection() ?: return
         showControls()
         trackSelectionPhases = trackSelectionPhases.holdSubtitle()
-        rememberSeriesSubtitle(sub.lang, com.vortx.android.sources.SeriesSubtitleChoice.Kind.COMMUNITY)
         poolLoadingId = sub.id
         poolLoadingSelection = original
+        rememberSeriesSubtitle(sub.lang, com.vortx.android.sources.SeriesSubtitleChoice.Kind.COMMUNITY)
         subtitlePoolScope.launch {
             val job = currentCoroutineContext()[Job] ?: return@launch
             val registration = SourceIndexLifecycle.onEpochInvalidated(readEpoch) { job.cancel() }
