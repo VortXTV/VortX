@@ -53,6 +53,8 @@ struct VortXTVApp: App {
         // Prior-launch termination evidence: folds how the PREVIOUS run ended into the probe log,
         // then keeps this session's receipt fresh (phase + 60 s heartbeat + memory warnings).
         TerminationReceipt.install()
+        // Always-on main-thread stall lines (over 100 ms, rate-limited) in the exportable diagnostics log.
+        MainThreadHangWatchdog.install()
         // Gated diagnostic logging: starts the once-a-second heartbeat only when VORTX_PROBE=1 or the
         // Settings toggle is on, then narrates the boot. No-op (and no cost) otherwise. tvOS was the ONE
         // target that never armed it (iOS/macOS both did), so a tvOS probe log had no per-second record of

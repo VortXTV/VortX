@@ -86,6 +86,8 @@ struct VortXiOSApp: App {
         #endif
         // Prior-launch termination evidence (jetsam vs watchdog vs clean exit). See TerminationReceipt.
         TerminationReceipt.install()
+        // Always-on main-thread stall lines (over 100 ms, rate-limited) in the exportable diagnostics log.
+        MainThreadHangWatchdog.install()
         // Gated diagnostic logging: starts the once-a-second heartbeat only when VORTX_PROBE=1 or the
         // Settings toggle is on, then narrates the boot. No-op (and no cost) otherwise.
         VXProbeHeartbeat.start()
