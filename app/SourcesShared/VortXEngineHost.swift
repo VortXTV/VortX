@@ -6,7 +6,7 @@ import os
 
 /// THE ENGINE HOST: the Mac side of external engine mode.
 ///
-/// This is the service the CEO asked for when he said "let the Mac be the brain". It listens on the LAN, and
+/// This is the "let the Mac be the brain" service. It listens on the LAN, and
 /// on request it builds a Dolby Vision remux for a client that cannot afford to build one itself, then serves
 /// that remux as HLS. The client decodes. The host never does.
 ///

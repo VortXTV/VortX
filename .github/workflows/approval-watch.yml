@@ -5,8 +5,8 @@ name: Approval watch
 # WHY THIS EXISTS. Beta 9's release build sat in `waiting` on the engine-ci gate for one hour and six
 # minutes while the release page carried notes and no downloads and people asked where the assets
 # were. Nothing was broken: the gate did exactly its job, holding ENGINE_REPO_TOKEN back until a
-# human confirmed. The failure was that the waiting state was invisible. Both the CEO and the agent
-# read "waiting" in a run list as "queued, it will start" rather than "stopped, needs you".
+# human confirmed. The failure was that the waiting state was invisible. Maintainers read
+# "waiting" in a run list as "queued, it will start" rather than "stopped, needs you".
 #
 # The gate is deliberate and stays. This makes it loud.
 #

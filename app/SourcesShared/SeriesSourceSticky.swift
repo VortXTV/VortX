@@ -5,7 +5,7 @@ import os
 ///
 /// diag-21: auto-next re-ranked from scratch on every episode, so the only memory of a manual pick was the
 /// in-session `curBinge` string - an add-on-authored `bingeGroup` that cannot match across add-ons at all and,
-/// at +2500, loses to the cached (+8000) and source-type (15000) terms anyway. The CEO re-picked his source
+/// at +2500, loses to the cached (+8000) and source-type (15000) terms anyway. A viewer re-picked their source
 /// every single episode. This store is the durable half of the fix: one record per series, per profile, keyed
 /// on the app-owned add-on NAME (`manifest.name`, identical in the preload's groups and the engine's) rather
 /// than on `bingeGroup` structure, which `SourceIndexContract` forbids parsing.
@@ -257,7 +257,7 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
 /// diag-21: the only failure memory in the player is `exhaustedURLs`, which is keyed by exact URL (so it cannot
 /// generalize to "this provider") and is wiped on every source switch and every episode advance. A provider that
 /// TRUE-STALLED on episode N was therefore fully re-eligible on episode N+1 - and, being fast to answer, was
-/// repeatedly re-picked, which is why the CEO had to re-pick the source every episode.
+/// repeatedly re-picked, which is why a viewer had to re-pick the source every episode.
 ///
 /// Deliberately in-memory only: this is a "just now" signal, not a durable verdict on a provider, and it must
 /// not survive a relaunch or reach `SettingsBackup`. The lock guards only the dictionary; the clock read and

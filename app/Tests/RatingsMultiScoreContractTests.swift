@@ -1,5 +1,5 @@
 // RatingsMultiScoreContractTests: a standalone, runnable verification of the MULTI-SCORE ratings surface
-// the CEO reported broken: cards and the detail hero showed a single IMDb number even though the backend
+// that was reported broken: cards and the detail hero showed a single IMDb number even though the backend
 // returns IMDb + RT + Metacritic + TMDB, and add-on posters that already carry baked ratings were being
 // replaced by our single-score art.
 //
@@ -134,7 +134,7 @@ func testPassThrough() {
     check(posterDecision(fallback: "https://api.some-poster-ratings-service.com/KEY/imdb/poster-default/tt0460649.jpg") == "passthrough",
           "add-on baked poster -> passthrough (scores survive)")
 
-    // A generic third-party add-on art host (the CEO's log shows one fetched directly) -> passthrough.
+    // A generic third-party add-on art host (a reported log shows one fetched directly) -> passthrough.
     check(posterDecision(fallback: "https://cdn.some-addon.example/art/tt0460649.png") == "passthrough",
           "third-party add-on art host -> passthrough")
 

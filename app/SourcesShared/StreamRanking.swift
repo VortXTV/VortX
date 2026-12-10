@@ -37,7 +37,7 @@ enum StreamRanking {
     /// Soft sticky weight for every AUTO-PICK lane that must YIELD to a MATERIALLY better source: FRESH plays,
     /// Continue-Watching launches. Explicit release continuity for binge/downloads is handled separately by
     /// `preserveChosenRelease`; a normal fresh recommendation must not keep
-    /// beating an amazing cached debrid / usenet on a LATER episode - the CEO's "after I hand-pick a source it
+    /// beating an amazing cached debrid / usenet on a LATER episode - the reported "after I hand-pick a source it
     /// sticks to that choice over a better debrid or usenet on later episodes" report. Sized below the smallest
     /// labelled-resolution step (720 -> 1080 = 360), the DV bonus (45), the cached bonus (8000) and every 15000
     /// source-type tier step, so a better resolution, a cache hit, DV, or a higher source type always wins; it

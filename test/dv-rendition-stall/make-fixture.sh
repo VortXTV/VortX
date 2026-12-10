@@ -9,7 +9,7 @@
 #   every 2 seconds for the whole runtime, so every startup-window WebVTT
 #   segment must carry at least one cue.
 # Fixture B (fixture-mixedcodec.mkv): HEVC + E-AC-3 eng + AC-3 fre only (NO
-#   same-codec alternate), the CEO's field shape (truehd,eac3,dts,ac3 - exactly
+#   same-codec alternate), a reported field shape (truehd,eac3,dts,ac3 - exactly
 #   one decodable codec per language) that yields audio=0 masters today.
 #
 # Media artifacts stay under /tmp/dd-dvstall/fixtures - never in the repo.
@@ -70,7 +70,7 @@ if [ ! -f "$OUT/fixture-mixedcodec.mkv" ]; then
     "$OUT/fixture-mixedcodec.mkv"
 fi
 
-# Fixture C (fixture-manyaudio.mkv): the CEO's build 191 field shape - FIVE decodable audio tracks in
+# Fixture C (fixture-manyaudio.mkv): a reported field shape - FIVE decodable audio tracks in
 # FOUR different codecs, one language each (so the pre-fix same-codec alternate rule qualifies NOTHING and
 # the master carries exactly one URI-less audio row: "audio says the language name but no options"), plus
 # FIVE text subtitle tracks. This is the fixture the real-AVPlayer selection gate drives.

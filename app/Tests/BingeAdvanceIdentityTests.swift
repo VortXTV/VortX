@@ -173,7 +173,7 @@ do {
     expect(p.backTargetVideoId == e18.id, "happy path: Back target re-anchored to E18")
 }
 
-// 2. THE CEO REPRO: E17 -> E18 advance interrupted by backgrounding between load-issue and first
+// 2. THE REPORTED REPRO: E17 -> E18 advance interrupted by backgrounding between load-issue and first
 //    frame. NOTHING may present E18: every surface stays on the OUTGOING episode, and the engine
 //    gate is CLOSED so no write can misattribute.
 do {

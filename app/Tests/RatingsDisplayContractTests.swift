@@ -1,5 +1,5 @@
 // RatingsDisplayContractTests: a standalone, runnable verification of the ratings DISPLAY decision surface
-// the CEO reported broken across every surface (detail row, posters, ERDB/XRDB, add-on catalog metas).
+// that was reported broken across every surface (detail row, posters, ERDB/XRDB, add-on catalog metas).
 //
 // VortX's Apple app has no Xcode unit-test bundle (verification is build + on-device, per the repository guide), so,
 // exactly like app/Tests/StreamRankingChipsTests.swift, this is a self-contained Swift executable run with
@@ -115,7 +115,7 @@ func testPosterBadgeSuppression() {
     check(bakesRatingsGlobal(erdbActive: erdb, xrdbEnabled: xrdb) == true, "OLD global flag = true for a non-renderable id (bug)")
     check(bakesRatings(forID: addonID, erdbActive: erdb, xrdbEnabled: xrdb) == false, "NEW per-id flag = false for a non-renderable id (fixed)")
     check(drawsOwnBadge(id: addonID, hasRating: true, erdbActive: erdb, xrdbEnabled: xrdb, perID: false) == false,
-          "OLD: add-on card with a rating drew NO badge (regression the CEO saw)")
+          "OLD: add-on card with a rating drew NO badge (reported regression)")
     check(drawsOwnBadge(id: addonID, hasRating: true, erdbActive: erdb, xrdbEnabled: xrdb, perID: true) == true,
           "NEW: add-on card with a rating draws its own IMDb badge (fixed)")
 

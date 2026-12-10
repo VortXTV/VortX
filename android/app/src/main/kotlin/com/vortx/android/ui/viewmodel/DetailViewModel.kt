@@ -2933,7 +2933,7 @@ class DetailViewModel(
         const val META_RECOVERY_LOOKUP_TIMEOUT_MS = 6_000L
 
         /// How many DISTINCT sources the bad-source ladder may burn per play target before it stops
-        /// auto-retrying and the shell surfaces manual selection (the CEO's "after 3 failures, ask").
+        /// auto-retrying and the shell surfaces manual selection ("after 3 failures, ask").
         const val MAX_SOURCE_ATTEMPTS = 3
 
         /// Manual-pick overlay cap: enough to always include every realistic quality tier without

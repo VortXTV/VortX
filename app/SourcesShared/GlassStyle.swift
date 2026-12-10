@@ -171,7 +171,7 @@ enum VortXGlass {
     /// error rather than a bad number: composited at 50% over `canvas` it landed the surface 0.9/255 from the
     /// background (1.008:1), while the 1px highlight landed 33/255 away, so the EDGE was ~37x more visible
     /// than the SURFACE. That is precisely "a bright border with nothing inside": the fill was not weak, it
-    /// was pointed the wrong way. Measured on the CEO's own Apple TV screen, the glass keyword fields
+    /// was pointed the wrong way. Measured on a real Apple TV screen, the glass keyword fields
     /// rendered 18/255 on a 33/255 card, i.e. a DENT, not a raised plane.
     enum Tone {
         /// Over VortX's own dark chrome: must read as a raised plane, so it LIFTS. Accent-hued.
@@ -403,7 +403,7 @@ enum VortXGlass {
     /// luminance delta of -0.21, i.e. the app's highest chrome rendered a hair DARKER than its background,
     /// while an inline settings card behind it read at 1.102:1. The only reason the bar had any outline was
     /// the system's own 1px edge (rgb(28,24,20), luminance +6.0): an edge ~30x more visible than the surface
-    /// it encloses is exactly the CEO's "barely there", and it was a direction error, not a weak number.
+    /// it encloses is exactly the reported "barely there", and it was a direction error, not a weak number.
     @MainActor static func tabBarBackgroundImage() -> UIImage {
         let highlightTop = 0.14
         let size = CGSize(width: 1, height: 4)
