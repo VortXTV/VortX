@@ -429,6 +429,8 @@ struct TVPlayerView: View {
     @StateObject private var coordinator = MPVMetalPlayerView.Coordinator()
     @State private var buffering = true
     @State private var isPaused = false
+    /// Identifies this player's hold on progress-only sync uploads (held while playing, see VortXSyncManager).
+    @State private var progressUploadHoldToken = UUID()
     @State private var currentTime = 0.0
     @State private var duration = 0.0
     @State private var completionEvidence = PlaybackCompletionEvidence<PlayerLoadToken>()
@@ -1279,6 +1281,8 @@ struct TVPlayerView: View {
             // the meta_details payload while the player is up (the detail page is not on screen). Cleared in
             // onDisappear. Depth-counted so a nested mount cannot clear it early.
             core.setPlayerActive(true)
+            // Progress-only sync uploads wait while this player plays; pause and close flush them.
+            VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken)
             if let downloadedPlayback {
                 guard downloadedPlayback.ownsCurrentContext(core: core),
                       let revalidated = downloadedPlayback.revalidated(), revalidated.url == url else {
@@ -2067,6 +2071,7 @@ struct TVPlayerView: View {
         let integrityOwner = exitAcceptedLoadToken ?? coordinator.player?.activeLoadToken
         let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: integrityOwner)
         core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
+        VortXSyncManager.shared.releasePlaybackProgressUploads(owner: progressUploadHoldToken)
         LoopbackPlaybackAssertion.end()   // #130: release the loopback-playback background assertion
         invalidateNextEpisodePreparation(reason: "player view disappeared")
         invalidateLocalTrickplayCapture()
@@ -2300,6 +2305,8 @@ struct TVPlayerView: View {
                 } else if let loadToken {
                     resumeAVPostReplacementFirstFrameDeadlineIfOwned(by: loadToken)
                 }
+                // Playing again holds progress-only sync uploads until the next pause or close.
+                if !b { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken) }
                 // #157: reflect play/pause on the system card AT ONCE. The play head stops ticking while
                 // paused, so without this the published rate would stay at "playing" and the Control Center
                 // clock would keep running against a frozen picture.
@@ -2333,6 +2340,8 @@ struct TVPlayerView: View {
                     }
                     // The engine writes position ticks at most every 30 s; make this one durable now.
                     core.flushNativeProgress()
+                    // A pause uploads the progress held while playing (held again on play, above).
+                    VortXSyncManager.shared.releasePlaybackProgressUploads(owner: progressUploadHoldToken)
                 } else if pendingBoundaryAdvanceAfterPlay {
                     pendingBoundaryAdvanceAfterPlay = false
                     autoAdvance()
