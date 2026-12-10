@@ -7916,7 +7916,7 @@ extension VortXSyncManager {
 }
 
 // Integrate before generic store.recovery/validateSnapshot in the existing offline opener.
-// Exact new Store/Session APIs must be placed first. Root owns this same-file Manager slice.
+// Exact new Store/Session APIs must be placed first.
 extension VortXSyncManager {
     private struct OwnerHistoryColdSelection {
         let savedProfile: UUID

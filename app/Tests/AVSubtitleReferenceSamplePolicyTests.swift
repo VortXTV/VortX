@@ -4,7 +4,7 @@ import Foundation
 ///
 /// This file intentionally does not import AVFoundation, AVPlayer, AVAssetReader, or any
 /// application type beyond the policy afterimage compiled beside it. It is a source proposal;
-/// it has not been compiled or run in this recovery packet.
+/// it has not been compiled or run.
 @main
 struct AVSubtitleReferenceSamplePolicyTests {
     private typealias Policy = AVSubtitleReferenceSamplePolicy

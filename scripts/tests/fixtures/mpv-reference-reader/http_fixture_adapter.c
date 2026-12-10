@@ -13,7 +13,7 @@
 #include <assert.h>
 #include "genuine_observation.h"
 #ifndef GENUINE_HTTP_SOURCE
-#error "Root must bind GENUINE_HTTP_SOURCE to the accepted canonical HTTP successor"
+#error "Bind GENUINE_HTTP_SOURCE to the canonical HTTP successor"
 #endif
 /* The real body is renamed only in this whole-TU fixture, with every original
  * statement intact. External native consumers call the thin observer below. */

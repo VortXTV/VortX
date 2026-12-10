@@ -12,7 +12,7 @@ static _Thread_local bool vpr_is_reader;
 #undef mp_mutex_lock
 #define mp_mutex_lock vpr_observed_lock
 #ifndef VPR_ACTUAL_DEC_SUB_C
-#error "Root must bind the exact current whole sub/dec_sub.c source"
+#error "Bind VPR_ACTUAL_DEC_SUB_C to the exact current whole sub/dec_sub.c source"
 #endif
 #include VPR_ACTUAL_DEC_SUB_C
 #undef mp_mutex_lock

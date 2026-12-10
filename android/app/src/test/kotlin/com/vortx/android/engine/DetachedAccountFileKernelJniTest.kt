@@ -7,7 +7,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 /** Opt-in ACTUAL JNI, no mounted session, store, credentials, network or fake response. Authored
- * UNRUN. A skip is not proof. Root must pin library SHA and require zero skips for its native gate. */
+ * UNRUN. A skip is not proof. A native gate must pin the library SHA and require zero skips. */
 class DetachedAccountFileKernelJniTest {
     private fun load(): VortxRuntimeBindings {
         assumeTrue("Explicit reviewed generic JNI gate required", System.getenv("VORTX_JNI_FILE_ADMISSION") == "1")

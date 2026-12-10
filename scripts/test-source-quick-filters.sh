@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Root-owned focused lane. No provider/device operations; one serial strict Swift executable.
+# Focused check. No provider/device operations; one serial strict Swift executable.
 set -euo pipefail
 facet_script_dir="$(cd "$(dirname "$0")" && pwd -P)"
 facet_root="$(cd "$facet_script_dir/.." && pwd -P)"

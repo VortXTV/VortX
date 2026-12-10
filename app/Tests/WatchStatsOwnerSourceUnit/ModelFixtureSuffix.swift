@@ -1,4 +1,4 @@
-// PRIVATE — append AFTER the WHOLE pinned model in ONE file, only under a later root allocation.
+// PRIVATE — append AFTER the WHOLE pinned model in ONE file (see README.md).
 // This is fixture-only private access, not a production body change. UNCOMPILED / UNRUN.
 extension WatchStatsModel {
     private struct FixtureFailure: Error, CustomStringConvertible { let description: String }

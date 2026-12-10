@@ -136,7 +136,7 @@ struct DiscoverCardTile: View {
 /// with a name-substring fallback for regional duplicates. Anything unmapped falls back to a neutral obsidian
 /// surface, so the tile still reads cleanly. Colors are the brands' recognizable flat backgrounds.
 /// NOTE: the identical map + tile treatment should live in SourcesShared so iOS/Mac (H1) share it; that
-/// refactor is written up as a cross-agent patch. This tvOS-local copy keeps H14 self-contained + compiling.
+/// refactor is a separate change. This tvOS-local copy keeps H14 self-contained + compiling.
 enum ProviderBrand {
     /// The flat brand background for a provider, or nil when it isn't one of the curated majors.
     static func color(for provider: TMDBClient.ProviderTile) -> Color? {
