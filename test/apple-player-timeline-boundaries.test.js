@@ -50,9 +50,14 @@ function assertCurrentPlayerGlass(player, glass) {
         "VortXPlayerChromePolicy.backplateMaterialOpacity(requiresContrast: requiresContrast)", "tone: .scrim"
     ]) assert(plate.includes(contract), "shared backplate contract: " + contract);
     const shared = section("private struct VortXGlassModifier", "// MARK: - The prominent", glass);
+    // The opaque request folds into the tier gate. The Solid layer is an opaque face that never reads
+    // the material opacity or a translucent fill; only the Frost layer applies the material opacity.
     assert(shared.includes("reduceTransparency: reduceTransparency || forceOpaque"));
-    assert(shared.includes(".opacity(reduceTransparency || forceOpaque ? 1 : materialOpacity)"));
-    assert(shared.includes("if !reduceTransparency && !forceOpaque"));
+    const solid = section("private var solidLayer: some View {", "/// The ambient profile wash", shared);
+    assert(solid.includes("shape.fill(VortXGlass.solidFace(opaqueTVFill))"));
+    assert(!solid.includes("materialOpacity") && !solid.includes("VortXGlass.fill("));
+    const frost = section("private var frostLayer: some View {", "/// Tint:", shared);
+    assert(frost.includes("shape.fill(.ultraThinMaterial).opacity(materialOpacity)"));
 
     const layout = section("private struct PlayerBottomBarLayout:", "/// Pinch is a mode change", player);
     for (const contract of ["VStack(spacing: 10)", "VStack(spacing: 14)",
@@ -260,8 +265,10 @@ test("current glass contracts reject missing accessibility, clipping, tint order
         ["shape clipping", source.replaceAll(".clipShape(shape)", ".unclippedFixture()"), glassSource],
         ["profile tint below veil", source.replace("VortXPlayerChromePolicy.controlTintAlpha(", "removedControlTint("), glassSource],
         ["opaque shared face", source, glassSource.replace("forceOpaque: requiresContrast", "forceOpaque: false")],
-        ["opaque material opacity", source, glassSource.replace(".opacity(reduceTransparency || forceOpaque ? 1 : materialOpacity)",
-            ".opacity(materialOpacity)")],
+        ["opaque material opacity", source, glassSource.replace("shape.fill(VortXGlass.solidFace(opaqueTVFill))",
+            "shape.fill(VortXGlass.solidFace(opaqueTVFill)).opacity(materialOpacity)")],
+        ["translucent opaque face", source, glassSource.replace("shape.fill(VortXGlass.solidFace(opaqueTVFill))",
+            "shape.fill(VortXGlass.fill(fillAlpha, tone: tone))")],
         ["scrim tone", source, glassSource.replace("tone: .scrim))", "tone: .lift))")],
         ["backplate real caller", source.replace(".vortxPlayerBottomBackplate()", ".removedBackplateFixture()"), glassSource],
         ["bottom geometry", source.replace(".padding(.horizontal, 16).padding(.bottom, 16)", ".padding(.bottom, 999)"), glassSource],

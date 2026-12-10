@@ -158,10 +158,11 @@ private func glassContracts(player: String, glass: String, theme: String) throws
     let macPlayer = try region(surface, from: "#if os(macOS)", to: "#else")
     try require(macPlayer.contains(".glassEffect(.clear.tint(") && !macPlayer.contains(".interactive()"),
                 "macOS player controls keep the tinted clear glass without the interactive variant")
-    let blur = try region(glass, from: "static func blurLayer<S: InsettableShape>(", to: "\n    }\n")
-    let macBlur = try region(blur, from: "#if os(macOS)", to: "#else")
-    try require(macBlur.contains(".glassEffect(.regular.tint(glassTint), in: shape)") && !macBlur.contains(".interactive()"),
+    let system = try region(glass, from: "static func liquidGlass<", to: "\n    }\n")
+    let macSystem = try region(system, from: "#if os(macOS)", to: "#else")
+    try require(macSystem.contains(".glassEffect(.regular.tint(glassTint), in: shape)") && !macSystem.contains(".interactive()"),
                 "macOS tinted chrome glass is non-interactive")
+    try require(!glass.contains("static func blurLayer"), "the tier gate is the only route to the system glass")
     let chrome = try region(theme, from: "struct GlassChromeModifier<", to: "\n}\n")
     try require(chrome.contains("#if os(tvOS) || os(macOS)\n                content.glassEffect(.regular, in: shape)"),
                 "macOS glass chrome uses the plain regular variant like tvOS")

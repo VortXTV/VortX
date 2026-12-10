@@ -459,12 +459,14 @@ struct MetaBadge: View {
 
 // MARK: - Liquid Glass (OS 26 floating-chrome material, gated with a fallback)
 
-/// Observed eligibility for the legacy glass chrome and native TV tab bar. Policy stays in
+/// Observed eligibility for the native bars (the TV tab bar, the iOS navigation bars). Policy stays in
 /// VisualEffects; these readers only make preference and accessibility changes invalidate consumers.
 /// No preference is written here, and non-TV Auto keeps VisualEffects' existing full-effects default.
+/// Increase Contrast makes the bars opaque, as it makes every glass tier Solid.
 @propertyWrapper
 struct GlassEligibility: DynamicProperty {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @AppStorage(VisualEffects.glassKey) private var glassChoice = VisualEffects.auto
     #if os(tvOS)
     @AppStorage(PerformanceMode.overrideKey) private var performanceChoice = "auto"
@@ -476,53 +478,94 @@ struct GlassEligibility: DynamicProperty {
         // PerformanceMode resolver, not a copied hardware/override policy, still decides Auto.
         _ = performanceChoice
         #endif
-        return !reduceTransparency
+        return !reduceTransparency && contrast != .increased
             && VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto)
     }
 }
 
+/// Observed inputs of the glass tier gate (`VortXGlassGate` in GlassStyle.swift): the Glass setting,
+/// Performance on Apple TV, Reduce Transparency and Increase Contrast. Reading `wrappedValue` (or
+/// `tier(reduceTransparency:)`) inside a body makes any of them re-render that surface. Writes nothing.
+@propertyWrapper
+struct GlassDeviceTier: DynamicProperty {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @AppStorage(VisualEffects.glassKey) private var glassChoice = VisualEffects.auto
+    #if os(tvOS)
+    @AppStorage(PerformanceMode.overrideKey) private var performanceChoice = "auto"
+    #endif
+
+    var wrappedValue: VortXGlassTier { tier(reduceTransparency: reduceTransparency) }
+
+    /// The device tier, with a caller's own opaque request folded into Reduce Transparency.
+    func tier(reduceTransparency: Bool) -> VortXGlassTier {
+        #if os(tvOS)
+        _ = performanceChoice
+        #endif
+        return VortXGlassGate.deviceTier(
+            glassChoice: glassChoice, reducedForAuto: VisualEffects.reducedForAuto,
+            reduceTransparency: reduceTransparency, increaseContrast: contrast == .increased,
+            hardware: VortXGlassGate.currentHardware, liquidOS: VortXGlassGate.liquidOS)
+    }
+
+    var increaseContrast: Bool { contrast == .increased }
+}
+
 /// Apple's Liquid Glass belongs on CHROME that floats OVER content: the player transport buttons, the hero
 /// back / overflow discs, floating pills and cards. It never goes on scrolling content, poster art, or an
-/// opaque background. Every use here is gated to OS 26 with the app's current material / fill as the older
-/// fallback. Reduce Transparency or ineligible app glass selects opaque surface1 on every OS, never a
-/// translucent caller fallback. Eligible glass keeps the existing player-button material idiom.
+/// opaque background. The tier gate decides: Liquid applies the system glass to the content; Frost keeps
+/// the caller's own material fallback (already shaped); Tint is the warm scrim without any blur; Solid
+/// (Effects Off, Reduce Transparency, Increase Contrast, reduced Auto) is an opaque surface1 with no
+/// glass created.
 struct GlassChromeModifier<GlassShape: Shape, Fallback: View>: ViewModifier {
     let shape: GlassShape
     let interactive: Bool
     let fallback: Fallback
-    @GlassEligibility private var glassEnabled
+    @GlassDeviceTier private var deviceTier
 
     @ViewBuilder func body(content: Content) -> some View {
-        let useGlass = glassEnabled
-        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *), useGlass {
+        switch min(deviceTier, VortXGlassGate.roleCap(.chrome)) {
+        case .liquid: liquidLayer(content)
+        case .frost: content.background { fallback }
+        case .tint: content.background { tintLayer }
+        case .solid: content.background { solidLayer }
+        }
+    }
+
+    @ViewBuilder private func liquidLayer(_ content: Content) -> some View {
+        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *) {
             if interactive {
                 // Interactive glass reacts to touch / pointer. tvOS drives chrome from the remote, not a
                 // cursor, so it keeps the plain regular variant that the existing player buttons use. macOS
                 // keeps it too: pointer tracking ran a per-frame main-thread interaction update per control.
                 #if os(tvOS) || os(macOS)
                 content.glassEffect(.regular, in: shape)
+                    .environment(\.colorScheme, .dark)
                 #else
                 content.glassEffect(.regular.interactive(), in: shape)
+                    .environment(\.colorScheme, .dark)
                 #endif
             } else {
                 content.glassEffect(.regular, in: shape)
+                    .environment(\.colorScheme, .dark)
             }
-        } else if !useGlass {
-            // Match the shared blur gate: Off, reduced Auto and Reduce Transparency use an opaque
-            // surface instead of the caller's potentially translucent fallback material.
-            content.background { shape.fill(Theme.Palette.surface1) }
         } else {
             content.background { fallback }
         }
     }
+
+    /// Constrained devices with Glass On: the chrome's scrim without a live blur.
+    private var tintLayer: some View { shape.fill(VortXGlass.fill(VortXGlass.discFillAlpha, tone: .scrim)) }
+
+    private var solidLayer: some View { shape.fill(Theme.Palette.surface1) }
 }
 
 /// Groups adjacent glass chrome so OS 26 blends the panes into one continuous glass surface instead of a
-/// run of isolated discs. Passthrough below OS 26 or whenever glass is ineligible.
+/// run of isolated discs. Only on the Liquid tier; a passthrough everywhere else.
 struct GlassChromeClusterModifier: ViewModifier {
-    @GlassEligibility private var glassEnabled
+    @GlassDeviceTier private var deviceTier
     @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *), glassEnabled {
+        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *), deviceTier == .liquid {
             GlassEffectContainer { content }
         } else {
             content
@@ -531,9 +574,9 @@ struct GlassChromeClusterModifier: ViewModifier {
 }
 
 extension View {
-    /// Swap a floating-chrome element's MATERIAL layer for Liquid Glass on OS 26, keeping `fallback`
-    /// (the element's current material / fill, already shaped) on older systems only while glass is
-    /// eligible. Otherwise use opaque surface1. `interactive` opts into the interactive glass variant.
+    /// Swap a floating-chrome element's MATERIAL layer for Liquid Glass on the Liquid tier, keeping
+    /// `fallback` (the element's current material / fill, already shaped) on Frost. Tint is a warm scrim
+    /// without blur; Solid uses opaque surface1. `interactive` opts into the interactive glass variant.
     func glassChrome<GlassShape: Shape, Fallback: View>(
         in shape: GlassShape,
         interactive: Bool = false,
@@ -542,7 +585,7 @@ extension View {
         modifier(GlassChromeModifier(shape: shape, interactive: interactive, fallback: fallback()))
     }
 
-    /// Wrap adjacent eligible glass panes on OS 26. No-op below OS 26 or when glass is ineligible.
+    /// Wrap adjacent glass panes on the Liquid tier. No-op on every other tier.
     func glassChromeCluster() -> some View {
         modifier(GlassChromeClusterModifier())
     }

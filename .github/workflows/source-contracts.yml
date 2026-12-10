@@ -46,6 +46,9 @@ on:
       - "scripts/test-main-thread-hang-watchdog.sh"
       - "scripts/test-featured-hero-playback-quiet.sh"
       - "scripts/test-mac-shell-quiet.sh"
+      - "scripts/test-glass-tokens.sh"
+      - "scripts/test-glass-tier.sh"
+      - "docs/design/glass-tokens.json"
       - "scripts/test-issue240-playback-failures.sh"
       - "scripts/test-source-continuity-and-seek-intent.sh"
       - "scripts/test-hls-seek-producer-gate.sh"
@@ -181,6 +184,9 @@ on:
       - "scripts/test-main-thread-hang-watchdog.sh"
       - "scripts/test-featured-hero-playback-quiet.sh"
       - "scripts/test-mac-shell-quiet.sh"
+      - "scripts/test-glass-tokens.sh"
+      - "scripts/test-glass-tier.sh"
+      - "docs/design/glass-tokens.json"
       - "scripts/test-issue240-playback-failures.sh"
       - "scripts/test-source-continuity-and-seek-intent.sh"
       - "scripts/test-hls-seek-producer-gate.sh"
@@ -529,6 +535,10 @@ jobs:
       - run: /bin/zsh scripts/test-featured-hero-playback-quiet.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: /bin/zsh scripts/test-mac-shell-quiet.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: /bin/zsh scripts/test-glass-tokens.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: /bin/zsh scripts/test-glass-tier.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: swift app/Tests/MacSettingsShellContractTests.swift
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
