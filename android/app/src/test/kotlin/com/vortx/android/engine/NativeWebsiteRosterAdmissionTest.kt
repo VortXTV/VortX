@@ -50,7 +50,7 @@ class NativeWebsiteRosterAdmissionTest {
         val fullRoster = JSONObject().put("vortx", JSONObject().put("roster", JSONArray().put(
             UserProfile(id = UserProfile.OWNER_ID, name = "Main", avatar = "🍿", isOwner = true).encode().put("addonPreferences", JSONObject())))
             .put("rosterModified", 0)).toString().toByteArray(Charsets.UTF_8)
-        for (raw in listOf(fullRoster, b("""{"vortx":{"roster":[]}}"""), b("""{"nativeSync":null,"addons":[]}"""), b("{}"))) {
+        for (raw in listOf(fullRoster, b("""{"vortx":{"roster":[]}}"""), b("""{"nativeSync":null,"addons":[]}"""), b("""{"future":1}"""))) {
             val source = read(raw)
             try {
                 val original = requireNotNull(gateway.captureUploadOrigin(account) { true })
@@ -62,9 +62,11 @@ class NativeWebsiteRosterAdmissionTest {
     }
 
     @Test fun `eligible sources refuse present or unavailable local evidence before native or callback`() = runBlocking {
-        for (presence in listOf(AccountFileLocalPresence.PRESENT, AccountFileLocalPresence.UNAVAILABLE)) {
+        // A dashboard document emptied of its last channel is website evidence too.
+        for (presence in listOf(AccountFileLocalPresence.PRESENT, AccountFileLocalPresence.UNAVAILABLE))
+        for (eligible in listOf("""{"addons":[]}""", "{}", """{"household":{"hhKeyVersion":1}}""")) {
             val probe = Probe(presence); val gateway = coordinator(probe)
-            val source = read(b("""{"addons":[]}"""))
+            val source = read(b(eligible))
             try {
                 val original = requireNotNull(gateway.captureUploadOrigin(account) { true })
                 var callbacks = 0
