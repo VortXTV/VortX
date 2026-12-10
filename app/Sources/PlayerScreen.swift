@@ -8550,7 +8550,10 @@ struct PlayerScreen: View {
             protectedTorrentHash: currentTorrentHash,
             preparedRemuxGeneration: UInt64(max(0, generation)),
             prepareLocalAVPlayerRemux: coordinator.player is AVPlayerEngineController
-                && mountIsOnDevice
+                && mountIsOnDevice,
+            // A refresh that ranks the same raw torrent again must not let its own cleanup remove the
+            // engine the retained value (or the advance that consumes it) streams from.
+            retainedTorrentLease: preparedEpisode?.torrentPreparationLease
         )
         preparingEpisodeID = nextID
         DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N") refresh=\(attempt.refreshesReadyValue ? "Y" : "N")")

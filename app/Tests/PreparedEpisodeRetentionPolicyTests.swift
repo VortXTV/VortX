@@ -569,6 +569,130 @@ struct PreparedEpisodeRetentionPolicyTests {
             "canceling a same-hash season-pack preload preserves the playing engine"
         )
 
+        // A ready raw-torrent value (lease L1 on hash H) is re-resolved in the re-warm window or after it
+        // expired, and the refresh ranks the same torrent again, so it holds a second lease L2 on H. Retiring
+        // L2 (canceled by the advance that consumed the value, or not retained) must leave H to L1, and once
+        // L1 is gone (invalidated, or replaced by L2) the last owner of H must still remove it.
+        let retainedHash = String(repeating: "c", count: 40)
+        func retainedTorrentFixture() -> PreparedTorrentEngineLease {
+            let lease = PreparedTorrentEngineLease(
+                request: NextEpisodePreparationRequest(
+                    episodeID: "show:1:6",
+                    attemptSequence: 1,
+                    deadline: 100,
+                    nearCredits: false,
+                    protectedTorrentHash: nil
+                ),
+                hash: retainedHash
+            )
+            _ = lease.markCreateSucceeded()
+            return lease
+        }
+        func refreshTorrentLease(
+            retaining retained: PreparedTorrentEngineLease?,
+            hash: String
+        ) -> PreparedTorrentEngineLease {
+            let refresh = PreparedEpisodeAttemptPolicy.Attempt(
+                targetEpisodeID: "show:1:6",
+                sequence: 2,
+                nearCredits: false,
+                refreshesReadyValue: true,
+                deadline: 100
+            )
+            let lease = PreparedTorrentEngineLease(
+                request: refresh.preparationRequest(
+                    protectedTorrentHash: nil,
+                    retainedTorrentLease: retained
+                ),
+                hash: hash
+            )
+            _ = lease.markCreateSucceeded()
+            return lease
+        }
+        /// The cleanup decision both production retire paths make for a lease no current hash protects.
+        func removals(retiring lease: PreparedTorrentEngineLease) -> Int {
+            var count = 0
+            for _ in 0..<2 where lease.abandon() && !lease.protectsPlayingEngine { count += 1 }
+            return count
+        }
+
+        let retainedWhileRefreshing = retainedTorrentFixture()
+        let sameHashRefresh = refreshTorrentLease(
+            retaining: retainedWhileRefreshing,
+            hash: retainedHash.uppercased()
+        )
+        expect(
+            sameHashRefresh.request.retainedTorrentLease === retainedWhileRefreshing,
+            "a refresh request carries the retained value's torrent lease"
+        )
+        expect(
+            removals(retiring: sameHashRefresh) == 0,
+            "retiring a same-hash refresh lease never removes the engine the retained value streams from"
+        )
+        expect(
+            retainedWhileRefreshing.currentDisposition == .active,
+            "the retained lease still owns its engine after the refresh lease is retired"
+        )
+
+        let consumedByAdvance = retainedTorrentFixture()
+        let canceledByAdvance = refreshTorrentLease(retaining: consumedByAdvance, hash: retainedHash)
+        expect(
+            consumedByAdvance.adopt(episodeID: "show:1:6", attemptSequence: 1),
+            "the advance adopts the consumed retained lease"
+        )
+        expect(
+            removals(retiring: canceledByAdvance) == 0,
+            "a refresh canceled by the advance does not remove the engine that advance adopted"
+        )
+
+        let invalidatedRetained = retainedTorrentFixture()
+        let orphanedRefresh = refreshTorrentLease(retaining: invalidatedRetained, hash: retainedHash)
+        expect(
+            removals(retiring: invalidatedRetained) == 1,
+            "invalidating the retained value removes its engine once"
+        )
+        expect(
+            removals(retiring: orphanedRefresh) == 1,
+            "a refresh lease whose retained value was invalidated removes the engine its create may have revived"
+        )
+
+        let replacedRetained = retainedTorrentFixture()
+        let promotedRefresh = refreshTorrentLease(retaining: replacedRetained, hash: retainedHash)
+        expect(replacedRetained.abandon(), "a same-hash refresh retires the replaced receipt without removal")
+        expect(
+            removals(retiring: promotedRefresh) == 1,
+            "the promoted refresh lease is the engine's last owner, so invalidating it removes the engine"
+        )
+
+        let otherHashRetained = retainedTorrentFixture()
+        let otherHashRefresh = refreshTorrentLease(
+            retaining: otherHashRetained,
+            hash: String(repeating: "b", count: 40)
+        )
+        expect(
+            removals(retiring: otherHashRefresh) == 1,
+            "a refresh lease on a different torrent is still removed while the retained value lives"
+        )
+        expect(
+            otherHashRetained.currentDisposition == .active,
+            "removing a different-hash refresh leaves the retained lease untouched"
+        )
+
+        let regularAttempt = PreparedEpisodeAttemptPolicy.Attempt(
+            targetEpisodeID: "show:1:6",
+            sequence: 1,
+            nearCredits: false,
+            refreshesReadyValue: false,
+            deadline: 100
+        )
+        expect(
+            regularAttempt.preparationRequest(
+                protectedTorrentHash: nil,
+                retainedTorrentLease: retainedTorrentFixture()
+            ).retainedTorrentLease == nil,
+            "a regular attempt never carries a retained torrent lease"
+        )
+
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -602,6 +726,16 @@ struct PreparedEpisodeRetentionPolicyTests {
                 && player?.contains("admissionLease.adopt(") == true
                 && player?.contains("retirePreparedTorrentEngine(preparedEpisode?.torrentPreparationLease, reason: reason)") == true,
             "production admission adopts exactly once and invalidation retires the old lease"
+        )
+        expect(
+            player?.contains(
+                "retainedTorrentLease: preparedEpisode?.torrentPreparationLease"
+            ) == true,
+            "production hands a refresh attempt the retained value's torrent lease"
+        )
+        expect(
+            detail?.contains("let shouldRemove = !lease.protectsPlayingEngine") == true,
+            "preparer cleanup spares every engine the lease reports protected"
         )
         expect(
             player?.contains("admissionCommandIssued = issued") == true

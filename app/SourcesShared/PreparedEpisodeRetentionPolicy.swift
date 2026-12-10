@@ -69,7 +69,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         func preparationRequest(
             protectedTorrentHash: String?,
             preparedRemuxGeneration: UInt64 = 0,
-            prepareLocalAVPlayerRemux: Bool = false
+            prepareLocalAVPlayerRemux: Bool = false,
+            retainedTorrentLease: PreparedTorrentEngineLease? = nil
         ) -> NextEpisodePreparationRequest {
             NextEpisodePreparationRequest(
                 episodeID: targetEpisodeID,
@@ -78,7 +79,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
                 nearCredits: nearCredits,
                 protectedTorrentHash: protectedTorrentHash,
                 preparedRemuxGeneration: preparedRemuxGeneration,
-                prepareLocalAVPlayerRemux: prepareLocalAVPlayerRemux
+                prepareLocalAVPlayerRemux: prepareLocalAVPlayerRemux,
+                retainedTorrentLease: refreshesReadyValue ? retainedTorrentLease : nil
             )
         }
     }
@@ -371,12 +373,27 @@ final class PreparedTorrentEngineLease: @unchecked Sendable {
         }
     }
 
+    /// True when retiring this lease must not remove its engine: the current episode plays from it (season
+    /// pack), or this is a refresh lease on the engine the retained value streams from while that retained
+    /// lease is still live (retained, or adopted by the advance that consumed it). Once the retained lease
+    /// is abandoned (invalidated, or replaced by this lease) this lease is the engine's last owner.
     var protectsPlayingEngine: Bool {
-        request.protectedTorrentHash?.caseInsensitiveCompare(hash) == .orderedSame
+        if request.protectedTorrentHash?.caseInsensitiveCompare(hash) == .orderedSame { return true }
+        guard let retained = request.retainedTorrentLease,
+              retained !== self,
+              retained.hash == hash else { return false }
+        return retained.currentDisposition != .abandoned
     }
 
     var currentDisposition: Disposition {
         lock.withLock { disposition }
+    }
+}
+
+/// A lease is an ownership receipt, so two leases are the same only when they are the same receipt.
+extension PreparedTorrentEngineLease: Equatable {
+    static func == (lhs: PreparedTorrentEngineLease, rhs: PreparedTorrentEngineLease) -> Bool {
+        lhs === rhs
     }
 }
 
