@@ -520,6 +520,8 @@ struct GlassDeviceTier: DynamicProperty {
 struct GlassChromeModifier<GlassShape: Shape, Fallback: View>: ViewModifier {
     let shape: GlassShape
     let interactive: Bool
+    /// What the chrome carries, which sets its scrim floor on Liquid.
+    let ink: VortXGlass.Ink
     let fallback: Fallback
     @GlassDeviceTier private var deviceTier
 
@@ -532,26 +534,13 @@ struct GlassChromeModifier<GlassShape: Shape, Fallback: View>: ViewModifier {
         }
     }
 
-    @ViewBuilder private func liquidLayer(_ content: Content) -> some View {
-        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *) {
-            if interactive {
-                // Interactive glass reacts to touch / pointer. tvOS drives chrome from the remote, not a
-                // cursor, so it keeps the plain regular variant that the existing player buttons use. macOS
-                // keeps it too: pointer tracking ran a per-frame main-thread interaction update per control.
-                #if os(tvOS) || os(macOS)
-                content.glassEffect(.regular, in: shape)
-                    .environment(\.colorScheme, .dark)
-                #else
-                content.glassEffect(.regular.interactive(), in: shape)
-                    .environment(\.colorScheme, .dark)
-                #endif
-            } else {
-                content.glassEffect(.regular, in: shape)
-                    .environment(\.colorScheme, .dark)
-            }
-        } else {
-            content.background { fallback }
-        }
+    /// The shared system glass, tinted with the scrim at the floor for the chrome's ink (r2 C10): an
+    /// untinted glass over a bright frame leaves a label at about 1.3:1. The helper keeps the plain variant
+    /// on tvOS (driven by the remote) and macOS (pointer tracking ran a per-frame main-thread update).
+    private func liquidLayer(_ content: Content) -> some View {
+        VortXGlass.liquidGlass(content, in: shape,
+                               glassTint: VortXGlass.fill(VortXGlass.liquidTintAlpha(0, ink: ink), tone: .scrim),
+                               interactive: interactive)
     }
 
     /// Constrained devices with Glass On: the chrome's scrim without a live blur.
@@ -580,9 +569,10 @@ extension View {
     func glassChrome<GlassShape: Shape, Fallback: View>(
         in shape: GlassShape,
         interactive: Bool = false,
+        ink: VortXGlass.Ink = .primary,
         @ViewBuilder fallback: () -> Fallback
     ) -> some View {
-        modifier(GlassChromeModifier(shape: shape, interactive: interactive, fallback: fallback()))
+        modifier(GlassChromeModifier(shape: shape, interactive: interactive, ink: ink, fallback: fallback()))
     }
 
     /// Wrap adjacent glass panes on the Liquid tier. No-op on every other tier.

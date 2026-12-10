@@ -242,21 +242,46 @@ enum VortXGlass {
     /// The active / selected overlay alpha (mockups: `rgba(245,158,11,.16)`).
     static let activeTintAlpha = 0.16
 
-    /// Tint alphas for the system glass (OS 26 Liquid tier). The system glass blurs and lightens what is
-    /// behind it, so a scrim tint has to carry the whole legibility job: these are the smallest scrim
-    /// alphas that keep primary ink (#F6F1E9) and secondary ink at 4.5:1 over a pure white backdrop.
-    /// docs/design/glass-tokens.json holds the measured floors; the parity test keeps them in step.
-    static let liquidTintPrimary = 0.61
-    static let liquidTintSecondary = 0.70
+    /// What a glass surface carries, which sets how dark its scrim has to be over the brightest backdrop.
+    enum Ink: CaseIterable, Sendable {
+        /// Icons and glyphs only (white).
+        case glyph
+        /// Primary ink (`textPrimary`, #F6F1E9): labels and titles.
+        case primary
+        /// Secondary ink (`textSecondary`, #BCB1A1 on Apple): captions, inactive tab labels, panel body text.
+        case secondary
+    }
 
-    /// The tint for the system glass: a scrim never drops below the primary-ink floor, a lift keeps its
-    /// role alpha because it sits on VortX's own dark chrome, not on bright media.
-    static func liquidTintAlpha(_ fillAlpha: Double, tone: Tone) -> Double {
-        switch tone {
-        case .lift: return fillAlpha
-        case .scrim: return max(fillAlpha, liquidTintPrimary)
+    /// Tint alphas for the system glass (OS 26 Liquid tier). The system glass blurs and lightens what is
+    /// behind it, so the scrim tint has to carry the whole legibility job (r2 C10): these are the smallest
+    /// scrim alphas that keep each ink at 4.5:1 over a pure white backdrop. The shared secondary tint in
+    /// docs/design/glass-tokens.json (0.70) assumes the brighter #D4CFC1; Apple still draws #BCB1A1, which
+    /// needs 0.782, so Apple's value sits under platform.apple until it adopts the brighter ink. The parity
+    /// test keeps these in step with the file and recomputes every floor.
+    static let liquidTintGlyph = 0.58
+    static let liquidTintPrimary = 0.61
+    static let liquidTintSecondary = 0.782
+
+    static func liquidTintFloor(_ ink: Ink) -> Double {
+        switch ink {
+        case .glyph: return liquidTintGlyph
+        case .primary: return liquidTintPrimary
+        case .secondary: return liquidTintSecondary
         }
     }
+
+    /// The scrim alpha for the system glass. Only roles that can float over poster art or video reach
+    /// Liquid, so the tint is always the scrim, never a lift, and never below the floor for the ink the
+    /// surface carries whatever alpha the role declares.
+    static func liquidTintAlpha(_ fillAlpha: Double, ink: Ink) -> Double {
+        max(fillAlpha, liquidTintFloor(ink))
+    }
+
+    /// The profile control on Liquid: neutral scrim at the secondary-ink floor (the compact tab bar's
+    /// inactive labels are secondary ink), with the accent only as the selection wash inside the glass. An
+    /// active control carries primary ink, which clears 4.5:1 over that wash under every accent.
+    static let controlLiquidTintAlpha = liquidTintSecondary
+    static let controlSelectedWashAlpha = chipSelectedAlpha
 
     /// Rim tokens (shared with docs/design/glass-tokens.json).
     static let rimDefaultTop = 0.14
@@ -684,6 +709,33 @@ enum VortXGlassGate {
         }
     }
 
+    /// Whether a role can float over poster art or video. Those roles take the scrim tone at Tint and
+    /// Liquid whatever tone the caller declared, so a lift never carries text over media; only fields and
+    /// content, which sit on VortX's own canvas, keep a lift. An un-roled surface counts as over media
+    /// because the un-roled call sites include the player overlays.
+    static func overMedia(_ role: VortXGlassRole?) -> Bool {
+        switch role {
+        case .field?, .content?: return false
+        case .chrome?, .primaryAction?, .panel?, .toast?, .badge?, .strip?, nil: return true
+        }
+    }
+
+    /// The role's tone as docs/design/glass-tokens.json names it (roleTone).
+    static func toneToken(_ role: VortXGlassRole?) -> String {
+        if role == .primaryAction { return "accent" }
+        return overMedia(role) ? "scrim" : "lift"
+    }
+
+    /// The ink a role carries when the call site does not say. Unknown content is held to the strictest
+    /// floor: un-roled surfaces, chrome (the compact tab bar's inactive labels), panels and the offline
+    /// strip carry secondary ink; toasts and badges carry primary labels.
+    static func defaultInk(_ role: VortXGlassRole?) -> VortXGlass.Ink {
+        switch role {
+        case .toast?, .badge?, .field?, .primaryAction?: return .primary
+        case .chrome?, .panel?, .strip?, .content?, nil: return .secondary
+        }
+    }
+
     /// Tight surfaces (discs, chips, contained rows) never take the system glass: its ambient bloom is not
     /// clipped to the shape and draws a halo larger than a small control.
     static func effective(device: VortXGlassTier, role: VortXGlassRole?, hugsTightly: Bool) -> VortXGlassTier {
@@ -866,8 +918,13 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     /// `VortXGlass.Tone`). Defaults to `.lift` because the large majority of glass in the app sits on VortX's
     /// own dark chrome; the presets that float over bright media (disc / badge / panel) pass `.scrim`.
     var tone: VortXGlass.Tone = .lift
+    /// What the surface carries, which sets its scrim floor where the tone is overridden (Liquid). Nil
+    /// takes the role's default ink (`VortXGlassGate.defaultInk`).
+    var ink: VortXGlass.Ink? = nil
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @GlassDeviceTier private var deviceTier
+
+    private var resolvedInk: VortXGlass.Ink { ink ?? VortXGlassGate.defaultInk(role) }
 
     @ViewBuilder func body(content: Content) -> some View {
         let device = _deviceTier.tier(reduceTransparency: reduceTransparency || forceOpaque)
@@ -888,12 +945,13 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
         #endif
     }
 
-    /// Liquid: the system glass, tinted with this surface's own tone, and nothing of ours on top.
+    /// Liquid: the system glass and nothing of ours on top. Only roles that can float over media reach it,
+    /// so it is tinted with the scrim (never a lift), at no less than the floor for the surface's ink.
     private func liquidLayer(_ content: Content) -> some View {
         VortXGlass.liquidGlass(
             content.background { selectionFills },
             in: shape,
-            glassTint: VortXGlass.fill(VortXGlass.liquidTintAlpha(fillAlpha, tone: tone), tone: tone))
+            glassTint: VortXGlass.fill(VortXGlass.liquidTintAlpha(fillAlpha, ink: resolvedInk), tone: .scrim))
     }
 
     /// Frost: the material look every OS before 26 has always had.
@@ -1075,7 +1133,8 @@ private struct VortXGlassStripModifier: ViewModifier {
 }
 
 /// Opt-in chrome for profile-themed controls, separate from the neutral card/TV scrolling presets.
-/// Liquid: accent-tinted system glass (interactive on iPhone and iPad). Frost: the profile wash over
+/// Liquid: scrim-tinted system glass with the accent as the selection wash (interactive on iPhone and
+/// iPad). Frost: the profile wash over
 /// frosted material. Tint: the wash over the warm fill without blur. Solid (Reduce Transparency,
 /// Increase Contrast, Effects Off, disabled): an opaque face with the wash and the accent edge.
 private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
@@ -1100,9 +1159,18 @@ private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
 
     private var accent: Color { Theme.Palette.accent }
 
+    /// Neutral scrim at the secondary-ink floor (the tab bar's inactive labels), with the accent only as the
+    /// selection wash inside the glass, under the label. Navigation stays neutral at rest (r2 OWNER-04).
     private func liquidLayer(_ content: Content) -> some View {
-        VortXGlass.liquidGlass(content, in: shape, glassTint: accent.opacity(active ? 0.42 : 0.28), interactive: true)
+        VortXGlass.liquidGlass(content.background { selectedWash },
+                               in: shape,
+                               glassTint: VortXGlass.fill(VortXGlass.controlLiquidTintAlpha, tone: .scrim),
+                               interactive: true)
             .contentShape(shape)
+    }
+
+    @ViewBuilder private var selectedWash: some View {
+        if active { shape.fill(accent.opacity(VortXGlass.controlSelectedWashAlpha)) }
     }
 
     private var frostLayer: some View {
@@ -1255,7 +1323,8 @@ extension View {
             // tvOS: ~80 filter chips scroll under the focus engine, so they take the cheap OPAQUE warm
             // capsule (idle = surface2) instead of a live glass blur per chip; the ember selection tint
             // (activeFill above) and ChipButtonStyle's ring / scale still ride on top. Inert on iOS / macOS.
-            opaqueTVFill: Theme.Palette.surface2
+            opaqueTVFill: Theme.Palette.surface2,
+            ink: .primary
         ))
     }
 
@@ -1297,7 +1366,8 @@ extension View {
             // to keep the white glyph crisp against a hot backdrop. Lifting it would push it toward the video
             // it is supposed to hold back (worst case, over near-white video, a white glyph falls from ~6.1:1
             // to ~4.1:1). This is the role the original near-black fill was designed for, so it keeps it.
-            tone: .scrim
+            tone: .scrim,
+            ink: .glyph
         ))
     }
 

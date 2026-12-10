@@ -101,13 +101,69 @@ enum GlassTierTests {
         check(VortXGlassGate.roleCap(nil) == .frost, "an un-roled surface is capped at Frost")
     }
 
+    /// Liquid (r2 C10): the system glass is always tinted with the scrim, never below the floor for the ink
+    /// the surface carries, whatever tone or alpha the caller declared. Checked as fill-alone contrast over a
+    /// pure white backdrop with the real Apple colours.
     private static func liquidTints() {
-        check(VortXGlass.liquidTintAlpha(0.20, tone: .scrim) == VortXGlass.liquidTintPrimary,
-              "a light scrim is raised to the primary-ink floor on Liquid")
-        check(VortXGlass.liquidTintAlpha(0.74, tone: .scrim) == 0.74, "a heavy scrim keeps its own alpha")
-        check(VortXGlass.liquidTintAlpha(0.50, tone: .lift) == 0.50, "a lift tint keeps its role alpha")
-        check(VortXGlass.liquidTintPrimary >= 0.609 && VortXGlass.liquidTintSecondary >= 0.70,
-              "the liquid tints sit at or above the measured 4.5:1 floors")
+        for ink in VortXGlass.Ink.allCases {
+            for declared in [0.0, 0.28, 0.50, 0.55, 0.62] {
+                let alpha = VortXGlass.liquidTintAlpha(declared, ink: ink)
+                let ratio = contrast(ink: inkRGB(ink), over: composite([(scrimRGB, alpha)]))
+                check(ratio >= 4.5, "Liquid \(ink) ink at declared \(declared) gets \(alpha), \(String(format: "%.2f", ratio)):1 over white")
+            }
+            check(VortXGlass.liquidTintAlpha(0.95, ink: ink) == 0.95, "a heavier role alpha is kept on Liquid (\(ink))")
+        }
+        check(VortXGlass.liquidTintAlpha(0, ink: .secondary) >= 0.7813,
+              "Apple secondary ink (#BCB1A1) takes its own floor, not the 0.70 that #D4CFC1 needs")
+        for role in [nil] + VortXGlassRole.allCases.map(Optional.some) {
+            if VortXGlassGate.roleCap(role) == .liquid {
+                check(VortXGlassGate.overMedia(role), "every role that reaches Liquid is treated as over media (\(String(describing: role)))")
+            }
+        }
+        check(VortXGlassGate.defaultInk(nil) == .secondary && VortXGlassGate.defaultInk(.chrome) == .secondary,
+              "a surface whose ink is unknown is held to the secondary-ink floor")
+
+        // The profile control: neutral scrim at the secondary floor; an active control adds the selection wash
+        // inside the glass and carries primary ink, which must still clear 4.5:1 under every accent.
+        let control = VortXGlass.controlLiquidTintAlpha
+        check(contrast(ink: inkRGB(.secondary), over: composite([(scrimRGB, control)])) >= 4.5,
+              "a resting control's secondary ink clears 4.5:1 on Liquid")
+        for accent in ThemeManager.accents {
+            let wash = (rgb(accent.base), VortXGlass.controlSelectedWashAlpha)
+            let ratio = contrast(ink: inkRGB(.primary), over: composite([(scrimRGB, control), wash]))
+            check(ratio >= 4.5, "an active control's primary ink clears 4.5:1 under the \(accent.id) wash (\(String(format: "%.2f", ratio)):1)")
+        }
+    }
+
+    // MARK: Contrast (WCAG, sRGB)
+
+    private static let scrimRGB = [VortXGlass.scrimRGB.r, VortXGlass.scrimRGB.g, VortXGlass.scrimRGB.b]
+
+    private static func rgb(_ color: Color) -> [Double] {
+        guard let srgb = NSColor(color).usingColorSpace(.sRGB) else { return [1, 1, 1] }
+        return [Double(srgb.redComponent), Double(srgb.greenComponent), Double(srgb.blueComponent)]
+    }
+
+    private static func inkRGB(_ ink: VortXGlass.Ink) -> [Double] {
+        switch ink {
+        case .glyph: return [1, 1, 1]
+        case .primary: return rgb(Theme.Palette.textPrimary)
+        case .secondary: return rgb(Theme.Palette.textSecondary)
+        }
+    }
+
+    /// Layers (colour, alpha) composited in order over pure white.
+    private static func composite(_ layers: [([Double], Double)]) -> [Double] {
+        layers.reduce([1, 1, 1]) { below, layer in zip(layer.0, below).map { layer.1 * $0 + (1 - layer.1) * $1 } }
+    }
+
+    private static func contrast(ink: [Double], over backdrop: [Double]) -> Double {
+        func luminance(_ c: [Double]) -> Double {
+            let l = c.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+            return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
+        }
+        let (a, b) = (luminance(ink), luminance(backdrop))
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
     }
 
     // MARK: Source contracts
@@ -138,6 +194,13 @@ enum GlassTierTests {
             for banned in ["strokeBorder", "compositingGroup", ".shadow(", "sheen", "highlight(", "shape.fill(VortXGlass.fill("] {
                 check(!body.contains(banned), "a Liquid layer must not add our own \(banned)")
             }
+            // r2 C10: the system glass over media carries the scrim at the ink floor. Only the primary action
+            // tints it with the accent (its onAccent ink is measured against the accent itself).
+            let accentPrimary = body.contains("glassTint: tint)")
+            check(accentPrimary || (body.contains("tone: .scrim") && body.range(of: "liquidTint", options: .caseInsensitive) != nil),
+                  "a Liquid layer tints the system glass with the scrim at the ink floor")
+            check(!body.contains("tone: tone") && !body.contains("tone: .lift") && !body.contains(".glassEffect(.regular, in:"),
+                  "a Liquid layer never takes a lift or untinted system glass")
         }
         let system = bodies(of: "static func liquidGlass<", in: glass)
         check(system.count == 1, "one shared system-glass helper")

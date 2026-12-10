@@ -164,8 +164,11 @@ private func glassContracts(player: String, glass: String, theme: String) throws
                 "macOS tinted chrome glass is non-interactive")
     try require(!glass.contains("static func blurLayer"), "the tier gate is the only route to the system glass")
     let chrome = try region(theme, from: "struct GlassChromeModifier<", to: "\n}\n")
-    try require(chrome.contains("#if os(tvOS) || os(macOS)\n                content.glassEffect(.regular, in: shape)"),
-                "macOS glass chrome uses the plain regular variant like tvOS")
+    // Glass chrome takes the shared helper (non-interactive on macOS like tvOS, checked above) with a scrim
+    // tint, never its own untinted glassEffect.
+    try require(chrome.contains("VortXGlass.liquidGlass(") && chrome.contains("tone: .scrim")
+                    && !chrome.contains(".glassEffect("),
+                "macOS glass chrome uses the shared scrim-tinted, non-interactive system glass")
 }
 
 private func sourceContracts(root: URL) throws {

@@ -24,8 +24,9 @@ enum GlassTokensParityTests {
         rimAndSheen(tokens, apple)
         shadows(tokens, apple)
         radii(tokens)
-        liquidTints(tokens)
-        roleCaps(tokens)
+        liquidTints(tokens, apple)
+        legibility(tokens, apple)
+        roleCaps(tokens, apple)
         if failures.isEmpty {
             print("ok: Apple glass constants match docs/design/glass-tokens.json")
         } else {
@@ -100,13 +101,56 @@ enum GlassTokensParityTests {
         equal(number(radius, "control"), Double(Theme.Radius.control), "radius.control")
     }
 
-    private static func liquidTints(_ tokens: [String: Any]) {
+    private static func liquidTints(_ tokens: [String: Any], _ apple: [String: Any]) {
         let tint = object(object(tokens, "legibility"), "liquidTint")
+        equal(number(tint, "glyph"), VortXGlass.liquidTintGlyph, "legibility.liquidTint.glyph")
         equal(number(tint, "primary"), VortXGlass.liquidTintPrimary, "legibility.liquidTint.primary")
-        equal(number(tint, "secondary"), VortXGlass.liquidTintSecondary, "legibility.liquidTint.secondary")
+        // The shared secondary tint (0.70) is for #D4CFC1. Apple still draws #BCB1A1, so its own value sits
+        // under platform.apple and must be at least the shared one.
+        equal(number(apple, "liquidTintSecondary"), VortXGlass.liquidTintSecondary, "platform.apple.liquidTintSecondary")
+        check(VortXGlass.liquidTintSecondary >= (number(tint, "secondary") ?? 1), "Apple's secondary tint is not below the shared one")
     }
 
-    private static func roleCaps(_ tokens: [String: Any]) {
+    /// Spec 9.1 item 2: every text-bearing scrim token clears 4.5:1 over the worst backdrop for every ink it
+    /// may carry, computed from the file alone, and the floors are the real thresholds.
+    private static func legibility(_ tokens: [String: Any], _ apple: [String: Any]) {
+        let legibility = object(tokens, "legibility")
+        let color = object(tokens, "color")
+        let web = object(object(tokens, "platform"), "web")
+        let minimum = number(legibility, "minimumRatio") ?? 4.5
+        guard let scrim = hex(string(color, "scrim")), let backdrop = hex(string(legibility, "worstBackdrop")),
+              let primary = hex(string(color, "inkPrimary")), let appleSecondary = hex(string(apple, "inkSecondary")),
+              let webSecondary = hex(string(web, "inkSecondary")) else {
+            return check(false, "legibility colours are missing from the tokens file")
+        }
+        let white = [1.0, 1.0, 1.0]
+        func ratio(_ alpha: Double, _ ink: [Double]) -> Double {
+            contrast(ink, zip(scrim, backdrop).map { alpha * $0 + (1 - alpha) * $1 })
+        }
+        func floor(_ ink: [Double]) -> Double {
+            var alpha = 0.0
+            while ratio(alpha, ink) < minimum && alpha < 1 { alpha += 0.0005 }
+            return alpha
+        }
+        let floors = object(legibility, "floor")
+        for (name, ink) in [("white", white), ("inkPrimary", primary), ("inkSecondaryWeb", webSecondary),
+                            ("inkSecondaryApple", appleSecondary)] {
+            equal(number(floors, name), floor(ink), "legibility.floor.\(name) is the measured threshold", tolerance: 0.002)
+        }
+        let tint = object(legibility, "liquidTint")
+        let cases: [(String, Double?, [Double])] = [
+            ("liquidTint.glyph", number(tint, "glyph"), white),
+            ("liquidTint.primary", number(tint, "primary"), primary),
+            ("liquidTint.secondary", number(tint, "secondary"), webSecondary),
+            ("platform.apple.liquidTintSecondary", number(apple, "liquidTintSecondary"), appleSecondary),
+        ]
+        for (name, alpha, ink) in cases {
+            guard let alpha else { check(false, "\(name) is missing"); continue }
+            check(ratio(alpha, ink) >= minimum, "\(name) \(alpha) gives \(String(format: "%.2f", ratio(alpha, ink))):1 for its ink")
+        }
+    }
+
+    private static func roleCaps(_ tokens: [String: Any], _ apple: [String: Any]) {
         let caps = object(tokens, "roleCaps")
         expectKeys(caps, VortXGlassRole.allCases.map(\.rawValue), "roleCaps")
         for role in VortXGlassRole.allCases {
@@ -115,6 +159,21 @@ enum GlassTokensParityTests {
         }
         let tiers = (tokens["tiers"] as? [String]) ?? []
         check(tiers == VortXGlassTier.allCases.map(\.tokenName), "tiers list matches VortXGlassTier order")
+
+        // Spec 9.1 item 2: a lift tone never reaches an over-media role. Roles that can float over art or video
+        // are scrim (or the accent for the primary action) in the file and over media in code, and no role
+        // that reaches Liquid is lift.
+        let tones = object(tokens, "roleTone").filter { $0.key != "about" }
+        expectKeys(tones, VortXGlassRole.allCases.map(\.rawValue), "roleTone")
+        for role in VortXGlassRole.allCases {
+            let tone = string(tones, role.rawValue)
+            check(tone == VortXGlassGate.toneToken(role), "roleTone.\(role.rawValue) is \(VortXGlassGate.toneToken(role)) in code")
+            check((tone != "lift") == VortXGlassGate.overMedia(role), "roleTone.\(role.rawValue) agrees with overMedia in code")
+            if string(caps, role.rawValue) == "liquid" { check(tone != "lift", "\(role.rawValue) reaches Liquid, so it is never lift") }
+        }
+        let unassigned = object(apple, "unassignedRole")
+        check(string(unassigned, "cap") == VortXGlassGate.roleCap(nil).tokenName, "platform.apple.unassignedRole.cap matches the gate")
+        check(string(unassigned, "tone") == VortXGlassGate.toneToken(nil), "platform.apple.unassignedRole.tone matches the gate")
     }
 
     // MARK: Helpers
@@ -135,6 +194,20 @@ enum GlassTokensParityTests {
         let expected = [(value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF]
         let actual = components.map { Int(($0 * 255).rounded()) }
         check(expected == actual, "\(name): tokens \(hex), code \(actual)")
+    }
+
+    private static func hex(_ value: String?) -> [Double]? {
+        guard let value, value.count == 7, let packed = Int(value.dropFirst(), radix: 16) else { return nil }
+        return [(packed >> 16) & 0xFF, (packed >> 8) & 0xFF, packed & 0xFF].map { Double($0) / 255 }
+    }
+
+    private static func contrast(_ a: [Double], _ b: [Double]) -> Double {
+        func luminance(_ c: [Double]) -> Double {
+            let l = c.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+            return 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
+        }
+        let (x, y) = (luminance(a), luminance(b))
+        return (max(x, y) + 0.05) / (min(x, y) + 0.05)
     }
 
     private static func rgb(_ color: Color) -> [Double] {
