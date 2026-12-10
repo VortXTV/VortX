@@ -348,7 +348,7 @@ private struct StartupWiringRule {
         StartupWiringRule(
             name: "actual playhead receipt", usesServer: false,
             start: "playheadObserver = player.addPeriodicTimeObserver(",
-            end: "    deinit {",
+            end: "    isolated deinit {",
             exactSection: """
             playheadObserver = player.addPeriodicTimeObserver(
                 forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: playheadQueue
