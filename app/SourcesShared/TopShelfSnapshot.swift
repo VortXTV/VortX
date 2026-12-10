@@ -409,11 +409,81 @@ enum TopShelfSnapshot {
         let poster: String?
         /// 0…1 watch progress, matching `TVTopShelfSectionedItem.playbackProgress`'s required range.
         let progress: Double
+        /// File address of the row's 16:9 artwork inside the app's managed wide-art folder. Never a remote
+        /// address: the system draws this image across the whole shelf, so it must be a file the app itself stored.
+        let wide: String?
+        /// Why the row is on the shelf, already localized by the app (the extension has no string catalog).
+        let context: String?
+        let summary: String?
+        let genre: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, type, title, poster, progress, wide, context, summary, genre
+        }
+
+        /// The four fields added at version 1 default to nil, so a call that names only the original five
+        /// builds the row an earlier build would have built.
+        init(id: String, type: String, title: String, poster: String?, progress: Double, wide: String? = nil,
+             context: String? = nil, summary: String? = nil, genre: String? = nil) {
+            self.id = id
+            self.type = type
+            self.title = title
+            self.poster = poster
+            self.progress = progress
+            self.wide = wide
+            self.context = context
+            self.summary = summary
+            self.genre = genre
+        }
+
+        /// The five original keys decode exactly as before: a missing or wrong-typed one fails the row, and
+        /// with it the payload. Each key added at version 1 is read on its own and a malformed value reads as
+        /// absent, so a bad new field costs that field and never a Continue Watching row. The encoder is the
+        /// synthesized one, which leaves out every nil field: a row without new data has the earlier bytes.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(String.self, forKey: .id)
+            type = try container.decode(String.self, forKey: .type)
+            title = try container.decode(String.self, forKey: .title)
+            poster = try container.decodeIfPresent(String.self, forKey: .poster)
+            progress = try container.decode(Double.self, forKey: .progress)
+            wide = try? container.decode(String.self, forKey: .wide)
+            context = try? container.decode(String.self, forKey: .context)
+            summary = try? container.decode(String.self, forKey: .summary)
+            genre = try? container.decode(String.self, forKey: .genre)
+        }
 
         /// Home distinguishes a movie and series with the same provider id. The system shelf
         /// needs that same distinction, while actions must keep the original provider id.
         /// Length-prefix the type so even delimiter-bearing future types cannot collide.
         var shelfIdentifier: String { "\(type.utf8.count):\(type):\(id)" }
+
+        // Copies that change one field. Every place that rebuilds a row goes through these, so a field added
+        // to the row later cannot be dropped by a rebuild that was written before it existed.
+
+        func replacingPoster(_ poster: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        func replacingProgress(_ progress: Double) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        func replacingWide(_ wide: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        /// The overflow projection of a row: its action identity and progress unchanged, its title cut to
+        /// `titleScalars` Unicode scalars, and the short context label that says why it is shown. Art, summary
+        /// and genre are dropped. A zero or negative allowance gives an empty title.
+        func compacted(titleScalars: Int) -> Item {
+            Item(id: id, type: type,
+                 title: String(String.UnicodeScalarView(title.unicodeScalars.prefix(max(0, titleScalars)))),
+                 poster: nil, progress: progress, context: context)
+        }
     }
 
     struct Payload: Codable, Equatable, Sendable {
@@ -497,13 +567,7 @@ enum TopShelfSnapshot {
                 guard let poster = managedPosters[RowKey(id: item.id, type: item.type)] else {
                     return item
                 }
-                return Item(
-                    id: item.id,
-                    type: item.type,
-                    title: item.title,
-                    poster: poster,
-                    progress: item.progress
-                )
+                return item.replacingPoster(poster)
             }
         }
 
@@ -722,7 +786,7 @@ enum TopShelfSnapshot {
         } else {
             accepted = false
         }
-        return accepted ? item : Item(id: item.id, type: item.type, title: item.title, poster: nil, progress: item.progress)
+        return accepted ? item : item.replacingPoster(nil)
     }
 
     private static func readPayload(from url: URL) -> Payload? {
@@ -855,9 +919,7 @@ enum TopShelfSnapshot {
             // and bound titles only on overflow; raw action identities and progress are never changed.
             var compact: [Item] = []
             for item in capped {
-                let candidate = Item(id: item.id, type: item.type,
-                    title: String(String.UnicodeScalarView(item.title.unicodeScalars.prefix(maxOverflowTitleScalars))),
-                    poster: nil, progress: item.progress)
+                let candidate = item.compacted(titleScalars: maxOverflowTitleScalars)
                 let trial = Payload(version: currentVersion, writtenAt: writtenAt, items: compact + [candidate])
                 guard let bytes = try? encoder.encode(trial) else { return .encodingFailed }
                 guard bytes.count <= maxSnapshotBytes else { continue }

@@ -1057,6 +1057,153 @@ check(TopShelfSnapshot.isTopShelfExtension(["NSExtension": ["NSExtensionPointIde
 check(!TopShelfSnapshot.isTopShelfExtension(["NSExtension": ["NSExtensionPointIdentifier": "com.apple.widgetkit-extension"]])
       && !TopShelfSnapshot.isTopShelfExtension(nil), "other bundles are not the Top Shelf extension")
 
+// MARK: Item fields added at version 1
+
+section("an item carries wide art, a context label, a summary and a genre as optional keys")
+
+let richItem = TopShelfSnapshot.Item(id: "tt0111161", type: "movie", title: "A Title", poster: "https://fixture.invalid/poster.jpg",
+                                     progress: 0.42, wide: "file:///fixture/top-shelf-wide/a.jpg",
+                                     context: "Continue Watching", summary: "A short summary.", genre: "Drama")
+func jsonKeys(_ item: TopShelfSnapshot.Item) -> Set<String> {
+    guard let data = try? encoder.encode(item),
+          let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ["unencodable"] }
+    return Set(object.keys)
+}
+if let data = try? encoder.encode(richItem), let back = try? decoder.decode(TopShelfSnapshot.Item.self, from: data) {
+    check(back == richItem && back.wide == "file:///fixture/top-shelf-wide/a.jpg" && back.context == "Continue Watching"
+            && back.summary == "A short summary." && back.genre == "Drama",
+          "an item with all four new fields survives an encode and decode round-trip")
+} else {
+    check(false, "an item with the new fields encodes and decodes")
+}
+check(jsonKeys(richItem) == ["id", "type", "title", "poster", "progress", "wide", "context", "summary", "genre"],
+      "the four new fields are written under their own keys beside the five original ones")
+check(jsonKeys(items[0]) == ["id", "type", "title", "poster", "progress"] && jsonKeys(items[1]) == ["id", "type", "title", "progress"],
+      "an item without new fields encodes with no new keys, so an earlier reader sees the bytes it always saw")
+check(items[0].wide == nil && items[0].context == nil && items[0].summary == nil && items[0].genre == nil,
+      "the original five-argument initializer leaves every new field nil")
+
+// The exact shape the reader at the previous commit decodes: three payload keys, five item keys, no poster
+// key for a row without art.
+let earlierShape = Data("""
+{"version":1,"writtenAt":"2026-12-10T00:00:00Z","items":[\
+{"id":"tt0111161","type":"movie","title":"A Title","poster":"https://img/1.jpg","progress":0.42},\
+{"id":"tt0903747","type":"series","title":"Another","progress":0}]}
+""".utf8)
+if let earlier = try? decoder.decode(TopShelfSnapshot.Payload.self, from: earlierShape) {
+    check(earlier.version == TopShelfSnapshot.currentVersion && earlier.items == items,
+          "a payload in the earlier shape decodes to the same rows")
+    check(earlier.items.allSatisfy { $0.wide == nil && $0.context == nil && $0.summary == nil && $0.genre == nil },
+          "rows in the earlier shape decode with every new field nil")
+} else {
+    check(false, "a payload in the earlier shape still decodes")
+}
+
+section("a malformed new field costs that field and never the row or the shelf")
+
+do {
+    let fixtureRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+    let directory = fixtureRoot.appendingPathComponent("vortx-top-shelf-fields-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("snapshot.json", isDirectory: false)
+    func publish(rows: String) throws {
+        try Data("{\"version\":1,\"writtenAt\":\"2026-12-10T00:00:00Z\",\"items\":[\(rows)]}".utf8).write(to: file)
+    }
+    let neighbour = "{\"id\":\"tt0903747\",\"type\":\"series\",\"title\":\"Another\",\"progress\":0}"
+
+    try publish(rows: "{\"id\":\"tt0111161\",\"type\":\"movie\",\"title\":\"A Title\",\"poster\":\"https://img/1.jpg\",\"progress\":0.42,\"summary\":7},\(neighbour)")
+    let numericSummary = TopShelfSnapshot.readResult(from: file)
+    check(numericSummary.status == .ready && numericSummary.items == items,
+          "a Continue Watching row whose summary is a number reads with a nil summary and the payload still reads")
+
+    let newKeys = ["wide", "context", "summary", "genre"]
+    for malformed in ["7", "true", "[\"a\"]", "{\"text\":\"a\"}", "null"] {
+        for key in newKeys {
+            let otherKeys = newKeys.filter { $0 != key }
+            let others = otherKeys.map { "\"\($0)\":\"kept \($0)\"" }.joined(separator: ",")
+            try publish(rows: "{\"id\":\"tt0111161\",\"type\":\"movie\",\"title\":\"A Title\",\"progress\":0.42,\"\(key)\":\(malformed),\(others)},\(neighbour)")
+            let raw = try? decoder.decode(TopShelfSnapshot.Payload.self, from: Data(contentsOf: file))
+            let row = raw?.items.first
+            let fields: [String: String?] = ["wide": row?.wide, "context": row?.context, "summary": row?.summary, "genre": row?.genre]
+            check(raw?.items.count == 2 && row?.id == "tt0111161" && row?.progress == 0.42 && fields[key] == .some(nil)
+                    && otherKeys.allSatisfy { fields[$0] == .some("kept \($0)") },
+                  "a wrong-typed \(key) (\(malformed)) is dropped alone: the row, its other new fields and its neighbour still decode")
+        }
+    }
+
+    try publish(rows: "{\"id\":\"tt0111161\",\"type\":\"movie\",\"title\":5,\"progress\":0.42},\(neighbour)")
+    check(TopShelfSnapshot.readResult(from: file).status == .invalidPayload,
+          "a wrong-typed title still fails the payload: the five original keys stay strict")
+    try publish(rows: "{\"id\":\"tt0111161\",\"type\":\"movie\",\"title\":\"A Title\",\"poster\":5,\"progress\":0.42}")
+    check(TopShelfSnapshot.readResult(from: file).status == .invalidPayload,
+          "a wrong-typed poster still fails the payload, as it did before the new fields")
+    try publish(rows: "{\"id\":\"tt0111161\",\"type\":\"movie\",\"title\":\"A Title\",\"summary\":\"kept\"}")
+    check(TopShelfSnapshot.readResult(from: file).status == .invalidPayload,
+          "a row without progress still fails the payload even when a new field is well formed")
+
+    // Overflow keeps a row actionable and keeps the one short label that says why it is on the shelf.
+    let oversizedRich = TopShelfSnapshot.Item(id: "large", type: "movie",
+        title: String(repeating: "x", count: TopShelfSnapshot.maxSnapshotBytes + 1), poster: "https://fixture.invalid/poster.jpg",
+        progress: 0.5, wide: "file:///fixture/top-shelf-wide/a.jpg", context: "Up Next", summary: "A short summary.", genre: "Drama")
+    check(TopShelfSnapshot.writeResult([oversizedRich], to: file) == .written, "an oversized row with the new fields still publishes")
+    let compactedRow = (try? decoder.decode(TopShelfSnapshot.Payload.self, from: Data(contentsOf: file)))?.items.first
+    check(compactedRow == oversizedRich.compacted(titleScalars: TopShelfSnapshot.maxOverflowTitleScalars)
+            && compactedRow?.context == "Up Next" && compactedRow?.poster == nil && compactedRow?.wide == nil
+            && compactedRow?.summary == nil && compactedRow?.genre == nil,
+          "the overflow projection keeps identity, progress and the context label and drops art, summary and genre")
+} catch {
+    check(false, "disposable item-field fixture failed: \(error)")
+}
+
+section("copy helpers change one field and carry every other field forward")
+
+check(richItem.replacingPoster(nil)
+        == TopShelfSnapshot.Item(id: richItem.id, type: richItem.type, title: richItem.title, poster: nil, progress: richItem.progress,
+                                 wide: richItem.wide, context: richItem.context, summary: richItem.summary, genre: richItem.genre),
+      "replacingPoster(nil) removes only the poster")
+check(richItem.replacingPoster("file:///fixture/top-shelf-artwork/p.webp").poster == "file:///fixture/top-shelf-artwork/p.webp"
+        && richItem.replacingPoster("file:///fixture/top-shelf-artwork/p.webp").replacingPoster(richItem.poster) == richItem,
+      "replacingPoster sets a new poster and nothing else")
+check(richItem.replacingProgress(0.9)
+        == TopShelfSnapshot.Item(id: richItem.id, type: richItem.type, title: richItem.title, poster: richItem.poster, progress: 0.9,
+                                 wide: richItem.wide, context: richItem.context, summary: richItem.summary, genre: richItem.genre),
+      "replacingProgress changes only the progress")
+check(richItem.replacingWide(nil)
+        == TopShelfSnapshot.Item(id: richItem.id, type: richItem.type, title: richItem.title, poster: richItem.poster,
+                                 progress: richItem.progress, wide: nil, context: richItem.context, summary: richItem.summary,
+                                 genre: richItem.genre)
+        && richItem.replacingWide(nil).replacingWide(richItem.wide) == richItem,
+      "replacingWide changes only the wide art")
+check(richItem.compacted(titleScalars: 3)
+        == TopShelfSnapshot.Item(id: richItem.id, type: richItem.type, title: "A T", poster: nil, progress: richItem.progress,
+                                 context: richItem.context),
+      "compacted keeps id, type, a title prefix, progress and the context label, and nothing else")
+check(richItem.compacted(titleScalars: 100).title == richItem.title, "a title inside the allowance is not shortened")
+let combining = TopShelfSnapshot.Item(id: "tt1", type: "movie", title: "e" + String(repeating: "\u{0301}", count: 9), poster: nil, progress: 0)
+check(combining.compacted(titleScalars: 4).title.unicodeScalars.count == 4,
+      "the title allowance counts Unicode scalars, so one grapheme with many combining marks is still bounded")
+check(richItem.compacted(titleScalars: 0).title.isEmpty && richItem.compacted(titleScalars: -1).title.isEmpty,
+      "a zero or negative allowance gives an empty title instead of trapping")
+check(richItem.replacingPoster(nil).shelfIdentifier == richItem.shelfIdentifier
+        && richItem.compacted(titleScalars: 3).shelfIdentifier == richItem.shelfIdentifier,
+      "no copy helper changes the system identifier")
+
+section("the existing row rebuilds keep the new fields")
+
+let insecureRich = richItem.replacingPoster("http://fixture.invalid/poster.jpg")
+check(TopShelfSnapshot.displayable(insecureRich, artworkDirectory: syntheticArtwork) == richItem.replacingPoster(nil),
+      "a refused poster is stripped while wide art, context, summary and genre stay on the row")
+let pendingRich = [TopShelfSnapshot.Item(id: "tt0111161", type: "movie", title: "A Title", poster: nil, progress: 0.88,
+                                         wide: "file:///fixture/top-shelf-wide/a.jpg", context: "Continue Watching",
+                                         summary: "A short summary.", genre: "Drama")]
+let mergedRich = TopShelfSnapshot.PrivatePublicationPolicy.mergingCurrentProgress(pending: pendingRich,
+                                                                                 previouslyPublished: previouslyPublished)
+check(mergedRich == [pendingRich[0].replacingPoster(previouslyPublished[0].poster)],
+      "a progress-only merge carries the managed poster forward and keeps the pending row's new fields and progress")
+check(TopShelfSnapshot.PrivatePublicationPolicy.mergingCurrentProgress(pending: pendingRich, previouslyPublished: []) == pendingRich,
+      "a row with no remembered managed poster is published as it is")
+
 // MARK: Result
 
 print("\n\(checks - failures)/\(checks) checks passed")

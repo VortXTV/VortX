@@ -438,7 +438,7 @@ enum TopShelfSnapshotWriter {
                 guard let local = replacementURLs[ArtworkRowKey(id: item.id, type: item.type)] else {
                     return item
                 }
-                return TopShelfSnapshot.Item(id: item.id, type: item.type, title: item.title, poster: local, progress: item.progress)
+                return item.replacingPoster(local)
             }
             lastPrivatePublished = updated
             publish(updated)
