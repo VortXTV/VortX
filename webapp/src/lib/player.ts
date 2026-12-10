@@ -7,6 +7,7 @@ import type { SubtitleTrack } from "./addon";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import { nativePlaybackOwned } from "./desktop";
 import { releaseNative } from "./nativePlayer";
+import { decodeSubtitleBytes, readCappedBytes, subtitleTextToVtt, VIEWER_FILE_MAX_BYTES } from "./subtitleCues";
 
 /** The slim title context the player needs to record Continue Watching progress. */
 interface CWItem {
@@ -228,13 +229,16 @@ async function mountAndLoad(
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");
   });
-  // Add-on tracks must attach to this source and respect an explicit CC or keyboard selection.
+  // Add-on tracks must attach to this source and respect an explicit CC or keyboard selection. Each one
+  // attaches (and refreshes the subtitle menu) as soon as its file is ready.
   if (opts.subtitles) {
+    const refreshSubtitles = () => {
+      if (isCurrentSource()) controller?.refreshSubtitles();
+    };
     void opts.subtitles
       .then(async (subs) => {
         if (!isCurrentSource()) return;
-        await addSubtitleTracks(vid, subs, isCurrentSource, () => !subtitleSelectionMade);
-        if (isCurrentSource()) controller?.refreshSubtitles();
+        await addSubtitleTracks(vid, subs, isCurrentSource, () => !subtitleSelectionMade, refreshSubtitles);
       })
       .catch(() => undefined);
   }
@@ -652,53 +656,79 @@ function togglePreferredSubtitle(video: HTMLVideoElement, selectSubtitle: (track
   return true;
 }
 
-/** Apply the persisted subtitle policy after tracks have been attached to the video. */
+/** Apply the persisted subtitle policy to the tracks attached so far. `allowFallback` is false while
+ *  earlier listed files may still arrive, so the first listed track is chosen only once all have settled. */
 function applySubtitlePreference(
   tracks: ArrayLike<SelectableSubtitleTrack>,
   mode: SubtitlesMode,
   preferredLanguage: string,
+  allowFallback = true,
 ): void {
   const available = Array.from(tracks);
-  for (const track of available) track.mode = "disabled";
-  if (mode !== "always") return;
-
-  const selected = preferredSubtitleTrack(available, preferredLanguage) ?? available[0];
-  if (selected) selected.mode = "showing";
+  const selected = mode === "always"
+    ? preferredSubtitleTrack(available, preferredLanguage) ?? (allowFallback ? available[0] : undefined)
+    : undefined;
+  for (const track of available) track.mode = track === selected ? "showing" : "disabled";
 }
 
-/** Add subtitle <track>s to the video; the player's CC menu then exposes them to pick one. */
+interface AttachedSubtitle {
+  index: number;
+  element: HTMLTrackElement;
+}
+
+/** Add subtitle <track>s to the video; the player's CC menu then exposes them to pick one. Files are
+ *  fetched in parallel and each track attaches as soon as its file is ready, in list order, so one slow
+ *  add-on never holds up the rest. A file that is not a subtitle adds nothing. */
 async function addSubtitleTracks(
   video: HTMLVideoElement,
   subs: SubtitleTrack[],
   isCurrentSource: () => boolean = () => true,
   shouldApplyPreference: () => boolean = () => true,
+  onTracksChanged: () => void = () => undefined,
 ): Promise<void> {
-  // Convert all in parallel so one slow source does not hold up the rest (sequential awaits could take
-  // up to ~12s x N before the user's language appears). Promise.all preserves the original order.
-  const resolved = await Promise.all(subs.map(async (sub) => ({ sub, url: await toVttUrl(sub) })));
-  if (!isCurrentSource()) return;
-  const appended: TextTrack[] = [];
-  for (const { sub, url } of resolved) {
-    if (!url) continue;
-    const track = document.createElement("track");
-    track.kind = "subtitles";
-    track.srclang = sub.lang;
-    track.label = sub.lang.toUpperCase();
-    track.src = url;
-    video.appendChild(track);
-    appended.push(track.track);
-  }
-  if (shouldApplyPreference()) {
-    const settings = getSettings();
-    applySubtitlePreference(appended, settings.subtitlesMode, settings.subtitleLang);
-  } else {
-    for (const track of appended) track.mode = "disabled";
-  }
+  let attached: AttachedSubtitle[] = [];
+  let pending = subs.length;
+  const settle = (index: number, url: string | null) => {
+    pending -= 1;
+    if (!isCurrentSource()) return;
+    if (url) attached = attachSubtitleTrack(video, attached, index, subs[index], url);
+    if (shouldApplyPreference()) {
+      const settings = getSettings();
+      const tracks = attached.map(({ element }) => element.track);
+      applySubtitlePreference(tracks, settings.subtitlesMode, settings.subtitleLang, pending === 0);
+    }
+    if (url) onTracksChanged();
+  };
+  await Promise.all(subs.map(async (sub, index) => settle(index, await toVttUrl(sub))));
+}
+
+/** Attach one track before any later listed track already attached, starting disabled (a browser may
+ *  pick a default on its own; the caller decides). Returns the attached list in list order. */
+function attachSubtitleTrack(
+  video: HTMLVideoElement,
+  attached: AttachedSubtitle[],
+  index: number,
+  sub: SubtitleTrack,
+  url: string,
+): AttachedSubtitle[] {
+  const element = document.createElement("track");
+  element.kind = "subtitles";
+  element.srclang = sub.lang;
+  element.label = sub.label || sub.lang.toUpperCase();
+  element.src = url;
+  const at = attached.findIndex((entry) => entry.index > index);
+  if (at >= 0) video.insertBefore(element, attached[at].element);
+  else video.appendChild(element);
+  element.track.mode = "disabled";
+  const position = at >= 0 ? at : attached.length;
+  return [...attached.slice(0, position), { index, element }, ...attached.slice(position)];
 }
 
 export const __playerTestHooks = { addSubtitleTracks, applySubtitlePreference, wireProgress };
 
-/** Fetch a subtitle file, convert SRT to WebVTT if needed, and return a blob: URL for a <track>. */
+/** Fetch a subtitle file, convert it to WebVTT, and return a blob: URL for a <track>. Null for a failed
+ *  fetch, a file over VIEWER_FILE_MAX_BYTES (refused before it is parsed), bytes that do not decode as
+ *  text, or text that is not SRT, WebVTT or ASS (decided from the content, not the URL). */
 async function toVttUrl(sub: SubtitleTrack): Promise<string | null> {
   const abortCtrl = new AbortController();
   const timer = setTimeout(() => abortCtrl.abort(), 12_000);
@@ -709,10 +739,12 @@ async function toVttUrl(sub: SubtitleTrack): Promise<string | null> {
   try {
     const res = await fetch(sub.url, { signal: abortCtrl.signal });
     if (!res.ok) return null;
-    const text = await res.text();
-    if (abortCtrl.signal.aborted) return null;
-    const isVtt = /\.vtt(\?|$)/i.test(sub.url) || /^﻿?\s*WEBVTT/.test(text);
-    const blobUrl = URL.createObjectURL(new Blob([isVtt ? text : srtToVtt(text)], { type: "text/vtt" }));
+    const bytes = await readCappedBytes(res, VIEWER_FILE_MAX_BYTES);
+    if (!bytes || abortCtrl.signal.aborted) return null;
+    const text = decodeSubtitleBytes(bytes);
+    const vtt = text === null ? null : subtitleTextToVtt(text);
+    if (vtt === null) return null;
+    const blobUrl = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
     subtitleBlobs.push(blobUrl);
     return blobUrl;
   } catch {
@@ -721,15 +753,6 @@ async function toVttUrl(sub: SubtitleTrack): Promise<string | null> {
     clearTimeout(timer);
     sourceSignal?.removeEventListener("abort", abort);
   }
-}
-
-/** Minimal SRT to WebVTT: prepend the WEBVTT header and switch cue-time commas to dots. */
-function srtToVtt(srt: string): string {
-  const body = srt
-    .replace(/\r+/g, "")
-    .replace(/^﻿/, "")
-    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
-  return "WEBVTT\n\n" + body;
 }
 
 /** Render an inline error inside the player overlay (keeps the Back button reachable). */

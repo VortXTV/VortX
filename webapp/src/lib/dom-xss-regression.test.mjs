@@ -124,3 +124,42 @@ test("invalid priority movements cannot write settings or rerender", () => {
     assert.equal(mover.renders(), 0);
   }
 });
+
+// Subtitle files (design S5, task W0): add-on languages become menu labels and file text becomes cues.
+function subtitleListing() {
+  const source = sourcePart("./addon.ts", "export const WEB_MAX_PER_LANGUAGE", "/** Fetch subtitle options");
+  return Function(stripTypeScriptTypes(source.replace(/^export /gm, ""), { mode: "strip" }) + ";return keepSubtitleTracks;")();
+}
+function subtitleMenuItems() {
+  const source = sourcePart("./playerControls.ts", "function menuItems(", "export function mountControls(");
+  return Function("escapeHtml", stripTypeScriptTypes(source, { mode: "strip" }) + ";return menuItems;")(escapeHtml);
+}
+
+test("subtitle labels built from hostile add-on languages stay text in the subtitle menu", () => {
+  const tracks = subtitleListing()([
+    { id: "1", url: "https://subs.test/1.srt", lang: attack },
+    { id: "2", url: "https://subs.test/2.srt", lang: attack },
+  ]);
+  const rows = tracks.map((track, index) => ({ label: track.label, value: String(index), active: index === 0 }));
+  const markup = subtitleMenuItems()(rows, "player-subtitle");
+  assert.equal(/<img/i.test(markup), false);
+  assert.equal((markup.match(/&lt;IMG DATA-DOM-XSS-PROBE/g) ?? []).length, 2);
+  assert.equal((markup.match(/<button /g) ?? []).length, 2);
+  assert.ok(markup.includes(" 1</button>") && markup.includes(" 2</button>"));
+});
+
+test("subtitle file text becomes escaped cue text and the player pipeline never parses it as HTML", async () => {
+  const { subtitleTextToVtt } = await import("./subtitleCues.ts");
+  const hostile = '<img data-dom-xss-probe src=x onerror="globalThis.__domXss = true"> --> <script>x()</script>';
+  const vtt = subtitleTextToVtt([
+    "[Script Info]", "", "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    `Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,${hostile}\\N\\N\\Nlast`,
+  ].join("\n"));
+  assert.equal(/<img|<script/i.test(vtt), false);
+  assert.ok(vtt.includes("&lt;img data-dom-xss-probe"));
+  assert.equal(vtt.split("\n").filter((line) => line.includes("-->")).length, 1, "cue text cannot open a second cue");
+  assert.equal(/\n\n[^\n]*last/.test(vtt), false, "blank lines inside cue text cannot end the cue early");
+  const pipeline = sourcePart("./player.ts", "async function addSubtitleTracks(", "/** Render an inline error");
+  assert.doesNotMatch(pipeline, /innerHTML|outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.write/);
+});

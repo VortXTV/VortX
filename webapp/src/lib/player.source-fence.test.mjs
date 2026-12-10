@@ -33,6 +33,8 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
+  // Pure helper modules the player imports unmocked (e.g. ./subtitleCues) resolve to their .ts source.
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
