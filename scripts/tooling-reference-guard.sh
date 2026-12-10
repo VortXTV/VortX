@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
 # Refuses to let tooling references reach the public repository.
 #
-# WHY THIS EXISTS. The project is published under a pseudonym and deliberately does not disclose the
-# tooling used to build it. That held for commit authorship, which was always correct, but leaked
-# repeatedly through everything around it: twenty-one tracked source and test files referencing the
-# local instructions file by name, nine branch references inside a tracked planning document, two
-# commit messages, and a gitignore comment. Each was caught by hand, one at a time, after the fact,
-# and one reached the default branch and is public for good.
+# WHY THIS EXISTS. References to development tooling do not belong in what this repository
+# publishes. Earlier ones were caught by hand, one at a time, after the fact.
 #
 # Catching them by reading is not a control. This is the control.
 #
@@ -22,13 +18,11 @@ set -uo pipefail
 PATTERN='\bclaude\b|\bcodex\b|\banthropic\b|\bopenai\b|\bchatgpt\b|\bcopilot\b'
 ALLOWED_PATHS='^(\.gitignore|app/project\.yml|scripts/tooling-reference-guard\.sh)$'
 PATTERN_NOB='claude|codex|anthropic|openai|chatgpt|copilot'
-# Commit-message exceptions, by FULL sha. These two commits reached the public beta branch on
-# 2026-07-22 with an assistant name in their message body (review attribution). They predate this
-# guard and are already public for good; per the accept-disclosure decision they are NOT
-# history-rewritten. They are allowlisted so that merging beta's full history into main (which
-# re-scans them in the pushed range) does not fail forever on already-public content. This exempts
-# ONLY these exact commits; every other message, identity, path, and file stays checked. Add a new
-# entry here only for a commit that is already public and cannot be rewritten, with the reason.
+# Commit-message exceptions, by FULL sha. These two commits predate this guard, are already public
+# and are not rewritten. They are allowlisted so that re-scanning old history in a pushed range does
+# not fail forever. This exempts ONLY these exact commits; every other message, identity, path and
+# file stays checked. Add a new entry only for a commit that is already public and cannot be
+# rewritten, with the reason.
 ALLOWED_COMMITS='87d595545c43fbc615b0e0aa6a85c826899c8b60 72816ecd08380a8c78909c663d7d2235debe9add'
 FAIL=0
 

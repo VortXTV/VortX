@@ -3,16 +3,11 @@
 # Blocks proprietary VortX engine source from reaching a public remote.
 #
 # WHY THIS IS A HOOK AND NOT A BRIEFING
-# On 2026-07-25 one lane was told "engine material never goes to the public remote" and
-# correctly refused 22 branches. A later lane, briefed about other things but not that,
-# tagged the same commits and pushed roughly 90 tags to the public repo. 56 of them carried
-# the closed vortx-core/ tree, and 16 of those 56 carried snapshots that were not already
-# public. The 56 is the exposure surface, the 16 is the actual disclosure, and they are not
-# the same number. The rule was never wrong, it was just stored in a person. Everything
-# here assumes the operator has never heard of the rule and will not be told.
+# A written rule only works for people who have been told it. This hook enforces the rule
+# for anyone who pushes, whether or not they have heard of it.
 #
-# WHAT IT CHECKS   the tree of every commit being pushed, never the ref name. Names were
-#                  exactly what failed. See scripts/scan-proprietary-engine.sh.
+# WHAT IT CHECKS   the tree of every commit being pushed, never the ref name. A name says
+#                  nothing about content. See scripts/scan-proprietary-engine.sh.
 # WHEN IT BLOCKS   destination is public (or its visibility cannot be established) AND
 #                  proprietary material is present.
 # HOW TO PROCEED   push engine work to the private engine remote instead.
@@ -85,10 +80,9 @@ while read -r local_ref local_sha remote_ref remote_sha; do
 
     tips="$tips$local_sha $local_ref"$'\n'
 
-    # Commits the destination does not already have. Anything it already has is already
-    # exposed and is the containment lane's problem, not a reason to block today's push;
-    # scoping to new objects is also what keeps this guard from firing on every single
-    # push, since 913 commits of already-published beta history carry a vortx-core tree.
+    # Commits the destination does not already have. Anything it already has is not a
+    # reason to block today's push; scoping to new objects is also what keeps this guard
+    # from firing on every push over history the destination already holds.
     if [ "${remote_sha:-$ZERO}" != "$ZERO" ]; then
         new="$(git rev-list "$local_sha" "^$remote_sha" --not --remotes="$remote_name" 2>/dev/null)"
     else
@@ -115,8 +109,8 @@ case $? in
 esac
 
 # Marker sweep reads blob contents, so it runs once per distinct TREE among the refs being
-# pushed rather than once per commit: pushing 90 tags off one branch is one sweep, not 90.
-# It is reported against the commit, not the tree, because a commit is what an operator can
+# pushed rather than once per commit: pushing many tags off one branch is one sweep.
+# It is reported against the commit, not the tree, because a commit is what a person can
 # actually go and look at. Tips only: a relocated or renamed engine tree is visible at a tip
 # by definition, and sweeping full history for it would cost minutes instead of a second.
 seen_trees=" "
