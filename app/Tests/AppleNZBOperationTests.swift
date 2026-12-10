@@ -365,6 +365,55 @@ extension UsenetNodeClient {
               && UsenetFailureMessage.forLocalReason("cancelled") == nil,
               "failure messages map only the engine's fixed reason codes")
 
+        // The engine's newer vocabulary is accepted when present; older bodies keep their meaning, and any
+        // other body text is still dropped.
+        for (scenario, expected) in [("indexer-refused", "http_502_nzb_indexer_error_code_501"),
+                                     ("indexer-refused-legacy", "http_502_nzb_indexer_error"),
+                                     ("indexer-bad-code", "http_502_nzb_indexer_error"),
+                                     ("indexer-http", "http_502_nzb_indexer_http_429"),
+                                     ("segment-gap", "http_502_nzb_segment_gap"),
+                                     ("article-missing", "http_502_article_missing"),
+                                     ("echo", "http_502")] {
+            do { _ = try await create(scenario); check(false, "engine body \(scenario) is a failure") }
+            catch {
+                check(UsenetNodeClient.failureReason(error) == expected,
+                      "engine body \(scenario) reports the fixed reason \(expected)")
+            }
+        }
+        let refusal = UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error")
+        check(refusal?.contains("indexer") == true && refusal?.contains("couldn't fetch") == false,
+              "an indexer refusal is not blamed on the usenet providers")
+        check(UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_501")?.contains("limit") == true
+              && UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_http_429")?.contains("limit") == true,
+              "an indexer download limit says so")
+        check(UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_100")?.contains("API key") == true
+              && UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_http_401")?.contains("API key") == true,
+              "an indexer key problem says so")
+        check(["http_502_nzb_indexer_error_code_300", "http_502_nzb_indexer_http_404"].allSatisfy {
+                  let message = UsenetFailureMessage.forLocalReason($0)
+                  return message?.contains("removed") == true && message?.contains("indexer") == true
+              }, "an indexer's removed release says so")
+        let incomplete = UsenetFailureMessage.forLocalReason("http_502_article_integrity_failed")
+        check(incomplete?.contains("incomplete") == true && incomplete?.contains("couldn't fetch") == false,
+              "an incomplete NZB says it is incomplete")
+        check(["http_502_nzb_segment_gap", "http_502_nzb_duplicate_segment", "http_502_nzb_claim_mismatch",
+               "http_502_yenc_crc", "http_502_archive_volume_gap", "http_502_article_missing"]
+                .allSatisfy { UsenetFailureMessage.forLocalReason($0) == incomplete },
+              "the engine's incomplete or damaged NZB sub-codes share the incomplete message")
+        let timeout = UsenetFailureMessage.forLocalReason("http_504_provider_timeout")
+        check(timeout != nil && timeout != incomplete && timeout != refusal, "a provider timeout keeps its own message")
+        check(UsenetLocalFailure.cloudCanRecover("http_504_provider_timeout")
+              && UsenetLocalFailure.cloudCanRecover("http_502_nzb_segment_gap")
+              && UsenetLocalFailure.cloudCanRecover("http_502_article_integrity_failed")
+              && UsenetLocalFailure.cloudCanRecover("unsupported_archive")
+              && !UsenetLocalFailure.cloudCanRecover("http_502_nzb_indexer_error_code_501")
+              && !UsenetLocalFailure.cloudCanRecover("http_502_nzb_indexer_http_429")
+              && !UsenetLocalFailure.cloudCanRecover("http_502_nzb_unreadable")
+              && !UsenetLocalFailure.cloudCanRecover("http_503_resource_limit")
+              && !UsenetLocalFailure.cloudCanRecover("selection_unmatched")
+              && !UsenetLocalFailure.cloudCanRecover("cancelled"),
+              "only failures TorBox can fix may start a TorBox download, never an indexer refusal")
+
         await FixtureCloudResolver.shared.setExistingJob(true)
         let localBeforeCloudRetry = try await creates().count
         let resumedCloud = await CoordinatorFixture().resolvedPlaybackRef(for: stream)
