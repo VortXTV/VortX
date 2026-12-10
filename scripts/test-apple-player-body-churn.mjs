@@ -147,15 +147,26 @@ const teardown = {
   PlayerScreen: slice(player, '            let disappearingOwner = coordinator.player?.activeLoadToken', '\n        }\n', 'PlayerScreen onDisappear'),
   TVPlayerView: slice(tvPlayer, '    private func handlePlayerDisappear() {', '\n    }\n'),
 };
+const expectedSettles = {
+  PlayerScreen: ['playbackPauseSettle', 'playbackPauseSettle', 'playbackReleaseSettle'],
+  TVPlayerView: ['playbackPauseSettle', 'playbackReleaseSettle'],
+};
+// A Cast takeover pauses the local engine behind the pause handler's change gate (it writes isPaused first),
+// so it makes the position durable and releases the hold itself: the receiver's progress must not wait for
+// the player to close.
+const castTakeOver = slice(player, '            takeOver: {', '            }, progress: {', 'Cast takeOver');
+check(/coordinator\.player\?\.pause\(\)[\s\S]*core\.flushNativeProgress\(\)[\s\S]*releasePlaybackProgressUploads\(\s*owner: playbackGateToken, settle: NativeForegroundSyncPolicy\.PushQueue\.playbackPauseSettle\)/.test(castTakeOver),
+  'a Cast takeover flushes the local position and releases the progress-upload hold');
 for (const [label, source] of [['PlayerScreen', player], ['TVPlayerView', tvPlayer]]) {
   const owners = [...source.matchAll(/holdPlaybackProgressUploads\(owner: (\w+)\)/g)].map(m => m[1]);
   check(owners.length >= 2 && new Set(owners).size === 1,
     `${label} holds progress uploads at appear and on play, with one owner (found ${owners.join(', ') || 'none'})`);
   const releases = [...source.matchAll(/releasePlaybackProgressUploads\(\s*owner: (\w+), settle: NativeForegroundSyncPolicy\.PushQueue\.(\w+)\)/g)];
   const settles = releases.filter(m => m[1] === owners[0]).map(m => m[2]).sort();
-  check(settles.join(',') === 'playbackPauseSettle,playbackReleaseSettle',
-    `${label} releases once on pause and once on close (found ${settles.join(', ') || 'none'})`);
-  check(source.split('releasePlaybackProgressUploads(').length - 1 === 2, `${label} has an unrecognised release`);
+  check(settles.join(',') === expectedSettles[label].join(','),
+    `${label} releases once on pause${label === 'PlayerScreen' ? ', once on a Cast takeover' : ''} and once on close (found ${settles.join(', ') || 'none'})`);
+  check(source.split('releasePlaybackProgressUploads(').length - 1 === expectedSettles[label].length,
+    `${label} has an unrecognised release`);
   const closes = [...teardown[label].matchAll(/settle: NativeForegroundSyncPolicy\.PushQueue\.(\w+)\)/g)].map(m => m[1]);
   check(closes.join(',') === 'playbackReleaseSettle', `${label} closes with the short settle (found ${closes.join(', ') || 'none'})`);
 }

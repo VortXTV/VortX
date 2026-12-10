@@ -9635,6 +9635,12 @@ struct PlayerScreen: View {
                 playbackDeadlineClock.setPaused(true, now: ProcessInfo.processInfo.systemUptime)
                 isPaused = true
                 coordinator.player?.pause()
+                // isPaused is already true, so the pause handler sees no change. Make the local position
+                // durable and release the progress-upload hold here, or the receiver's progress would wait
+                // for this player to close.
+                core.flushNativeProgress()
+                VortXSyncManager.shared.releasePlaybackProgressUploads(
+                    owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
                 hideTask?.cancel(); hideTask = nil
             }, progress: { position, remoteDuration in
                 guard isCurrent(), remoteDuration > 0 else { return }
