@@ -196,6 +196,23 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         let shown = MPVTrack.presentingPrimarySubtitle(selected, primaryID: 1, visible: true)
         check("a visible primary is presented unchanged", shown.allSatisfy(\.selected))
 
+        // 11. The subtitle toggle turns On the track libmpv holds hidden, so it flips visibility and never writes
+        // `sid` (a demuxer refresh-seek). With nothing held it follows the load decision's full-track-first rule.
+        let forcedFirst = [sub(1, "eng", "Signs", forced: true), sub(2, "eng", "English"), sub(3, "fre")]
+        check("toggle On turns on the held hidden track",
+              SeriesSubtitleContinuity.toggleOnTrack(forcedFirst, language: "en", rejectTerms: [], heldHiddenID: 2)?.id == 2)
+        check("toggle On keeps a held forced track the viewer last chose",
+              SeriesSubtitleContinuity.toggleOnTrack(forcedFirst, language: "en", rejectTerms: [], heldHiddenID: 1)?.id == 1)
+        check("toggle On ignores a held track in another language",
+              SeriesSubtitleContinuity.toggleOnTrack(forcedFirst, language: "en", rejectTerms: [], heldHiddenID: 3)?.id == 2)
+        check("with nothing held, toggle On prefers the full track over a forced one",
+              SeriesSubtitleContinuity.toggleOnTrack(forcedFirst, language: "en", rejectTerms: [], heldHiddenID: -1)?.id == 2)
+        check("a file with only a forced track still turns it on",
+              SeriesSubtitleContinuity.toggleOnTrack([sub(1, "eng", forced: true)], language: "en", rejectTerms: [],
+                                                     heldHiddenID: -1)?.id == 1)
+        check("no track in the language gives nothing to turn on",
+              SeriesSubtitleContinuity.toggleOnTrack(forcedFirst, language: "de", rejectTerms: [], heldHiddenID: 3) == nil)
+
         print("\(checks) checks, \(failures) failures")
         exit(failures == 0 ? 0 : 1)
     }

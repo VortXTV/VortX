@@ -4658,6 +4658,14 @@ final class MPVMetalViewController: PlatformViewController {
         return v > 0 ? v : -1
     }
 
+    /// The primary held selected but hidden (an Off, or the load decision's ready track), or -1. Turning this one
+    /// on is a visibility switch; any other track reselects a demuxer stream.
+    var hiddenPrimarySubtitleID: Int {
+        guard mpv != nil, diagnosticFlag(MPVProperty.subVisibility) == false else { return -1 }
+        let v = getInt(MPVProperty.sid)
+        return v > 0 ? v : -1
+    }
+
     /// Select (or clear, with a negative id) the SECONDARY subtitle track. mpv shows it alongside the primary
     /// `sid` for dual-language study. The secondary line is pinned to the TOP (`secondary-sub-pos` = 0) so it
     /// never collides with the primary line at the bottom; recent mpv already defaults the secondary to the

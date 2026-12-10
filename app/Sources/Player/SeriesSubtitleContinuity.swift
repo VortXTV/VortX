@@ -67,6 +67,22 @@ enum SeriesSubtitleContinuity {
                                     external: memory.forced ? .none : .language(language), source: .seriesMemory)
     }
 
+    /// The embedded track a subtitle toggle turns On for `language`. libmpv may hold a track selected but hidden
+    /// (an Off, or the load decision's ready track): turning that one on flips visibility only, while any other
+    /// track writes `sid` and makes mpv refresh-seek its demuxer. With nothing held in this language the load
+    /// decision's own rule applies: a full track first, a forced one only when the file has nothing else.
+    static func toggleOnTrack(_ tracks: [MPVTrack], language: String, rejectTerms: [String],
+                              heldHiddenID: Int) -> MPVTrack? {
+        if heldHiddenID > 0, let held = tracks.first(where: {
+            $0.id == heldHiddenID && $0.isSelectable && TrackSelector.matches($0.lang, language)
+        }) {
+            return held
+        }
+        return TrackSelector.preferredSelectableSubtitle(in: tracks.filter { !$0.forced }, language: language,
+                                                         rejectTerms: rejectTerms)
+            ?? TrackSelector.preferredSelectableSubtitle(in: tracks, language: language, rejectTerms: rejectTerms)
+    }
+
     /// The external auto path's languages for this load, or nil when it must not run at all.
     static func externalLanguages(_ fallback: SubtitleLoadDecision.ExternalFallback, policyWants: () -> Bool,
                                   policyLanguages: [String]) -> [String]? {

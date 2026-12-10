@@ -310,6 +310,8 @@ extension PlayerEngine {
     /// current-track external-overlay state, so adding the capability does not widen every concrete engine.
     var supportsSecondarySubtitles: Bool { self is MPVMetalViewController }
     var primarySubtitleID: Int { (self as? MPVMetalViewController)?.primarySubtitleID ?? -1 }
+    /// libmpv's primary held selected but hidden, or -1. Other engines never hold a hidden track.
+    var hiddenPrimarySubtitleID: Int { (self as? MPVMetalViewController)?.hiddenPrimarySubtitleID ?? -1 }
     var secondarySubtitleID: Int { (self as? MPVMetalViewController)?.secondarySubtitleID ?? -1 }
     func setSecondarySubtitleTrack(_ id: Int) { (self as? MPVMetalViewController)?.setSecondarySubtitleTrack(id) }
     /// Applies a load-time subtitle decision. libmpv holds the chosen track selected and switches only its

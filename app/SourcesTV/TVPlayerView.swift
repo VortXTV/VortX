@@ -8923,6 +8923,7 @@ struct TVPlayerView: View {
                 in: tracks, primaryID: player.supportsSecondarySubtitles ? player.primarySubtitleID : nil)
         let secondaryID = player.secondarySubtitleID
         let primaryCandidates = tracks.filter { $0.id != secondaryID }
+        let heldHiddenID = player.hiddenPrimarySubtitleID
         let availableAddon = addonSubs.filter { !addedSubURLs.contains($0.url) || isAetherEngineActive }
         let availablePooled = MoatConsent.contributeAndConsume && VortXSyncManager.shared.isSignedIn
             ? pooledSubs.filter { $0.contentKey == communityContentKey &&
@@ -8933,8 +8934,10 @@ struct TVPlayerView: View {
                 selectPrimarySubtitleTrack(-1, language: "off")
                 return true
             }
-            let loaded = TrackSelector.preferredSelectableSubtitle(
-                in: primaryCandidates, language: language, rejectTerms: preferences.rejectTerms)
+            // The held hidden track turns on with a visibility switch; any other track would write `sid`.
+            let loaded = SeriesSubtitleContinuity.toggleOnTrack(
+                primaryCandidates, language: language, rejectTerms: preferences.rejectTerms,
+                heldHiddenID: heldHiddenID)
             let addon = TrackSelector.preferredSubtitle(in: availableAddon, languages: [language], language: \.lang)
             if let addon, TrackPreferences.prefersAddonSubtitles || loaded == nil {
                 selectAddonSubtitle(addon)
