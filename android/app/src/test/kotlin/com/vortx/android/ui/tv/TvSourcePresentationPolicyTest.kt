@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class TvSourcePresentationPolicyTest {
     @Test
@@ -91,6 +92,27 @@ class TvSourcePresentationPolicyTest {
 
         assertEquals(listOf("Z", "A"), window.filterIsInstance<TvSourceItem.Header>().map { it.addon })
         assertEquals(listOf("Z-2", "Z-1", "Z-0", "A-2", "A-1", "A-0"), window.filterIsInstance<TvSourceItem.Row>().map { it.source.id })
+    }
+
+    @Test
+    fun `compact rows drop the release text and full rows keep it`() {
+        val source = StreamSource("id", "Add-on", "Film.2160p.WEB-DL.mkv", description = "12 GB")
+
+        assertEquals("Film.2160p.WEB-DL.mkv\n12 GB", tvSourceReleaseText(source, compact = false))
+        assertNull(tvSourceReleaseText(source, compact = true))
+    }
+
+    @Test
+    fun `TV source rows follow the compact source rows setting`() {
+        val list = listOf(
+            File("src/main/kotlin/com/vortx/android/ui/tv/TvSourceList.kt"),
+            File("app/src/main/kotlin/com/vortx/android/ui/tv/TvSourceList.kt"),
+            File("android/app/src/main/kotlin/com/vortx/android/ui/tv/TvSourceList.kt"),
+        ).firstOrNull(File::isFile)?.readText() ?: error("Could not locate TvSourceList.kt from ${File(".").absolutePath}")
+
+        assertTrue(list.contains(".compactStreamLabels"))
+        assertTrue(list.contains("tvSourceReleaseText(source, compact)"))
+        assertFalse(list.contains("text = sourceAuthoredText(source.title, source.description)"))
     }
 
     private fun group(name: String, count: Int, base: String = "") = StreamGroup(

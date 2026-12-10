@@ -2,6 +2,7 @@ package com.vortx.android.ui.tv
 
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.ui.components.sourceAuthoredText
 
 /** Render identities are distinct even when two installed add-ons share a display name. */
 internal fun tvSourceGroupKey(group: StreamGroup, index: Int): String =
@@ -43,6 +44,13 @@ internal fun tvSourceWindow(
         }
     }
 }
+
+/**
+ * The add-on's own release text a source row prints, or null for a compact row. Compact source rows
+ * (Sources settings, Display) keep only the parsed quality, add-on, size and seeders line, as the phone row does.
+ */
+internal fun tvSourceReleaseText(source: StreamSource, compact: Boolean): String? =
+    if (compact) null else sourceAuthoredText(source.title, source.description)
 
 internal fun tvSourceSectionIndex(items: List<TvSourceItem>, groupKey: String): Int? =
     items.indexOfFirst { it is TvSourceItem.Header && it.key == groupKey }.takeIf { it >= 0 }
