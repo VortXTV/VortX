@@ -94,7 +94,11 @@ enum GlassTierTests {
                 let loose = VortXGlassGate.effective(device: device, role: role, hugsTightly: false)
                 check(loose == min(device, VortXGlassGate.roleCap(role)), "effective tier is the minimum (\(device), \(role))")
             }
+            // A surface that has not named its role (the call sites waves A3, A5 and A8 audit) stops at Frost.
+            let unassigned = VortXGlassGate.effective(device: device, role: nil, hugsTightly: false)
+            check(unassigned == min(device, .frost), "an un-roled surface stops at Frost (\(device) gave \(unassigned))")
         }
+        check(VortXGlassGate.roleCap(nil) == .frost, "an un-roled surface is capped at Frost")
     }
 
     private static func liquidTints() {
@@ -148,6 +152,75 @@ enum GlassTierTests {
         check(canvas.first?.contains("VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto)") == true,
               "Effects Off removes the profile atmosphere")
         check(!glass.contains("liquidFillScale"), "no VortX fill is stacked over the system glass")
+        unassignedGlassStopsAtFrost(root: root, glass: glass)
+    }
+
+    /// Only a surface that names a Liquid-capable role reaches the system glass. `vortxGlass` and the shared
+    /// modifier default to no role, which the gate caps at Frost, and every call site that does name a role
+    /// names it as a literal case, so a reader (and this test) can see which ones reach Liquid.
+    private static func unassignedGlassStopsAtFrost(root: URL, glass: String) {
+        let preset = bodies(of: "func vortxGlass<S: InsettableShape>(", in: glass).first ?? ""
+        let signature = glass.range(of: "func vortxGlass<S: InsettableShape>(").map {
+            String(glass[$0.lowerBound...].prefix { $0 != "{" })
+        } ?? ""
+        check(signature.contains("role: VortXGlassRole? = nil"), "vortxGlass defaults to no role (capped at Frost)")
+        check(!preset.isEmpty, "the vortxGlass preset is readable")
+        let modifier = bodies(of: "private struct VortXGlassModifier<", in: glass).first ?? ""
+        check(modifier.contains("var role: VortXGlassRole? = nil"), "the shared glass modifier defaults to no role")
+
+        var calls = 0
+        var liquid: [String] = []
+        for file in appSources(root: root) {
+            guard let source = try? String(contentsOf: file, encoding: .utf8) else {
+                check(false, "\(file.lastPathComponent) is unreadable")
+                continue
+            }
+            for arguments in callArguments(of: ".vortxGlass(", in: source) {
+                calls += 1
+                guard let label = arguments.range(of: "role:") else { continue }
+                let value = arguments[label.upperBound...].drop { $0 == " " }
+                let name = String(value.prefix { $0 == "." || $0.isLetter })
+                check(name.hasPrefix(".") && name.count > 1,
+                      "\(file.lastPathComponent): a vortxGlass role is a literal case, not \(value.prefix(24))")
+                if let role = VortXGlassRole(rawValue: String(name.dropFirst())), VortXGlassGate.roleCap(role) == .liquid {
+                    liquid.append("\(file.lastPathComponent) \(name)")
+                }
+            }
+        }
+        check(calls >= 20, "the call-site scan sees the app's vortxGlass calls (found \(calls))")
+        if !liquid.isEmpty { print("vortxGlass calls that may reach Liquid: \(liquid.joined(separator: ", "))") }
+    }
+
+    /// Every tracked app Swift source outside app/Tests and the git-ignored app/build.
+    private static func appSources(root: URL) -> [URL] {
+        let app = root.appendingPathComponent("app")
+        guard let walker = FileManager.default.enumerator(at: app, includingPropertiesForKeys: [.isDirectoryKey],
+                                                          options: [.skipsHiddenFiles]) else { return [] }
+        var files: [URL] = []
+        for case let url as URL in walker {
+            let relative = url.path.dropFirst(app.path.count + 1)
+            if relative == "build" || relative == "Tests" { walker.skipDescendants(); continue }
+            if url.pathExtension == "swift" { files.append(url) }
+        }
+        return files
+    }
+
+    /// The text between the parentheses of every call that starts with `marker` (which ends in "(").
+    private static func callArguments(of marker: String, in source: String) -> [String] {
+        var found: [String] = []
+        var cursor = source.startIndex
+        while let start = source.range(of: marker, range: cursor..<source.endIndex) {
+            var depth = 1
+            var index = start.upperBound
+            while index < source.endIndex, depth > 0 {
+                if source[index] == "(" { depth += 1 }
+                if source[index] == ")" { depth -= 1 }
+                index = source.index(after: index)
+            }
+            found.append(String(source[start.upperBound..<source.index(before: index)]))
+            cursor = start.upperBound
+        }
+        return found
     }
 
     /// Every brace-delimited body that follows `marker`.

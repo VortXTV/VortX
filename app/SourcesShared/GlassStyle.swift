@@ -673,16 +673,20 @@ enum VortXGlassGate {
         }
     }
 
-    static func roleCap(_ role: VortXGlassRole) -> VortXGlassTier {
+    /// The highest tier a role may reach. A surface that has not named its role (nil) stops at Frost: the
+    /// un-roled `vortxGlass` call sites include player overlays, content cards and panels, which keep the
+    /// material look until waves A3, A5 and A8 give each one a role. Only a surface that names `.chrome` or
+    /// `.primaryAction` (and the control, prominent and GlassChrome presets) reaches the system glass.
+    static func roleCap(_ role: VortXGlassRole?) -> VortXGlassTier {
         switch role {
-        case .chrome, .primaryAction: return .liquid
-        case .panel, .toast, .field, .content, .badge, .strip: return .frost
+        case .chrome?, .primaryAction?: return .liquid
+        case .panel?, .toast?, .field?, .content?, .badge?, .strip?, nil: return .frost
         }
     }
 
     /// Tight surfaces (discs, chips, contained rows) never take the system glass: its ambient bloom is not
     /// clipped to the shape and draws a halo larger than a small control.
-    static func effective(device: VortXGlassTier, role: VortXGlassRole, hugsTightly: Bool) -> VortXGlassTier {
+    static func effective(device: VortXGlassTier, role: VortXGlassRole?, hugsTightly: Bool) -> VortXGlassTier {
         min(device, roleCap(role), hugsTightly ? .frost : .liquid)
     }
 
@@ -856,8 +860,8 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     /// Apple TV GPU does not composite a per-frame backdrop blur (the ~5fps focus-scroll regression) and
     /// the content behind reads at full vibrance. It is also the Solid face on tvOS. Inert elsewhere.
     var opaqueTVFill: Color? = nil
-    /// What the surface is for, which caps its tier (see `VortXGlassGate.roleCap`).
-    var role: VortXGlassRole = .chrome
+    /// What the surface is for, which caps its tier (see `VortXGlassGate.roleCap`). No role stops at Frost.
+    var role: VortXGlassRole? = nil
     /// What this surface composites against, which decides whether its fill lifts or scrims (see
     /// `VortXGlass.Tone`). Defaults to `.lift` because the large majority of glass in the app sits on VortX's
     /// own dark chrome; the presets that float over bright media (disc / badge / panel) pass `.scrim`.
@@ -1186,9 +1190,11 @@ extension View {
         ))
     }
 
-    /// Apply the VortX glass material in `shape` at the tier the gate allows for `role` (the system glass
-    /// on OS 26 capable hardware for chrome; content, panels, fields and toasts stop at the material).
-    /// `fillAlpha` / `highlight` / `shadow` tune it per surface (defaults suit a floating bar or pill).
+    /// Apply the VortX glass material in `shape` at the tier the gate allows for `role`. Without a role the
+    /// surface stops at the material (Frost), so no call site reaches the system glass by default; a
+    /// surface reaches it only by naming `role: .chrome` (or `.primaryAction`). Content, panels, fields and
+    /// toasts stop at the material whatever the device. `fillAlpha` / `highlight` / `shadow` tune it per
+    /// surface (defaults suit a floating bar or pill).
     func vortxGlass<S: InsettableShape>(
         in shape: S,
         fillAlpha: Double = VortXGlass.barFillAlpha,
@@ -1196,7 +1202,7 @@ extension View {
         shadow: VortXGlass.Shadow = .bar,
         tone: VortXGlass.Tone = .lift,
         materialOpacity: Double = 1,
-        role: VortXGlassRole = .chrome
+        role: VortXGlassRole? = nil
     ) -> some View {
         // On tvOS, on-art badges (the only `vortxGlass` callers at `badgeFillAlpha`) drop to a cheap OPAQUE
         // warm capsule: over poster art a live glass badge sampled + desaturated the artwork under it, and
