@@ -198,10 +198,10 @@ enum RemoteConfigDefaults {
     static let featureSpoilerBlur = true        // vortx.spoilerBlur default (user setting wins)
     static let featureAetherEngine = true       // AetherEngine player choice on every Apple app; remote OFF is the
                                                 // emergency kill switch (hides it, routes a saved pick to Auto)
-    static let featureTorBoxSearch = true       // TorBox SEARCH-as-a-source master gate. Baked ON, so an
-                                                // unreachable RemoteConfig is behaviorally identical to today;
-                                                // an explicit remote OFF disables the source with NO app update
-                                                // (its search host, search-api.torbox.app, went DNS-dead).
+    static let featureTorBoxSearch = false      // TorBox SEARCH-as-a-source master gate. Baked OFF: its search
+                                                // host, search-api.torbox.app, went DNS-dead, and every detail
+                                                // page paid for the failed lookup. An explicit remote ON still
+                                                // re-enables the source with NO app update.
     static let featureRefindSources = true      // "Re-find sources" control master gate. Baked ON, so it is on
                                                 // by default; an explicit remote OFF hides the control on every
                                                 // detail screen and the terminal-failure overlay, NO app update.
@@ -236,7 +236,7 @@ struct RemoteConfigData: Decodable {
         let xrdbPosters: Bool?
         let erdbPosters: Bool?
         let collectionsHub: Bool?
-        let torBoxSearch: Bool?        // TorBoxSearchSource master gate (baked ON; remote OFF kills the dead path)
+        let torBoxSearch: Bool?        // TorBoxSearchSource master gate (baked OFF; remote ON re-enables it)
         let refindSources: Bool?       // "Re-find sources" control master gate (baked ON; backend kill switch)
         let communityJSPlugins: Bool?  // JSProviderSource master gate (baked OFF; ships dark, remote ON enables)
         let watchParty: Bool?          // Watch Party entry points (baked OFF until its account-service routes are live)

@@ -78,6 +78,7 @@ enum SourceContributorSettlement: String, Equatable, Sendable {
     case inactive
     case pending
     case terminal
+    case notDispatched
 }
 
 enum SourceContributorCompletionOwnership {
@@ -616,10 +617,48 @@ struct TorBoxIdentityBoundaryTests {
             hasKey: { true }, keyProvider: { "test-key" }
         )
         blockedSource.refresh(target: targetB)
+        expect(blockedSource.settlementState(for: targetB) == .terminal,
+               "an open TorBox circuit settles a new title terminal at once, never pending first")
         await waitUntil { !blockedSource.ownerStateForTesting.hasTask }
         let blockedCalls = await blockedProbe.count()
         expect(blockedCalls == 0,
                "a TorBox 429 on title A blocks a title B search through the account-wide breaker")
+        await ProviderCircuitBreaker.shared.recordSuccess(provider: "torBox", sourceID: breakerScope)
+
+        // A cleared contributor has no work in flight: it reports inactive, not an open pending generation.
+        let clearedSource = TorBoxSearchSource(
+            fetchStreams: { _, _ in (streams: [], failure: nil) },
+            hasKey: { true }, keyProvider: { "test-key" }
+        )
+        clearedSource.refresh(target: targetA)
+        clearedSource.clearResults()
+        expect(clearedSource.settlementState(for: targetA) == .inactive,
+               "a cleared TorBox contributor reports inactive, not pending")
+
+        // A search host that no longer resolves is terminal for the session: every later instance and title
+        // skips it, and the contributor is inactive instead of holding the source list open.
+        let deadHostProbe = OutcomeProbe(result: (streams: [], failure: .network(.cannotFindHost)))
+        let deadHostSource = TorBoxSearchSource(
+            fetchStreams: { _, _ in await deadHostProbe.run() },
+            hasKey: { true }, keyProvider: { "test-key" }
+        )
+        deadHostSource.refresh(target: targetA)
+        await waitUntil { await deadHostProbe.count() == 1 && !deadHostSource.ownerStateForTesting.hasTask }
+        expect(deadHostSource.settlementState(for: targetA) == .inactive,
+               "a cannotFindHost answer retires TorBox Search for the session")
+        let afterDeadHostProbe = OutcomeProbe(result: (streams: [rowB], failure: nil))
+        let afterDeadHostSource = TorBoxSearchSource(
+            fetchStreams: { _, _ in await afterDeadHostProbe.run() },
+            hasKey: { true }, keyProvider: { "test-key" }
+        )
+        afterDeadHostSource.refresh(target: targetB)
+        expect(afterDeadHostSource.settlementState(for: targetB) == .inactive,
+               "a later title never waits on a search host that failed DNS resolution")
+        await waitUntil { !afterDeadHostSource.ownerStateForTesting.hasTask }
+        let afterDeadHostCalls = await afterDeadHostProbe.count()
+        expect(afterDeadHostCalls == 0 && afterDeadHostSource.streams.isEmpty,
+               "a dead search host is never queried again in the same session")
+        TorBoxSearchSource.resetSessionStateForTesting()
         await ProviderCircuitBreaker.shared.recordSuccess(provider: "torBox", sourceID: breakerScope)
 
         let sourceURL = URL(fileURLWithPath: #filePath)
@@ -635,6 +674,9 @@ struct TorBoxIdentityBoundaryTests {
                && !sourceText.contains("URLQueryItem(name: \"apikey\"")
                && !sourceText.contains("URLQueryItem(name: \"token\""),
                "TorBox API keys stay in the Authorization header, never the URL")
+        expect(sourceText.contains("private static let session: URLSession")
+               && !sourceText.contains("let session = URLSession(configuration: cfg)"),
+               "every TorBox search reuses one URLSession instead of building one per request")
 
         print("")
         print(failures == 0 ? "ALL PASS" : "FAILURES: \(failures)")
