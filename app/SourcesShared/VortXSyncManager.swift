@@ -6943,6 +6943,24 @@ final class VortXSyncManager: ObservableObject {
     }
     #endif
 
+    #if os(macOS)
+    /// Quitting the Mac app (MacAppDelegate): held or pending work should use the deferred-quit wait.
+    var quitUploadIsDue: Bool {
+        MacQuitUploadPolicy.uploadIsDue(signedIn: isSignedIn, pendingPush: hasPendingPush,
+                                        playbackHeld: nativePushQueue.holdsPlayback)
+    }
+
+    /// Quitting the Mac app: the flush the other platforms run on background. A playing player's hold
+    /// does not apply. Returns once the upload was sent, refused or failed; the caller bounds the wait
+    /// (`MacQuitUploadPolicy.uploadBound`), and whatever was not sent stays queued for the next launch.
+    func uploadForQuit() async {
+        // Queues ahead of the push below, which therefore waits for it.
+        CoreBridge.shared.flushNativeProgress()
+        let capture = credentialAuthority.capture()
+        await flushBackgroundSync(capture: capture, dataKey: dataKey)
+    }
+    #endif
+
     private func flushBackgroundSync(capture: CredentialScopeRegistry.Capture, dataKey capturedDataKey: Data?) async {
         guard isSignedIn, isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { return }
         // Preserve the queued request when an older snapshot already owns the upload slot.

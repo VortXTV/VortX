@@ -42,6 +42,7 @@ on:
       - "scripts/test-apple-player-body-churn.mjs"
       - "scripts/test-player-tick-state.sh"
       - "scripts/test-playback-progress-hold.sh"
+      - "scripts/test-mac-quit-upload.sh"
       - "scripts/test-main-thread-hang-watchdog.sh"
       - "scripts/test-featured-hero-playback-quiet.sh"
       - "scripts/test-mac-shell-quiet.sh"
@@ -171,6 +172,7 @@ on:
       - "scripts/test-apple-player-body-churn.mjs"
       - "scripts/test-player-tick-state.sh"
       - "scripts/test-playback-progress-hold.sh"
+      - "scripts/test-mac-quit-upload.sh"
       - "scripts/test-main-thread-hang-watchdog.sh"
       - "scripts/test-featured-hero-playback-quiet.sh"
       - "scripts/test-mac-shell-quiet.sh"
@@ -504,6 +506,8 @@ jobs:
       - run: bash scripts/test-player-tick-state.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-playback-progress-hold.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-mac-quit-upload.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-main-thread-hang-watchdog.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

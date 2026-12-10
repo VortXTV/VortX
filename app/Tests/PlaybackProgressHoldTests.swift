@@ -24,6 +24,7 @@ struct PlaybackProgressHoldTests {
         failureBackoffIsNeverShortened()
         staleHoldExpires()
         captureResetKeepsHolds()
+        aPlayingPlayerIsVisibleToTheQuitUpload()
         print("PASS playback holds progress-only uploads; pause/close flushes them; real edits never wait")
     }
 
@@ -255,5 +256,20 @@ struct PlaybackProgressHoldTests {
         reset.request(progressOnly: true, at: at(40))
         precondition(reset.waitsForPlayback(at: at(40)), "the device is still playing")
         precondition(reset.releasePlayback(owner: player, at: at(50)))
+    }
+
+    static func aPlayingPlayerIsVisibleToTheQuitUpload() {
+        let player = UUID()
+        var queue = Queue()
+        precondition(!queue.holdsPlayback)
+        // Playing with nothing reported yet: the queue has no pending work, but the player holds progress.
+        queue.holdForPlayback(owner: player, at: t0)
+        precondition(queue.holdsPlayback && !queue.hasPendingPush)
+        precondition(queue.resetKeepingPlaybackHolds().holdsPlayback, "an account change does not stop the player")
+        // A hold past its expiry no longer delays uploads, but the player is still up.
+        queue.request(progressOnly: true, at: at(20))
+        precondition(queue.holdsPlayback && !queue.waitsForPlayback(at: at(Queue.maxPlaybackHold)))
+        _ = queue.releasePlayback(owner: player, settle: Queue.playbackPauseSettle, at: at(30))
+        precondition(!queue.holdsPlayback, "a paused player's progress is pending work, not a hold")
     }
 }

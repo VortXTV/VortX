@@ -74,6 +74,9 @@ enum NativeForegroundSyncPolicy {
         private var playbackFlushDue: Date?
 
         var hasUrgentPush: Bool { urgentGeneration != nil }
+        /// A player is playing. It may hold progress this queue has not seen yet (the native session
+        /// writes position ticks at most every 30 s), which the Mac quit upload must not leave behind.
+        var holdsPlayback: Bool { !playbackHolds.isEmpty }
 
         mutating func holdForPlayback(owner: UUID, at now: Date = Date()) {
             if playbackHolds.isEmpty { playbackHoldSince = now }
