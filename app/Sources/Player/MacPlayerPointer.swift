@@ -42,7 +42,7 @@ enum MacPlayerPointer {
             appIsActive: NSApp.isActive,
             isTrackingMenuOrDrag: RunLoop.current.currentMode == .eventTracking,
             pointerIsOverAppWindow: window != nil,
-            pointerWindowIsKeyAndMain: window.map { $0.isKeyWindow && $0.isMainWindow } ?? false,
+            pointerWindowIsKeyAndMain: window?.isKeyWindow == true && window?.isMainWindow == true,
             pointerWindowHasSheet: window?.attachedSheet != nil)
     }
 }
