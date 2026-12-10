@@ -11,6 +11,16 @@ const rootDirectory = "webapp";
 const buildCommand = "corepack install && corepack npm ci && corepack npm run build";
 const buildOutput = "dist";
 const skipInstall = "SKIP_DEPENDENCY_INSTALL=1";
+// The tools that build (vite) and deploy the Pages site, pinned exactly.
+const toolchainPins = { vite: "8.3.8" };
+// Published advisories no locked copy may fall inside. Each range is [introduced, first fixed).
+const advisories = [
+  {
+    name: "vite",
+    id: "GHSA-p4f5-76q4-ffq7",
+    ranges: [["4.0.0", "6.4.6"], ["7.0.0", "7.3.8"], ["8.0.0", "8.1.7"], ["8.2.0", "8.2.5"], ["8.3.0", "8.3.7"]],
+  },
+];
 
 const packageJson = JSON.parse(read("package.json"));
 const lock = JSON.parse(read("package-lock.json"));
@@ -32,6 +42,31 @@ assert.equal(lock.packages[""].engines.node, `>=${nodeVersion}`);
 assert.equal(lock.packages[""].engines.npm, npmVersion);
 assert.equal(read(".node-version").trim(), nodeVersion);
 assert.equal(read(".npmrc").trim(), "engine-strict=true");
+
+for (const [name, version] of Object.entries(toolchainPins)) {
+  assert.equal(packageJson.devDependencies[name], version, `package.json must pin ${name} exactly to ${version}`);
+  assert.equal(lock.packages[""].devDependencies[name], version, `lock root must pin ${name} exactly to ${version}`);
+  assert.equal(lock.packages[`node_modules/${name}`]?.version, version, `lock must resolve ${name} ${version}`);
+}
+
+const versionParts = (version) => {
+  const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?$/.exec(version ?? "");
+  assert.ok(match, `locked version ${version} is not comparable`);
+  return { core: match.slice(1, 4).map(Number), prerelease: Boolean(match[4]) };
+};
+const compareVersions = (left, right) => {
+  const a = versionParts(left), b = versionParts(right);
+  for (let index = 0; index < 3; index++) if (a.core[index] !== b.core[index]) return Math.sign(a.core[index] - b.core[index]);
+  return Number(b.prerelease) - Number(a.prerelease);
+};
+for (const { name, id, ranges } of advisories) {
+  const copies = Object.entries(lock.packages).filter(([path]) => path.endsWith(`node_modules/${name}`));
+  assert.ok(copies.length > 0, `${id}: no locked ${name} found, so the advisory check would prove nothing`);
+  for (const [path, entry] of copies) {
+    const affected = ranges.find(([introduced, fixed]) => compareVersions(entry.version, introduced) >= 0 && compareVersions(entry.version, fixed) < 0);
+    assert.ok(!affected, `${path} ${entry.version} is inside ${id} (fixed in ${affected?.[1]})`);
+  }
+}
 assert.equal(
   packageJson.scripts.test,
   "node scripts/cloudflare-pages-contract.test.mjs && node --test src/lib/*.test.mjs src/views/login.auth-adoption.test.mjs",
