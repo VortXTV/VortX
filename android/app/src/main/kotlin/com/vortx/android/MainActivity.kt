@@ -61,7 +61,7 @@ class MainActivity : ComponentActivity() {
         deepLinks.restore(savedInstanceState)
         deepLinks.route(intent)
 
-        // Edge-to-edge is enforced app-wide (ANDROID-PLAN.md S01 scope; DESIGN-SYSTEM.md chrome
+        // Edge-to-edge is enforced app-wide (DESIGN-SYSTEM.md chrome
         // recedes behind content). VortXTheme forces the dark scheme regardless of the system
         // setting (ui/theme/Theme.kt), so both system bars get light icons unconditionally instead of
         // the OS's light/dark auto-resolution, which would otherwise mismatch a light system theme.
@@ -72,7 +72,7 @@ class MainActivity : ComponentActivity() {
         )
 
         // Reduced motion (Settings.Global.ANIMATOR_DURATION_SCALE == 0, the same system signal the
-        // Android-native translation table in ANDROID-PLAN.md §0 calls out, now the one shared
+        // Android translation table in CONTRIBUTING.md calls out, now the one shared
         // ui/theme/Motion.kt utility every reduced-motion check in the app reads): skip the custom
         // fade-out and let the splash view disappear immediately instead of animating it off.
         if (!isAnimatorScaleZero()) {

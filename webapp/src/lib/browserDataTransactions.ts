@@ -1,6 +1,6 @@
 /**
  * UNWIRED candidate. Explicit factory only; no raw storage, account, network or import effects.
- * Contract: repair-20261018-web-storage-production-contract-addendum.md (7634fdf3...).
+ * Contract: the state machine and DATA_LIMITS below, pinned by browserDataTransactions.test.mjs.
  * Native and deterministic ports execute this SAME callback-transaction state machine.
  */
 export const DATA_DB_NAME = "vortx.web.data.transactions.v1";

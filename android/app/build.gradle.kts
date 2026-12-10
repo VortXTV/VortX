@@ -173,7 +173,7 @@ android {
         }
     }
 
-    // Product flavors split by DISTRIBUTION + LICENSING boundary, per the Android plan §1.3 / §3.
+    // Product flavors split by DISTRIBUTION + LICENSING boundary (CONTRIBUTING.md, "One package per flavor").
     //   - `full`  = the sideloaded VortX release. Carries libmpv (the GPLv3 mpv/ffmpeg native .so via
     //               dev.jdtech.mpv:libmpv, scoped to `fullImplementation` in dependencies {}), so
     //               libmpv is the PRIMARY player with Media3/ExoPlayer as the DV/Atmos fallback. This

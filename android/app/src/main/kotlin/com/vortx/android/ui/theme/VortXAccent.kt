@@ -28,9 +28,9 @@ object VortXAccents {
     val rose = VortXAccent("rose", "Rose", Color(0xFFED739E), Color(0xFFFF8FB5))
     val mono = VortXAccent("mono", "Mono", Color(0xFFD1CCC2), Color(0xFFEBE8E1))
 
-    /// Sentinel id for the platform-sourced "Material You" accent (ANDROID-PLAN.md §0: "offered as
-    /// one optional accent theme... alongside the eight VortX accents; ... accent only, never
-    /// restyles layout or surfaces"). Its [VortXAccent.base]/[bright] are placeholders — real call
+    /// Sentinel id for the platform-sourced "Material You" accent (CONTRIBUTING.md, "Material You is
+    /// an accent only": one optional accent alongside the curated VortX accents, never restyling
+    /// layout or surfaces). Its [VortXAccent.base]/[bright] are placeholders; real call
     /// sites resolve the live color via [materialYouAccent], never this static entry, because dynamic
     /// color is only available from a [android.content.Context] at composition time.
     const val MATERIAL_YOU_ID = "material_you"
@@ -48,7 +48,7 @@ object VortXAccents {
 /// Resolves the live Material You accent from the platform's dynamic color palette (Android 12+ /
 /// API 31, [Build.VERSION_CODES.S]). Below API 31, or if dynamic color is otherwise unavailable,
 /// falls back to the VortX gold default so callers never need their own API-level branch. Per
-/// ANDROID-PLAN.md §0, Material You supplies ONLY this accent pair — never surfaces, never layout —
+/// CONTRIBUTING.md, Material You supplies ONLY this accent pair, never surfaces or layout,
 /// so [VortXColors] always derives its warm-neutral surfaces from the accent hue via [vortxColors],
 /// identically whether the accent came from Material You or a curated swatch.
 @Composable

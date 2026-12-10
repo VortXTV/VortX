@@ -47,7 +47,7 @@ import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 
-/// Debug-only design-system gallery (ANDROID-PLAN.md S02 scope): every [com.vortx.android.ui.components]
+/// Debug-only design-system gallery: every [com.vortx.android.ui.components]
 /// component in every state, plus token swatches and the type scale, for visual review against
 /// `docs/screenshots/*.png`. Reachable from Settings → "Design gallery" (debug builds only, gated by
 /// `BuildConfig.DEBUG` at the call site in OtherScreens.kt) rather than a separate launcher activity —

@@ -24,7 +24,7 @@ import java.util.concurrent.Executors
 /// reference `app/Sources/Player/MPVMetalViewController.swift` (`setupMpv`). This is the Android mirror
 /// of that 60-line `mpv_set_option` block: a change to the shared player behavior should land here AND
 /// in the Swift file so the two engines stay in lockstep (the whole point of "ONE mpv player layer
-/// everywhere", per the Android plan §1.3).
+/// everywhere").
 ///
 /// HOW IT IS APPLIED: [baseOptions] is a list of (name, value) pairs applied via
 /// `MPVLib.setOptionString(name, value)` BEFORE `MPVLib.init()` (mpv options are set pre-init, exactly
@@ -65,7 +65,7 @@ object MpvConfig {
 
     /// Hardware decode. APPLE: `videotoolbox`. ANDROID EQUIVALENT: `mediacodec`, which decodes on the
     /// device's hardware codecs and, rendered direct to the Surface, passes HDR/Dolby Vision through to
-    /// the display (the Android plan's DV-via-mediacodec path). `mediacodec-copy` would round-trip
+    /// the display (the Dolby Vision via mediacodec path). `mediacodec-copy` would round-trip
     /// frames through CPU memory and lose the passthrough, so use plain `mediacodec`.
     const val HWDEC = "mediacodec"
 

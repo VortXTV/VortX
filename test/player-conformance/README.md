@@ -1,15 +1,14 @@
 # Player-rework acceptance harness
 
 A runnable gate that verifies the local HLS server (`VortXRemuxHLSServer`) against
-the REQ-260722-09 + REQ-260722-04 contract (7 points). It is written against the
+the player-rework HLS contract (7 points). It is written against the
 **contract**, independently of the implementation: it is RED against current beta
 and turns GREEN when the rework is correct. It exercises **real runtime behaviour**
-- it reads the server's own request log (`Caches/diagnostics.log`, the channel the
-overnight run used) and, while a plain-remux MKV is playing, fetches playlists and
+- it reads the server's own request log (`Caches/diagnostics.log`) and, while a plain-remux MKV is playing, fetches playlists and
 segment bytes over the simulator's shared loopback. It never asserts on source text.
 The plain and Dolby Vision lanes share the startup gate and the playlist builder
 (`DVPlaybackPolicy.mediaPlaylistLines` + `VortXRemuxHLSServer.buildMediaBody`), so
-every point is observable with a plain MKV - which is all this machine has.
+every point is observable with a plain MKV.
 
 ## PRODUCT SYMBOL DEPENDENCIES (read this before changing either side)
 
@@ -66,7 +65,7 @@ The published media window is **consumption-anchored**: `VortXRemuxHLSServer` pu
 behind the client's demonstrated fetch frontier, `EXT-X-MEDIA-SEQUENCE` **slides**, and
 entries the server can no longer serve are removed from the playlist. The RemoteConfig
 flag `dvWindowConsumptionAnchor` (default ON, `VortXRemuxHLSServer.swift:58-64`) restores
-the build-190 windowing when OFF. A `404` for an id the playlist has already dropped is
+the older fixed windowing when OFF. A `404` for an id the playlist has already dropped is
 therefore correct behaviour, and point 4 scores only a `404` for an id that is **still**
 advertised.
 
@@ -85,7 +84,7 @@ cd test/player-conformance
 
 `live-auto` is the whole thing end to end: it generates a fixture MKV with `ffmpeg`,
 serves it range-capably from the Mac's LAN address, starts playback headlessly through
-the DEBUG playback hook (`DEBUG-PLAYBACK-HOOK.md`), waits for the real
+the DEBUG playback hook (`VORTX_DEBUG_PLAY_URL`, see below), waits for the real
 `readyToPlay -> play()` line, snapshots the exact product-only trace, advances the HLS
 read head with an explicitly labeled test reader, runs the battery, and tears the
 session down. Add
@@ -117,43 +116,36 @@ path if you need to regenerate a trace from a fresh binary. The gate exits `0` o
 when **every** point is GREEN/EXEMPT; against beta it exits non-zero. Subcommands
 also run directly: `/tmp/dd-harness/bin/player-conformance {selftest|trace <log>|live --container <dir>|spool <dir>}`.
 
-## What each point needs, and current status
-
-**The "Beta now" column below is a HISTORICAL SNAPSHOT taken against the pre-consumption-anchor
-server, and row 1 is the clearest possible illustration of why a stale harness is worse than
-no harness.** It records the server serving its first `/media.m3u8` at `segs=2` and scores that
-**RED** - against a 6-segment floor the product had already retired. Two segments is now the
-*correct, shipped* startup cohort (`VortXHLSStartupReadiness`, 2 segments / 4 000 ms), so that
-RED was the harness being wrong about the product, not the product being wrong. The constants
-have been corrected and `Contract.driftAgainstProduct()` now guards them; re-run the gate to
-replace this column with live results.
+## What each point needs
 
 `live-auto` additionally requires the product-side DEBUG headless playback hook
 (`app/SourcesTV/DebugPlaybackHook.swift`, `VORTX_DEBUG_PLAY_URL`). On a line that does not
 carry it, preflight exits `3` and says so directly instead of sending you off to rebuild.
 `selftest`, `mutants`, `trace` and the manual `live` channel do not need it.
 
-| # | Point | Channel | Historical snapshot (stale, see above) |
-|---|-------|---------|----------|
-| 1 | Startup cohort (now ≥2 segs AND ≥4000 ms, integer-ms from EXTINF text) | trace + live | **RED, and the RED was the harness's fault** - first `/media.m3u8` served at `segs=2`, which the shipped floor accepts |
-| 2 | Every published segment starts on an IDR frame | live (init + fMP4 parse) | **RED** - the sampled first video access units fail the combined MP4-sync and AVC/HEVC-IDR test |
-| 3 | First video seg id == 0 AND first alt-audio seg id == 0 | trace + live | **RED** - video half is 0; no alternate-audio rendition exists (audio muxed) |
-| 4 | No advertised-segment 404 through the RFC 8216 §6.2.2 window | trace diagnostics + live complete-response probes | **RED, proven** - playlist advertised 116 while ~34 are resident; 16 advertised ids probed, all returned complete `HTTP 404` responses |
-| 5 | Spool bounded (Caches, session-global) + reclaimed to zero after session | live (filesystem) | **INDETERMINATE** - no on-disk spool exists yet; needs the rework's spool dir |
-| 6 | Startup latency: mount → readyToPlay ≤ 30000 ms | trace | **GREEN** - 1177 ms in the overnight run |
-| 7 | Fail-soft counted: exactly one `hls_startup_cohort_timeout` + 404 on timeout, none otherwise | trace (both paths, via `live-auto --starve`) | **PENDING / INDETERMINATE** - event absent in beta; success-path invariant holds, and `--starve` now drives the timeout path unattended |
+| # | Point | Channel |
+|---|-------|---------|
+| 1 | Startup cohort (≥2 segs AND ≥4000 ms, integer-ms from EXTINF text) | trace + live |
+| 2 | Every published segment starts on an IDR frame | live (init + fMP4 parse) |
+| 3 | First video seg id == 0 AND first alt-audio seg id == 0 | trace + live |
+| 4 | No advertised-segment 404 through the RFC 8216 §6.2.2 window | trace diagnostics + live complete-response probes |
+| 5 | Spool bounded (Caches, session-global) + reclaimed to zero after session | live (filesystem) |
+| 6 | Startup latency: mount → readyToPlay ≤ 30000 ms | trace |
+| 7 | Fail-soft counted: exactly one `hls_startup_cohort_timeout` + 404 on timeout, none otherwise | trace (both paths, via `live-auto --starve`) |
+
+Run the gate to get current results; nothing in this file records a verdict.
 
 ## What still needs a human, and what no longer does
 
 - **A fresh live plain-remux session no longer needs a human.** The Debug build
-  carries a headless playback hook (`DEBUG-PLAYBACK-HOOK.md`), so `live-auto` mints
+  carries a headless playback hook (`VORTX_DEBUG_PLAY_URL`), so `live-auto` mints
   a real session under `xcrun simctl` alone. Point 2 and the point-4 active probe
   are therefore fully automatable now: `live-auto` generates its own fixture,
   serves it, plays it, and decides both from the live server.
 - **Point 5 is still only half measurable, and not because of the simulator.**
   There is no on-disk spool in the current tree - the store is the in-memory
   `VortXRemuxBuffer` - so there is no directory to size. Point 5 becomes measurable
-  when the REQ-260722-09 rework lands its spool directory; pass that path as
+  when the rework lands its spool directory; pass that path as
   `--spool <dir>` and `live-auto` measures it both mid-session and again after
   teardown for the reclaimed-to-zero half. Until then the point reports
   INDETERMINATE and the runner says so; it is never faked or inferred.
@@ -210,7 +202,7 @@ return .continueOpen
 Neither `.open` nor `.cut` is reachable without `incomingIsIDR && incomingHasKeyFlag`.
 There is no byte cut and no time cut on an arbitrary frame; an open segment that runs past
 the frozen target **fails the remux soft** instead of cutting mid-GOP. The mid-GOP hazard
-recorded as MIS-260722-07 is therefore closed *structurally*, not statistically, and no
+is therefore closed *structurally*, not statistically, and no
 fixture GOP can reproduce it. `Contract.driftAgainstProduct()` asserts exactly that
 property on the shipped function, so if a hard cut ever comes back the selftest says so by
 name instead of the gate quietly depending on a fixture parameter.
@@ -230,12 +222,10 @@ cohort in exactly two segments of 6 s.
 
 Unpaced, a LAN server hands the simulator the whole 92 MiB in well under a second, so the
 remux closes **every** segment of the file before AVPlayer issues its first
-`/media.m3u8` request. The session degenerates into an instant ENDLIST VOD: measured, the
-server answered that first request with `segs=30 ended=true` and point 1 scored **GREEN**
-while the beta's real premature-open defect sat untouched. That defect is
-`VortXRemuxHLSServer.swift:433`, `minStartupSegments = 2` against the contract's 6, and it
-is only observable when the producer and the player actually race, which is the real
-debrid/direct condition. Paced, the first playlist response is the real one, `segs=2`.
+`/media.m3u8` request. The session degenerates into an instant ENDLIST VOD: the server
+answers that first request with every segment and `ended=true`, so point 1 passes without
+ever testing the startup cohort. The cohort gate is only observable when the producer and
+the player actually race, which is the real debrid/direct condition. Paced, the first playlist response is the real one, `segs=2`.
 
 Pacing is safe because `serveMedia` HOLDS the request until the gate opens
 (`VortXRemuxHLSServer.swift:451`) rather than 404ing it. The rate is derived from the
@@ -497,10 +487,10 @@ did not exist. They now mirror the shipped vocabulary listed under **PRODUCT SYM
 DEPENDENCIES** above. Point 4 is deliberately INDETERMINATE on the normal fixture: the trace
 channel never lets resident-window arithmetic alone decide availability.
 
-The real overnight beta trace makes points 1, 3, 4 RED; feeding the same harness a
+A captured trace from an older beta makes points 1, 3, 4 RED; feeding the same harness a
 trace with a filled cohort, a `seg0`/`aseg0` first request, a bounded advertised
-window, and a single `hls_startup_cohort_timeout`+404 turns them GREEN. (The real
-overnight log is deliberately NOT committed - it carries runtime ids; keep it out
+window, and a single `hls_startup_cohort_timeout`+404 turns them GREEN. (Captured
+device logs are deliberately NOT committed - they carry runtime ids; keep them out
 of the repo.)
 
 ## Files
@@ -515,4 +505,3 @@ of the repo.)
 - `main.swift` - CLI + oracle self-test, including real init/media fixtures, track-order permutations, fail-closed corruptions, and playlist boundary cases.
 - `run-conformance.sh` - builds the harness at `/tmp/dd-harness` and drives the modes, including the unattended `live-auto`.
 - `range-server.py` - range-capable (206), rate-paced, non-loopback single-file server for the `live-auto` fixture.
-- `DEBUG-PLAYBACK-HOOK.md` - the app-side contract for the headless playback trigger `live-auto` drives.

@@ -602,7 +602,7 @@ preflight() {
     infra "the DEBUG headless playback hook is NOT PRESENT IN THIS TREE.
         Nothing under $REPO/app references VORTX_DEBUG_PLAY_URL, so no Debug build of
         this checkout can carry it and 'app-build' will NOT help. live-auto drives
-        playback exclusively through that hook (see DEBUG-PLAYBACK-HOOK.md), so the
+        playback exclusively through that hook (VORTX_DEBUG_PLAY_URL), so the
         unattended channel cannot stand up a session on this line at all.
         Options: land the hook on this line, or drive playback by hand and use
         './run-conformance.sh live' instead, which needs no hook.
