@@ -83,6 +83,8 @@ function httpSourcePlayer(played) {
     nativePlaybackActive: desktop.nativePlaybackActive,
     releaseNative,
     rankedFiltered: () => [],
+    releases: () => undefined,
+    rememberSourceOutcome: () => undefined,
     playbackFallbacks: () => [],
     play: (...args) => { played.push(args); return Promise.resolve(); },
     currentPlayToken: () => 0,

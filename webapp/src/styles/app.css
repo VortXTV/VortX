@@ -2009,6 +2009,15 @@ video::cue {
 .qtag-audio {
   opacity: 0.78;
 }
+/* Remembered usenet links (usenetReleaseMemory.ts): one this browser could not load, and one that played. */
+.qtag-dead {
+  color: var(--text);
+  border-color: var(--danger);
+  background: transparent;
+}
+.qtag-played {
+  color: var(--muted);
+}
 
 /* Home rail hide control (board.ts): a subtle x on each rail header, revealed on hover; plus the
    "Show N hidden rows" restore button at the top of the board. Competitor-parity home customization. */

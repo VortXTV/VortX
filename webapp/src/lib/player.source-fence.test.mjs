@@ -245,3 +245,27 @@ test("late add-on subtitles preserve the active source's manual CC choice and ne
   assert.equal(old.video.textTracks.length, 0);
   player.close();
 });
+
+test("each source reports whether it failed before playing or started, and only while it is current", async () => {
+  const outcomes = [];
+  await player.play("https://media.test/missing.mp4", "Outcomes", {
+    fallbacks: ["https://media.test/missing.mp4", "https://media.test/works.mp4", "https://media.test/spare.mp4"],
+    onSourceOutcome: (url, outcome) => outcomes.push([url, outcome]),
+  });
+  const missing = state.controls.at(-1).video;
+  missing.error = { code: 2 };
+  missing.dispatchEvent(new Event("error"));
+  const works = state.controls.at(-1).video;
+  assert.notEqual(works, missing, "the failure advanced to the next source");
+  missing.dispatchEvent(new Event("playing"));
+  missing.dispatchEvent(new Event("error"));
+  works.dispatchEvent(new Event("playing"));
+  works.dispatchEvent(new Event("playing"));
+  works.error = { code: 3 };
+  works.dispatchEvent(new Event("error"));
+  assert.deepEqual(outcomes, [
+    ["https://media.test/missing.mp4", { kind: "failed", code: 2 }],
+    ["https://media.test/works.mp4", { kind: "played" }],
+  ]);
+  player.close();
+});

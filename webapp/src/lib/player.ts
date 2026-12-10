@@ -18,6 +18,10 @@ interface CWItem {
   resumeId?: string;
 }
 
+/** How one source in the chain turned out: it started playing, or the element failed before it ever did
+ *  (`code` is the MediaError code). Reported once per source, and only while that source is current. */
+export type SourceOutcome = { kind: "played" } | { kind: "failed"; code: number };
+
 /** Everything the player needs beyond the media url, so the Detail surface can drive full-app playback:
  *  Continue Watching, subtitles, an ordered source-fallback chain (auto-advance on a decode/silent-audio
  *  failure), the intro/outro skip segments, and a next-episode hook. All optional so `play(url, title)`
@@ -33,6 +37,8 @@ export interface PlayOptions {
   /** Play the next episode; when present the player shows a "Next Episode" affordance (and auto-advances
    *  near the end for a series). Undefined for movies / the last episode. */
   onNextEpisode?: () => void;
+  /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
+  onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
 }
 
 // The web player sink. The detail page resolves a direct/debrid HTTP(S) url and hands it here. Unlike
@@ -223,8 +229,22 @@ async function mountAndLoad(
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
   // chain is exhausted. The hls.js path has its own fatal-error handler.
+  // One outcome per source: a start, or a failure before it ever played (a later error is not about whether
+  // the link could be loaded at all).
+  let outcomeReported = false;
+  const reportOutcome = (outcome: SourceOutcome) => {
+    if (outcomeReported || !isCurrentSource()) return;
+    outcomeReported = true;
+    try {
+      opts.onSourceOutcome?.(url, outcome);
+    } catch {
+      // An observer must never break playback.
+    }
+  };
+  vid.addEventListener("playing", () => reportOutcome({ kind: "played" }), { once: true });
   vid.addEventListener("error", () => {
     if (myGen !== sourceGen) return; // a newer source already replaced this one; ignore the stale error
+    reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");
   });

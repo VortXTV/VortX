@@ -119,3 +119,31 @@ test("closing an episode prevents late sources from appearing on the series over
   assert.doesNotMatch(host.innerHTML, /data-action="play-best"|data-action="refresh-sources"/);
   closeDetail();
 });
+test("a usenet link that failed before playing is remembered, labelled, listed last and skipped by Watch", async () => {
+  const saved = new Map();
+  globalThis.localStorage = { getItem: key => saved.has(key) ? saved.get(key) : null,
+    setItem: (key, value) => saved.set(key, String(value)), removeItem: key => saved.delete(key) };
+  try {
+    const missing = "https://media.invalid/nzb/missing?apikey=KEY", works = "https://media.invalid/nzb/works?apikey=KEY";
+    const f = fixture(movie, async () => [{ transportUrl: "nzb", addonName: "nzb", streams: [
+      { url: missing, name: "Usenet 2160p", title: "Missing 2160p WEB-DL" },
+      { url: works, name: "Usenet 1080p", title: "Works 1080p WEB-DL" }] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "ttU"); await flush();
+    await action("play-best");
+    assert.equal(f.played[0].url, missing);
+    f.played[0].options.onSourceOutcome(missing, { kind: "failed", code: 2 });
+    f.played[0].options.onSourceOutcome(works, { kind: "played" });
+    await action("toggle-sources");
+    const rows = host.innerHTML.slice(host.innerHTML.indexOf('class="streams"'));
+    assert.ok(rows.indexOf("Usenet 1080p") >= 0 && rows.indexOf("Usenet 1080p") < rows.indexOf("Usenet 2160p"), "the dead link is listed last");
+    assert.match(rows, /qtag-dead">Unavailable</); assert.match(rows, /qtag-played">Played fine</);
+    assert.doesNotMatch([...saved.values()].join(""), /media\.invalid|KEY/);
+    await action("play-best");
+    assert.equal(f.played[1].url, works);
+    assert.equal(f.played[1].options.fallbacks.at(-1), missing);
+    closeDetail();
+  } finally {
+    delete globalThis.localStorage;
+  }
+});

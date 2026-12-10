@@ -30,6 +30,8 @@ import { applySettings } from "./lib/settings";
 import { ensureValidSession, startAccountSync, subscribe } from "./lib/account";
 import { sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
 import { initTvPlatform } from "./lib/tvnav";
+import { activeScope } from "./lib/profiles";
+import { setReleaseScope } from "./lib/usenetReleaseMemory";
 
 // VortX web client entry point. Flow: load installed add-ons (Cinemeta + user stream add-ons) ->
 // hash-routed surfaces (Home board, Discover grid, Search, Detail, Add-ons). Detail resolves streams
@@ -377,6 +379,7 @@ function normalizeApproveEntry(): void {
 
 async function start(): Promise<void> {
   startSessionAuthority();
+  setReleaseScope(activeScope); // remembered usenet links are kept per profile
   const app = el("app");
   if (!app) return;
   normalizeApproveEntry(); // rescue the legacy /approve?c=..&k=.. path form into the hash route (#153)

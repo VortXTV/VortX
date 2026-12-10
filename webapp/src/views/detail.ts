@@ -6,6 +6,7 @@ import {
   best,
   hasOnlyUnplayable,
   isTorrent,
+  isWebReady,
   pickPreferred,
   playbackFallbacks,
   rankedGroups,
@@ -20,7 +21,8 @@ import { paginateSourceRows, sourceRows } from "../lib/sourcePaging";
 import { defaultSeason, episodesForSeason, isSeries, seasonsOf, sortedVideos } from "../lib/series";
 import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
-import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen } from "../lib/player";
+import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
+import { deadFromMediaError, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
 import { isDesktop, nativePlaybackOwned } from "../lib/desktop";
 import { playNative, releaseNative } from "../lib/nativePlayer";
 import { cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
@@ -164,7 +166,19 @@ function filteredGroups(): StreamGroup[] {
 /** The filtered groups, ranked - honoring the "Use add-on ranking order" setting. Every stream list,
  *  the auto-pick, and the quality picker route through this so settings apply everywhere consistently. */
 function rankedFiltered(): RankedGroup[] {
-  return rankedGroups(filteredGroups(), getSettings().useAddonOrder);
+  return rankedGroups(filteredGroups(), getSettings().useAddonOrder, releases());
+}
+
+/** What this browser remembers about the active profile's usenet links (dead ones rank last). */
+function releases(): ReleaseSnapshot {
+  return webReleaseMemory.snapshot();
+}
+
+/** Remember how a usenet link turned out: played, or could not be loaded at all. Other links are ignored. */
+function rememberSourceOutcome(stream: Stream | undefined, outcome: SourceOutcome): void {
+  if (!stream) return;
+  if (outcome.kind === "played") webReleaseMemory.recordPlayed(stream);
+  else if (deadFromMediaError(outcome.code, isWebReady(stream))) webReleaseMemory.recordDead(stream);
 }
 
 /** Fetch streams for a movie or episode id; only the newest request may repaint the surface. */
@@ -419,7 +433,7 @@ function episodeMetaRow(episode: Video, meta: MetaItem): string {
 function heroActions(groups: RankedGroup[], extraActions: string): string {
   if (!state) return "";
   const streamCount = groups.reduce((n, g) => n + g.streams.length, 0);
-  const top = best(groups);
+  const top = best(groups, releases());
 
   if (!top && !state.streamsLoading) {
     return `<div class="hero-actions">
@@ -451,7 +465,7 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
-  const top = best(groups);
+  const top = best(groups, releases());
   if (!top && !state.streamsLoading) {
     const onlyTorrents = hasOnlyUnplayable(filteredGroups());
     const explain = onlyTorrents
@@ -478,7 +492,7 @@ function streamPanel(groups: RankedGroup[]): string {
 function qualityPicker(groups: RankedGroup[]): string {
   if (!state?.pickerOpen) return "";
   if (state.pickerTier) {
-    const variants = variantOptions(groups, state.pickerTier);
+    const variants = variantOptions(groups, state.pickerTier, releases());
     const back = `<button class="chip" data-action="picker-back">${icon("back")}<span>${escapeHtml(state.pickerTier)}</span></button>`;
     const opts = variants
       .map(
@@ -527,6 +541,8 @@ function sourceList(groups: RankedGroup[], total: number): string {
 /** Classify a quality tag for chip coloring (resolution / source / HDR / audio / cached). */
 function qtagKind(tag: string): string {
   if (tag === "Cached") return "cached";
+  if (tag === "Unavailable") return "dead";
+  if (tag === "Played fine") return "played";
   if (tag === "DV" || tag === "HDR") return "hdr";
   if (tag === "Remux" || tag === "BluRay" || tag === "WEB") return "src";
   if (tag === "Atmos" || tag === "DTS-HD" || tag === "DTS") return "audio";
@@ -536,7 +552,7 @@ function qtagKind(tag: string): string {
 function streamRow(group: RankedGroup, stream: Stream, index: number): string {
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
-  const tags = sourceTagList(stream)
+  const tags = sourceTagList(stream, releases())
     .map((tag) => `<span class="qtag qtag-${qtagKind(tag)}">${escapeHtml(tag)}</span>`)
     .join("");
   const label = stream.name || stream.title;
@@ -833,10 +849,15 @@ async function playStream(stream: Stream): Promise<void> {
 
   // Fallback chain: the chosen url first, then the decodable-audio-preferred pool (deduped). So an
   // undecodable-audio pick still starts where the user asked but can auto-advance to a source with sound.
-  const pool = playbackFallbacks(rankedFiltered())
+  const ranked = rankedFiltered();
+  const pool = playbackFallbacks(ranked, releases())
     .map((s) => s.url)
     .filter((u): u is string => !!u && /^https?:\/\//i.test(u));
   const fallbacks = [stream.url, ...pool.filter((u) => u !== stream.url)];
+  // The chain is urls; keep each one's stream so a failure or a start can be remembered against it.
+  const byUrl = new Map<string, Stream>();
+  for (const s of ranked.flatMap((g) => g.streams)) if (s.url && !byUrl.has(s.url)) byUrl.set(s.url, s);
+  byUrl.set(stream.url, stream);
   const next = episode ? nextEpisode(episode) : null;
   const meta = state?.meta;
 
@@ -856,6 +877,7 @@ async function playStream(stream: Stream): Promise<void> {
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
     fallbacks,
     onNextEpisode: next ? () => void playEpisodeById(next.id) : undefined,
+    onSourceOutcome: (url, outcome) => rememberSourceOutcome(byUrl.get(url), outcome),
   });
 
   // Skip segments are a playback nicety that only matters minutes in, so they're fetched OFF the gesture path
@@ -898,14 +920,14 @@ async function playEpisodeById(videoId: string): Promise<void> {
   state.pickerTier = null;
   render();
   if (!await loadStreams(state.type, episode.id)) return;
-  const top = pickPreferred(rankedFiltered(), getSettings().preferredQuality);
+  const top = pickPreferred(rankedFiltered(), getSettings().preferredQuality, releases());
   if (top) await playStream(top);
 }
 
 async function playBest(): Promise<boolean> {
   if (!state) return true;
   // Honor the user's preferred-quality cap (Settings): the best stream at or under it, else the absolute best.
-  const top = pickPreferred(rankedFiltered(), getSettings().preferredQuality);
+  const top = pickPreferred(rankedFiltered(), getSettings().preferredQuality, releases());
   if (top) await playStream(top);
   return true;
 }
@@ -915,7 +937,7 @@ async function playVariant(node: HTMLElement): Promise<boolean> {
   const tier = node.dataset.tier;
   const index = Number(node.dataset.index);
   if (!tier || Number.isNaN(index)) return true;
-  const variants = variantOptions(rankedFiltered(), tier);
+  const variants = variantOptions(rankedFiltered(), tier, releases());
   const stream = variants[index]?.stream;
   if (stream) await playStream(stream);
   return true;
