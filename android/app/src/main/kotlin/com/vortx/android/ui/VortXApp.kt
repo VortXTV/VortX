@@ -1332,7 +1332,7 @@ fun VortXApp(
                         val pos = point.positionMs
                         // A trailer reports no progress and never auto-adds to the library (it is not the feature).
                         if (playable.isTrailer) return@PlayerScreen
-                        advanceVm?.recordLastStreamProgress(pos)
+                        advanceVm?.recordPlaybackProgress(pos)
                         // ~60s in -> the viewer is really watching this: auto-add it to the Library (D8), once
                         // per playback. This is the Android seam for Apple's block at PlayerScreen.swift:972-978
                         // and TVPlayerView.swift:810-816, which hangs the same call off the same progress tick:
