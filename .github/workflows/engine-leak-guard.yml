@@ -13,17 +13,14 @@ name: Engine Leak Guard
 #
 # WHY BOTH A PUSH TRIGGER AND A SCHEDULE
 #   push      Immediate. But a push-triggered workflow runs the workflow file as it exists
-#             ON THE PUSHED REF. Every ref that leaked in the 2026-07-25 incident was a
-#             rescue branch cut long before this file existed, so the push trigger would
-#             have stayed silent for all 56 engine-bearing refs, and for the 16 of those 56
-#             that carried snapshots which were not already public. (56 is the exposure
-#             surface, 16 is the disclosure; the two numbers are not interchangeable.)
-#             Useful, but structurally incomplete.
+#             ON THE PUSHED REF. A ref cut from a point that predates this file carries no
+#             copy of it, so the push trigger stays silent for that ref. Useful, but
+#             structurally incomplete.
 #   schedule  Load-bearing. A scheduled run uses the DEFAULT branch's copy of this file and
 #             of the scanner, and sweeps every ref the repository has, including refs that
 #             predate the guard, refs pushed with the hook uninstalled, and refs pushed by
 #             someone who neutered their own copy of the scanner. This is the layer that
-#             would actually have caught the incident.
+#             catches refs the push trigger cannot see.
 # Daily rather than hourly: leaked objects are not made less public by being noticed 23
 # hours sooner, and the sweep is an O(1) tree probe per ref, not something worth burning
 # 24x the minutes on.

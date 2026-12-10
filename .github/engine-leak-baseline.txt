@@ -1,7 +1,7 @@
-# Engine snapshot tree ids that the scheduled sweep in .github/workflows/engine-leak-guard.yml
-# treats as already known. Each line is the git tree OID of a vortx-core/ snapshot; the sweep
-# reports only snapshots that are not listed here. The pre-push hook ignores this file and
-# blocks engine material regardless.
+# Engine snapshot tree ids that the push and scheduled sweeps in
+# .github/workflows/engine-leak-guard.yml treat as already known. Each line is the git tree
+# OID of a vortx-core/ snapshot; both sweeps report only snapshots that are not listed here.
+# The pre-push hook ignores this file and blocks engine material regardless.
 #
 # This list should only shrink. A new entry needs the same review as the change that made it
 # necessary.

@@ -18,11 +18,11 @@
 # WHY THE COMMON DIRECTORY AND NOT core.hooksPath
 # core.hooksPath was the previous design, and it was a scheduled failure. It has to name
 # an absolute path, and every path available to name is a checkout that can go away:
-#   * a throwaway worktree vanishes the day its branch merges, and this repository creates
-#     worktrees by the dozen (121 today);
+#   * a throwaway worktree vanishes the day its branch merges, and worktrees are created
+#     and removed routinely;
 #   * the main checkout's .githooks/ leaves the disk the moment the main checkout is
-#     switched to any branch that predates the guard, which is routine here because the
-#     incident population is ~120 legacy rescue branches.
+#     switched to any branch that predates the guard, which is routine because older
+#     branches that predate the guard are common.
 # When the configured path dangles, git does not warn. Every push from every worktree
 # succeeds at exit 0 with no output, because the setting is shared across all of them.
 # The common directory is git's own default lookup, so there is no configured value left
