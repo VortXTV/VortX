@@ -24,12 +24,12 @@ enum MPVOutputPolicy {
     /// The `ao` list installed before `mpv_initialize`, or nil to keep the platform's existing choice
     /// (tvOS has its own route-aware avfoundation/audiounit logic; iOS keeps mpv's audiounit default).
     ///
-    /// macOS names CoreAudio first and AVFoundation as the only, explicit fallback. In the pinned mpv
-    /// the AVFoundation AO's feed block returns without enqueueing or backing off when mpv has no
-    /// samples ready, and AVFoundation re-invokes it at once while the renderer still wants data, so a
-    /// session that lands on it can keep a core busy (a field CPU report showed 96% over 93 s inside
-    /// that feed loop). It therefore must never be picked silently: the list has no trailing comma
-    /// (no autoprobe tail), and `audioOutputFallbackReceipt` reports whenever it is the open output.
+    /// macOS names CoreAudio first and AVFoundation as the only, explicit fallback. This is the order
+    /// mpv's autoprobe already used, so it does not change which output a session gets; it makes the
+    /// fallback explicit (no trailing comma, so no autoprobe tail) and `audioOutputFallbackReceipt`
+    /// reports whenever the open output is not CoreAudio. Upstream mpv's AVFoundation feed block
+    /// re-entered at once when mpv had no samples (a field CPU report showed 96% over 93 s inside it);
+    /// the carried scripts/mpv-avfoundation-feed-backoff.patch parks and re-arms it instead.
     static func audioOutputDrivers(platform: Platform) -> String? {
         platform == .macOS ? "coreaudio,avfoundation" : nil
     }
@@ -47,8 +47,7 @@ enum MPVOutputPolicy {
         guard platform == .macOS, let currentAO else { return nil }
         let name = safeToken(currentAO)
         guard !name.isEmpty, !isCoreAudioOutput(name) else { return nil }
-        let cost = name == "avfoundation" ? " (this output can keep a CPU core busy while playing)" : ""
-        return "audio output fallback: coreaudio did not open, using \(name)\(cost); "
+        return "audio output fallback: coreaudio did not open, using \(name); "
             + "see the preceding audio output error line for the CoreAudio reason"
     }
 

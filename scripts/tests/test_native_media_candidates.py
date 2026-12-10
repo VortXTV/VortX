@@ -112,7 +112,7 @@ for name in names:
             self.assertNotIn(name, names)
             names.add(name)
             self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), expected)
-        self.assertEqual(len(names), 36)
+        self.assertEqual(len(names), 37)
         self.assertEqual(names, {
             'scripts/assemble-mpvkit-dvfel.sh',
             'scripts/build-mpvkit-dvfel.sh',
@@ -126,6 +126,7 @@ for name in names:
             'scripts/mpv-original-transport-evidence.patch',
             'scripts/ffmpeg-finite-reference-reader.patch',
             'scripts/mpv-finite-reference-reader.patch',
+            'scripts/mpv-avfoundation-feed-backoff.patch',
             'scripts/mpv-coreaudio-hotplug-lifecycle.patch',
             'scripts/mpv-http-seek-interrupt.patch',
             'scripts/mpv-moltenvk-resize.patch',

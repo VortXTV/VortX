@@ -1842,10 +1842,11 @@ final class MPVMetalViewController: PlatformViewController {
         if AudioOutputMode.current == .stereo {
             checkError(mpv_set_option_string(mpv, "audio-channels", "stereo"))
         }
-        // Pin CoreAudio first with AVFoundation as the only, explicit fallback (no autoprobe tail).
-        // The AVFoundation AO busy-loops its feed block when mpv has no samples ready (a field CPU
-        // report: 96% over 93 s), so it must never be chosen silently. A CoreAudio failure is logged
-        // by the ao=error log admission and the negotiated-audio poll names the fallback in use.
+        // CoreAudio first with AVFoundation as the only, explicit fallback (no autoprobe tail). Same
+        // order as mpv's autoprobe, so this does not change which output opens; it keeps the fallback
+        // from being silent. A CoreAudio failure is logged by the ao=error log admission and the
+        // negotiated-audio poll names the fallback in use. Upstream's AVFoundation feed spin (a field
+        // CPU report: 96% over 93 s) is fixed in libmpv by scripts/mpv-avfoundation-feed-backoff.patch.
         // A power-user `ao` custom option applied below still wins.
         if let drivers = MPVOutputPolicy.audioOutputDrivers(platform: .macOS) {
             checkError(mpv_set_option_string(mpv, "ao", drivers))

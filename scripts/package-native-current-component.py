@@ -25,7 +25,7 @@ import zipfile
 CHUNK, MIB = 1024 * 1024, 1024 * 1024
 GIT = Path("/usr/bin/git")  # Do not execute a producer-controlled/PATH-selected command.
 PROFILE = "original-http-sparse-native-reference-reader-v2-dependencies-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-candidate"
-PROFILE_MANIFEST_SHA256 = "6defe6abf8d198caab4036c79dc185efbaf94c61282c1108ceb6510bc27d24f8"
+PROFILE_MANIFEST_SHA256 = "fe0b596c43ff600dbd138bdc6b20779f5476c64866a68593fb130cb4b9e924ee"
 NATIVE_UPGRADES_PROFILE = "native-upgrades-openssl410-crypto-subtitles-bluray150-freetype2150-libdovi340-v7"
 SHADERC_WRAPPER_VERSION = "2026.1.0"
 SHADERC_REMOTE_URL = "https://github.com/mpvkit/libshaderc-build/releases/download/2026.1.0/Libshaderc_combined.xcframework.zip"
@@ -100,6 +100,7 @@ scripts/ffmpeg-sent-request-evidence.patch scripts/mpv-sent-request-evidence.pat
 scripts/mpv-bounded-prefix-request.patch
 scripts/ffmpeg-original-transport-evidence.patch scripts/mpv-original-transport-evidence.patch
 scripts/ffmpeg-finite-reference-reader.patch scripts/mpv-finite-reference-reader.patch
+scripts/mpv-avfoundation-feed-backoff.patch
 scripts/mpv-coreaudio-hotplug-lifecycle.patch scripts/mpv-http-seek-interrupt.patch
 scripts/mpv-moltenvk-resize.patch scripts/mpv-original-http-cancel-lifetime.patch
 scripts/mpv-original-http-reference-recipe.patch scripts/mpv-original-local-file-witness.patch
@@ -560,7 +561,8 @@ PATCH_COPIES = [
     ("0016-sent-request-evidence.patch", "0011-sent-request-evidence.patch", "mpv-sent-request-evidence.patch"),
     ("0017-bounded-prefix-request.patch", "0012-bounded-prefix-request.patch", "mpv-bounded-prefix-request.patch"),
     ("0018-original-transport-evidence.patch", "0013-original-transport-evidence.patch", "mpv-original-transport-evidence.patch"),
-    ("0019-finite-reference-reader.patch", "0014-finite-reference-reader.patch", "mpv-finite-reference-reader.patch")]
+    ("0019-finite-reference-reader.patch", "0014-finite-reference-reader.patch", "mpv-finite-reference-reader.patch"),
+    ("0020-avfoundation-feed-backoff.patch", None, "mpv-avfoundation-feed-backoff.patch")]
 
 
 def untracked(lane, row, recipe):
@@ -4754,9 +4756,9 @@ def package(args):
                 checksum, name = line.split("  ")
                 need(name not in recipe, "Duplicate reviewed input")
                 recipe[path(name)] = checksum
-            need(set(recipe) == RECIPE_PATHS and len(recipe) == 37, "Exact 37 reviewed recipe identities")
+            need(set(recipe) == RECIPE_PATHS and len(recipe) == 38, "Exact 38 reviewed recipe identities")
             producer = declared(meta["producerFiles"], "producer")
-            need(set(producer) == {"producer/" + name for name in RECIPE_PATHS | {INPUT_MANIFEST, WORKFLOW}}, "Exact 39 producer files")
+            need(set(producer) == {"producer/" + name for name in RECIPE_PATHS | {INPUT_MANIFEST, WORKFLOW}}, "Exact 40 producer files")
             for name, row in producer.items():
                 need(row == git_blob(args.repo, args.source_commit, name.removeprefix("producer/")) and row["kind"] == "file", "Immutable producer Git blob/mode")
                 relative = name.removeprefix("producer/")
