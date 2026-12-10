@@ -24,12 +24,14 @@ nice -n 15 xcrun swiftc -j 2 -swift-version 6 -parse-as-library -strict-concurre
   -o "$out/checks"
 nice -n 15 "$out/checks" "$repo_root"
 
-# Runtime behavior of the real macOS controller body. The declaration is copied byte-for-byte; only the
-# native setter, its error string, the logger and the decoded-size reads are stubbed.
+# Runtime behavior of the real macOS controller bodies: the decoded-size fallback and the shared write
+# path the early container hint also uses. The declarations are copied byte-for-byte; only the native
+# setter, its error string, the logger and the decoded-size reads are stubbed.
 awk '/^    private func updateVideoScalingForCurrentSource\(\) \{$/ { copy = 1; found++ }
+     /^    private func applyVideoScaling\(width: Int, height: Int, containerHint: Bool\) \{$/ { copy = 1; found++ }
      copy { print }
      copy && /^    }$/ { copy = 0 }
-     END { if (found != 1) exit 1 }' app/Sources/Player/MPVMetalViewController.swift > "$out/extracted-runtime.swift"
+     END { if (found != 2) exit 1 }' app/Sources/Player/MPVMetalViewController.swift > "$out/extracted-runtime.swift"
 {
   cat <<'SWIFT'
 import Foundation
@@ -59,7 +61,9 @@ func mpv_error_string(_ status: Int32) -> UnsafePointer<CChar> {
     var appliedCustomOptionKeys: [String] = []
     var width = 0
     var height = 0
+    var decodedSizeReads = 0
     func getInt(_ name: String) -> Int {
+        decodedSizeReads += 1
         switch name {
         case "video-params/w": return width
         case "video-params/h": return height
@@ -67,7 +71,7 @@ func mpv_error_string(_ status: Int32) -> UnsafePointer<CChar> {
         }
     }
 SWIFT
-  sed 's/^    private func updateVideoScalingForCurrentSource/    func updateVideoScalingForCurrentSource/' "$out/extracted-runtime.swift"
+  sed -E 's/^    private func (updateVideoScalingForCurrentSource|applyVideoScaling)/    func \1/' "$out/extracted-runtime.swift"
   printf '}\n'
 } > "$out/ScalingRuntimeFixture.swift"
 nice -n 15 xcrun swiftc -j 2 -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \

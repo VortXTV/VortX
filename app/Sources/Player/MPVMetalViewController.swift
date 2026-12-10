@@ -1009,6 +1009,9 @@ final class MPVMetalViewController: PlatformViewController {
     private var appliedVideoUpscaling = VideoUpscaling.standard
     private var appliedVideoScalingOptions: [(key: String, value: String)] = []
     private var appliedCustomOptionKeys: [String] = []
+    /// The value of a power-user `ao` option mpv accepted at setup, which replaces the app's audio
+    /// output list. The fallback receipt needs it to tell a deliberate choice from a CoreAudio failure.
+    private var appliedCustomAudioOutput: String?
     private var configuredLiveMode = false
     /// The forward-cache cap (`demuxer-max-bytes`, option-string form) loadFile applied for the CURRENT
     /// file, so the paused-cache clamp can restore it on resume. nil until the first load.
@@ -1893,6 +1896,7 @@ final class MPVMetalViewController: PlatformViewController {
         // Power-user rendering/audio options retain their existing precedence. Trust/config/script
         // channels are app-owned: do not let a custom option load a later policy or a custom CA.
         // Malformed or reserved options are skipped; the mandatory policy below still must succeed.
+        appliedCustomAudioOutput = nil
         for (key, value) in PlaybackSettings.parsedCustomMpvOptions {
             guard MPVTLSOptions.allowsCustomOption(key, value: value) else {
                 mpvLog.error("custom mpv option reserved by TLS policy: \(key, privacy: .public)")
@@ -1903,6 +1907,7 @@ final class MPVMetalViewController: PlatformViewController {
                 mpvLog.error("custom mpv option rejected: \(key, privacy: .public)=\(value, privacy: .public) (\(String(cString: mpv_error_string(err)), privacy: .public))")
             } else {
                 mpvLog.log("custom mpv option applied: \(key, privacy: .public)=\(value, privacy: .public)")
+                if key == "ao" { appliedCustomAudioOutput = value }
             }
         }
 
@@ -3465,14 +3470,20 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     #if os(macOS)
-    /// Moves the live scaler options to what MPVOutputPolicy picks for the decoded source size: High
-    /// Quality on a UHD source gets the cheaper chroma scaler and one deband pass, and the next
-    /// smaller file (an in-place episode load) gets the preset values back. Runs on every video
-    /// reconfiguration; a settled state issues no writes. A rejected write keeps its old record.
+    /// Re-evaluates the live scaler options from the decoded source size. Runs on every video
+    /// reconfiguration, and is the only path for a file whose container reported no size.
     private func updateVideoScalingForCurrentSource() {
+        applyVideoScaling(width: getInt("video-params/w"), height: getInt("video-params/h"), containerHint: false)
+    }
+
+    /// Moves the live scaler options to what MPVOutputPolicy picks for a source size: High Quality on
+    /// a UHD source gets the cheaper chroma scaler and one deband pass, and the next smaller file (an
+    /// in-place episode load) gets the preset values back. The size is the container's hint when the
+    /// file loads, so the relief is in place before the first frame, and the decoded size on every
+    /// video reconfiguration after it. A settled state issues no writes, so the second call costs
+    /// nothing when the hint was right. A rejected write keeps its old record.
+    private func applyVideoScaling(width: Int, height: Int, containerHint: Bool) {
         guard let handle = mpv else { return }
-        let width = getInt("video-params/w")
-        let height = getInt("video-params/h")
         let target = MPVOutputPolicy.videoScalingOptions(
             preset: appliedVideoUpscaling, platform: .macOS, videoWidth: width, videoHeight: height,
             customOptionKeys: appliedCustomOptionKeys
@@ -3498,7 +3509,7 @@ final class MPVMetalViewController: PlatformViewController {
         guard !written.isEmpty else { return }
         DiagnosticsLog.log(
             "perf",
-            "video scaling preset=\(appliedVideoUpscaling.rawValue) source=\(width)x\(height) set \(written.joined(separator: " "))"
+            "video scaling preset=\(appliedVideoUpscaling.rawValue) source=\(width)x\(height)\(containerHint ? " container-hint" : "") set \(written.joined(separator: " "))"
         )
     }
     #endif
@@ -7112,6 +7123,24 @@ final class MPVMetalViewController: PlatformViewController {
                     DispatchQueue.main.async { [weak self] in
                         self?.beginSeekEOFRecoveryReloadSeek(loadToken: loadedToken)
                     }
+                    #if os(macOS)
+                    // The container already names the selected video track's size here, ahead of the
+                    // first decoded frame, so High Quality's UHD relief is in place before a frame is
+                    // rendered with the full preset. A container without a size leaves it to
+                    // VIDEO_RECONFIG, which re-evaluates from the decoded size either way.
+                    if let hint = MPVOutputPolicy.earlySourceSize(
+                        demuxWidth: self.getInt("current-tracks/video/demux-w", handle: handle),
+                        demuxHeight: self.getInt("current-tracks/video/demux-h", handle: handle)
+                    ) {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.mpv != nil,
+                                  PlayerLoadProvenanceState.accepts(
+                                    callbackToken: loadedToken, activeToken: self.activeLoadToken
+                                  ) else { return }
+                            self.applyVideoScaling(width: hint.width, height: hint.height, containerHint: true)
+                        }
+                    }
+                    #endif
                     // One-shot audio-negotiation diagnostic: what mpv DECODED vs what the AO actually OPENED
                     // (the negotiated output layout, e.g. 5.1 vs a silent stereo downmix). A6: skip it for a
                     // muted decorative clip or a trailer probe (neither opens a real AO, so it only sampled the
@@ -7266,7 +7295,9 @@ final class MPVMetalViewController: PlatformViewController {
             NSLog("%@", "[#78 audio] negotiated decode=\(dec) out=\(out) ao=\(aoName)")
             VXProbe.log(self.probeChannel, "audio negotiated decode=\(dec) out=\(out) ao=\(aoName)")
             // Always-on (not probe-gated): a macOS session that did not get CoreAudio says so.
-            if let fallback = MPVOutputPolicy.audioOutputFallbackReceipt(platform: .current, currentAO: ao) {
+            if let fallback = MPVOutputPolicy.audioOutputFallbackReceipt(
+                platform: .current, currentAO: ao, customAO: self.appliedCustomAudioOutput
+            ) {
                 DiagnosticsLog.log("player", fallback)
             }
         }

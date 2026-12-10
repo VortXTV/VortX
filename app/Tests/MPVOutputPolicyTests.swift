@@ -148,6 +148,53 @@ private func runtimeChanges() {
 }
 
 @MainActor
+private func earlySourceSize() {
+    let known = MPVOutputPolicy.earlySourceSize(demuxWidth: 3840, demuxHeight: 2160)
+    check("a container size hint is usable ahead of the first decoded frame",
+          known?.width == 3840 && known?.height == 2160)
+    for (width, height) in [(0, 0), (3840, 0), (0, 2160), (-1, 2160), (3840, -2160)] {
+        check("an unknown container size \(width)x\(height) leaves the decision to the decoded size",
+              MPVOutputPolicy.earlySourceSize(demuxWidth: width, demuxHeight: height) == nil)
+    }
+}
+
+@MainActor
+private func customAudioOutput() {
+    func receipt(_ current: String?, custom: String?) -> String? {
+        MPVOutputPolicy.audioOutputFallbackReceipt(platform: .macOS, currentAO: current, customAO: custom)
+    }
+    let chosen = receipt("avfoundation", custom: "avfoundation")
+    check("a custom ao option that picked the open output is not called a CoreAudio failure",
+          chosen != nil && chosen?.contains("did not open") == false && chosen?.contains("fallback") == false)
+    check("the receipt names the custom option and the output it picked",
+          chosen?.contains("custom ao option") == true && chosen?.contains("avfoundation") == true)
+    check("a custom list that ends on CoreAudio is silent, like the default",
+          receipt("coreaudio", custom: "avfoundation,coreaudio") == nil
+            && receipt("coreaudio_exclusive", custom: "avfoundation,coreaudio") == nil)
+    check("a custom list that asks for CoreAudio first keeps the CoreAudio fallback line",
+          receipt("avfoundation", custom: "coreaudio,avfoundation")
+            == receipt("avfoundation", custom: nil))
+    check("an empty custom value is mpv's own probe order, CoreAudio first",
+          receipt("avfoundation", custom: "") == receipt("avfoundation", custom: nil)
+            && receipt("avfoundation", custom: " , ") == receipt("avfoundation", custom: nil))
+    let later = receipt("avfoundation", custom: "pcm, avfoundation")
+    check("a later custom entry names the custom first choice that did not open, not CoreAudio",
+          later?.contains("pcm did not open") == true && later?.contains("using avfoundation") == true
+            && later?.contains("coreaudio") == false)
+    let hostile = receipt("avfoundation", custom: "x\ny https://h/?token=secret,avfoundation")
+    check("a custom value that is not a driver name is never repeated",
+          hostile == "audio output fallback: custom ao option: its first output did not open, using avfoundation"
+            && receipt("avfoundation", custom: "mydriver,avfoundation") == hostile)
+    check("custom receipts have no em dash",
+          [chosen, later, hostile].allSatisfy { $0?.contains("\u{2014}") == false })
+    check("no open output is still not a receipt under a custom option",
+          receipt(nil, custom: "avfoundation") == nil)
+    check("tvOS stays silent under a custom option",
+          MPVOutputPolicy.audioOutputFallbackReceipt(platform: .tvOS, currentAO: "avfoundation",
+                                                     customAO: "avfoundation") == nil)
+}
+
+@MainActor
 private func audioOutput() {
     check("macOS pins CoreAudio first with an explicit AVFoundation fallback",
           MPVOutputPolicy.audioOutputDrivers(platform: .macOS) == "coreaudio,avfoundation")
@@ -259,11 +306,32 @@ private func productionWiring(root: URL) {
     let runtime = section(controller,
                           from: "private func updateVideoScalingForCurrentSource()",
                           to: "\n    }\n")
-    check("runtime scaling reads the decoded size and diffs against the applied record",
+    check("the reconfiguration fallback reads the decoded size",
           runtime?.contains("getInt(\"video-params/w\")") == true
             && runtime?.contains("getInt(\"video-params/h\")") == true
-            && runtime?.contains("MPVOutputPolicy.scalingOptionChanges(") == true
-            && runtime?.contains("mpv_set_property_string(handle, change.key, change.value)") == true)
+            && runtime?.contains("applyVideoScaling(") == true
+            && runtime?.contains("containerHint: false") == true)
+    let apply = section(controller,
+                        from: "private func applyVideoScaling(width: Int, height: Int, containerHint: Bool)",
+                        to: "\n    }\n")
+    check("one write path diffs against the applied record",
+          apply?.contains("MPVOutputPolicy.scalingOptionChanges(") == true
+            && apply?.contains("mpv_set_property_string(handle, change.key, change.value)") == true)
+
+    let fileLoaded = section(controller, from: "case MPV_EVENT_FILE_LOADED:", to: "case MPV_EVENT_VIDEO_RECONFIG:")
+    let early = fileLoaded.flatMap {
+        section($0, from: "#if os(macOS)\n                    // The container", to: "#endif")
+    }
+    check("macOS reads the selected video track's container size when the file loads",
+          early?.contains("self.getInt(\"current-tracks/video/demux-w\", handle: handle)") == true
+            && early?.contains("self.getInt(\"current-tracks/video/demux-h\", handle: handle)") == true
+            && early?.contains("MPVOutputPolicy.earlySourceSize(") == true)
+    check("the early relief is applied on the main actor for the load that reported it",
+          early?.contains("DispatchQueue.main.async { [weak self] in") == true
+            && early?.contains("callbackToken: loadedToken, activeToken: self.activeLoadToken") == true
+            && early?.contains("self.applyVideoScaling(width: hint.width, height: hint.height, containerHint: true)") == true)
+    check("the early relief never reads the decoded size, which is not known yet",
+          early?.contains("video-params") == false)
 
     let logMessage = section(controller, from: "case MPV_EVENT_LOG_MESSAGE:", to: "case MPV_EVENT_COMMAND_REPLY:")
     check("AO error messages become bounded always-on receipts",
@@ -275,8 +343,19 @@ private func productionWiring(root: URL) {
                              from: "private nonisolated func pollNegotiatedAudio(",
                              to: "private nonisolated func checkError(")
     check("negotiated-audio poll reports an AO fallback on the always-on log",
-          negotiated?.contains("MPVOutputPolicy.audioOutputFallbackReceipt(platform: .current, currentAO: ao)") == true
+          negotiated?.contains("MPVOutputPolicy.audioOutputFallbackReceipt(") == true
+            && negotiated?.contains("platform: .current, currentAO: ao, customAO: self.appliedCustomAudioOutput") == true
             && negotiated?.contains("DiagnosticsLog.log(\"player\", fallback)") == true)
+
+    let customOptions = section(controller,
+                                from: "        // Power-user rendering/audio options retain their existing precedence.",
+                                to: "        guard applyRequiredTLSPolicy() else { return }")
+    check("setup forgets an earlier custom ao before it reads the options again",
+          customOptions?.contains("appliedCustomAudioOutput = nil\n        for (key, value) in PlaybackSettings.parsedCustomMpvOptions {") == true)
+    check("setup records a custom ao option only when mpv accepted it",
+          customOptions.flatMap { section($0, from: "} else {", to: "\n        }\n") }?
+            .contains("if key == \"ao\" { appliedCustomAudioOutput = value }") == true
+            && customOptions?.components(separatedBy: "appliedCustomAudioOutput = value").count == 2)
 }
 
 @main
@@ -288,7 +367,9 @@ private struct MPVOutputPolicyTests {
         videoScalingMatrix()
         customOptionsDisableRelief()
         runtimeChanges()
+        earlySourceSize()
         audioOutput()
+        customAudioOutput()
         productionWiring(root: root)
         if failures > 0 {
             print("\(failures) FAILED")

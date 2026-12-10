@@ -40,16 +40,37 @@ enum MPVOutputPolicy {
         name == "coreaudio" || name == "coreaudio_exclusive"
     }
 
-    /// One always-on line when the open macOS audio output is not CoreAudio, naming what mpv fell back
-    /// to. nil when CoreAudio is open, when no output has opened yet (a file without audio), or on a
-    /// platform whose configured primary output is not CoreAudio.
-    static func audioOutputFallbackReceipt(platform: Platform, currentAO: String?) -> String? {
+    /// One always-on line when the open macOS audio output is not CoreAudio, naming what mpv is using
+    /// and why. nil when CoreAudio is open, when no output has opened yet (a file without audio), or on
+    /// a platform whose configured primary output is not CoreAudio.
+    ///
+    /// `customAO` is the value of a power-user `ao` option mpv accepted, which replaces the list
+    /// above. Then CoreAudio failed only if that list asked for it first (an empty list is mpv's own
+    /// probe order, which also tries CoreAudio first). Otherwise the line says what the option asked
+    /// for, so a deliberate choice is never reported as a CoreAudio failure.
+    static func audioOutputFallbackReceipt(platform: Platform, currentAO: String?, customAO: String? = nil) -> String? {
         guard platform == .macOS, let currentAO else { return nil }
         let name = safeToken(currentAO)
         guard !name.isEmpty, !isCoreAudioOutput(name) else { return nil }
-        return "audio output fallback: coreaudio did not open, using \(name); "
-            + "see the preceding audio output error line for the CoreAudio reason"
+        let customFirstChoice = customAO?.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .first { !$0.isEmpty }
+        guard let customFirstChoice, !isCoreAudioOutput(customFirstChoice) else {
+            return "audio output fallback: coreaudio did not open, using \(name); "
+                + "see the preceding audio output error line for the CoreAudio reason"
+        }
+        guard customFirstChoice != name else {
+            return "audio output: \(name) selected by a custom ao option"
+        }
+        let asked = knownAudioOutputs.contains(customFirstChoice) ? customFirstChoice : "its first output"
+        return "audio output fallback: custom ao option: \(asked) did not open, using \(name)"
     }
+
+    /// The mpv audio outputs a custom `ao` option can name on Apple platforms. A custom value is free
+    /// text from Settings, so a receipt repeats it only when it is one of these driver names.
+    private static let knownAudioOutputs: Set<String> = [
+        "coreaudio", "coreaudio_exclusive", "avfoundation", "audiounit", "openal", "sdl", "pcm", "null",
+    ]
 
     /// Release builds mute mpv's log (`all=no`). macOS additionally admits audio-output errors so a
     /// CoreAudio init failure reaches the always-on diagnostics log instead of vanishing.
@@ -120,6 +141,14 @@ enum MPVOutputPolicy {
             default: return entry
             }
         }
+    }
+
+    /// The container's size hint for the selected video track, known when the file loads and so
+    /// ahead of the first decoded frame, or nil when the container did not report one. An unknown
+    /// hint must not be read as "not UHD": that would undo the relief between two UHD episodes and
+    /// leave the decoded size to apply it again.
+    static func earlySourceSize(demuxWidth: Int, demuxHeight: Int) -> (width: Int, height: Int)? {
+        demuxWidth > 0 && demuxHeight > 0 ? (demuxWidth, demuxHeight) : nil
     }
 
     static func overridesScalingOrDeband(_ keys: [String]) -> Bool {

@@ -1,5 +1,6 @@
-// Behavior of the real macOS `updateVideoScalingForCurrentSource` body, extracted byte-for-byte from
-// MPVMetalViewController.swift by scripts/test-mpv-output-policy.sh into `ScalingRuntimeFixture`.
+// Behavior of the real macOS `updateVideoScalingForCurrentSource` and `applyVideoScaling` bodies,
+// extracted byte-for-byte from MPVMetalViewController.swift by scripts/test-mpv-output-policy.sh into
+// `ScalingRuntimeFixture`.
 // Only the native setter, error string, logger and size reads are stubbed; no libmpv is linked.
 
 import Foundation
@@ -89,6 +90,38 @@ private struct MPVOutputScalingRuntimeTests {
         closed.width = 3840; closed.height = 2160
         closed.updateVideoScalingForCurrentSource()
         check("no handle, no writes", NativeStub.writes.isEmpty)
+
+        // The container size arrives with the file, ahead of the first decoded frame.
+        let early = fixture(preset: .highQuality)
+        early.applyVideoScaling(width: 3840, height: 2160, containerHint: true)
+        check("a UHD container hint applies the relief before any frame is decoded",
+              NativeStub.writes.map { "\($0.0)=\($0.1)" } == ["cscale=lanczos", "deband-iterations=1"]
+                && early.decodedSizeReads == 0)
+        check("the early receipt says the size came from the container",
+              DiagnosticsLog.lines.count == 1
+                && DiagnosticsLog.lines.first?.contains("source=3840x2160 container-hint set cscale=lanczos deband-iterations=1") == true)
+        NativeStub.writes = []; DiagnosticsLog.lines = []
+        early.width = 3840; early.height = 2160
+        early.updateVideoScalingForCurrentSource()
+        check("the reconfiguration that follows an early relief writes nothing",
+              NativeStub.writes.isEmpty && DiagnosticsLog.lines.isEmpty && early.decodedSizeReads == 2)
+        early.width = 1920; early.height = 1080
+        early.updateVideoScalingForCurrentSource()
+        check("a wrong container hint is corrected from the decoded size",
+              NativeStub.writes.map { "\($0.0)=\($0.1)" } == ["cscale=ewa_lanczossharp", "deband-iterations=2"])
+        NativeStub.writes = []; DiagnosticsLog.lines = []
+        early.applyVideoScaling(width: 3840, height: 2160, containerHint: true)
+        NativeStub.writes = []; DiagnosticsLog.lines = []
+        early.applyVideoScaling(width: 1920, height: 1080, containerHint: true)
+        check("the next 1080p file gets the preset back from its container hint",
+              NativeStub.writes.map { "\($0.0)=\($0.1)" } == ["cscale=ewa_lanczossharp", "deband-iterations=2"])
+
+        let fallbackOnly = fixture(preset: .highQuality)
+        fallbackOnly.width = 3840; fallbackOnly.height = 2160
+        fallbackOnly.updateVideoScalingForCurrentSource()
+        check("without a container hint the reconfiguration still applies the relief",
+              NativeStub.writes.map { "\($0.0)=\($0.1)" } == ["cscale=lanczos", "deband-iterations=1"]
+                && DiagnosticsLog.lines.first?.contains("container-hint") == false)
 
         if failures > 0 {
             print("\(failures) FAILED")
