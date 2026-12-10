@@ -2383,6 +2383,10 @@ final class MPVMetalViewController: PlatformViewController {
         // subtitle back to none. Mirror that here so an in-place episode / source switch doesn't leave the
         // dual-subtitle picker showing a stale second-language checkmark from the previous file.
         secondarySubtitleID = -1
+        // `sub-visibility` is a global option, so an Off in the previous file would otherwise hide whatever
+        // this file selects. Start each file visible, as before Off became a visibility switch; the load-time
+        // subtitle decision then hides or shows the selected track.
+        setString(MPVProperty.subVisibility, "yes")
         // The URL / audio sidecar mpv actually opens. `url` and `audioSidecar` are `let` params; a googlevideo
         // trailer swaps these to their local VXTrailerProxy (127.0.0.1) equivalents below, BEFORE they are handed
         // to mpv via `args` and the `audio-files` append. Everything downstream (args, isLocalStream, the audio
@@ -3695,7 +3699,7 @@ final class MPVMetalViewController: PlatformViewController {
     private func selectedSubtitleFramePresentationInfo()
         -> (codec: String?, source: String) {
         let selectedID = getInt(MPVProperty.sid)
-        guard selectedID > 0 else { return (nil, "off") }
+        guard selectedID > 0, diagnosticFlag(MPVProperty.subVisibility) != false else { return (nil, "off") }
         let count = getInt("track-list/count")
         guard count > 0 else { return (nil, "unknown") }
         for index in 0..<count {
@@ -4482,14 +4486,22 @@ final class MPVMetalViewController: PlatformViewController {
 
     /// Read the current audio/subtitle/video tracks from mpv's `track-list`.
     func tracks(ofType type: String) -> [MPVTrack] {
-        readTracks(matching: { $0 == type })
+        presentingPrimarySubtitleVisibility(readTracks(matching: { $0 == type }))
     }
 
     /// One fresh inventory read for both control lists, without caching between refreshes.
     /// Unexpected native node shapes retain the existing scalar-read fallback.
     func audioAndSubtitleTracks() -> (audio: [MPVTrack], subtitles: [MPVTrack]) {
-        let tracks = readTracks(matching: { $0 == "audio" || $0 == "sub" })
+        let tracks = presentingPrimarySubtitleVisibility(readTracks(matching: { $0 == "audio" || $0 == "sub" }))
         return (tracks.filter { $0.type == "audio" }, tracks.filter { $0.type == "sub" })
+    }
+
+    /// A hidden primary subtitle stays selected in mpv (see `setSubtitleTrack(_:visible:)`); the chrome reads it
+    /// as Off. Only a confirmed `sub-visibility=no` hides it, so an unsupported read keeps historic behavior.
+    private func presentingPrimarySubtitleVisibility(_ tracks: [MPVTrack]) -> [MPVTrack] {
+        guard tracks.contains(where: { $0.type == "sub" && $0.selected }),
+              diagnosticFlag(MPVProperty.subVisibility) == false else { return tracks }
+        return MPVTrack.presentingPrimarySubtitle(tracks, primaryID: getInt(MPVProperty.sid), visible: false)
     }
 
     /// Fetch one fresh native value per refresh. No inventory survives a call, so live topology,
@@ -4599,13 +4611,25 @@ final class MPVMetalViewController: PlatformViewController {
         #endif
         setString(MPVProperty.aid, id < 0 ? "no" : String(id))
     }
+    /// Viewer picks: a negative id is Off, any other id is shown.
     func setSubtitleTrack(_ id: Int) {
+        setSubtitleTrack(id, visible: id >= 0)
+    }
+
+    /// Select the primary subtitle and whether it is drawn. Writing `sid` mid-play makes mpv run a demuxer
+    /// refresh-seek that throws away and re-reads the forward cache: turning an embedded subtitle on wiped the
+    /// preloaded range and stalled playback for seconds. So Off and turning the held track back on flip only
+    /// `sub-visibility`; `sid` is written only when a DIFFERENT track is chosen. A negative id keeps the current
+    /// selection and hides it. With `visible: false` a load-time decision holds the track ready but hidden.
+    func setSubtitleTrack(_ id: Int, visible: Bool) {
         retireSubtitleAlignment()
         // Off or an embedded pick supersedes an older external download for this load.
         // Its final sub-add guard shares this transaction, so a late result cannot undo the choice.
         native.update { $0.externalSubtitleRequestGeneration &+= 1 }
         #if os(tvOS)
-        armSeekCacheHold()   // a sid change triggers the same demuxer refresh-seek as an audio switch
+        if id >= 0, id != getInt(MPVProperty.sid) {
+            armSeekCacheHold()   // a sid change triggers the same demuxer refresh-seek as an audio switch
+        }
         #endif
         // mpv refuses to render one track as BOTH the primary and the secondary subtitle. If the new
         // primary is the track currently pinned as the secondary, drop the secondary first so the primary
@@ -4613,7 +4637,7 @@ final class MPVMetalViewController: PlatformViewController {
         if id >= 0, id == secondarySubtitleID {
             setSecondarySubtitleTrack(-1)
         }
-        enqueueManualSubtitleProperty(MPVProperty.sid, id < 0 ? "no" : String(id))
+        enqueueManualPrimarySubtitle(id, visible: visible && id >= 0)
     }
 
     /// The current SECONDARY subtitle id (mpv `secondary-sid`), -1 = none. libmpv can render two subtitle
@@ -4627,7 +4651,8 @@ final class MPVMetalViewController: PlatformViewController {
     /// distinguish the primary track from the secondary one when building the dual-subtitle pickers. mpv
     /// subtitle track ids are 1-based, so a 0/absent read means "off".
     var primarySubtitleID: Int {
-        guard mpv != nil else { return -1 }
+        // A hidden primary is held selected for a free On, but it is Off to the chrome.
+        guard mpv != nil, diagnosticFlag(MPVProperty.subVisibility) != false else { return -1 }
         let v = getInt(MPVProperty.sid)
         return v > 0 ? v : -1
     }
@@ -4646,6 +4671,10 @@ final class MPVMetalViewController: PlatformViewController {
         guard id >= 0 else {
             enqueueManualSubtitleProperty(MPVProperty.secondarySid, "no")
             return
+        }
+        // A hidden primary still holds its track, and mpv refuses one track in both slots: release it first.
+        if diagnosticFlag(MPVProperty.subVisibility) == false, getInt(MPVProperty.sid) == id {
+            enqueueManualSubtitleProperty(MPVProperty.sid, "no")
         }
         enqueueManualSubtitleProperty(MPVProperty.secondarySid, String(id))
         enqueueManualSubtitleProperty(MPVProperty.secondarySubPos, "0")   // top of frame, clear of the primary line at the bottom
@@ -5175,6 +5204,25 @@ final class MPVMetalViewController: PlatformViewController {
         }
     }
 
+    /// The primary selection shares the manual-property queue and its load/context guard. The `sid` comparison
+    /// runs there, after every earlier queued write, so it compares against the track mpv will actually hold.
+    private func enqueueManualPrimarySubtitle(_ id: Int, visible: Bool) {
+        guard let context = nativeContext else { return }
+        let load = callbackLoadToken(requiresLoadedFile: false)
+        queue.async { [weak self, context] in
+            guard let self else { return }
+            context.withBorrow { handle in
+                self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
+                guard self.nativeContext === context,
+                      self.callbackLoadToken(requiresLoadedFile: false) == load else { return }
+                if id >= 0, self.getInt(MPVProperty.sid, handle: handle) != id {
+                    self.setString(MPVProperty.sid, String(id), handle: handle)
+                }
+                self.setString(MPVProperty.subVisibility, visible ? "yes" : "no", handle: handle)
+            }
+        }
+    }
+
     /// Explicit alignment keeps the previous selected subtitle when no reliable match is available.
     func alignExternalSubtitle(url: String, title: String, lang: String,
                                owner: PlayerSubtitleAlignmentOwner,
@@ -5603,6 +5651,8 @@ final class MPVMetalViewController: PlatformViewController {
         }
         let status = mpv_command(handle, &arguments)
         checkError(status)
+        // `select` makes the added file the primary; draw it even if subtitles were hidden by an earlier Off.
+        if status >= 0 { setString(MPVProperty.subVisibility, "yes", handle: handle) }
         return status >= 0
     }
 

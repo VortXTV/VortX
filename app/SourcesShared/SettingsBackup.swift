@@ -129,6 +129,9 @@ enum SettingsBackup {
         // here can only evict THIS device's own resume memory and bloat the payload, so it is per-device
         // by prefix: the profile UUID in the key name is open-ended, exactly like the sync bookkeeping.
         "stremiox.lastStream.",
+        // Per-profile, per-series subtitle On/Off memory (SeriesSubtitleMemory). Device-local until it has its
+        // own synced model; an encoded blob here would also be opaque to the backup archive inspection.
+        "stremiox.seriesSubtitleMemory.",
         // Region-keyed collection artwork and provider data plus freshness stamps are derived caches.
         // Their open-ended region suffixes are device-local; the collection cadence and provider-selection
         // preferences have separate keys and remain portable.

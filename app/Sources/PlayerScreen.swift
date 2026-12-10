@@ -10688,13 +10688,35 @@ struct PlayerScreen: View {
         } else {
             VXProbe.log("subs", "selected embedded track \(id)")
         }
+        rememberSeriesSubtitle(off: id < 0, track: subtitleTracks.first(where: { $0.id == id }), kind: .embedded)
         coordinator.player?.setSubtitleTrack(id)
     }
 
     private func selectPrimaryPooledSubtitle(_ sub: SubtitlePoolClient.PooledSubtitle) {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
+        SeriesSubtitleMemory.recordOn(seriesKey: seriesStickyKey ?? "", language: sub.lang, kind: .community, forced: false)
         selectPooledSubtitle(sub)
+    }
+
+    /// The viewer's explicit primary subtitle pick for this show, so the next episode follows it. Series only,
+    /// like the source memory; automatic selections never reach this.
+    private func rememberSeriesSubtitle(off: Bool, track: MPVTrack?, kind: SeriesSubtitleChoice.Kind) {
+        guard let series = seriesStickyKey else { return }
+        if off {
+            SeriesSubtitleMemory.recordOff(seriesKey: series)
+        } else {
+            SeriesSubtitleMemory.recordOn(seriesKey: series, language: track?.lang, kind: kind,
+                                          forced: track.map { $0.forced || $0.title.lowercased().contains("forced") } ?? false)
+        }
+    }
+
+    /// Per-series subtitle memory for this show; movies keep the global policy.
+    private func subtitleLoadDecision(_ preferences: TrackPreferences) -> SubtitleLoadDecision {
+        SeriesSubtitleContinuity.decide(
+            audio: audioTracks, subtitles: subtitleTracks, preferences: preferences,
+            memory: seriesStickyKey.flatMap { SeriesSubtitleMemory.choice(for: $0) },
+            preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
     }
 
     private func togglePreferredSubtitle() -> Bool {
@@ -10755,20 +10777,27 @@ struct PlayerScreen: View {
         // add-on fetch off, missing the exact case the feature exists for. wantsExternalSubtitle already keeps
         // a real chain match (returns false) and respects the off / forced-only policies.
         let prefs = TrackPreferences.current
-        guard TrackSelector.wantsExternalSubtitle(audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
-                                                  preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles) else {
+        // The series memory overrides the policy here too: a remembered Off never fetches, and a remembered
+        // language this file lacks is fetched in exactly that language even where the policy would veto it.
+        guard let languages = SeriesSubtitleContinuity.externalLanguages(
+            subtitleLoadDecision(prefs).external,
+            policyWants: {
+                TrackSelector.wantsExternalSubtitle(audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
+                                                    preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
+            },
+            policyLanguages: prefs.subtitleLanguages) else {
             autoAddonSubTried = true
             return
         }
         // Tier 1 - installed subtitle add-ons. Walk the preference chain in priority order (same tolerant
         // language match the embedded selector uses, so "tur"/"tr-TR" still hit a "tr" preference).
-        let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: prefs.subtitleLanguages, language: \.lang)
+        let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
         if let sub = pick {
             selectAddonSubtitle(sub, automatic: true)
             return
         }
         // Tier 2 - community-pooled subtitles, when no add-on had the chain language. Same tolerant match.
-        let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: prefs.subtitleLanguages, language: \.lang)
+        let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: languages, language: \.lang)
         if let sub = pooledPick {
             autoAddonSubTried = true
             VXProbe.log("subs", "subs selected \(langName(sub.lang)) (community auto)")
@@ -11027,7 +11056,12 @@ struct PlayerScreen: View {
             }
             return
         }
-        if automatic { autoAddonSubTried = true } else { userPickedSubtitle = true }
+        if automatic {
+            autoAddonSubTried = true
+        } else {
+            userPickedSubtitle = true
+            SeriesSubtitleMemory.recordOn(seriesKey: seriesStickyKey ?? "", language: sub.lang, kind: .addon, forced: false)
+        }
         let video = curMeta?.videoId
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url,
             selectsRequestedFile: true)
@@ -11122,6 +11156,7 @@ struct PlayerScreen: View {
         }
         let video = curMeta?.videoId
         userPickedSubtitle = true
+        SeriesSubtitleMemory.recordOn(seriesKey: seriesStickyKey ?? "", language: sub.lang, kind: .addon, forced: false)
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url)
         subtitlePresentationEpoch = presentation.id
         subtitleAlignmentPresentation = presentation
@@ -12667,11 +12702,12 @@ struct PlayerScreen: View {
 
     /// Auto-pick the audio + subtitle track from the user's language preferences, once tracks are known.
     private func autoSelectTracks(applyAutomaticSelections: Bool = true) {
-        let pick = TrackPreferences.$audioLanguagesOverride.withValue(
+        let preferences = TrackPreferences.$audioLanguagesOverride.withValue(
             incomingEpisodeChoice?.audioLanguage.map { [$0] } ?? TrackPreferences.audioLanguagesOverride
         ) {
-            TrackSelector.select(audio: audioTracks, subtitles: subtitleTracks, preferences: TrackPreferences.current)
+            TrackPreferences.current
         }
+        let pick = TrackSelector.select(audio: audioTracks, subtitles: subtitleTracks, preferences: preferences)
         let remuxOwnsInitialAudio =
             (coordinator.player as? AVPlayerEngineController)?.isRemuxMounted == true
         let automaticAudio = TrackSelector.automaticAudioSelection(
@@ -12722,8 +12758,13 @@ struct PlayerScreen: View {
             }
             // else: an explicit pick with no snapshot to restore; leave the engine's current selection, never
             // auto-override it.
-        } else if applyAutomaticSelections, let s = pick.subtitle {
-            coordinator.player?.setSubtitleTrack(s)   // -1 = off
+        } else if applyAutomaticSelections {
+            // Decided once, as the track list arrives and before the forward cache fills. The series memory (the
+            // viewer's last explicit On/Off for this show) wins over the global policy; libmpv holds the chosen
+            // track selected and only switches visibility, so a later On never reselects a demuxer stream.
+            let decision = subtitleLoadDecision(preferences)
+            coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)
+            DiagnosticsLog.log("subs", "load decision source=\(decision.source.rawValue) track=\(decision.track) visible=\(decision.visible) external=\(decision.external)")
         }
         let audioSelectionLog = remuxOwnsInitialAudio
             ? "preselected" : (automaticAudio.map(String.init) ?? "none")

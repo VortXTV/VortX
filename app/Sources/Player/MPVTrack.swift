@@ -29,6 +29,18 @@ struct MPVTrack: Identifiable {
         }
         return unavailableReason.map { "\(base) | \($0)" } ?? base
     }
+
+    /// libmpv keeps a hidden primary subtitle selected (`sub-visibility=no`) so turning it back on never
+    /// reselects a demuxer stream. Every picker, choice capture and toggle reads `selected` as "showing", so the
+    /// hidden primary is presented as not selected. A secondary subtitle keeps its own flag.
+    static func presentingPrimarySubtitle(_ tracks: [MPVTrack], primaryID: Int, visible: Bool) -> [MPVTrack] {
+        guard !visible, primaryID >= 0 else { return tracks }
+        return tracks.map { track in
+            guard track.type == "sub", track.id == primaryID, track.selected else { return track }
+            return MPVTrack(id: track.id, type: track.type, title: track.title, lang: track.lang, selected: false,
+                            forced: track.forced, unavailableReason: track.unavailableReason)
+        }
+    }
 }
 
 /// The viewer's explicit in-session subtitle choice, captured just before an engine switch (#76, mandated

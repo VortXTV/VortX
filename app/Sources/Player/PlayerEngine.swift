@@ -312,6 +312,15 @@ extension PlayerEngine {
     var primarySubtitleID: Int { (self as? MPVMetalViewController)?.primarySubtitleID ?? -1 }
     var secondarySubtitleID: Int { (self as? MPVMetalViewController)?.secondarySubtitleID ?? -1 }
     func setSecondarySubtitleTrack(_ id: Int) { (self as? MPVMetalViewController)?.setSecondarySubtitleTrack(id) }
+    /// Applies a load-time subtitle decision. libmpv holds the chosen track selected and switches only its
+    /// visibility, so a later On never reselects a demuxer stream; other engines select the track or Off.
+    func applySubtitleDecision(track: Int, visible: Bool) {
+        if let mpv = self as? MPVMetalViewController {
+            mpv.setSubtitleTrack(track, visible: visible)
+        } else {
+            setSubtitleTrack(visible ? track : -1)
+        }
+    }
     var subtitleDelayAvailable: Bool { true }
 
     /// Unsupported conformers must not accidentally grant automatic-alignment authority with a fixed zero.
