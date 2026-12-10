@@ -11,152 +11,179 @@
   <a href="https://github.com/VortXTV/VortX/releases/latest"><img src="https://img.shields.io/github/v/release/vortxtv/VortX?label=latest&color=4c8dff" alt="Latest release"></a>
   <a href="https://github.com/VortXTV/VortX/releases"><img src="https://img.shields.io/github/downloads/vortxtv/VortX/total?color=4c8dff" alt="Downloads"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/vortxtv/VortX?color=4c8dff" alt="License"></a>
-  <img src="https://img.shields.io/badge/platforms-tvOS%20%C2%B7%20iOS%20%C2%B7%20iPadOS%20%C2%B7%20macOS%20%C2%B7%20Android-4c8dff" alt="Platforms">
+  <img src="https://img.shields.io/badge/platforms-tvOS%20%C2%B7%20iOS%20%C2%B7%20iPadOS%20%C2%B7%20macOS%20%C2%B7%20Android%20%C2%B7%20Web-4c8dff" alt="Platforms">
 </p>
 
 # VortX
 
-VortX is a native media app for **Apple TV, iPhone, iPad and Mac**, with an **Android phone, tablet and TV app** alongside them. Browse your add-ons and personal media, pick a source and keep your profiles and progress together with a VortX account. Apple uses SwiftUI with native playback engines, not a web wrapper.
+VortX is a media app for **Apple TV, iPhone, iPad, Mac, Android phones, tablets and TVs**, with a **web app** in your browser. Bring your add-ons, debrid and Usenet services and personal media servers, pick a source and keep your profiles, Library and progress together with a VortX account. The Apple apps are built with SwiftUI and the Android app with Jetpack Compose, both with native players.
 
-**[Download VortX](https://github.com/VortXTV/VortX/releases/latest)** · **[Installation guide](docs/INSTALLING.md)** · **[Website](https://vortx.tv)** · **[Report a problem](docs/SUPPORT.md)** · **[Community](https://www.reddit.com/r/Vortx)**
-
-VortX is Apple first. Android is available now as a technical preview, not a promise of complete feature or playback parity. Windows/Linux desktop and LG/Samsung TV projects are in development; they are not part of the current native release package set.
+**[Download VortX](https://github.com/VortXTV/VortX/releases/latest)** · **[Installation guide](docs/INSTALLING.md)** · **[Web app](https://web.vortx.tv)** · **[Website](https://vortx.tv)** · **[Report a problem](docs/SUPPORT.md)** · **[Community](https://www.reddit.com/r/Vortx)**
 
 ## Current release
 
-This source prepares **0.5.6, build 280** for the stable release track: native-only app composition, safer profile recovery, profile-owned live catalogs/episodes/sources, Android sign-in safeguards, lighter Apple player glass, playback recovery, richer Collections and updated native player inputs. [Download the latest published release](https://github.com/VortXTV/VortX/releases/latest); a source version is not confirmation that its packages have been published.
+The current release is **[VortX 0.5.7, Build 302](https://github.com/VortXTV/VortX/releases/tag/v0.5.7)**, published on 17 November 2026 for Apple TV, iPhone, iPad, Mac and Android. It brings:
 
-Removing the old comparison engine and Node runtime does **not** remove Stremio-compatible add-ons, optional Stremio account/library import or Cinemeta. Android remains a technical preview. The full Swift 6 migration, wider performance work, all dependency upgrades and remaining reported bugs are not finished. See the [changelog](CHANGELOG.md) for changes and the [roadmap](ROADMAP.md) for what remains.
+- **Tools in the profile picker** to back up, repair, restore and verify your account, or export diagnostics, without opening a profile.
+- **AetherEngine on iPhone, iPad and Mac**, alongside Apple TV, as a player you can choose.
+- **Saved playlists and playback queues**, with **Play next** and a queue you can manage in the player.
+- **Offline playback of downloads** from the title page, with Continue Watching and autoplay using the files you already have.
+- **Google Cast** from iPhone and iPad, and for compatible sources on Android.
+- **Keyboard shortcuts** in the player, add-on subtitles in the built-in players, **Surprise me** picks, richer Collections and a bigger Quick View.
+
+See the [changelog](CHANGELOG.md) for everything in this release and the [roadmap](ROADMAP.md) for what comes next.
 
 ## Choose your download
 
 | Device | Package | Minimum system |
 | --- | --- | --- |
-| iPhone / iPad | iOS `.ipa` | iOS / iPadOS 16 |
-| Apple TV | tvOS Full or Lite `.ipa` | tvOS 18 |
-| Mac, Apple silicon | macOS `.dmg` | macOS 14 |
-| Android phone / tablet / TV | Full MPV or Media3 `.apk` | Android 8.0 / API 26 |
+| iPhone and iPad | `VortX-iOS-<tag>-ci.ipa` | iOS or iPadOS 16 |
+| Apple TV | `VortX-tvOS-<tag>-ci.ipa` (VortX) or `VortX-tvOS-lite-<tag>-ci.ipa` (VortX Lite) | tvOS 18 |
+| Mac with Apple silicon | `VortX-macOS-<tag>-ci.dmg` | macOS 14 |
+| Android phone, tablet and TV | `...-mpv-universal.apk` (mpv player) or `...-play-media3-universal.apk` (Media3 player) | Android 8.0 (API 26) |
+| Any modern browser | [web.vortx.tv](https://web.vortx.tv), nothing to install | |
 
-The Apple IPAs need compatible sideload signing. The Mac app is ad-hoc signed, not notarized. An Android APK contains both the phone and TV interfaces; there is no separate phone-only or TV-only APK. The `.aab` is a distribution bundle, not a file to install directly.
+The Apple IPAs need a sideloading tool that can sign them. The Mac app is ad-hoc signed and not notarized. Each Android APK contains both the phone and the TV interface, so there is no separate phone or TV download. The `.aab` file is for store distribution and cannot be installed directly.
 
-### Apple TV: Full or Lite?
+### Apple TV: VortX or VortX Lite?
 
-| | VortX TV | VortX TV Lite |
+| | VortX | VortX Lite |
 | --- | --- | --- |
-| Direct HTTP(S) and resolved debrid sources | Yes | Yes |
-| Embedded native streaming transport | Yes | No |
-| Raw torrents / magnets | Yes | No, Direct Links Only is enforced |
-| Apple TV Top Shelf extension | Yes | No |
-| Best fit | You want the embedded streaming path | You only need sources already resolved to direct links |
+| Direct links and sources resolved by a debrid service | Yes | Yes |
+| Built-in streaming server for torrents and magnets | Yes | No, Direct Links Only is always on |
+| Top Shelf on the Apple TV Home Screen | Yes | No |
+| Best for | Playing every kind of source | Sources that already arrive as direct links |
 
-Full also offers **Direct Links Only** in Settings. A direct link does not guarantee privacy, availability or permission to view the content. Full and Lite have different application identities; do not assume installing one replaces the other or moves its device-local settings.
+VortX also offers **Direct Links Only** in Settings. A direct link does not guarantee privacy, availability or permission to view the content. VortX and VortX Lite are separate apps: installing one does not replace the other or move its device settings.
 
-Exact filenames, checksums and distribution differences are explained in [Release artifacts](docs/RELEASE-ARTIFACTS.md).
+### Android: mpv or Media3?
+
+Both Android packages run on phones, tablets and Android TV. The mpv package uses the mpv player and can also use Media3. The Media3 package uses only Android's Media3 player. Keep the same package and signer when you update.
+
+### The web app
+
+The [web app](https://web.vortx.tv) runs in your browser with no install. It plays direct links, debrid links and HLS streams, and signs in to the same VortX account. A browser cannot run a streaming server, so torrent sources show in the list but play only in the apps.
+
+Exact filenames, checksums and signing details are in [Release artifacts](docs/RELEASE-ARTIFACTS.md).
 
 ## Made for watching
 
 ### A library that feels like yours
 
-- A cinematic Home with Continue Watching, add-on catalogs, featured artwork and trailers.
+- A cinematic Home with Continue Watching, add-on catalogs, featured artwork and trailers, plus **Surprise me** for an unwatched pick.
 - Movie and series pages with cast, ratings, trailers, seasons, episode progress and watched controls.
 - Discover, Library and Search, with catalog, type, genre and sorting controls where supported.
-- Per-profile interests and **For You** rows, plus smart collections based on criteria such as genre, cast, year and rating.
-- Home section and catalog hiding/reordering, so your most useful rows stay close.
+- Per-profile interests and **For You** rows, smart collections by genre, cast, year and rating, and nested Collections with their own artwork and order.
+- Saved playlists that sync with the profile, and lists imported from Letterboxd, MDBList and Trakt.
+- Home rows and catalogs you can hide and reorder, so your favourite rows stay close.
 - Profiles with their own name, avatar, appearance, viewing history and optional PIN.
 
 ### Your sources, in one place
 
-- Install compatible add-ons by manifest URL and manage their visibility and ordering.
-- Ranked **Watch Now**, quality choices and **All sources**, with resolution, format, file size and cached-source information when a provider supplies it.
-- Debrid integrations, torrent streaming in supported builds, and Usenet/NZB support through configured services.
-- Personal Plex, Jellyfin and Emby integrations, plus device-local network shares such as SMB and WebDAV.
-- Bring-your-own live channels, playlists and guide data. Availability depends on the provider and platform.
-- Optional Stremio import and Trakt/SIMKL integrations, separate from your VortX account.
+- Install compatible add-ons by manifest URL, including self-hosted ones on your own network, and manage their visibility and order.
+- Ranked **Watch Now**, quality choices and **All sources**, with resolution, format, size and cache details when a provider supplies them, and filters to narrow the list.
+- Debrid services, torrent streaming in builds with the streaming server, and Usenet through the services you configure.
+- Plex, Jellyfin and Emby, plus network shares such as SMB and WebDAV.
+- Your own live channels, playlists and guide data. What works depends on the provider and platform.
+- Optional Stremio import and Trakt and SIMKL connections, separate from your VortX account.
 
-VortX does not include a movie or television subscription. Add-ons and services can fail, return incomplete metadata or restrict content independently of the app. Use sources you are authorized to access.
+VortX does not include a movie or television subscription. Add-ons and services can fail, return incomplete details or restrict content on their own. Use sources you are allowed to access.
 
 ### A player with room to adjust
 
-- Apple playback with libmpv, AVPlayer and AetherEngine on supported systems; MPV/Media3 variants on Android. AetherEngine is available on macOS 15+, iOS 18+ and tvOS 18+.
-- Audio and subtitle selection, language preferences, subtitle styling/sync, playback speed and aspect controls.
-- Intro and credit skipping when timings or chapters are available, episode navigation and next-episode preparation.
-- Resume, source switching, playback information, seek previews and supported external-player handoffs.
-- Effects/performance controls for artwork, glass, blur and animation on supported surfaces.
+- On Apple devices, the VortX Player with libmpv and AVPlayer, plus **AetherEngine** on Apple TV, on iPhone and iPad with iOS or iPadOS 18, and on Mac with macOS 15. Choose it in **Settings > Playback > Player engine**, for one source, or from the player's own settings. **Auto** is the default, and if AetherEngine cannot play a source, the VortX Player continues from the same position.
+- On Android, the mpv or Media3 player, depending on the package.
+- Audio and subtitle choices, language preferences, subtitle styling and timing, add-on subtitles, playback speed and aspect controls, and **Normal**, **Dialogue** and **Night** audio presets where the player supports them.
+- Intro, recap and credit skipping when timings are available, episode navigation, Up Next and playback queues.
+- Resume, source switching, playback details, seek previews and handing off to supported external players.
+- **Keyboard shortcuts** in the player, such as **Space** or **K** to play and pause, **J** and **L** to seek, **C** for subtitles and **S** to skip.
+- Downloads you can play offline from the title page, and a downloads folder of your choice on Mac.
+- **Google Cast** from iPhone and iPad, and for compatible sources on Android.
 
-HDR, Dolby Vision, surround audio, passthrough, AirPlay and Picture-in-Picture depend on the device, OS, selected player, source and output chain. A codec label is not a guarantee of identical output on every device. Player-control responsiveness and real-device validation remain active work.
+HDR, Dolby Vision, surround sound, passthrough, AirPlay and Picture in Picture depend on the device, system, player, source and what your TV or speakers support. A format label is not a promise of the same output on every device.
 
-## Accounts, sync and backups
+## Accounts, sync and recovery
 
-**VortX account sync is available today.** It synchronizes supported account data, including profiles, settings and viewing data, through an end-to-end-encrypted account document. Device-only settings and credentials for local resources do not all travel between devices.
+**A VortX account keeps your devices together.** It syncs profiles, settings, add-ons, Library and viewing progress through an end-to-end encrypted account copy. Some device settings and the sign-ins for local resources stay on each device.
 
-- **Account and sync:** open **Settings > VortX account & sync** to check the last successful sync or request **Sync now**.
-- **Stremio:** connect under **Integrations > Stremio** or use **Import from Stremio**. This is optional and is not the same as signing into VortX.
-- **iPhone, iPad and Mac:** **Settings > Backup & Restore** offers backup/restore and library export/import.
-- **Apple TV:** **Settings > Backup & Restore** provides QR-based backup and restore through a phone/browser signed into VortX.
+- **Check sync:** on Apple, open **Settings > VortX account & sync** to see the last sync or choose **Sync now**. On Android, open **Settings > VortX Account**.
+- **Back up:** on iPhone, iPad and Mac, **Settings > Backup & Restore** saves and restores backups and exports or imports your Library. On Apple TV, **Settings > Backup & Restore** uses a QR code and a phone or browser signed in to VortX.
+- **Stremio:** connect under **Integrations > Stremio** or choose **Import from Stremio**. This is optional and separate from signing in to VortX.
 
-A backup file, a successful local save and a completed cloud sync are different things. Treat exported backups as private. If profiles do not open or sync fails, **export diagnostics before trying destructive workarounds**. Do not delete account data, Keychain items or the app to make an error disappear. See [Help and diagnostics](docs/SUPPORT.md).
+### If your profiles do not open
 
-## A look at the Apple TV app
+Open **Tools** on the profile picker. It works without opening a profile, on Apple and Android.
 
-Screenshots illustrate the interface; individual controls and layouts can differ in newer releases and on other devices.
+1. **Export diagnostics first**, so the problem can be looked at before anything changes.
+2. **Download an encrypted backup** of your account as it is now.
+3. If the app offers it, **prepare a repaired copy**, review what would be replaced, then restore it.
+4. **Verify** an uncertain restore, and check that your profiles, Library and add-ons load.
+
+On Apple TV, scan the Tools QR code with a phone on the same home network to move backup files, then confirm the restore on the TV. Android uses the system file picker.
+
+Please do not delete the app, your account data or saved passwords to make an error go away. A backup file, a local save and a finished cloud sync are different things, and exported backups are private. See [Help and diagnostics](docs/SUPPORT.md) for what to send when you report a problem.
+
+## A look at VortX on Apple TV
+
+These screenshots are from an earlier version of the Apple TV app. Controls and layouts in 0.5.7 and on other devices look different in places.
 
 ### Home and details
 
-![Apple TV Home with featured artwork and catalog rows](docs/screenshots/home.png)
+![Apple TV Home with featured artwork and catalog rows, from an earlier version](docs/screenshots/home.png)
 
-![Series detail page with resume and episode choices](docs/screenshots/detail.png)
+![Series detail page with resume and episode choices, from an earlier version](docs/screenshots/detail.png)
 
 ### Sources and playback
 
-![Ranked source list with quality information](docs/screenshots/streams.png)
+![Ranked source list with quality information, from an earlier version](docs/screenshots/streams.png)
 
-![Apple TV player and playback controls](docs/screenshots/player.png)
+![Apple TV player and playback controls, from an earlier version](docs/screenshots/player.png)
 
 ### Discover, Library and profiles
 
-![Discover filters and catalog browsing](docs/screenshots/discover.png)
+![Discover filters and catalog browsing, from an earlier version](docs/screenshots/discover.png)
 
-![Library browsing](docs/screenshots/library.png)
+![Library browsing, from an earlier version](docs/screenshots/library.png)
 
-![Profile picker with separate viewer profiles](docs/screenshots/profiles.png)
+![Profile picker with separate viewer profiles, from an earlier version](docs/screenshots/profiles.png)
 
 ### Settings and add-ons
 
-![Apple TV settings](docs/screenshots/settings.png)
+![Apple TV settings, from an earlier version](docs/screenshots/settings.png)
 
-![Installed add-on management](docs/screenshots/addons.png)
+![Installed add-on management, from an earlier version](docs/screenshots/addons.png)
 
 ## Install and update
 
-Start with the [installation guide](docs/INSTALLING.md). Download from the **official GitHub release**, check its version and choose the same app variant and signing identity when updating. Do not uninstall first just to update.
+Start with the [installation guide](docs/INSTALLING.md). Download from the **official GitHub release**, check its version, and use the same app and signing setup when you update. You do not need to uninstall first.
 
-On Mac, drag the app from the DMG into Applications. If macOS blocks the official download, the guide explains **Open Anyway** and this quarantine-removal command:
+On Mac, drag VortX from the DMG into Applications. If macOS blocks the official download, use **System Settings > Privacy & Security > Open Anyway**, or clear the download flag with:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/VortX.app
 ```
 
-This removes the download quarantine flag. It does not notarize the app or prove it safe.
+This only removes the download flag. It does not notarize the app or prove that it is safe.
 
-Update feeds, the website and `dl.vortx.tv` can follow a different channel from a named beta. To test a specific version, use that release's own assets, not a redirect assumed to mean the newest beta.
+Update feeds, the website and `dl.vortx.tv` can point to a different release from a named beta. To try a specific version, download that release's own files.
 
 ## Security and privacy
 
-- The app contacts VortX account/metadata services, your configured add-ons and providers, and optional integrations you enable. Playback can contact the selected media host or peers when using torrents.
-- Account secrets and encrypted backups need care. Never post passwords, tokens, private source URLs, backup files or encryption keys in an issue.
-- Checksums identify downloaded bytes; provenance records connect packages to source and build runs. Neither replaces reviewing the code or trusting the publisher.
-- The public app repository and proprietary engine dependencies are different licensing and access boundaries. A full shipping build is not reproducible from this public repository alone without those dependencies.
+- The apps contact VortX account and catalog services, the add-ons and providers you set up, and any integrations you turn on. Playback contacts the media host you chose, or other peers when you play a torrent.
+- Never post passwords, tokens, private source addresses, backup files or encryption keys in an issue.
+- Checksums confirm that a download matches what was published, and the provenance file links each package to its source and build. Neither replaces trusting where you got the app.
+- The VortX engine is not part of this public repository, so a complete shipping build cannot be made from this repository alone.
 
-Report security vulnerabilities through [private vulnerability reporting](https://github.com/VortXTV/VortX/security/advisories/new), not a public issue. See [SECURITY.md](SECURITY.md).
+Report security problems through [private vulnerability reporting](https://github.com/VortXTV/VortX/security/advisories/new), not a public issue. See [SECURITY.md](SECURITY.md).
 
 ## Development and documentation
 
-Apple uses Swift/SwiftUI, native Rust engine interfaces, libmpv/MPVKit, AVPlayer and AetherEngine. AetherEngine is isolated in its own framework so its FFmpeg libraries remain separate from the libmpv stack. Android uses Kotlin/Jetpack Compose with native engine integration. The [browser client](webapp/README.md) has a different playback capability boundary from the native apps.
+The Apple apps use Swift and SwiftUI, the VortX engine, libmpv through MPVKit, AVPlayer and AetherEngine. AetherEngine lives in its own framework so its media libraries stay separate from the libmpv player. The Android app uses Kotlin and Jetpack Compose with the same engine. The [web app](webapp/README.md) plays in the browser and cannot do everything the apps can.
 
 - [Documentation index](docs/README.md)
-- [Installation](docs/INSTALLING.md) and [help / diagnostics](docs/SUPPORT.md)
+- [Installation](docs/INSTALLING.md) and [help and diagnostics](docs/SUPPORT.md)
 - [Release artifacts](docs/RELEASE-ARTIFACTS.md) and [native packaging](docs/native-release-packaging.md)
-- [Build and source boundaries](docs/BUILDING.md)
+- [Building and source boundaries](docs/BUILDING.md)
 - [Changelog](CHANGELOG.md), [roadmap](ROADMAP.md) and [contributing](CONTRIBUTING.md)
 
 ## Credits
@@ -173,7 +200,7 @@ See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party notices. Cr
 
 ## License and independence
 
-The public application code is licensed under [GPL-3.0](LICENSE). Proprietary engine dependencies and third-party components have their own access and licensing terms. The VortX name and logo are covered separately by [TRADEMARK.md](TRADEMARK.md). Contributions require the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+The public application code is licensed under [GPL-3.0](LICENSE). The VortX engine and third-party components have their own access and licensing terms. The VortX name and logo are covered separately by [TRADEMARK.md](TRADEMARK.md). Contributions require the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 VortX is independent and is not affiliated with or endorsed by Stremio, Apple or any content provider. It is a client for sources you supply, not a content host. See the [legal and third-party add-on policy](docs/LEGAL.md).
 
