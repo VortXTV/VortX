@@ -7,6 +7,12 @@ enum SourceContributorSettlement: String, Equatable, Sendable {
     case inactive
     case pending
     case terminal
+    /// Raw add-on streams only: the page recorded a Load for this episode, but native admission never
+    /// accepted it and nothing replayed it. Waiting cannot end in rows, so the source list re-issues it once.
+    case notDispatched
+
+    /// Work that may still produce rows keeps the generation open until the bounded deadline.
+    var isUnsettled: Bool { self == .pending || self == .notDispatched }
 }
 
 /// The one settlement decision shared by source-list ranking and auto-pick. Partial availability never counts
@@ -30,8 +36,30 @@ enum SourceSettlementPolicy {
         auxiliary: [SourceContributorSettlement],
         deadlineExpired: Bool
     ) -> SourceSettlementDecision {
-        if !([raw] + auxiliary).contains(.pending) { return .settledAll }
+        if !([raw] + auxiliary).contains(where: \.isUnsettled) { return .settledAll }
         return deadlineExpired ? .settledDeadline : .waiting
+    }
+
+    /// Raw add-on stream contributor state for one page target. Registered legs decide on progress. With no
+    /// legs, a requested episode Load that is not in flight while the resident selection still names another
+    /// episode was never admitted (refused or retired): that is `notDispatched`, never `pending`. Otherwise zero
+    /// legs remain the registration window, or `inactive` for a resident title with no stream add-on.
+    static func rawStreamSettlement(
+        loaded: Int,
+        total: Int,
+        metadataMatchesTitle: Bool,
+        providesStreams: Bool,
+        pageStreamID: String?,
+        selectedStreamID: String?,
+        pageLoadRequested: Bool,
+        loadInFlight: Bool
+    ) -> SourceContributorSettlement {
+        if total > 0 { return loaded >= total ? .terminal : .pending }
+        if let pageStreamID, providesStreams, pageLoadRequested, !loadInFlight, selectedStreamID != pageStreamID {
+            return .notDispatched
+        }
+        guard metadataMatchesTitle else { return .pending }
+        return providesStreams ? .pending : .inactive
     }
 
     /// Only a previously complete generation can become a new same-identity generation. A deadline receipt
@@ -56,5 +84,29 @@ enum SourceContributorCompletionOwnership {
         canceled: Bool
     ) -> Bool {
         !canceled && shownKey == completedKey && inFlightKey == completedKey
+    }
+}
+
+/// One-shot recovery budget for an owned metadata host request. Each cause may re-dispatch a given request at
+/// most once, so a refusal and an identity change can each recover the page, but neither can loop. A new host
+/// request starts with a fresh budget. (The source list's own re-issue issues a NEW request, so it is bounded
+/// per page target by the source list instead.)
+struct MetadataRedispatchBudget: Equatable, Sendable {
+    enum Cause: Hashable, Sendable {
+        /// Native admission refused the request while an owner transition was pending.
+        case refusedForOwnerTransition
+        /// A committed identity change retired the request's admitted selection.
+        case identityChanged
+    }
+
+    private(set) var request: UUID?
+    private(set) var spent: Set<Cause> = []
+
+    mutating func claim(_ cause: Cause, request: UUID) -> Bool {
+        if self.request != request {
+            self.request = request
+            spent = []
+        }
+        return spent.insert(cause).inserted
     }
 }

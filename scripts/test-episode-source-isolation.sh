@@ -14,6 +14,10 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   -o "$episode_test_dir/collection"
 "$episode_test_dir/collection"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/SourceSettlementPolicy.swift app/Tests/SourceSettlementPolicyTests.swift \
+  -o "$episode_test_dir/settlement"
+"$episode_test_dir/settlement"
+xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/SourcesShared/NextEpisodePreparationWork.swift app/SourcesTV/NextEpisodePreloadPolicy.swift \
   app/Tests/NextEpisodePreloadPolicyTests.swift -o "$episode_test_dir/preload"
 "$episode_test_dir/preload"

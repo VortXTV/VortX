@@ -107,7 +107,61 @@ enum SourceSettlementPolicyTests {
             ),
             "a canceled exact task cannot publish"
         )
+        undispatchedLoadTests()
+        redispatchBudgetTests()
         print("ALL PASS")
+    }
+
+    /// The 13:07 episode page: the page asked for this episode, native admission never accepted the Load,
+    /// and the resident selection still names the previous episode. That is not "pending registration".
+    private static func undispatchedLoadTests() {
+        func raw(loaded: Int = 0, total: Int = 0, matches: Bool = false, streams: Bool = true,
+                 page: String? = "tt1:1:6", selected: String? = "tt1:1:5", requested: Bool = true,
+                 inFlight: Bool = false) -> SourceContributorSettlement {
+            SourceSettlementPolicy.rawStreamSettlement(loaded: loaded, total: total, metadataMatchesTitle: matches,
+                providesStreams: streams, pageStreamID: page, selectedStreamID: selected,
+                pageLoadRequested: requested, loadInFlight: inFlight)
+        }
+        expect(raw() == .notDispatched,
+               "a requested episode Load that was never admitted is named, not left pending until the empty deadline")
+        expect(raw(matches: true) == .notDispatched,
+               "a resident title with the previous episode selected is still an undispatched Load")
+        expect(raw(inFlight: true) == .pending,
+               "an admitted or retrying Load is pending, never re-issued")
+        expect(raw(selected: "tt1:1:6") == .pending,
+               "the selected episode is this page's: the Load was admitted and its legs are registering")
+        expect(raw(requested: false) == .pending,
+               "the brief window before the page records its Load stays pending")
+        expect(raw(page: nil, selected: nil) == .pending,
+               "a movie page without a stream path keeps the registration answer")
+        expect(raw(matches: true, streams: false) == .inactive,
+               "an auxiliary-only install is still inactive once the title is resident")
+        expect(raw(loaded: 1, total: 2) == .pending && raw(loaded: 2, total: 2) == .terminal,
+               "registered stream legs decide on progress alone")
+        expect(SourceContributorSettlement.notDispatched.isUnsettled && SourceContributorSettlement.pending.isUnsettled
+               && !SourceContributorSettlement.terminal.isUnsettled && !SourceContributorSettlement.inactive.isUnsettled,
+               "only pending and not-dispatched keep a generation open")
+        expect(SourceSettlementPolicy.decide(raw: .notDispatched, auxiliary: [.terminal], deadlineExpired: false) == .waiting,
+               "an undispatched raw contributor cannot settle the complete set as empty")
+        expect(SourceSettlementPolicy.decide(raw: .notDispatched, auxiliary: [.terminal], deadlineExpired: true) == .settledDeadline,
+               "the deadline still bounds an undispatched Load that recovery could not admit")
+    }
+
+    private static func redispatchBudgetTests() {
+        let first = UUID(), second = UUID()
+        var budget = MetadataRedispatchBudget()
+        expect(budget.claim(.refusedForOwnerTransition, request: first),
+               "a refused request receives one redispatch after the transition settles")
+        expect(!budget.claim(.refusedForOwnerTransition, request: first),
+               "a refused redispatch is never retried in a loop")
+        expect(budget.claim(.identityChanged, request: first),
+               "an identity change after a refusal retry still replays the same request once")
+        expect(!budget.claim(.identityChanged, request: first),
+               "an identity change replays a request at most once")
+        expect(budget.claim(.refusedForOwnerTransition, request: second),
+               "a new host request starts with a fresh budget")
+        expect(!budget.claim(.refusedForOwnerTransition, request: second),
+               "the fresh budget is still one per cause")
     }
 
     private static func expect(_ condition: Bool, _ message: String) {
