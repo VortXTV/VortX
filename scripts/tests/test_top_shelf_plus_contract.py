@@ -1347,7 +1347,7 @@ REDIRECT_CLASS = "final class RedirectDelegate"
 REDIRECT_HOP = "willPerformHTTPRedirection"
 REDIRECT_END = "didCompleteWithError"
 FETCHER_IMPORT = "import ImageIO\n"
-FETCH = "    static func fetch(_ address: String, to temporary: URL) async -> TopShelfPlan.WideFetchEnd {\n"
+FETCH = "    static func fetch(_ address: String, to temporary: URL, maxPixelWidth: Int) async -> TopShelfPlan.WideFetchEnd {\n"
 FETCH_WRITE = "            try jpeg.write(to: temporary, options: .atomic)\n"
 FETCH_REQUEST = "            let (bytes, response) = try await session.bytes(for: request)\n"
 HOP_SECURE = "guard let url = request.url, TopShelfWideArtFetcher.isSecure(url),\n"
@@ -3560,6 +3560,56 @@ def _() -> None:
                                                       "                // Stays in this main-queue delivery turn, as the "
                                                       "settings observer does.\n" + compare,
                                               "            Task { @MainActor in\n" + compare))
+
+
+# A wide image is encoded at the width of this Apple TV's display
+
+WIDE_WIDTH = "private static var wideStoredPixelWidth: Int {"
+WIDTH_READ = "UIScreen.main.nativeBounds"
+WIDTH_RULE = "TopShelfWideArtFetcher.storedPixelWidth(forDisplayWidth:"
+FETCH_WIDTH = "maxPixelWidth: pixelWidth"
+EXAMINE_WIDTH = "maxPixelWidth: maxPixelWidth"
+
+
+def wide_width_contract(writer: str, fetcher: str) -> None:
+    """Every wide image is decoded and encoded at the width of this Apple TV's display, never at the fixed bound.
+
+    The writer reads the display's native width on the main actor and hands the fetcher the width the fetcher's
+    own rule gives for it, so a 1080p Apple TV never decodes or stores a 4K image it cannot show. The pass and the
+    prefetch both read it, and the fetcher encodes at the width it is handed.
+    """
+    code = scan(writer, keep_literals=False)
+    width = squeeze(block(code, WIDE_WIDTH))
+    if WIDTH_READ not in width or WIDTH_RULE not in width:
+        raise ValueError("the stored width is not read from the display through the fetcher's rule")
+    if not re.search(r"@MainActor\s*private\s+static\s+var\s+wideStoredPixelWidth", code):
+        raise ValueError("the display's width is read off the main actor")
+    fetched = calls(code, "TopShelfWideArtFetcher.fetch")
+    if len(fetched) != 1 or FETCH_WIDTH not in squeeze(fetched[0][1]):
+        raise ValueError("the fetcher is not handed the width read for this display")
+    if mentions(code, "maxPixelWidth") and "TopShelfWideArtFetcher.maxPixelWidth" in code:
+        raise ValueError("the writer encodes at the fixed bound instead of the display's width")
+    for anchor in (START_WIDE, PREFETCH):
+        if "wideStoredPixelWidth" not in block(code, anchor):
+            raise ValueError(f"{anchor.split()[-1]} does not read the display's width")
+    fetch = block(scan(fetcher, keep_literals=False), FETCH)
+    examined = calls(fetch, "examine")
+    if len(examined) != 1 or EXAMINE_WIDTH not in squeeze(examined[0][1]):
+        raise ValueError("the fetcher does not encode at the width it is handed")
+
+
+@check("a wide image is encoded at the width the display's own size gives, read on the main actor")
+def _() -> None:
+    wide_width_contract(read(WRITER), read(FETCHER))
+
+
+@check("a writer that encodes at the fixed 4K bound, or a fetcher that ignores the width it is handed, is refused")
+def _() -> None:
+    writer, fetcher = read(WRITER), read(FETCHER)
+    rejects(wide_width_contract, changed(writer, FETCH_WIDTH, "maxPixelWidth: TopShelfWideArtFetcher.maxPixelWidth"),
+            fetcher)
+    rejects(wide_width_contract, changed(writer, "@MainActor " + WIDE_WIDTH, WIDE_WIDTH), fetcher)
+    rejects(wide_width_contract, writer, changed(fetcher, EXAMINE_WIDTH, "maxPixelWidth: Self.maxPixelWidth"))
 
 
 # The workflow runs this contract

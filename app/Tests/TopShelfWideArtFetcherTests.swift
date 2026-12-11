@@ -121,6 +121,12 @@ check(Fetcher.maxSourceBytes == TopShelfPlan.maxWideSourceBytes,
 check(Fetcher.maxPixelWidth == 3840, "a stored image is at most 3840 pixels wide")
 check(Fetcher.maxSourcePixels > 4000 * 2250 && Fetcher.maxSourcePixels < 7680 * 4320,
       "a 4K backdrop is decoded and an 8K one is refused before it is decoded")
+check(Fetcher.storedPixelWidth(forDisplayWidth: 1920) == 1920,
+      "an Apple TV showing 1080p stores 1920 pixels wide, never a 4K image it cannot show")
+check(Fetcher.storedPixelWidth(forDisplayWidth: 3840) == 3840, "an Apple TV showing 4K stores 3840 pixels wide")
+check(Fetcher.storedPixelWidth(forDisplayWidth: 7680) == 3840, "a wider display still stores at most 3840")
+check(Fetcher.storedPixelWidth(forDisplayWidth: 1280) == 1920 && Fetcher.storedPixelWidth(forDisplayWidth: 0) == 1920,
+      "a narrower or unknown display stores 1920, the width the Top Shelf is drawn at on the smallest Apple TV")
 
 // MARK: Pixel size
 
@@ -184,7 +190,7 @@ check(Fetcher.headRefusal(statusCode: 200, mimeType: "IMAGE/PNG",
 
 section("a whole response")
 func examined(_ body: Data?, status: Int = 200, type: String? = "image/png") -> (end: End, jpeg: Data?) {
-    Fetcher.examine(statusCode: status, mimeType: type, body: body ?? Data())
+    Fetcher.examine(statusCode: status, mimeType: type, body: body ?? Data(), maxPixelWidth: Fetcher.maxPixelWidth)
 }
 let accepted = examined(landscape)
 check(accepted.end == .accepted && isJPEG(accepted.jpeg), "a generated 1920 by 1080 PNG is accepted and comes back as JPEG")
@@ -195,6 +201,14 @@ check(acceptedLarge.end == .accepted && inspect(acceptedLarge.jpeg)?.width == 38
       "a 4000 by 2250 image is accepted and comes back 3840 wide")
 check(acceptedLarge.jpeg.map { $0.count <= TopShelfSnapshot.maxWideArtworkBytes } == true,
       "the accepted JPEG fits the stored-image cap that the commit checks")
+let acceptedForHD = large.map { (body: Data) -> (end: End, jpeg: Data?) in
+    Fetcher.examine(statusCode: 200, mimeType: "image/png", body: body,
+                    maxPixelWidth: Fetcher.storedPixelWidth(forDisplayWidth: 1920))
+}
+check(acceptedForHD?.end == .accepted && same(size(acceptedForHD?.jpeg), 1920, 1080),
+      "for a 1080p Apple TV a 4000 by 2250 image is accepted and comes back 1920 by 1080")
+check(landscape.map { Fetcher.examine(statusCode: 200, mimeType: "image/png", body: $0, maxPixelWidth: 0).end } == .refusedType,
+      "a width bound of zero stores nothing")
 let refusedPoster = examined(poster)
 check(refusedPoster.end == .refusedShape && refusedPoster.jpeg == nil, "a 600 by 900 image is refused for its shape")
 check(examined(narrow).end == .refusedShape, "a 1000 by 562 image is refused as too small")
@@ -214,7 +228,8 @@ check(examined(Data(count: Fetcher.maxSourceBytes + 1), type: "image/jpeg").end 
 check(examined(Data()).end == .refusedType, "an empty body is refused")
 let huge = image(5600, 3150)
 check(huge != nil && same(size(huge), 5600, 3150), "a 5600 by 3150 image is drawn and its header read")
-check(huge.map { Fetcher.examine(statusCode: 200, mimeType: "image/png", body: $0).end == .refusedShape } == true,
+check(huge.map { Fetcher.examine(statusCode: 200, mimeType: "image/png", body: $0, maxPixelWidth: Fetcher.maxPixelWidth).end
+                     == .refusedShape } == true,
       "an image with more pixels than the decode bound is refused from its header")
 check(huge.map { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth) == nil } == true,
       "an image with more pixels than the decode bound is never decoded")

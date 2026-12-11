@@ -19,8 +19,18 @@ enum TopShelfWideArtFetcher {
     /// The most bytes read from one response: the plan's cap, so the fetcher and the rule cannot disagree.
     static let maxSourceBytes = TopShelfPlan.maxWideSourceBytes
 
-    /// The widest stored image, in pixels.
+    /// The widest stored image, in pixels: the Top Shelf of an Apple TV showing 4K.
     static let maxPixelWidth = 3840
+
+    /// The narrowest bound a stored image is encoded at: the Top Shelf of an Apple TV showing 1080p.
+    static let minStoredPixelWidth = 1920
+
+    /// The width a stored image is encoded at for a display `displayWidth` pixels wide: that width, kept between
+    /// `minStoredPixelWidth` and `maxPixelWidth`. An Apple TV showing 1080p therefore never decodes, encodes or
+    /// stores a 4K image it cannot show, and an unknown width is treated as the smallest Apple TV.
+    static func storedPixelWidth(forDisplayWidth displayWidth: Int) -> Int {
+        min(maxPixelWidth, max(minStoredPixelWidth, displayWidth))
+    }
 
     /// The most pixels a downloaded image may have before it is decoded, the bound the app already applies to
     /// other artwork it decodes. A small body can declare a huge image, so this is checked from the header,
@@ -158,13 +168,15 @@ enum TopShelfWideArtFetcher {
         return end == .accepted ? nil : end
     }
 
-    /// How a response ends once its whole body has been read, and the JPEG to store when it is accepted.
+    /// How a response ends once its whole body has been read, and the JPEG to store when it is accepted, no wider
+    /// than `maxPixelWidth` (and never wider than the type's own bound).
     ///
     /// The plan's rule decides from the status, the type, the byte count and the pixel size read from the
     /// header. A body that is not an image this fetcher decodes is refused for its type, an image with more
     /// pixels than `maxSourcePixels` for its shape, and a JPEG over `TopShelfSnapshot.maxWideArtworkBytes`
     /// for its size. The body is decoded only once all of that has passed.
-    static func examine(statusCode: Int, mimeType: String?, body: Data) -> (end: TopShelfPlan.WideFetchEnd, jpeg: Data?) {
+    static func examine(statusCode: Int, mimeType: String?, body: Data,
+                        maxPixelWidth: Int) -> (end: TopShelfPlan.WideFetchEnd, jpeg: Data?) {
         let size = pixelSize(of: body)
         let end = TopShelfPlan.wideFetchEnd(statusCode: statusCode, mimeType: mimeType, byteCount: body.count,
                                             pixelWidth: size?.width ?? 0, pixelHeight: size?.height ?? 0)
@@ -172,21 +184,24 @@ enum TopShelfWideArtFetcher {
         guard end == .accepted || end == .refusedShape else { return (end, nil) }
         guard let size else { return (.refusedType, nil) }
         guard end == .accepted, size.width <= maxSourcePixels / size.height else { return (.refusedShape, nil) }
-        guard let jpeg = encodeJPEG(body, maxPixelWidth: maxPixelWidth) else { return (.refusedType, nil) }
+        guard let jpeg = encodeJPEG(body, maxPixelWidth: min(maxPixelWidth, Self.maxPixelWidth)) else {
+            return (.refusedType, nil)
+        }
         guard jpeg.count <= TopShelfSnapshot.maxWideArtworkBytes else { return (.refusedSize, nil) }
         return (.accepted, jpeg)
     }
 
     // MARK: Fetching
 
-    /// Ask `address` for its image and, when it is accepted, write the JPEG to `temporary`.
+    /// Ask `address` for its image and, when it is accepted, write the JPEG to `temporary`, no wider than
+    /// `maxPixelWidth`: the width `storedPixelWidth(forDisplayWidth:)` gives for the display it will be shown on.
     ///
     /// Returns `accepted` only after the whole JPEG is in `temporary`. Every other end leaves `temporary` as
     /// it was. An address that is not https with a host is never asked and is refused for its status, as a
     /// redirect to one is. A request that fails or times out, or a temporary file that cannot be written,
     /// ends `transportError`; a cancelled task ends `cancelled`. Neither says anything about the image. The
     /// caller decides what a cancellation means for its pass, and whether a slot was reached at all.
-    static func fetch(_ address: String, to temporary: URL) async -> TopShelfPlan.WideFetchEnd {
+    static func fetch(_ address: String, to temporary: URL, maxPixelWidth: Int) async -> TopShelfPlan.WideFetchEnd {
         if Task.isCancelled { return .cancelled }
         guard let url = URL(string: address), isSecure(url) else { return .refusedStatus }
         var request = URLRequest(url: url)
@@ -217,7 +232,8 @@ enum TopShelfWideArtFetcher {
             return failedRequestEnd(error)
         }
         if Task.isCancelled { return .cancelled }
-        let examined = examine(statusCode: http.statusCode, mimeType: http.mimeType, body: body)
+        let examined = examine(statusCode: http.statusCode, mimeType: http.mimeType, body: body,
+                               maxPixelWidth: maxPixelWidth)
         guard examined.end == .accepted else { return examined.end }
         guard let jpeg = examined.jpeg else { return .refusedType }
         if Task.isCancelled { return .cancelled }

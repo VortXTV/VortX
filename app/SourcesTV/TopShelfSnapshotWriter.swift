@@ -61,6 +61,12 @@ enum TopShelfSnapshotWriter {
     /// The profile whose titles the wide folder may hold, as `uuidString` ("" with no active profile), or nil
     /// when it holds no composition's files. Another profile's composition wipes the folder first.
     @MainActor private static var wideFolderOwner: String?
+    /// The width every wide image is encoded at on this Apple TV: its display's own width, read on the main actor,
+    /// within the fetcher's bounds. An Apple TV showing 1080p never decodes, encodes or stores a 4K image.
+    @MainActor private static var wideStoredPixelWidth: Int {
+        let bounds = UIScreen.main.nativeBounds
+        return TopShelfWideArtFetcher.storedPixelWidth(forDisplayWidth: Int(max(bounds.width, bounds.height)))
+    }
     /// The parts of the last publication that had titles, so a wide commit or a return to the foreground can
     /// write them again with the wide files on disk now, without selecting anything.
     @MainActor private static var lastComposition: ShelfParts?
@@ -88,6 +94,10 @@ enum TopShelfSnapshotWriter {
 
     /// The longest a wide-art pass runs, in seconds. A pass that runs out leaves its remaining slots undecided.
     private static let widePassBudget: TimeInterval = 60
+    /// How long the playback prefetch waits after a title starts before it asks for the image, so the decode does
+    /// not compete with the player while it fills its first buffers. The prefetch still finishes long before the
+    /// publication made on leaving the player needs the file.
+    private static let widePrefetchDelay: TimeInterval = 20
     /// How long a refused image address is not asked again, and how many such addresses are remembered.
     private static let failedWideLifetime: TimeInterval = 30 * 60
     private static let maxFailedWideAddresses = 64
@@ -474,8 +484,13 @@ enum TopShelfSnapshotWriter {
         widePrefetchTask?.cancel()
         let generation = wideGeneration
         let profileID = profiles.activeID
+        let pixelWidth = wideStoredPixelWidth
+        let delay = UInt64(widePrefetchDelay * 1_000_000_000)
         widePrefetchTask = Task.detached(priority: .utility) {
-            _ = await wideStep(address, slots: nil, profileID: profileID, generation: generation, seconds: widePassBudget)
+            // A prefetch cancelled while it waits asks nothing: its claim fails the fence.
+            try? await Task.sleep(nanoseconds: delay)
+            _ = await wideStep(address, slots: nil, profileID: profileID, generation: generation, seconds: widePassBudget,
+                               pixelWidth: pixelWidth)
         }
     }
 
@@ -1020,8 +1035,9 @@ enum TopShelfSnapshotWriter {
             lastWidePassEnded = Date()
             return
         }
+        let pixelWidth = wideStoredPixelWidth
         let pass = Task.detached(priority: .utility) {
-            await warmWideArtwork(slots: slots, profileID: profileID, generation: generation)
+            await warmWideArtwork(slots: slots, profileID: profileID, generation: generation, pixelWidth: pixelWidth)
             await lease.finish()
         }
         lease.worker = pass
@@ -1167,7 +1183,7 @@ enum TopShelfSnapshotWriter {
     /// after the same ownership check. A fetch that is not committed leaves nothing behind: its own temporary
     /// file is removed, and no final file is ever removed from here. Only a refusal is remembered as failed.
     private static func wideStep(_ address: String, slots: [TopShelfPlan.WideSlot]?, profileID: UUID?,
-                                 generation: UInt64, seconds: TimeInterval) async -> WideStep {
+                                 generation: UInt64, seconds: TimeInterval, pixelWidth: Int) async -> WideStep {
         let claim: WideClaim = await MainActor.run { () -> WideClaim in
             claimWideFetch(address, generation: generation, profileID: profileID, slots: slots)
         }
@@ -1179,7 +1195,7 @@ enum TopShelfSnapshotWriter {
         case .unavailable: return .ended(.transportError)
         case let .fetch(url): temporary = url
         }
-        var end = await fetchWithinBudget(address, to: temporary, seconds: seconds)
+        var end = await fetchWithinBudget(address, to: temporary, seconds: seconds, pixelWidth: pixelWidth)
         var owned = true
         if end == .accepted {
             let committed: WideCommit = await MainActor.run { () -> WideCommit in
@@ -1205,7 +1221,8 @@ enum TopShelfSnapshotWriter {
     /// that ends by itself, its slots all decided or its time used up, records how each slot ended and commits.
     /// A cancelled pass, or one that lost ownership, commits nothing; what it stored is picked up by the next
     /// composition.
-    private static func warmWideArtwork(slots: [TopShelfPlan.WideSlot], profileID: UUID?, generation: UInt64) async {
+    private static func warmWideArtwork(slots: [TopShelfPlan.WideSlot], profileID: UUID?, generation: UInt64,
+                                        pixelWidth: Int) async {
         let started = ProcessInfo.processInfo.systemUptime
         var outcomes: [TopShelfPlan.WideOutcome] = []
         var owned = true
@@ -1218,7 +1235,7 @@ enum TopShelfSnapshotWriter {
                 let remaining = widePassBudget - (ProcessInfo.processInfo.systemUptime - started)
                 if remaining <= 0 { budgetUsed = true; ends.append(.budgetEnded); break }
                 switch await wideStep(address, slots: slots, profileID: profileID, generation: generation,
-                                      seconds: remaining) {
+                                      seconds: remaining, pixelWidth: pixelWidth) {
                 case .lost: owned = false
                 case .skipped: continue
                 case let .ended(end):
@@ -1237,16 +1254,17 @@ enum TopShelfSnapshotWriter {
         }
     }
 
-    /// One fetch, cut short when the pass's remaining time runs out. Ends `budgetEnded` when the time ran out
-    /// first and `cancelled` when the task itself was cancelled; otherwise as the fetch ended.
-    private static func fetchWithinBudget(_ address: String, to temporary: URL,
-                                          seconds: TimeInterval) async -> TopShelfPlan.WideFetchEnd {
+    /// One fetch, encoded `pixelWidth` wide at most, cut short when the pass's remaining time runs out. Ends
+    /// `budgetEnded` when the time ran out first and `cancelled` when the task itself was cancelled; otherwise as
+    /// the fetch ended.
+    private static func fetchWithinBudget(_ address: String, to temporary: URL, seconds: TimeInterval,
+                                          pixelWidth: Int) async -> TopShelfPlan.WideFetchEnd {
         let limit = UInt64(min(max(seconds, 0), widePassBudget) * 1_000_000_000)
         let first = await withTaskGroup(of: TopShelfPlan.WideFetchEnd?.self,
                                         returning: TopShelfPlan.WideFetchEnd?.self) {
             (group: inout TaskGroup<TopShelfPlan.WideFetchEnd?>) async -> TopShelfPlan.WideFetchEnd? in
             group.addTask { () async -> TopShelfPlan.WideFetchEnd? in
-                await TopShelfWideArtFetcher.fetch(address, to: temporary)
+                await TopShelfWideArtFetcher.fetch(address, to: temporary, maxPixelWidth: pixelWidth)
             }
             group.addTask { () async -> TopShelfPlan.WideFetchEnd? in
                 try? await Task.sleep(nanoseconds: limit)
