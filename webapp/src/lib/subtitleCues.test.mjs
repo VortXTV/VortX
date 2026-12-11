@@ -200,6 +200,30 @@ test("ASS: dialogue lines only, the Format line decides the fields, overrides dr
   assert.deepEqual(cues.parseSubtitle(ssa), { format: "ass", cues: [cue(2000, 3000, "Old style")] });
 });
 
+test("a line of unclosed tags or override blocks is read in linear time and kept as text", () => {
+  // An add-on file is untrusted and parsed on the main thread as soon as a title starts: a markup pattern that
+  // scans to the end of the line from every opener would hang the tab for a long line.
+  const size = 1 << 20;
+  const budgetMs = 1000;
+  const timed = (label, text, expected) => {
+    const started = performance.now();
+    const parsed = cues.parseSubtitle(text);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < budgetMs, `${label} took ${Math.round(elapsed)} ms`);
+    assert.equal(parsed?.cues.length, 1, label);
+    assert.equal(parsed.cues[0].text, expected, label);
+  };
+  const srt = (line) => `1\n00:00:01,000 --> 00:00:02,000\n${line}\n`;
+  timed("unclosed <", srt("a" + "<".repeat(size)), "a" + "<".repeat(size));
+  timed("unclosed {\\", srt("a" + "{\\".repeat(size / 2)), "a" + "{\\".repeat(size / 2));
+  const ass = ["[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    `Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,a${"{".repeat(size)}`].join("\n");
+  timed("unclosed { in ASS", ass, "a" + "{".repeat(size));
+  // Closed tags and blocks are still removed, and an opener is never matched across another one.
+  assert.equal(cues.parseSubtitle(srt("<<i>a</i> < b <b>c</b>"))?.cues[0].text, "<a < b c");
+  assert.equal(cues.parseSubtitle(srt("{\\an8}x{\\i1}y{{\\b1}z"))?.cues[0].text, "xy{z");
+});
+
 test("HTML, XML, JSON, prose, binary and files with no usable cue are refused", () => {
   const refused = {
     "an HTML page around an SRT": "<!doctype html><html><body><pre>1\n00:00:01,000 --> 00:00:02,000\nHi</pre></body></html>",

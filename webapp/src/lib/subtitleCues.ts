@@ -168,8 +168,11 @@ function timestampMs(value: string): number | null {
   return ((Number(hours) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000 + Number(fraction.padEnd(3, "0"));
 }
 
-const MARKUP_TAG = /<[^>]*>/g;
-const OVERRIDE_BLOCK = /\{\\[^}]*\}/g;
+// A tag or block never spans another opener, so no start position scans past the next one: a long line of
+// unclosed openers in an untrusted file is read in linear time, never once per opener.
+const MARKUP_TAG = /<[^<>]*>/g;
+const OVERRIDE_BLOCK = /\{\\[^{}]*\}/g;
+const ASS_OVERRIDE = /\{[^{}]*\}/g;
 const ENTITY = /&(amp|lt|gt|quot|apos|#39|nbsp|lrm|rlm);/g;
 const ENTITY_TEXT: Readonly<Record<string, string>> = {
   amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", "#39": "'", nbsp: " ", lrm: "\u200e", rlm: "\u200f",
@@ -229,7 +232,7 @@ function assCue(value: string, fields: string[]): Cue | null {
   const text = parts
     .slice(textAt)
     .join(",")
-    .replace(/\{[^}]*\}/g, "")
+    .replace(ASS_OVERRIDE, "")
     .replace(/\\h/g, " ")
     .split(/\\[Nn]/)
     .map((line) => line.trim())
