@@ -44,12 +44,7 @@ struct PlayerSubtitleAlignmentOwner: Sendable {
         core.ownerAvailable ? .init(applicationEpoch: Lifecycle.shared.read { $0.epoch }) : nil
     }
 }
-enum PlayerExternalSubtitleSelectionResult {
-    case aligned, selectedWithoutAlignment, failed, superseded, needsStop
-    var succeeded: Bool {
-        switch self { case .aligned, .selectedWithoutAlignment: true; default: false }
-    }
-}
+// INSERT_RESULTS
 @MainActor protocol PlayerEngine: AnyObject {
     var activeLoadToken: PlayerLoadToken? { get }
     var subtitleAlignmentRevision: UInt64? { get }
@@ -59,8 +54,81 @@ enum PlayerExternalSubtitleSelectionResult {
         expectedLoad: PlayerLoadToken, expectedRevision: UInt64,
         completion: @escaping (PlayerExternalSubtitleSelectionResult) -> Void) -> UInt64?
     func cancelAutomaticSubtitleAlignment(ifRequestGeneration: UInt64)
+    func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64?
 }
 // INSERT_PRESENTATION
+// INSERT_COMPLETION
+
+// The add-on pairing request signer is never reached: this harness runs no add-on transport.
+enum VortXEdgeAuth { static func signIncludingBody(_ request: inout URLRequest) {} }
+
+// The timing coordinator boundary, in the shapes of SubtitleTimingPlayerPort, SubtitleTimingState and
+// SubtitleCandidateFallback. The double records each pick and runs its mount when the test says, the way
+// the real coordinator does: an attempt number with Automatic subtitle timing on, nil with it off, and the
+// pick's loading row released once its file is on screen. The callers' own fences are what is under test.
+typealias SubtitleTimingDone = @MainActor @Sendable (Bool) -> Void
+typealias SubtitleTimingMountAction = @MainActor (_ attempt: Int?, _ done: @escaping SubtitleTimingDone) -> Void
+typealias SubtitleTimingTrackDone = @MainActor @Sendable (Int?) -> Void
+typealias SubtitleTimingPreparedMountAction = @MainActor (_ file: URL, _ id: SubtitleMountID,
+                                                          _ done: @escaping SubtitleTimingTrackDone) -> Void
+typealias SubtitleTimingCueSource = @Sendable () -> [String]?
+enum SubtitleMountKind: Hashable, Sendable { case addon, pool, file, embedded }
+enum SubtitleMountBase: Hashable, Sendable { case original }
+struct SubtitleMountID: Hashable, Sendable {
+    let subtitleKey: String
+    let base: SubtitleMountBase
+}
+enum SubtitleCandidateFallback { struct Candidate: Sendable { let key: String } }
+typealias SubtitleCandidateProvider = @MainActor () -> [SubtitleCandidateFallback.Candidate]
+enum SubtitleTimingGates {
+    @MainActor static func candidates(failedKey: String, language: String, addon: [AddonSubtitle],
+        pooled: [SubtitlePoolClient.PooledSubtitle], communityContentKey: String?,
+        player: any PlayerEngine, load: PlayerLoadToken) -> [SubtitleCandidateFallback.Candidate] { [] }
+}
+extension PlayerLocalSubtitleSource {
+    var subtitleTimingCues: SubtitleTimingCueSource {
+        let cues: SubtitleTimingCueSource = { nil }
+        return cues
+    }
+}
+@MainActor final class SubtitleTimingCoordinator {
+    struct Pick {
+        let subtitleKey: String
+        let kind: SubtitleMountKind
+        let url: String?
+        let mount: SubtitleTimingMountAction?
+        let onMounted: (@MainActor () -> Void)?
+        let preparesFiles: Bool
+        let language: String?
+        let offersCandidates: Bool
+    }
+    nonisolated static func poolKey(id: String) -> String { "pool:" + id }
+    var picks: [Pick] = []
+    var answers: [Bool] = []
+    var madeFiles = 0
+    func didMount(subtitleKey: String, kind: SubtitleMountKind, url: String?, eligible: Bool = true,
+                  mount: SubtitleTimingMountAction?, onMounted: (@MainActor () -> Void)? = nil,
+                  prepare: SubtitleTimingPreparedMountAction? = nil, cues: SubtitleTimingCueSource? = nil,
+                  language: String? = nil, candidates: SubtitleCandidateProvider? = nil) {
+        picks.append(.init(subtitleKey: subtitleKey, kind: kind, url: url, mount: mount, onMounted: onMounted,
+                           preparesFiles: prepare != nil && cues != nil, language: language,
+                           offersCandidates: candidates != nil))
+    }
+    func makeLocalFile(_ data: Data, format: String) -> URL? {
+        madeFiles += 1
+        return URL(fileURLWithPath: "/subtitle-timing-double/\(madeFiles).\(format)")
+    }
+    func runMount(attempt: Int?) {
+        let index = picks.count - 1
+        guard index >= 0, let mount = picks[index].mount else { preconditionFailure("no pick to mount") }
+        mount(attempt) { [weak self] mounted in self?.mountFinished(mounted, pick: index) }
+    }
+    private func mountFinished(_ mounted: Bool, pick index: Int) {
+        answers.append(mounted)
+        if mounted { picks[index].onMounted?() }
+    }
+}
 
 @MainActor final class VortXSyncManager {
     static let shared = VortXSyncManager()
@@ -122,6 +190,20 @@ enum SubtitlePoolClient {
         return generation
     }
     func cancelAutomaticSubtitleAlignment(ifRequestGeneration generation: UInt64) { canceled.insert(generation) }
+    struct PreparedMount {
+        let file: URL
+        let mount: SubtitleMountID
+        let completion: @MainActor @Sendable (Int?) -> Void
+    }
+    var preparedMounts: [PreparedMount] = []
+    func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64? {
+        preparedMounts.append(.init(file: file, mount: mount, completion: completion))
+        return UInt64(preparedMounts.count)
+    }
+    func finishPreparedMount(track: Int?) {
+        preparedMounts.removeFirst().completion(track)
+    }
     func attemptMount(_ result: PlayerExternalSubtitleSelectionResult) {
         let request = localRequests.removeFirst()
         guard !canceled.contains(request.generation), request.source.permitsUse(),
@@ -151,14 +233,17 @@ enum SubtitlePoolClient {
     var showOptions = false
     var panel: Int? = 1
     var panelRows: [Int] = []
-    var subDelay: Double = 0
-    var pooledSeededOffset = false
-    var subtitleDelayAppliedLoadToken: PlayerLoadToken?
     var notes: [String] = []
+    let subtitleTiming = SubtitleTimingCoordinator()
+    var subtitleTimingAttemptRequest: UInt64?
+    var subtitleAlignmentNotice: String?
+    var addonSubs: [AddonSubtitle] = []
+    var pooledSubs: [SubtitlePoolClient.PooledSubtitle] = []
+    var timingBinds = 0
     func rows(for panel: Int) -> [Int] { [] }
     func refreshPanelRowsPreservingAccessibilityFocus() {}
-    func applyCurrentSubtitleDelayIfReady(force: Bool) {}
-    func restoreSubtitleTimingOffsetIfReady() {}
+    func refreshAddonSubtitleRows() {}
+    func bindSubtitleTiming() { timingBinds += 1 }
     func pooledLabel(_ sub: SubtitlePoolClient.PooledSubtitle) -> String { sub.lang }
     func langName(_ lang: String) -> String { lang }
     func showEngineNote(_ note: String) { notes.append(note) }
@@ -215,20 +300,24 @@ extension PooledPicking {
         get { state.panelRows }
         nonmutating set { state.panelRows = newValue }
     }
-    var subDelay: Double { state.subDelay }
-    var pooledSeededOffset: Bool {
-        get { state.pooledSeededOffset }
-        nonmutating set { state.pooledSeededOffset = newValue }
-    }
-    var subtitleDelayAppliedLoadToken: PlayerLoadToken? {
-        get { state.subtitleDelayAppliedLoadToken }
-        nonmutating set { state.subtitleDelayAppliedLoadToken = newValue }
-    }
     var notes: [String] { state.notes }
+    var subtitleTiming: SubtitleTimingCoordinator { state.subtitleTiming }
+    var subtitleTimingAttemptRequest: UInt64? {
+        get { state.subtitleTimingAttemptRequest }
+        nonmutating set { state.subtitleTimingAttemptRequest = newValue }
+    }
+    var subtitleAlignmentNotice: String? {
+        get { state.subtitleAlignmentNotice }
+        nonmutating set { state.subtitleAlignmentNotice = newValue }
+    }
+    var addonSubs: [AddonSubtitle] { state.addonSubs }
+    var pooledSubs: [SubtitlePoolClient.PooledSubtitle] { state.pooledSubs }
+    /// Apple reports a manual failure through its notice and failed flag, Apple TV through an engine note.
+    var reportedFailure: Bool { state.subtitleLoadFailed || state.subtitleAlignmentNotice != nil || !state.notes.isEmpty }
     func rows(for panel: Int) -> [Int] { state.rows(for: panel) }
     func refreshPanelRowsPreservingAccessibilityFocus() { state.refreshPanelRowsPreservingAccessibilityFocus() }
-    func applyCurrentSubtitleDelayIfReady(force: Bool) { state.applyCurrentSubtitleDelayIfReady(force: force) }
-    func restoreSubtitleTimingOffsetIfReady() { state.restoreSubtitleTimingOffsetIfReady() }
+    func refreshAddonSubtitleRows() { state.refreshAddonSubtitleRows() }
+    func bindSubtitleTiming() { state.bindSubtitleTiming() }
     func pooledLabel(_ sub: SubtitlePoolClient.PooledSubtitle) -> String { state.pooledLabel(sub) }
     func langName(_ lang: String) -> String { state.langName(lang) }
     func showEngineNote(_ note: String) { state.showEngineNote(note) }
@@ -256,36 +345,74 @@ extension PooledPicking {
     let subtitle = SubtitlePoolClient.PooledSubtitle(id: 7, contentKey: "tt123:1:1", lang: "en",
         format: "srt", url: URL(string: "https://subtitles.vortx.tv/subs/tt123/7.srt")!)
     let body = Data("1\n00:00:01,000 --> 00:00:02,000\nHello\n".utf8)
-    // Actual manual route remains ordinary file selection.
+    // A manual pool pick takes the same route as an automatic one: its file goes to the timing coordinator
+    // as a pool mount, and nothing reaches the player until the coordinator runs the mount.
     do {
         let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
         harness.selectPooledSubtitle(subtitle, auto: false)
-        await settle { player.manualAdds == 1 }
-        expect(player.localRequests.isEmpty, "manual pool pick must retain ordinary selection")
-        expect(harness.addedPooledIDs.contains(7), "manual success bookkeeping")
+        await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
+        await settle { timing.picks.count == 1 }
+        let pick = timing.picks[0]
+        expect(pick.subtitleKey == "pool:7" && pick.kind == .pool && pick.url == subtitle.url.absoluteString
+            && pick.language == "en", "manual pool pick reaches the timing coordinator as its own pool mount")
+        expect(pick.preparesFiles && pick.offersCandidates, "a libmpv pick offers prepared files and the quiet check")
+        expect(harness.state.timingBinds >= 1, "the pick binds the timing coordinator to the current player")
+        expect(player.localRequests.isEmpty && player.preparedMounts.isEmpty && player.manualAdds == 0,
+            "nothing mounts before the timing coordinator asks")
+        expect(harness.subtitleLoadingURL == subtitle.url.absoluteString, "the loading row stays until the file is on screen")
+        timing.runMount(attempt: 1)
+        expect(player.localRequests.count == 1, "the coordinator's attempt mounts through the engine attempt")
+        player.attemptMount(.failed)
+        expect(timing.answers == [false] && harness.addedPooledIDs.isEmpty, "a failed mount answers the coordinator")
+        expect(harness.reportedFailure, "a manual pick reports its own failure")
     }
-    // Actual automatic caller passes immutable data and owns its exact engine completion.
+    // Automatic timing on: the caller passes immutable data and owns its exact engine completion.
     do {
         let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
         harness.selectPooledSubtitle(subtitle, auto: true)
         await settle { TestTransport.pending.count == 1 }
         var submitted = body
         TestTransport.finish(submitted)
         submitted[submitted.startIndex] = 57
-        await settle { player.localRequests.count == 1 }
+        await settle { timing.picks.count == 1 }
+        timing.runMount(attempt: 1)
+        expect(player.localRequests.count == 1, "Automatic timing on mounts through the engine attempt")
         expect(player.localRequests[0].source.data == body, "owned Data survives producer mutation")
         expect(player.manualAdds == 0, "automatic caller must not re-enter ordinary download/mount")
+        expect(harness.subtitleTimingAttemptRequest == player.localRequests[0].generation,
+            "the attempt keeps its request number so the coordinator can cancel it")
         player.attemptMount(.aligned)
-        expect(harness.addedPooledIDs.contains(7) && harness.pooledSeededOffset, "aligned outcome and timing bookkeeping")
-        expect(harness.subtitleLoadingURL == nil, "automatic success releases loading latch")
+        expect(timing.answers == [true] && harness.addedPooledIDs.contains(7), "aligned outcome answers and keeps the pick")
+        expect(harness.subtitleLoadingURL == nil && harness.subtitleAlignmentPresentation == nil,
+            "automatic success releases loading latch")
+        expect(!harness.reportedFailure, "automatic success stays quiet")
     }
     // Unreliable/unsupported reference selects the requested raw subtitle through the same receipt.
     do {
         let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
         harness.selectPooledSubtitle(subtitle, auto: true)
         await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
-        await settle { player.localRequests.count == 1 }; player.attemptMount(.selectedWithoutAlignment)
-        expect(harness.addedPooledIDs.contains(7) && !harness.pooledSeededOffset, "raw fallback stays ordinary timing")
+        await settle { timing.picks.count == 1 }; timing.runMount(attempt: 1)
+        player.attemptMount(.selectedWithoutAlignment)
+        expect(timing.answers == [true] && harness.addedPooledIDs.contains(7), "raw fallback stays the requested pick")
+    }
+    // Automatic timing off: libmpv mounts the original file under its pool key and never aligns.
+    do {
+        let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
+        harness.selectPooledSubtitle(subtitle, auto: true)
+        await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
+        await settle { timing.picks.count == 1 }; timing.runMount(attempt: nil)
+        expect(player.localRequests.isEmpty && player.preparedMounts.count == 1 && timing.madeFiles == 1,
+            "Automatic timing off mounts the original file without an attempt")
+        expect(player.preparedMounts[0].mount == SubtitleMountID(subtitleKey: "pool:7", base: .original),
+            "the original file mounts under its pool key")
+        player.finishPreparedMount(track: 3)
+        expect(timing.answers == [true] && harness.addedPooledIDs.contains(7) && harness.subtitleLoadingURL == nil,
+            "the original file on screen keeps the pick and releases the loading row")
     }
     // Every original caller admission is exercised across a real async suspension.
     for mutation in 0..<8 {
@@ -306,8 +433,9 @@ extension PooledPicking {
         }
         TestTransport.finish(body)
         await settle { harness.subtitleLoadingURL == nil }
-        expect(player.localRequests.isEmpty && player.manualAdds == 0, "stale caller cannot begin a mount: \(mutation)")
-        expect(harness.addedPooledIDs.isEmpty && !harness.subtitleLoadFailed && harness.notes.isEmpty,
+        expect(harness.subtitleTiming.picks.isEmpty && player.localRequests.isEmpty && player.manualAdds == 0,
+            "stale caller cannot reach the timing coordinator or begin a mount: \(mutation)")
+        expect(harness.addedPooledIDs.isEmpty && !harness.reportedFailure,
             "automatic stale decision remains silent: \(mutation)")
     }
     do {
@@ -315,26 +443,57 @@ extension PooledPicking {
         harness.selectPooledSubtitle(subtitle, auto: true)
         await settle { TestTransport.pending.count == 1 }; TestTransport.finish(nil)
         await settle { harness.subtitleLoadingURL == nil }
-        expect(player.localRequests.isEmpty && player.manualAdds == 0 && harness.notes.isEmpty
-            && !harness.subtitleLoadFailed, "automatic failed body stays silent without an ordinary retry")
+        expect(harness.subtitleTiming.picks.isEmpty && player.localRequests.isEmpty && player.manualAdds == 0
+            && !harness.reportedFailure, "automatic failed body stays silent without an ordinary retry")
     }
     // The actual caller passes a live consent fence to the deferred engine consumer.
     do {
         let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
         harness.selectPooledSubtitle(subtitle, auto: true)
         await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
-        await settle { player.localRequests.count == 1 }
+        await settle { timing.picks.count == 1 }; timing.runMount(attempt: 1)
+        expect(player.localRequests.count == 1, "the attempt is queued in the engine")
         Lifecycle.shared.revokeConsentAndRegrant()
         expect(!player.localRequests[0].source.permitsUse(), "queued byte consumer must see original fence retirement")
         player.attemptMount(.aligned)
-        expect(player.mounts == 0 && harness.addedPooledIDs.isEmpty, "revoked queued work cannot mount")
+        expect(player.mounts == 0 && harness.addedPooledIDs.isEmpty && timing.answers == [false],
+            "revoked queued work cannot mount")
+    }
+    // The engine may finish a mount after the title changed under it; the caller's own fence keeps the pick out.
+    do {
+        let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
+        harness.selectPooledSubtitle(subtitle, auto: true)
+        await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
+        await settle { timing.picks.count == 1 }; timing.runMount(attempt: 1)
+        harness.communityContentKey = "tt999:1:1"
+        player.attemptMount(.aligned)
+        expect(player.mounts == 1 && harness.addedPooledIDs.isEmpty && timing.answers == [false],
+            "a mount finished for another title answers false and keeps nothing")
+    }
+    // A coordinator run after the pick lost its presentation, or its player, never reaches the engine.
+    for mutation in 0..<2 {
+        let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
+        harness.selectPooledSubtitle(subtitle, auto: true)
+        await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
+        await settle { timing.picks.count == 1 }
+        if mutation == 0 { harness.invalidateSubtitleAlignmentPresentation() } else {
+            harness.coordinator.player = MPVMetalViewController()
+        }
+        timing.runMount(attempt: 1)
+        expect(player.localRequests.isEmpty && player.preparedMounts.isEmpty && timing.answers == [false],
+            "a stale coordinator run cannot mount: \(mutation)")
     }
     // Cancel only the original engine request after download; a same-URL successor must survive.
     do {
         let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
         harness.selectPooledSubtitle(subtitle, auto: true)
         await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
-        await settle { player.localRequests.count == 1 }
+        await settle { timing.picks.count == 1 }; timing.runMount(attempt: 1)
+        expect(player.localRequests.count == 1, "the attempt is queued in the engine")
         let generation = player.localRequests[0].generation
         harness.invalidateSubtitleAlignmentPresentation()
         expect(player.canceled.contains(generation), "caller must retain callee's original cancellation token")
@@ -344,11 +503,15 @@ extension PooledPicking {
         player.attemptMount(.aligned)
         expect(harness.subtitleAlignmentPresentation?.id == successor && harness.subtitleLoadingURL != nil,
             "late canceled completion cannot clear same-URL successor")
+        expect(timing.answers == [false], "the canceled pick answers that it did not mount")
         TestTransport.finish(body)
-        await settle { player.localRequests.count == 1 }; player.attemptMount(.aligned)
-        expect(player.mounts == 1 && harness.addedPooledIDs.contains(7), "successor retains its own authority")
+        await settle { timing.picks.count == 2 }; timing.runMount(attempt: 2)
+        expect(player.localRequests.count == 1, "the successor's attempt is queued in the engine")
+        player.attemptMount(.aligned)
+        expect(player.mounts == 1 && harness.addedPooledIDs.contains(7) && timing.answers == [false, true],
+            "successor retains its own authority")
     }
-    print("PASS actual \(label) pool callers: route, Data ownership, raw fallback, A-B-A, manual revision, engine, consent, cancellation")
+    print("PASS actual \(label) pool callers: timing route, Data ownership, raw fallback, timing off, A-B-A, manual revision, engine, consent, cancellation")
 }
 @main struct TestMain {
     @MainActor static func main() async {
