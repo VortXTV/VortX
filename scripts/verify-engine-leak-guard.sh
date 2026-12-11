@@ -1406,6 +1406,131 @@ push_fails_on_baseline artroutedir shots \
     "baseline route: a baseline path at the remote tip that is not a regular file fails closed" \
     "is not a regular file"
 
+# A baseline at the remote tip that git cannot read refuses the push, naming why: a missing blob
+# (git show fails), then a missing tree above it (git ls-tree fails). The screenshot branch starts
+# below the baseline commit, so nothing but the hook's baseline step reads the missing objects,
+# and the baseline lists the screenshot, so only that step can refuse it for this reason.
+new_repo artrouteread
+printf '# base\n' > "$tmp/artrouteread/README.md"
+git -C "$tmp/artrouteread" add -A
+git -C "$tmp/artrouteread" commit --quiet -m "base"
+git -C "$tmp/artrouteread" checkout --quiet -b shots
+mkdir -p "$tmp/artrouteread/screens"
+git -C "$tmp/artroute" show shots:screens/shot.png > "$tmp/artrouteread/screens/shot.png"
+git -C "$tmp/artrouteread" add -A
+git -C "$tmp/artrouteread" commit --quiet -m "a screenshot"
+git -C "$tmp/artrouteread" checkout --quiet main
+mkdir -p "$tmp/artrouteread/.github"
+printf '%s\n' "$route_entry" > "$tmp/artrouteread/$ROUTE_BASELINE"
+git -C "$tmp/artrouteread" add -A
+git -C "$tmp/artrouteread" commit --quiet -m "list the screenshot"
+push_passes artrouteread main "baseline route: a baseline commit to read from pushes"
+read_blob="$(git -C "$tmp/artrouteread" rev-parse "main:$ROUTE_BASELINE")"
+read_tree="$(git -C "$tmp/artrouteread" rev-parse main:.github)"
+rm -f "$tmp/artrouteread/.git/objects/${read_blob:0:2}/${read_blob:2}"
+if git -C "$tmp/artrouteread" cat-file -e "$read_blob" 2>/dev/null; then
+    bad "baseline route: setup did not remove the baseline blob"
+else
+    push_fails_on_baseline artrouteread shots \
+        "baseline route: a baseline blob at the remote tip that git cannot read fails closed" \
+        "cannot be read"
+fi
+rm -f "$tmp/artrouteread/.git/objects/${read_tree:0:2}/${read_tree:2}"
+if git -C "$tmp/artrouteread" cat-file -e "$read_tree" 2>/dev/null; then
+    bad "baseline route: setup did not remove the tree above the baseline"
+else
+    push_fails_on_baseline artrouteread shots \
+        "baseline route: a tree above the baseline at the remote tip that git cannot read fails closed" \
+        "cannot be read"
+fi
+
+# A baseline filter that exits 1 and prints nothing has not said which hits remain: refused, never
+# read as "none remain". The scanner here wraps the real one and fails that way in its
+# artifact-baseline mode only.
+new_repo artroutefilter
+mkdir -p "$tmp/artroutefilter/.github"
+printf '# reviewed artifact baseline\n' > "$tmp/artroutefilter/$ROUTE_BASELINE"
+git -C "$tmp/artroutefilter" add -A
+git -C "$tmp/artroutefilter" commit --quiet -m "an artifact baseline that lists nothing"
+push_passes artroutefilter main "baseline route: an empty baseline pushes"
+git -C "$tmp/artroutefilter" checkout --quiet -b topic
+mkdir -p "$tmp/artroutefilter/lib"
+printf 'plain text under a library name\n' > "$tmp/artroutefilter/lib/x.so"
+git -C "$tmp/artroutefilter" add -A
+git -C "$tmp/artroutefilter" commit --quiet -m "a library"
+mv "$tmp/artroutefilter/.git/scripts/scan-proprietary-engine.sh" "$tmp/artroutefilter/.git/scripts/real-scan.sh"
+cat > "$tmp/artroutefilter/.git/scripts/scan-proprietary-engine.sh" <<'EOF'
+#!/usr/bin/env bash
+# The real scanner, except that its artifact-baseline mode exits 1 and prints nothing.
+if [ "${1:-}" = artifact-baseline ]; then cat > /dev/null; exit 1; fi
+exec "$(dirname "$0")/real-scan.sh" "$@"
+EOF
+chmod +x "$tmp/artroutefilter/.git/scripts/scan-proprietary-engine.sh"
+push_fails_on_baseline artroutefilter topic \
+    "baseline route: a baseline filter that exits 1 and prints nothing fails closed" \
+    "could not be applied"
+
+# The route trusts the destination's remote-tracking refs and nothing else. A symbolic ref there
+# that ends at a local branch is not the destination's default branch, whether origin/HEAD names
+# the branch directly or through another symbolic ref, or origin/main is itself such a ref: a
+# baseline written in this clone must not let its own file through. Nor may such a ref hide the
+# commits being pushed: origin/HEAD pointed at the branch being pushed leaves them all to be read.
+self_baseline_repo() { # <repo>: origin has main with an empty baseline; topic adds lib/x.so; the local branch selfbl lists it
+    local name="$1" oid
+    new_repo "$name"
+    mkdir -p "$tmp/$name/.github"
+    printf '# reviewed artifact baseline\n' > "$tmp/$name/$ROUTE_BASELINE"
+    git -C "$tmp/$name" add -A
+    git -C "$tmp/$name" commit --quiet -m "an artifact baseline that lists nothing"
+    git -C "$tmp/$name" push --quiet origin main >/dev/null 2>&1
+    git -C "$tmp/$name" checkout --quiet -b topic
+    mkdir -p "$tmp/$name/lib"
+    printf 'plain text under a library name\n' > "$tmp/$name/lib/x.so"
+    git -C "$tmp/$name" add -A
+    git -C "$tmp/$name" commit --quiet -m "a library"
+    oid="$(git -C "$tmp/$name" rev-parse HEAD:lib/x.so)"
+    git -C "$tmp/$name" checkout --quiet -b selfbl main
+    printf '%s lib/x.so # listed in this clone only\n' "$oid" >> "$tmp/$name/$ROUTE_BASELINE"
+    git -C "$tmp/$name" commit --quiet -am "list the library in a local baseline"
+    git -C "$tmp/$name" checkout --quiet topic
+}
+
+push_refuses_local_ref() { # <repo> <label> <baseline the refusal names>
+    push_refuses "$1" topic "$2" name lib/x.so
+    if printf '%s' "$push_out" | grep -qF "Baseline    : $3"; then
+        ok "$2: the refusal names the baseline it read, $3"
+    else
+        bad "$2: the refusal does not name the baseline $3"
+        printf '%s\n' "$push_out" | sed 's/^/      /' >&2
+    fi
+    if git --git-dir="$tmp/$1.git" rev-parse -q --verify refs/heads/topic >/dev/null; then
+        bad "$2: the remote holds topic, the library was published"
+    fi
+}
+
+self_baseline_repo artrouteself
+git -C "$tmp/artrouteself" symbolic-ref refs/remotes/origin/HEAD refs/heads/selfbl
+push_refuses_local_ref artrouteself "baseline route: origin/HEAD names a local branch that lists the file" \
+    "refs/remotes/origin/main:$ROUTE_BASELINE"
+
+self_baseline_repo artroutechain
+git -C "$tmp/artroutechain" symbolic-ref refs/remotes/origin/alias refs/heads/selfbl
+git -C "$tmp/artroutechain" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/alias
+push_refuses_local_ref artroutechain \
+    "baseline route: origin/HEAD names a local branch that lists the file through another symbolic ref" \
+    "refs/remotes/origin/main:$ROUTE_BASELINE"
+
+self_baseline_repo artroutemain
+git -C "$tmp/artroutemain" symbolic-ref refs/remotes/origin/main refs/heads/selfbl
+push_refuses_local_ref artroutemain \
+    "baseline route: origin/main is a symbolic ref to a local branch that lists the file" \
+    "none"
+
+self_baseline_repo artroutetip
+git -C "$tmp/artroutetip" symbolic-ref refs/remotes/origin/HEAD refs/heads/topic
+push_refuses_local_ref artroutetip "baseline route: origin/HEAD names the branch being pushed" \
+    "refs/remotes/origin/main:$ROUTE_BASELINE"
+
 # Content hidden from the marker sweep. A committed .gitattributes can mark engine source
 # binary, -diff or -text, and a NUL byte makes git treat a file as binary; `git grep -I` skips
 # both. The sweep must read every blob as bytes whatever its attributes say. Each case first
