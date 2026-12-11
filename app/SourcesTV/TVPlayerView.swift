@@ -8885,8 +8885,10 @@ struct TVPlayerView: View {
         suppressRapidBufferingRecovery(reason: id < 0 ? "user subtitle off" : "user embedded subtitle")
         rememberSeriesSubtitle(off: id < 0, track: subtitleTracks.first(where: { $0.id == id }), kind: .embedded)
         optimisticSelect(type: "sub", id: id)
-        coordinator.player?.setSubtitleTrack(id)
+        // The delay is reset to the new track's saved or original timing before the track is selected, so its
+        // first cue never shows with the delay of the subtitle before it. Mirror of PlayerScreen.
         noteEmbeddedSubtitleTiming(id)
+        coordinator.player?.setSubtitleTrack(id)
         refreshTracksSoon()
         VXProbe.event("subs", "subs selected \(language)")
     }

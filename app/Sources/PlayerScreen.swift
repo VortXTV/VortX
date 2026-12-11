@@ -10993,8 +10993,10 @@ struct PlayerScreen: View {
             VXProbe.log("subs", "selected embedded track \(id)")
         }
         rememberSeriesSubtitle(off: id < 0, track: subtitleTracks.first(where: { $0.id == id }), kind: .embedded)
-        coordinator.player?.setSubtitleTrack(id)
+        // The delay is reset to the new track's saved or original timing before the track is selected, so its
+        // first cue never shows with the delay of the subtitle before it.
         noteEmbeddedSubtitleTiming(id)
+        coordinator.player?.setSubtitleTrack(id)
     }
 
     private func selectPrimaryPooledSubtitle(_ sub: SubtitlePoolClient.PooledSubtitle) {

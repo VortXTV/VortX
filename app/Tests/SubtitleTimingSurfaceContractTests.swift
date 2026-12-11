@@ -164,11 +164,14 @@ private func mountContract(_ value: String) -> Bool {
         && !value.contains("private func alignAddonSubtitle")
 }
 
-/// Embedded picks and Off reach the coordinator (rule 1 and rule 6).
+/// Embedded picks and Off reach the coordinator (rule 1 and rule 6). A pick resets the delay to the new track's
+/// saved or original timing before the track is selected, so its first cue never shows with the delay of the
+/// subtitle before it.
 private func embeddedContract(_ value: String) -> Bool {
     let pick = functionSection(value, "private func selectPrimarySubtitleTrack(")
     let note = functionSection(value, "private func noteEmbeddedSubtitleTiming(")
-    return pick.contains("noteEmbeddedSubtitleTiming(id)")
+    return containsInOrder(pick, ["noteEmbeddedSubtitleTiming(id)", "coordinator.player?.setSubtitleTrack(id)"])
+        && !containsInOrder(pick, ["coordinator.player?.setSubtitleTrack(id)", "noteEmbeddedSubtitleTiming(id)"])
         && containsInOrder(note, [
             "subtitleTiming.subtitleEnded()",
             "SubtitleTimingCoordinator.embeddedKey(language: track.lang, title: track.title)",
@@ -359,6 +362,11 @@ enum SubtitleTimingSurfaceContractTests {
             requireRejectedMutant("15 \(surfaceName) attempt-less-select-aligns", original: surface) {
                 replaceFirstAfter($0, marker: "private func mountTimedLocalSubtitle(",
                                   old: "lang: lang, owner: alignmentOwner,", with: "lang: lang, owner: owner,")
+            }
+            requireRejectedMutant("16 \(surfaceName) embedded-pick-selected-before-reset", original: surface) {
+                replaceFirstAfter($0, marker: "private func selectPrimarySubtitleTrack(",
+                                  old: "noteEmbeddedSubtitleTiming(id)\n        coordinator.player?.setSubtitleTrack(id)",
+                                  with: "coordinator.player?.setSubtitleTrack(id)\n        noteEmbeddedSubtitleTiming(id)")
             }
         }
 
