@@ -66,16 +66,20 @@ internal class NativeNzbTransport(
     class SelectionUnmatched : IllegalStateException("No NZB file matched the selection")
 
     /**
-     * What an engine that advertises release outcomes says about one create: the post's hash, the verdict it
-     * has stored for that post, whether every article was missing on every provider tried, and whether the
-     * release opened. Never a URL, body or credential.
+     * What an engine that advertises release outcomes says about one create: the post's hash, whether every
+     * article was missing on every provider tried, and whether the release opened. Never a URL, body or
+     * credential. The engine keeps the dead and played book itself ([lookUpReleaseOutcomes]).
      */
     data class ReleaseReport(
         val postHash: String?,
-        val remembered: UsenetReleaseMemory.Verdict?,
-        val missingOnAllProviders: Boolean,
+        val missingOnEveryProvider: Boolean,
         val opened: Boolean,
     )
+
+    /** One lookup, already inside the engine's limits. [servers] holds provider endpoints only. */
+    data class OutcomeLookup(val nzbUrls: List<String>, val postHashes: List<String>, val servers: List<String>) {
+        override fun toString(): String = "OutcomeLookup(links=${nzbUrls.size}, posts=${postHashes.size}, servers=${servers.size})"
+    }
 
     data class Selection(val fileIdx: Int? = null, val fileMustInclude: String? = null,
         val season: Int? = null, val episode: Int? = null) {
@@ -174,6 +178,44 @@ internal class NativeNzbTransport(
             // Always a fresh, causeless Unavailable: a rethrown one can carry a recovered copy as its cause.
             if (error is Unavailable) throw Unavailable(error.reason)
             throw unavailable("error_${error.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Asks the local engine at [base] what it remembers about [lookup]'s links and posts. Only a literal
+     * loopback engine that advertises release outcomes is asked; nothing is sent to any other, and the server
+     * is never started for it.
+     */
+    suspend fun lookUpReleaseOutcomes(base: String, lookup: OutcomeLookup): UsenetOutcomeEngine.Answer =
+        withContext(Dispatchers.IO) {
+            try {
+                val origin = localBase(base)
+                val capability = request(Request.Builder().url("$origin/nzb/capabilities").get().build(), 2_000)
+                if (capability.first != 200) return@withContext UsenetOutcomeEngine.Answer.Unreachable
+                if (!advertisesReleaseOutcomes(capability.second)) return@withContext UsenetOutcomeEngine.Answer.NotAdvertised
+                val response = request(Request.Builder().url("$origin$OUTCOMES_LOOKUP_PATH")
+                    .post(outcomeLookupBody(lookup).toRequestBody("application/json".toMediaType())).build(), 4_000)
+                releaseOutcomes(response.first, response.second, lookup)?.let { UsenetOutcomeEngine.Answer.Answered(it) }
+                    ?: UsenetOutcomeEngine.Answer.Unreachable
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                UsenetOutcomeEngine.Answer.Unreachable
+            }
+        }
+
+    /** Asks the local engine at [base] to forget every release it remembers; true when it did (204). */
+    suspend fun forgetReleaseOutcomes(base: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val origin = localBase(base)
+            val capability = request(Request.Builder().url("$origin/nzb/capabilities").get().build(), 2_000)
+            if (capability.first != 200 || !advertisesReleaseOutcomes(capability.second)) return@withContext false
+            request(Request.Builder().url("$origin$OUTCOMES_FORGET_PATH").post(ByteArray(0).toRequestBody(null)).build(),
+                4_000).first == 204
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -276,19 +318,98 @@ internal class NativeNzbTransport(
             return "http://127.0.0.1:${uri.port}"
         }
 
-        /** True only for the release-outcome contract this app reads (version 1). */
+        /** The engine's code for a release missing on every provider asked: the only failure it records as dead. */
+        const val MISSING_ON_EVERY_PROVIDER = "missing_on_every_provider"
+        const val OUTCOMES_VERSION = 2
+        const val OUTCOMES_LOOKUP_PATH = "/nzb/outcomes"
+        const val OUTCOMES_FORGET_PATH = "/nzb/outcomes/forget"
+        /** The engine refuses a lookup with more entries in any list, or a longer link (400 invalid_request). */
+        const val OUTCOME_LOOKUP_LIMIT = 512
+        const val OUTCOME_LINK_BYTES = 8192
+
+        /** True only for the release-outcome contract this app reads (`"outcomes"`, version 2). */
         fun advertisesReleaseOutcomes(raw: String): Boolean =
-            runCatching { JSONObject(raw).optJSONObject("releaseOutcomes")?.opt("version") == 1 }.getOrDefault(false)
+            runCatching { JSONObject(raw).optJSONObject("outcomes")?.opt("version") == OUTCOMES_VERSION }.getOrDefault(false)
 
         /** The release fields of one create answer; anything malformed reads as absent. */
         fun releaseReport(status: Int, raw: String): ReleaseReport {
             val body = runCatching { JSONObject(raw) }.getOrNull()
-            val remembered = UsenetReleaseMemory.Verdict.entries.firstOrNull { it.wire == body?.opt("releaseVerdict") }
+            val succeeded = status in 200..299
             return ReleaseReport(
                 postHash = UsenetReleaseMemory.validPostHash(body?.opt("postHash") as? String),
-                remembered = remembered,
-                missingOnAllProviders = status !in 200..299 && body?.opt("error") == "missing_on_all_providers",
-                opened = status in 200..299,
+                missingOnEveryProvider = !succeeded && body?.opt("error") == MISSING_ON_EVERY_PROVIDER,
+                opened = succeeded && !(body?.opt("key") as? String).isNullOrEmpty(),
+            )
+        }
+
+        /**
+         * Builds a lookup the engine accepts: at most [OUTCOME_LOOKUP_LIMIT] links (each at most
+         * [OUTCOME_LINK_BYTES] bytes) and well-formed post hashes, each once, in order. Each saved server is reduced
+         * to the provider endpoint the engine compares ([outcomeServer]), so no account name or password ever
+         * leaves in a lookup.
+         */
+        fun outcomeLookup(urls: List<String>, postHashes: List<String>, servers: List<String>): OutcomeLookup = OutcomeLookup(
+            nzbUrls = urls.filter { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= OUTCOME_LINK_BYTES }
+                .distinct().take(OUTCOME_LOOKUP_LIMIT),
+            postHashes = postHashes.mapNotNull(UsenetReleaseMemory::validPostHash).distinct().take(OUTCOME_LOOKUP_LIMIT),
+            servers = servers.mapNotNull(::outcomeServer).distinct().take(OUTCOME_LOOKUP_LIMIT),
+        )
+
+        /**
+         * `nntps://user:password@News.Example:563/8` -> `nntps://news.example:563/1`: scheme, host and port, with the
+         * connection count path the engine's server parser requires. Null for anything else.
+         */
+        fun outcomeServer(raw: String): String? {
+            val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "nntp" && scheme != "nntps") return null
+            val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            if (uri.rawQuery != null || uri.rawFragment != null) return null
+            val port = if (uri.port == -1) (if (scheme == "nntps") 563 else 119) else uri.port
+            if (port !in 1..65535) return null
+            return "$scheme://$host:$port/1"
+        }
+
+        /** The JSON body of a lookup; `servers` is left out when empty, so the engine judges by its last providers. */
+        fun outcomeLookupBody(lookup: OutcomeLookup): String {
+            val body = JSONObject().put("nzbUrls", JSONArray(lookup.nzbUrls)).put("postHashes", JSONArray(lookup.postHashes))
+            if (lookup.servers.isNotEmpty()) body.put("servers", JSONArray(lookup.servers))
+            return body.toString()
+        }
+
+        /**
+         * One answer entry. A posts entry is never dead: a lookup by post hash alone can only hint. Anything
+         * malformed reads as nothing known; an unknown outcome reads as known without a verdict.
+         */
+        fun releaseOutcome(entry: Any?, fromPosts: Boolean): ReleaseOutcome? {
+            val value = entry as? JSONObject ?: return null
+            val hash = UsenetReleaseMemory.validPostHash(value.opt("postHash") as? String) ?: return null
+            fun seconds(raw: Any?): Long? = (raw as? Number)?.takeIf { raw !is Double || raw.isFinite() }?.toLong()
+            value.optJSONObject("deadHint")?.let { hint ->
+                val at = seconds(hint.opt("at")) ?: return ReleaseOutcome.Known(hash)
+                val expires = seconds(hint.opt("expires")) ?: return ReleaseOutcome.Known(hash)
+                return ReleaseOutcome.DeadHint(hash, at, expires)
+            }
+            val outcome = value.opt("outcome") as? String ?: return ReleaseOutcome.Known(hash)
+            val at = seconds(value.opt("at")) ?: return ReleaseOutcome.Known(hash)
+            val expires = seconds(value.opt("expires")) ?: return ReleaseOutcome.Known(hash)
+            return when (outcome) {
+                "dead" -> if (fromPosts) ReleaseOutcome.DeadHint(hash, at, expires) else ReleaseOutcome.Dead(hash, at, expires)
+                "played" -> ReleaseOutcome.Played(hash, at, expires)
+                else -> ReleaseOutcome.Known(hash)
+            }
+        }
+
+        /** The engine's answer to [lookup], or null for a refusal or an answer that does not match the request. */
+        fun releaseOutcomes(status: Int, raw: String, lookup: OutcomeLookup): ReleaseOutcomes? {
+            if (status != 200) return null
+            val body = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            val links = body.optJSONArray("links") ?: return null
+            val posts = body.optJSONArray("posts") ?: return null
+            if (links.length() != lookup.nzbUrls.size || posts.length() != lookup.postHashes.size) return null
+            return ReleaseOutcomes(
+                links = (0 until links.length()).map { releaseOutcome(links.opt(it), fromPosts = false) },
+                posts = (0 until posts.length()).map { releaseOutcome(posts.opt(it), fromPosts = true) },
             )
         }
 

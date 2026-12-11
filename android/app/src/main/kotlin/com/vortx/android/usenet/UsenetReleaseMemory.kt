@@ -13,8 +13,13 @@ import java.security.MessageDigest
  * and labels both kinds; nothing is ever hidden.
  *
  * A release is one post, however many NZB links reach it. An engine that advertises release outcomes returns
- * the post's hash with every create, so a second indexer's link to the same post shares the verdict once the
+ * the post's hash with every create, so a second indexer's link to the same post shares a played mark once the
  * engine has read it. Without a hash a verdict is kept for the link alone.
+ *
+ * Such an engine keeps its own book of dead and played releases (`POST /nzb/outcomes`). Its answers for the links
+ * of an open source list are held here in memory only, never saved, and win over this device's own marks: a dead
+ * verdict comes only from the engine's answer for that very link, and a dead hint (another NZB of the post was
+ * dead) is never read as dead. Without such an engine, this device's own marks are the fallback.
  *
  * Per device, never synced. Only digests are saved: an NZB link can carry an indexer API key, so neither a
  * link nor its host is ever written. Dead verdicts are cleared when a usenet provider is added or changed (a
@@ -51,6 +56,29 @@ class UsenetReleaseMemory(
     }
 
     internal data class Record(val verdict: Verdict, val at: Long)
+
+    /**
+     * What the on-device engine answered for one listed NZB link. [verdict] is null when the engine holds nothing
+     * standing for it (no entry, a known link, or a dead hint). [at] and [expires] are the engine's Unix seconds.
+     */
+    data class EngineAnswer(val url: String, val postHash: String?, val verdict: Verdict?, val at: Long, val expires: Long) {
+        override fun toString(): String = "EngineAnswer(<NZB link>, verdict=$verdict)"
+    }
+
+    /** One engine verdict, in milliseconds like the rest of the memory. */
+    internal data class EngineVerdict(val verdict: Verdict, val at: Long, val expires: Long)
+
+    /** The engine's answers, in memory only, keyed by link digest like the saved memory. */
+    private data class Engine(
+        /** Every link the engine answered for; a null value when it holds no verdict for it. */
+        val answers: Map<String, EngineVerdict?> = emptyMap(),
+        /** Links a play attempt may have changed in the engine's book: asked again, not trusted meanwhile. */
+        val stale: Set<String> = emptySet(),
+        /** Link digest to the full post hash, for lookups by post. Learned from creates and answers. */
+        val posts: Map<String, String> = emptyMap(),
+        /** Advances when every answer is dropped (a provider or account change), so lists ask again. */
+        val generation: Long = 0,
+    )
     private data class Link(val post: String, val at: Long)
     /** [owner] is the digest of the owner that saved the memory ([ownerKey]); null when nothing names one. */
     private data class State(
@@ -65,15 +93,16 @@ class UsenetReleaseMemory(
         internal val owner: String?,
         private val links: Map<String, String>,
         private val releases: Map<String, Record>,
+        private val engine: Map<String, EngineVerdict?>,
         private val clock: () -> Long,
     ) {
-        val isEmpty: Boolean get() = releases.isEmpty()
+        val isEmpty: Boolean get() = releases.isEmpty() && engine.values.all { it == null }
 
         fun verdict(urls: List<String>): Verdict? =
-            if (releases.isEmpty()) null else verdict(links, releases, urls.map(::linkKey), clock())
+            if (isEmpty) null else verdict(links, releases, engine, urls.map(::linkKey), clock())
 
         companion object {
-            val EMPTY = Snapshot(0, null, emptyMap(), emptyMap()) { 0L }
+            val EMPTY = Snapshot(0, null, emptyMap(), emptyMap(), emptyMap()) { 0L }
         }
     }
 
@@ -92,6 +121,8 @@ class UsenetReleaseMemory(
 
     private val lock = Any()
     private var state: State = load()
+    /** Never saved. Guarded by [lock]. */
+    private var engine = Engine()
     private var changes = 0L
     private var captured: Snapshot? = null
     private val revisions = MutableStateFlow(0L)
@@ -99,12 +130,13 @@ class UsenetReleaseMemory(
     /** Advances after every change, for a source list to rebuild its ranking. */
     val changesFlow: StateFlow<Long> = revisions.asStateFlow()
     val revision: Long get() = synchronized(lock) { changes }
-    val recordCount: Int get() = synchronized(lock) { visible().releases.size }
+    /** This device's own marks plus the engine verdicts the open lists were told about. */
+    val recordCount: Int get() = synchronized(lock) { visible().releases.size + engine.answers.values.count { it != null } }
 
     fun snapshot(): Snapshot = synchronized(lock) {
         val current = visible()
         captured?.takeIf { it.owner == current.owner }
-            ?: Snapshot(changes, current.owner, current.links.mapValues { it.value.post }, current.releases, now)
+            ?: Snapshot(changes, current.owner, current.links.mapValues { it.value.post }, current.releases, engine.answers, now)
                 .also { captured = it }
     }
 
@@ -114,6 +146,7 @@ class UsenetReleaseMemory(
      */
     internal fun ownerChanged() {
         synchronized(lock) {
+            engine = Engine(generation = engine.generation + 1)
             changes += 1
             captured = null
         }
@@ -135,41 +168,113 @@ class UsenetReleaseMemory(
     fun recordPlayed(urls: List<String>, postHash: String?) = record(Verdict.PLAYED, urls, postHash)
 
     /** The release opened: tie its links to the post, and a dead verdict for it no longer holds. */
-    fun recordOpened(urls: List<String>, postHash: String?) = mutate { current, at ->
-        val (next, keys) = attach(current, urls.map(::linkKey), postHash, at)
-        next.copy(releases = next.releases.filterNot { (key, record) -> key in keys && record.verdict == Verdict.DEAD })
+    fun recordOpened(urls: List<String>, postHash: String?) {
+        learnPost(urls, postHash)
+        mutate { current, at ->
+            val (next, keys) = attach(current, urls.map(::linkKey), postHash, at)
+            next.copy(releases = next.releases.filterNot { (key, record) -> key in keys && record.verdict == Verdict.DEAD })
+        }
     }
 
     /** Tie the links to the post the engine read, without an outcome of their own. */
-    fun link(urls: List<String>, postHash: String) = mutate { current, at ->
-        attach(current, urls.map(::linkKey), postHash, at).first
+    fun link(urls: List<String>, postHash: String) {
+        learnPost(urls, postHash)
+        mutate { current, at -> attach(current, urls.map(::linkKey), postHash, at).first }
     }
 
-    /** A usenet provider was added or changed: what was missing everywhere may be found now. */
-    fun clearDead() = mutate { current, _ ->
-        current.copy(releases = current.releases.filterValues { it.verdict != Verdict.DEAD })
+    /**
+     * A usenet provider was added or changed: what was missing everywhere may be found now. The engine judges its
+     * own book against the new providers, so every list asks it again.
+     */
+    fun clearDead() {
+        dropEngineAnswers()
+        mutate { current, _ -> current.copy(releases = current.releases.filterValues { it.verdict != Verdict.DEAD }) }
     }
 
     /** The viewer's "Forget remembered releases". */
-    fun forgetAll() = mutate { current, _ -> State(owner = current.owner) }
+    fun forgetAll() {
+        dropEngineAnswers()
+        mutate { current, _ -> State(owner = current.owner) }
+    }
 
     /**
-     * What one routed resolve teaches: an open ties the links to the post and clears a dead verdict (and keeps
-     * a played verdict the engine reports); a failure is dead only when every own-provider attempt reported
-     * the release missing on all providers. A timeout, an indexer refusal or an older engine teaches nothing.
+     * What one routed resolve teaches. Only an engine that advertises release outcomes sends reports, so an older
+     * engine teaches nothing. Such an engine keeps the dead and played book itself (dead only for the very
+     * articles found missing on every provider), so the memory never records dead from a report: it ties the
+     * links to the post the engine read and asks the engine about these links again, which marks the row in
+     * every open list.
      */
     internal fun remember(urls: List<String>, attempts: List<NativeNzbTransport.ReleaseReport?>, opened: Boolean) {
+        if (attempts.all { it == null }) return
+        engineAnswersStale(urls)
+        val last = attempts.lastOrNull()
         val hash = attempts.mapNotNull { it?.postHash }.lastOrNull()
-        if (opened) {
-            val report = attempts.lastOrNull() ?: return
-            if (!report.opened) return
-            recordOpened(urls, report.postHash)
-            if (report.remembered == Verdict.PLAYED) recordPlayed(urls, report.postHash)
-        } else if (attempts.isNotEmpty() && attempts.all { it?.missingOnAllProviders == true }) {
-            recordDead(urls, hash)
-        } else if (hash != null) {
-            link(urls, hash)
+        if (opened && last != null && last.opened) recordOpened(urls, last.postHash)
+        else if (hash != null) link(urls, hash)
+    }
+
+    // ---- Engine answers (in memory only) ----
+
+    /** Take the engine's answers for listed links. A link answered again replaces its earlier answer. */
+    fun applyEngineAnswers(answers: List<EngineAnswer>) = changeEngine { engine ->
+        val next = (if (engine.answers.size + answers.size > ENGINE_CAPACITY) HashMap() else HashMap(engine.answers))
+        val posts = HashMap(engine.posts)
+        val stale = HashSet(engine.stale)
+        for (answer in answers) {
+            val key = linkKey(answer.url)
+            stale -= key
+            validPostHash(answer.postHash)?.let { posts[key] = it }
+            next[key] = answer.verdict?.let { EngineVerdict(it, answer.at * 1000, answer.expires * 1000) }
         }
+        engine.copy(answers = next, stale = stale, posts = if (posts.size > ENGINE_CAPACITY) emptyMap() else posts)
+    }
+
+    /** A play attempt may have changed what the engine remembers for these links: drop their answers, ask again. */
+    fun engineAnswersStale(urls: List<String>) = changeEngine { engine ->
+        val keys = urls.map(::linkKey)
+        engine.copy(answers = engine.answers - keys.toSet(), stale = engine.stale + keys)
+    }
+
+    /** Links to ask the engine about again, by link digest. */
+    fun staleEngineLinks(): Set<String> = synchronized(lock) { engine.stale }
+
+    /** Advances whenever every engine answer was dropped; a list that saw another value asks again. */
+    val engineGeneration: Long get() = synchronized(lock) { engine.generation }
+
+    /** The full post hash each link is known to reach, in order, for a lookup by post. */
+    fun knownPostHashes(urls: List<String>): List<String?> {
+        val keys = urls.map(::linkKey)
+        return synchronized(lock) { keys.map { engine.posts[it] } }
+    }
+
+    private fun dropEngineAnswers() = changeEngine { engine ->
+        engine.copy(answers = emptyMap(), stale = emptySet(), generation = engine.generation + 1)
+    }
+
+    private fun learnPost(urls: List<String>, postHash: String?) {
+        val hash = validPostHash(postHash) ?: return
+        val keys = urls.map(::linkKey)
+        synchronized(lock) {
+            val posts = if (engine.posts.size + keys.size > ENGINE_CAPACITY) HashMap() else HashMap(engine.posts)
+            keys.forEach { posts[it] = hash }
+            engine = engine.copy(posts = posts)
+        }
+    }
+
+    /** Engine answers are never saved, so a change only advances the revision and tells the lists. */
+    private fun changeEngine(change: (Engine) -> Engine) {
+        val changed = synchronized(lock) {
+            val next = change(engine)
+            val visible = next.answers != engine.answers || next.generation != engine.generation ||
+                !engine.stale.containsAll(next.stale)
+            engine = next
+            if (visible) {
+                changes += 1
+                captured = null
+            }
+            visible
+        }
+        if (changed) revisions.value = revision
     }
 
     private fun record(verdict: Verdict, urls: List<String>, postHash: String?) = mutate { current, at ->
@@ -205,6 +310,8 @@ class UsenetReleaseMemory(
         const val PLAYED_LIFETIME_MS = 14L * 86_400_000
         /** How many releases and how many links are kept, newest first. */
         const val CAPACITY = 600
+        /** How many engine answers and post hashes are held in memory before they are dropped and asked again. */
+        private const val ENGINE_CAPACITY = 4_096
 
         @Volatile private var installed: UsenetReleaseMemory? = null
 
@@ -295,6 +402,21 @@ class UsenetReleaseMemory(
                 }
             }
             return state.copy(links = nextLinks, releases = nextReleases) to keys
+        }
+
+        /** The engine's verdict when it holds one for any of the links (newest first), else this device's own. */
+        private fun verdict(
+            links: Map<String, String>, releases: Map<String, Record>, engine: Map<String, EngineVerdict?>,
+            keys: List<String>, at: Long,
+        ): Verdict? {
+            var answered: EngineVerdict? = null
+            for (key in keys) {
+                val answer = engine[key] ?: continue
+                if (at >= answer.expires) continue
+                if (answer.at > (answered?.at ?: Long.MIN_VALUE)) answered = answer
+            }
+            answered?.let { return it.verdict }
+            return if (releases.isEmpty()) null else verdict(links, releases, keys, at)
         }
 
         private fun verdict(links: Map<String, String>, releases: Map<String, Record>, keys: List<String>, at: Long): Verdict? {

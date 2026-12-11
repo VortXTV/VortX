@@ -185,13 +185,22 @@ internal fun UsenetServersSettingsScreen(
 private fun RememberedReleasesSection(memory: UsenetReleaseMemory, onForgotten: () -> Unit) {
     val revision by memory.changesFlow.collectAsState()
     val remembered = remember(revision) { memory.recordCount }
+    // The local engine keeps its own book, which this screen cannot count, so the control stays available
+    // while one runs.
+    val lookups = com.vortx.android.usenet.UsenetOutcomeLookups.installed()
+    val engineMayRemember = remember(revision) { lookups?.engineMayRemember == true }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     Text("Remembered releases")
     Text(
         "This device remembers releases that were missing on all your providers for 30 days, and releases " +
             "that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are " +
             "marked Played fine. Adding or changing a server clears the missing ones.",
     )
-    TextButton(enabled = remembered > 0, onClick = { memory.forgetAll(); onForgotten() }) {
+    TextButton(enabled = remembered > 0 || engineMayRemember, onClick = {
+        memory.forgetAll()
+        lookups?.forgetOnEngine(scope)
+        onForgotten()
+    }) {
         Text("Forget remembered releases")
     }
 }

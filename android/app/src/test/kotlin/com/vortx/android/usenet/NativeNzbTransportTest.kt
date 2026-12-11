@@ -183,8 +183,8 @@ class NativeNzbTransportTest {
         Fixture().use { fixture ->
             for (capabilities in listOf(CAPABILITIES, CAPABILITIES_WITH_RELEASES)) {
                 for ((status, body) in listOf(
-                    Pair(200, """{"key":"${"a".repeat(32)}","postHash":"$hash","releaseVerdict":"played"}"""),
-                    Pair(502, """{"error":"missing_on_all_providers","postHash":"$hash"}"""),
+                    Pair(200, """{"key":"${"a".repeat(32)}","postHash":"$hash"}"""),
+                    Pair(502, """{"error":"missing_on_every_provider","postHash":"$hash"}"""),
                 )) {
                     fixture.handle = { exchange ->
                         when (exchange.requestURI.path) {
@@ -199,8 +199,8 @@ class NativeNzbTransportTest {
                         assertEquals(200, status)
                     } catch (error: NativeNzbTransport.Unavailable) {
                         assertEquals(502, status)
-                        assertEquals("missing_on_all_providers", error.reason)
-                        assertEquals(UsenetLocalFailure.MISSING_ON_ALL_PROVIDERS, UsenetLocalFailure.of(error.reason))
+                        assertEquals("missing_on_every_provider", error.reason)
+                        assertEquals(UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER, UsenetLocalFailure.of(error.reason))
                     }
                     if (capabilities == CAPABILITIES) {
                         assertTrue("an engine that does not advertise outcomes teaches nothing", heard.isEmpty())
@@ -208,8 +208,7 @@ class NativeNzbTransportTest {
                         val report = heard.single()
                         assertEquals(hash, report.postHash)
                         assertEquals(status == 200, report.opened)
-                        assertEquals(status == 502, report.missingOnAllProviders)
-                        assertEquals(if (status == 200) UsenetReleaseMemory.Verdict.PLAYED else null, report.remembered)
+                        assertEquals(status == 502, report.missingOnEveryProvider)
                     }
                 }
             }
@@ -576,7 +575,7 @@ class NativeNzbTransportTest {
 
     companion object {
         internal const val CAPABILITIES = """{"version":1,"raw":true,"multipartYenc":true,"checksumsRequired":true,"archives":["rar4-store","rar5-store","7z-copy"],"operationCancellation":true,"operationIdFormat":"uuid","selection":{"fileIdx":true,"fileMustInclude":true,"episode":true,"fileIdxOrder":"nzb-media-or-archive-entry-order","regexSyntax":"bare-or-js-ims"}}"""
-        internal val CAPABILITIES_WITH_RELEASES = CAPABILITIES.dropLast(1) + ""","releaseOutcomes":{"version":1}}"""
+        internal val CAPABILITIES_WITH_RELEASES = CAPABILITIES.dropLast(1) + ""","outcomes":{"version":2}}"""
         private fun HttpExchange.reply(status: Int, body: String = "") {
             val bytes = body.toByteArray()
             sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())

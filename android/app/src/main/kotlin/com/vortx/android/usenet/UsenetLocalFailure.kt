@@ -16,7 +16,7 @@ internal enum class UsenetLocalFailure {
     INCOMPLETE,
     PROVIDERS_COULD_NOT_FETCH,
     /** Every article was missing on every provider the engine tried: the release is gone from them. */
-    MISSING_ON_ALL_PROVIDERS,
+    MISSING_ON_EVERY_PROVIDER,
     TOO_LARGE,
     OTHER;
 
@@ -26,7 +26,7 @@ internal enum class UsenetLocalFailure {
 
         fun of(reason: String?): UsenetLocalFailure = when {
             reason == null -> OTHER
-            reason.contains("missing_on_all_providers") -> MISSING_ON_ALL_PROVIDERS
+            reason.contains(NativeNzbTransport.MISSING_ON_EVERY_PROVIDER) -> MISSING_ON_EVERY_PROVIDER
             reason.contains("nzb_indexer_error") || reason.contains("nzb_indexer_http_") ||
                 reason.contains("nzb_unreadable") -> INDEXER_REFUSED
             reason.contains("provider_timeout") || reason.startsWith("timeout_") -> PROVIDER_TIMEOUT
@@ -45,7 +45,7 @@ internal enum class UsenetLocalFailure {
          * an indexer refusal: TorBox would fetch the same refused link.
          */
         fun cloudCanRecover(reason: String?): Boolean =
-            of(reason) in setOf(PROVIDER_TIMEOUT, INCOMPLETE, UNSUPPORTED_ARCHIVE, MISSING_ON_ALL_PROVIDERS)
+            of(reason) in setOf(PROVIDER_TIMEOUT, INCOMPLETE, UNSUPPORTED_ARCHIVE, MISSING_ON_EVERY_PROVIDER)
     }
 }
 
@@ -68,7 +68,7 @@ internal object UsenetFailureMessages {
             "This NZB is incomplete or damaged, so it can't be played from your usenet providers. Try another release."
         UsenetLocalFailure.PROVIDERS_COULD_NOT_FETCH ->
             "Your usenet providers couldn't fetch this release. It may have been removed or be incomplete. Try another release."
-        UsenetLocalFailure.MISSING_ON_ALL_PROVIDERS ->
+        UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER ->
             "This release is no longer available on any of your usenet providers. Try another release."
         UsenetLocalFailure.TOO_LARGE -> "This release is too large to open on this device right now. Try another release."
         UsenetLocalFailure.OTHER -> null

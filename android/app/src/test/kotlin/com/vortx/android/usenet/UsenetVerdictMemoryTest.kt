@@ -9,7 +9,8 @@ import org.junit.Test
 /**
  * The usenet release memory: the fixed failure vocabulary, the release report an engine that advertises it
  * returns with each create, the per-device memory and its lifetimes, the routed resolve's rule for what it
- * teaches the memory, and clearing dead verdicts when a provider is added or changed. Mirrors the Apple
+ * teaches the memory (never dead: the engine keeps that book), and clearing dead verdicts when a provider is
+ * added or changed. Mirrors the Apple
  * `UsenetReleaseMemoryTests`.
  */
 class UsenetVerdictMemoryTest {
@@ -28,34 +29,35 @@ class UsenetVerdictMemoryTest {
 
     @Test
     fun missingEverywhereIsItsOwnFixedFailure() {
-        assertEquals(UsenetLocalFailure.MISSING_ON_ALL_PROVIDERS, UsenetLocalFailure.of("create_502_missing_on_all_providers"))
+        assertEquals(UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER, UsenetLocalFailure.of("create_502_missing_on_every_provider"))
         assertEquals(UsenetLocalFailure.PROVIDERS_COULD_NOT_FETCH, UsenetLocalFailure.of("provider_unavailable"))
         assertEquals(UsenetLocalFailure.INCOMPLETE, UsenetLocalFailure.of("article_missing"))
-        val message = UsenetFailureMessages.forLocalReason("missing_on_all_providers").orEmpty()
+        val message = UsenetFailureMessages.forLocalReason("missing_on_every_provider").orEmpty()
         assertTrue(message.contains("any of your usenet providers"))
         assertFalse(message.lowercase().contains("engine"))
-        assertTrue(UsenetLocalFailure.cloudCanRecover("missing_on_all_providers"))
+        assertTrue(UsenetLocalFailure.cloudCanRecover("missing_on_every_provider"))
         assertFalse(UsenetLocalFailure.cloudCanRecover("nzb_indexer_error"))
     }
 
     @Test
     fun releaseReportsAreReadOnlyFromAnEngineThatAdvertisesThem() {
-        assertTrue(NativeNzbTransport.advertisesReleaseOutcomes("""{"version":1,"releaseOutcomes":{"version":1}}"""))
+        assertTrue(NativeNzbTransport.advertisesReleaseOutcomes("""{"version":1,"outcomes":{"version":2}}"""))
         assertFalse(NativeNzbTransport.advertisesReleaseOutcomes("""{"version":1}"""))
-        assertFalse(NativeNzbTransport.advertisesReleaseOutcomes("""{"version":1,"releaseOutcomes":{"version":2}}"""))
-        assertFalse(NativeNzbTransport.advertisesReleaseOutcomes("""{"version":1,"releaseOutcomes":true}"""))
+        assertFalse(NativeNzbTransport.advertisesReleaseOutcomes("""{"version":1,"outcomes":{"version":1}}"""))
+        assertFalse(NativeNzbTransport.advertisesReleaseOutcomes("""{"version":1,"outcomes":true}"""))
+        assertFalse("the old guessed field is not read",
+            NativeNzbTransport.advertisesReleaseOutcomes("""{"version":1,"releaseOutcomes":{"version":1}}"""))
 
-        val opened = NativeNzbTransport.releaseReport(200, """{"key":"abc","postHash":"$hashA","releaseVerdict":"played"}""")
-        assertEquals(NativeNzbTransport.ReleaseReport(hashA, UsenetReleaseMemory.Verdict.PLAYED, missingOnAllProviders = false, opened = true), opened)
-        val missing = NativeNzbTransport.releaseReport(502, """{"error":"missing_on_all_providers","postHash":"$hashB"}""")
-        assertEquals(NativeNzbTransport.ReleaseReport(hashB, null, missingOnAllProviders = true, opened = false), missing)
+        val opened = NativeNzbTransport.releaseReport(200, """{"key":"abc","postHash":"$hashA"}""")
+        assertEquals(NativeNzbTransport.ReleaseReport(hashA, missingOnEveryProvider = false, opened = true), opened)
+        val missing = NativeNzbTransport.releaseReport(502, """{"error":"missing_on_every_provider","postHash":"$hashB"}""")
+        assertEquals(NativeNzbTransport.ReleaseReport(hashB, missingOnEveryProvider = true, opened = false), missing)
         for (bad in listOf(hashA.dropLast(1), hashA.uppercase(), hashA + "0")) {
-            val report = NativeNzbTransport.releaseReport(200, """{"key":"abc","postHash":"$bad","releaseVerdict":"maybe"}""")
-            assertNull(report.postHash)
-            assertNull(report.remembered)
+            assertNull(NativeNzbTransport.releaseReport(200, """{"key":"abc","postHash":"$bad"}""").postHash)
         }
-        assertFalse(NativeNzbTransport.releaseReport(504, """{"error":"provider_timeout"}""").missingOnAllProviders)
-        assertFalse(NativeNzbTransport.releaseReport(502, "not json").missingOnAllProviders)
+        assertFalse(NativeNzbTransport.releaseReport(504, """{"error":"provider_timeout"}""").missingOnEveryProvider)
+        assertFalse(NativeNzbTransport.releaseReport(502, """{"error":"missing_on_all_providers"}""").missingOnEveryProvider)
+        assertFalse(NativeNzbTransport.releaseReport(502, "not json").missingOnEveryProvider)
     }
 
     @Test
@@ -116,33 +118,37 @@ class UsenetVerdictMemoryTest {
     }
 
     @Test
-    fun aResolveRecordsDeadOnlyWhenEveryRouteFoundItMissing() {
+    fun aResolveNeverRecordsDeadItselfAndAsksTheEngineAgain() {
         val memory = memory()
         val link = listOf("https://indexer.example/api?t=get&id=7&apikey=KEY")
-        val missing = NativeNzbTransport.ReleaseReport(hashA, null, missingOnAllProviders = true, opened = false)
-        val timedOut = NativeNzbTransport.ReleaseReport(hashA, null, missingOnAllProviders = false, opened = false)
-        val opened = NativeNzbTransport.ReleaseReport(hashA, null, missingOnAllProviders = false, opened = true)
-        val playedBefore = NativeNzbTransport.ReleaseReport(hashA, UsenetReleaseMemory.Verdict.PLAYED, missingOnAllProviders = false, opened = true)
+        val sibling = listOf("https://other.example/api?t=get&id=9&apikey=KEY2")
+        val missing = NativeNzbTransport.ReleaseReport(hashA, missingOnEveryProvider = true, opened = false)
+        val opened = NativeNzbTransport.ReleaseReport(hashA, missingOnEveryProvider = false, opened = true)
 
+        val before = memory.revision
         memory.remember(link, listOf(null, null), opened = false)
-        assertEquals("an older engine teaches nothing", 0, memory.recordCount)
         memory.remember(link, emptyList(), opened = false)
-        assertEquals("no own-provider attempt teaches nothing", 0, memory.recordCount)
-        memory.remember(link, listOf(missing, timedOut), opened = false)
-        assertNull(memory.verdict(link))
+        assertEquals("an older engine teaches nothing", before, memory.revision)
+        assertTrue(memory.staleEngineLinks().isEmpty())
         memory.remember(link, listOf(missing, missing), opened = false)
-        assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(link))
+        assertNull("a missing release is never recorded dead from a report: the engine's own book says so", memory.verdict(link))
+        assertEquals(0, memory.recordCount)
+        assertTrue("the engine is asked about the release again", UsenetReleaseMemory.linkKey(link[0]) in memory.staleEngineLinks())
+        assertEquals("the post the engine read is known for lookups by post", listOf(hashA), memory.knownPostHashes(link))
+        memory.recordPlayed(sibling, hashA)
+        assertEquals("a played mark for the post reaches every link tied to it", UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(link))
+        memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(link[0], hashA, null, 0, 0)))
+        assertTrue("the engine's answer settles the link", memory.staleEngineLinks().isEmpty())
         memory.remember(link, listOf(missing, opened), opened = true)
-        assertNull("a release that opened is no longer dead", memory.verdict(link))
-        memory.remember(link, listOf(playedBefore), opened = true)
+        assertTrue(UsenetReleaseMemory.linkKey(link[0]) in memory.staleEngineLinks())
         assertEquals(UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(link))
     }
 
     @Test
     fun eachRouteAttemptKeepsOnlyItsLastReport() {
         val attempts = UsenetReleaseMemory.Attempts()
-        val strict = NativeNzbTransport.ReleaseReport(null, null, missingOnAllProviders = false, opened = false)
-        val retried = NativeNzbTransport.ReleaseReport(hashA, null, missingOnAllProviders = true, opened = false)
+        val strict = NativeNzbTransport.ReleaseReport(null, missingOnEveryProvider = false, opened = false)
+        val retried = NativeNzbTransport.ReleaseReport(hashA, missingOnEveryProvider = true, opened = false)
         attempts.begin()
         attempts.heard(strict)
         attempts.heard(retried)

@@ -1,0 +1,264 @@
+package com.vortx.android.usenet
+
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.net.URI
+
+/**
+ * The engine's usenet release outcome contract, read from the shared fixture both apps decode
+ * (scripts/fixtures/usenet-release-outcomes-v1.json): the capability, the create answers and their fixed codes, the
+ * POST /nzb/outcomes request and answer, and what the device memory makes of a dead verdict versus a dead hint.
+ * The Apple runner decodes the same file (app/Tests/UsenetOutcomeContractTests.swift), so the two apps and the
+ * engine cannot drift apart again. No server, provider account or saved app data.
+ */
+class UsenetOutcomeContractTest {
+    private val fixture = JSONObject(listOf(File("../../scripts/fixtures/usenet-release-outcomes-v1.json"),
+        File("scripts/fixtures/usenet-release-outcomes-v1.json")).first { it.exists() }.readText())
+    private val lookup = fixture.getJSONObject("lookup")
+    private val fixtureHash = "28a4d726c0ffee" + "0".repeat(50)
+    private val now = 1_796_990_060_000L
+
+    private class Saved : UsenetReleaseMemory.Storage {
+        var value: String? = null
+        override fun read(): String? = value
+        override fun write(value: String?) { this.value = value }
+    }
+
+    private fun memory(clock: () -> Long = { now }) = UsenetReleaseMemory(Saved(), owner = { "contract" }, now = clock)
+
+    private fun strings(array: JSONArray?): List<String> = array?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
+
+    /** `nntps://news.example:563/8` -> `nntps://news.example:563`: the part of a server the engine keeps. */
+    private fun endpoint(server: String): String = URI(server).let { "${it.scheme}://${it.host}:${it.port}" }
+
+    private fun kind(outcome: ReleaseOutcome?): String = when (outcome) {
+        null -> "nothing"
+        is ReleaseOutcome.Known -> "known"
+        is ReleaseOutcome.Dead -> "dead"
+        is ReleaseOutcome.Played -> "played"
+        is ReleaseOutcome.DeadHint -> "deadHint"
+    }
+
+    private fun entry(from: String, expect: String): Any? {
+        val entries = lookup.getJSONArray("entries")
+        return (0 until entries.length()).map { entries.getJSONObject(it) }
+            .first { it.getString("from") == from && it.getString("expect") == expect }.get("entry")
+    }
+
+    /** The posts entry that carries a dead outcome: the case a lookup by post hash must still read as a hint. */
+    private fun postsEntryWithOutcome(outcome: String): Any? {
+        val entries = lookup.getJSONArray("entries")
+        return (0 until entries.length()).map { entries.getJSONObject(it) }
+            .first { it.getString("from") == "posts" && it.optJSONObject("entry")?.optString("outcome") == outcome }.get("entry")
+    }
+
+    @Test fun `the engine's outcomes capability and fixed codes are the app's`() {
+        val capabilities = fixture.getJSONObject("capabilities")
+        val outcomes = capabilities.getJSONObject("outcomes")
+        assertTrue(NativeNzbTransport.advertisesReleaseOutcomes(capabilities.toString()))
+        val others = fixture.getJSONArray("notAdvertised")
+        for (index in 0 until others.length()) {
+            assertFalse("a capability the engine never sends ($index)",
+                NativeNzbTransport.advertisesReleaseOutcomes(others.get(index).toString()))
+        }
+        assertEquals(outcomes.getString("missingCode"), NativeNzbTransport.MISSING_ON_EVERY_PROVIDER)
+        assertEquals(outcomes.getString("lookup"), NativeNzbTransport.OUTCOMES_LOOKUP_PATH)
+        assertEquals(outcomes.getString("forget"), NativeNzbTransport.OUTCOMES_FORGET_PATH)
+        assertEquals("deadHint", outcomes.getString("hint"))
+        assertEquals(outcomes.getLong("deadSeconds") * 1000, UsenetReleaseMemory.DEAD_LIFETIME_MS)
+        assertEquals(outcomes.getLong("playedSeconds") * 1000, UsenetReleaseMemory.PLAYED_LIFETIME_MS)
+
+        val missing = NativeNzbTransport.MISSING_ON_EVERY_PROVIDER
+        assertEquals(UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER, UsenetLocalFailure.of(missing))
+        assertEquals(UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER, UsenetLocalFailure.of("create_502_$missing"))
+        assertNotEquals("the guessed code is gone", UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER,
+            UsenetLocalFailure.of("missing_on_all_providers"))
+        assertTrue("TorBox may still fetch a release missing on the viewer's own providers",
+            UsenetLocalFailure.cloudCanRecover(missing))
+        assertTrue(UsenetFailureMessages.forLocalReason(missing).orEmpty().contains("any of your usenet providers"))
+    }
+
+    @Test fun `every create answer reads as the contract says`() {
+        val samples = fixture.getJSONArray("create")
+        for (index in 0 until samples.length()) {
+            val sample = samples.getJSONObject(index)
+            val expect = sample.getJSONObject("expect")
+            val report = NativeNzbTransport.releaseReport(sample.getInt("status"), sample.getJSONObject("body").toString())
+            assertEquals("create answer $index", NativeNzbTransport.ReleaseReport(
+                postHash = expect.opt("postHash") as? String,
+                missingOnEveryProvider = expect.getBoolean("missingOnEveryProvider"),
+                opened = expect.getBoolean("opened"),
+            ), report)
+        }
+    }
+
+    @Test fun `the lookup sends the engine's fields, never a provider account, inside the engine's limits`() {
+        val request = lookup.getJSONObject("request")
+        val links = strings(request.getJSONArray("nzbUrls"))
+        val posts = strings(request.getJSONArray("postHashes"))
+        val saved = "nntps://viewer:PROVIDER-SECRET@News.Example:563/8"
+        val built = NativeNzbTransport.outcomeLookup(links, posts, listOf(saved))
+        val text = NativeNzbTransport.outcomeLookupBody(built)
+        val body = JSONObject(text)
+        assertEquals(links, strings(body.getJSONArray("nzbUrls")))
+        assertEquals(posts, strings(body.getJSONArray("postHashes")))
+        assertFalse(text.contains("PROVIDER-SECRET") || text.contains("viewer") || text.contains("@"))
+        assertEquals(strings(request.getJSONArray("servers")), strings(body.getJSONArray("servers")).map(::endpoint))
+        assertTrue(request.keys().asSequence().toSet().containsAll(body.keys().asSequence().toSet()))
+
+        val limit = lookup.getInt("maxEntries")
+        val bytes = lookup.getInt("maxUrlBytes")
+        val many = (0..limit).map { "https://indexer.example/nzb/$it" }
+        val long = "https://indexer.example/nzb/" + "a".repeat(bytes)
+        val bounded = NativeNzbTransport.outcomeLookup(many + long, posts + "nothex", emptyList())
+        assertEquals(limit, bounded.nzbUrls.size)
+        assertFalse(bounded.nzbUrls.contains(long))
+        assertEquals(posts, bounded.postHashes)
+        assertFalse("with no saved provider the engine judges by the providers it last used",
+            JSONObject(NativeNzbTransport.outcomeLookupBody(bounded)).has("servers"))
+    }
+
+    @Test fun `the engine's answer reads entry by entry, and a hint is never dead`() {
+        val request = lookup.getJSONObject("request")
+        val built = NativeNzbTransport.outcomeLookup(strings(request.getJSONArray("nzbUrls")),
+            strings(request.getJSONArray("postHashes")), emptyList())
+        val answer = NativeNzbTransport.releaseOutcomes(200, lookup.getJSONObject("response").toString(), built)
+        val expect = lookup.getJSONObject("expect")
+        assertEquals(strings(expect.getJSONArray("links")), answer?.links?.map(::kind))
+        assertEquals(strings(expect.getJSONArray("posts")), answer?.posts?.map(::kind))
+        assertEquals(ReleaseOutcome.Dead(fixtureHash, 1_796_990_000L, 1_799_582_000L), answer?.links?.first())
+        val entries = lookup.getJSONArray("entries")
+        for (index in 0 until entries.length()) {
+            val sample = entries.getJSONObject(index)
+            val fromPosts = sample.getString("from") == "posts"
+            val value = sample.get("entry").takeUnless { it == JSONObject.NULL }
+            assertEquals("lookup entry $index", sample.getString("expect"),
+                kind(NativeNzbTransport.releaseOutcome(value, fromPosts)))
+        }
+        assertNull("an answer that does not match the request order is dropped whole",
+            NativeNzbTransport.releaseOutcomes(200, """{"links":[],"posts":[]}""", built))
+        val invalid = lookup.getJSONObject("invalid")
+        assertNull(NativeNzbTransport.releaseOutcomes(invalid.getInt("status"), invalid.getJSONObject("body").toString(), built))
+    }
+
+    @Test fun `a dead verdict sinks only its own link and the device memory stays the fallback`() {
+        val memory = memory()
+        val deadLink = "https://indexer.example/getnzb/abc.nzb?apikey=K"
+        val otherLink = "https://other-indexer.example/getnzb/same-post.nzb?apikey=K2"
+        val playedLink = "https://indexer.example/getnzb/played.nzb?apikey=K"
+        val unseenLink = "https://indexer.example/getnzb/unseen.nzb?apikey=K"
+        memory.recordPlayed(listOf(unseenLink), null)
+        memory.applyEngineAnswers(UsenetReleaseOutcomes.engineAnswers(
+            urls = listOf(deadLink, otherLink, playedLink, unseenLink),
+            knownPostHashes = listOf(null, null, null, null),
+            outcomes = ReleaseOutcomes(
+                links = listOf(NativeNzbTransport.releaseOutcome(entry("links", "dead"), false),
+                    NativeNzbTransport.releaseOutcome(entry("links", "deadHint"), false),
+                    NativeNzbTransport.releaseOutcome(entry("links", "played"), false), null),
+                posts = emptyList()),
+            postHashes = emptyList()))
+        assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(deadLink)))
+        assertNull("another link of the post with only a dead hint is never dead", memory.verdict(listOf(otherLink)))
+        assertEquals(UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(listOf(playedLink)))
+        assertEquals("a link the engine knows nothing about falls back to the device memory",
+            UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(listOf(unseenLink)))
+        assertNull("an engine verdict ends when the engine says it expires",
+            memory(clock = { 1_799_582_001_000L }).also { later ->
+                later.applyEngineAnswers(UsenetReleaseOutcomes.engineAnswers(listOf(deadLink), listOf(null),
+                    ReleaseOutcomes(listOf(NativeNzbTransport.releaseOutcome(entry("links", "dead"), false)), emptyList()),
+                    emptyList()))
+            }.verdict(listOf(deadLink)))
+
+        memory.applyEngineAnswers(UsenetReleaseOutcomes.engineAnswers(listOf(otherLink), listOf(fixtureHash),
+            ReleaseOutcomes(listOf(null), listOf(NativeNzbTransport.releaseOutcome(postsEntryWithOutcome("dead"), true))),
+            listOf(fixtureHash)))
+        assertNull("a post looked up by its hash is never dead, even if an answer says so", memory.verdict(listOf(otherLink)))
+        val snapshot = memory.snapshot()
+        assertEquals(UsenetReleaseMemory.Verdict.DEAD, snapshot.verdict(listOf(deadLink)))
+        assertNull(snapshot.verdict(listOf(otherLink)))
+
+        val before = memory.revision
+        memory.engineAnswersStale(listOf(deadLink))
+        assertNotEquals(before, memory.revision)
+        assertTrue(UsenetReleaseMemory.linkKey(deadLink) in memory.staleEngineLinks())
+        assertNull("a link the engine may have changed is asked again and not trusted meanwhile", memory.verdict(listOf(deadLink)))
+        memory.forgetAll()
+        assertNull("forgetting clears the engine's answers too", memory.verdict(listOf(playedLink)))
+    }
+
+    @Test fun `one source list asks once, marks rows before playback, and asks again only when needed`() = runBlocking {
+        val memory = memory()
+        val asked = ArrayList<NativeNzbTransport.OutcomeLookup>()
+        var advertised = true
+        var running = false
+        val engine = UsenetOutcomeEngine { request ->
+            if (!running) return@UsenetOutcomeEngine UsenetOutcomeEngine.Answer.Unreachable
+            if (!advertised) return@UsenetOutcomeEngine UsenetOutcomeEngine.Answer.NotAdvertised
+            asked += request
+            val links = request.nzbUrls.map { link ->
+                if (link.contains("dead")) ReleaseOutcome.Dead(fixtureHash, 1_796_990_000L, 1_799_582_000L) else null
+            }
+            UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(links, request.postHashes.map { null }))
+        }
+        val lookups = UsenetOutcomeLookups(memory, engine, servers = { listOf("nntps://viewer:SECRET@news.example:563/8") })
+        val dead = "https://indexer.example/getnzb/dead.nzb?apikey=K"
+        val fine = "https://indexer.example/getnzb/fine.nzb?apikey=K"
+        val later = "https://indexer.example/getnzb/later-dead.nzb?apikey=K"
+
+        lookups.ask(listOf(dead, fine), "film", this)?.join()
+        assertTrue("with no local engine running nothing is asked", asked.isEmpty())
+        running = true
+        lookups.ask(listOf(dead, fine), "film", this)?.join()
+        assertEquals(listOf(listOf(dead, fine)), asked.map { it.nzbUrls })
+        assertEquals(listOf("nntps://news.example:563"), asked.single().servers.map(::endpoint))
+        assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(dead)))
+        assertNull(memory.verdict(listOf(fine)))
+
+        lookups.ask(listOf(dead, fine), "film", this)?.join()
+        assertEquals("the same list never asks twice for the same rows", 1, asked.size)
+        lookups.ask(listOf(dead, fine, later), "film", this)?.join()
+        assertEquals("a row that arrives later is asked on its own", listOf(later), asked.last().nzbUrls)
+        memory.engineAnswersStale(listOf(fine))
+        lookups.ask(listOf(dead, fine, later), "film", this)?.join()
+        assertEquals("a row a play attempt may have changed is asked again", listOf(fine), asked.last().nzbUrls)
+        lookups.ask(listOf(dead, fine), "next episode", this)?.join()
+        assertEquals("a new source list asks again", listOf(dead, fine), asked.last().nzbUrls)
+
+        advertised = false
+        val count = asked.size
+        lookups.ask(listOf(dead, fine), "older engine", this)?.join()
+        lookups.ask(listOf(dead, fine), "older engine", this)?.join()
+        assertEquals("an engine without outcomes is never asked", count, asked.size)
+    }
+
+    @Test fun `forgetting remembered releases asks the engine to forget its own and the lists ask again`() = runBlocking {
+        val memory = memory()
+        var forgot = 0
+        var running = false
+        val engine = object : UsenetOutcomeEngine {
+            override suspend fun lookUp(request: NativeNzbTransport.OutcomeLookup) = UsenetOutcomeEngine.Answer.Unreachable
+            override fun isAvailable() = running
+            override suspend fun forget(): Boolean { forgot += 1; return running }
+        }
+        val lookups = UsenetOutcomeLookups(memory, engine, servers = { emptyList() })
+        val link = "https://indexer.example/getnzb/dead.nzb?apikey=K"
+        assertFalse("with no local engine the control depends on this device's own marks", lookups.engineMayRemember)
+        running = true
+        assertTrue("a running engine may remember releases this screen cannot count", lookups.engineMayRemember)
+        memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(link, fixtureHash, UsenetReleaseMemory.Verdict.DEAD,
+            1_796_990_000L, 1_799_582_000L)))
+        val generation = memory.engineGeneration
+        lookups.forgetOnEngine(this).join()
+        assertEquals("the engine is asked once to forget", 1, forgot)
+        assertNull(memory.verdict(listOf(link)))
+        assertNotEquals("every list asks the engine again", generation, memory.engineGeneration)
+    }
+}

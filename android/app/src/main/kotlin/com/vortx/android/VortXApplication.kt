@@ -284,6 +284,33 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     } }
 
 
+    /// Lets an open source list ask the running local engine what it remembers about its usenet rows. The lookup
+    /// never starts the engine: until playback or another feature has started it, nothing is asked. Only the
+    /// endpoints of the current owner's enabled providers are sent, never an account name or password.
+    private fun installUsenetOutcomeLookups(memory: UsenetReleaseMemory) {
+        val keys by lazy { DebridKeys(this) }
+        val providers by lazy {
+            com.vortx.android.usenet.UsenetProviderStore(this, keys::readDownloadOwner, keys::mutateCurrentUsenetOwner)
+        }
+        val transport by lazy {
+            com.vortx.android.usenet.NativeNzbTransport(serverBase = { com.vortx.android.engine.VortxServer.baseUrlOrNull() })
+        }
+        val engine = object : com.vortx.android.usenet.UsenetOutcomeEngine {
+            override suspend fun lookUp(request: com.vortx.android.usenet.NativeNzbTransport.OutcomeLookup) =
+                com.vortx.android.engine.VortxServer.baseUrlOrNull()?.let { transport.lookUpReleaseOutcomes(it, request) }
+                    ?: com.vortx.android.usenet.UsenetOutcomeEngine.Answer.Unreachable
+            override fun isAvailable(): Boolean = com.vortx.android.engine.VortxServer.baseUrlOrNull() != null
+            override suspend fun forget(): Boolean =
+                com.vortx.android.engine.VortxServer.baseUrlOrNull()?.let { transport.forgetReleaseOutcomes(it) } == true
+        }
+        val servers: () -> List<String> = {
+            val read = providers.snapshot() as? com.vortx.android.usenet.UsenetProviderRead.Available
+            read?.let { com.vortx.android.usenet.NativeNzbInputs.saved(it.servers.servers) }.orEmpty()
+        }
+        com.vortx.android.usenet.UsenetOutcomeLookups.install(
+            com.vortx.android.usenet.UsenetOutcomeLookups(memory, engine, servers))
+    }
+
     /// Warm the media-server store from disk at process start (idempotent), so a Plex/Jellyfin/Emby server
     /// connected in a previous run is queryable for direct-play sources on the very first detail page WITHOUT
     /// the user opening Settings. Dormant + cheap when no server is connected (an empty prefs read); it never
@@ -351,7 +378,9 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         applicationScope.launch {
             runCatching {
                 val preferences = getSharedPreferences(UsenetReleaseMemory.PREFERENCES_FILE, Context.MODE_PRIVATE)
-                UsenetReleaseMemory.install(UsenetReleaseMemory(UsenetReleaseMemory.PreferencesStorage(preferences)))
+                val memory = UsenetReleaseMemory(UsenetReleaseMemory.PreferencesStorage(preferences))
+                UsenetReleaseMemory.install(memory)
+                installUsenetOutcomeLookups(memory)
             }.onFailure { Log.w(TAG, "Usenet release memory unavailable; sources rank as before") }
         }
         startIPTVCleanupReplay()
