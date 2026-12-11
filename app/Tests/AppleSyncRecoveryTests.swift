@@ -369,6 +369,19 @@ private typealias VortXSyncManager = Manager
         expect(acknowledged.uploads == 1 && !acknowledged.nativeDurablePushPending,
                "a worker that wakes after Sync now uploaded everything does not upload again")
 
+        // Another upload acknowledged the queue while this worker slept, leaving only the durable flag set.
+        let flagOnly = WorkerHost()
+        flagOnly.nativeMutationDidCommit(credentialCapture: flagOnly.credentialAuthority.capture())
+        let flagWorker = flagOnly.pendingSync!
+        await settle { FixtureSleep.sleepers == 1 }
+        flagOnly.nativePushQueue.acknowledge(flagOnly.nativePushQueue.generation, accepted: true)
+        expect(!flagOnly.nativePushQueue.hasPendingPush && flagOnly.nativeDurablePushPending,
+               "only the durable flag is left set while the worker sleeps")
+        FixtureSleep.wakeAll()
+        await flagWorker.value
+        expect(flagOnly.uploadsStarted == 0 && !flagOnly.nativeDurablePushPending,
+               "a worker that wakes to nothing queued clears the durable flag without uploading")
+
         let colliding = WorkerHost()
         colliding.nativeMutationDidCommit(credentialCapture: colliding.credentialAuthority.capture())
         let waitingWorker = colliding.pendingSync!
