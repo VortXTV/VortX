@@ -225,6 +225,7 @@ jobs:
           --tests com.vortx.android.engine.StreamRankingKeepInstantSourceTest
           --tests com.vortx.android.sources.SeriesSourceStickyWatchedClassTest
           --tests com.vortx.android.ui.viewmodel.WantedAddonPreparationBudgetTest
+          --tests com.vortx.android.player.BingeQualityAdmissionTest
           --tests com.vortx.android.engine.SourceListVerdictLabelsTest
           --tests com.vortx.android.ui.components.SourceRowSpokenStateTest
           --tests 'com.vortx.android.engine.NativeOwnAccountSourcesTest.malformed own row is held without losing valid siblings or raw source bytes'
