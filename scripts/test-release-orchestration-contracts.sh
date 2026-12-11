@@ -1381,10 +1381,22 @@ intel_runner_status=0
 grep -rEq 'runs-on: *macos-[0-9]+-intel' "$REPO_ROOT/.github/workflows" || intel_runner_status=$?
 [ "$intel_runner_status" -eq 1 ] || fail "no workflow runs on an Intel macOS image"
 ok "no workflow runs on an Intel macOS image"
-# Swift source tests compile with the Xcode the job selected (DEVELOPER_DIR), never a hardcoded app path.
+# Swift source tests compile with the Xcode the job selected (DEVELOPER_DIR), never a hardcoded app path. Each
+# holds that refusal rule itself, so a change to it re-runs the source contracts on pull requests and on main.
+readonly SOURCE_CONTRACTS_WF="$REPO_ROOT/.github/workflows/source-contracts.yml"
+source_contract_paths() {
+    awk -v trigger="  $1:" '$0 == trigger {list=1; next} /^  [a-z_-]+:$/ {list=0} list && /^      - "/' "$SOURCE_CONTRACTS_WF"
+}
+pull_request_paths="$(source_contract_paths pull_request)"
+push_paths="$(source_contract_paths push)"
+[ -n "$pull_request_paths" ] && [ -n "$push_paths" ] || fail "source-contracts.yml path filters not found"
 for swift_test in test-native-qr-join.cjs test-subtitle-mount-owner.cjs test-tv-upnext-precheck.cjs; do
     require_absent "$swift_test uses the selected Xcode" '/Applications/Xcode\.app' "$REPO_ROOT/scripts/$swift_test"
     require_grep "$swift_test reads DEVELOPER_DIR" 'process\.env\.DEVELOPER_DIR' "$REPO_ROOT/scripts/$swift_test"
+    require_grep "$swift_test re-runs source contracts on pull requests" "^      - \"scripts/${swift_test//./\\.}\"\$" \
+        <(printf '%s\n' "$pull_request_paths")
+    require_grep "$swift_test re-runs source contracts on main" "^      - \"scripts/${swift_test//./\\.}\"\$" \
+        <(printf '%s\n' "$push_paths")
 done
 # In CI an unset DEVELOPER_DIR (no Xcode selection) fails the Swift source test before anything compiles.
 developer_dir_status=0
