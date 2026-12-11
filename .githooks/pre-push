@@ -108,8 +108,9 @@ if [ -z "$tips" ]; then
 fi
 
 # --- 3. native binaries: every new commit, no override, no network --------------------
-# The artifacts probe flags compiled libraries, xcframeworks, engine-prelocalize output and
-# any blob that starts with Mach-O, ELF or ar header bytes, in the commits this push adds.
+# The artifacts probe flags compiled libraries, xcframeworks and frameworks, engine-prelocalize
+# output, archives and app packages, Git LFS pointers, and any blob that starts with native or
+# archive header bytes, in the commits this push adds.
 # It runs before the visibility check and the override below, and neither can change its
 # answer: the override exists for engine source going to a remote of unknown visibility,
 # while a native binary belongs on no remote but the private engine repositories, which
@@ -122,7 +123,7 @@ if [ -n "$new_commits" ]; then
         1)
             say ""
             say "================================================================================"
-            say " PUSH BLOCKED  native binaries or engine build output in this push"
+            say " PUSH BLOCKED  native binaries, archives or engine build output in this push"
             say "================================================================================"
             say ""
             say "  Destination : $remote_name  ->  $remote_url"
@@ -134,7 +135,10 @@ if [ -n "$new_commits" ]; then
             say "    Remove the file from every commit in this push (amend or rebase the local"
             say "    commits; a later commit that deletes it does not help, because the blob"
             say "    still travels with the earlier one), then push again. Built engine bytes"
-            say "    stay in ignored directories and never enter a commit."
+            say "    stay in ignored directories and never enter a commit. Archives and app"
+            say "    packages are refused because they can carry a native library past every"
+            say "    other rule, and Git LFS pointers because their objects are out of reach of"
+            say "    this scan."
             say ""
             say "    Only commits that no remote-tracking ref of '$remote_name' contains are read."
             say "    If the commits listed are already on the destination (a remote this clone"

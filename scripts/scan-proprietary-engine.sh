@@ -87,7 +87,14 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #        package carries a native library past every other rule;
 #      - the blob starts with Mach-O (feedface feedfacf cefaedfe cffaedfe, fat cafebabe and
 #        fat64 cafebabf), ELF (7f454c46) or ar ("!<arch>\n") header bytes, whatever the file
-#        is called.
+#        is called; or with zip (504b0304, empty archive 504b0506), gzip (1f8b), xz
+#        (fd377a585a00), zstd (28b52ffd) or 7z (377abcaf271c) header bytes; or is a tar
+#        archive ("ustar" at offset 257); or is a PE image ("MZ" whose header offset at 0x3c
+#        points at "PE\0\0" inside the blob, so text that merely starts with MZ passes);
+#      - the blob is a Git LFS pointer (it starts with the "version https://git-lfs.github.com
+#        /spec/v1" line, or the pre-release hawser spec line): the real object lives on the
+#        LFS server, out of reach of every content scan here.
+#    Header bytes, PE images and LFS pointers are all reported as rule "magic".
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
 #    is still seen. Submodule entries (gitlinks) are skipped: they carry no blob.
 ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
@@ -122,8 +129,18 @@ bundle_suffixes = tuple(sys.argv[4].split())
 engine_archives = sys.argv[5].split()
 if not (exts and archive_suffixes and bundle_suffixes and engine_archives):
     die("artifact rule lists are empty, refusing to report clean")
-MAGIC = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
-         b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\x7fELF", b"!<arch>\n")
+MAGIC = (
+    # Mach-O (thin, fat, fat64), ELF, ar
+    b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\x7fELF", b"!<arch>\n",
+    # zip (local header, empty archive), gzip, xz, zstd, 7z
+    b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd",
+    b"7z\xbc\xaf\x27\x1c",
+    # Git LFS pointers: the current spec line and the pre-release one git-lfs still reads
+    b"version https://git-lfs.github.com/spec/v1", b"version https://hawser.github.com/spec/v1",
+)
+HEAD_BYTES = 512        # covers the PE header offset at 0x3c and the tar magic at 257
+CHUNK = 1 << 20
 HEX = re.compile(rb"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 def git(args, data):
@@ -213,9 +230,38 @@ for commit, path, oid in entries:
         queued.add(oid)
         need.append(oid)
 
-# First bytes of each candidate blob, one cat-file process for all of them. A writer thread
-# feeds the oids so a large answer never deadlocks against a full input pipe.
-heads = {}
+def read_blob(out, oid, size):
+    """Stream one blob from git cat-file --batch. Returns its first HEAD_BYTES and the four
+    bytes a PE header offset points at (empty when the blob is not an MZ image with an
+    offset inside it), wherever in the blob they sit."""
+    head, pe, pe_at, pos = b"", b"", -1, 0
+    while pos < size:
+        chunk = out.read(min(size - pos, CHUNK))
+        if not chunk:
+            die("short read on blob %s" % oid.decode("ascii", "replace"))
+        if len(head) < HEAD_BYTES:
+            head += chunk[:HEAD_BYTES - len(head)]
+            if pe_at < 0 and len(head) >= 0x40 and head[:2] == b"MZ":
+                at = int.from_bytes(head[0x3c:0x40], "little")
+                if at + 4 <= size:
+                    pe_at = at
+        if pe_at >= 0 and len(pe) < 4:
+            start = pe_at + len(pe) - pos
+            if 0 <= start < len(chunk):
+                pe += chunk[start:start + 4 - len(pe)]
+        pos += len(chunk)
+    if out.read(1) != b"\n":
+        die("unexpected git cat-file output")
+    if 0 <= pe_at and pe_at + 4 <= len(head):
+        pe = head[pe_at:pe_at + 4]
+    return head, pe
+
+def magic_rule(head, pe):
+    return head.startswith(MAGIC) or head[257:262] == b"ustar" or pe == b"PE\0\0"
+
+# Every candidate blob, one cat-file process for all of them. A writer thread feeds the oids
+# so a large answer never deadlocks against a full input pipe.
+magic = {}
 if need:
     p = subprocess.Popen(["git", "cat-file", "--batch"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -233,19 +279,8 @@ if need:
         h = out.readline().split()
         if len(h) != 3 or h[0] != o or h[1] != b"blob":
             die("could not read blob %s" % o.decode("ascii", "replace"))
-        size = int(h[2])
-        head = out.read(min(size, 8))
-        left = size - len(head)
-        if len(head) != min(size, 8):
-            die("short read on blob %s" % o.decode("ascii", "replace"))
-        while left > 0:
-            chunk = out.read(min(left, 1 << 20))
-            if not chunk:
-                die("short read on blob %s" % o.decode("ascii", "replace"))
-            left -= len(chunk)
-        if out.read(1) != b"\n":
-            die("unexpected git cat-file output")
-        heads[o] = head
+        head, pe = read_blob(out, o, int(h[2]))
+        magic[o] = magic_rule(head, pe)
     writer.join()
     if p.wait() != 0:
         die("git cat-file failed")
@@ -257,7 +292,7 @@ def shown(path):
 w = sys.stdout.buffer
 for commit, path, oid, rule in hits:
     if rule is None:
-        if not heads[oid].startswith(MAGIC):
+        if not magic[oid]:
             continue
         rule = b"magic"
     w.write(b"ARTIFACT " + commit + b" " + shown(path) + b" " + oid + b" " + rule + b"\n")
