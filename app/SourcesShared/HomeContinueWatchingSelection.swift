@@ -75,6 +75,9 @@ enum HomeContinueWatchingSelection {
         let selection: TraktPlaybackShadow.ContinueWatchingSelection
         let context: Context
         var nextEpisodes: [TraktNextEpisodeOffer] = []
+        /// The empty "Waiting for this profile's..." placeholder. Its captured context can turn current
+        /// once the profile settles, so a presenter selects again instead of reusing it as accepted data.
+        var awaitsProducer = false
         var intent: Intent { Intent(context: context, source: selection.source,
                                     traktSessionID: selection.sessionID, simklSessionID: selection.simklSessionID) }
     }
@@ -186,7 +189,7 @@ enum HomeContinueWatchingSelection {
             usesEngineHistory: profiles.activeUsesEngineHistory, nativeTarget: nil)
         var selection = TraktPlaybackShadow.ContinueWatchingSelection(items: [], source: .local, sessionID: nil)
         selection.status = "Waiting for this profile's acknowledged account and Continue Watching settings…"
-        return Snapshot(selection: selection, context: context)
+        return Snapshot(selection: selection, context: context, awaitsProducer: true)
     }
 
     @MainActor static func current(
@@ -209,8 +212,9 @@ enum HomeContinueWatchingSelection {
         var unavailable = TraktPlaybackShadow.ContinueWatchingSelection(items: [], source: .local, sessionID: nil)
         unavailable.status = "Waiting for this profile's acknowledged account and Continue Watching settings…"
         if !context.preferences.isSupported { unavailable.status = "This Continue Watching source is unsupported. Choose Local / VortX, Trakt, or SIMKL in Settings." }
+        let waiting = Snapshot(selection: unavailable, context: context, awaitsProducer: true)
         guard context.isCurrent(core: core, profiles: profiles) else {
-            return Snapshot(selection: unavailable, context: context)
+            return waiting
         }
 
         // One original provider read admission for this synchronous presentation assembly.
@@ -226,7 +230,7 @@ enum HomeContinueWatchingSelection {
             if requested != .local { selection.status = "This profile uses Local / VortX history. A service rail needs this profile's own account." }
         } else if requested == .trakt {
             guard let owner = providerOwner,
-                  context.isCurrent(owner: owner) else { return Snapshot(selection: unavailable, context: context) }
+                  context.isCurrent(owner: owner) else { return waiting }
             selection = (shadow ?? .shared).continueWatchingSelection(
                 fallback: localItems,
                 libraryItems: core.library?.catalog ?? [],
@@ -242,7 +246,7 @@ enum HomeContinueWatchingSelection {
             if !SIMKLAuth.isConfigured { selection.status = "SIMKL is unavailable in this build." }
             else if let session = SIMKLAuth.storedSessionID {
                 guard let owner = providerOwner,
-                      context.isCurrent(owner: owner) else { return Snapshot(selection: unavailable, context: context) }
+                      context.isCurrent(owner: owner) else { return waiting }
                 let state = SIMKLContinueWatchingShadow.shared.snapshot(context: context, session: session, owner: owner)
                 selection.simklSessionID = session
                 selection.items = state.items.map {
@@ -262,16 +266,16 @@ enum HomeContinueWatchingSelection {
         selection.items = ContinueWatchingPreferences.bounded(selection.items, window: context.preferences.window, now: Date(),
             activity: { $0.state.lastWatched }, identity: { $0.type + "|" + $0.id })
         guard context.isCurrent(core: core, profiles: profiles) else {
-            return Snapshot(selection: unavailable, context: context)
+            return waiting
         }
         if selection.source == .trakt, let sessionID = selection.sessionID {
             guard TraktAuth.storedSessionID == sessionID else {
-                return Snapshot(selection: unavailable, context: context)
+                return waiting
             }
         }
         if selection.source == .simkl, let sessionID = selection.simklSessionID {
             guard SIMKLAuth.storedSessionID == sessionID else {
-                return Snapshot(selection: unavailable, context: context)
+                return waiting
             }
         }
         var result = Snapshot(selection: selection, context: context)
@@ -280,7 +284,7 @@ enum HomeContinueWatchingSelection {
                 intent: result.intent, owner: owner, paused: selection.items, now: Date())
         }
         if selection.source != .local, let owner = providerOwner, !context.isCurrent(owner: owner) {
-            return Snapshot(selection: unavailable, context: context)
+            return waiting
         }
         guard result.intent.isCurrent(core: core, profiles: profiles) else {
             // A deliberately unavailable/disconnected service has no action capability, but its
@@ -298,7 +302,7 @@ enum HomeContinueWatchingSelection {
                 // Construct only the inert presentation: no actionable offers survive this path.
                 return Snapshot(selection: selection, context: context)
             }
-            return Snapshot(selection: unavailable, context: context)
+            return waiting
         }
         return result
     }

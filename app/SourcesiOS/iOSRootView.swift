@@ -1264,12 +1264,14 @@ struct iOSHomeView: View {
     /// remains intact; only observer/hero inputs are capped at thirty.
     private func refreshContinueWatchingPresentation(localItems: [CoreCWItem]? = nil, selectionChanged: Bool = true) {
         let incoming = localItems ?? localContinueWatchingItems
+        // A cached waiting placeholder is never accepted data: its captured context can turn current
+        // once the profile settles, so every publication selects again until a real producer lands.
         let reusable = !selectionChanged ? cachedContinueWatching.flatMap { cached in
-            cached.selection.intent.isCurrent(core: core, profiles: profiles) ? cached : nil
+            (!cached.selection.awaitsProducer && cached.selection.intent.isCurrent(core: core, profiles: profiles)) ? cached : nil
         } : nil
         let input = reusable?.localInput ?? AppleHomeHistoryProjection.inputKey(incoming)
         if localItems != nil, selectionChanged, let cached = cachedContinueWatching,
-           cached.localInput == input,
+           !cached.selection.awaitsProducer, cached.localInput == input,
            cached.selection.intent.isCurrent(core: core, profiles: profiles) { return }
         let snapshot: HomeContinueWatchingSelection.Snapshot
         if let cached = reusable {
@@ -1305,8 +1307,10 @@ struct iOSHomeView: View {
 
     private func refreshContinueWatchingAfterHistoryReceipt() {
         // The source payload already updated a current producer. A receipt only needs to
-        // reselect a snapshot captured before the account/profile binding finished settling.
-        guard cachedContinueWatching?.selection.intent.isCurrent(core: core, profiles: profiles) != true else { return }
+        // reselect a snapshot captured before the account/profile binding finished settling,
+        // or the waiting placeholder, which is never a producer even once its context is current.
+        if let cached = cachedContinueWatching, !cached.selection.awaitsProducer,
+           cached.selection.intent.isCurrent(core: core, profiles: profiles) { return }
         refreshContinueWatchingPresentation(selectionChanged: false)
     }
 
@@ -1753,7 +1757,12 @@ struct iOSHomeView: View {
         // Re-tapping the active Home tab pops any pushed detail back to root (#22); the scroll-to-top
         // above then lands on the root anchor. Switching tabs never bumps, so pushes survive switches.
         .popToRootOnBump(TabScrollKeys.home, path: pathBinding)
-        .onValueChange(of: path.count) { onNavigationDepthChanged?($0) }
+        .onValueChange(of: path.count) { depth in
+            onNavigationDepthChanged?(depth)
+            // The Mac shell always passes isActive: true, so the isActive observer below never fires there.
+            // Popping a pushed detail back to the root recaptures a row retired or left waiting meanwhile.
+            if depth == 0, !playbackGate.playerActive { refreshContinueWatchingAfterHistoryReceipt() }
+        }
         .onAppear { onNavigationDepthChanged?(path.count) }
         // Hidden tabs stay mounted (opacity-switched) and never hit onDisappear, so quiet the ambient
         // hero rotation while this is not the visible tab and re-arm it on return (#24 main-thread work).
