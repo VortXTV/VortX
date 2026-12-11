@@ -458,6 +458,7 @@ jobs:
       - run: node --test scripts/tests/engine-cache-scope.test.mjs
       - run: bash scripts/test-source-contracts-changed.sh
       - run: ruby scripts/tests/source-contracts-gate.test.rb
+      - run: bash scripts/test-upload-engine-private-material.sh
 
   # The one required check. It passes only when changes succeeded, no job failed or was cancelled, and
   # every suite ran when changes said the suites had to run. Dispatch runs report per job instead.

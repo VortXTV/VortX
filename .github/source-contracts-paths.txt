@@ -117,6 +117,7 @@ scripts/test-subtitle-timing-surface.sh
 scripts/test-sync-candidate-read-fence.mjs
 scripts/test-sync-derived-document-revisions.sh
 scripts/test-tv-search-collections.sh
+scripts/test-upload-engine-private-material.sh
 scripts/test-usenet-release-memory.sh
 scripts/tests/engine-cache-scope.test.mjs
 scripts/tests/fixtures/subtitle-timing-contract.json
@@ -135,6 +136,7 @@ scripts/tests/test_release_native_snapshot_argv.py
 scripts/tests/test_subtitle_timing_twins.py
 scripts/tests/test_top_shelf_plus_contract.py
 scripts/tests/test_tv_hidden_up_reveal.py
+scripts/upload-engine-private-material.sh
 scripts/verify-aether-dovi-processed.py
 scripts/verify-android-release-version.sh
 scripts/verify-ci-direct-beta.py
