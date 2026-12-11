@@ -35,7 +35,7 @@ object VortXMotion {
     /// Reduced-motion-aware spec: collapses to an instant [snap] when the system's
     /// `Settings.Global.ANIMATOR_DURATION_SCALE` is 0 (the same signal `MainActivity.animationsReduced`
     /// reads for the splash exit — the Android-native analogue of Reduce Motion, per the translation
-    /// table in ANDROID-PLAN.md §0), dropping the transform/opacity animation entirely rather than
+    /// table in CONTRIBUTING.md), dropping the transform/opacity animation entirely rather than
     /// slowing it down.
     fun <T> stateAware(reducedMotion: Boolean): AnimationSpec<T> =
         if (reducedMotion) snap() else state()

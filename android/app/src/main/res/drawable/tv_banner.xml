@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Android TV launcher banner (S13). Leanback/Google TV shows this tile for the app on the home row, so a
+  Android TV launcher banner. Leanback/Google TV shows this tile for the app on the home row, so a
   TV build MUST declare `android:banner` (the MissingTvBanner lint this catalog previously suppressed with
-  a "scheduled for S13" note; that note is now retired in app/build.gradle.kts). The documented banner
+  a "scheduled" note; that note is now retired in app/build.gradle.kts). The documented banner
   metric is 320x180 xhdpi; a vector renders crisp at any density, so this is a 320x180-viewport vector
   rather than a raster set.
 

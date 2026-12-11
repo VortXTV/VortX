@@ -68,41 +68,12 @@ Outputs land at `android/app/build/outputs/apk/full/release/*.apk` and
   android/app/build/outputs/apk/full/release/*.apk
 ```
 
-## CI signing (GitHub Actions)
+## CI signing
 
-Keep signing secrets in the protected `engine-ci` GitHub environment. Do not store them as
-repository-wide secrets. The dedicated `.github/workflows/android-release.yml` consumes the
-authoritative `VORTX_*` names directly. `VORTX_KEYSTORE_PATH` is intentionally the base64 keystore
-blob at the workflow boundary; Gradle receives the path of the decoded temporary file.
-
-The ordinary `.github/workflows/android.yml` uses the parallel `ANDROID_*` names so it can decide
-whether to add an optional signed-release proof to its mandatory debug build. If
-`ANDROID_KEYSTORE_BASE64` is absent, only those signed-release proof steps are skipped. A requested
-Gradle Release task itself still fails closed when any of its four mapped inputs is missing.
-
-Set both naming sets in `engine-ci` from the same verified credential source:
-
-| Dedicated release secret   | Ordinary CI secret              | Value                              |
-| -------------------------- | ------------------------------- | ---------------------------------- |
-| `VORTX_KEYSTORE_PATH`      | `ANDROID_KEYSTORE_BASE64`       | Base64 of the keystore binary.     |
-| `VORTX_KEYSTORE_PASSWORD`  | `ANDROID_KEYSTORE_PASSWORD`     | The verified store password.       |
-| `VORTX_KEY_ALIAS`          | `ANDROID_KEY_ALIAS`             | The alias present in the keystore. |
-| `VORTX_KEY_PASSWORD`       | `ANDROID_KEY_PASSWORD`          | The verified private-key password. |
-
-Produce the base64 blob for `ANDROID_KEYSTORE_BASE64`:
-
-```bash
-# macOS
-base64 -i vortx-upload.jks | pbcopy
-
-# Linux (no line wrapping)
-base64 -w0 vortx-upload.jks
-```
-
-The ordinary CI workflow maps its GitHub secrets onto the Gradle env vars:
-`ANDROID_KEYSTORE_PASSWORD` -> `VORTX_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` -> `VORTX_KEY_ALIAS`,
-`ANDROID_KEY_PASSWORD` -> `VORTX_KEY_PASSWORD`, and the decoded keystore path ->
-`VORTX_KEYSTORE_PATH`.
+Release signing in CI uses protected secrets that never enter the repository. When the keystore
+secret is absent, as on forks and pull requests, `.github/workflows/android.yml` skips only its
+optional signed-release proof steps. A requested Gradle Release task still fails closed when any of
+its four signing inputs is missing.
 
 Both release APKs and the Play AAB must pass `scripts/verify-android-release-signing.sh`. That verifier
 requires the pinned production certificate, rejects the Android Debug identity, requires APK
@@ -113,7 +84,6 @@ Signature Scheme v2 for APKs, and performs strict signed-entry verification for 
 Because sideloaded updates must be signed by the same certificate, replacing the keystore breaks
 in-place updates for existing installs (users would have to uninstall and reinstall). Rotate only when
 you accept that break, or use the Android signing key rotation flow (`apksigner rotate`) if you have
-adopted an APK Signature Scheme v3 rotation lineage. Update the pinned certificate, both protected
-environment naming sets, and the private recovery copy together whenever the keystore changes. A
-successful CI build is not sufficient proof unless the produced APKs and AAB pass the pinned-signer
-verification step.
+adopted an APK Signature Scheme v3 rotation lineage. A keystore change also requires updating the
+pinned certificate that the verifier checks. A successful CI build is not sufficient proof unless the
+produced APKs and AAB pass the pinned-signer verification step.

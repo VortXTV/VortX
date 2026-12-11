@@ -1492,7 +1492,7 @@ check("resume VTTs carry cues (timeline rebase)",
       red: resume.totalVTTs > 0 && resume.nonEmptyVTTs == 0,
       detail: "nonEmpty=\(resume.nonEmptyVTTs)/\(resume.totalVTTs) (field: unbroken 51B empty docs on the resume play)")
 
-// --- Scenario 3: mixed-codec audio (the CEO's 4-language file shape) ---
+// --- Scenario 3: mixed-codec audio (a reported 4-language file shape) ---
 let mixed = runScenario(name: "fresh-mixedcodec", fixture: "fixture-mixedcodec.mkv",
                         startAt: 0, consumeSeconds: 6)
 check("mixed-codec master keeps one named primary without an alternate",
@@ -1530,7 +1530,7 @@ judgeConsumer("resume", consumerResume, playSeconds: 65)
 
 }   // end !onlySelection
 
-// --- REAL-CONSUMER SELECTION gate: the CEO's build 191 field shape (5 mixed-codec dubs, 5 text subs) ---
+// --- REAL-CONSUMER SELECTION gate: a reported field shape (5 mixed-codec dubs, 5 text subs) ---
 let selectionHold = 22.0
 let selection = selectionScenario(
     name: "manyaudio", fixture: "fixture-manyaudio.mkv", playSeconds: 12,

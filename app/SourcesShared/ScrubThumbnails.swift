@@ -865,7 +865,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// (RGBA/BGRA - the first three channels are colour on both, so a <30 test on bytes [off..off+2] holds).
     /// A libmpv 4K/HDR/DV capture can JPEG-decode to a 16-bit-per-component or otherwise non-32bpp CGImage; for
     /// those the byte striding + <30 threshold are meaningless and previously flagged EVERY frame as black,
-    /// silently discarding all community frames on the owner's Mac. So anything that is not a safe 8-bit/32bpp
+    /// silently discarding all community frames on a tester's Mac. So anything that is not a safe 8-bit/32bpp
     /// buffer returns false (NOT black) - never discard a real frame on a layout we cannot sample.
     #if canImport(AppKit)
     // nonisolated: pure pixel sampling with no main-actor state, so the nonisolated `decodeCapturedFrame`

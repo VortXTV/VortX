@@ -3,7 +3,7 @@
     <!-- Minimal framework theme to host Compose; no AppCompat/Material-Components dependency. -->
     <style name="Theme.VortX" parent="@android:style/Theme.Material.NoActionBar" />
 
-    <!-- Cold-start splash via the AndroidX SplashScreen API (S01, ANDROID-PLAN.md §0 translation
+    <!-- Cold-start splash via the AndroidX SplashScreen API (CONTRIBUTING.md translation
          table): brand gold mark (ic_vortx_mark, the fixed brand gradient, never the live accent) on
          warm obsidian canvas, per DESIGN-SYSTEM.md §2 "Splash". Framework-drawn on API 31+; the
          compat library paints the same background+icon itself on 26-30, so minSdk 26 gets a uniform

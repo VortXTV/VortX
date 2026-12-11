@@ -1,7 +1,7 @@
 'use strict';
 
 // Capture/extract/verify only. No process launch, compiler, app, network or preferences.
-// A separately reviewed root-owned parent supplies the fresh retained app/build directory.
+// The caller supplies the fresh retained app/build directory.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');

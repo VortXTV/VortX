@@ -148,7 +148,7 @@ import kotlin.math.roundToLong
 /// configured engine, or display/output capabilities.
 // Two opt-in annotations, deliberately: kotlin.OptIn satisfies the Kotlin compiler's own experimental-API
 // check; androidx.annotation.OptIn is the separate one Android Lint's UnsafeOptInUsageError looks for
-// (S01 lint-config baseline surfaced this -- ExoPlayerEngine(context) below, inside an inline `remember`
+// (the lint-config baseline surfaced this -- ExoPlayerEngine(context) below, inside an inline `remember`
 // lambda, was flagged even though it's lexically inside this function).
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 @OptIn(UnstableApi::class)

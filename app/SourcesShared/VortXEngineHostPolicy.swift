@@ -2,7 +2,7 @@ import Foundation
 
 /// EXTERNAL ENGINE MODE, the pure decisions.
 ///
-/// The CEO's ask is "let the Mac do the heavy lifting so the Apple TV can spend its whole chip on showing
+/// The goal is "let the Mac do the heavy lifting so the Apple TV can spend its whole chip on showing
 /// Dolby Vision". The one thing that cannot move is the DECODE: Dolby Vision reaches the panel as a
 /// DV-signalled elementary stream emitted by the device in the HDMI chain, so the Apple TV is always the
 /// decoder (see `AVPlayerEngine.loadFile`'s Tech Talk 503 note). What CAN move is everything upstream of the

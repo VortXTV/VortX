@@ -2,7 +2,6 @@
  * Link one fresh actual dec_sub.c plus genuine converter/libass dependencies.
  * global must be the real initialized idle client's mpv_global retained through
  * every decoder call and destruction. No VO, player/account, HTTP or model.
- * The earlier 74-case receipt is historical and is not replayed/relabeled.
  */
 #include <stdbool.h>
 #include <stdio.h>

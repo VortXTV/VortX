@@ -33,9 +33,6 @@ it or wrap the Session's nonrecursive lease into the original source authority.
 `dispatchCapturedNativeActions` is an ordinary current-action adapter to the
 existing Session. It is **not** a historical import API. Never translate watched
 history into current-time `mark_watched` or `report_progress` actions through it.
-Typed owner-history, exact raw checkpoint/export, complete-account budgeting,
-peer handling and SDK activation have separate gates; this queue primitive does
-not enable them.
 
 ## Focused verification
 
@@ -50,6 +47,3 @@ The FIFO lane uses the complete production primitive, authority/error/JSON owner
 and genuine XCTest discovery. The Session lane compiles the real Facade/Session;
 its kernel, transport and checkpoint collaborators are synthetic. Neither lane
 proves the native C ABI, system credentials, physical-device behavior or a release.
-Both retain compiler/runtime/source receipts under ignored `app/build` output.
-The shared explicit native fixture inputs include the primitive so the normal
-live-ABI and existing complete-Facade harnesses keep their actual source closure.

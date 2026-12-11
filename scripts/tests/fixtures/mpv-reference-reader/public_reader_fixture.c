@@ -1,6 +1,6 @@
-/* Recovery v2 fixture proposal / UNCOMPILED / UNRUN. No installed app, account or real service.
+/* Fixture proposal / UNCOMPILED / UNRUN. No installed app, account or real service.
  * Reuse the exact controlled loopback/mux implementation without executing its
- * old direct-demux/39-case main. Root pins this required source macro and all
+ * old direct-demux/39-case main. The build pins this required source macro and all
  * its actual includes; no silent fallback to a historical implementation. */
 #ifdef NDEBUG
 #undef NDEBUG
@@ -8,7 +8,7 @@
 int vpr_legacy_direct_fixture_not_run(void);
 #define main vpr_legacy_direct_fixture_not_run
 #ifndef VPR_GENUINE_RIG_SOURCE
-#error "Root must pin the current literal genuine loopback/mux source"
+#error "Pin VPR_GENUINE_RIG_SOURCE to the current literal genuine loopback/mux source"
 #endif
 #include VPR_GENUINE_RIG_SOURCE
 #undef main

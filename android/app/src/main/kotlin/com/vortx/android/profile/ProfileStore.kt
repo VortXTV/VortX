@@ -1489,7 +1489,7 @@ class ProfileStore private constructor(context: Context) {
      * Collapse ACCIDENTAL duplicate secondaries: when two or more non-owner profiles share the same name
      * (trimmed, case-insensitive), an EMPTY one (no watch overlay) is almost always a cross-device sync
      * artifact, the same person's profile re-created with a fresh id on another device, so the union
-     * keeps both and the user sees a second "Daksh" a delete cannot clear. Drop AND tombstone the empty
+     * keeps both and the user sees a second "Alex" a delete cannot clear. Drop AND tombstone the empty
      * duplicate. A profile that carries its OWN watch history is NEVER auto-removed. Mirrors Apple
      * `collapseEmptyDuplicateSecondaries`.
      */

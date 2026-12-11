@@ -6,7 +6,7 @@
 #include "libavformat/network.h"
 #include "genuine_observation.h"
 #ifndef GENUINE_TCP_SOURCE
-#error "Root must bind GENUINE_TCP_SOURCE to the accepted canonical TCP successor"
+#error "Bind GENUINE_TCP_SOURCE to the canonical TCP successor"
 #endif
 static int genuine_wait_delegate(int fd, int write, int64_t timeout,
                                  AVIOInterruptCB *interrupt);

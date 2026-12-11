@@ -405,7 +405,7 @@ struct iOSDetailView: View {
     /// index the title under - so a type-scoped stream request matched no add-on ("No sources found" from the
     /// hub, while the same title worked from an add-on catalog whose card carries the engine's authoritative
     /// type). Keying off meta.type fixes both directions; the fallback to `type` keeps behavior unchanged until
-    /// meta loads (verified cause: 3-agent settle 2026-07-01).
+    /// meta loads.
     private var effectiveType: String {
         if let t = meta?.type, !t.isEmpty { return t }
         return type

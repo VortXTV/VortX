@@ -654,7 +654,7 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
     /// The one [AuthRepository] the whole app shares, backed by the same engine session.
     val authRepository: AuthRepository get() = nativeStreamingAuth
 
-    /// Coil3's app-wide [ImageLoader] (S03: real poster/backdrop art in [com.vortx.android.ui.
+    /// Coil3's app-wide [ImageLoader] (real poster/backdrop art in [com.vortx.android.ui.
     /// components.PosterArt]). `crossfade(true)` matches DESIGN-SYSTEM.md's motion spec for image
     /// reveals; the memory cache is capped as a PERCENT of available RAM (not a flat byte count) so it
     /// scales sanely from a low-RAM Android TV stick to a flagship phone, and the disk cache is a

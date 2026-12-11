@@ -36,7 +36,7 @@ rewritten. `tvnav.ts` adds a geometry-based "nearest focusable in the pressed di
 existing elements:
 
 - **Arrows (D-pad):** move focus to the nearest focusable up/down/left/right. Rails scroll into view as
-  focus travels; the focused poster/tab shows the ember focus ring.
+  focus travels; the focused poster/tab shows the accent focus ring.
 - **OK / Enter:** activates the focused element (synthesizes a click, which the app's delegated click
   handling + native anchors already act on). On a text field, Enter falls through to the on-screen keyboard.
 - **BACK:** close the player, else leave Detail, else go Home, else exit to the launcher. Mirrors the
@@ -77,7 +77,7 @@ The TV-only derivation additionally permits `http:` in image, media and connect 
 preserving existing HTTP posters/direct/HLS providers on a packaged origin. It does not
 add HTTP authority to scripts, frames or workers, or alter the HTTPS Pages policy.
 
-### webOS (.ipk) — needs the webOS SDK CLI
+### webOS (.ipk): needs the webOS SDK CLI
 
 ```bash
 npm i -g @webos-tools/cli               # provides ares-package / ares-install
@@ -87,7 +87,7 @@ ares-install -d <device> platforms/webos/out/*.ipk
 ares-launch -d <device> com.vortx.tv
 ```
 
-### Tizen (.wgt) — needs Tizen Studio + a signing profile
+### Tizen (.wgt): needs Tizen Studio + a signing profile
 
 ```bash
 # In Tizen Studio: create an author + distributor Certificate Profile (Samsung TV) first.
@@ -97,17 +97,17 @@ sdb connect <tv-ip>                     # TV in Developer Mode, host IP allow-li
 tizen install -n platforms/tizen/out/*.wgt -t <tv-target>
 ```
 
-## Honest gaps / follow-ups
+## Known limits
 
 - **Packaging is a separate gate.** Manifest validation or staged files are not an accepted `.ipk`
   or `.wgt`. Record actual SDK/signing versions, package identity and content when producing one.
-- **Real hardware needs its own receipt.** An in-browser `?tv=1` test cannot establish remote input,
-  exit behavior or codec support on an LG/Samsung model. Record the exact model/firmware and source
-  when testing; this documentation update makes no new hardware-acceptance claim.
+- **Real hardware needs its own testing.** An in-browser `?tv=1` test cannot establish remote input,
+  exit behavior or codec support on an LG/Samsung model. Record the exact model, firmware and source
+  when reporting a result.
 - **Store assets are minimal.** One icon per platform is generated. Store submission needs the full icon
   set, splash/background art, screenshots, and store metadata.
 - **Tizen signing profile / package id.** `config.xml` uses package id `VortXtv001`; it must match the
   certificate profile used to sign. webOS `appinfo.json` uses `com.vortx.tv`.
 - **Player focus polish.** During playback the D-pad is handed to the player's existing key shortcuts
-  rather than moving focus between on-screen controls; spatial focus inside the player chrome is a
-  follow-up.
+  rather than moving focus between on-screen controls; spatial focus inside the player chrome is not
+  implemented yet.

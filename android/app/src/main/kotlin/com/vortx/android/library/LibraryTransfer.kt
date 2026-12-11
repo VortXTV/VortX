@@ -16,8 +16,8 @@ import com.vortx.android.profile.WatchOverlayStore
  * Android port of the `extension ProfileStore` in `app/SourcesShared/Profiles.swift:1314-1380`
  * (`exportActiveLibraryItems` / `importLibraryItems`). Apple can hang these off ProfileStore as a Swift
  * extension; Kotlin has no such thing, so they live here and take the store as a parameter. That is also
- * deliberate ownership hygiene: this file adds the behavior WITHOUT editing `profile/`, which another
- * department owns.
+ * deliberate ownership hygiene: this file adds the behavior WITHOUT editing `profile/`, which owns profile
+ * storage.
  *
  * PER-PROFILE INVARIANT (Apple's, honored on both sides): the owner profile's library lives in the
  * engine/account, every other profile reads and writes its own private `watch` overlay. [ProfileStore.
@@ -94,9 +94,9 @@ object LibraryTransfer {
      * roll back local progress). Android's overlay exposes no such merge write: the one public merge,
      * [WatchOverlayStore.applyRemoteOverlay], is the sync layer's cloud-to-device path and takes the newer
      * side wholesale WITHOUT that never-reduce-the-resume-point rule, so reusing it here would quietly
-     * roll back a viewer's progress. The faithful merge belongs in `profile/`, which another department
-     * owns and is mid-flight in. Unreachable in practice today (Android surfaces no profile picker, so the
-     * active profile is always the owner), which is why this is a report rather than a blocker.
+     * roll back a viewer's progress. The faithful merge belongs in `profile/`. Unreachable in practice today
+     * (Android surfaces no profile picker, so the active profile is always the owner), which is why this is
+     * a report rather than a blocker.
      */
     suspend fun importLibraryItems(
         repo: CatalogRepository,

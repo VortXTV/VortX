@@ -275,7 +275,7 @@ val List<Episode>.orderedBySeasonEpisode: List<Episode>
 /// [background], the metadata row ([imdbRating]/[releaseInfo]/[runtime]/[genres]) the tvOS detail
 /// page leads with, and (for series) the [videos] episode list.
 ///
-/// S05 additions (mirroring `CoreMetaDetails`/`CoreMetaItem`): [logo] for the hero logo-or-title
+/// Additions (mirroring `CoreMetaDetails`/`CoreMetaItem`): [logo] for the hero logo-or-title
 /// slot, [cast]/[directors]/[writers] credits (read from the same `links` array as [genres], the
 /// engine's own categorized-link convention -- no extra network call), [libraryItem] (the engine's
 /// saved library entry for THIS title, driving Add-to-Library state + resume position), and

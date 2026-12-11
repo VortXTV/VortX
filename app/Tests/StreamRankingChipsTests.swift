@@ -246,7 +246,7 @@ do {
           "Non-Kids profile keeps the same Avoid word visible in rank mode")
 }
 
-// 7. Overflow safety (CEO-reported integer traps): absurd size / seeder figures from adversarial add-on text
+// 7. Overflow safety (reported integer traps): absurd size / seeder figures from adversarial add-on text
 //    must rank WITHOUT trapping and land in the SAME score bucket as their clamped-realistic equivalents.
 do {
     // --- Size trap (computeScore line ~299: Int(min(sizeGB * 0.15, 12))) ---

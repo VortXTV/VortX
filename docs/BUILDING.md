@@ -28,6 +28,19 @@ The Android project is under `android/`. Its Gradle configuration defines Full M
 
 Use the toolchain versions and commands in the exact source's `.github/workflows/android.yml` and `.github/workflows/android-release.yml`. A debug APK or an ephemeral test signer is not a production-signed release. See [Release artifacts](RELEASE-ARTIFACTS.md) for version, signer and GPL-boundary checks.
 
+The native engine is the source default. The workflows also pass
+`-Pvortx.nativeEngine=true -Pvortx.nativeResourceHost=true` (or the matching
+`VORTX_NATIVE_ENGINE` and `VORTX_NATIVE_RESOURCE_HOST` environment variables). These are
+true-valued compatibility inputs only: false, blank or malformed values fail configuration.
+`scripts/verify-native-android-artifacts.sh --native-only` checks the packaged engine slice of
+every shipped ABI against the freshly staged bytes before upload.
+
+For host-only checks without engine sources, compile both flavors with `compilePlayDebugKotlin`
+and `compileFullDebugKotlin`, then run the focused `VortxNative*Test` JVM suites with
+`cargoNdkBuildVortxFfi` and mpv `externalNativeBuildDebug` excluded. Set `VORTX_JNI_LIBRARY` to a
+host JNI library to run the real-JNI tests, and also set `VORTX_JNI_SYNC=1` for the JNI session
+test. These host tests do not replace signed-package or device checks.
+
 ## Browser and TV wrappers
 
 The [browser client](../webapp/README.md) is a separate frontend with browser playback limits. The [webOS/Tizen wrappers](../platforms/README.md) reuse that output and need platform SDKs/signing plus physical-TV validation. Neither is a substitute for proving the native player or private engine.

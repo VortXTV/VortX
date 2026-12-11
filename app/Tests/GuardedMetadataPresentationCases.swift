@@ -1,5 +1,5 @@
 // Appended VERBATIM to the same generated file as the exact private production
-// frame owner/types/comparators. All code in this recovery packet is UNRUN.
+// frame owner/types/comparators. All code here is UNRUN.
 // Real Combine + complete CoreModels; no source receipt/Facade/Session is mocked.
 extension CoreBridge {
     @MainActor static func runGuardedMetadataCases(

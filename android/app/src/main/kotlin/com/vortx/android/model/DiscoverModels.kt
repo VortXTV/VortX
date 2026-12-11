@@ -1,6 +1,6 @@
 package com.vortx.android.model
 
-/// S04 (Discover/Library/Add-ons breadth) domain models. These mirror the engine's `Selectable`
+/// Discover/Library/Add-ons domain models. These mirror the engine's `Selectable`
 /// shapes for `CatalogWithFilters` (Discover) and `LibraryWithFilters` (Library): stremio-core hands
 /// back a `request` object alongside every selectable option, which the client is expected to echo
 /// straight back (unmodified) to pivot the selection — mirrors Apple `CoreSelectableType`/

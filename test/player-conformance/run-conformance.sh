@@ -3,8 +3,8 @@
 # run-conformance.sh - build + drive the player-rework acceptance harness.
 #
 # The harness verifies the local HLS server's RUNTIME behaviour against the
-# REQ-260722-09 + REQ-260722-04 contract (7 points). It reads the server's own
-# request log (Caches/diagnostics.log) the way the overnight run did, and - while
+# player-rework HLS contract (7 points). It reads the server's own
+# request log (Caches/diagnostics.log), and - while
 # a plain-remux MKV is playing - fetches playlists + segments over the simulator's
 # shared loopback. It NEVER asserts on player source text.
 #
@@ -82,8 +82,8 @@ BUFFER="$REPO/app/Sources/Player/VortXRemuxBuffer.swift"
 #       (isKey && elapsed >= 1.0) || elapsed >= 4.0 || openBytes >= 32 MiB
 #
 #   i.e. cut at the first KEYFRAME past 1 s, else HARD-cut at 4 s on whatever
-#   frame is current - no isKey guard on the hard cut. That is the hazard recorded
-#   as MIS-260722-07, and only the hard cut can produce a non-IDR segment start.
+#   frame is current - no isKey guard on the hard cut. That is the mid-GOP
+#   hazard, and only the hard cut can produce a non-IDR segment start.
 #   So the fixture's keyframe interval must be > 4 s. With ANY GOP of 4 s or less
 #   the "first keyframe past 1 s" branch always fires first, every cut is
 #   keyframe-aligned, and point 2 scores a FALSE GREEN with the defect untouched.
@@ -602,7 +602,7 @@ preflight() {
     infra "the DEBUG headless playback hook is NOT PRESENT IN THIS TREE.
         Nothing under $REPO/app references VORTX_DEBUG_PLAY_URL, so no Debug build of
         this checkout can carry it and 'app-build' will NOT help. live-auto drives
-        playback exclusively through that hook (see DEBUG-PLAYBACK-HOOK.md), so the
+        playback exclusively through that hook (VORTX_DEBUG_PLAY_URL), so the
         unattended channel cannot stand up a session on this line at all.
         Options: land the hook on this line, or drive playback by hand and use
         './run-conformance.sh live' instead, which needs no hook.
@@ -1529,7 +1529,7 @@ live_auto() {
     echo "[live-auto] (5) post-session reclaimed-to-zero NOT MEASURED: no --spool given."
     echo "[live-auto]     There is no on-disk spool in the current tree - the store is the"
     echo "[live-auto]     IN-MEMORY VortXRemuxBuffer - so point 5 only becomes measurable"
-    echo "[live-auto]     once the REQ-260722-09 rework lands a spool directory. Not faked,"
+    echo "[live-auto]     once the rework lands a spool directory. Not faked,"
     echo "[live-auto]     not inferred; the point stays INDETERMINATE above."
   fi
 

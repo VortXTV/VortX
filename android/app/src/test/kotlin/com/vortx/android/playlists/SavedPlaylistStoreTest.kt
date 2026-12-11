@@ -32,7 +32,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Proposed pure controller regressions. UNRUN in this recovery packet. */
+/** Proposed pure controller regressions. UNRUN. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class SavedPlaylistStoreTest {
     private val accountID = "00000000-0000-0000-0000-000000000111"

@@ -21,7 +21,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-/// Add-on management (S04, DESIGN-SYSTEM.md §4 "Add-ons"): the installed list read live from
+/// Add-on management (DESIGN-SYSTEM.md §4 "Add-ons"): the installed list read live from
 /// `ctx.profile.addons`, install-by-URL, remove, and bounded manifest health probes. QR pairing and
 /// the add-on catalog/store browser remain separate parity work.
 class AddonsViewModel(

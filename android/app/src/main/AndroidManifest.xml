@@ -92,7 +92,7 @@
             </intent-filter>
         </activity>
 
-        <!-- ANDROID TV / 10-foot entry (S13). The LEANBACK_LAUNCHER category is what the TV launcher lists;
+        <!-- ANDROID TV / 10-foot entry. The LEANBACK_LAUNCHER category is what the TV launcher lists;
              this activity lands on the D-pad browse shell (com.vortx.android.ui.tv.TvApp). It reuses the
              SAME VortXApplication-owned repository + the SAME HomeViewModel / DetailViewModel as the phone
              shell (via StremioXViewModelFactory) and hands playback to the SAME PlayerScreen, with no

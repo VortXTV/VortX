@@ -38,8 +38,7 @@ private val Danger = Color(0xFFDE4856)
 
 /// Resolves the full token set for [accent] + [oled]. Mirrors `ThemeManager`'s computed properties
 /// (canvas/surface1-3/hairline/onAccent) so an Android accent switch reproduces the same chrome the
-/// Apple apps show for the same accent (ANDROID-PLAN.md §0 north star: "as genuine to the Apple apps
-/// as possible").
+/// Apple apps show for the same accent.
 fun vortxColors(accent: VortXAccent, oled: Boolean): VortXColors {
     val surfaces = if (oled) {
         OledSurfaces

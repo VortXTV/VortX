@@ -896,7 +896,7 @@ fun VortXApp(
         // VortXApplication.onCreate, so this only observes.
         UpdatePromptHost()
 
-        // The debug-only design-system gallery (S02) is the topmost overlay when open, above even the
+        // The debug-only design-system gallery is the topmost overlay when open, above even the
         // detail/player layers below; it is a review tool, not part of the product navigation graph.
         if (showGallery) {
             // Hardware/gesture Back dismisses the overlay instead of exiting the app. Every overlay layer

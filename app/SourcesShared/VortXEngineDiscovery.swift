@@ -56,7 +56,7 @@ enum VortXEngineDiscovery {
 
     /// Longest Bonjour service INSTANCE name, in UTF-8 bytes. This is a hard mDNS limit (one length-prefixed
     /// label), and exceeding it makes mDNSResponder refuse the registration outright. Enforced here rather
-    /// than discovered in the field, because a Mac called "Daksh's 16-inch MacBook Pro (Work)" is normal and a
+    /// than discovered in the field, because a Mac called "Alex's 16-inch MacBook Pro (Work)" is normal and a
     /// silent non-registration reads to the owner as "discovery is broken".
     static let maximumInstanceNameBytes = 63
 

@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-/// Discover add-ons (S04 "Add-on management", Apple `AddonStoreView`): a browsable, searchable store over
+/// Discover add-ons ("Add-on management", Apple `AddonStoreView`): a browsable, searchable store over
 /// the official community collection, each entry carrying a LIVE health badge (through the same
 /// [AddonHealthStore] the installed list uses) and a one-tap Install that goes through the engine, so the
 /// new add-on syncs to the account and the official apps exactly like a pasted manifest URL. Already-

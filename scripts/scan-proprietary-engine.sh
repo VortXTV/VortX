@@ -7,18 +7,12 @@
 #   .github/workflows/engine-leak-guard.yml   (remote, alarms on what got through)
 #
 # WHY THIS EXISTS
-# On 2026-07-25 a lane pushed roughly 90 tags to the public repo. 56 of them pointed at
-# commits carrying the closed vortx-core/ tree, and 16 of those 56 carried snapshots that
-# were not already public (15 distinct tree OIDs). The 56 is the exposure surface; the 16
-# is the disclosure, and it is what containment preserved and deleted. An earlier lane had
-# correctly refused the same material. The difference was not competence, it was that the
-# rule lived in a human briefing instead of in the tooling. Everything here is therefore
-# designed to fire for an operator who has never heard of the rule.
+# A rule kept only in documentation fails the first time someone has not read it. The rule
+# lives here instead, so both guard layers fire for anyone, whether or not they know it.
 #
 # THE RULE IS CONTENT, NOT NAMES
-# Nothing below looks at a branch or tag name. Names are exactly what failed: the refs
-# that leaked were named like ordinary rescue branches. Every probe reads the actual tree
-# of the actual commit being pushed.
+# Nothing below looks at a branch or tag name, because a name says nothing about content.
+# Every probe reads the actual tree of the actual commit being pushed.
 #
 # USAGE
 #   scan-proprietary-engine.sh paths <commit-ish>...   # probe those commits
@@ -31,9 +25,9 @@
 #   MANIFEST <commit> <file>
 #
 # The trailing tree OID names the engine SNAPSHOT, not the commit that happens to carry
-# it. 1258 commits in this repo's history carry only 143 distinct snapshots, so the OID is
-# what CI's baseline is keyed on: it distinguishes "content that is already public" from
-# "content that has just leaked", which a commit id cannot do.
+# it. Many commits can carry the same snapshot, so the OID is what CI's baseline is keyed on:
+# it distinguishes "content that is already public" from "content that has just leaked",
+# which a commit id cannot do.
 #
 # EXIT    0 clean   1 violations found   2 internal error (callers MUST treat as unsafe)
 

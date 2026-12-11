@@ -70,7 +70,7 @@ class AccountFileAddonURLTest {
     }
 
     @Test fun allSharedUrlVectorsMatchAnActualHashedAppleProjectionReceipt() {
-        assumeTrue("Root must generate and pin the actual Apple oracle; skipped means UNVERIFIED",
+        assumeTrue("Generate and pin the actual Apple oracle; skipped means UNVERIFIED",
             System.getenv("VORTX_PROFILE_URL_ORACLE_GATE") == "1")
         val file = File(requireNotNull(System.getenv("VORTX_PROFILE_URL_ORACLE")))
         val expectedSHA = requireNotNull(System.getenv("VORTX_PROFILE_URL_ORACLE_SHA256"))

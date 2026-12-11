@@ -807,7 +807,7 @@ final class CollectionsHubModel: ObservableObject {
 
     static let orderKey = ProfileDiscoveryPreferencesStore.Key.providerOrder
 
-    // MARK: user-selected services (the CEO picker)
+    // MARK: user-selected services (the services picker)
 
     /// The user's explicit service selection: ordered canonical ids, comma-separated, e.g. "9,8,531,2336".
     /// EMPTY == AUTO (the region list + featured order + legacy `providerOrder`), byte-identical to before the

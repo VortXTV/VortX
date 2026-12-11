@@ -65,7 +65,7 @@ object PlayerEngineRouter {
     /// The caller (PlayerScreen) treats the result as an opaque [PlayerEngine]; the chrome stays
     /// engine-agnostic.
     // androidx.annotation.OptIn (not just kotlin.OptIn) so Android Lint's UnsafeOptInUsageError accepts
-    // this as an opt-in site too -- see the matching note in PlayerScreen.kt (S01 lint-config baseline).
+    // this as an opt-in site too -- see the matching note in PlayerScreen.kt (lint-config baseline).
     @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
     fun engine(
         context: Context,

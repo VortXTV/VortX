@@ -3,7 +3,7 @@ import Foundation
 /// THE VORTX ENGINE PROTOCOL: the wire contract between a VortX client and a VortX engine host.
 ///
 /// An engine host is a machine with power and disk to spare (today: a Mac) that does the CONTAINER and I/O
-/// work for a client that has neither. The canonical case is the CEO's: an Apple TV plugged into a Dolby Vision
+/// work for a client that has neither. The canonical case: an Apple TV plugged into a Dolby Vision
 /// panel, with a Mac on the same network. The Mac demuxes the MKV, rewrites the Dolby Vision RPU from Profile 7
 /// to 8.1, muxes fragmented MP4, cuts segments and holds the spool; the Apple TV receives one clean
 /// DV-signalled stream and spends its entire chip decoding and presenting it.
@@ -87,7 +87,7 @@ enum VortXEngineProtocol {
     // MARK: - GET /engine/v1/info
 
     struct Info: Codable, Sendable, Equatable {
-        /// Human name for the host, shown in the client's pairing UI ("Daksh's Mac Studio").
+        /// Human name for the host, shown in the client's pairing UI ("Alex's Mac Studio").
         let name: String
         /// Protocol major version. A client refuses a host whose value it does not know.
         let protocolVersion: Int

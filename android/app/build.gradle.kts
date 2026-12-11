@@ -173,7 +173,7 @@ android {
         }
     }
 
-    // Product flavors split by DISTRIBUTION + LICENSING boundary, per the Android plan §1.3 / §3.
+    // Product flavors split by DISTRIBUTION + LICENSING boundary (CONTRIBUTING.md, "One package per flavor").
     //   - `full`  = the sideloaded VortX release. Carries libmpv (the GPLv3 mpv/ffmpeg native .so via
     //               dev.jdtech.mpv:libmpv, scoped to `fullImplementation` in dependencies {}), so
     //               libmpv is the PRIMARY player with Media3/ExoPlayer as the DV/Atmos fallback. This
@@ -204,23 +204,23 @@ android {
     buildFeatures {
         compose = true
         aidl = true
-        // BuildConfig.DEBUG gates the design-system gallery screen (S02: ui/gallery/GalleryScreen.kt)
+        // BuildConfig.DEBUG gates the design-system gallery screen (ui/gallery/GalleryScreen.kt)
         // behind debug builds only, via a Settings row -- no separate launcher activity/manifest entry.
         buildConfig = true
     }
 
-    // Baseline lint config (S01 gradle hygiene): keep real errors failing CI, but silence checks that
+    // Baseline lint config: keep real errors failing CI, but silence checks that
     // are structurally noisy for this skeleton rather than actual bugs. Extend this list as new
     // spurious checks show up; don't reach for abortOnError = false, that would hide real problems too.
     lint {
         disable += setOf(
-            "MissingTranslation", // localeConfig ships English only for now (S01); see res/xml/locales_config.xml
+            "MissingTranslation", // localeConfig ships English only for now; see res/xml/locales_config.xml
             "ExtraTranslation",
-            // MissingTvBanner is no longer suppressed: S13 landed the LEANBACK entry (TvActivity) with a
+            // MissingTvBanner is no longer suppressed: the LEANBACK entry (TvActivity) has a
             // real `android:banner` (res/drawable/tv_banner.xml) on both <application> and the TV activity,
             // so the check now passes on its own merits rather than being silenced.
         )
-        checkReleaseBuilds = false // CI builds debug only today; release lint gating is an S15 concern.
+        checkReleaseBuilds = false // CI builds debug only today; release lint gating is a later change.
         abortOnError = true
     }
 
@@ -245,8 +245,8 @@ kotlin {
 }
 
 dependencies {
-    // Every version below is pinned once, in gradle/libs.versions.toml (S01: version catalog
-    // migration) -- see that file's header for why each was chosen. compose-bom pins the whole
+    // Every version below is pinned once, in gradle/libs.versions.toml -- see that file's header for
+    // why each was chosen. compose-bom pins the whole
     // androidx.compose.* family, so ui/material3/material-icons-extended below take no version.
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
@@ -256,7 +256,7 @@ dependencies {
     implementation(libs.activity.compose)
     implementation(libs.core.ktx)
 
-    // AndroidX SplashScreen API (S01): backs Theme.VortX.Splash (res/values/themes.xml) so the cold
+    // AndroidX SplashScreen API: backs Theme.VortX.Splash (res/values/themes.xml) so the cold
     // start shows the brand gold mark on warm obsidian instead of a blank window, uniformly from
     // minSdk 26 up (framework-owned on 31+, compat-drawn identically below it). See MainActivity.
     implementation(libs.core.splashscreen)
@@ -267,8 +267,7 @@ dependencies {
     // settings.gradle.kts) and pulls Tink transitively. If Keystore cannot open, credential stores remain
     // memory-only for that process and never fall back to disk plaintext.
     // NOTE: Google deprecated this artifact's APIs in 1.1.0 in favor of using Android Keystore
-    // directly; we're staying on it for S01 (out of scope to migrate DebridKeys here), flagged for a
-    // future session.
+    // directly; we're staying on it for now (migrating DebridKeys is a separate change).
     implementation(libs.security.crypto)
 
     // Tink, for `com.google.crypto.tink.subtle.X25519` ONLY -- the raw RFC 7748 X25519 scalar mult used by
@@ -302,7 +301,7 @@ dependencies {
     implementation(libs.media3.ui)
     implementation(libs.media3.session)
 
-    // androidx.tv Compose-for-TV (S13): the Android TV 10-foot surface (com.vortx.android.ui.tv.*).
+    // androidx.tv Compose-for-TV: the Android TV 10-foot surface (com.vortx.android.ui.tv.*).
     // Provides the focus-first `androidx.tv.material3.Surface`/`Text`/`MaterialTheme` the D-pad browse +
     // detail tiles are built on. NOT flavor-scoped (no GPL native code), so both `full` and `play` carry
     // it. Version + forward-metadata-compat rationale in gradle/libs.versions.toml (tvMaterial). The TV
@@ -348,7 +347,7 @@ dependencies {
     // event->coroutine bridge in com.vortx.android.engine. org.json (the engine JSON parser used
     // by EngineState/EngineActions) ships with the Android platform, so no extra JSON dependency.
 
-    // Coil (S03): real poster/backdrop art in PosterCard's `art` slot. coil-compose ships the
+    // Coil: real poster/backdrop art in PosterCard's `art` slot. coil-compose ships the
     // AsyncImage composable + a default ImageLoader; coil-network-okhttp is Coil3's separated HTTP
     // engine (required since 3.0 split fetching out of coil-compose). Both flavors need it (posters
     // aren't GPL-licensed), so this is a plain `implementation`, not flavor-scoped.

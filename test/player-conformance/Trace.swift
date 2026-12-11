@@ -4,7 +4,7 @@ import Foundation
 // Request-trace analysis.
 //
 // The server writes one durable line per request/response to the app's
-// Caches request log (the same channel the overnight run used). Every line is
+// Caches request log. Every line is
 // "yyyy-MM-dd HH:mm:ss.SSS [category] message". We slice out ONE plain-remux HLS
 // session and read the contract-observable facts straight from the real lines the
 // running server emitted - this is runtime behaviour, not source text.

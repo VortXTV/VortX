@@ -70,7 +70,7 @@ val LocalPosterCardLandscape = staticCompositionLocalOf { false }
 /// title below in label style. Press/focus: lift + scale(~1.03) + glow + title brightens to
 /// textPrimary. [watched] dims the art and shows a check badge; [progress] (0f..1f, null = not in
 /// progress) draws a 3px accent track under the art. [art] is a placeholder-friendly slot — until Coil
-/// lands (S03), it defaults to [DefaultPosterArt]; a real image loader drops in behind the same slot
+/// lands, it defaults to [DefaultPosterArt]; a real image loader drops in behind the same slot
 /// with no call-site changes.
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -312,7 +312,7 @@ private val posterActionScope = CoroutineScope(SupervisorJob() + Dispatchers.Def
 
 /// Deterministic brand-tinted gradient placeholder, seeded by [title] so a grid of unloaded posters
 /// still reads as intentional/varied rather than identical gray boxes (the load-time placeholder
-/// behind a real image once Coil lands, S03).
+/// behind a real image once Coil lands).
 @Composable
 fun DefaultPosterArt(title: String) {
     val accent = VortXTheme.colors.accent

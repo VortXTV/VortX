@@ -423,8 +423,8 @@ physical device/provider acceptance remain pending. Infuse watched-return, mpv P
 parity/features are not claimed complete and remain part of the active overall goal. No public release,
 installation or universal issue/playback/parity closure is established by this entry.
 
-See [the draft 0.5 Beta 1 notes](docs/releases/0.5.0-beta.1.md) for the full behavior, retained
-features, precise remaining gates, proposed assets and post-publication test checklist.
+See [the 0.5 Beta 1 release notes](https://github.com/VortXTV/VortX/releases/tag/v0.5.0-beta.1) for the full behavior and retained
+features.
 
 ## 0.4.0-beta.21 - Profile sync, chosen-source binge playback, and recovery fixes
 
@@ -444,8 +444,7 @@ retains the Beta 20 touch-player/crash repairs and the earlier Android Beta 18 f
 does not claim universal Dolby Vision/NNTP stability or complete Apple/Android visual parity.
 
 See [the full Beta 21 notes](docs/releases/0.4.0-beta.21.md) for behavior, checks, remaining limits
-and installation. Publication is gated on exact tagged packages, production Android signing,
-immutable source/provenance, launch/package checks and update-feed verification.
+and installation.
 
 ## 0.4.0-beta.20 - Working iPhone/iPad playback and cleaner touch controls
 
@@ -480,8 +479,6 @@ checkmark and accessible selected state. All Beta 18
 playback/source/account/Usenet work remains; this is an Apple-only release with no new Android APK
 or claim that every long-running playback/provider issue is resolved.
 
-See [the full Beta 19 notes](docs/releases/0.4.0-beta.19.md) for changes, testing and installation.
-
 ## 0.4.0-beta.18 - Playback settlement, Mac redesign, Android Usenet, and account sync
 
 Published **1 October 2026** as [Latest beta](https://github.com/VortXTV/VortX/releases/tag/v0.4.0-beta.18),
@@ -495,7 +492,7 @@ Android filmography selection races, deferred remove/re-add ownership and separa
 membership clocks without fabricated progress.
 
 See [the full Beta 18 notes](docs/releases/0.4.0-beta.18.md) for the complete behavior and verification
-boundaries and linked publication receipts. Native account-library publication provenance passed its
+boundaries. Native account-library publication provenance passed its
 scoped independent review; tagged packages, signing, checksums, Latest and Apple/Android update feeds
 passed separate release gates. Publication preserved the immutable application tag and all ten accepted
 assets after a reviewed feed-transport repair. This is not a claim of universal playback closure or
@@ -784,7 +781,7 @@ The release also includes `SHA256SUMS-ci.txt` so you can confirm each download m
 
 **Apple and Android use the same Beta 1 release identity.** Android is rebuilt from the same tagged source with versionCode 235 and the existing production signing identity. Both Android packages contain phone/tablet and TV interfaces: Full mpv is the sideload package; Play Media3 is the Google Play-oriented engine variant. These names do not mean phone-only or TV-only packages.
 
-**The broader Android TV redesign is planned, not claimed complete in this beta.** Apple TV is the reference for the Home hero, Detail layout, action and source placement, episode navigation, settings, and focus restoration. The new Android parity prototype is excluded while its audio-selection race findings are corrected. The concrete follow-up and acceptance checks are in the [Android TV parity plan](https://github.com/VortXTV/VortX/blob/main/docs/ANDROID-TV-APPLE-PARITY-PLAN.md), tracking the scope of [#219](https://github.com/VortXTV/VortX/issues/219).
+**The broader Android TV redesign is planned, not claimed complete in this beta.** Apple TV is the reference for the Home hero, Detail layout, action and source placement, episode navigation, settings, and focus restoration. The new Android parity prototype is excluded while its audio-selection race findings are corrected. The follow-up is tracked in [#219](https://github.com/VortXTV/VortX/issues/219).
 
 ### Validation and installation
 

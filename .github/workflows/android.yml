@@ -410,7 +410,7 @@ jobs:
           path: android/app/build/outputs/apk/play/debug/*.apk
           if-no-files-found: error
 
-      # ---- Signed release build (W0-3) -----------------------------------------------------------
+      # ---- Signed release build -----------------------------------------------------------
       # Everything above (debug build + engine verification + debug uploads) is unchanged and always
       # runs. The signed release is ADDITIVE and gated on the upload keystore being provisioned: when
       # ANDROID_KEYSTORE_BASE64 is absent (a fork, or before the owner sets the secrets) the steps

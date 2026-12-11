@@ -1,6 +1,6 @@
 """Regression fixtures for the hosted direct-beta release preflight.
 
-Run in the root-owned local test slot:
+Run locally:
 CI_DIRECT_BETA_REPO_ROOT=<exact integration checkout> python3 -B <this file>
 No real API requests, package tools, app builds, signing, or publication occur.
 The producer test executes only the actual workflow's isolated jq receipt step.

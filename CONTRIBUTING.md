@@ -79,3 +79,76 @@ Commit the relevant specification/generator change, not a generated project. Rea
 [Build and source boundaries](docs/BUILDING.md) before attempting a full build: the
 shipping engine requires private dependencies, and the old Node/server setup is not
 the current native release recipe.
+
+## Android conventions
+
+These rules apply to the app under `android/`. Code comments refer to them by
+section name.
+
+### Secrets
+
+Account tokens and identifiers, debrid keys and profile PIN hashes are stored
+only in Android Keystore-backed storage (the pattern `FailClosedCredentialStore`
+provides), never in plain `SharedPreferences`. Data that is not secret, such as
+per-profile recent searches, may use plain preferences.
+
+### One package per flavor
+
+The `distribution` flavor dimension is the licensing boundary and nothing else.
+`full` carries the GPL libmpv player, with Media3 as its fallback. `play` ships
+Media3 only and never includes GPL native libraries. Code that needs GPL
+libraries belongs in `fullImplementation` dependencies or `src/full/`, with a
+no-op twin in `src/play/`.
+
+Each flavor is one APK or AAB with the same application id, `com.vortx.android`,
+and it serves phones, tablets and Android TV. TV is a runtime interface chosen
+by form-factor detection, not a separate build, flavor or package.
+
+### Apple look, Android behavior
+
+Match the Apple apps' features, hierarchy and look (see
+[DESIGN-SYSTEM.md](docs/DESIGN-SYSTEM.md)) while using the Android platform's
+own equivalents:
+
+| Apple apps | Android |
+| --- | --- |
+| Keychain | Android Keystore-backed storage |
+| Tab bar | Material 3 navigation bar (phone) or navigation rail (tablet, foldable) |
+| Swipe back, tvOS Menu | Predictive back |
+| Launch splash | AndroidX SplashScreen API into the VortX splash |
+| Reduce Motion | `Settings.Global.ANIMATOR_DURATION_SCALE` of 0, read through `ui/theme/Motion.kt` |
+| Now Playing | MediaSession and the playback notification |
+| AirPlay | Cast, with Picture in Picture for keep-watching on phones |
+| SF Symbols | Material icons |
+| Haptics | `HapticFeedback` and `View.performHapticFeedback` |
+| App icon | Adaptive icon with a monochrome layer for themed icons |
+
+### Material You is an accent only
+
+Material You dynamic color is offered as one optional accent next to the curated
+VortX accents. It supplies only the accent pair. Surfaces and layout always come
+from the VortX palette (`ui/theme/VortXAccent.kt`, `ui/theme/VortXColors.kt`).
+
+## Focused checks
+
+Some regression checks are not part of CI and run by hand from the repository
+root. They need macOS with Xcode; each script's header says what else it uses.
+
+```sh
+bash scripts/test-native-cutover-bridges.sh      # native bridge lifecycle, projection and cancellation
+bash scripts/test-native-watched-archive.sh      # watched-history archive migration
+bash scripts/test-apple-legacy-bootstrap.sh      # legacy profile bootstrap
+bash scripts/test-native-website-addon-edits.sh  # website add-on edits
+bash scripts/test-native-own-account-producer.sh # own-account producer
+node scripts/test-tv-upnext-precheck.cjs baseline                      # Apple TV Up Next: record a baseline
+node scripts/test-tv-upnext-precheck.cjs current <stage-printed-above>  # then check the current source
+```
+
+The Android counterpart of the bridge check runs from `android/`:
+`./gradlew :app:testPlayDebugUnitTest --tests com.vortx.android.engine.VortxNativeBridgeTest`.
+Exclude the native build tasks (for example `-x cargoNdkBuildVortxFfi`) when
+testing the pure bridge without engine sources. Both sides read
+`test/fixtures/native-resource-contract.json`.
+
+The Watchlist register format shared by the Apple and Android apps is described
+in [docs/native-watchlist.md](docs/native-watchlist.md).

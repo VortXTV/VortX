@@ -2187,7 +2187,7 @@ final class ProfileStore: ObservableObject {
     /// Collapse ACCIDENTAL duplicate secondaries: when two or more non-owner profiles share the same name
     /// (trimmed, case-insensitive), an EMPTY one (no watch overlay) is almost always a cross-device sync
     /// artifact, the same person's profile re-created with a fresh UUID on another device, so the union keeps
-    /// both and the user sees a second "Daksh" that a delete cannot clear (its twin keeps coming back). Drop
+    /// both and the user sees a second "Alex" that a delete cannot clear (its twin keeps coming back). Drop
     /// AND tombstone the empty duplicate when a same-name profile is already kept, so it never returns. A
     /// profile that carries its OWN watch history is NEVER auto-removed, so a genuine same-name conflict is
     /// left for the user to resolve and no history is ever lost.

@@ -164,7 +164,7 @@ class MPVLib private constructor(private val delegate: MpvSeam) {
         /// seam `.so` (via the seam class initializer) and builds the underlying mpv context. Returns
         /// null if native creation fails (out of memory, missing `.so` for the running ABI), so the
         /// caller can fall back to the Media3/ExoPlayer engine rather than crash (the mandatory
-        /// mpv <-> Exo runtime fallback in the Android plan). Pass any [Context]; the application
+        /// mpv <-> Exo runtime fallback of the `full` flavor). Pass any [Context]; the application
         /// context is used internally.
         fun create(appContext: Context): MPVLib? {
             val delegate = MpvSeam.create(appContext) ?: return null
