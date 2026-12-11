@@ -5509,8 +5509,9 @@ final class VortXSyncManager: ObservableObject {
     @discardableResult
     func syncUp(afterUserChoseThisDevice: Bool = false, credentialCapture suppliedCapture: CredentialScopeRegistry.Capture? = nil,
                 reportQueued: (() -> Void)? = nil) async -> Bool {
-        // Each refusal below names its reason in the diagnostics log (reason only, never an identifier),
-        // so a false here can be told apart from a failed upload.
+        // Most refusals below name their reason in the diagnostics log (reason only, never an identifier),
+        // so a false here can be told apart from a failed upload. A sign-out, an account change, a reconnect
+        // prompt and an upgrade-required backup stop it without a line.
         guard !accountFileRestoreBusy else {
             DiagnosticsLog.log("sync", "upload result=skipped reason=restore_busy")
             return false
