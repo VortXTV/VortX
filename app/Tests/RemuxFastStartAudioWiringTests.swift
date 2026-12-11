@@ -312,7 +312,7 @@ enum RemuxFastStartAudioWiringTests {
                 name: "tvOS player screen suppresses only automatic remux audio",
                 relativePath: "SourcesTV/TVPlayerView.swift",
                 start: "private func autoSelectTracks(applyAutomaticSelections: Bool = true)",
-                end: "// Restore the viewer's OWN last manual sync offset",
+                end: "/// Snapshot the viewer's CURRENT explicit subtitle selection",
                 required: [
                     "let remuxOwnsInitialAudio =",
                     "(coordinator.player as? AVPlayerEngineController)?.isRemuxMounted == true",

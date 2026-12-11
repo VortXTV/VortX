@@ -57,7 +57,7 @@ check.require(
 check.require(
     player.contains("@Environment(\\.accessibilityReduceMotion) private var accessibilityReduceMotion")
         && player.contains(".transition(accessibilityReduceMotion ? .identity : .move(edge: .trailing))")
-        && player.contains("if accessibilityReduceMotion {\n                        proxy.scrollTo(optionRow, anchor: .center)")
+        && player.contains("if accessibilityReduceMotion {\n                            proxy.scrollTo(optionRow, anchor: .center)")
         && player.contains(".scaleEffect(accessibilityReduceMotion ? 1.0"),
     "Reduce Motion suppresses panel movement, animated scrolling, and focus scaling"
 )
