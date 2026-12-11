@@ -112,7 +112,7 @@ class SubtitleTimingSessionTest {
         val chrome = source("PlayerChrome.kt")
         val required = listOf(
             "SubtitleTimingSession(savedManualSeconds = null)",
-            "PlayerSubtitleTimingHost(subtitleTiming, subtitleTimingPorts)",
+            "PlayerSubtitleTimingHost(subtitleTiming, subtitleTimingPorts, candidateScope = subtitleCandidateScope)",
             "onDispose { subtitleTiming.retire() }",
             "captureLocalLibraryMutationAdmission()",
             "ContinueWatchingOwnerGate.serialized",

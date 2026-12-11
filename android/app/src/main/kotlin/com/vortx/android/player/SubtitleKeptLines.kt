@@ -7,8 +7,9 @@ import com.vortx.android.player.subtitles.TimedCue
 import java.io.File
 
 /**
- * The lines the hand tools read (design S2, S3): a community file's local copy, or a prepared timing file. Read
- * in app memory only, never sent anywhere. Called off the main thread only.
+ * The lines the hand tools read (design S2, S3) and the candidate check's input (design S4): a community file's
+ * local copy, or a prepared timing file. Read in app memory only, never sent anywhere. Called off the main
+ * thread only.
  */
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 @OptIn(UnstableApi::class)
@@ -19,6 +20,19 @@ internal object SubtitleKeptLines {
         maxBytes: Int = SubtitlePoolClient.SUBTITLE_BODY_MAX_BYTES,
         parse: (ByteArray, Media3AddonSubtitleParser.Format) -> List<TimedCue>? = ::parse,
     ): List<TimedCue>? {
+        val (bytes, format) = localFile(path, maxBytes) ?: return null
+        return parse(bytes, format)
+    }
+
+    /** The engine's input for the local copy at [path] (design S4): its plain SRT, or null like [readLocal]. */
+    fun alignmentInput(path: String, maxBytes: Int = SubtitlePoolClient.SUBTITLE_BODY_MAX_BYTES): ByteArray? {
+        val (bytes, format) = localFile(path, maxBytes) ?: return null
+        val parsed = Media3AddonSubtitleParser.parse(bytes, format, permitsUse = { true }, isCancelled = { false })
+            ?: return null
+        return parsed.alignmentSrtBytes() ?: parsed.canonicalSrtBytes()
+    }
+
+    private fun localFile(path: String, maxBytes: Int): Pair<ByteArray, Media3AddonSubtitleParser.Format>? {
         val file = File(path)
         if (!file.isAbsolute) return null
         val format = when (file.extension.lowercase()) {
@@ -29,7 +43,7 @@ internal object SubtitleKeptLines {
         }
         if (!file.isFile || file.length() !in 1L..maxBytes.toLong()) return null
         val bytes = runCatching { file.readBytes() }.getOrNull()?.takeIf { it.size in 1..maxBytes } ?: return null
-        return parse(bytes, format)
+        return bytes to format
     }
 
     /** The lines of a prepared timing file (SRT). */

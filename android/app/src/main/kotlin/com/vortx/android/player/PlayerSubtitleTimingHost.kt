@@ -1,5 +1,7 @@
 package com.vortx.android.player
 
+import com.vortx.android.player.subtitles.ReferenceOutcome
+import com.vortx.android.player.subtitles.SubtitleCandidateFallback
 import com.vortx.android.player.subtitles.SubtitleEarTool
 import com.vortx.android.player.subtitles.SubtitleFrameRatio
 import com.vortx.android.player.subtitles.SubtitleKind
@@ -21,6 +23,7 @@ import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.SubtitleTimingText
 import com.vortx.android.player.subtitles.TimedCue
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -98,6 +101,24 @@ internal interface PlayerSubtitleTimingPort {
 
     /** The lines of a prepared SRT file (the engine's corrected file). Called off the main thread only. */
     suspend fun parsedCues(srt: ByteArray): List<TimedCue>? = null
+
+    // The candidate check (design S4) only reads: none of these mounts, selects, delays, saves or posts.
+
+    /** The language [key]'s source names for it, or null when unknown. */
+    fun subtitleLanguage(key: String): String? = null
+
+    /** The reference timings this load kept from its last read, or null (a player that reads none). */
+    fun candidateReference(): SubtitleReferenceSnapshot? = null
+
+    /** The other subtitles of this load and how to fetch each one's bytes without mounting it. */
+    fun candidateSources(failedKey: String): SubtitleCandidateFallback.Sources? = null
+
+    /** Scores [srt] against [reference] on the engine's serial lane. */
+    suspend fun alignCandidate(srt: ByteArray, reference: SubtitleReferenceSnapshot): ReferenceOutcome =
+        ReferenceOutcome.EngineUnavailable
+
+    /** One line for the local diagnostic log; never carries a subtitle's name, address or text. */
+    fun diagnostic(line: String) = Unit
 }
 
 /** Forwards to the screen's current port, so the host can be created before the screen's player calls exist. */
@@ -115,6 +136,12 @@ internal class SubtitleTimingPortHolder : PlayerSubtitleTimingPort {
     override fun save(key: String, record: SubtitleTimingRecord?) { current?.save(key, record) }
     override suspend fun originalCues(key: String): List<TimedCue>? = current?.originalCues(key)
     override suspend fun parsedCues(srt: ByteArray): List<TimedCue>? = current?.parsedCues(srt)
+    override fun subtitleLanguage(key: String): String? = current?.subtitleLanguage(key)
+    override fun candidateReference(): SubtitleReferenceSnapshot? = current?.candidateReference()
+    override fun candidateSources(failedKey: String): SubtitleCandidateFallback.Sources? = current?.candidateSources(failedKey)
+    override suspend fun alignCandidate(srt: ByteArray, reference: SubtitleReferenceSnapshot): ReferenceOutcome =
+        current?.alignCandidate(srt, reference) ?: ReferenceOutcome.EngineUnavailable
+    override fun diagnostic(line: String) { current?.diagnostic(line) }
 }
 
 /** The line picker as the sheet draws it: waiting for a pause, or the lines around the paused position. */
@@ -169,6 +196,8 @@ internal class PlayerSubtitleTimingHost(
     /** Where the kept lines are read, parsed and retimed: never the main thread. */
     private val lineDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val onMainThread: () -> Boolean = SubtitleLineIndex::onMainThread,
+    /** Where a candidate check runs (the screen's scope); none runs without one. */
+    private val candidateScope: CoroutineScope? = null,
 ) {
     private val published = MutableStateFlow(SubtitleTimingUi())
     val ui: StateFlow<SubtitleTimingUi> = published.asStateFlow()
@@ -204,6 +233,9 @@ internal class PlayerSubtitleTimingHost(
     /** The retimed file of a frame rate choice, made before the machine mounts it. */
     private var ratioFile: RatioFile? = null
 
+    /** The candidate check of this playback (design S4); any rule 6 event or viewer timing change ends it. */
+    private val candidates = PlayerSubtitleCandidateCheck(candidateScope, port)
+
     /** What the player and the viewer allow now; takes effect from the next event. */
     fun updateCapabilities(next: SubtitleTimingCapabilities) {
         capabilities = next
@@ -234,6 +266,7 @@ internal class PlayerSubtitleTimingHost(
         raw: suspend () -> Unit,
     ) {
         this.kind = kind
+        candidates.cancel()
         session.updateTimingContext(capabilities.contextFor(kind))
         if (corrected?.first != key) corrected = null
         closeTools()
@@ -274,7 +307,15 @@ internal class PlayerSubtitleTimingHost(
         if (key != null && verdict is SubtitleTimingVerdict.Corrected) corrected = key to verdict.correctedSrt
         val effects = session.timing(SubtitleTimingEvent.Verdict(number, verdict.result)) { port.admits() }
         if (key != null && acceptedByReference(session.timingState)) fits += key
+        val language = key?.let(port::subtitleLanguage)
+        port.diagnostic(SubtitleCandidateFallback.verdictLine(verdict, language))
         perform(effects)
+        if (key != null && session.timingState == SubtitleTimingState.NoFit) {
+            candidates.start(key, language, verdict, capabilities.settingOn) { fit ->
+                fits += fit
+                publish()
+            }
+        }
     }
 
     suspend fun step(deltaSeconds: Double) = event(SubtitleTimingEvent.Step(deltaSeconds))
@@ -301,6 +342,9 @@ internal class PlayerSubtitleTimingHost(
         publish()
     }
 
+    /** This playback is over (player teardown, or a new source or episode): a candidate check ends with it. */
+    fun close() = candidates.cancel()
+
     fun subtitleOff() {
         forgetSubtitle()
         session.timing(SubtitleTimingEvent.SubtitleOff) { port.admits() }
@@ -309,6 +353,7 @@ internal class PlayerSubtitleTimingHost(
     }
 
     private fun forgetSubtitle() {
+        candidates.cancel()
         kind = null
         attempt = null
         mountToken = null
@@ -538,7 +583,11 @@ internal class PlayerSubtitleTimingHost(
         }
     }
 
-    private suspend fun event(event: SubtitleTimingEvent) = perform(session.timing(event) { port.admits() })
+    private suspend fun event(event: SubtitleTimingEvent) {
+        // A viewer timing change ends a candidate check in flight (design 5.8); a community shift is not one.
+        if (event !is SubtitleTimingEvent.CommunityShift) candidates.cancel()
+        perform(session.timing(event) { port.admits() })
+    }
 
     /**
      * Runs [effects] in order. [raw] is the mount's own raw file, [token] stops an older mount that a newer one

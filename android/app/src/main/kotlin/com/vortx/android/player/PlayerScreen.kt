@@ -105,6 +105,9 @@ import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.moat.MoatConsent
 import com.vortx.android.player.audio.AudioRouteMonitor
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
+import com.vortx.android.player.subtitles.ReferenceOutcome
+import com.vortx.android.player.subtitles.SubtitleAlignmentWork
+import com.vortx.android.player.subtitles.SubtitleCandidateFallback
 import com.vortx.android.player.subtitles.SubtitlePoolClient
 import com.vortx.android.player.subtitles.SubtitleKind
 import com.vortx.android.player.subtitles.SubtitleEarTool
@@ -430,7 +433,11 @@ fun PlayerScreen(
     // versions is only read, once, when its title's first subtitle is mounted.
     val subtitleTiming = remember(playbackSessionKey) { SubtitleTimingSession(savedManualSeconds = null) }
     val subtitleTimingPorts = remember(playbackSessionKey) { SubtitleTimingPortHolder() }
-    val subtitleTimingHost = remember(playbackSessionKey) { PlayerSubtitleTimingHost(subtitleTiming, subtitleTimingPorts) }
+    // The quiet check of other subtitles after a confident mismatch (design S4) runs here and ends with the player.
+    val subtitleCandidateScope = rememberCoroutineScope()
+    val subtitleTimingHost = remember(playbackSessionKey) {
+        PlayerSubtitleTimingHost(subtitleTiming, subtitleTimingPorts, candidateScope = subtitleCandidateScope)
+    }
     val subtitleTimingUi by subtitleTimingHost.ui.collectAsStateWithLifecycle()
     // The viewer's seeks, for the hand timing tools (design S3): a seek drops the line tool's anchor and
     // cancels a half-done ear tool. Delivered in order on the main thread.
@@ -445,6 +452,7 @@ fun PlayerScreen(
         )
     }
     DisposableEffect(subtitleTiming) { onDispose { subtitleTiming.retire() } }
+    DisposableEffect(subtitleTimingHost) { onDispose { subtitleTimingHost.close() } }
     // Capture BEFORE the original manager/UI/account/profile proof; never adopt a successor epoch.
     val originalOwnerCandidate = remember {
         playable.downloadedPlaybackAdmission?.ownerToken ?: PlaybackOwnerEpoch.capture()
@@ -2203,6 +2211,41 @@ fun PlayerScreen(
             }
 
             override suspend fun parsedCues(srt: ByteArray): List<TimedCue>? = SubtitleKeptLines.parseSrt(srt)
+
+            override fun subtitleLanguage(key: String): String? = subtitleTimingFiles[key]?.sub?.lang?.takeIf { it.isNotBlank() }
+
+            override fun candidateReference(): SubtitleReferenceSnapshot? =
+                if (admits()) engine.retainedSubtitleReference else null
+
+            // The other subtitles of this load, fetched as a pick fetches them and never mounted: an installed
+            // add-on's file through the guarded add-on client, a community file through the signed pool download
+            // under the same sign-in and consent gate.
+            override fun candidateSources(failedKey: String): SubtitleCandidateFallback.Sources? {
+                val owner = originalPlaybackOwner ?: return null
+                if (!admits()) return null
+                val readEpoch = pooledPublicationEpoch?.takeIf { epoch -> admitCurrentPoolEngine(epoch) { true } }
+                return SubtitleCandidateFallback.Sources(
+                    addon = addonSubtitles,
+                    pooled = if (readEpoch != null) pooledSubtitles else emptyList(),
+                    loadAddon = { sub ->
+                        AddonSubtitleFileClient.fetch(sub, permitsUse = { owner.isActive && admits() }, isCancelled = { false })
+                            ?.snapshotIfCurrent()?.let { it.alignmentSrtBytes() ?: it.canonicalSrtBytes() }
+                    },
+                    loadPooled = { sub ->
+                        readEpoch?.let { epoch ->
+                            SubtitlePoolClient.download(context, sub, isSignedIn = true, expectedEpoch = epoch)
+                                ?.takeIf { admitCurrentPoolEngine(epoch) { true } }
+                                ?.let { local -> withContext(Dispatchers.IO) { SubtitleKeptLines.alignmentInput(local) } }
+                        }
+                    },
+                )
+            }
+
+            override suspend fun alignCandidate(srt: ByteArray, reference: SubtitleReferenceSnapshot): ReferenceOutcome =
+                if (!admits()) ReferenceOutcome.EngineUnavailable else SubtitleAlignmentWork.align(srt, reference.timings,
+                    reference.facts.language, reference.facts.forced, budgetMs = SubtitleCandidateFallback.BUDGET_MS)
+
+            override fun diagnostic(line: String) = DiagnosticsLog.probe("subs") { line }
         }
     }
     SideEffect { subtitleTimingPorts.current = subtitleTimingPort }
