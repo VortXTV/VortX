@@ -108,7 +108,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: VortXTV/vortx-core
-          ref: 2ea2e0f27dd2e53b7b28228435ca35a70f92831f
+          ref: 92acb3e9732a0b1be523042633934fdae41d5e1c
           token: ${{ secrets.ENGINE_REPO_TOKEN }}
           path: _vortx_core_src
           persist-credentials: false
@@ -117,7 +117,7 @@ jobs:
         run: |
           set -euo pipefail
           vortx_sha="$(git -C _vortx_core_src rev-parse HEAD^{commit})"
-          test "$vortx_sha" = "2ea2e0f27dd2e53b7b28228435ca35a70f92831f" \
+          test "$vortx_sha" = "92acb3e9732a0b1be523042633934fdae41d5e1c" \
             || { echo "::error::vortx-core checkout does not match the reviewed private pin"; exit 1; }
           echo "VORTX_ENGINE_SOURCE_SHA=$vortx_sha" >> "$GITHUB_ENV"
           rm -rf vortx-core
@@ -177,7 +177,7 @@ jobs:
         timeout-minutes: 45
         run: |
           set -euo pipefail
-          test "$VORTX_ENGINE_SOURCE_SHA" = 2ea2e0f27dd2e53b7b28228435ca35a70f92831f
+          test "$VORTX_ENGINE_SOURCE_SHA" = 92acb3e9732a0b1be523042633934fdae41d5e1c
           test "$(git rev-parse HEAD^{commit})" = "$SOURCE_COMMIT"
           target="$(mktemp -d "$RUNNER_TEMP/native-sync-host.XXXXXXXX")"
           proof="$GITHUB_WORKSPACE/android/app/build/reports/native-sync-host"

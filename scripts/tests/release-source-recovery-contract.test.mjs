@@ -10,7 +10,7 @@ const workflow = readFileSync(new URL('../../.github/workflows/release-tvos.yml'
 const androidWorkflow = readFileSync(new URL('../../.github/workflows/android-release.yml', import.meta.url), 'utf8');
 const beta13 = 'v0.5.6-beta.13', beta13Candidate = beta13 + '-candidate.1';
 const source = '844782d29a93ae51991bfadc639d50bc3619d40b', code = 'a'.repeat(40), tag = 'v0.5.0-beta.1';
-const normalNative = '2ea2e0f27dd2e53b7b28228435ca35a70f92831f';
+const normalNative = '92acb3e9732a0b1be523042633934fdae41d5e1c';
 // Desktop is outside the seven mobile/Apple release assets; adoption remains a separate gate. f08bb89b9 adopted
 // vortx-core 7b79b45d6 (archive and constant-time dependency updates) for Desktop alone.
 const desktopNative = '7b79b45d62dd06716661ff196a845e76330a140f';
