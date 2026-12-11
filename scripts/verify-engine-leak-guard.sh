@@ -442,7 +442,8 @@ probe_expect artnames name $ARCHIVE_NAMES
 push_expect_artifact artnames "archive and package names are refused at push time" ""
 
 # Header bytes the shell's printf cannot place: a PE image whose header sits at a chosen offset,
-# and a tar archive. Arguments: pe <out> <header offset> <blob size> <signature>; tar <out>.
+# a tar archive, and zip data behind a shell stub. Arguments: pe <out> <header offset> <blob
+# size> <signature>; tar <out>; stubzip <out> <shape>.
 MKBIN_PY='
 import io, sys
 kind, out = sys.argv[1], sys.argv[2]
@@ -462,6 +463,38 @@ elif kind == "tar":
         info.size = len(body)
         t.addfile(info, io.BytesIO(body))
     data = buf.getvalue()
+elif kind == "stubzip":
+    import zipfile
+    how = sys.argv[3]
+    def build(members, method=zipfile.ZIP_DEFLATED):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", method) as z:
+            for name, body in members:
+                z.writestr(name, body)
+        return bytearray(buf.getvalue())
+    if how == "native-name":
+        z = build([("lib/arm64-v8a/libvortx_ffi.so", b"plain text under a library name\n")])
+    elif how == "native-magic":
+        z = build([("assets/blob.dat", b"\x7fELF\x02\x01\x01\x00 and the rest\n")])
+    elif how == "member-mz":
+        z = build([("tools/run.bin", b"MZ, then more than the eight bytes a member read takes\n")])
+    elif how == "text":
+        z = build([("docs/readme.txt", b"hello\n"), ("docs/notes.md", b"# notes\n")])
+    elif how == "corrupt":
+        z = bytearray(b"PK\x05\x06" + b"\xff" * 18)
+    elif how == "encrypted":
+        z = build([("docs/readme.txt", b"hello\n")], zipfile.ZIP_STORED)
+        z[6] |= 1
+        z[z.find(b"PK\x01\x02") + 8] |= 1
+    elif how == "many":
+        z = build([("docs/%05d.txt" % i, b"x") for i in range(5000)], zipfile.ZIP_STORED)
+    elif how == "heavy":
+        z = build([("docs/%04d.bin" % i, bytes(4096)) for i in range(3000)], zipfile.ZIP_STORED)
+    elif how == "large":
+        z = build([("docs/zeros.bin", bytes(17 << 20))], zipfile.ZIP_STORED)
+    else:
+        sys.exit("mkbin: unknown stubzip shape " + how)
+    data = b"#!/bin/sh\nexit 0\n" + bytes(z)
 else:
     sys.exit("mkbin: unknown kind " + kind)
 with open(out, "wb") as f:
@@ -507,6 +540,46 @@ mkbin pe "$tmp/artmz/assets/mz-outside.bin" 0x1000 0x80 PE
 git -C "$tmp/artmz" add -A
 git -C "$tmp/artmz" commit --quiet -m "notes that start with MZ"
 probe_silent artmz "text starting MZ, an MZ blob without a PE header and a note quoting the LFS line"
+
+# Zip data behind a shell stub, under an innocent name: no archive name, no header bytes at
+# the start, yet zip tools open it (self-extracting archives work this way). The probe has to
+# find the archive and read its member list. A member counts when its name matches a name
+# rule or its first bytes are native or archive header bytes; an MZ member counts as well,
+# because its PE header lies past the 8 bytes a member read takes. An archive the probe
+# cannot list in full within its limits (corrupt, encrypted, too many members, too many bytes
+# read, too large) counts too: fail closed. The probe names the reason on stderr.
+ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large"
+new_repo artzip
+mkdir -p "$tmp/artzip/tools"
+for shape in $ZIP_SHAPES text; do
+    mkbin stubzip "$tmp/artzip/tools/$shape.sh" "$shape"
+done
+git -C "$tmp/artzip" add -A
+git -C "$tmp/artzip" commit --quiet -m "installers"
+zip_paths=""
+for shape in $ZIP_SHAPES; do zip_paths="$zip_paths tools/$shape.sh"; done
+# shellcheck disable=SC2086
+probe_expect artzip archive $zip_paths
+zip_out="$(cd "$tmp/artzip" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+for pair in "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
+            "member-mz.sh:tools/run.bin" "corrupt.sh:cannot be listed" "encrypted.sh:encrypted" \
+            "many.sh:more than 4096 members" "heavy.sh:read more than" "large.sh:larger than"; do
+    file="${pair%%:*}"
+    reason="${pair#*:}"
+    if printf '%s\n' "$zip_out" | grep -F "tools/$file" | grep -v '^ARTIFACT ' | grep -qF "$reason"; then
+        ok "artifacts: the archive note for tools/$file names $reason"
+    else
+        bad "artifacts: no archive note for tools/$file naming $reason"
+        printf '%s\n' "$zip_out" | sed 's/^/      /' >&2
+    fi
+done
+if ! printf '%s\n' "$zip_out" | grep -qF 'tools/text.sh'; then
+    ok "artifacts: a zip of plain text behind a stub stays silent"
+else
+    bad "artifacts: a zip of plain text behind a stub was reported"
+    printf '%s\n' "$zip_out" | sed 's/^/      /' >&2
+fi
+push_expect_artifact artzip "zip data behind a stub is refused at push time" ""
 
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [ "$failures" -eq 0 ] || exit 1
