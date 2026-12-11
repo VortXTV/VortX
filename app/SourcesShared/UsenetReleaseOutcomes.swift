@@ -103,6 +103,19 @@ enum UsenetReleaseOutcomes {
     static func forget(base: String, session: URLSession = UsenetReleaseLookups.sharedSession) async -> Bool {
         await UsenetNodeClient.forgetReleaseOutcomes(base: base, session: session)
     }
+
+    /// The viewer's "Forget remembered releases", for the engine's own book: once the engine forgot, whatever the
+    /// open lists learned from it meanwhile is dropped too, so they ask again. It pays the account boundary forget
+    /// owed when the engine was asked, read before asking as a lookup reads it, so a newer boundary's debt stays
+    /// owed. True once the engine confirmed.
+    static func forgetOnEngine(base: String, memory: UsenetReleaseMemory,
+                               session: URLSession = UsenetReleaseLookups.sharedSession) async -> Bool {
+        let owed = memory.owedEngineForget
+        guard await forget(base: base, session: session) else { return false }
+        if let owed { memory.engineForgot(paying: owed) }
+        memory.forgetAll()
+        return true
+    }
 }
 
 /// Asks the local engine about one source list's usenet rows, so a known-dead row is listed last and a played

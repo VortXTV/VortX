@@ -535,13 +535,14 @@ struct UsenetProviderView: View {
         #endif
     }
 
-    /// Ask the local engine to forget its book too, then drop whatever the open lists learned from it meanwhile.
+    /// Ask the local engine to forget its book too. Once it did, the forget owed since an account boundary is paid
+    /// and whatever the open lists learned from it meanwhile is dropped (`UsenetReleaseOutcomes.forgetOnEngine`).
     private static func forgetEngineReleases() {
         #if !VORTX_NO_EMBEDDED_SERVER
         guard let base = StremioServer.usenetEndpoint?.base else { return }
         let memory = UsenetReleaseMemory.shared
         Task.detached(priority: .utility) {
-            if await UsenetReleaseOutcomes.forget(base: base) { memory.forgetAll() }
+            _ = await UsenetReleaseOutcomes.forgetOnEngine(base: base, memory: memory)
         }
         #endif
     }
