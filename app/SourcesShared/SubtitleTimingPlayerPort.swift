@@ -69,6 +69,11 @@ struct SubtitleTimingPlayerPort {
     /// original) so a later return from a prepared file selects it again.
     var adoptOriginal: @MainActor (_ url: String, _ id: SubtitleMountID) -> Void
     var postCommunity: @MainActor (Double) -> Void
+    /// The reference the player's last automatic attempt in this load was measured against (design S4); nil
+    /// when it kept none.
+    var retainedReference: @MainActor () -> PlayerSubtitleReferenceSnapshot? = SubtitleTimingPlayerPort.noReference
+
+    nonisolated static func noReference() -> PlayerSubtitleReferenceSnapshot? { nil }
 
     /// No player: nothing can be shown, so nothing is written, every reset fails and nothing is posted.
     static var detached: SubtitleTimingPlayerPort {

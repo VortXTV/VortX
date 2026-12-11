@@ -820,6 +820,7 @@ enum SubtitleTimingCoordinatorTests {
         group("an own file's notices show and its hand value is never posted", viewerFileNoticesAndNoPost)
         runToolCoordinatorTests()
         runSettingCoordinatorTests()
+        runCandidateFallbackTests()
         for coordinator in made {
             coordinator.bind(.detached, player: nil)
             coordinator.didLoad(scope: nil, profile: nil, resetsDelay: false)

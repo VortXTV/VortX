@@ -16,6 +16,10 @@ coordinator the same way. Source checks only; no compiler, simulator or network.
   setting (`TrackPreferences.autoSubtitleTiming`) and the remote `subtitleSync` gate; the iPhone, iPad and Mac
   settings and the Apple TV settings (VortX and VortX Lite share that file) offer it right after "Prefer add-on
   subtitles", with the contract's default, name and description and no copy of their own.
+- The quiet candidate check (design S4, task A8): both players hand the coordinator the check and every add-on and
+  community pick its language and candidates, the port hands over the kept reference, the add-on and community
+  rows show only the coordinator's "Fits this video" mark, and the candidate files are only read: never mounted,
+  selected or posted, with community files behind sign-in and consent.
 """
 from pathlib import Path
 import re
@@ -33,7 +37,9 @@ SETTING_STORAGE = ("@AppStorage(TrackPreferences.Key.autoSubtitleTiming) private
                    "SubtitleTimingContract.AUTO_TIMING_DEFAULT")
 SETTING_SECTION = "private var audioSubtitleSection: some View {"
 COORDINATOR_MADE = ("@StateObject private var subtitleTiming = SubtitleTimingCoordinator(\n"
-                    "        settingOn: SubtitleTimingGates.settingOn, communityGate: SubtitleTimingGates.communityOpen)")
+                    "        settingOn: SubtitleTimingGates.settingOn, communityGate: SubtitleTimingGates.communityOpen,\n"
+                    "        candidates: SubtitleCandidateCheck(diagnose: SubtitleTimingGates.diagnose))")
+CANDIDATES_GLUE = "    static func candidates(failedKey: String, language: String, addon: [AddonSubtitle],"
 
 # Calls every surface must make: binding the player, the load boundary, every mount, the player's events, the
 # community seed, the steps, the end of a subtitle, the Timing page and its rows, and the teardown flush.
@@ -347,6 +353,49 @@ class AutomaticSubtitleTimingSettingTest(unittest.TestCase):
             for own in ["Automatic subtitle timing", "Lines up add-on", "always kept"]:
                 self.lacks(own, text, f"{name}: writes its own copy: {own}")
             self.lacks("S_WEB_EXTRA", text, f"{name}: the web-only line stays on the web")
+
+
+class QuietCandidateCheckTest(unittest.TestCase):
+    """Design S4 (task A8): the same wiring on both players, and nothing but marks and diagnostic lines."""
+
+    def has(self, needle, text, message=None):
+        self.assertTrue(needle in text, message or f"missing: {needle}")
+
+    def lacks(self, needle, text, message=None):
+        self.assertFalse(needle in text, message or f"present: {needle}")
+
+    def test_both_players_wire_the_check_the_same_way(self):
+        for name, text in (("PlayerScreen.swift", read(IOS)), ("TVPlayerView.swift", read(TV))):
+            self.has(COORDINATOR_MADE, text, f"{name}: the coordinator holds the check with the diagnostic sink")
+            self.assertEqual(text.count("SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang,"), 2,
+                             f"{name}: the add-on and community picks each offer their candidates")
+            for kind in (".addon", ".pool"):
+                start = text.index(f"subtitleTiming.didMount(subtitleKey: subtitleKey, kind: {kind}")
+                call = text[start:text.index(")\n", start)]
+                self.has("language: sub.lang, candidates: candidates", call, f"{name}: the {kind} pick")
+            port = declaration(text, HANDLER)
+            self.has("player.retainedSubtitleReference", port, f"{name}: the port hands over the kept reference")
+            self.has("retainedReference: retainedReference)", port)
+            self.has("subtitleTiming.fitBadge(SubtitleTimingCoordinator.addonKey(url: sub.url))", text,
+                     f"{name}: add-on rows show the mark")
+            self.has("subtitleTiming.fitBadge(SubtitleTimingCoordinator.poolKey(id: String(sub.id)))", text,
+                     f"{name}: community rows show the mark")
+            self.has("of: subtitleTiming.fits)", text, f"{name}: the open list follows the marks")
+            self.lacks("Fits this video", text, f"{name}: the mark's words come only from the contract")
+            self.lacks("B_FITS", text, f"{name}: the mark is read only through the coordinator")
+
+    def test_candidates_are_only_read(self):
+        glue = declaration(read(VIEWS), CANDIDATES_GLUE)
+        self.has("MoatConsent.contributeAndConsume", glue, "community files need consent")
+        self.has("VortXSyncManager.shared.isSignedIn", glue, "community files need sign-in")
+        self.has("AddonSubtitleFileClient.FreshnessPermit(for: sub, isCurrent: isCurrent)", glue)
+        self.has("SubtitleCandidateFallback.order(", glue)
+        for effect in ["didMount(", "mount", "select", "addExternalSubtitle(", "upload", "postOffset", "captureSubOffset",
+                       "setSubDelay", "subtitleTiming."]:
+            self.lacks(effect, glue.lower() if effect == "mount" else glue, f"a candidate is never {effect}")
+        sink = declaration(read(VIEWS), "extension SubtitleTimingGates {")
+        self.has('VXProbe.log("subs", diagnostic.line(redact: { VXProbeRedaction.identityToken($0) }))', sink,
+                 "diagnostic lines go only to the local log, redacted")
 
 
 if __name__ == "__main__":

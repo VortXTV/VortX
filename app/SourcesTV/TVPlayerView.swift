@@ -517,9 +517,11 @@ struct TVPlayerView: View {
     @State private var subtitleTimingScope: SubtitleTimingScope?
     @State private var subtitleTimingGeneration = 0
     /// Subtitle timing (design section 7): the state machine, the saved hand timings and their player effects.
-    /// "Automatic subtitle timing" and the remote community gate are read at every subtitle event.
+    /// "Automatic subtitle timing" and the remote community gate are read at every subtitle event. The quiet
+    /// candidate check (design S4) only marks subtitles that fit and writes local diagnostic lines.
     @StateObject private var subtitleTiming = SubtitleTimingCoordinator(
-        settingOn: SubtitleTimingGates.settingOn, communityGate: SubtitleTimingGates.communityOpen)
+        settingOn: SubtitleTimingGates.settingOn, communityGate: SubtitleTimingGates.communityOpen,
+        candidates: SubtitleCandidateCheck(diagnose: SubtitleTimingGates.diagnose))
     /// The automatic attempt the player runs for the timing coordinator, so the next pick can cancel it.
     @State private var subtitleTimingAttemptRequest: UInt64?
     @State private var subFingerprint: String?
@@ -1505,6 +1507,8 @@ struct TVPlayerView: View {
         .onChange(of: subtitleTiming.state) {
             if showOptions, panelKind == .subtitleSettings { refreshPanelRowsPreservingAccessibilityFocus() }
         }
+        // The fit marks of design S4 land after a quiet check; the open subtitle list shows them.
+        .onChange(of: subtitleTiming.fits) { refreshAddonSubtitleRows() }
         .onChange(of: curDebridRef?.nativeUsenetLease) { oldLease, newLease in
             // Accepted source/episode replacement only; prewarm and engine remount keep this lease.
             if oldLease != newLease { oldLease?.close() }
@@ -3855,8 +3859,10 @@ struct TVPlayerView: View {
                 rows.append(OptionRow(label: String(localized: "From add-ons"), isHeader: true))
                 for sub in languageAddon.prefix(60) {
                     let loading = subtitleLoadingURL == sub.url
+                    let source = subtitleTiming.fitBadge(SubtitleTimingCoordinator.addonKey(url: sub.url))
+                        ?? String(localized: "Add-on")
                     rows.append(OptionRow(label: sub.displayTitle,
-                                          detail: loading ? String(localized: "Loading…") : String(localized: "Add-on"),
+                                          detail: loading ? String(localized: "Loading…") : source,
                                           isSelected: selectedAetherExternalSubtitle?.url == sub.url) {
                         selectAddonSubtitle(sub)
                     })
@@ -3869,8 +3875,10 @@ struct TVPlayerView: View {
                 rows.append(OptionRow(label: String(localized: "Community"), isHeader: true))
                 for sub in languagePooled.prefix(60) {
                     let loading = subtitleLoadingURL == sub.url.absoluteString
+                    let source = subtitleTiming.fitBadge(SubtitleTimingCoordinator.poolKey(id: String(sub.id)))
+                        ?? String(localized: "Community")
                     rows.append(OptionRow(label: pooledLabel(sub),
-                                          detail: loading ? String(localized: "Loading…") : String(localized: "Community"),
+                                          detail: loading ? String(localized: "Loading…") : source,
                                           isSelected: selectedAetherExternalSubtitle?.url == sub.url.absoluteString) {
                         selectPrimaryPooledSubtitle(sub)
                     })
@@ -9136,9 +9144,13 @@ struct TVPlayerView: View {
         let postCommunity: @MainActor (Double) -> Void = { seconds in
             captureSubOffset(seconds)
         }
+        let retainedReference: @MainActor () -> PlayerSubtitleReferenceSnapshot? = {
+            player.retainedSubtitleReference
+        }
         return SubtitleTimingPlayerPort(canCheck: canCheck, postsCommunity: true, delayAvailable: delayAvailable,
                                         cancelAttempt: cancelAttempt, resetDelay: resetDelay, applyDelay: applyDelay,
-                                        reselect: reselect, adoptOriginal: adoptOriginal, postCommunity: postCommunity)
+                                        reselect: reselect, adoptOriginal: adoptOriginal, postCommunity: postCommunity,
+                                        retainedReference: retainedReference)
     }
 
     /// Mounts the current pick's prepared timing files (its engine corrected file, a frame rate fix) for the
@@ -9526,9 +9538,13 @@ struct TVPlayerView: View {
                 }
                 let prepare = self.subtitleTimingPreparedMount(player: player, title: sub.displayTitle, lang: sub.lang,
                                                                permits: permits)
+                let candidates: SubtitleCandidateProvider = {
+                    SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang, addon: self.addonSubs,
+                        pooled: self.pooledSubs, communityContentKey: self.communityContentKey, player: player, load: load)
+                }
                 self.subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .addon,
                     url: source.identityURL.absoluteString, mount: mount, onMounted: mounted,
-                    prepare: prepare, cues: source.subtitleTimingCues)
+                    prepare: prepare, cues: source.subtitleTimingCues, language: sub.lang, candidates: candidates)
             }
     }
 
@@ -9732,8 +9748,13 @@ struct TVPlayerView: View {
             }
             let prepare = subtitleTimingPreparedMount(player: player, title: pooledLabel(sub), lang: sub.lang,
                                                       permits: permits)
+            let candidates: SubtitleCandidateProvider = {
+                SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang, addon: addonSubs,
+                    pooled: pooledSubs, communityContentKey: communityContentKey, player: player, load: load)
+            }
             subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .pool, url: source.identityURL.absoluteString,
-                                    mount: mount, onMounted: mounted, prepare: prepare, cues: source.subtitleTimingCues)
+                                    mount: mount, onMounted: mounted, prepare: prepare, cues: source.subtitleTimingCues,
+                                    language: sub.lang, candidates: candidates)
         }
     }
 

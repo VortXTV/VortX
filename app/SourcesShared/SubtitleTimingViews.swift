@@ -66,6 +66,64 @@ extension PlayerLocalSubtitleSource {
     }
 }
 
+// MARK: - The quiet candidate check (design S4, task A8)
+
+extension SubtitleTimingGates {
+    /// Writes one S4 diagnostic line to the local diagnostic log (only while diagnostic logging is on), with the
+    /// subtitle key redacted as every other subtitle line is.
+    static let diagnose: SubtitleTimingDiagnosticSink = { diagnostic in
+        VXProbe.log("subs", diagnostic.line(redact: { VXProbeRedaction.identityToken($0) }))
+    }
+
+    /// The other subtitles a quiet check may read for pick `failedKey` in `language`: this title's add-on files,
+    /// then its community files when the viewer is signed in and has given consent. A file is read only while
+    /// `player` still plays `load` for this account and profile, and is handed over as plain SRT from the bytes
+    /// alone; it is never mounted, kept or sent anywhere.
+    @MainActor
+    static func candidates(failedKey: String, language: String, addon: [AddonSubtitle],
+                           pooled: [SubtitlePoolClient.PooledSubtitle], communityContentKey: String?,
+                           player: any PlayerEngine, load: PlayerLoadToken) -> [SubtitleCandidateFallback.Candidate] {
+        guard let lifetime = player.captureSubtitleContributionLoad(for: load),
+              let epoch = LegacyWatchOwnership.captureApplicationEpoch() else { return [] }
+        let credential = CredentialScopeRegistry.shared.capture()
+        let isCurrent: @Sendable () -> Bool = {
+            lifetime.isCurrent && CredentialScopeRegistry.shared.isCurrent(credential)
+                && LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
+        }
+        let signedIn = VortXSyncManager.shared.isSignedIn
+        var shared: [SubtitlePoolClient.PooledSubtitle] = []
+        var fence: SubtitlePoolClient.PublicationFence?
+        if signedIn, MoatConsent.contributeAndConsume, let contentKey = communityContentKey {
+            shared = pooled.filter { $0.contentKey == contentKey }
+            fence = SubtitlePoolClient.PublicationFence(contentKey: contentKey)
+        }
+        let loadAddon: @Sendable (AddonSubtitle) async -> Data? = { sub in
+            let permit = AddonSubtitleFileClient.FreshnessPermit(for: sub, isCurrent: isCurrent)
+            guard let file = try? await AddonSubtitleFileClient.fetch(sub, permit: permit),
+                  let source = PlayerLocalSubtitleSource.installedAddon(file) else { return nil }
+            return plainSRT(source)
+        }
+        let communityFence = fence
+        let loadPooled: @Sendable (SubtitlePoolClient.PooledSubtitle) async -> Data? = { sub in
+            guard let fence = communityFence else { return nil }
+            let permits: @Sendable () -> Bool = {
+                isCurrent() && fence.permits(currentContentKey: sub.contentKey, isSignedIn: signedIn)
+            }
+            guard permits(), let data = await SubtitlePoolClient.downloadData(sub, isSignedIn: signedIn),
+                  let source = PlayerLocalSubtitleSource(data: data, format: sub.format, identityURL: sub.url,
+                                                         permitsUse: permits) else { return nil }
+            return plainSRT(source)
+        }
+        return SubtitleCandidateFallback.order(failedKey: failedKey, language: language, addon: addon, pooled: shared,
+                                               loadAddon: loadAddon, loadPooled: loadPooled)
+    }
+
+    /// A candidate's cues as plain SRT, read by the same parser the renderer uses.
+    private static func plainSRT(_ source: PlayerLocalSubtitleSource) -> Data? {
+        source.subtitleTimingCues().flatMap { SubtitleTimingMath.srt($0) }
+    }
+}
+
 // MARK: - Hand tools (design S3, task A7)
 
 extension SubtitleLineIndex {

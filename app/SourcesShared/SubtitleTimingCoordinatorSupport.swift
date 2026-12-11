@@ -1,9 +1,9 @@
 import CryptoKit
 import Foundation
 
-// The small parts of the subtitle timing coordinator (design section 7, tasks A5 to A7): a step row's detail, the
-// subtitle keys saved timings are filed under (design 5.9), the private temporary files prepared subtitles are
-// written to, and the production timer, clock and off-main workers the tests replace.
+// The small parts of the subtitle timing coordinator (design section 7, tasks A5 to A8): a step row's detail, the
+// subtitle keys saved timings are filed under and their debounced writes (design 5.9), the private temporary files
+// prepared subtitles are written to, and the production timer, clock and off-main workers the tests replace.
 
 extension SubtitleTimingCoordinator {
     nonisolated private static let keyCharacters = CharacterSet(
@@ -94,5 +94,54 @@ extension SubtitleTimingCoordinator {
     nonisolated static func writePreparedFile(_ data: Data) -> SubtitleTimingPreparedFile? {
         guard !data.isEmpty, let url = writeLocalFile(data, format: "srt") else { return nil }
         return SubtitleTimingPreparedFile(url: url, bytes: data.count)
+    }
+}
+
+/// Saved hand timings (design 5.9): read when a subtitle is mounted, written one burst of changes at a time. A write
+/// still waiting goes out at once before a write for another subtitle or profile, and on `flush`.
+@MainActor
+final class SubtitleTimingSaves {
+    private struct Pending {
+        let key: SubtitleTimingKey
+        let profile: String
+        let record: SubtitleTimingRecord?
+    }
+
+    private let defaults: UserDefaults
+    private let timer: SubtitleTimingTimer
+    private var pending: Pending?
+    private var ticket = 0
+
+    init(defaults: UserDefaults, timer: @escaping SubtitleTimingTimer) {
+        self.defaults = defaults
+        self.timer = timer
+    }
+
+    /// The saved record of `subtitleKey` for this title and profile, adopting an older saved offset once.
+    func record(scope: SubtitleTimingScope?, profile: String?, subtitleKey: String) -> SubtitleTimingRecord? {
+        guard let scope, let profile, let key = SubtitleTimingKey(scope: scope, subtitleKey: subtitleKey) else { return nil }
+        return SubtitleTimingMemory.record(for: key, profile: profile, defaults: defaults)
+            ?? SubtitleTimingMemory.adoptLegacy(scope: scope, into: key, profile: profile, defaults: defaults)
+    }
+
+    /// Writes `record` (nil forgets) `seconds` after the last change to it.
+    func save(_ record: SubtitleTimingRecord?, scope: SubtitleTimingScope?, profile: String?, subtitleKey: String,
+              after seconds: Double) {
+        guard let scope, let profile, let key = SubtitleTimingKey(scope: scope, subtitleKey: subtitleKey) else { return }
+        if let waiting = pending, waiting.key != key || waiting.profile != profile { flush() }
+        pending = Pending(key: key, profile: profile, record: record)
+        ticket &+= 1
+        let current = ticket
+        timer(seconds) { [weak self] in
+            guard let self, self.ticket == current else { return }
+            self.flush()
+        }
+    }
+
+    /// Writes the waiting record now.
+    func flush() {
+        guard let waiting = pending else { return }
+        pending = nil
+        SubtitleTimingMemory.save(waiting.record, for: waiting.key, profile: waiting.profile, defaults: defaults)
     }
 }

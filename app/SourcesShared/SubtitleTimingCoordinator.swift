@@ -27,6 +27,8 @@ final class SubtitleTimingCoordinator: ObservableObject {
     @Published private(set) var linePicker: SubtitleLinePicker?
     /// The ear bar while "Time it by ear" is open (design S3).
     @Published private(set) var earTool: SubtitleEarTool?
+    /// The subtitles accepted in this load, by their own attempt or by the quiet check (design S4).
+    @Published private(set) var fits: Set<String> = []
 
     /// A debounced hand timing is written this long after the last step (one write per burst of presses).
     static let saveDelaySeconds: Double = 1
@@ -37,12 +39,14 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     private let settingOn: @MainActor () -> Bool
     private let communityGate: @MainActor () -> Bool
-    private let defaults: UserDefaults
+    /// Saved hand timings and their debounced writes (design 5.9).
+    private let saves: SubtitleTimingSaves
     private let timer: SubtitleTimingTimer
     private let worker: SubtitleTimingWorker
     private let lineWorker: SubtitleTimingLineWorker
     private let clock: SubtitleTimingClock
     private let emptyLedger: SubtitleMountLedger
+    private let candidateCheck: SubtitleCandidateCheck
     private var machine: SubtitleTimingMachine
     private var port = SubtitleTimingPlayerPort.detached
     private var player: ObjectIdentifier?
@@ -58,6 +62,8 @@ final class SubtitleTimingCoordinator: ObservableObject {
         let onMounted: (@MainActor () -> Void)?
         let prepare: SubtitleTimingPreparedMountAction?
         let cues: SubtitleTimingCueSource?
+        let language: String?
+        let candidates: SubtitleCandidateProvider?
         var rawOnScreen = false
         var correctedFile: Data?
     }
@@ -84,12 +90,6 @@ final class SubtitleTimingCoordinator: ObservableObject {
         case prepared(ticket: Int)
     }
 
-    private struct PendingSave {
-        let key: SubtitleTimingKey
-        let profile: String
-        let record: SubtitleTimingRecord?
-    }
-
     private var mounting: Mounting?
     private var liveAttempt: LiveAttempt?
     private var batches: [Batch] = []
@@ -97,8 +97,6 @@ final class SubtitleTimingCoordinator: ObservableObject {
     private var pumping = false
     private var ticket = 0
     private var noticeTicket = 0
-    private var saveTicket = 0
-    private var pendingSave: PendingSave?
     /// Prepared subtitle files written for the current load; removed when the next load starts.
     private var localFiles: [URL] = []
     /// One mounted prepared file per (subtitle, base) in this load (design 5.7).
@@ -123,16 +121,17 @@ final class SubtitleTimingCoordinator: ObservableObject {
          worker: @escaping SubtitleTimingWorker = SubtitleTimingCoordinator.detachedWorker,
          lineWorker: @escaping SubtitleTimingLineWorker = SubtitleTimingCoordinator.detachedLineWorker,
          clock: @escaping SubtitleTimingClock = SubtitleTimingCoordinator.uptimeClock,
-         ledger: SubtitleMountLedger = SubtitleMountLedger()) {
+         ledger: SubtitleMountLedger = SubtitleMountLedger(), candidates: SubtitleCandidateCheck? = nil) {
         self.settingOn = settingOn
         self.communityGate = communityGate
-        self.defaults = defaults
+        saves = SubtitleTimingSaves(defaults: defaults, timer: timer)
         self.timer = timer
         self.worker = worker
         self.lineWorker = lineWorker
         self.clock = clock
         self.emptyLedger = ledger
         self.ledger = ledger
+        candidateCheck = candidates ?? SubtitleCandidateCheck()
         machine = SubtitleTimingMachine(context: SubtitleTimingContext(
             settingOn: true, communityGate: false, playerCanCheck: false, delayAvailable: false, postsCommunity: false))
         status = machine.statusText
@@ -155,10 +154,11 @@ final class SubtitleTimingCoordinator: ObservableObject {
     /// A new load (rule 6): late work of the previous one never lands, and the next mount starts afresh.
     /// `resetsDelay` writes the new load's delay to 0 now, as a replacement did before this coordinator.
     func didLoad(scope: SubtitleTimingScope?, profile: String?, resetsDelay: Bool) {
-        flushSave()
+        saves.flush()
         removeLocalFiles()
         startLedger()
         limitShown = false
+        if !fits.isEmpty { fits = [] }
         self.scope = scope
         self.profile = profile
         mounting = nil
@@ -182,16 +182,18 @@ final class SubtitleTimingCoordinator: ObservableObject {
     /// A subtitle was picked and its file is ready (rule 1). `url` names it in the player's events; `mount`
     /// puts it on screen; `onMounted` runs once the file is on screen (the list releases its loading row).
     /// `prepare` mounts its prepared timing files and `cues` reads its cues for the frame rate fix; without
-    /// both the fix is not offered and a saved one cannot be restored.
+    /// both the fix is not offered and a saved one cannot be restored. `language` and `candidates` (the other
+    /// subtitles of that language) let a fair noFit run the quiet check (design S4).
     func didMount(subtitleKey: String, kind: SubtitleMountKind, url: String?, eligible: Bool = true,
                   mount: SubtitleTimingMountAction?, onMounted: (@MainActor () -> Void)? = nil,
-                  prepare: SubtitleTimingPreparedMountAction? = nil, cues: SubtitleTimingCueSource? = nil) {
-        flushSave()
+                  prepare: SubtitleTimingPreparedMountAction? = nil, cues: SubtitleTimingCueSource? = nil,
+                  language: String? = nil, candidates: SubtitleCandidateProvider? = nil) {
+        saves.flush()
         ratioListOpen = false
         closeTools()
         mounting = Mounting(subtitleKey: subtitleKey, url: url, action: mount, onMounted: onMounted,
-                            prepare: prepare, cues: cues)
-        let record = savedRecord(for: subtitleKey)
+                            prepare: prepare, cues: cues, language: language, candidates: candidates)
+        let record = saves.record(scope: scope, profile: profile, subtitleKey: subtitleKey)
         var timingMount = SubtitleTimingMount(subtitleKey: subtitleKey, kind: kind, eligible: eligible, record: record)
         timingMount.preparesFiles = prepare != nil && cues != nil
         send(.mount(timingMount))
@@ -212,7 +214,17 @@ final class SubtitleTimingCoordinator: ObservableObject {
             // The engine's corrected file is what a later hand change on a correction it cannot fold mounts.
             if case .corrected(_, let file, _) = verdict, mounting?.url == url { mounting?.correctedFile = file }
             send(.verdict(attempt: live.number, verdict.attemptResult))
+            if let current = mounting, current.url == url { judge(verdict, current) }
         }
+    }
+
+    /// Design S4: marks the pick when its own attempt was accepted and, after a fair noFit, checks other
+    /// subtitles of its language quietly. Only marks and diagnostic lines ever come of it.
+    private func judge(_ verdict: SubtitleTimingVerdict, _ current: Mounting) {
+        let mark: @MainActor @Sendable ([String]) -> Void = { [weak self] keys in self?.fits.formUnion(keys) }
+        candidateCheck.judge(verdict, subtitleKey: current.subtitleKey, language: current.language,
+                             state: machine.state, settingOn: settingOn(), reference: port.retainedReference(),
+                             candidates: current.candidates, mark: mark)
     }
 
     /// The community-learned shift for this release (rule 3): held while checking, ignored elsewhere.
@@ -251,7 +263,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     /// Writes a debounced hand timing now (teardown, backgrounding).
     func flush() {
-        flushSave()
+        saves.flush()
     }
 
     /// Writes a prepared subtitle to a private temporary file, for a player that mounts local files only. The
@@ -469,7 +481,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         let effects = machine.apply(event) + extra
         switch event {
         case .load, .mount, .subtitleOff: supersede()
-        default: break
+        default: if SubtitleCandidateCheck.isTimingChange(event) { candidateCheck.cancel() }
         }
         if !effects.isEmpty {
             var batch = Batch(effects: effects)
@@ -517,6 +529,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         waiting = nil
         ticket &+= 1
         liveAttempt = nil
+        candidateCheck.cancel()
     }
 
     private func nextTicket() -> Int {
@@ -564,10 +577,10 @@ final class SubtitleTimingCoordinator: ObservableObject {
         case .showNotice(let line):
             show(line)
         case .save(let subtitleKey, let record):
-            save(record, subtitleKey: subtitleKey)
+            saves.save(record, scope: scope, profile: profile, subtitleKey: subtitleKey, after: Self.saveDelaySeconds)
         case .forget(let subtitleKey):
-            save(nil, subtitleKey: subtitleKey)
-            flushSave()
+            saves.save(nil, scope: scope, profile: profile, subtitleKey: subtitleKey, after: Self.saveDelaySeconds)
+            saves.flush()
         case .postCommunity(let seconds):
             port.postCommunity(seconds)
         }
@@ -770,31 +783,5 @@ final class SubtitleTimingCoordinator: ObservableObject {
         if linePicker != nil, lineListState != machine.state { readLines() }
         let line = page().lines.first?.text ?? machine.statusText
         if status != line { status = line }
-    }
-
-    // MARK: - Saved hand timings
-
-    private func savedRecord(for subtitleKey: String) -> SubtitleTimingRecord? {
-        guard let scope, let profile, let key = SubtitleTimingKey(scope: scope, subtitleKey: subtitleKey) else { return nil }
-        return SubtitleTimingMemory.record(for: key, profile: profile, defaults: defaults)
-            ?? SubtitleTimingMemory.adoptLegacy(scope: scope, into: key, profile: profile, defaults: defaults)
-    }
-
-    private func save(_ record: SubtitleTimingRecord?, subtitleKey: String) {
-        guard let scope, let profile, let key = SubtitleTimingKey(scope: scope, subtitleKey: subtitleKey) else { return }
-        if let pending = pendingSave, pending.key != key || pending.profile != profile { flushSave() }
-        pendingSave = PendingSave(key: key, profile: profile, record: record)
-        saveTicket &+= 1
-        let current = saveTicket
-        timer(Self.saveDelaySeconds) { [weak self] in
-            guard let self, self.saveTicket == current else { return }
-            self.flushSave()
-        }
-    }
-
-    private func flushSave() {
-        guard let pending = pendingSave else { return }
-        pendingSave = nil
-        SubtitleTimingMemory.save(pending.record, for: pending.key, profile: pending.profile, defaults: defaults)
     }
 }

@@ -2180,9 +2180,11 @@ struct PlayerScreen: View {
     @State private var subtitleTimingScope: SubtitleTimingScope?
     @State private var subtitleTimingGeneration = 0
     /// Subtitle timing (design section 7): the state machine, the saved hand timings and their player effects.
-    /// "Automatic subtitle timing" and the remote community gate are read at every subtitle event.
+    /// "Automatic subtitle timing" and the remote community gate are read at every subtitle event. The quiet
+    /// candidate check (design S4) only marks subtitles that fit and writes local diagnostic lines.
     @StateObject private var subtitleTiming = SubtitleTimingCoordinator(
-        settingOn: SubtitleTimingGates.settingOn, communityGate: SubtitleTimingGates.communityOpen)
+        settingOn: SubtitleTimingGates.settingOn, communityGate: SubtitleTimingGates.communityOpen,
+        candidates: SubtitleCandidateCheck(diagnose: SubtitleTimingGates.diagnose))
     /// The automatic attempt the player runs for the timing coordinator, so the next pick can cancel it.
     @State private var subtitleTimingAttemptRequest: UInt64?
     /// One consistent release fingerprint per playback session, so fetch/upload/offset all agree. Recomputed
@@ -2526,6 +2528,8 @@ struct PlayerScreen: View {
         .onValueChange(of: subtitleTiming.state) { _ in
             if let open = panel, open == .subtitleSettings { panelRows = rows(for: open) }
         }
+        // The fit marks of design S4 land after a quiet check; the open subtitle list shows them.
+        .onValueChange(of: subtitleTiming.fits) { _ in refreshAddonSubtitleRows() }
         // Panels and the failure screen list sources, so they follow every engine change.
         .onValueChange(of: panel != nil || loadFailed) { listsSources in engineChanges.followAll(listsSources) }
         // A first frame, remote resume or dismissed dialog re-arms a visible bar. The original
@@ -11245,9 +11249,13 @@ struct PlayerScreen: View {
         let postCommunity: @MainActor (Double) -> Void = { seconds in
             captureSubOffset(seconds)
         }
+        let retainedReference: @MainActor () -> PlayerSubtitleReferenceSnapshot? = {
+            player.retainedSubtitleReference
+        }
         return SubtitleTimingPlayerPort(canCheck: canCheck, postsCommunity: true, delayAvailable: delayAvailable,
                                         cancelAttempt: cancelAttempt, resetDelay: resetDelay, applyDelay: applyDelay,
-                                        reselect: reselect, adoptOriginal: adoptOriginal, postCommunity: postCommunity)
+                                        reselect: reselect, adoptOriginal: adoptOriginal, postCommunity: postCommunity,
+                                        retainedReference: retainedReference)
     }
 
     /// Mounts the current pick's prepared timing files (its engine corrected file, a frame rate fix) for the
@@ -11612,9 +11620,13 @@ struct PlayerScreen: View {
                 }
                 let prepare = self.subtitleTimingPreparedMount(player: player, title: sub.displayTitle, lang: sub.lang,
                                                                permits: permits)
+                let candidates: SubtitleCandidateProvider = {
+                    SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang, addon: self.addonSubs,
+                        pooled: self.pooledSubs, communityContentKey: self.communityContentKey, player: player, load: load)
+                }
                 self.subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .addon,
                     url: source.identityURL.absoluteString, mount: mount, onMounted: mounted,
-                    prepare: prepare, cues: source.subtitleTimingCues)
+                    prepare: prepare, cues: source.subtitleTimingCues, language: sub.lang, candidates: candidates)
             }
     }
 
@@ -11822,8 +11834,13 @@ struct PlayerScreen: View {
             }
             let prepare = subtitleTimingPreparedMount(player: player, title: pooledLabel(sub), lang: sub.lang,
                                                       permits: permits)
+            let candidates: SubtitleCandidateProvider = {
+                SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang, addon: addonSubs,
+                    pooled: pooledSubs, communityContentKey: communityContentKey, player: player, load: load)
+            }
             subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .pool, url: source.identityURL.absoluteString,
-                                    mount: mount, onMounted: mounted, prepare: prepare, cues: source.subtitleTimingCues)
+                                    mount: mount, onMounted: mounted, prepare: prepare, cues: source.subtitleTimingCues,
+                                    language: sub.lang, candidates: candidates)
         }
     }
 
@@ -12316,7 +12333,9 @@ struct PlayerScreen: View {
                 rs.append(Row(label: String(localized: "From add-ons"), isHeader: true))
                 for sub in languageAddon.prefix(60) {
                     let loading = subtitleLoadingURL == sub.url
-                    rs.append(Row(label: sub.displayTitle, detail: loading ? String(localized: "Loading…") : String(localized: "Add-on"),
+                    let source = subtitleTiming.fitBadge(SubtitleTimingCoordinator.addonKey(url: sub.url))
+                        ?? String(localized: "Add-on")
+                    rs.append(Row(label: sub.displayTitle, detail: loading ? String(localized: "Loading…") : source,
                         selected: selectedAetherExternalSubtitle?.url == sub.url) {
                         selectAddonSubtitle(sub)
                     })
@@ -12329,7 +12348,9 @@ struct PlayerScreen: View {
                 rs.append(Row(label: String(localized: "Community"), isHeader: true))
                 for sub in languagePooled.prefix(60) {
                     let loading = subtitleLoadingURL == sub.url.absoluteString
-                    rs.append(Row(label: pooledLabel(sub), detail: loading ? String(localized: "Loading…") : String(localized: "Community"),
+                    let source = subtitleTiming.fitBadge(SubtitleTimingCoordinator.poolKey(id: String(sub.id)))
+                        ?? String(localized: "Community")
+                    rs.append(Row(label: pooledLabel(sub), detail: loading ? String(localized: "Loading…") : source,
                         selected: selectedAetherExternalSubtitle?.url == sub.url.absoluteString) {
                         selectPrimaryPooledSubtitle(sub)
                     })

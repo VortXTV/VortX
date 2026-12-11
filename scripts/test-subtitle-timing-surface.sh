@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Subtitle timing surfaces (design section 7, tasks A5 to A7).
+# Subtitle timing surfaces (design section 7, tasks A5 to A10).
 #
 # 1. The timing coordinator against a fake player: the real adapter, contract, math, machine, seam, scope,
 #    saved timings and hand tools, compiled with app/SourcesShared/SubtitleTimingCoordinator.swift (and its
 #    port and support files) and app/Tests/SubtitleTimingCoordinatorTests.swift plus
 #    app/Tests/SubtitleTimingToolCoordinatorTests.swift and app/Tests/SubtitleTimingSettingTests.swift (the
 #    "Automatic subtitle timing" setting, task A10, read through the real TrackPreferences struct copied out
-#    of app/Sources/Player/TrackPreferences.swift), run under a network-denying sandbox with a private
-#    defaults file inside this runner's temporary build folder.
+#    of app/Sources/Player/TrackPreferences.swift) and app/Tests/SubtitleCandidateFallbackTests.swift (the
+#    quiet candidate check of design S4, task A8: app/SourcesShared/SubtitleCandidateFallback.swift with the
+#    real language rule and the real AddonSubtitle and PooledSubtitle structs copied out of their files), run
+#    under a network-denying sandbox with a private defaults file inside this runner's temporary build folder.
 # 2. The source contract of both player surfaces (app/Tests/SubtitleTimingSurfaceContractTests.swift).
 # 3. A viewer's own subtitle file (design S6, task A9): app/SourcesShared/ViewerSubtitleFile.swift with the
 #    real parser span of SubtitleCueRenderer.swift and the real local source, compiled with
@@ -60,6 +62,28 @@ end = source.index("\n}\n", first) + 3
 Path(sys.argv[1]).write_text("import Foundation\n\n" + source[first:end], encoding="utf-8")
 PY
 
+# The candidate lists of design S4 (task A8) as the players hold them: the exact AddonSubtitle struct and the
+# exact PooledSubtitle struct (inside its client's namespace); the rest of both files needs app-only types.
+python3 - "$out/CandidateLists.swift" <<'PY'
+from pathlib import Path
+import sys
+
+addons = Path("app/SourcesShared/SubtitleAddons.swift").read_text(encoding="utf-8")
+start = "\nstruct AddonSubtitle: Identifiable, Equatable, Sendable {\n"
+if addons.count(start) != 1:
+    raise SystemExit("AddonSubtitle source fence changed")
+first = addons.index(start) + 1
+addon = addons[first:addons.index("\n}\n", first) + 3]
+pool = Path("app/SourcesShared/SubtitlePoolClient.swift").read_text(encoding="utf-8")
+start = "\n    struct PooledSubtitle: Identifiable, Equatable, Sendable {\n"
+if pool.count(start) != 1:
+    raise SystemExit("PooledSubtitle source fence changed")
+first = pool.index(start) + 1
+pooled = pool[first:pool.index("\n    }\n", first) + 7]
+Path(sys.argv[1]).write_text("import Foundation\n\n" + addon + "\nenum SubtitlePoolClient {\n" + pooled + "}\n",
+                             encoding="utf-8")
+PY
+
 compile "$out/engine-double.swift" \
   app/SourcesShared/SubtitleReferenceNativeQuery.swift \
   app/SourcesShared/SubtitleTimingContract.swift \
@@ -73,10 +97,14 @@ compile "$out/engine-double.swift" \
   app/SourcesShared/SubtitleTimingPlayerPort.swift \
   app/SourcesShared/SubtitleTimingCoordinatorSupport.swift \
   app/SourcesShared/SubtitleTimingCoordinator.swift \
+  app/SourcesShared/SubtitleCandidateFallback.swift \
   "$out/TrackPreferences.swift" \
+  "$out/CandidateLists.swift" \
+  app/Sources/Player/AudioLanguagePolicy.swift \
   app/Tests/SubtitleTimingCoordinatorTests.swift \
   app/Tests/SubtitleTimingToolCoordinatorTests.swift \
-  app/Tests/SubtitleTimingSettingTests.swift -o "$out/coordinator-tests"
+  app/Tests/SubtitleTimingSettingTests.swift \
+  app/Tests/SubtitleCandidateFallbackTests.swift -o "$out/coordinator-tests"
 SUBTITLE_TIMING_SURFACE_DEFAULTS="$PWD/$out/surface-defaults" \
   /usr/bin/sandbox-exec -f "$out/deny-network.sb" "$out/coordinator-tests"
 

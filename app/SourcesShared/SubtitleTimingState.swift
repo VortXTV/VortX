@@ -408,11 +408,8 @@ struct SubtitleTimingMachine: Sendable {
 
     private mutating func corrected(_ summary: SubtitleCorrectionSummary, referenceCues: Int,
                                     mount: SubtitleTimingMount) -> Effects {
-        // An unmeasured summary (unpaired cue lists) has an unknown shift, so the thin-reference bar treats
-        // it as large, and it is never shown with a number.
-        let unmeasured = !summary.foldable && summary.ratePpm == 0 && summary.spreadMs == 0
-        let large = unmeasured || summary.shiftMs.magnitude > UInt64(C.AUTO_LARGE_SHIFT_MS)
-        if large, referenceCues < C.NO_FIT_MIN_REFERENCE_CUES {
+        let unmeasured = Self.isUnmeasured(summary)
+        if Self.thinReferenceDrops(summary, referenceCues: referenceCues) {
             let original = SubtitleMountID(subtitleKey: mount.subtitleKey, base: .original)
             return [.reselect(original)] + enterOriginal(.noReference)
         }
@@ -424,6 +421,19 @@ struct SubtitleTimingMachine: Sendable {
         state = .corrected(source: .reference, shiftMs: summary.shiftMs, foldable: summary.foldable)
         guard summary.shiftMs.magnitude >= UInt64(C.NOTICE_MIN_SHIFT_MS) else { return [] }
         return [.showNotice(SubtitleTimingLine(C.N_CORRECTED, d: Self.delayText(ms: summary.shiftMs)))]
+    }
+
+    /// An unmeasured summary (unpaired cue lists) has an unknown shift: the thin-reference bar treats it as large,
+    /// and it is never shown with a number.
+    private static func isUnmeasured(_ summary: SubtitleCorrectionSummary) -> Bool {
+        !summary.foldable && summary.ratePpm == 0 && summary.spreadMs == 0
+    }
+
+    /// The thin-reference bar (design 5.5): a large shift measured against fewer than NO_FIT_MIN_REFERENCE_CUES
+    /// timings is dropped. Also read by the S4 diagnostics.
+    static func thinReferenceDrops(_ summary: SubtitleCorrectionSummary, referenceCues: Int) -> Bool {
+        let large = isUnmeasured(summary) || summary.shiftMs.magnitude > UInt64(C.AUTO_LARGE_SHIFT_MS)
+        return large && referenceCues < C.NO_FIT_MIN_REFERENCE_CUES
     }
 
     /// Rule 1b: an unconfirmed zero write means no attempt runs; the raw file is (re)selected.
