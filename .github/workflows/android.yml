@@ -125,7 +125,7 @@ jobs:
           echo "pinned private source: vortx-core@$vortx_sha (promoted monorepo subdir)"
 
       - name: Set up JDK 21
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
@@ -189,7 +189,7 @@ jobs:
       # and the default branch, so a save from main or beta would hand these private-engine targets
       # to any PR. A tag scope is readable only by runs on that same tag. This workflow runs on
       # branches, so it restores but does not save unless it is dispatched on a v* tag.
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ github.ref_name }}-native-${{ env.VORTX_ENGINE_SOURCE_SHA }}-${{ hashFiles('vortx-core/Cargo.*', 'vortx-core/rust-toolchain.toml', 'vortx-core/.cargo/**', 'vortx-core/crates/**', 'android/app/build.gradle.kts') }}
           save-if: ${{ startsWith(github.ref, 'refs/tags/') }}
