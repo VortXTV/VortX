@@ -3486,7 +3486,7 @@ enum PlayerLiveContractTests {
             to: "private func logDVVideoTrackDiagnostics(")
         let mediaSelectionNotification = sourceSection(
             engine,
-            from: "@objc private func mediaSelectionDidChange",
+            from: "private func handleMediaSelectionDidChange",
             to: "private func teardownObservers()")
         let sourceSubtitleRows = sourceSection(
             engine,
