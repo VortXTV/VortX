@@ -441,5 +441,72 @@ git -C "$tmp/artnames" commit --quiet -m "archives and packages"
 probe_expect artnames name $ARCHIVE_NAMES
 push_expect_artifact artnames "archive and package names are refused at push time" ""
 
+# Header bytes the shell's printf cannot place: a PE image whose header sits at a chosen offset,
+# and a tar archive. Arguments: pe <out> <header offset> <blob size> <signature>; tar <out>.
+MKBIN_PY='
+import io, sys
+kind, out = sys.argv[1], sys.argv[2]
+if kind == "pe":
+    at, size, sig = int(sys.argv[3], 0), int(sys.argv[4], 0), sys.argv[5].encode()
+    data = bytearray(size)
+    data[0:2] = b"MZ"
+    data[0x3c:0x40] = at.to_bytes(4, "little")
+    if at + len(sig) <= size:
+        data[at:at + len(sig)] = sig
+elif kind == "tar":
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as t:
+        body = b"plain text\n"
+        info = tarfile.TarInfo("lib/libvortx_ffi.so")
+        info.size = len(body)
+        t.addfile(info, io.BytesIO(body))
+    data = buf.getvalue()
+else:
+    sys.exit("mkbin: unknown kind " + kind)
+with open(out, "wb") as f:
+    f.write(data)
+'
+mkbin() { python3 -I -c "$MKBIN_PY" "$@"; }
+
+# Archive, compressed, PE and Git LFS headers under innocent names. A PE image counts only when
+# the offset at 0x3c points at a "PE\0\0" signature inside the blob; the header sits past the
+# first bytes, and once straddles the 1 MiB read boundary, so the probe has to follow it there.
+# An LFS pointer hides its object from every content scan here, so a pointer is refused too.
+new_repo artmagic
+mkdir -p "$tmp/artmagic/assets"
+printf 'PK\003\004\024\000\000\000' > "$tmp/artmagic/assets/zip.bin"
+printf 'PK\005\006\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' \
+    > "$tmp/artmagic/assets/empty-zip.bin"
+printf '\037\213\010\000\000\000\000\000' > "$tmp/artmagic/assets/gzip.bin"
+printf '\3757zXZ\000\000\004' > "$tmp/artmagic/assets/xz.bin"
+printf '\050\265\057\375\044\000\001\000' > "$tmp/artmagic/assets/zstd.bin"
+printf '7z\274\257\047\034\000\004' > "$tmp/artmagic/assets/7z.bin"
+mkbin pe "$tmp/artmagic/assets/pe.bin" 0x40 0x200 PE
+mkbin pe "$tmp/artmagic/assets/pe-far.bin" 0x2000 0x2100 PE
+mkbin pe "$tmp/artmagic/assets/pe-straddle.bin" 0xffffe 0x100100 PE
+printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 4096\n' 0 \
+    > "$tmp/artmagic/assets/model.bin"
+mkbin tar "$tmp/artmagic/assets/bundle.dat"
+git -C "$tmp/artmagic" add -A
+git -C "$tmp/artmagic" commit --quiet -m "packed assets"
+probe_expect artmagic magic assets/zip.bin assets/empty-zip.bin assets/gzip.bin assets/xz.bin \
+    assets/zstd.bin assets/7z.bin assets/pe.bin assets/pe-far.bin assets/pe-straddle.bin \
+    assets/model.bin assets/bundle.dat
+push_expect_artifact artmagic "archive, PE and LFS header bytes are refused at push time" ""
+
+# Text that merely starts with MZ, or mentions the LFS spec line, is not a binary.
+new_repo artmz
+mkdir -p "$tmp/artmz/notes" "$tmp/artmz/assets"
+printf 'MZ is where this note starts, and it runs well past the sixty-four bytes of a DOS header.\n' \
+    > "$tmp/artmz/notes/mz.txt"
+printf 'MZ\n' > "$tmp/artmz/notes/mz-short.txt"
+printf 'Pointers begin: version https://git-lfs.github.com/spec/v1\n' > "$tmp/artmz/notes/lfs.md"
+mkbin pe "$tmp/artmz/assets/mz-nope.bin" 0x40 0x200 NOPE
+mkbin pe "$tmp/artmz/assets/mz-outside.bin" 0x1000 0x80 PE
+git -C "$tmp/artmz" add -A
+git -C "$tmp/artmz" commit --quiet -m "notes that start with MZ"
+probe_silent artmz "text starting MZ, an MZ blob without a PE header and a note quoting the LFS line"
+
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [ "$failures" -eq 0 ] || exit 1
