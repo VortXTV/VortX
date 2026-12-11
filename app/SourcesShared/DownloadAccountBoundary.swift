@@ -13,9 +13,13 @@ import Foundation
 ///
 /// A record names the account that queued it, or is marked as queued on the signed-out device. This build
 /// stores no record without one, so a record with neither was written by a build that recorded no owners
-/// and ended nothing at any boundary: the one before this update, or an older one installed over it. A
-/// launch that reads who owns the device keeps such a record for that owner, which is all that build ever
-/// did with it. Any other boundary cannot tell whose it is, so it ends it while it is unfinished.
+/// and ended nothing at any boundary: the one before this update, or an older one installed over it. The
+/// first owner this process learns settles such a record: the owner the saved session names at launch, or,
+/// when the launch could not read the saved session, the first owner a boundary names. An account keeps it,
+/// which is all that build ever did with it. A device with no saved session cannot say who queued it: an
+/// account may have signed out on that build, which held nothing. It keeps it marked as owned by nobody
+/// known, runs it while nobody is signed in, and no account ever takes it: the first account boundary ends it.
+/// Any later boundary that finds a record with neither mark ends it while it is unfinished.
 enum DownloadAccountBoundary {
     /// Who owns the device at the boundary.
     enum Owner: Equatable {
@@ -34,6 +38,9 @@ enum DownloadAccountBoundary {
         /// The download was queued while no account was signed in. Without this mark or an owner, nobody
         /// knows who queued it.
         let queuedSignedOut: Bool
+        /// A build that recorded no owners left it and a launch with no saved session kept it: nobody knows
+        /// who queued it. It runs only while nobody is signed in, and no account ever takes it.
+        let ownerUnknown: Bool
         let isFinished: Bool
         /// True while the transfer runs or waits in the queue to run.
         let isActive: Bool
@@ -42,11 +49,12 @@ enum DownloadAccountBoundary {
         /// True while the record still holds a resolved address or request headers.
         let holdsAddress: Bool
 
-        init(id: UUID, ownerAccountID: String?, queuedSignedOut: Bool = false, isFinished: Bool,
-             isActive: Bool = false, isHeld: Bool = false, holdsAddress: Bool) {
+        init(id: UUID, ownerAccountID: String?, queuedSignedOut: Bool = false, ownerUnknown: Bool = false,
+             isFinished: Bool, isActive: Bool = false, isHeld: Bool = false, holdsAddress: Bool) {
             self.id = id
             self.ownerAccountID = ownerAccountID
             self.queuedSignedOut = queuedSignedOut
+            self.ownerUnknown = ownerUnknown
             self.isFinished = isFinished
             self.isActive = isActive
             self.isHeld = isHeld
@@ -55,7 +63,8 @@ enum DownloadAccountBoundary {
     }
 
     struct Plan: Equatable {
-        /// Unfinished transfers to cancel and remove: another account queued them, or nobody can say who did.
+        /// Unfinished transfers to cancel and remove: another account queued them, or nobody can say who did
+        /// and an account now owns the device.
         var retire: [UUID] = []
         /// Running or waiting transfers whose account is away: stopped and kept for that account.
         var hold: [UUID] = []
@@ -64,20 +73,21 @@ enum DownloadAccountBoundary {
         /// Finished downloads whose address and headers are forgotten. The files stay.
         var forgetAddress: [UUID] = []
         /// Unfinished transfers the account that owns the device takes: the ones the signed-out device
-        /// queued, and at launch the ones a build that recorded no owners left.
+        /// queued, and for the first owner this process learns the ones a build that recorded no owners left.
         var claim: [UUID] = []
-        /// At a launch with no saved session, unfinished transfers a build that recorded no owners left:
-        /// they stay the signed-out device's.
-        var keepForDevice: [UUID] = []
+        /// For a first owner that is a launch with no saved session, unfinished transfers a build that
+        /// recorded no owners left: they are kept as owned by nobody known.
+        var keepUnknown: [UUID] = []
 
         var isEmpty: Bool {
             retire.isEmpty && hold.isEmpty && resumeHeld.isEmpty && forgetAddress.isEmpty
-                && claim.isEmpty && keepForDevice.isEmpty
+                && claim.isEmpty && keepUnknown.isEmpty
         }
     }
 
-    /// - Parameter atLaunch: the owner was read from the saved session as this process launched.
-    static func plan(for owner: Owner, items: [Item], atLaunch: Bool = false) -> Plan {
+    /// - Parameter firstOwner: this boundary names the first owner this process learns: the one the saved
+    ///   session named at launch, or, when the launch could not read the saved session, this one.
+    static func plan(for owner: Owner, items: [Item], firstOwner: Bool = false) -> Plan {
         var plan = Plan()
         for item in items {
             if item.isFinished {
@@ -85,6 +95,11 @@ enum DownloadAccountBoundary {
                 continue
             }
             guard let queuedBy = item.ownerAccountID else {
+                if item.ownerUnknown {
+                    // Nobody knows who queued it, so no account takes it: an account owning the device ends it.
+                    if case .account = owner { plan.retire.append(item.id) }
+                    continue
+                }
                 if item.queuedSignedOut {
                     // Queued on the signed-out device: the account that now owns the device takes it.
                     if case .account = owner { plan.claim.append(item.id) }
@@ -92,8 +107,8 @@ enum DownloadAccountBoundary {
                 }
                 // Written by a build that recorded no owners.
                 switch owner {
-                case .account where atLaunch: plan.claim.append(item.id)
-                case .noAccount where atLaunch: plan.keepForDevice.append(item.id)
+                case .account where firstOwner: plan.claim.append(item.id)
+                case .noAccount where firstOwner: plan.keepUnknown.append(item.id)
                 case .signedOut, .noAccount, .account: plan.retire.append(item.id)
                 }
                 continue
@@ -119,8 +134,20 @@ enum DownloadAccountBoundary {
     /// Only what the signed-out device queued itself runs meanwhile.
     static func mayTransfer(_ item: Item, under owner: Owner?) -> Bool {
         guard let owner else { return item.ownerAccountID == nil && item.queuedSignedOut && !item.isHeld }
-        guard let queuedBy = item.ownerAccountID else { return item.queuedSignedOut }
+        guard let queuedBy = item.ownerAccountID else {
+            // One nobody can name runs only while nobody is signed in.
+            if item.ownerUnknown { return owner == .signedOut || owner == .noAccount }
+            return item.queuedSignedOut
+        }
         guard case .account(let account) = owner else { return false }
         return queuedBy == account
+    }
+
+    /// Whether this boundary names the first owner this process learns. `launchOwner` is the owner the saved
+    /// session named at launch, nil when the launch could not read it; `previous` is the owner the last
+    /// boundary named, nil before any. A boundary that replaces the launch owner before it was applied is
+    /// first only when it names that same owner.
+    static func isFirstOwner(_ owner: Owner, previous: Owner?, launchOwner: Owner?) -> Bool {
+        previous == nil && (launchOwner == nil || launchOwner == owner)
     }
 }

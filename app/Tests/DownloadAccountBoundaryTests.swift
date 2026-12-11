@@ -12,8 +12,10 @@
 //      guest's own;
 //   4. a finished download is never removed: it only loses the address and headers it no longer needs;
 //   5. a record that names neither an account nor the signed-out device was written by a build that
-//      recorded no owners. A launch that reads who owns the device keeps it for that owner, so a single
-//      account or a guest keeps every unfinished download across the update. Any other boundary ends it;
+//      recorded no owners. The first owner this process learns settles it: an account keeps it, so a single
+//      account keeps every unfinished download across the update, also when the launch could not read the
+//      saved session and the account signs in. A launch with no saved session keeps it as owned by nobody
+//      known: the signed-out device runs it, and no account ever takes it. Any other boundary ends it;
 //   6. only the owner a boundary named may start, resume or reconnect a transfer, and a launch that could
 //      not read who owns the device holds nothing back.
 
@@ -91,10 +93,10 @@ struct DownloadAccountBoundaryTests {
         expect(adopted.hold.isEmpty && other.hold.isEmpty, "an account taking the device holds nothing")
 
         // 3. A launch with no saved session.
-        let noAccount = DownloadAccountBoundary.plan(for: .noAccount, items: items, atLaunch: true)
+        let noAccount = DownloadAccountBoundary.plan(for: .noAccount, items: items, firstOwner: true)
         expect(noAccount.hold == [mineUnfinished, theirsUnfinished] && noAccount.retire.isEmpty,
                "a launch with no saved session holds the running or waiting transfers an account started")
-        expect(!noAccount.hold.contains(guestUnfinished) && noAccount.claim.isEmpty && noAccount.keepForDevice.isEmpty,
+        expect(!noAccount.hold.contains(guestUnfinished) && noAccount.claim.isEmpty && noAccount.keepUnknown.isEmpty,
                "a launch with no saved session keeps a guest's own unfinished transfers as they are")
 
         // 4. Finished downloads.
@@ -118,18 +120,18 @@ struct DownloadAccountBoundaryTests {
             Item(id: legacyFinished, ownerAccountID: nil, isFinished: true, holdsAddress: true),
         ]
         let legacyUnfinished = [legacyQueued, legacyRunning, legacyPartial, legacyFailed]
-        let afterUpdate = DownloadAccountBoundary.plan(for: .account("account-a"), items: legacy, atLaunch: true)
+        let afterUpdate = DownloadAccountBoundary.plan(for: .account("account-a"), items: legacy, firstOwner: true)
         expect(afterUpdate.claim == legacyUnfinished && afterUpdate.retire.isEmpty && afterUpdate.hold.isEmpty,
-               "the first launch after the update keeps every unfinished download of a single account as that account's")
+               "the first owner after the update keeps every unfinished download of a single account as that account's")
         expect(afterUpdate.forgetAddress == [legacyFinished] && !afterUpdate.claim.contains(legacyFinished),
-               "the first launch after the update keeps a finished download and forgets only its address")
-        let guestAfterUpdate = DownloadAccountBoundary.plan(for: .noAccount, items: legacy, atLaunch: true)
-        expect(guestAfterUpdate.keepForDevice == legacyUnfinished && guestAfterUpdate.retire.isEmpty && guestAfterUpdate.claim.isEmpty,
-               "the first launch after the update keeps every unfinished download of a guest as the signed-out device's")
+               "the first owner after the update keeps a finished download and forgets only its address")
+        let guestAfterUpdate = DownloadAccountBoundary.plan(for: .noAccount, items: legacy, firstOwner: true)
+        expect(guestAfterUpdate.keepUnknown == legacyUnfinished && guestAfterUpdate.retire.isEmpty && guestAfterUpdate.claim.isEmpty,
+               "the first launch after the update with no saved session keeps every unfinished download as owned by nobody known")
         for (name, owner) in [("a published sign-out", DownloadAccountBoundary.Owner.signedOut),
                               ("an account signing in", .account("account-a"))] {
             let plan = DownloadAccountBoundary.plan(for: owner, items: legacy)
-            expect(plan.retire == legacyUnfinished && plan.claim.isEmpty && plan.keepForDevice.isEmpty,
+            expect(plan.retire == legacyUnfinished && plan.claim.isEmpty && plan.keepUnknown.isEmpty,
                    "\(name) cannot tell whose an unrecorded transfer is, so it ends it and gives it to nobody")
             expect(plan.forgetAddress == [legacyFinished] && !plan.retire.contains(legacyFinished),
                    "\(name) keeps a finished download whose owner is unknown and forgets only its address")
@@ -143,7 +145,43 @@ struct DownloadAccountBoundaryTests {
                "an account signing in takes the signed-out device's transfer and ends the one nobody can name")
         expect(DownloadAccountBoundary.plan(for: .noAccount, items: [
             Item(id: guestUnfinished, ownerAccountID: nil, queuedSignedOut: true, isFinished: false, isActive: true, holdsAddress: true),
-        ], atLaunch: true).isEmpty, "a launch with no saved session leaves the signed-out device's own transfer as it is")
+        ], firstOwner: true).isEmpty, "a launch with no saved session leaves the signed-out device's own transfer as it is")
+
+        // A download a launch with no saved session kept as owned by nobody known. An account may have queued
+        // it and signed out on the build before the update, which held nothing: no account ever takes it.
+        let keptUnknown = Item(id: legacyPartial, ownerAccountID: nil, ownerUnknown: true, isFinished: false,
+                               isActive: true, holdsAddress: true)
+        let keptFinished = Item(id: legacyFinished, ownerAccountID: nil, ownerUnknown: true, isFinished: true, holdsAddress: true)
+        for owner in [DownloadAccountBoundary.Owner.signedOut, .noAccount] {
+            expect(DownloadAccountBoundary.mayTransfer(keptUnknown, under: owner)
+                    && DownloadAccountBoundary.plan(for: owner, items: [keptUnknown]).isEmpty,
+                   "while nobody is signed in, the signed-out device runs a download nobody can name and keeps it")
+        }
+        for first in [false, true] {
+            let signIn = DownloadAccountBoundary.plan(for: .account("account-b"), items: [keptUnknown, keptFinished], firstOwner: first)
+            expect(signIn.retire == [legacyPartial] && signIn.claim.isEmpty && signIn.keepUnknown.isEmpty,
+                   "an account signing in never takes a download nobody can name and ends it (first owner: \(first))")
+            expect(signIn.forgetAddress == [legacyFinished] && !signIn.retire.contains(legacyFinished),
+                   "a finished download nobody can name stays and forgets only its address (first owner: \(first))")
+        }
+        expect(!DownloadAccountBoundary.mayTransfer(keptUnknown, under: .account("account-b"))
+                && !DownloadAccountBoundary.mayTransfer(keptUnknown, under: nil),
+               "a download nobody can name never runs for an account, nor while the owner is unread")
+
+        // The first owner this process learns: the launch owner, or after an unread launch the first one named.
+        let accountA = DownloadAccountBoundary.Owner.account("account-a")
+        let accountB = DownloadAccountBoundary.Owner.account("account-b")
+        expect(DownloadAccountBoundary.isFirstOwner(accountA, previous: nil, launchOwner: accountA)
+                && DownloadAccountBoundary.isFirstOwner(.noAccount, previous: nil, launchOwner: .noAccount),
+               "the launch owner applied first is the first owner")
+        expect(DownloadAccountBoundary.isFirstOwner(accountA, previous: nil, launchOwner: nil),
+               "after a launch that could not read the saved session, the first account named is the first owner")
+        expect(!DownloadAccountBoundary.isFirstOwner(accountB, previous: nil, launchOwner: accountA)
+                && !DownloadAccountBoundary.isFirstOwner(accountB, previous: nil, launchOwner: .noAccount),
+               "an account replacing the launch owner before it was applied is not the first owner")
+        expect(!DownloadAccountBoundary.isFirstOwner(accountA, previous: .signedOut, launchOwner: nil)
+                && !DownloadAccountBoundary.isFirstOwner(accountA, previous: accountA, launchOwner: accountA),
+               "once a boundary named an owner, no later one is the first")
 
         // 6. Who may start, resume or reconnect a transfer.
         let mine = Item(id: mineUnfinished, ownerAccountID: "account-a", isFinished: false, isActive: true, holdsAddress: true)
@@ -177,7 +215,7 @@ struct DownloadAccountBoundaryTests {
             Item(id: forgotten, ownerAccountID: "account-b", isFinished: true, holdsAddress: false),
         ]
         expect(DownloadAccountBoundary.plan(for: .account("account-a"), items: settled).isEmpty
-                && DownloadAccountBoundary.plan(for: .noAccount, items: [], atLaunch: true).isEmpty
+                && DownloadAccountBoundary.plan(for: .noAccount, items: [], firstOwner: true).isEmpty
                 && !signedOut.isEmpty,
                "an owner's own transfers and already forgotten addresses need no work")
 

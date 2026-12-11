@@ -606,7 +606,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         }
         func legacy(_ record: DownloadRecord) throws -> DownloadRecord {
             var fields = try encoded(record)
-            fields["ownerAccountID"] = nil; fields["queuedSignedOut"] = nil
+            fields["ownerAccountID"] = nil; fields["queuedSignedOut"] = nil; fields["ownerUnknown"] = nil
             return try JSONDecoder().decode(DownloadRecord.self, from: JSONSerialization.data(withJSONObject: fields))
         }
         func held(_ boundary: DownloadManager, _ record: DownloadRecord) throws -> Bool {
@@ -805,6 +805,8 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
 
         VortXSyncManager.shared.sign(in: nil)
         let marks = reset(); marks.maxConcurrentDownloads = 0
+        // This process already knows who owns the device: the boundary below is not the first owner it learns.
+        marks.applyAccountBoundary(.signedOut)
         let deviceQueued = await queue(marks, "device-queued")
         let deviceFields = try encoded(deviceQueued)
         check("a download queued while signed out is marked as the signed-out device's when it is queued",
@@ -874,12 +876,14 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
                     && updated.store.record(id: saved.partial.id)?.bytesDone == 4)
             check("\(name): a transfer the system ran across the update keeps its task for the reconnection pass to deliver",
                   updated.store.record(id: saved.running.id)?.state == .downloading && updated.store.record(id: saved.running.id)?.taskIdentifier == 41)
-            check("\(name): the first launch after the update records each of them as the launch owner's",
+            check("\(name): the first launch after the update records each of them as the launch owner's, or as owned by nobody known",
                   try unfinished.allSatisfy { record, _ in
                       guard let after = updated.store.record(id: record.id) else { return false }
                       let fields = try encoded(after)
-                      if let account { return after.ownerAccountID == accountID(account) && fields["queuedSignedOut"] == nil }
-                      return after.ownerAccountID == nil && fields["queuedSignedOut"] as? Bool == true
+                      if let account {
+                          return after.ownerAccountID == accountID(account) && fields["queuedSignedOut"] == nil && fields["ownerUnknown"] == nil
+                      }
+                      return after.ownerAccountID == nil && fields["queuedSignedOut"] == nil && fields["ownerUnknown"] as? Bool == true
                   })
             check("\(name): a finished download from before the update stays and forgets only its address",
                   updated.store.record(id: saved.done.id)?.state == .completed && updated.store.record(id: saved.done.id)?.remoteURL == ""
@@ -888,8 +892,54 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
             updated.resume(id: saved.partial.id)
             check("\(name): the viewer resumes a download from before the update and it starts",
                   updated.taskForRecord[saved.partial.id]?.started == true && requested(updated).contains("legacy-partial.mp4"))
+            if account == nil {
+                // Whoever queued them on the build before the update is unknown: it may have been an account
+                // that signed out there. An account signing in later takes none of them, and none is requested again.
+                let partialTask = updated.taskForRecord[saved.partial.id]
+                let askedBeforeSignIn = asked(updated)
+                VortXSyncManager.shared.sign(in: accountB)
+                updated.applyAccountBoundary(.account(accountID(accountB)))
+                check("a guest: an account signing in after that launch takes none of the unfinished downloads from before the update",
+                      unfinished.allSatisfy { record, _ in updated.store.record(id: record.id) == nil })
+                check("a guest: they end with their partial bytes, and nothing more is requested for them",
+                      partialTask?.cancelled == true && asked(updated) == askedBeforeSignIn
+                        && !FileManager.default.fileExists(atPath: updated.store.fileURL(for: saved.partial).path))
+                check("a guest: the finished download from before the update stays",
+                      updated.store.record(id: saved.done.id)?.state == .completed
+                        && FileManager.default.fileExists(atPath: updated.store.fileURL(for: saved.done).path))
+            }
             VortXSyncManager.shared.launchDownloadOwner = nil
         }
+        // A launch that could not read the saved session settles nothing. The account signing in afterwards is
+        // the first owner this process learns, so it keeps the downloads from before the update as a launch that
+        // read it would have.
+        let unreadSaved = try await legacyIndex(signedIn: accountA)
+        VortXSyncManager.shared.launchDownloadOwner = nil
+        let unreadUpdate = reset(); unreadUpdate.maxConcurrentDownloads = 0; unreadUpdate.store.records = unreadSaved.records
+        unreadUpdate.settleLaunchBoundary()
+        let unreadUnfinished = [unreadSaved.queued, unreadSaved.partial, unreadSaved.running, unreadSaved.failed]
+        check("a launch that could not read the saved session leaves the downloads from before the update as they are",
+              unreadUnfinished.allSatisfy { record in
+                  let after = unreadUpdate.store.record(id: record.id)
+                  return after?.ownerAccountID == nil && after?.remoteURL == record.remoteURL
+              })
+        VortXSyncManager.shared.sign(in: accountA)
+        unreadUpdate.applyAccountBoundary(.account(accountID(accountA)))
+        check("the account signing in after that launch keeps every unfinished download from before the update as its own",
+              unreadUnfinished.allSatisfy { record in
+                  let after = unreadUpdate.store.record(id: record.id)
+                  return after?.ownerAccountID == accountID(accountA) && after?.remoteURL == record.remoteURL
+                      && after?.headers?["Authorization"] == "ordinary-direct-header"
+              })
+        check("and the partial bytes stay with it",
+              unreadUpdate.store.record(id: unreadSaved.partial.id)?.bytesDone == 4
+                && FileManager.default.fileExists(atPath: unreadUpdate.store.fileURL(for: unreadSaved.partial).path))
+        let unreadNext = reset(); unreadNext.store.records = unreadUpdate.store.records
+        VortXSyncManager.shared.sign(in: accountB)
+        unreadNext.applyAccountBoundary(.signedOut)
+        unreadNext.applyAccountBoundary(.account(accountID(accountB)))
+        check("another account taking the device later ends them as that account's",
+              unreadUnfinished.allSatisfy { unreadNext.store.record(id: $0.id) == nil })
         // A launch that ends another account's transfer frees a slot. Nothing starts in it before the transfers
         // the system kept running from before the relaunch are adopted and counted against the cap.
         VortXSyncManager.shared.sign(in: accountB)
@@ -1006,12 +1056,15 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
                                                 sourceName: nil, qualityText: nil, nativeOwner: NativeDownloadOwner())
         check("downloading an account's paused title again on that launch resumes nothing",
               tappedAgain.id == unreadPaused.id && unread.store.record(id: unreadPaused.id)?.state == .paused && !requested(unread).contains("unread-paused.mp4"))
-        // The account signing in names the owner: its transfers run again and the unknown one ends.
+        // The account signing in names the first owner this process learns: its transfers run again, and the one
+        // a build that recorded no owners left becomes its own, as a launch that read the session would have done.
         VortXSyncManager.shared.sign(in: accountA)
         unread.applyAccountBoundary(.account(accountID(accountA)))
         check("the account signing in after that launch starts its waiting and held transfers",
               unread.taskForRecord[unreadQueued.id]?.started == true && unread.taskForRecord[unreadHeld.id]?.started == true)
-        check("and ends the transfer whose owner is unknown", unread.store.record(id: unreadUnknown.id) == nil)
+        check("and takes the transfer from before the update as its own",
+              unread.store.record(id: unreadUnknown.id)?.ownerAccountID == accountID(accountA)
+                && unread.taskForRecord[unreadUnknown.id]?.started == true)
         // With nothing for the boundary to change, the account signing in still starts what waited for it.
         VortXSyncManager.shared.sign(in: accountA)
         let waitingSource = reset(); waitingSource.maxConcurrentDownloads = 0; waitingSource.applyAccountBoundary(.account(accountID(accountA)))

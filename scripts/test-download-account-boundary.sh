@@ -48,6 +48,8 @@ check(models.includes('    var ownerAccountID: String? = nil\n') && models.inclu
   'a download record carries the account that queued it, or the mark of the signed-out device');
 check(models.includes('    var heldForOwner: Bool? = nil\n'),
   'a download record can say a boundary held it for the account that queued it');
+check(models.includes('    var ownerUnknown: Bool? = nil\n'),
+  'a download record can say nobody knows who queued it');
 
 // A request captures the account owner of the device when it is made, and allows nothing once that owner
 // is replaced. Every caller already checks `allows` before and after it resolves a source. The same owner
@@ -85,12 +87,14 @@ check(count(manager, 'store.upsert(') === 1,
 
 // Applying the boundary: unfinished transfers go through the one removal path the remove control uses,
 // one that cannot be removed yet still loses its address, and finished downloads only lose the address.
-const apply = slice(manager, '    func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner, atLaunch: Bool = false) {', '\n    }\n');
+const apply = slice(manager, '    func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {', '\n    }\n');
 check(ordered(apply, [
   'launchBoundarySettled = true',
+  'let firstOwner = DownloadAccountBoundary.isFirstOwner(',
+  'owner, previous: boundaryOwner, launchOwner: VortXSyncManager.shared.launchDownloadOwner)',
   'boundaryOwner = owner',
   'let items = store.records.map { boundaryItem($0) }',
-  'DownloadAccountBoundary.plan(for: owner, items: items, atLaunch: atLaunch)',
+  'DownloadAccountBoundary.plan(for: owner, items: items, firstOwner: firstOwner)',
   'for id in plan.retire + plan.hold where store.record(id: id)?.state == .queued {',
   '$0.state = .paused',
   'for id in plan.hold {',
@@ -102,7 +106,7 @@ check(ordered(apply, [
   'for id in plan.forgetAddress { forgetAddress(id: id) }',
   'if case .account(let account) = owner {',
   'for id in plan.claim { store.update(id: id) { $0.ownerAccountID = account; $0.queuedSignedOut = nil } }',
-  'for id in plan.keepForDevice { store.update(id: id) { $0.queuedSignedOut = true } }',
+  'for id in plan.keepUnknown { store.update(id: id) { $0.ownerUnknown = true } }',
   'for id in plan.resumeHeld {',
   '$0.heldForOwner = nil',
   'resume(id: id)',
@@ -110,7 +114,7 @@ check(ordered(apply, [
 const item = slice(manager, '    private func boundaryItem(_ record: DownloadRecord) -> DownloadAccountBoundary.Item {', '\n    }\n');
 check(ordered(item, [
   'ownerAccountID: record.ownerAccountID, queuedSignedOut: record.queuedSignedOut == true,',
-  'isFinished: record.state == .completed',
+  'ownerUnknown: record.ownerUnknown == true, isFinished: record.state == .completed',
   'isActive: record.state == .queued || record.state == .downloading',
   'isHeld: record.heldForOwner == true',
 ]), 'the policy sees who queued each record, whether it runs or waits, and whether a boundary held it');
@@ -181,10 +185,11 @@ check(ordered(settle, [
   'guard !launchBoundarySettled else { return }',
   'launchBoundarySettled = true',
   'guard let owner = VortXSyncManager.shared.launchDownloadOwner else { return }',
-  'applyAccountBoundary(owner, atLaunch: true)',
-]), 'the launch boundary applies the owner the saved session names, once, as a launch');
-check(count(manager, 'atLaunch: true') === 1 && !sync.includes('atLaunch'),
-  'only the launch keeps a record that names nobody for the owner it reads; a sign-out or a sign-in never does');
+  'applyAccountBoundary(owner)',
+]), 'the launch boundary applies the owner the saved session names, once');
+check(count(manager, 'DownloadAccountBoundary.isFirstOwner(') === 1 && count(manager, 'firstOwner: firstOwner') === 1
+  && !sync.includes('firstOwner') && !sync.includes('isFirstOwner'),
+  'only the first owner this process learns, decided by the download manager from the launch owner and the last boundary, settles a record that names nobody');
 
 // Only the owner the last boundary named may start, resume or reconnect a transfer.
 check(manager.includes('    private var boundaryOwner: DownloadAccountBoundary.Owner?\n') && count(manager, 'boundaryOwner = ') === 1,

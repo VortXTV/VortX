@@ -471,23 +471,27 @@ final class DownloadManager: NSObject, ObservableObject {
         guard !launchBoundarySettled else { return }
         launchBoundarySettled = true
         guard let owner = VortXSyncManager.shared.launchDownloadOwner else { return }
-        applyAccountBoundary(owner, atLaunch: true)
+        applyAccountBoundary(owner)
     }
 
     /// An account boundary, applied by the session manager where the owner of this device changes or is
     /// read back at launch. Unfinished transfers another account queued go through the same removal as the
     /// remove control. A signed-out device holds what its account left running or waiting, and that account
-    /// coming back starts it again. Finished downloads stay and only forget their address and headers.
-    func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner, atLaunch: Bool = false) {
+    /// coming back starts it again. Finished downloads stay and only forget their address and headers. The
+    /// first owner this process learns settles what a build that recorded no owners left: the launch owner,
+    /// or, after a launch that could not read the saved session, the first account that signs in.
+    func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {
         // The owner this boundary names replaces whatever the saved session named at launch, and from here
         // on decides which transfer may start or resume.
         launchBoundarySettled = true
+        let firstOwner = DownloadAccountBoundary.isFirstOwner(
+            owner, previous: boundaryOwner, launchOwner: VortXSyncManager.shared.launchDownloadOwner)
         // A new owner may run what the last one could not: an account's transfer that waited because the
         // launch could not read the saved session. That alone asks for the free slots to be filled.
         let ownerChanged = boundaryOwner != owner
         boundaryOwner = owner
         let items = store.records.map { boundaryItem($0) }
-        let plan = DownloadAccountBoundary.plan(for: owner, items: items, atLaunch: atLaunch)
+        let plan = DownloadAccountBoundary.plan(for: owner, items: items, firstOwner: firstOwner)
         guard !plan.isEmpty else {
             if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }
             return
@@ -526,7 +530,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if case .account(let account) = owner {
             for id in plan.claim { store.update(id: id) { $0.ownerAccountID = account; $0.queuedSignedOut = nil } }
         }
-        for id in plan.keepForDevice { store.update(id: id) { $0.queuedSignedOut = true } }
+        for id in plan.keepUnknown { store.update(id: id) { $0.ownerUnknown = true } }
         for id in plan.resumeHeld {
             store.update(id: id) { $0.heldForOwner = nil }
             // One that failed while held (a native source that closed) keeps its own retry state.
@@ -582,7 +586,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private func boundaryItem(_ record: DownloadRecord) -> DownloadAccountBoundary.Item {
         DownloadAccountBoundary.Item(
             id: record.id, ownerAccountID: record.ownerAccountID, queuedSignedOut: record.queuedSignedOut == true,
-            isFinished: record.state == .completed,
+            ownerUnknown: record.ownerUnknown == true, isFinished: record.state == .completed,
             isActive: record.state == .queued || record.state == .downloading,
             isHeld: record.heldForOwner == true,
             holdsAddress: record.headers != nil

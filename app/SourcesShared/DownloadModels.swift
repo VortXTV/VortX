@@ -286,6 +286,11 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
     /// nobody knows who queued it, and an account boundary ends it while it is unfinished.
     var queuedSignedOut: Bool? = nil
 
+    /// Set when a launch with no saved session found an unfinished record with neither an owner nor the
+    /// signed-out mark: a build that recorded no owners wrote it, possibly for an account that signed out
+    /// there. It runs while nobody is signed in, and no account ever takes it (see `DownloadAccountBoundary`).
+    var ownerUnknown: Bool? = nil
+
     /// Set when an account boundary stopped this transfer because its account signed out. It stays paused,
     /// and nothing starts it, until that account owns the device again, which starts it again; another
     /// account taking the device ends it (see `DownloadAccountBoundary`).
