@@ -159,6 +159,52 @@ class ViewerSubtitleFileTest {
         }
     }
 
+    // ---- Untrusted markup -------------------------------------------------------------------------------------
+
+    private fun srtLine(line: String) = "1\n00:00:01,000 --> 00:00:02,000\n$line\n"
+
+    private fun assLine(line: String) = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, " +
+        "Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,$line\n"
+
+    @Test(timeout = 60_000) fun aLineOfUnclosedTagsOrOverrideBlocksIsReadInLinearTime() {
+        // A picked file is untrusted: a markup pattern that scans to the end of the line from every opener would
+        // take hours on one long line of unclosed '<' or '{'. The whole line is still read; it is over the per-cue
+        // bound, so only the short cue after it is kept.
+        val size = 1 shl 20
+        val budgetMs = 3_000L
+        val after = "2\n00:00:03,000 --> 00:00:04,000\nAfter\n"
+        fun timed(label: String, text: String, expected: List<TimedCue>) {
+            val started = System.nanoTime()
+            val file = loaded(text.toByteArray(), "long.srt")
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            assertTrue("$label took $elapsedMs ms", elapsedMs < budgetMs)
+            assertEquals(label, expected, file.cues)
+        }
+        val kept = listOf(TimedCue(3_000, 4_000, "After"))
+        timed("unclosed <", srtLine("a" + "<".repeat(size)) + "\n" + after, kept)
+        timed("unclosed {\\", srtLine("a" + "{\\".repeat(size / 2)) + "\n" + after, kept)
+        timed("unclosed { in ASS", assLine("a" + "{".repeat(size)) +
+            "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,After\n", kept)
+    }
+
+    @Test fun markupIsRemovedAsTheWebParserRemovesIt() {
+        // The same text as webapp/src/lib/subtitleCues.ts for the same lines: a tag or block never spans another
+        // opener, so an opener with no close before the next one is kept as text.
+        val cases = listOf(
+            srtLine("<<i>a</i> < b <b>c</b>") to "<a < b c",
+            srtLine("{\\an8}x{\\i1}y{{\\b1}z") to "xy{z",
+            srtLine("<b{\\i1}>x<i>{\\b1}y</i>{\\an8<z>") to "xy{\\an8",
+            srtLine("a" + "<".repeat(4_000)) to "a" + "<".repeat(4_000),
+            srtLine("a" + "{\\".repeat(4_000)) to "a" + "{\\".repeat(4_000),
+            assLine("{\\i1}x{{\\b1}y{") to "x{y{",
+            assLine("a < b {<i>} c") to "a < b  c",
+            assLine("a" + "{".repeat(16_000)) to "a" + "{".repeat(16_000),
+        )
+        for ((text, expected) in cases) {
+            assertEquals(text.take(80), listOf(TimedCue(1_000, 2_000, expected)), loaded(text.toByteArray()).cues)
+        }
+    }
+
     // ---- Refused ----------------------------------------------------------------------------------------------
 
     @Test fun archivesAreRefusedEvenWhenTheyHoldAStoredSubtitle() {

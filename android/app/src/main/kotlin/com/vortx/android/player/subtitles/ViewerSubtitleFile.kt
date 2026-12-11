@@ -178,8 +178,10 @@ internal object ViewerSubtitleFile {
 
     private val VTT_METADATA_BLOCK = Regex("^(?:WEBVTT|NOTE|STYLE|REGION)(?:[ \t]|$)")
     private val TIMESTAMP = Regex("^(?:(\\d+):)?(\\d{1,2}):(\\d{1,2})[,.](\\d{1,3})$")
-    private val MARKUP_TAG = Regex("<[^>]*>")
-    private val OVERRIDE_BLOCK = Regex("\\{\\\\[^}]*}")
+    // A tag or block never spans another opener, so no start position scans past the next one: a long line of
+    // unclosed openers in an untrusted file is read in linear time, never once per opener (as the web parser).
+    private val MARKUP_TAG = Regex("<[^<>]*>")
+    private val OVERRIDE_BLOCK = Regex("\\{\\\\[^{}]*}")
     private val ENTITY = Regex("&(amp|lt|gt|quot|apos|#39|nbsp|lrm|rlm);")
     private val ENTITY_TEXT = mapOf(
         "amp" to "&", "lt" to "<", "gt" to ">", "quot" to "\"", "apos" to "'", "#39" to "'", "nbsp" to " ",
@@ -284,14 +286,15 @@ internal object ViewerSubtitleFile {
     /**
      * Override blocks ({...}) are dropped, and so is everything drawn while a block has switched drawing mode on
      * (\p1 and up, until \p0): that text is vector commands, not words. \h is a space, \N and \n break lines.
-     * Everything else, "<" included, is literal text in ASS.
+     * Everything else, "<" included, is literal text in ASS. A '{' with another '{' before its '}' is literal too,
+     * so each search stops at the next opener and a line of unclosed openers is read in linear time.
      */
     private fun assText(raw: String): String {
         val kept = StringBuilder()
         var drawing = false
         var cursor = 0
         while (cursor < raw.length) {
-            val close = if (raw[cursor] == '{') raw.indexOf('}', cursor + 1) else -1
+            val close = if (raw[cursor] == '{') blockEnd(raw, cursor + 1) else -1
             if (close < 0) {
                 if (!drawing) kept.append(raw[cursor])
                 cursor += 1
@@ -306,6 +309,17 @@ internal object ViewerSubtitleFile {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .joinToString("\n")
+    }
+
+    /** The '}' that closes the block opened just before [from], or -1 when the line ends or opens another first. */
+    private fun blockEnd(raw: String, from: Int): Int {
+        for (index in from until raw.length) {
+            when (raw[index]) {
+                '}' -> return index
+                '{' -> return -1
+            }
+        }
+        return -1
     }
 
     // ---- Plain SRT -----------------------------------------------------------------------------------------
