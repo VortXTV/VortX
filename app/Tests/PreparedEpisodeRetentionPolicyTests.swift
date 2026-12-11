@@ -794,6 +794,192 @@ struct PreparedEpisodeRetentionPolicyTests {
                 && expired.evaluate(targetEpisodeID: "show:1:2", position: 660, duration: 1_200, now: 160) != nil,
             "an expired ready value changes the policy and launches its refresh"
         )
+
+        // A refresh never replaces the retained source with a different one (2026-12-12 incident: the 75 %
+        // re-warm swapped a ready debrid HTTP value for a raw P2P torrent that decoded 640x480).
+        let incidentHash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+        let retainedDebridHTTP = PreparedSourceIdentity(
+            sourceURL: "https://addon.debrid.example/resolve/s2e16.mkv", infoHash: nil, fileIdx: nil,
+            playbackURL: "https://addon.debrid.example/resolve/s2e16.mkv"
+        )
+        let refreshedRawTorrent = PreparedSourceIdentity(
+            sourceURL: nil, infoHash: incidentHash, fileIdx: 3,
+            playbackURL: "http://127.0.0.1:11470/\(incidentHash.lowercased())/3"
+        )
+        let refreshedRawTorrentLowercased = PreparedSourceIdentity(
+            sourceURL: nil, infoHash: incidentHash.lowercased(), fileIdx: 3,
+            playbackURL: "http://127.0.0.1:11470/\(incidentHash.lowercased())/3"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedDebridHTTP, refreshed: refreshedRawTorrent
+            ),
+            "a refresh never replaces a debrid HTTP value with a raw P2P torrent"
+        )
+        expect(
+            PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: refreshedRawTorrent, refreshed: refreshedRawTorrentLowercased
+            ),
+            "the same raw torrent re-created by a refresh is the same source (hash compared case-insensitively)"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: refreshedRawTorrent,
+                refreshed: PreparedSourceIdentity(
+                    sourceURL: nil, infoHash: incidentHash, fileIdx: 4,
+                    playbackURL: "http://127.0.0.1:11470/\(incidentHash.lowercased())/4"
+                )
+            ),
+            "another file of the same season pack is a different source"
+        )
+        let retainedDebridRef = PreparedSourceIdentity(
+            sourceURL: nil, infoHash: incidentHash, fileIdx: 3,
+            debridService: "realDebrid", debridInfoHash: incidentHash, debridFileIdx: 3, debridFileId: 7,
+            playbackURL: "https://download.debrid.example/minted-a/s2e16.mkv"
+        )
+        let refreshedDebridRef = PreparedSourceIdentity(
+            sourceURL: nil, infoHash: incidentHash.lowercased(), fileIdx: 3,
+            debridService: "realDebrid", debridInfoHash: incidentHash.lowercased(), debridFileIdx: 3,
+            debridFileId: 7,
+            playbackURL: "https://download.debrid.example/minted-b/s2e16.mkv"
+        )
+        expect(
+            PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedDebridRef, refreshed: refreshedDebridRef
+            ),
+            "the same debrid ref with a newly minted link is the same source"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedDebridRef, refreshed: refreshedRawTorrent
+            ),
+            "a debrid-resolved torrent never yields to the same hash streamed raw over P2P"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedDebridHTTP,
+                refreshed: PreparedSourceIdentity(
+                    sourceURL: "https://other.example/stream/s2e16.mkv", infoHash: nil, fileIdx: nil,
+                    playbackURL: "https://other.example/stream/s2e16.mkv"
+                )
+            ),
+            "two different HTTP links are different sources"
+        )
+        let retainedUsenet = PreparedSourceIdentity(
+            sourceURL: "https://indexer.example/nzb/abc.nzb", infoHash: nil, fileIdx: nil,
+            debridService: "torBox", debridInfoHash: "", debridFileIdx: nil, debridFileId: nil,
+            playbackURL: "http://127.0.0.1:11471/usenet/first"
+        )
+        expect(
+            PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedUsenet,
+                refreshed: PreparedSourceIdentity(
+                    sourceURL: "https://indexer.example/nzb/abc.nzb", infoHash: nil, fileIdx: nil,
+                    debridService: "torBox", debridInfoHash: "", debridFileIdx: nil, debridFileId: nil,
+                    playbackURL: "http://127.0.0.1:11471/usenet/second"
+                )
+            ),
+            "the same NZB re-resolved to a new local stream is the same source"
+        )
+        expect(
+            !PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                retained: retainedUsenet,
+                refreshed: PreparedSourceIdentity(
+                    sourceURL: "https://indexer.example/nzb/other.nzb", infoHash: nil, fileIdx: nil,
+                    debridService: "torBox", debridInfoHash: "", debridFileIdx: nil, debridFileId: nil,
+                    playbackURL: "http://127.0.0.1:11471/usenet/second"
+                )
+            ),
+            "a different NZB is a different source even through the same service"
+        )
+
+        // The 75 percent rewarm keeps the 40 percent value when the refresh returns another source. Replay of
+        // the incident clock: duration 1398.037 s, uptime 3209 at the gate, ready at 3230, refresh at 4144
+        // (value 914 s old), refresh completion at 4177. The forty percent gate is 559.215 s, so the tick that
+        // launched attempt 1 (heartbeat-truncated as 558/1398) sat just past it.
+        var incident = PreparedEpisodeAttemptPolicy()
+        let incidentDuration = 1_398.037
+        let incidentFirst = incident.evaluate(
+            targetEpisodeID: "show:2:16", position: 559.3, duration: incidentDuration, now: 3_209
+        )
+        expect(
+            incidentFirst?.sequence == 1 && incidentFirst?.refreshesReadyValue == false,
+            "the incident's forty percent tick launches attempt 1"
+        )
+        expect(
+            incidentFirst.map { incident.complete($0, succeeded: true, now: 3_230) } == .ready,
+            "attempt 1 (the debrid HTTP pick) becomes the ready value"
+        )
+        let incidentRefresh = incident.evaluate(
+            targetEpisodeID: "show:2:16", position: 1_048.6, duration: incidentDuration, now: 4_144
+        )
+        expect(
+            incidentRefresh?.sequence == 2 && incidentRefresh?.refreshesReadyValue == true,
+            "the 75 percent window refreshes the 914 s old value"
+        )
+        expect(
+            incidentRefresh.map {
+                incident.complete(
+                    $0,
+                    succeeded: PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                        retained: retainedDebridHTTP, refreshed: refreshedRawTorrentLowercased
+                    ),
+                    now: 4_177
+                )
+            } == .keptPrevious,
+            "a refresh that comes back with the raw torrent keeps the debrid value"
+        )
+        expect(
+            incident.ready && incident.readyAt == 3_230,
+            "the forty percent value stays ready with its original readiness time"
+        )
+        expect(
+            incident.evaluate(
+                targetEpisodeID: "show:2:16", position: 1_300, duration: incidentDuration, now: 4_300
+            ) == nil,
+            "nothing else re-resolves the value before the advance"
+        )
+
+        // A same-source rewarm that gets a definite HTTP error invalidates the value, so the advance resolves
+        // cold instead of loading a dead link. A timeout proves nothing and keeps the value.
+        expect(
+            [404, 410, 451, 500, 502, 503].allSatisfy {
+                PreparedEpisodeRewarmPolicy.provesDeadLink(statusCode: $0)
+            },
+            "a definite HTTP 4xx or 5xx proves the retained link dead"
+        )
+        expect(
+            ![nil, 200, 206, 302].contains(where: { (status: Int?) -> Bool in
+                PreparedEpisodeRewarmPolicy.provesDeadLink(statusCode: status)
+            }),
+            "a timeout, a cancellation or a server that ignored Range proves nothing"
+        )
+        var deadLink = PreparedEpisodeAttemptPolicy()
+        let deadFirst = deadLink.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0
+        )
+        _ = deadFirst.map { deadLink.complete($0, succeeded: true, now: 10) }
+        let deadRefresh = deadLink.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 500
+        )
+        expect(
+            deadRefresh.map { deadLink.complete($0, succeeded: false, now: 510) } == .keptPrevious,
+            "the failed rewarm completes as kept previous"
+        )
+        deadLink.retainedValueDied()
+        expect(!deadLink.ready && deadLink.readyAt == nil, "a dead retained link is dropped")
+        expect(
+            deadLink.evaluate(targetEpisodeID: "show:1:2", position: 800, duration: 1_000, now: 600) == nil
+                && deadLink.evaluate(
+                    targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 900
+                ) == nil,
+            "after a dead link no new preparation runs for that target, near credits included"
+        )
+        expect(
+            deadLink.evaluate(targetEpisodeID: "show:1:3", position: 400, duration: 1_000, now: 1_000)?
+                .sequence == 1,
+            "the following episode prepares normally"
+        )
         print("ALL PASS (\(passed) checks)")
     }
 }
