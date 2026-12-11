@@ -754,16 +754,23 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     /// Rule 1b: the player did not confirm the zero write of the list now running. While the machine still holds
     /// that list open, its answer replaces everything queued behind the reset: no attempt starts and nothing
-    /// writes, saves or posts a timing on an unknown delay. A later event that already replaced the list decides
-    /// the delay itself, so the list keeps its mount and only its attempt is dropped.
+    /// writes, saves or posts a timing on an unknown delay. A later event that already closed the list keeps
+    /// its mount and only its attempt is dropped; when that event changed nothing and the machine still waits
+    /// for the attempt, the attempt ends as one this player cannot run.
     private func resetFailed() {
         guard !batches.isEmpty else { return }
         guard let list = batches[0].resetList, list == machine.openResetList else {
-            batches[0].effects.removeAll {
-                switch $0 {
-                case .startAttempt: true
-                default: false
-                }
+            let rest = batches[0].effects
+            var dropped: Int?
+            batches[0].effects = rest.filter {
+                guard case .startAttempt(_, let number) = $0 else { return true }
+                dropped = number
+                return false
+            }
+            if let dropped, machine.state == .checking, machine.pendingAttempt == dropped {
+                let ended: SubtitleTimingEvent = .verdict(attempt: dropped, .playerCannot)
+                refreshContext(for: ended)
+                batches[0].effects += machine.apply(ended)
             }
             return
         }

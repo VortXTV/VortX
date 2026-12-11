@@ -88,6 +88,21 @@ private typealias C = SubtitleTimingContract
     check(coordinator.state == .hand(Fixture.record(0.5, .none)), "the later step decides the timing")
 }
 
+@MainActor private func staleResetFailureNeverLeavesChecking() {
+    let player = FakePlayer()
+    player.finishesResetAtOnce = false
+    let coordinator = makeCoordinator(player)
+    coordinator.didMount(subtitleKey: Fixture.keyA, kind: .addon, url: Fixture.urlA, mount: player.action(Fixture.keyA))
+    coordinator.useOriginal()
+    check(coordinator.state == .checking, "Use original timing while checking changes nothing")
+    player.pendingResets.removeFirst()(false)
+    check(player.mounts.count == 1 && player.mounts[0].attempt == nil, "the pick is mounted with no attempt")
+    player.mounts[0].done(true)
+    check(coordinator.state == .original(.playerCannot),
+          "an attempt that can never run does not leave the subtitle checking: \(coordinator.state)")
+    check(coordinator.status == C.ST_ORIGINAL_PLAYER.text, "the status says this player cannot check")
+}
+
 @MainActor private func endPlaybackRemovesPreparedFiles() {
     let player = FakePlayer()
     let coordinator = makeCoordinator(player)
@@ -171,6 +186,7 @@ private typealias C = SubtitleTimingContract
     group("an unconfirmed reset with the setting off says this player cannot check", unconfirmedResetWithTheSettingOff)
     group("an unconfirmed Back to automatic reselects the original and starts nothing", unconfirmedBackToAutomatic)
     group("a reset failure after a later event keeps the pick's mount", staleResetFailureKeepsTheMount)
+    group("a reset failure after an event that changed nothing ends the attempt", staleResetFailureNeverLeavesChecking)
     group("closing the player removes its subtitle files", endPlaybackRemovesPreparedFiles)
     group("a file written after the player closed is removed", endPlaybackDropsALateFile)
     group("closing the player writes the debounced hand timing", endPlaybackKeepsTheHandTiming)
