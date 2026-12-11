@@ -21,15 +21,16 @@ enum InfuseReturnCoordinator {
         }
         // The handoff keeps the resolved address, so it belongs to the owner that started this launch.
         // That owner is captured before the wait below; if it left meanwhile (a sign-out, or another
-        // account took the device), nothing is kept.
-        let owner = CredentialScopeRegistry.shared.capture()
+        // account took the device, even one that handed it back), nothing is kept. The same owner bound
+        // again meanwhile still keeps it.
+        let owner = CredentialScopeRegistry.shared.ownerMark()
         var start = startSeconds
         if start == nil {
             start = await CoreBridge.shared.nativeResumeSeconds(for: meta, target: .capture(core: CoreBridge.shared))
         }
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let scheme = TopShelfSnapshot.urlScheme
-        guard CredentialScopeRegistry.shared.isCurrent(owner),
+        guard CredentialScopeRegistry.shared.isSameOwner(owner),
               let success = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: true),
               let failure = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: false) else {
             return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start)

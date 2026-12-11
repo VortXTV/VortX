@@ -94,9 +94,9 @@ check(models.includes('    var ownerUnknown: Bool? = nil\n'),
 // is replaced. Every caller already checks `allows` before and after it resolves a source. The same owner
 // bound again (a delayed restore bind, or the same account signing in again) is still that owner.
 const requestOwner = slice(manager, 'struct NativeDownloadOwner {', '\n}\n');
-check(requestOwner.includes('    let deviceOwner = CredentialScopeRegistry.shared.capture()\n')
-  && ordered(requestOwner, ['var ownsDevice: Bool {', 'CredentialScopeRegistry.shared.capture().scope == deviceOwner.scope'])
-  && !requestOwner.includes('isCurrent(deviceOwner)')
+check(requestOwner.includes('    let deviceOwner = CredentialScopeRegistry.shared.ownerMark()\n')
+  && ordered(requestOwner, ['var ownsDevice: Bool {', 'CredentialScopeRegistry.shared.isSameOwner(deviceOwner)'])
+  && !requestOwner.includes('isCurrent(deviceOwner)') && !requestOwner.includes('.capture()')
   && ordered(requestOwner, ['var accountID: String? {', 'guard case .account(let id) = deviceOwner.scope else { return nil }', 'id.uuidString.lowercased()'])
   && ordered(requestOwner, ['func allows(_ stream: CoreStream) -> Bool {', 'ownsDevice && (!stream.isUsenet || isCurrent)']),
   'a request carries the account owner it was made for and allows nothing once another owner took the device');

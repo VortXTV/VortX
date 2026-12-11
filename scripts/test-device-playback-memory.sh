@@ -185,13 +185,21 @@ check(coordinator.includes('\n    private static let storeKey = InfuseReturnPoli
 // depend on the playback engine being mounted, so a launch made while it mounts still gets its handoff.
 const launch = slice(coordinator, '    static func launchURL(', '\n    }\n');
 check(ordered(launch, [
-  'let owner = CredentialScopeRegistry.shared.capture()',
+  'let owner = CredentialScopeRegistry.shared.ownerMark()',
   'await CoreBridge.shared.nativeResumeSeconds(',
-  'guard CredentialScopeRegistry.shared.isCurrent(owner)',
+  'guard CredentialScopeRegistry.shared.isSameOwner(owner)',
   'save(InfuseReturnPolicy.pruned(load() + [handoff], now: Date()))',
-]) && count(launch, 'CredentialScopeRegistry.shared.capture()') === 1 && count(launch, 'await ') === 1
-  && count(launch, 'save(') === 1,
-  'a handoff is saved only while the owner that started the launch is still current');
+]) && count(launch, 'CredentialScopeRegistry.shared.ownerMark()') === 1 && count(launch, 'await ') === 1
+  && count(launch, 'save(') === 1 && !launch.includes('.capture()') && !launch.includes('isCurrent(owner)'),
+  'a handoff is saved only while the owner that started the launch is still on the device, through a rebind of that owner');
+// The owner mark moves only when the bound scope changes, so a rebind of one owner keeps it and the owner
+// leaving and coming back does not.
+const registry = slice(read('app/SourcesShared/CredentialScope.swift'), 'final class CredentialScopeRegistry: @unchecked Sendable {', '\n    /// Compatibility surface');
+check(ordered(registry, ['guard certifying() == .success else { return nil }', 'lock.lock()',
+    'if newScope != scope { ownerEpoch &+= 1 }', 'scope = newScope', 'generation &+= 1'])
+  && count(registry, 'ownerEpoch &+= 1') === 1
+  && ordered(registry, ['func isSameOwner(_ mark: OwnerMark) -> Bool {', 'scope == mark.scope && ownerEpoch == mark.epoch']),
+  'the owner epoch moves in the one bind, and only when the bound scope changes');
 
 if (failures.length) {
   for (const failure of failures) console.error('FAIL ' + failure);

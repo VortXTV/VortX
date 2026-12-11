@@ -99,18 +99,20 @@ enum DownloadSourceClassifier {
 @MainActor
 struct NativeDownloadOwner {
     private let target = PlaybackMutationTarget.capture(core: CoreBridge.shared)
-    /// The owner of the device when the download was requested: an account, or the signed-out device.
-    let deviceOwner = CredentialScopeRegistry.shared.capture()
+    /// The owner of the device when the download was requested: an account, or the signed-out device, in
+    /// that one stay on the device.
+    let deviceOwner = CredentialScopeRegistry.shared.ownerMark()
 
     var isCurrent: Bool {
         return !Task.isCancelled && target.stillOwnsCurrentContext(core: CoreBridge.shared)
     }
 
-    /// True while the account owner that made the request still owns the device. The owner, not one binding
-    /// of its credentials: the same account bound again (a restore bind that lands late, or the same account
-    /// signing in again) still owns what it requested, while a sign-out or another account does not.
+    /// True while the owner that made the request still owns the device. The owner, not one binding of its
+    /// credentials: the same account bound again with nobody in between (a restore bind that lands late, or
+    /// the same account signing in again over itself) still owns what it requested. A sign-out or another
+    /// account does not, and neither does the same owner once it left the device and came back.
     var ownsDevice: Bool {
-        CredentialScopeRegistry.shared.capture().scope == deviceOwner.scope
+        CredentialScopeRegistry.shared.isSameOwner(deviceOwner)
     }
 
     /// The account the request was made under, nil on a signed-out device.

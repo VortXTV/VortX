@@ -202,7 +202,21 @@ final class CredentialScopeRegistry: @unchecked Sendable {
     private let lock = NSLock(); private var scope = CredentialScope.signedOutDevice; private var generation: UInt64 = 0
     func capture() -> Capture { lock.withLock { Capture(scope: scope, generation: generation) } }
     func isCurrent(_ capture: Capture) -> Bool { lock.withLock { capture == Capture(scope: scope, generation: generation) } }
+    #if BASELINE
     func bind(_ newScope: CredentialScope) { lock.withLock { scope = newScope; generation &+= 1 } }
+    #else
+    // As production: the owner epoch moves only when the bound scope changes.
+    struct OwnerMark: Equatable, Sendable { let scope: CredentialScope; let epoch: UInt64 }
+    private var ownerEpoch: UInt64 = 0
+    func ownerMark() -> OwnerMark { lock.withLock { OwnerMark(scope: scope, epoch: ownerEpoch) } }
+    func isSameOwner(_ mark: OwnerMark) -> Bool { lock.withLock { mark == OwnerMark(scope: scope, epoch: ownerEpoch) } }
+    func bind(_ newScope: CredentialScope) {
+        lock.withLock {
+            if newScope != scope { ownerEpoch &+= 1 }
+            scope = newScope; generation &+= 1
+        }
+    }
+    #endif
 }
 @MainActor final class VortXSyncManager {
     static let shared = VortXSyncManager()
@@ -989,6 +1003,24 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
                 && !requested(rebound).contains("after-sign-out-request.mp4"))
         VortXSyncManager.shared.sign(in: accountB)
         check("a request made before another account took the device is still refused", !beforeSignOut.ownsDevice && !beforeRebind.ownsDevice)
+        // The owner it was requested for leaving and coming back does not revive a request: each stay of an
+        // owner on the device is its own.
+        VortXSyncManager.shared.sign(in: accountA)
+        check("a request made before its account handed the device to another and took it back is still refused",
+              !beforeSignOut.ownsDevice && !beforeRebind.ownsDevice)
+        let aba = reset(); aba.applyAccountBoundary(.account(accountID(accountA)))
+        let abaRequest = await aba.download(stream: direct, meta: meta(), resolvedURL: URL(string: "https://invalid.example/aba.mp4")!,
+                                            sourceName: nil, qualityText: nil, nativeOwner: beforeRebind)
+        check("and it queues nothing and requests nothing",
+              abaRequest.state == .failed && aba.store.record(id: abaRequest.id) == nil && !requested(aba).contains("aba.mp4"))
+        VortXSyncManager.shared.sign(in: nil)
+        let signedOutBefore = NativeDownloadOwner()
+        VortXSyncManager.shared.sign(in: accountA)
+        VortXSyncManager.shared.sign(in: nil)
+        check("a request the signed-out device made before an account came and went is refused", !signedOutBefore.ownsDevice)
+        let signedOutNow = NativeDownloadOwner()
+        VortXSyncManager.shared.sign(in: nil)
+        check("while the signed-out device stays, a rebind keeps its request", signedOutNow.ownsDevice)
 
         // A transfer the system finishes after a boundary removed its record leaves no file on this device.
         VortXSyncManager.shared.sign(in: accountA)

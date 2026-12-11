@@ -2595,9 +2595,19 @@ final class CredentialScopeRegistry: @unchecked Sendable {
         var namespace: String { scope.storageNamespace }
     }
 
+    /// One stay of one owner on the device: the bound scope, and an epoch that moves only when the bound scope
+    /// changes. Rebinding the same scope keeps the mark, while the owner leaving and coming back
+    /// (A, then signed out or B, then A again) gives it a new one. For work that belongs to an owner rather
+    /// than to one binding of its credentials.
+    struct OwnerMark: Equatable, Hashable, Sendable {
+        let scope: CredentialScope
+        let epoch: UInt64
+    }
+
     private let lock = NSLock()
     private var scope: CredentialScope
     private var generation: UInt64
+    private var ownerEpoch: UInt64 = 0
     /// Only an authenticated VortX account transition may consume a global legacy credential. A raw bind is
     /// intentionally not proof: signed-out state and a caller-supplied first account must leave migration
     /// available until the account session has been established.
@@ -2617,6 +2627,19 @@ final class CredentialScopeRegistry: @unchecked Sendable {
 
     func currentNamespace() -> String {
         capture().namespace
+    }
+
+    func ownerMark() -> OwnerMark {
+        lock.lock()
+        defer { lock.unlock() }
+        return OwnerMark(scope: scope, epoch: ownerEpoch)
+    }
+
+    /// True while the owner `mark` names is still on the device, through any rebind of the same scope.
+    func isSameOwner(_ mark: OwnerMark) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return scope == mark.scope && ownerEpoch == mark.epoch
     }
 
     func isCurrent(_ capture: Capture) -> Bool {
@@ -2667,6 +2690,7 @@ final class CredentialScopeRegistry: @unchecked Sendable {
         defer { CredentialPublicationOutbox.endBoundary() }
         guard certifying() == .success else { return nil }
         lock.lock()
+        if newScope != scope { ownerEpoch &+= 1 }
         scope = newScope
         generation &+= 1
         establishedGeneration = nil
