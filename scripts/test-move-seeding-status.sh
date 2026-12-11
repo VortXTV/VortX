@@ -23,6 +23,22 @@ sed -n '/^    private var setupNote: String?/,/^    \/\/ MARK: Not seeded yet/p'
 test "$(grep -c 'var setupNote: String?' "$nag_members")" -eq 1
 test "$(grep -c 'func backUpThisDevice() async' "$nag_members")" -eq 1
 
+# The prompt's own view shows that note: in the signed-in branch, before its Back up / Try again button.
+loading_view="$fixture_dir/AccountLoadingView.swift"
+sed -n '/^    @ViewBuilder private var accountLoading: some View {/,/^    }$/p' "$nag_file" > "$loading_view"
+note_shown=$(awk '
+    /^        } else {$/ { branch = NR }
+    /^            if let setupNote {$/ { note = NR }
+    note && NR == note + 1 && /^                Text\(setupNote\)$/ { text = NR }
+    /^            Button\(presentation == \.retry \|\| setupFailed \? "Try again" : "Back up now"\) {$/ { button = NR }
+    END { print (branch && branch < note && text && text < button) ? "yes" : "no" }
+' "$loading_view")
+if [[ "$note_shown" != yes ]]; then
+    echo 'FAIL: the move backup prompt shows its note above its backup button'
+    exit 1
+fi
+echo 'PASS: the move backup prompt shows its note above its backup button'
+
 harness_file="$fixture_dir/SyncNowHarness.swift"
 {
     printf '%s\n' 'import Foundation'
