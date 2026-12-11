@@ -29,7 +29,7 @@ Build 303 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. T
 - **Subtitle delays stay on the device where you set them** instead of syncing between Apple devices. Delays saved by earlier versions are still read.
 - **TorBox Search is off for now** on Apple devices, because it slowed title pages.
 - **Glass on Apple devices.** On iOS 26, macOS 26 and tvOS 26, Liquid Glass stays on Play buttons and floating controls, and player overlays, panels, cards and rows return to the VortX frosted look. Apple TV 4K (1st generation) and Intel Macs use the frosted look everywhere, and Increase Contrast or Glass and blur set to Off give solid surfaces with no glows.
-- **AetherEngine 7.81.0.** Skip Intro, Skip Credits and chapter jumps land exactly on the mark instead of a few seconds off on AV1 titles, iPhone and iPad follow **Keep playing in background**, and the update brings the engine's own playback, subtitle and safety fixes. Apple TV, iPhone, iPad and Mac with AetherEngine.
+- **iPhone and iPad follow Keep playing in background with AetherEngine too.** With it off, AetherEngine no longer keeps the sound going after you leave the app. iPhone and iPad with AetherEngine.
 - **Several Settings notes say VortX Player** instead of naming the components behind it, and VortX Lite explains that it plays usenet through TorBox only.
 
 ### Fixed

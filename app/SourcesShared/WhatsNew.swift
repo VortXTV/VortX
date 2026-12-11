@@ -13,7 +13,7 @@ enum WhatsNew {
         "A Top Shelf spotlight on Apple TV with what you are watching and recommendations.",
         "Clearer source rows with quality, range and audio pills.",
         "Player controls hide after 3 seconds, and watch progress syncs when you pause or close the player.",
-        "AetherEngine 7.81.0, with skips and chapter jumps that land exactly on the mark."
+        "Subtitles turn on and off without a stall, and sources arrive sooner."
     ]
 
     // Kept as release-history fallback text for older bundled changelogs. The current screen uses
