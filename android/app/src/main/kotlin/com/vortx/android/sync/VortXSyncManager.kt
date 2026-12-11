@@ -5120,15 +5120,16 @@ class VortXSyncManager internal constructor(
         val worker = attempt.job ?: return QueuedUploadDelivery.FAILED
         val failuresBefore = attempt.failedUploads.value
         val slot = attempt.uploadSlot
-        if (!slot.tryLock()) {
-            DiagnosticsLog.log("sync", "upload result=deferred reason=upload_in_flight")
-            val waitStarted = uploadClockMs()
-            var locked = false
-            if (deadline > waitStarted) withTimeoutOrNull(deadline - waitStarted) { slot.lock(); locked = true }
-            waited(uploadClockMs() - waitStarted)
-            if (!locked) return QueuedUploadDelivery.LEFT_WITH_WORKER
-        }
+        // The finally covers the wait too, so a cancellation that lands once the slot is ours still frees it.
+        var locked = slot.tryLock()
         try {
+            if (!locked) {
+                DiagnosticsLog.log("sync", "upload result=deferred reason=upload_in_flight")
+                val waitStarted = uploadClockMs()
+                if (deadline > waitStarted) withTimeoutOrNull(deadline - waitStarted) { slot.lock(); locked = true }
+                waited(uploadClockMs() - waitStarted)
+                if (!locked) return QueuedUploadDelivery.LEFT_WITH_WORKER
+            }
             if (!isSyncLeaseCurrent(lease) || attempt.failedUploads.value > failuresBefore) return QueuedUploadDelivery.FAILED
             return when (uploadPendingEdits(lease, attempt, worker)) {
                 PendingUpload.ACCEPTED, PendingUpload.COMPLETED -> QueuedUploadDelivery.DELIVERED
@@ -5142,7 +5143,7 @@ class VortXSyncManager internal constructor(
                     else -> QueuedUploadDelivery.DELIVERED
                 }
             }
-        } finally { slot.unlock() }
+        } finally { if (locked) slot.unlock() }
     }
 
     /**
