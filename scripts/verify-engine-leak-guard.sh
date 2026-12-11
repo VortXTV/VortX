@@ -165,10 +165,12 @@ fi
 # never a real library.
 ELF_BYTES='\177ELF\002\001\001\000'
 
-push_expect_artifact() { # <repo> <label> <override value, empty for none>
+push_expect_artifact() { # <repo> <label> <override value, empty for none> [git push arguments]
     local name="$1" label="$2" override="$3" out rc
+    shift 3
+    [ $# -gt 0 ] || set -- origin main
     out="$(cd "$tmp/$name" \
-        && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC="$override" git push origin main 2>&1)"
+        && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC="$override" git push "$@" 2>&1)"
     rc=$?
     if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT'; then
         ok "artifacts: $label (exit $rc, ARTIFACT)"
@@ -270,6 +272,108 @@ else
     printf '%s\n' "$merge_out" | sed 's/^/      /' >&2
 fi
 push_expect_artifact artmerge "a merge that adds a binary is refused at push time" ""
+
+# The 64-bit fat Mach-O header (what `lipo -fat64` writes) is a Mach-O form of its own.
+new_repo artfat64
+mkdir -p "$tmp/artfat64/assets"
+printf '\312\376\272\277\000\000\000\002' > "$tmp/artfat64/assets/fat64.bin"
+git -C "$tmp/artfat64" add assets/fat64.bin
+git -C "$tmp/artfat64" commit --quiet -m "fat64 asset"
+push_expect_artifact artfat64 "64-bit fat Mach-O bytes under an innocent name are refused" ""
+
+# A force push over a remote tip that another clone pushed and this clone never fetched. The
+# old tip is not a local object, so "commits after the old tip" cannot be computed here; the
+# hook has to fall back to "commits no remote-tracking ref of this remote has", never to an
+# empty list. Both shapes are pinned: the binary one commit below a clean tip, and the binary
+# in the tip itself. The remote's branch must still be the other clone's tip afterwards.
+force_over_unfetched() { # <repo> <binary below the tip: 1 or 0> <label>
+    local name="$1" below="$2" label="$3" other_tip
+    new_repo "$name"
+    printf '# base\n' > "$tmp/$name/README.md"
+    git -C "$tmp/$name" add README.md
+    git -C "$tmp/$name" commit --quiet -m "base"
+    git -C "$tmp/$name" push --quiet origin main >/dev/null 2>&1
+    git clone --quiet --branch main "file://$tmp/$name.git" "$tmp/$name-other" >/dev/null 2>&1
+    git -C "$tmp/$name-other" config user.name "engine leak guard verify"
+    git -C "$tmp/$name-other" config user.email "guard-verify@vortx.invalid"
+    printf 'other machine\n' > "$tmp/$name-other/OTHER.md"
+    git -C "$tmp/$name-other" add OTHER.md
+    git -C "$tmp/$name-other" commit --quiet -m "pushed from another clone"
+    git -C "$tmp/$name-other" push --quiet origin main >/dev/null 2>&1
+    other_tip="$(git -C "$tmp/$name-other" rev-parse HEAD)"
+    # The case only means something when the remote moved to a commit this clone lacks.
+    if [ "$(git --git-dir="$tmp/$name.git" rev-parse refs/heads/main)" != "$other_tip" ] \
+       || git -C "$tmp/$name" cat-file -e "$other_tip^{commit}" 2>/dev/null; then
+        bad "artifacts: $label: setup did not leave an unfetched remote tip"
+        return
+    fi
+
+    mkdir -p "$tmp/$name/jniLibs/arm64-v8a"
+    printf "$ELF_BYTES" > "$tmp/$name/jniLibs/arm64-v8a/libvortx_ffi.so"
+    git -C "$tmp/$name" add jniLibs/arm64-v8a/libvortx_ffi.so
+    git -C "$tmp/$name" commit --quiet -m "engine library"
+    if [ "$below" = 1 ]; then
+        printf '# notes\n' > "$tmp/$name/NOTES.md"
+        git -C "$tmp/$name" add NOTES.md
+        git -C "$tmp/$name" commit --quiet -m "clean tip"
+    fi
+    push_expect_artifact "$name" "$label" "" --force origin main
+    if [ "$(git --git-dir="$tmp/$name.git" rev-parse refs/heads/main)" = "$other_tip" ]; then
+        ok "artifacts: $label: the remote still holds the other clone's tip"
+    else
+        bad "artifacts: $label: the remote branch moved, the binary was published"
+    fi
+}
+force_over_unfetched artforce 1 "forced push over a remote tip this clone lacks is refused (binary below the tip)"
+force_over_unfetched artforcetip 0 "forced push over a remote tip this clone lacks is refused (binary in the tip)"
+
+# The same case the way git calls the hook, with an old remote tip that names no local object.
+force_sha="$(git -C "$tmp/artforce" rev-parse HEAD)"
+out="$(cd "$tmp/artforce" \
+    && printf 'refs/heads/main %s refs/heads/main %s\n' "$force_sha" 1111111111111111111111111111111111111111 \
+    | .git/hooks/pre-push origin "file://$tmp/artforce.git" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT'; then
+    ok "artifacts: hook refuses when the old remote tip is not a local object (exit $rc, ARTIFACT)"
+else
+    bad "artifacts: hook with an unknown old remote tip did not refuse (exit $rc)"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+fi
+
+# A remote this clone has never fetched has no remote-tracking refs, so every commit reachable
+# from the pushed ref counts as new, including history the remote already holds. The hook still
+# refuses (it cannot know what the remote has without the network), but the refusal has to name
+# the way through, and that way has to work: once fetched, only the new commit is read.
+new_repo artfork
+mkdir -p "$tmp/artfork/core/target"
+printf '!<arch>\n' > "$tmp/artfork/core/target/libold.rlib"
+git -C "$tmp/artfork" add core/target/libold.rlib
+git -C "$tmp/artfork" commit --quiet -m "history that is already public"
+git init --quiet --bare "$tmp/artfork-fork.git"
+git --git-dir="$tmp/artfork-fork.git" fetch --quiet "$tmp/artfork" main:refs/heads/main
+git -C "$tmp/artfork" remote add fork "file://$tmp/artfork-fork.git"
+git -C "$tmp/artfork" checkout --quiet -b feature
+printf '# docs\n' > "$tmp/artfork/DOCS.md"
+git -C "$tmp/artfork" add DOCS.md
+git -C "$tmp/artfork" commit --quiet -m "docs only"
+out="$(cd "$tmp/artfork" && git push fork feature 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT' \
+   && printf '%s' "$out" | grep -q 'git fetch fork'; then
+    ok "artifacts: push to an unfetched remote is refused and names git fetch (exit $rc)"
+else
+    bad "artifacts: push to an unfetched remote: exit $rc, or the refusal does not name git fetch fork"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+fi
+git -C "$tmp/artfork" fetch --quiet fork
+out="$(cd "$tmp/artfork" && git push fork feature 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qE 'PUSH BLOCKED|ARTIFACT'; then
+    ok "artifacts: after git fetch the same docs-only push goes through"
+else
+    bad "artifacts: after git fetch the docs-only push was still refused (exit $rc)"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+fi
 
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [ "$failures" -eq 0 ] || exit 1

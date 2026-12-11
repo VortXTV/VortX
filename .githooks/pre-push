@@ -83,10 +83,22 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     # Commits the destination does not already have. Anything it already has is not a
     # reason to block today's push; scoping to new objects is also what keeps this guard
     # from firing on every push over history the destination already holds.
-    if [ "${remote_sha:-$ZERO}" != "$ZERO" ]; then
-        new="$(git rev-list "$local_sha" "^$remote_sha" --not --remotes="$remote_name" 2>/dev/null)"
+    #
+    # The old remote tip is only usable when it is a commit this clone has. A force push over
+    # a tip that another machine pushed and this clone never fetched names an object that is
+    # not here, so it falls back to the new-ref rule: every commit no remote-tracking ref of
+    # this remote has. A listing that still fails blocks the push; an empty list read from a
+    # failed command is exactly how this guard would fail open.
+    if [ "${remote_sha:-$ZERO}" != "$ZERO" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+        new="$(git rev-list "$local_sha" "^$remote_sha" --not --remotes="$remote_name")"
+        rc=$?
     else
-        new="$(git rev-list "$local_sha" --not --remotes="$remote_name" 2>/dev/null)"
+        new="$(git rev-list "$local_sha" --not --remotes="$remote_name")"
+        rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+        say "PUSH BLOCKED  engine leak guard: could not list the commits pushed to ${remote_ref:-?} (git rev-list rc=$rc), refusing to guess"
+        exit 1
     fi
     [ -z "$new" ] || commits="$commits$new"$'\n'
 done
@@ -123,6 +135,12 @@ if [ -n "$new_commits" ]; then
             say "    commits; a later commit that deletes it does not help, because the blob"
             say "    still travels with the earlier one), then push again. Built engine bytes"
             say "    stay in ignored directories and never enter a commit."
+            say ""
+            say "    Only commits that no remote-tracking ref of '$remote_name' contains are read."
+            say "    If the commits listed are already on the destination (a remote this clone"
+            say "    has never fetched makes its whole history look new), fetch it first, then"
+            say "    push again:"
+            say "      git fetch $remote_name"
             say ""
             say "  $OVERRIDE_VAR does not apply to this check."
             say ""

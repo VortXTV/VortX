@@ -81,8 +81,9 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #      - the file name is libvortx_ffi.<anything> or exactly vortx-streaming-server;
 #      - any path component ends in .xcframework or is exactly engine-prelocalize;
 #      - the extension is one of ARTIFACT_EXTENSIONS, or the name contains ".so." (libx.so.1);
-#      - the blob starts with Mach-O (feedface feedfacf cefaedfe cffaedfe cafebabe), ELF
-#        (7f454c46) or ar ("!<arch>\n") header bytes, whatever the file is called.
+#      - the blob starts with Mach-O (feedface feedfacf cefaedfe cffaedfe, fat cafebabe and
+#        fat64 cafebabf), ELF (7f454c46) or ar ("!<arch>\n") header bytes, whatever the file
+#        is called.
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
 #    is still seen. Submodule entries (gitlinks) are skipped: they carry no blob.
 ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
@@ -107,7 +108,7 @@ def die(msg):
 exts = set(sys.argv[1].split())
 allowed = re.compile(sys.argv[2]) if sys.argv[2] else None
 MAGIC = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
-         b"\xca\xfe\xba\xbe", b"\x7fELF", b"!<arch>\n")
+         b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\x7fELF", b"!<arch>\n")
 HEX = re.compile(rb"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 def git(args, data):
