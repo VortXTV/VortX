@@ -491,6 +491,40 @@ def v7_tar():
     tar[148:156] = b" " * 8
     tar[148:156] = b"%06o\0 " % sum(tar[:512])
     return bytes(tar)
+# Header bytes of a native library, deflated by every archive below that holds it.
+ELF = b"\x7fELF\x02\x01\x01\x00" + bytes(4 << 10)
+LIB = b"lib/arm64-v8a/libvortx_ffi.so"
+def handzip(members, version=20, flags=0, method=8, local_name=True, directory=True,
+            zip64=False, absolute=0, cd_size=None):
+    # Zip data built field by field, for shapes zipfile does not write. Bodies are deflated.
+    # version, flags, method and local_name set the local headers only, the directory keeps the
+    # real values. directory=False stops after the local entries. absolute counts that many
+    # bytes in front of the zip data in every offset. zip64 puts a zip64 end record and locator
+    # between the directory and the end record, which keeps its real 32-bit values. cd_size
+    # replaces the directory size in the end record.
+    import zlib
+    out, central = bytearray(), bytearray()
+    for name, body in members:
+        packer = zlib.compressobj(9, zlib.DEFLATED, -15)
+        data = packer.compress(body) + packer.flush()
+        crc, lname = zlib.crc32(body), (name if local_name else b"")
+        central += struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, 8, 0, 0x21, crc,
+                               len(data), len(body), len(name), 0, 0, 0, 0, 0,
+                               absolute + len(out)) + name
+        out += struct.pack("<4s2B4HL2L2H", b"PK\x03\x04", version, 0, flags, method, 0, 0x21, crc,
+                           len(data), len(body), len(lname), 0) + lname + data
+    if not directory:
+        return bytes(out)
+    count, cd_offset = len(members), absolute + len(out)
+    out += central
+    if zip64:
+        record = absolute + len(out)
+        out += struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, count, count,
+                           len(central), cd_offset)
+        out += struct.pack("<4sLQL", b"PK\x06\x07", 0, record, 1)
+    out += struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, count, count,
+                       len(central) if cd_size is None else cd_size, cd_offset, 0)
+    return bytes(out)
 if kind == "pe":
     at, size, sig = int(sys.argv[3], 0), int(sys.argv[4], 0), sys.argv[5].encode()
     data = bytearray(size)
@@ -566,6 +600,37 @@ elif kind == "stubzip":
         z = build([("tools/install.sh", inner)])
     elif how == "nested-rar":
         z = build([("tools/install.sh", STUB + RAR5)])
+    elif how == "orphan-flags":
+        # A local entry holding the library, outside the directory, with a reserved flag bit.
+        z = (handzip([(LIB, ELF)], flags=0x0080, directory=False)
+             + build([("docs/readme.txt", b"hello\n")]))
+    elif how == "orphan-method":
+        z = (handzip([(LIB, ELF)], method=0x4b1d, directory=False)
+             + build([("docs/readme.txt", b"hello\n")]))
+    elif how == "extra-eocd":
+        # A bare end record with no directory, in front of an archive of text.
+        z = b"PK\x05\x06" + bytes(18) + build([("docs/readme.txt", b"hello\n")])
+    elif how == "loc-only-version":
+        z = handzip([(LIB, ELF)], version=200, directory=False)
+    elif how == "loc-only-flags":
+        z = handzip([(LIB, ELF)], flags=0x8000, directory=False)
+    elif how == "loc-only-noname":
+        z = handzip([(LIB, ELF)], local_name=False, directory=False)
+    elif how == "zip64-version":
+        z = handzip([(LIB, ELF)], version=200, zip64=True)
+    elif how == "zip64-flags":
+        z = handzip([(LIB, ELF)], flags=0x8000, zip64=True)
+    elif how == "zip64-noname":
+        z = handzip([(LIB, ELF)], local_name=False, zip64=True)
+    elif how == "zip64-method":
+        z = handzip([(LIB, ELF)], method=0x4b1d, zip64=True)
+    elif how == "eocd-offset":
+        z = handzip([(LIB, ELF)], method=0x4b1d, absolute=len(STUB), cd_size=0)
+    elif how == "nested-zip64":
+        z = build([("tools/install.sh", STUB + handzip([(LIB, ELF)], version=200, zip64=True))])
+    elif how == "spanned":
+        # The split-archive marker in place of the stub, which unzip reads past.
+        z = handzip([(LIB, ELF)], version=200, zip64=True)
     elif how == "local-straddle":
         z = local_entries([("assets/data.bin", macho)])
     elif how in ("eocd-straddle", "central-straddle"):
@@ -575,7 +640,7 @@ elif kind == "stubzip":
         z[8:10] = (0x4b1d).to_bytes(2, "little")
     else:
         sys.exit("mkbin: unknown stubzip shape " + how)
-    data = STUB + bytes(z)
+    data = (b"PK\x07\x08" if how == "spanned" else STUB) + bytes(z)
     # Pad the stub so a record crosses the 1 MiB mark, where the probe moves from one read to the
     # next: a local header 10 bytes in, an end record 10 bytes in, a directory header 2 bytes in.
     cross = {"local-straddle": (b"PK\x03\x04", 10), "eocd-straddle": (b"PK\x05\x06", 10),
@@ -638,15 +703,17 @@ elif kind == "png":
         z.writestr("lib/arm64-v8a/libvortx_ffi.so", TEXT)
     payloads = {
         # A local header with one implausible field each: a method no zip tool knows, a name
-        # that runs past the end of the blob, a version past 6.3, a reserved flag bit.
+        # that runs past the end of the blob.
         "local-method": local(method=0x4b1d), "local-method-large": local(method=0x4b1d),
-        "local-name": local(nlen=0xfff0), "local-version": local(version=200),
-        "local-flags": local(flags=0x8000),
+        "local-name": local(nlen=0xfff0),
         # An end record whose directory does not fit before it, and one whose directory fits
         # but does not start with a directory header.
         "eocd-outside": eocd(0x100, 0x7fff0000), "eocd-nodir": eocd(40, 9),
         # A real zip holding the library, inside the pixels.
         "zip": zipped.getvalue(),
+        # A zip holding the library after IEND, its local header naming version 20.0 and its
+        # directory reached through a zip64 locator.
+        "zip64-tail": b"",
     }
     if how not in payloads:
         sys.exit("mkbin: unknown png shape " + how)
@@ -661,6 +728,8 @@ elif kind == "png":
                 + struct.pack(">L", zlib.crc32(tag + body)))
     data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2L5B", width, rows, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(bytes(raw), 0)) + chunk(b"IEND", b""))
+    if how == "zip64-tail":
+        data += handzip([(LIB, ELF)], version=200, zip64=True)
     if payloads[how] not in data:
         sys.exit("mkbin: the png payload did not survive the IDAT stream")
 else:
@@ -738,9 +807,24 @@ probe_silent artmz "text starting MZ, an MZ blob without a PE header and notes q
 # that while it streams the blob, so a record that crosses the 1 MiB read boundary must still be
 # seen whole: a local header (local-straddle), an end record whose local header is implausible
 # (eocd-straddle), and the directory header that end record points at (central-straddle).
+#
+# A local header is plausible when its method is one zip tools know and its name fits in the
+# blob. unzip, zipfile and bsdtar read past an odd version needed, reserved flag bits and an
+# empty local name (unzip then takes the directory name), so local entries holding the library
+# under each of those count: with no directory (loc-only-version, loc-only-flags,
+# loc-only-noname), and in front of a directory reached through a zip64 locator, with real
+# 32-bit values in the end record (zip64-version, zip64-flags, zip64-noname, and zip64-method,
+# whose unknown local method zipfile ignores, reading the directory's), behind the split-archive
+# marker unzip reads past (spanned) and inside a member (nested-zip64). An end record is
+# plausible as well when its recorded offset holds the directory, whatever size it records
+# (eocd-offset). Once a blob is opened as zip data, every local header and end record counts,
+# plausible or not: an orphan local entry with a reserved flag bit or an unknown method
+# (orphan-flags, orphan-method) and a bare end record with no directory (extra-eocd) are refused.
 ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large straddle
 trailing cd-stored two orphan loc-only nested nested-rar local-straddle eocd-straddle
-central-straddle"
+central-straddle orphan-flags orphan-method extra-eocd loc-only-version loc-only-flags
+loc-only-noname zip64-version zip64-flags zip64-noname zip64-method eocd-offset spanned
+nested-zip64"
 new_repo artzip
 mkdir -p "$tmp/artzip/tools"
 for shape in $ZIP_SHAPES text; do
@@ -763,7 +847,19 @@ for pair in "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
             "nested-rar.sh:member tools/install.sh holds RAR data" \
             "local-straddle.sh:cannot be listed" \
             "eocd-straddle.sh:local header differs from the central directory (method)" \
-            "central-straddle.sh:local header differs from the central directory (method)"; do
+            "central-straddle.sh:local header differs from the central directory (method)" \
+            "orphan-flags.sh:that no listed member starts at" \
+            "orphan-method.sh:that no listed member starts at" \
+            "extra-eocd.sh:2 end-of-central-directory records" \
+            "loc-only-version.sh:cannot be listed" "loc-only-flags.sh:cannot be listed" \
+            "loc-only-noname.sh:cannot be listed" \
+            "zip64-version.sh:libvortx_ffi.so matches a name rule" \
+            "zip64-flags.sh:libvortx_ffi.so matches a name rule" \
+            "zip64-noname.sh:libvortx_ffi.so matches a name rule" \
+            "zip64-method.sh:libvortx_ffi.so matches a name rule" \
+            "eocd-offset.sh:that no listed member starts at" \
+            "spanned.sh:libvortx_ffi.so matches a name rule" \
+            "nested-zip64.sh:member tools/install.sh holds zip data"; do
     file="${pair%%:*}"
     reason="${pair#*:}"
     if printf '%s\n' "$zip_out" | grep -F "tools/$file" | grep -v '^ARTIFACT ' | grep -qF "$reason"; then
@@ -803,13 +899,12 @@ push_expect_artifact artzipmethod "a member whose local header method differs fr
 
 # A zip signature can turn up in a genuine image by chance: in a 12 MB PNG, PK\003\004 or
 # PK\005\006 at any offset comes up about once in 180 images. Such a hit counts only when it is
-# plausible zip data: a local header with a version up to 6.3, no reserved flag bit, a method zip
-# tools know and a name that fits in the blob, or an end record whose directory fits before it
-# and starts with a directory header. Each image below is a real PNG whose pixels carry a
-# signature with one implausible field, and must pass, the large one too, past the size the
-# probe opens. A real zip in the pixels is still refused.
-PNG_CHANCE="local-method local-name local-version local-flags eocd-outside eocd-nodir
-local-method-large"
+# plausible zip data: a local header with a method zip tools know and a name that fits in the
+# blob, or an end record with a directory header where its directory would end at the record or
+# at its recorded offset, or a zip64 locator right before it. Each image below is a real PNG
+# whose pixels carry a signature with one implausible field, and must pass, the large one too,
+# past the size the probe opens. A real zip in the pixels, or after IEND, is still refused.
+PNG_CHANCE="local-method local-name eocd-outside eocd-nodir local-method-large"
 new_repo artpng
 mkdir -p "$tmp/artpng/screens"
 for shape in $PNG_CHANCE; do
@@ -830,10 +925,11 @@ fi
 new_repo artpngzip
 mkdir -p "$tmp/artpngzip/screens"
 mkbin png "$tmp/artpngzip/screens/shot.png" zip
+mkbin png "$tmp/artpngzip/screens/tail.png" zip64-tail
 git -C "$tmp/artpngzip" add -A
 git -C "$tmp/artpngzip" commit --quiet -m "screenshot"
-probe_expect artpngzip archive screens/shot.png
-push_expect_artifact artpngzip "a real zip inside the pixels of a PNG is refused at push time" ""
+probe_expect artpngzip archive screens/shot.png screens/tail.png
+push_expect_artifact artpngzip "a real zip inside the pixels of a PNG, or after IEND, is refused at push time" ""
 
 # Git LFS pointers the way git-lfs reads them. It decodes the first 1024 bytes of a blob after
 # trimming leading Unicode white space, wants git-media, hawser or git-lfs anywhere in them,
