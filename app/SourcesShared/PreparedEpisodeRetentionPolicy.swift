@@ -496,4 +496,25 @@ enum PreparedTorrentAdmissionPolicy {
     static func shouldIssuePlaybackCreate(rawTorrent: Bool, leaseAdopted: Bool) -> Bool {
         rawTorrent && !leaseAdopted
     }
+
+    /// The head a prepared raw torrent warms on iOS and macOS, and the longest that read may take.
+    static let warmHeadBytes = 8 * 1_024 * 1_024
+    static let warmHeadMaxSeconds: TimeInterval = 6
+
+    /// Whether a bounded head warm proves a raw torrent fast enough to keep as the prepared next episode. A
+    /// swarm that delivers less than 8 MiB in 6 s, or a head that came back short of `requestedBytes`, would
+    /// open slowly at the advance, so the value is not kept and the attempt fails into the normal retries
+    /// (2026-12-12: an 8 MiB head took 14.3 s and the advance then sat 24.6 s in open). A larger head (tvOS
+    /// reads 32 MiB) is held to the same rate. HTTP values (debrid, usenet, direct links) are never gated.
+    static func admitsWarm(
+        rawTorrent: Bool,
+        bytes: Int,
+        elapsed: TimeInterval,
+        requestedBytes: Int = warmHeadBytes
+    ) -> Bool {
+        guard rawTorrent else { return true }
+        guard requestedBytes > 0, bytes >= requestedBytes,
+              elapsed.isFinite, elapsed >= 0 else { return false }
+        return elapsed <= warmHeadMaxSeconds * Double(requestedBytes) / Double(warmHeadBytes)
+    }
 }

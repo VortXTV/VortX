@@ -12172,6 +12172,7 @@ struct TVPlayerView: View {
                     }
                 }
                 let result: BoundedRangeWarmup.Result?
+                let warmStarted = ProcessInfo.processInfo.systemUptime
                 if VortXPreparedRemuxCallerPolicy.transportWarmPath(
                     preparedMode: preparedMode
                 ) == .prefixRange {
@@ -12181,7 +12182,34 @@ struct TVPlayerView: View {
                 } else {
                     result = nil
                 }
+                let warmElapsed = ProcessInfo.processInfo.systemUptime - warmStarted
                 try Task.checkCancellation()
+                // A raw torrent must prove it opens fast. A short head, or one slower than 8 MiB in 6 s (24 s for
+                // this 32 MiB head), would open slowly at the advance, so the value is not kept: the engine is
+                // retired once and the credits attempt may prepare the episode again (2026-12-12).
+                if requiresTorrentPreparation {
+                    let warmedBytes = result?.byteCount ?? 0
+                    let elapsedMs = Int((warmElapsed * 1_000).rounded())
+                    guard PreparedTorrentAdmissionPolicy.admitsWarm(
+                        rawTorrent: true,
+                        bytes: warmedBytes,
+                        elapsed: warmElapsed,
+                        requestedBytes: Self.nextEpisodeLibmpvWarmPrefixBytes
+                    ) else {
+                        DiagnosticsLog.log("binge", "preload torrent warm refused target=\(id) bytes=\(warmedBytes) elapsedMs=\(elapsedMs)")
+                        await MainActor.run { () -> Void in
+                            guard target.generation == preloadGeneration,
+                                  preloaded?.episodeID == target.episodeID,
+                                  preloaded?.generation == target.generation else { return }
+                            warmNextTask = nil
+                            let reopened = preloadPolicy.warmFailed(for: target)
+                            discardPreparedEpisode(pre, reason: "slow raw torrent warm")
+                            if reopened { preloadNextIfNeeded() }
+                        }
+                        return
+                    }
+                    DiagnosticsLog.log("binge", "preload torrent warm admitted target=\(id) bytes=\(warmedBytes) elapsedMs=\(elapsedMs)")
+                }
                 // This transport phase deliberately sits outside the source-selection deadline. It may queue
                 // behind the current episode's one producer until the credits, but it creates no AVPlayerItem
                 // or decoder. Raw torrents keep only the tracker-aware create lease above.

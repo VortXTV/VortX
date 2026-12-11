@@ -80,6 +80,13 @@ struct CoreStreamSourceGroup: Sendable {
 
 final class PreparedTorrentEngineLease: @unchecked Sendable {}
 
+// Mirrors production: only a raw torrent is gated by its head warm.
+enum PreparedTorrentAdmissionPolicy {
+    static func admitsWarm(rawTorrent: Bool, bytes: Int, elapsed: TimeInterval) -> Bool {
+        !rawTorrent || bytes > 0
+    }
+}
+
 final class VortXPreparedRemuxAttachment: @unchecked Sendable {
     init(handle: VortXPreparedRemuxHandle, ownerIdentity: VortXPreparedRemuxOwnerIdentity) {}
     func abandon(reason: String) {}
@@ -621,7 +628,9 @@ enum AVPlayerEngineController {
 }
 
 enum BoundedRangeWarmup {
-    struct Result: Sendable {}
+    struct Result: Sendable {
+        var byteCount = 0
+    }
     enum WarmupError: Error, Equatable {
         case rangeNotHonored(statusCode: Int)
     }

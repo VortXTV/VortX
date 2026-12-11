@@ -287,10 +287,23 @@ final class iOSNextEpisodePreparer: ObservableObject {
         mediaRequest.timeoutInterval = max(1, request.deadline - ProcessInfo.processInfo.systemUptime)
         let snapshot = mediaRequest
         let warm: BoundedRangeWarmup.Result?
+        let warmStarted = ProcessInfo.processInfo.systemUptime
         if VortXPreparedRemuxCallerPolicy.transportWarmPath(preparedMode: remuxMode) == .prefixRange {
             warm = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) { try? await BoundedRangeWarmup.fetch(snapshot, limit: 8 * 1_024 * 1_024) } ?? nil
         } else { warm = nil }
-        guard admitted(), !(rawTorrent && warm == nil) else { return nil }
+        let warmElapsed = ProcessInfo.processInfo.systemUptime - warmStarted
+        guard admitted() else { return nil }
+        // A raw torrent must prove it opens fast: a missing, short or slow head is not kept. The attempt fails
+        // into the normal retries and the deferred cleanup retires its engine once. HTTP values are not gated.
+        if rawTorrent {
+            let warmedBytes = warm?.byteCount ?? 0
+            let detail = "target=\(VXProbeRedaction.identityToken(video.id)) attempt=\(request.attemptSequence) bytes=\(warmedBytes) elapsedMs=\(Int((warmElapsed * 1_000).rounded()))"
+            guard PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: rawTorrent, bytes: warmedBytes, elapsed: warmElapsed) else {
+                DiagnosticsLog.log("binge", "next prepare torrent warm refused \(detail)")
+                return nil
+            }
+            DiagnosticsLog.log("binge", "next prepare torrent warm admitted \(detail)")
+        }
         let playbackMeta = PlaybackMeta(libraryId: context.seriesID, videoId: video.id, type: "series",
             name: context.seriesName, poster: video.thumbnail ?? context.poster, season: video.season, episode: video.episode)
         // The deadline worker receives only this original owner-isolated callback. Its non-Sendable
