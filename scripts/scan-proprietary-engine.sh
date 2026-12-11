@@ -78,15 +78,25 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #    engine SOURCE. A compiled engine library carries no licence marker and sits under no
 #    vortx-core/ path, so it is invisible to them. This probe reads every blob a commit adds
 #    or changes and flags it when, compared case-insensitively:
-#      - the file name is libvortx_ffi.<anything> or exactly vortx-streaming-server;
-#      - any path component ends in .xcframework or is exactly engine-prelocalize;
+#      - the file name is libvortx_ffi.<anything> or exactly vortx-streaming-server, or
+#        matches one of ARTIFACT_ENGINE_ARCHIVES;
+#      - any path component ends in one of ARTIFACT_BUNDLE_SUFFIXES or is exactly
+#        engine-prelocalize;
 #      - the extension is one of ARTIFACT_EXTENSIONS, or the name contains ".so." (libx.so.1);
+#      - the file name ends in one of ARTIFACT_ARCHIVE_SUFFIXES, because an archive or an app
+#        package carries a native library past every other rule;
 #      - the blob starts with Mach-O (feedface feedfacf cefaedfe cffaedfe, fat cafebabe and
 #        fat64 cafebabf), ELF (7f454c46) or ar ("!<arch>\n") header bytes, whatever the file
 #        is called.
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
 #    is still seen. Submodule entries (gitlinks) are skipped: they carry no blob.
 ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
+ARTIFACT_ARCHIVE_SUFFIXES=".zip .aar .apk .aab .ipa .jar
+    .tar .tgz .tar.gz .tar.xz .tar.zst .7z .xz .gz .zst"
+ARTIFACT_BUNDLE_SUFFIXES=".xcframework .framework .dsym"
+# The engine bundle archives by name (shell patterns), listed on their own so that no future
+# change to the archive suffixes can let them through.
+ARTIFACT_ENGINE_ARCHIVES="prelocalize.zip localized-objects.zip vortx-engine-*.zip"
 
 # Paths the artifacts probe never reports: one Python regular expression, searched against
 # the full path. Empty on purpose, because nothing this repository tracks is a native binary.
@@ -99,7 +109,7 @@ ARTIFACT_ALLOWED_PATHS=""
 # this repository reads in seconds. Kept inline so the installed copy of this file stays
 # self-contained (install-git-hooks.sh copies this one file).
 ARTIFACT_PROBE_PY='
-import re, subprocess, sys, threading
+import fnmatch, re, subprocess, sys, threading
 
 def die(msg):
     sys.stderr.write("scan-proprietary-engine: %s\n" % msg)
@@ -107,6 +117,11 @@ def die(msg):
 
 exts = set(sys.argv[1].split())
 allowed = re.compile(sys.argv[2]) if sys.argv[2] else None
+archive_suffixes = tuple(sys.argv[3].split())
+bundle_suffixes = tuple(sys.argv[4].split())
+engine_archives = sys.argv[5].split()
+if not (exts and archive_suffixes and bundle_suffixes and engine_archives):
+    die("artifact rule lists are empty, refusing to report clean")
 MAGIC = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
          b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\x7fELF", b"!<arch>\n")
 HEX = re.compile(rb"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -175,7 +190,11 @@ def name_rule(path):
     base = parts[-1]
     if base.startswith("libvortx_ffi.") or base == "vortx-streaming-server":
         return True
-    if any(p.endswith(".xcframework") or p == "engine-prelocalize" for p in parts):
+    if any(fnmatch.fnmatchcase(base, n) for n in engine_archives):
+        return True
+    if any(p.endswith(bundle_suffixes) or p == "engine-prelocalize" for p in parts):
+        return True
+    if base.endswith(archive_suffixes):
         return True
     if "." in base and base.rsplit(".", 1)[1] in exts:
         return True
@@ -328,7 +347,8 @@ probe_markers() {
 # among the blobs each commit adds or changes. Rules: see ARTIFACT_EXTENSIONS above.
 probe_artifacts() {
     command -v python3 >/dev/null 2>&1 || die "python3 is required by the artifacts probe"
-    python3 -I -c "$ARTIFACT_PROBE_PY" "$ARTIFACT_EXTENSIONS" "$ARTIFACT_ALLOWED_PATHS"
+    python3 -I -c "$ARTIFACT_PROBE_PY" "$ARTIFACT_EXTENSIONS" "$ARTIFACT_ALLOWED_PATHS" \
+        "$ARTIFACT_ARCHIVE_SUFFIXES" "$ARTIFACT_BUNDLE_SUFFIXES" "$ARTIFACT_ENGINE_ARCHIVES"
 }
 
 mode="${1:-}"
