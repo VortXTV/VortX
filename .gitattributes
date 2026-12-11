@@ -1,1 +1,2 @@
 .github/source-contracts-paths.txt merge=union
+engine-bundle/** text eol=lf

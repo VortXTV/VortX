@@ -693,10 +693,14 @@ require_grep "validation verifies linked in-process server symbols are resolved"
 require_grep "validation checks for unresolved engine symbols" \
     'unresolved engine symbols' "$VALIDATION_WF"
 
-# Compare the minimal hand-written stub declarations to the actual tracked public Swift calls.
-# This detects source/stub drift; it is not private ABI or runtime proof.
+# Compare the minimal hand-written stub declarations to the actual tracked public Swift calls, and
+# both to the tracked export list engine-bundle/exports.txt, read through its own parser: [ios-tvos]
+# is every call site, [macos] every call site outside VortxNativeServer.swift. Changing the engine
+# surface therefore means editing that list. This detects source/stub/list drift; it is not private
+# ABI or runtime proof.
 node --input-type=module - "$REPO_ROOT" <<'NODE'
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 const root = process.argv[2];
@@ -704,18 +708,33 @@ const stub = readFileSync(join(root, 'scripts/build-stub-engine-xcframeworks.sh'
 const header = stub.split('cat > "$ENGINE_STUB_SRC/vortx/vortx_ffi.h" <<\'EOF\'\n')[1]?.split('\nEOF')[0];
 assert.ok(header, 'actual CI header heredoc missing');
 const calls = text => new Set([...text.matchAll(/\bvortx_[A-Za-z0-9_]+\s*\(/g)].map(m => m[0].replace(/\s*\($/, '')));
-const publicSwift = ['VortxNativeRuntime.swift', 'VortxResourceBridge.swift',
-  'OwnerHistorySessionRuntime.swift', 'VortxNativeServer.swift'].map(name =>
-    readFileSync(join(root, 'app/SourcesShared', name), 'utf8')).join('\n');
-assert.deepEqual([...calls(header)].sort(), [...calls(publicSwift)].sort(),
+const serverSwift = 'VortxNativeServer.swift';
+const publicSwiftFiles = ['VortxNativeRuntime.swift', 'VortxResourceBridge.swift',
+  'OwnerHistorySessionRuntime.swift', serverSwift];
+const swiftCalls = names => calls(names.map(name =>
+  readFileSync(join(root, 'app/SourcesShared', name), 'utf8')).join('\n'));
+const publicCalls = swiftCalls(publicSwiftFiles);
+const macosCalls = swiftCalls(publicSwiftFiles.filter(name => name !== serverSwift));
+const exportsSection = section => execFileSync('python3', ['-I', join(root, 'scripts/engine_bundle.py'),
+  'exports', join(root, 'engine-bundle/exports.txt'), '--section', section], {encoding: 'utf8'})
+  .split('\n').filter(line => line !== '');
+const lists = {'ios-tvos': exportsSection('ios-tvos'), macos: exportsSection('macos')};
+const sorted = values => [...values].sort();
+assert.deepEqual(sorted(calls(header)), sorted(publicCalls),
   'CI declarations must cover exactly the public Swift C call sites');
-assert.equal(calls(header).size, 24, 'review changed native stub surface explicitly');
+assert.deepEqual(sorted(publicCalls), sorted(lists['ios-tvos']),
+  'engine-bundle/exports.txt [ios-tvos] must list exactly the public Swift C call sites');
+assert.deepEqual(sorted(macosCalls), sorted(lists.macos),
+  `engine-bundle/exports.txt [macos] must list exactly the public Swift C call sites outside ${serverSwift}`);
+assert.deepEqual(sorted(calls(header)), sorted(lists['ios-tvos']),
+  'CI declarations must cover exactly the engine-bundle/exports.txt [ios-tvos] list');
+assert.equal(calls(header).size, lists['ios-tvos'].length, 'review changed native stub surface explicitly');
 assert(!/CORE_STUB_SRC|generate_stub_framework "StremioXCore"/.test(stub),
   'removed legacy stub generation returned');
 assert(stub.includes('int main(void) { return 78; }'), 'CI-only Mac executable must always fail closed');
 assert(stub.includes('vortx-streaming-server.STUB-CI-ONLY.txt'), 'CI-only Mac marker is required');
 NODE
-ok "CI stub surface covers all 24 public Swift calls and the Mac daemon stays unavailable"
+ok "CI stub surface and engine-bundle/exports.txt cover every public Swift call and the Mac daemon stays unavailable"
 
 # --- Contract 3c: CI-only stub isolation (stubs never enter protected release lanes) ---------------
 # The stub engine xcframeworks exist ONLY for the secretless PR lane. Protected workflows
