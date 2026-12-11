@@ -2,7 +2,8 @@
 // the piece of the Apple TV Top Shelf that downloads one wide image, checks it and writes it as a JPEG for the
 // writer to commit. It proves the parts that decide anything without a request: the size read from an image's
 // header with its orientation applied, the one re-encode to JPEG and its width bound, how a response's head and
-// its whole body end, the session the fetcher asks through, and the delegate that admits a redirect.
+// its whole body end, the decode queue and the ticket a cancellation ends a decode through, the session the
+// fetcher asks through, and the delegate that admits a redirect.
 //
 // Like the other Top Shelf slices this compiles the REAL sources beside it. The fetcher names the snapshot
 // contract, the plan's rule for a wide image and the shared redirect budget, so all four are compiled together.
@@ -236,6 +237,69 @@ check(huge.map { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth) ==
 let ends: [End] = [accepted.end, refusedPoster.end, refusedTurned.end, refusedPage.end]
 check(ends.map { TopShelfPlan.entersFailedList($0) } == [false, true, true, true],
       "a refusal of a whole response enters the failed list and an acceptance does not")
+
+// MARK: A decode handed to the decode queue
+
+section("a decode runs on the decode queue, is delivered once, and a cancellation ends it at once")
+final class Delivered: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ends: [End] = []
+    func add(_ end: End) { lock.lock(); ends.append(end); lock.unlock() }
+    var all: [End] { lock.lock(); defer { lock.unlock() }; return ends }
+}
+let running = Fetcher.DecodeTicket()
+let firstDelivered = Delivered()
+let firstDelivery: @Sendable (Fetcher.Examined) -> Void = { (result: Fetcher.Examined) -> Void in firstDelivered.add(result.end) }
+check(running.start(firstDelivery) && !running.isCancelled, "a ticket that was not cancelled takes its delivery")
+running.cancel()
+running.finish((end: .accepted, jpeg: nil))
+check(firstDelivered.all == [.cancelled] && running.isCancelled,
+      "a cancellation is delivered at once, and a decode that finishes later delivers nothing")
+let early = Fetcher.DecodeTicket()
+early.cancel()
+let secondDelivered = Delivered()
+let secondDelivery: @Sendable (Fetcher.Examined) -> Void = { (result: Fetcher.Examined) -> Void in secondDelivered.add(result.end) }
+check(!early.start(secondDelivery) && secondDelivered.all == [.cancelled],
+      "a ticket cancelled before its decode starts delivers the cancellation and decodes nothing")
+let finished = Fetcher.DecodeTicket()
+let thirdDelivered = Delivered()
+let thirdDelivery: @Sendable (Fetcher.Examined) -> Void = { (result: Fetcher.Examined) -> Void in thirdDelivered.add(result.end) }
+_ = finished.start(thirdDelivery)
+finished.finish((end: .accepted, jpeg: nil))
+finished.cancel()
+check(thirdDelivered.all == [.accepted], "a finished decode is delivered once, and a later cancellation adds nothing")
+let stopped = Fetcher.DecodeTicket()
+stopped.cancel()
+let skipped = landscape.map { (body: Data) -> (end: End, jpeg: Data?) in
+    Fetcher.examine(statusCode: 200, mimeType: "image/png", body: body, maxPixelWidth: Fetcher.maxPixelWidth,
+                    ticket: stopped)
+}
+check(skipped?.end == .cancelled && skipped?.jpeg == nil, "a decode whose ticket is cancelled decodes and encodes nothing")
+check(landscape.map { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth, ticket: stopped) == nil } == true,
+      "an encode whose ticket is cancelled stops before the JPEG")
+let offPool = Delivered()
+let offPoolDone = DispatchSemaphore(value: 0)
+let offPoolBody = landscape ?? Data()
+Task.detached { () async -> Void in
+    let result = await Fetcher.examineOffPool(statusCode: 200, mimeType: "image/png", body: offPoolBody,
+                                              maxPixelWidth: Fetcher.maxPixelWidth)
+    offPool.add(result.end)
+    offPoolDone.signal()
+}
+offPoolDone.wait()
+check(offPool.all == [.accepted], "a decode handed to the decode queue comes back with the same decision")
+let cancelledFirst = Delivered()
+let cancelledDone = DispatchSemaphore(value: 0)
+let cancelledTask = Task.detached { () async -> Void in
+    while !Task.isCancelled { await Task.yield() }
+    let result = await Fetcher.examineOffPool(statusCode: 200, mimeType: "image/png", body: offPoolBody,
+                                              maxPixelWidth: Fetcher.maxPixelWidth)
+    cancelledFirst.add(result.end)
+    cancelledDone.signal()
+}
+cancelledTask.cancel()
+cancelledDone.wait()
+check(cancelledFirst.all == [.cancelled], "a task cancelled before its decode gets the cancellation, not a decision")
 
 // MARK: The session
 

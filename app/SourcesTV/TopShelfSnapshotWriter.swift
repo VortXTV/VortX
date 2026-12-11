@@ -56,6 +56,9 @@ enum TopShelfSnapshotWriter {
     @MainActor private static var lastWidePassEnded: Date?
     /// The one fetch started when a title begins playing. It shares the pass's fence.
     @MainActor private static var widePrefetchTask: Task<Void, Never>?
+    /// The addresses a task of this process is fetching now, each into its one temporary file. Another task finds
+    /// such an address busy until the first one has committed or removed that file.
+    @MainActor private static var wideFetchesInFlight: Set<String> = []
     /// Image addresses that were refused, with when, so they are not asked again for a while. In memory only.
     @MainActor private static var failedWideAddresses: [String: Date] = [:]
     /// The profile whose titles the wide folder may hold, as `uuidString` ("" with no active profile), or nil
@@ -104,6 +107,8 @@ enum TopShelfSnapshotWriter {
     /// not compete with the player while it fills its first buffers. The prefetch still finishes long before the
     /// publication made on leaving the player needs the file.
     private static let widePrefetchDelay: TimeInterval = 20
+    /// How often a pass asks again for an address another task is fetching.
+    private static let wideBusyPoll: TimeInterval = 0.25
     /// How long a refused image address is not asked again, and how many such addresses are remembered.
     private static let failedWideLifetime: TimeInterval = 30 * 60
     private static let maxFailedWideAddresses = 64
@@ -1149,6 +1154,8 @@ enum TopShelfSnapshotWriter {
         case failed
         /// The wide folder cannot be made, so nothing can be stored.
         case unavailable
+        /// Another task of this process is fetching the address now.
+        case busy
         /// Fetch into this temporary file.
         case fetch(URL)
     }
@@ -1189,11 +1196,19 @@ enum TopShelfSnapshotWriter {
             return .stored
         }
         if isFailedWide(address) { return .failed }
+        if wideFetchesInFlight.contains(address) { return .busy }
         guard let prepared = preparedWideDirectory(inContainer: container),
               let temporary = TopShelfSnapshot.temporaryWideArtworkURL(for: address, in: prepared) else {
             return .unavailable
         }
+        wideFetchesInFlight.insert(address)
         return .fetch(temporary)
+    }
+
+    /// The address a task claimed is free again: its temporary file was committed or removed.
+    @MainActor
+    private static func releaseWideFetch(_ address: String) {
+        wideFetchesInFlight.remove(address)
     }
 
     /// After one accepted fetch, on the main actor: the ownership check, then the rename of the temporary file to
@@ -1237,21 +1252,55 @@ enum TopShelfSnapshotWriter {
     }
 
     /// One address, for the pass or the prefetch: claimed on the main actor, fetched off it, and committed on it
-    /// after the same ownership check. A fetch that is not committed leaves nothing behind: its own temporary
-    /// file is removed, and no final file is ever removed from here. Only a refusal is remembered as failed.
+    /// after the same ownership check. The address is held from the claim until its temporary file is committed or
+    /// removed, however the fetch ends, so no other task of this process fetches it into the same file meanwhile.
+    /// A pass that finds it held waits for the other task's file within its time; the prefetch gives way.
     private static func wideStep(_ address: String, slots: [TopShelfPlan.WideSlot]?, profileID: UUID?,
                                  generation: UInt64, seconds: TimeInterval, pixelWidth: Int) async -> WideStep {
-        let claim: WideClaim = await MainActor.run { () -> WideClaim in
-            claimWideFetch(address, generation: generation, profileID: profileID, slots: slots)
-        }
+        let started = ProcessInfo.processInfo.systemUptime
+        let claim = await claimWhenFree(address, slots: slots, profileID: profileID, generation: generation,
+                                        seconds: seconds)
         let temporary: URL
         switch claim {
         case .lost: return .lost
         case .stored: return .ended(.accepted)
         case .failed: return .skipped
+        case .busy: return slots == nil || Task.isCancelled ? .lost : .ended(.budgetEnded)
         case .unavailable: return .ended(.transportError)
         case let .fetch(url): temporary = url
         }
+        let remaining = seconds - (ProcessInfo.processInfo.systemUptime - started)
+        let step = await fetchAndCommit(address, into: temporary, slots: slots, profileID: profileID,
+                                        generation: generation, seconds: remaining, pixelWidth: pixelWidth)
+        await MainActor.run { () -> Void in releaseWideFetch(address) }
+        return step
+    }
+
+    /// The claim of `address`, asked again every `wideBusyPoll` seconds while another task holds it, for a pass
+    /// whose time lasts, so the pass picks up the file that task stores instead of fetching it a second time. The
+    /// playback prefetch does not wait: a pass already fetching its title is all it would have done.
+    private static func claimWhenFree(_ address: String, slots: [TopShelfPlan.WideSlot]?, profileID: UUID?,
+                                      generation: UInt64, seconds: TimeInterval) async -> WideClaim {
+        let started = ProcessInfo.processInfo.systemUptime
+        let poll = UInt64(wideBusyPoll * 1_000_000_000)
+        while true {
+            let claim: WideClaim = await MainActor.run { () -> WideClaim in
+                claimWideFetch(address, generation: generation, profileID: profileID, slots: slots)
+            }
+            let waited = ProcessInfo.processInfo.systemUptime - started
+            guard case .busy = claim, slots != nil, !Task.isCancelled, waited + wideBusyPoll < seconds else {
+                return claim
+            }
+            try? await Task.sleep(nanoseconds: poll)
+        }
+    }
+
+    /// The fetch of one claimed address into its temporary file, and its commit. A fetch that is not committed
+    /// leaves nothing behind: its own temporary file is removed, and no final file is ever removed from here. Only
+    /// a refusal is remembered as failed.
+    private static func fetchAndCommit(_ address: String, into temporary: URL, slots: [TopShelfPlan.WideSlot]?,
+                                       profileID: UUID?, generation: UInt64, seconds: TimeInterval,
+                                       pixelWidth: Int) async -> WideStep {
         var end = await fetchWithinBudget(address, to: temporary, seconds: seconds, pixelWidth: pixelWidth)
         var owned = true
         if end == .accepted {

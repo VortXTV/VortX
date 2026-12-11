@@ -1331,7 +1331,7 @@ FETCHER_TEST = "app/Tests/TopShelfWideArtFetcherTests.swift"
 FETCHER_SLICE = ("app/SourcesShared/TopShelfSnapshot.swift", PLAN_SOURCE, "app/SourcesShared/TraktArtworkPolicy.swift",
                  FETCHER_SOURCE)
 FETCHER_IMPORTS = ("Foundation", "ImageIO", "CoreGraphics")
-FETCHER_NEVER = ("MainActor", "DispatchQueue", "OperationQueue", "Thread", "NotificationCenter", "detached",
+FETCHER_NEVER = ("MainActor", "OperationQueue", "Thread", "NotificationCenter", "detached", "concurrent",
                  "UserDefaults", "Bundle", "ProcessInfo", "containerURL", "appGroupID", "appGroupSource", "FileManager",
                  "removeItem", "moveItem", "copyItem", "replaceItemAt", "rename", "unlink", "createDirectory",
                  "commitWideArtwork", "pruneWideArtwork", "clearWideArtworkCache", "storeArtwork", "writeResult",
@@ -1353,13 +1353,25 @@ FETCH_REQUEST = "            let (bytes, response) = try await session.bytes(for
 HOP_SECURE = "guard let url = request.url, TopShelfWideArtFetcher.isSecure(url),\n"
 HOP_BUDGET = "redirects.admit(taskID: task.taskIdentifier) else {\n"
 HOP_FINISH = "            redirects.finish(taskID: task.taskIdentifier)\n"
+DECODE_QUEUE = 'private static let decodeQueue = DispatchQueue(label: "", qos: .utility)'
+OFF_POOL = "static func examineOffPool("
+OFF_POOL_SHAPE = ("let ticket = DecodeTicket() return await withTaskCancellationHandler { "
+                  "await withCheckedContinuation { (continuation: CheckedContinuation<Examined, Never>) -> Void in "
+                  "let delivery: @Sendable (Examined) -> Void = { (result: Examined) -> Void in "
+                  "continuation.resume(returning: result) } guard ticket.start(delivery) else { return } "
+                  "let work: @Sendable () -> Void = { () -> Void in ticket.finish(examine(statusCode: statusCode, "
+                  "mimeType: mimeType, body: body, maxPixelWidth: maxPixelWidth, ticket: ticket)) } "
+                  "decodeQueue.async(execute: work) } } onCancel: { ticket.cancel() }")
+ENCODE = "static func encodeJPEG("
+FETCH_EXAMINE = "let examined = await examineOffPool(statusCode: http.statusCode, mimeType: http.mimeType, body: body,"
 
 
 def fetcher_contract(fetcher: str) -> None:
     """The fetcher downloads through its one session and writes the one temporary file it is given.
 
     It runs wherever its caller runs, never on the main actor by its own choice, starts no task and keeps no
-    variable, so a pass can cancel it and two passes cannot share state through it. It reads no preference and
+    variable, so a pass can cancel it and two passes cannot share state through it. Its one queue is the serial
+    decode queue `decode_queue_contract` describes. It reads no preference and
     no group, and renames, commits or removes nothing: the wide folder and every decision about what is shown
     belong to the writer. It imports no user interface framework, only what reads and encodes an image.
     """
@@ -1384,6 +1396,36 @@ def fetcher_contract(fetcher: str) -> None:
         raise ValueError("the fetcher does not make exactly one request, through its own session")
     if [m.group(1) for m in WRITE_CALL.finditer(code)] != ["temporary"]:
         raise ValueError("the fetcher writes something other than the one temporary file it is given")
+
+
+def decode_queue_contract(fetcher: str) -> None:
+    """Every decode and encode runs on one serial queue of the fetcher's own, never on the task's thread.
+
+    The cooperative pool has a thread per core, and an image decode holds its thread for as long as it runs and
+    looks at no cancellation, so a fetch hands the whole response to `examineOffPool`. That queues the decision on
+    `decodeQueue`, which is serial, so the pass and the playback prefetch never decode two images at once, and it
+    waits through a ticket that is resumed once: by the decision, or at once by the task's cancellation. A cancelled
+    ticket skips a decode not yet started and stops between the thumbnail and the JPEG of one that has.
+    """
+    code = scan(fetcher, keep_literals=False)
+    if code.count("DispatchQueue(") != 1 or DECODE_QUEUE not in squeeze(code):
+        raise ValueError("the fetcher does not build exactly one serial decode queue of its own")
+    if [squeeze(argument) for _, argument in calls(code, "decodeQueue.async")] != ["execute: work"] or \
+            enclosing(code, calls(code, "decodeQueue.async")[0][0]) != "examineOffPool":
+        raise ValueError("something other than examineOffPool runs on the decode queue")
+    if squeeze(block(code, OFF_POOL)) != OFF_POOL_SHAPE:
+        raise ValueError("the decode does not wait through a ticket a cancellation resumes at once")
+    examined = [enclosing(code, index) for index, _ in calls(code, "examine")]
+    if examined != ["examineOffPool"] or FETCH_EXAMINE not in squeeze(block(code, FETCH)):
+        raise ValueError("a fetch decides its response on the task's own thread")
+    encode = block(code, ENCODE)
+    thumbnail, checked, destination = (encode.find("CGImageSourceCreateThumbnailAtIndex("),
+                                       encode.find("ticket?.isCancelled != true"),
+                                       encode.find("CGImageDestinationCreateWithData("))
+    if not 0 <= thumbnail < checked < destination:
+        raise ValueError("an encode does not look at its ticket between the thumbnail and the JPEG")
+    if "ticket?.isCancelled != true" not in squeeze(block(code, "static func examine(")):
+        raise ValueError("a decode does not look at its ticket before it starts")
 
 
 def redirect_contract(fetcher: str) -> None:
@@ -1422,6 +1464,25 @@ def fetcher_parity_contract(script: str) -> None:
 @check("the fetcher asks through its one ephemeral session and writes only the temporary file it is given")
 def _() -> None:
     fetcher_contract(read(FETCHER))
+
+
+@check("every decode and encode runs on the fetcher's one serial queue, and a cancellation ends the wait at once")
+def _() -> None:
+    decode_queue_contract(read(FETCHER))
+
+
+@check("a concurrent decode queue, a decode on the task's thread or a wait a cancellation cannot end is refused")
+def _() -> None:
+    fetcher = read(FETCHER)
+    rejects(fetcher_contract, changed(fetcher, 'qos: .utility)', 'qos: .utility, attributes: .concurrent)'))
+    rejects(decode_queue_contract, changed(fetcher, "        let examined = await examineOffPool(statusCode:",
+                                           "        let examined = examine(statusCode:"))
+    rejects(decode_queue_contract, changed(fetcher, "            decodeQueue.async(execute: work)\n",
+                                           "            work()\n"))
+    rejects(decode_queue_contract, changed(fetcher, "        } onCancel: {\n            ticket.cancel()\n",
+                                           "        } onCancel: {\n"))
+    rejects(decode_queue_contract, changed(fetcher, "        guard ticket?.isCancelled != true,\n              let destination",
+                                           "        guard let destination"))
 
 
 @check("a fetcher that imports a user interface or shelf framework is refused")
@@ -1878,7 +1939,8 @@ def wide_files_contract(writer: str) -> None:
         if squeeze(argument) != "at: temporary" or main_actor_function(code, enclosing(code, index)):
             raise ValueError("a task removes something other than its own temporary file")
     for name, _, _ in functions(code):
-        if name in ("wideStep", "warmWideArtwork", "fetchWithinBudget") and not main_actor_function(code, name):
+        if name in ("wideStep", "claimWhenFree", "fetchAndCommit", "warmWideArtwork", "fetchWithinBudget") and \
+                not main_actor_function(code, name):
             body = block(code, f"func {name}(")
             for reached in ("clearWideArtworkCache", "pruneWideArtwork", "cancelWide", "wideArtworkURL"):
                 if mentions(body, reached):
@@ -3587,6 +3649,70 @@ def _() -> None:
                                               "            Task { @MainActor in\n" + compare))
 
 
+# One address is fetched by one task at a time
+
+IN_FLIGHT = "@MainActor private static var wideFetchesInFlight: Set<String> = []"
+CLAIM_BUSY = "if wideFetchesInFlight.contains(address) { return .busy }"
+CLAIM_HOLD = "wideFetchesInFlight.insert(address) return .fetch(temporary)"
+STEP_TAIL = ("let step = await fetchAndCommit(address, into: temporary, slots: slots, profileID: profileID, "
+             "generation: generation, seconds: remaining, pixelWidth: pixelWidth) "
+             "await MainActor.run { () -> Void in releaseWideFetch(address) } return step")
+WIDE_STEP = "private static func wideStep("
+CLAIM_WHEN_FREE = "private static func claimWhenFree("
+FREE_GUARD = ("case .busy = claim", "slots != nil", "!Task.isCancelled", "waited + wideBusyPoll < seconds")
+
+
+def wide_in_flight_contract(writer: str) -> None:
+    """Two tasks of this process never fetch the same address into its one temporary file at the same time.
+
+    The claim, on the main actor, answers `busy` for an address another task holds, after the ownership check and
+    after a stored file, which is still answered as stored. A claim that hands out the temporary file records the
+    address, and the task that claimed it releases it on the main actor once the file is committed or removed, on
+    every way the fetch can end. A pass that finds its address busy asks again while its time lasts, so it picks up
+    the file the other task stores; the playback prefetch does not wait.
+    """
+    code = scan(writer, keep_literals=False)
+    if IN_FLIGHT not in squeeze(code):
+        raise ValueError("the writer keeps no set of the addresses being fetched")
+    claim = squeeze(block(code, CLAIM_WIDE))
+    if not claim.find("isStoredWideFile(") < claim.find(CLAIM_BUSY) < claim.find(CLAIM_HOLD):
+        raise ValueError("the claim does not answer busy after a stored file, or hands out a file without holding it")
+    held = [enclosing(code, index) for index, _ in calls(code, "wideFetchesInFlight.insert")]
+    freed = [enclosing(code, index) for index, _ in calls(code, "wideFetchesInFlight.remove")]
+    if held != ["claimWideFetch"] or freed != ["releaseWideFetch"] or not main_actor_function(code, "releaseWideFetch"):
+        raise ValueError("an address is held or freed somewhere other than the claim and the release")
+    released = calls(code, "releaseWideFetch")
+    if len(released) != 1 or enclosing(code, released[0][0]) != "wideStep" or \
+            not inside(main_actor_runs(code), released[0][0]):
+        raise ValueError("a claimed address is released outside the step that claimed it")
+    step = squeeze(block(code, WIDE_STEP))
+    if not step.endswith(STEP_TAIL):
+        raise ValueError("a claimed address is not released after every end of its fetch")
+    fetched = [enclosing(code, index) for index, _ in calls(code, "fetchWithinBudget")]
+    if fetched != ["fetchAndCommit"] or [enclosing(code, i) for i, _ in calls(code, "fetchAndCommit")] != ["wideStep"]:
+        raise ValueError("an address is fetched without its claim and release")
+    condition, _ = guard_condition(block(code, CLAIM_WHEN_FREE), 0)
+    for needed in FREE_GUARD:
+        if needed not in squeeze(condition):
+            raise ValueError(f"a busy address is waited for without {needed}")
+
+
+@check("one address is fetched by one task at a time, and a pass waits for the other task's file")
+def _() -> None:
+    wide_in_flight_contract(read(WRITER))
+
+
+@check("a claim that does not hold its address, a release that can be skipped, or a prefetch that waits is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(wide_in_flight_contract, changed(writer, "        if wideFetchesInFlight.contains(address) { return .busy }\n", ""))
+    rejects(wide_in_flight_contract, changed(writer, "        wideFetchesInFlight.insert(address)\n", ""))
+    rejects(wide_in_flight_contract, changed(writer, "        await MainActor.run { () -> Void in releaseWideFetch(address) }\n",
+                                             ""))
+    rejects(wide_in_flight_contract, changed(writer, "            guard case .busy = claim, slots != nil,",
+                                             "            guard case .busy = claim,"))
+
+
 # On a group other apps can read, a publication that runs no pass prunes the wide folder itself
 
 SIGNER_PRUNE = "private static func pruneSignerWideFolder("
@@ -3657,6 +3783,8 @@ WIDTH_READ = "UIScreen.main.nativeBounds"
 WIDTH_RULE = "TopShelfWideArtFetcher.storedPixelWidth(forDisplayWidth:"
 FETCH_WIDTH = "maxPixelWidth: pixelWidth"
 EXAMINE_WIDTH = "maxPixelWidth: maxPixelWidth"
+FETCH_EXAMINE_WIDTH = "body: body,\n                                            maxPixelWidth: maxPixelWidth)"
+QUEUE_EXAMINE_WIDTH = "maxPixelWidth: maxPixelWidth, ticket: ticket"
 
 
 def wide_width_contract(writer: str, fetcher: str) -> None:
@@ -3680,10 +3808,11 @@ def wide_width_contract(writer: str, fetcher: str) -> None:
     for anchor in (START_WIDE, PREFETCH):
         if "wideStoredPixelWidth" not in block(code, anchor):
             raise ValueError(f"{anchor.split()[-1]} does not read the display's width")
-    fetch = block(scan(fetcher, keep_literals=False), FETCH)
-    examined = calls(fetch, "examine")
-    if len(examined) != 1 or EXAMINE_WIDTH not in squeeze(examined[0][1]):
-        raise ValueError("the fetcher does not encode at the width it is handed")
+    fetcher_code = scan(fetcher, keep_literals=False)
+    for anchor, name in ((FETCH, "examineOffPool"), (OFF_POOL, "examine")):
+        examined = calls(block(fetcher_code, anchor), name)
+        if len(examined) != 1 or EXAMINE_WIDTH not in squeeze(examined[0][1]):
+            raise ValueError("the fetcher does not encode at the width it is handed")
 
 
 @check("a wide image is encoded at the width the display's own size gives, read on the main actor")
@@ -3697,7 +3826,11 @@ def _() -> None:
     rejects(wide_width_contract, changed(writer, FETCH_WIDTH, "maxPixelWidth: TopShelfWideArtFetcher.maxPixelWidth"),
             fetcher)
     rejects(wide_width_contract, changed(writer, "@MainActor " + WIDE_WIDTH, WIDE_WIDTH), fetcher)
-    rejects(wide_width_contract, writer, changed(fetcher, EXAMINE_WIDTH, "maxPixelWidth: Self.maxPixelWidth"))
+    rejects(wide_width_contract, writer, changed(fetcher, FETCH_EXAMINE_WIDTH,
+                                                 "body: body,\n                                            "
+                                                 "maxPixelWidth: Self.maxPixelWidth)"))
+    rejects(wide_width_contract, writer, changed(fetcher, QUEUE_EXAMINE_WIDTH,
+                                                 "maxPixelWidth: Self.maxPixelWidth, ticket: ticket"))
 
 
 # The workflow runs this contract

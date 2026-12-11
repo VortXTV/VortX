@@ -11,9 +11,10 @@ import ImageIO
 /// holds one fresh JPEG encode, no wider than `maxPixelWidth`, with no orientation left to apply, that fits the
 /// stored-image cap `commitWideArtwork` checks. The system therefore never decodes a downloaded byte itself.
 ///
-/// It holds no state but one cookie-free session, has no main-actor state and imports no user interface
-/// framework. It writes only the temporary file it is given and never renames, commits or removes anything:
-/// the wide folder, the ownership checks and the commit all belong to the writer.
+/// It holds no state but one cookie-free session and one serial decode queue, has no main-actor state and imports
+/// no user interface framework. Every decode and encode runs on that queue, one image at a time, never on the
+/// task's own thread. It writes only the temporary file it is given and never renames, commits or removes
+/// anything: the wide folder, the ownership checks and the commit all belong to the writer.
 enum TopShelfWideArtFetcher {
 
     /// The most bytes read from one response: the plan's cap, so the fetcher and the rule cannot disagree.
@@ -51,6 +52,62 @@ enum TopShelfWideArtFetcher {
 
     /// How many body bytes are read between two looks at cancellation.
     private static let cancellationStride = 64 * 1024
+
+    /// How one whole response ends, and the JPEG to store when it is accepted.
+    typealias Examined = (end: TopShelfPlan.WideFetchEnd, jpeg: Data?)
+
+    /// The one queue every decode and encode runs on. It is serial, so the pass and the playback prefetch never
+    /// hold two decoded images at once, and it is not the cooperative pool, whose few threads an image decode
+    /// would hold for as long as it runs.
+    private static let decodeQueue = DispatchQueue(label: "vortx.topShelf.wideDecode", qos: .utility)
+
+    /// One decode handed to `decodeQueue`, delivered once: by its decision, or at once by the task's cancellation,
+    /// whichever comes first. A cancelled ticket also tells the decode to stop at its next look. Its state is
+    /// guarded by its own lock, so the queue and the cancelling task may use it at the same time.
+    final class DecodeTicket: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var delivery: (@Sendable (Examined) -> Void)?
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        /// Gives the ticket the one place its result goes. False when it was cancelled first: the cancellation
+        /// is delivered there at once and nothing is to be decoded.
+        func start(_ deliver: @escaping @Sendable (Examined) -> Void) -> Bool {
+            lock.lock()
+            guard !cancelled else {
+                lock.unlock()
+                deliver((end: .cancelled, jpeg: nil))
+                return false
+            }
+            delivery = deliver
+            lock.unlock()
+            return true
+        }
+
+        /// The task was cancelled: the waiting task gets `cancelled` now, and the decode stops at its next look.
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let pending = delivery
+            delivery = nil
+            lock.unlock()
+            pending?((end: .cancelled, jpeg: nil))
+        }
+
+        /// The decode decided. Delivered only when nothing was delivered before.
+        func finish(_ result: Examined) {
+            lock.lock()
+            let pending = delivery
+            delivery = nil
+            lock.unlock()
+            pending?(result)
+        }
+    }
 
     /// Admits a redirect only when the next hop is https with a host and `TraktArtworkPolicy.RedirectBudget`
     /// still admits a hop for the task. A refused hop is not counted against the budget. A refused redirect
@@ -130,8 +187,9 @@ enum TopShelfWideArtFetcher {
 
     /// One ImageIO thumbnail of `data` with the orientation applied, encoded as JPEG, no wider than
     /// `maxPixelWidth` and never enlarged. Nil when `data` is not an image this fetcher decodes, has more pixels
-    /// than `maxSourcePixels`, or cannot be encoded.
-    static func encodeJPEG(_ data: Data, maxPixelWidth: Int) -> Data? {
+    /// than `maxSourcePixels`, or cannot be encoded, and when `ticket` was cancelled by the time the thumbnail
+    /// was made.
+    static func encodeJPEG(_ data: Data, maxPixelWidth: Int, ticket: DecodeTicket? = nil) -> Data? {
         guard maxPixelWidth > 0, let image = inspected(data),
               image.width <= maxSourcePixels / image.height else { return nil }
         // The bound applies to the longer side. Capping it at that side keeps a smaller image at its size,
@@ -145,7 +203,8 @@ enum TopShelfWideArtFetcher {
         guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(image.source, 0, options),
               thumbnail.width <= maxPixelWidth else { return nil }
         let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(output as CFMutableData, jpegType as CFString, 1,
+        guard ticket?.isCancelled != true,
+              let destination = CGImageDestinationCreateWithData(output as CFMutableData, jpegType as CFString, 1,
                                                                  nil) else { return nil }
         let properties = [kCGImageDestinationLossyCompressionQuality: jpegQuality] as [CFString: Any] as CFDictionary
         CGImageDestinationAddImage(destination, thumbnail, properties)
@@ -174,9 +233,12 @@ enum TopShelfWideArtFetcher {
     /// The plan's rule decides from the status, the type, the byte count and the pixel size read from the
     /// header. A body that is not an image this fetcher decodes is refused for its type, an image with more
     /// pixels than `maxSourcePixels` for its shape, and a JPEG over `TopShelfSnapshot.maxWideArtworkBytes`
-    /// for its size. The body is decoded only once all of that has passed.
-    static func examine(statusCode: Int, mimeType: String?, body: Data,
-                        maxPixelWidth: Int) -> (end: TopShelfPlan.WideFetchEnd, jpeg: Data?) {
+    /// for its size. The body is decoded only once all of that has passed. With a cancelled `ticket` it ends
+    /// `cancelled`: before anything is read when it was cancelled first, or with no JPEG when it was cancelled
+    /// while the image was decoded.
+    static func examine(statusCode: Int, mimeType: String?, body: Data, maxPixelWidth: Int,
+                        ticket: DecodeTicket? = nil) -> Examined {
+        guard ticket?.isCancelled != true else { return (.cancelled, nil) }
         let size = pixelSize(of: body)
         let end = TopShelfPlan.wideFetchEnd(statusCode: statusCode, mimeType: mimeType, byteCount: body.count,
                                             pixelWidth: size?.width ?? 0, pixelHeight: size?.height ?? 0)
@@ -184,11 +246,33 @@ enum TopShelfWideArtFetcher {
         guard end == .accepted || end == .refusedShape else { return (end, nil) }
         guard let size else { return (.refusedType, nil) }
         guard end == .accepted, size.width <= maxSourcePixels / size.height else { return (.refusedShape, nil) }
-        guard let jpeg = encodeJPEG(body, maxPixelWidth: min(maxPixelWidth, Self.maxPixelWidth)) else {
-            return (.refusedType, nil)
+        guard let jpeg = encodeJPEG(body, maxPixelWidth: min(maxPixelWidth, Self.maxPixelWidth), ticket: ticket) else {
+            return ticket?.isCancelled == true ? (.cancelled, nil) : (.refusedType, nil)
         }
         guard jpeg.count <= TopShelfSnapshot.maxWideArtworkBytes else { return (.refusedSize, nil) }
         return (.accepted, jpeg)
+    }
+
+    /// `examine` on `decodeQueue`, waited for without holding a thread of the cooperative pool. The task's
+    /// cancellation ends the wait at once with `cancelled`, so a pass's time limit bounds the decode as it bounds
+    /// the download; the decode then stops at its next look and its result is dropped.
+    static func examineOffPool(statusCode: Int, mimeType: String?, body: Data, maxPixelWidth: Int) async -> Examined {
+        let ticket = DecodeTicket()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Examined, Never>) -> Void in
+                let delivery: @Sendable (Examined) -> Void = { (result: Examined) -> Void in
+                    continuation.resume(returning: result)
+                }
+                guard ticket.start(delivery) else { return }
+                let work: @Sendable () -> Void = { () -> Void in
+                    ticket.finish(examine(statusCode: statusCode, mimeType: mimeType, body: body,
+                                          maxPixelWidth: maxPixelWidth, ticket: ticket))
+                }
+                decodeQueue.async(execute: work)
+            }
+        } onCancel: {
+            ticket.cancel()
+        }
     }
 
     // MARK: Fetching
@@ -232,8 +316,8 @@ enum TopShelfWideArtFetcher {
             return failedRequestEnd(error)
         }
         if Task.isCancelled { return .cancelled }
-        let examined = examine(statusCode: http.statusCode, mimeType: http.mimeType, body: body,
-                               maxPixelWidth: maxPixelWidth)
+        let examined = await examineOffPool(statusCode: http.statusCode, mimeType: http.mimeType, body: body,
+                                            maxPixelWidth: maxPixelWidth)
         guard examined.end == .accepted else { return examined.end }
         guard let jpeg = examined.jpeg else { return .refusedType }
         if Task.isCancelled { return .cancelled }
