@@ -1531,6 +1531,95 @@ git -C "$tmp/artroutetip" symbolic-ref refs/remotes/origin/HEAD refs/heads/topic
 push_refuses_local_ref artroutetip "baseline route: origin/HEAD names the branch being pushed" \
     "refs/remotes/origin/main:$ROUTE_BASELINE"
 
+# CI's pushed-ref job applies the artifact baseline as the default branch holds it, as the hook
+# does, never as the pushed ref holds it: a push made where no hook is installed cannot quiet the
+# alarm by listing its own file, and a file a reviewed commit listed on the default branch passes
+# without a rebase onto it. The job's own script is read out of the workflow and run in a clone
+# laid out the way actions/checkout lays one out with fetch-depth 0. The scratch repository here
+# has no hook installed, the way a push from a fresh clone or the web reaches CI.
+WORKFLOW_STEP_PY='
+import sys
+lines = open(sys.argv[1]).read().split("\n")
+named = [i for i, l in enumerate(lines) if l.strip() == "- name: " + sys.argv[2]]
+if len(named) != 1:
+    sys.exit("workflow: no single step named " + sys.argv[2])
+step = len(lines[named[0]]) - len(lines[named[0]].lstrip())
+i = named[0] + 1
+while i < len(lines) and lines[i].strip() != "run: |":
+    if lines[i].strip() and len(lines[i]) - len(lines[i].lstrip()) <= step:
+        sys.exit("workflow: the step has no run block")
+    i += 1
+body, indent = [], None
+for line in lines[i + 1:]:
+    if not line.strip():
+        body.append("")
+        continue
+    n = len(line) - len(line.lstrip())
+    indent = n if indent is None else indent
+    if n < indent:
+        break
+    body.append(line[indent:])
+if not "".join(body).strip():
+    sys.exit("workflow: the run block is empty")
+print("\n".join(body))
+'
+ci_step="$(python3 -I -c "$WORKFLOW_STEP_PY" "$REPO/.github/workflows/engine-leak-guard.yml" \
+    "Scan the ref that was just pushed")" || bad "ci: cannot read the pushed-ref step out of the workflow"
+
+ci_run() { # <commit> <label> <expected exit>: runs the pushed-ref step on that commit as a new ref
+    local out rc
+    git -C "$tmp/artci-run" fetch --quiet origin
+    git -C "$tmp/artci-run" checkout --quiet --detach "$1"
+    out="$(cd "$tmp/artci-run" && env BEFORE="$ZERO" AFTER="$1" PUSHED_REF=refs/heads/ci \
+        DEFAULT_BRANCH=main bash -c "$ci_step" 2>&1)"
+    rc=$?
+    if [ "$3" -eq 1 ] && [ "$rc" -eq 1 ] && probe_has "$out" screens/shot.png archive \
+       && printf '%s' "$out" | grep -q '::error::'; then
+        ok "ci: $2 (pushed-ref step exit 1, names screens/shot.png)"
+    elif [ "$3" -eq 0 ] && [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '^clean: '; then
+        ok "ci: $2 (pushed-ref step exit 0, clean)"
+    else
+        bad "ci: $2: pushed-ref step exit $rc, expected $3"
+        printf '%s\n' "$out" | sed 's/^/      /' >&2
+    fi
+}
+
+git init --quiet --bare "$tmp/artci.git"
+git init --quiet -b main "$tmp/artci"
+git -C "$tmp/artci" config user.name "engine leak guard verify"
+git -C "$tmp/artci" config user.email "guard-verify@vortx.invalid"
+git -C "$tmp/artci" remote add origin "file://$tmp/artci.git"
+mkdir -p "$tmp/artci/scripts" "$tmp/artci/.github" "$tmp/artci/screens"
+cp "$SRC_SCANNER" "$tmp/artci/scripts/scan-proprietary-engine.sh"
+chmod +x "$tmp/artci/scripts/scan-proprietary-engine.sh"
+printf '# reviewed artifact baseline\n' > "$tmp/artci/$ROUTE_BASELINE"
+printf '# engine snapshots already public\n' > "$tmp/artci/.github/engine-leak-baseline.txt"
+git -C "$tmp/artci" add -A
+git -C "$tmp/artci" commit --quiet -m "the scanner and a baseline that lists nothing"
+git -C "$tmp/artci" push --quiet origin main >/dev/null 2>&1
+git -C "$tmp/artci" checkout --quiet -b self-listed
+git -C "$tmp/artroute" show shots:screens/shot.png > "$tmp/artci/screens/shot.png"
+printf '%s\n' "$route_entry" >> "$tmp/artci/$ROUTE_BASELINE"
+git -C "$tmp/artci" add -A
+git -C "$tmp/artci" commit --quiet -m "a screenshot that lists itself"
+git -C "$tmp/artci" checkout --quiet -b not-rebased main
+mkdir -p "$tmp/artci/screens"
+git -C "$tmp/artroute" show shots:screens/shot.png > "$tmp/artci/screens/shot.png"
+git -C "$tmp/artci" add -A
+git -C "$tmp/artci" commit --quiet -m "a screenshot, before the reviewed entry landed"
+git -C "$tmp/artci" push --quiet origin self-listed not-rebased >/dev/null 2>&1
+git clone --quiet "file://$tmp/artci.git" "$tmp/artci-run" >/dev/null 2>&1
+ci_run "$(git -C "$tmp/artci" rev-parse self-listed)" \
+    "a pushed ref that lists its own file in its baseline is still reported" 1
+ci_run "$(git -C "$tmp/artci" rev-parse not-rebased)" \
+    "a file not yet listed on the default branch is reported" 1
+git -C "$tmp/artci" checkout --quiet main
+printf '%s\n' "$route_entry" >> "$tmp/artci/$ROUTE_BASELINE"
+git -C "$tmp/artci" commit --quiet -am "list a reviewed screenshot in the artifact baseline"
+git -C "$tmp/artci" push --quiet origin main >/dev/null 2>&1
+ci_run "$(git -C "$tmp/artci" rev-parse not-rebased)" \
+    "once a reviewed entry is on the default branch, a ref that was not rebased onto it is clean" 0
+
 # Content hidden from the marker sweep. A committed .gitattributes can mark engine source
 # binary, -diff or -text, and a NUL byte makes git treat a file as binary; `git grep -I` skips
 # both. The sweep must read every blob as bytes whatever its attributes say. Each case first
