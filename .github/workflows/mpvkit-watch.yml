@@ -1,9 +1,11 @@
-name: MPVKit-DVFEL source pin report
+name: MPVKit-DVFEL and media-stack source pin report
 
 # VortX no longer consumes an MPVKit release version.  It builds the local
 # Vendor/MPVKit-DVFEL package from pinned source plus VortX patches, so an upstream release tag
-# cannot be treated as an actionable version bump.  This scheduled workflow only reports the
-# authoritative base-source SHA and deliberately creates no issue.
+# cannot be treated as an actionable version bump.  This scheduled workflow reports the
+# authoritative base-source SHA, then compares the FFmpeg, libplacebo and mpv pins of the Apple
+# and Android recipes with the newest upstream tags (scripts/report-media-stack-drift.sh).  It is
+# report-only: read-only token, no secrets, and it deliberately creates no issue.
 
 on:
   schedule:
@@ -16,8 +18,11 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Report the local MPVKit-DVFEL source pin
         run: |
           set -euo pipefail
@@ -42,4 +47,6 @@ jobs:
           fi
           echo "MPVKit-DVFEL is local at $MPVKIT_PATH."
           echo "Authoritative MPVKit base-source pin: $PINNED (scripts/build-mpvkit-dvfel.sh)."
-          echo "No upstream release comparison or version-bump issue is valid for this patched local package."
+          echo "No MPVKit release comparison or version-bump issue is valid for this patched local package."
+      - name: Report media-stack drift against upstream tags
+        run: bash scripts/report-media-stack-drift.sh
