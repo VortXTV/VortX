@@ -7396,11 +7396,23 @@ final class VortXSyncManager: ObservableObject {
                 self.pendingSyncAwaitsProgressWindow = !self.nativePushQueue.hasUrgentPush
                 do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
                 guard self.isCurrent(capture), self.pendingSyncID == workerID else { return }
+                // A manual Sync now may have uploaded and acknowledged everything while this slept.
+                guard self.nativePushQueue.hasPendingPush else {
+                    self.nativeDurablePushPending = false
+                    return
+                }
                 if self.nativePushQueue.waitsForPlayback(at: Date(), foreground: self.realtimeActive) { return }
                 // Newer progress moves a quiet window later; wait out the remainder first.
                 if failureBackoff == nil, let remaining = self.nativePushQueue.nextUploadDelay(now: Date(), failureBackoff: nil),
                    remaining > 0.05, !self.nativePushQueue.hasUrgentPush { continue }
                 self.pendingSyncAwaitsProgressWindow = false
+                // This account's upload or receive is already running (a manual Sync now, a receive).
+                // Colliding with its slot would only queue again and add an upload; wait for it, then
+                // re-check what is still pending.
+                if let operationID = self.activeSyncOperation(for: capture) {
+                    await self.awaitSyncCompletion(operationID)
+                    continue
+                }
                 let generation = self.nativePushQueue.generation
                 let accepted = await self.syncUp()
                 guard self.isCurrent(capture), self.pendingSyncID == workerID else { return }
