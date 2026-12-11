@@ -3823,6 +3823,8 @@ struct TVPlayerView: View {
             if languageCounts.isEmpty {
                 rows.append(OptionRow(label: String(localized: "No subtitles available"), isHeader: true))
             }
+            // tvOS has no file picker, so own subtitle files are added on another device (design S6).
+            rows.append(OptionRow(label: SubtitleTimingContract.I_OWN_FILES_TV.text, isHeader: true, isStatus: true))
             return rows
         case .subtitleLanguage:
             guard let code = subtitleLanguageCode else { return [] }

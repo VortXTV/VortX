@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 // What the player surfaces show of subtitle timing (design 5.10, task A5): the timing notice, and the remote
 // switch the community timing rides on. The status lines and rows come from SubtitleTimingCoordinator.page().
@@ -295,3 +296,36 @@ private struct SubtitleToolChip: View {
             .overlay { Capsule().strokeBorder(Theme.Palette.textPrimary, lineWidth: held ? 3 : 0) }
     }
 }
+
+// MARK: - Own subtitle file (design S6, task A9)
+
+#if os(iOS) || os(macOS)
+/// A viewer's own subtitle file: the system file picker the subtitle list's last row opens and, on Mac, a file
+/// dropped onto the player window. Cancelling the picker changes nothing; a picker that cannot hand over its
+/// file passes nil. Reading the file, and every check on it, belongs to `ViewerSubtitleFile`.
+struct ViewerSubtitleFileTargets: ViewModifier {
+    @Binding var isPicking: Bool
+    let onFile: @MainActor (URL?) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                Color.clear.frame(width: 0, height: 0)
+                    .fileImporter(isPresented: $isPicking, allowedContentTypes: [.data],
+                                  allowsMultipleSelection: false) { result in
+                        switch result {
+                        case .success(let urls): if let url = urls.first { onFile(url) }
+                        case .failure: onFile(nil)
+                        }
+                    }
+            }
+            #if os(macOS)
+            .dropDestination(for: URL.self) { urls, _ in
+                guard let url = urls.first, url.isFileURL else { return false }
+                onFile(url)
+                return true
+            }
+            #endif
+    }
+}
+#endif

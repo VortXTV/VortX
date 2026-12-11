@@ -1939,6 +1939,11 @@ struct PlayerScreen: View {
     @State private var subtitleAlignmentPresentation: SubtitleAlignmentPresentationRequest?
     @State private var addonSubtitlePreparationTask: Task<Void, Never>?
     @State private var subtitlePresentationEpoch = UUID()
+    // A viewer's own subtitle file (design S6): the picker is open; the read in flight; the pick still owed its
+    // N_FILE_ADDED notice once it is on screen.
+    @State private var viewerSubtitleImporterShown = false
+    @State private var viewerSubtitleFileRead: UUID?
+    @State private var viewerSubtitleFileAnnounce: UUID?
     // One-shot latch for the ADD-ON subtitle auto-select fallback (fires when the container has no track in
     // the preferred language chain but an add-on does). Reset with appliedAutoTracks so a source hop /
     // episode switch re-evaluates cleanly; latched after one attempt so a failure never loops.
@@ -2504,6 +2509,9 @@ struct PlayerScreen: View {
             .animation(.easeInOut(duration: 0.2), value: subtitleTiming.notice)
             .animation(.easeInOut(duration: 0.2), value: subtitleTiming.earTool)
         }
+        // A viewer's own subtitle file (design S6): the picker the subtitle list's last row opens, and on Mac a
+        // file dropped onto the player window.
+        .modifier(viewerSubtitleFileTargets)
         // The hand tools follow the viewer's pauses; leaving the Timing page closes the line picker unchanged.
         .onValueChange(of: isPaused) { paused in
             if paused { subtitleTiming.playbackPaused(atMs: subtitleTimingPositionMs, byTool: false) }
@@ -11821,6 +11829,109 @@ struct PlayerScreen: View {
     /// wording (per the framing rule) - pooled subs are just "subtitles" with a community provenance hint.
     private func pooledLabel(_ sub: SubtitlePoolClient.PooledSubtitle) -> String { langName(sub.lang) }
 
+    /// The own-file picker and Mac drop target, with its typed action.
+    private var viewerSubtitleFileTargets: ViewerSubtitleFileTargets {
+        let open: @MainActor (URL?) -> Void = { url in openViewerSubtitleFile(url) }
+        return ViewerSubtitleFileTargets(isPicking: $viewerSubtitleImporterShown, onFile: open)
+    }
+
+    /// A viewer's own subtitle file (design S6): read once off the main thread and converted to plain SRT, then
+    /// mounted like any external file. A refusal says why; a result for an older title or pick is dropped.
+    private func openViewerSubtitleFile(_ url: URL?) {
+        bindSubtitleTiming()
+        guard let url else {
+            subtitleTiming.viewerFileNotice(SubtitleTimingContract.N_FILE_UNREADABLE)
+            return
+        }
+        guard let player = coordinator.player, let load = player.activeLoadToken,
+              let loadLifetime = player.captureSubtitleContributionLoad(for: load) else { return }
+        let video = curMeta?.videoId
+        let epoch = subtitlePresentationEpoch
+        let read = UUID()
+        viewerSubtitleFileRead = read
+        // The bytes live only as long as this title's load: once it ends the source refuses every use.
+        let permits: @Sendable () -> Bool = { loadLifetime.isCurrent }
+        Task { @MainActor in
+            let result = await ViewerSubtitleFile.open(url, permitsUse: permits)
+            guard viewerSubtitleFileRead == read, player === coordinator.player, player.activeLoadToken == load,
+                  loadLifetime.isCurrent, curMeta?.videoId == video, subtitlePresentationEpoch == epoch else { return }
+            viewerSubtitleFileRead = nil
+            switch result {
+            case .success(let file):
+                mountViewerSubtitleFile(file, player: player, load: load, loadLifetime: loadLifetime)
+            case .failure(let failure):
+                subtitleTiming.viewerFileNotice(failure.notice)
+            }
+        }
+    }
+
+    /// Mounts an own file as the primary subtitle, kind `.file`. No consent, pool or community gate applies
+    /// because nothing of it leaves the device, and the timing machine never posts its hand value.
+    private func mountViewerSubtitleFile(_ file: ViewerSubtitleFile.Loaded, player: any PlayerEngine,
+                                         load: PlayerLoadToken, loadLifetime: SubtitlePoolClient.ContributionLoad) {
+        invalidateSubtitleAlignmentPresentation()
+        let target = playbackMutationTarget
+        let owner = PlayerSubtitleAlignmentOwner.capture(core: core, target: target)
+        guard subtitleLoadingURL == nil, let revision = player.subtitleAlignmentRevision,
+              target.stillOwnsCurrentContext(core: core),
+              !(player is MPVMetalViewController) || owner != nil else { return }
+        userPickedSubtitle = true
+        let marker = file.source.identityURL.absoluteString
+        let video = curMeta?.videoId
+        let presentation = SubtitleAlignmentPresentationRequest(player: player, url: marker,
+            selectsRequestedFile: true)
+        subtitlePresentationEpoch = presentation.id
+        subtitleAlignmentPresentation = presentation
+        subtitlePoolRequests.invalidate()
+        subtitleLoadingURL = marker
+        viewerSubtitleFileAnnounce = presentation.id
+        // The first run belongs to this pick; a later run (back to automatic) needs only this pick to still own
+        // the player, the load and the subtitle presentation.
+        let mount: SubtitleTimingMountAction = { attempt, done in
+            guard player === coordinator.player,
+                  permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id) else {
+                done(false)
+                return
+            }
+            let request = mountTimedLocalSubtitle(file.source, subtitleKey: file.subtitleKey, title: file.title,
+                lang: "", owner: owner, load: load, revision: revision, player: player,
+                attempt: attempt) { result in
+                let firstRun = subtitleAlignmentPresentation?.id == presentation.id
+                if firstRun {
+                    subtitleAlignmentPresentation = nil
+                    if subtitleLoadingURL == marker { subtitleLoadingURL = nil }
+                }
+                guard player === coordinator.player, loadLifetime.isCurrent,
+                      permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id),
+                      target.stillOwnsCurrentContext(core: core) else {
+                    done(false)
+                    refreshAddonSubtitleRows()
+                    return
+                }
+                done(result.succeeded)
+                if firstRun, case .failed = result {
+                    subtitleTiming.viewerFileNotice(SubtitleTimingContract.N_FILE_UNREADABLE)
+                }
+                refreshAddonSubtitleRows()
+            }
+            if subtitleAlignmentPresentation?.id == presentation.id {
+                subtitleAlignmentPresentation?.requestGeneration = request
+            }
+        }
+        let mounted: @MainActor () -> Void = {
+            releaseSubtitleLoading(marker)
+            guard viewerSubtitleFileAnnounce == presentation.id else { return }
+            viewerSubtitleFileAnnounce = nil
+            subtitleTiming.viewerFileNotice(SubtitleTimingContract.N_FILE_ADDED)
+        }
+        let permits: @MainActor () -> Bool = {
+            permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
+        }
+        let prepare = subtitleTimingPreparedMount(player: player, title: file.title, lang: "", permits: permits)
+        subtitleTiming.didMount(subtitleKey: file.subtitleKey, kind: .file, url: marker, mount: mount,
+                                onMounted: mounted, prepare: prepare, cues: file.source.subtitleTimingCues)
+    }
+
     /// P3 capture: debounce a hand timing the timing machine allows to be shared (a plain value on the original
     /// file, H2), then submit it to the pool. Gated + fail-soft inside the client.
     private func captureSubOffset(_ seconds: Double) {
@@ -12168,6 +12279,9 @@ struct PlayerScreen: View {
                 }()
                 rs.append(Row(label: secondLabel, detail: "›") { openPanel(.secondarySubtitles) })
             }
+            // A viewer's own file, always last (design S6). Once mounted it is the player's own track, which
+            // the preferred-language filter above never hides.
+            rs.append(Row(label: SubtitleTimingContract.R_ADD_FILE.text) { viewerSubtitleImporterShown = true })
             return rs
         case .subtitleLanguage(let code, _):
             // One language's complete sub list: embedded tracks first, then add-on, then community.

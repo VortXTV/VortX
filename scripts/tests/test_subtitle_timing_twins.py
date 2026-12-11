@@ -9,6 +9,9 @@ coordinator the same way. Source checks only; no compiler, simulator or network.
 - Both host the two hand tools (design S3): the line picker inside the Timing page of the options panel or
   sheet, as a lazy list; the ear bar over the picture, outside every panel and sheet, with no dimming layer,
   and on Apple TV as one control the remote's press handler drives (nothing in it takes focus).
+- A viewer's own file (design S6): iPhone, iPad and Mac add it from the last row of the subtitle list (and on
+  Mac by a drop) and mount it as kind `.file` with no community gate; Apple TV has no file picker and shows the
+  information row instead.
 """
 from pathlib import Path
 import re
@@ -29,6 +32,13 @@ REQUIRED_CALLS = {
 HANDLER = "private func subtitleTimingPort("
 # The remote moves the line picker's focus; touch and pointer pick a line directly.
 TV_REMOTE_ONLY = {"moveLineFocus"}
+# Own-file notices (design S6): tvOS has no file picker, so only iPhone, iPad and Mac show them.
+IOS_ONLY = {"viewerFileNotice"}
+IOS_LIST = ('            var rs: [Row] = [Row(label: String(localized: "Subtitle Settings")',
+            "        case .subtitleLanguage(let code, _):")
+TV_LIST = ('            var rows = [OptionRow(label: String(localized: "Subtitle Settings")',
+           "        case .subtitleLanguage:\n")
+OWN_FILE_TARGETS = "struct ViewerSubtitleFileTargets: ViewModifier {"
 LINE_PICKER = "struct SubtitleLinePickerView: View {"
 EAR_BAR = "struct SubtitleEarTimingBar: View {"
 TV_PANEL = "private var optionsPanel: some View {"
@@ -67,6 +77,16 @@ def without(text, section):
     return text.replace(section, "", 1)
 
 
+def between(text, markers):
+    start = text.find(markers[0])
+    if start < 0 or text.find(markers[0], start + 1) >= 0:
+        raise AssertionError(f"missing or repeated marker: {markers[0]}")
+    end = text.find(markers[1], start)
+    if end < 0:
+        raise AssertionError(f"missing marker: {markers[1]}")
+    return text[start:end]
+
+
 class SubtitleTimingTwinsTest(unittest.TestCase):
     def assertTrue_in(self, needle, text, message=None):
         self.assertTrue(needle in text, message or f"missing: {needle}")
@@ -94,8 +114,10 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         ios, tv = coordinator_calls(self.ios), coordinator_calls(self.tv)
         self.assertTrue(REQUIRED_CALLS <= ios, f"PlayerScreen.swift lacks {sorted(REQUIRED_CALLS - ios)}")
         self.assertTrue(REQUIRED_CALLS <= tv, f"TVPlayerView.swift lacks {sorted(REQUIRED_CALLS - tv)}")
-        self.assertEqual(ios, tv - TV_REMOTE_ONLY, "the two surfaces call the coordinator differently")
+        self.assertEqual(ios - IOS_ONLY, tv - TV_REMOTE_ONLY, "the two surfaces call the coordinator differently")
         self.assertTrue(TV_REMOTE_ONLY <= tv, f"TVPlayerView.swift lacks {sorted(TV_REMOTE_ONLY - tv)}")
+        self.assertTrue(IOS_ONLY <= ios, f"PlayerScreen.swift lacks {sorted(IOS_ONLY - ios)}")
+        self.assertFalse(IOS_ONLY & tv, "Apple TV shows no own-file notice")
         for text in (self.ios, self.tv):
             self.assertTrue_in("@StateObject private var subtitleTiming = SubtitleTimingCoordinator(", text)
 
@@ -221,6 +243,45 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         handler = declaration(self.tv, "private func handlePress(_ type: UIPress.PressType) {")
         self.assertTrue_in("subtitleTiming.earTool", handler, "the remote's presses reach the ear bar")
         self.assertTrue_in("subtitleTiming.linePicker", self.tv)
+
+    def test_own_files_are_added_on_ios_and_mac(self):
+        rows = between(self.ios, IOS_LIST)
+        add = rows.find("Row(label: SubtitleTimingContract.R_ADD_FILE.text)")
+        self.assertGreaterEqual(add, 0, "the subtitle list offers R_ADD_FILE")
+        self.assertGreater(add, rows.find('String(localized: "Second subtitle")'), "the row is the list's last")
+        self.assertEqual(rows.count("rs.append(", add), 0, "nothing is appended after the row")
+        self.assertTrue_in(".modifier(viewerSubtitleFileTargets)", declaration(self.ios, IOS_BODY),
+                           "the picker and the Mac drop sit on the player body")
+        self.assertTrue_in("ViewerSubtitleFileTargets(", declaration(self.ios, "private var viewerSubtitleFileTargets:"))
+        opener = declaration(self.ios, "    private func openViewerSubtitleFile(")
+        self.assertTrue_in("ViewerSubtitleFile.open(", opener, "the file is read off the main thread")
+        self.assertTrue_in("subtitleTiming.viewerFileNotice(failure.notice)", opener, "a refusal says why")
+        self.assertTrue_in("loadLifetime.isCurrent", opener, "the file lasts only as long as its title")
+        mount = declaration(self.ios, "    private func mountViewerSubtitleFile(")
+        self.assertTrue_in("subtitleTiming.didMount(subtitleKey: file.subtitleKey, kind: .file", mount)
+        self.assertTrue_in("mountTimedLocalSubtitle(file.source", mount, "the player is handed the plain SRT source")
+        self.assertTrue_in("subtitleTiming.viewerFileNotice(SubtitleTimingContract.N_FILE_ADDED)", mount)
+        for gate in ["MoatConsent", "SubtitlePoolClient.upload", "SubtitlePoolClient.download", "contributionPermit",
+                     "PublicationFence", "captureSubOffset", "postOffset", "addExternalSubtitle("]:
+            self.assertFalse_in(gate, mount, f"an own file never reaches the community: {gate}")
+        views = read(VIEWS)
+        targets = declaration(views, OWN_FILE_TARGETS)
+        self.assertGreater(views.rfind("#if os(iOS) || os(macOS)", 0, views.find(OWN_FILE_TARGETS)),
+                           views.rfind("#endif", 0, views.find(OWN_FILE_TARGETS)), "no picker on Apple TV")
+        self.assertTrue_in(".fileImporter(isPresented: $isPicking", targets)
+        mac = targets.find("#if os(macOS)")
+        self.assertGreaterEqual(mac, 0, "Mac takes a drop")
+        self.assertTrue_in(".dropDestination(for: URL.self)", targets[mac:])
+        self.assertTrue_in("url.isFileURL", targets[mac:], "a dropped web address is never fetched")
+
+    def test_apple_tv_explains_own_files(self):
+        rows = between(self.tv, TV_LIST)
+        info = "OptionRow(label: SubtitleTimingContract.I_OWN_FILES_TV.text, isHeader: true, isStatus: true)"
+        self.assertTrue_in(info, rows, "the Apple TV list shows the own-file information row")
+        self.assertGreater(rows.find(info), rows.find('String(localized: "No subtitles available")'),
+                           "the information row is the list's last")
+        for absent in ["fileImporter", "dropDestination", "R_ADD_FILE", "ViewerSubtitleFile"]:
+            self.assertFalse_in(absent, self.tv, f"Apple TV has no file picker: {absent}")
 
 
 if __name__ == "__main__":
