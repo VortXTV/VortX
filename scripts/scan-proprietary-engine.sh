@@ -95,9 +95,9 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #        (fd377a585a00), zstd (28b52ffd) or 7z (377abcaf271c) header bytes; or is a tar
 #        archive ("ustar" at offset 257); or is a PE image ("MZ" whose header offset at 0x3c
 #        points at "PE\0\0" inside the blob, so text that merely starts with MZ passes);
-#      - the blob is a Git LFS pointer (it starts with the "version https://git-lfs.github.com
-#        /spec/v1" line, or the pre-release hawser spec line): the real object lives on the
-#        LFS server, out of reach of every content scan here.
+#      - the blob is a Git LFS pointer, which starts with the line
+#        "version https://git-lfs.github.com/spec/v1" (or the pre-release hawser spec line):
+#        the real object lives on the LFS server, out of reach of every content scan here.
 #    Header bytes, PE images and LFS pointers are all reported as rule "magic".
 #
 #    Zip data that neither rule sees (an archive behind a stub under an innocent name, the way
@@ -121,8 +121,9 @@ ARTIFACT_BUNDLE_SUFFIXES=".xcframework .framework .dsym"
 ARTIFACT_ENGINE_ARCHIVES="prelocalize.zip localized-objects.zip vortx-engine-*.zip"
 
 # Paths the artifacts probe never reports: one Python regular expression, searched against
-# the full path. Empty on purpose, because nothing this repository tracks is a native binary.
-# An entry needs the same review as a baseline entry.
+# the full path. Empty on purpose: nothing this repository tracks is a native binary, and the
+# one tracked archive (the Gradle wrapper jar) is in the artifact baseline by its exact blob,
+# so a changed jar is still reported. An entry needs the same review as a baseline entry.
 ARTIFACT_ALLOWED_PATHS=""
 
 # The probe itself. Python because it has to read the first bytes of every blob in a stream of
