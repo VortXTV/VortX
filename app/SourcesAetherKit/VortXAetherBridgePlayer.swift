@@ -120,11 +120,11 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     public func play() { player.play() }
     public func pause() { player.pause() }
     public func stop() { cancelLoad() }
-    public func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?) {
+    public func seek(to seconds: Double, completion: (() -> Void)?) {
         let generation = loadGeneration
         Task { [weak self] in
             guard let self, generation == self.loadGeneration else { return }
-            await player.seek(to: seconds, exact: exact)
+            await player.seek(to: seconds)
             guard generation == loadGeneration else { return }
             completion?()
         }

@@ -77,17 +77,15 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     func play()
     func pause()
     func stop()
-    /// `exact` true lands on `seconds` even on the route that otherwise lands on a nearby keyframe (AV1
-    /// decoded in software); use it for a skip past an intro or credits and a chapter jump, not a scrub.
-    func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?)
+    func seek(to seconds: Double, completion: (() -> Void)?)
     func setRate(_ rate: Double)
     func setVideoSize(_ mode: String)
     /// Seconds; positive presents audio later than video. The engine clamps to +/-2 s.
     func setAudioDelay(_ seconds: Double)
     /// 0...1.
     var volume: Double { get set }
-    /// Whether playback may go on once the app leaves the foreground (iOS: background audio, a native video's
-    /// sound included; tvOS: Picture in Picture keepalive). Starts at the engine's own default, on.
+    /// Whether playback may go on once the app leaves the foreground (iOS: Picture in Picture and background
+    /// audio; tvOS: Picture in Picture keepalive). Starts at the engine's own default, on.
     var keepsPlayingInBackground: Bool { get set }
 
     var currentTime: Double { get }

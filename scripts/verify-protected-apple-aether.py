@@ -16,38 +16,41 @@ import tempfile
 UPSTREAM = "https://github.com/superuser404notfound/"
 # Reviewed SwiftPM pins per protected build ref: identity -> (checkout, repository, version, commit).
 # A ref's map never changes after its candidate is cut, so its evidence keeps its original meaning; a
-# new candidate gets a new entry. 7.53.0 receipts carry only the two pins checked at the time.
+# new candidate gets a new entry. The published 0.5.6 Beta 12 through 0.5.7 refs checked only these two
+# pins, and the hosted checker froze that receipt shape for them (verify-ci-direct-beta.py BETA12_AETHER_PACKAGES).
 AETHER_7_53 = {
     "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.53.0", "4a82484b256deb70a2ae80d6923707d1fe54c6e7"),
     "libdovi": ("LibDovi", UPSTREAM + "LibDovi", "2.1.0", "0d7cce1d6836a30d13a3a2326e50a153af53f014"),
 }
-# Every package the 7.81.0 graph resolves. FFmpegBuild (the nine AetherLib* frameworks), LibDovi,
-# SMBClient and LibTrueHD are upToNextMinor ranges upstream, so each one is held to its exact commit.
-AETHER_7_81 = {
-    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.81.0", "f41a67614f567acdbed0516e3b4c3023bb4488e8"),
-    "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.1.0", "bcb6972b3182b550b1880e37e4c89e75b807a5e0"),
-    "libdovi": ("LibDovi", UPSTREAM + "LibDovi", "2.2.0", "caff700968700467c089a3f38c8b4180620518b5"),
-    # Trait-gated, see TRAIT_GATED. When a toolchain does resolve it, it must be this exact pin. The tag is
-    # annotated; SwiftPM records and checks out the commit it points to.
-    "libtruehd": ("LibTrueHD", UPSTREAM + "LibTrueHD", "3.2.1", "75d2090039f09a52ac7bcc81e78fb2dafb1371af"),
+# Every package the AetherEngine 7.53.0 graph resolves. AetherEngine declares FFmpegBuild (the nine AetherLib*
+# frameworks), SMBClient, LibDovi and LibTrueHD as upToNextMinor ranges, and Package.resolved is not tracked, so
+# the release build itself holds each one to its exact commit and repository. The packaging lane binds the same
+# four commits (release-packaging-validation.yml, "Resolve Aether packages into this job's owned directory").
+AETHER_7_53_GRAPH = {
+    **AETHER_7_53,
+    "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "3.11.1", "6b5d084664234649c258248d16111dbac64684be"),
     "smbclient": ("SMBClient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1",
                   "e636c2b2458930770932a36d311ec9d478575b90"),
+    # Trait-gated (see TRAIT_GATED) and reviewed absent only: no version or commit, so any LibTrueHD pin or
+    # checkout fails, the same rule the packaging lane applies.
+    "libtruehd": ("LibTrueHD", UPSTREAM + "LibTrueHD", None, None),
 }
 # Packages AetherEngine reaches only through a trait that is off by default, so they are never linked into
-# VortX: "absent or exact". Xcode 26.6 does not resolve LibTrueHD at all (v0.5.7 run 43995790455: every one of
-# its seven resolves lists AetherEngine, FFmpegBuild, LibDovi, SMBClient, GoogleCast and GTMSessionFetcher
-# only). Another toolchain may resolve it; then it must be the reviewed, clean pin above. Either way the
-# receipt records which case was seen, and inspect_link_map rejects any link of the decoder.
+# VortX. AetherEngine 7.53.0 declares LibTrueHD behind its TrueHDObjectAudio trait, and Xcode 26.6 does not
+# resolve it at all (v0.5.7 run 43995790455: every one of its seven resolves lists AetherEngine, FFmpegBuild,
+# LibDovi, SMBClient, GoogleCast and GTMSessionFetcher only). A map lists such a package either with no version
+# and commit (absent only) or with its exact pin (absent or exactly that pin); the receipt records which case
+# was seen. Either way inspect_link_map and inspect_app reject any link of the decoder.
 TRAIT_GATED = {"libtruehd": "TrueHDObjectAudio"}
 # The pins app/project.yml builds today.
-CURRENT_PACKAGES = AETHER_7_81
+CURRENT_PACKAGES = AETHER_7_53_GRAPH
 PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
     "refs/tags/v0.5.6-beta.13-candidate.1": AETHER_7_53,
     "refs/tags/v0.5.6-beta.14-candidate.2": AETHER_7_53,
     "refs/tags/v0.5.6-beta.15-candidate.6": AETHER_7_53,
     "refs/tags/v0.5.7": AETHER_7_53,
-    "refs/tags/v0.5.8-beta.1-candidate.1": AETHER_7_81,
+    "refs/tags/v0.5.8-beta.1-candidate.1": AETHER_7_53_GRAPH,
 }
 # A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
 RELEASE_REF = re.compile(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?(?:-candidate\.[0-9]+)?")
@@ -147,12 +150,14 @@ def resolution(args):
     for key, (name, url, version, revision) in PACKAGES_BY_REF[build["ref"]].items():
         rows = [pin for pin in pins if pin["identity"] == key]
         checkout_dir = args.packages / "checkouts" / name
-        if key in TRAIT_GATED and not rows:
+        if key in TRAIT_GATED and (revision is None or not rows):
+            require(not rows, f"{name} is pinned but reviewed absent ({TRAIT_GATED[key]} trait off)")
             # Absent means absent: a checkout nobody pinned came from outside this lock.
             require(not checkout_dir.exists() and not checkout_dir.is_symlink(),
                     f"{name} has a checkout but no SwiftPM pin")
             trait_gated[key] = "absent"
             continue
+        require(version is not None and revision is not None, f"{name} has no reviewed pin")
         require(len(rows) == 1, f"missing or ambiguous SwiftPM pin for {name}")
         row = rows[0]
         require(checkout_dir.is_dir(), f"{name} is pinned but has no checkout")
@@ -168,7 +173,7 @@ def resolution(args):
         if key in TRAIT_GATED:
             trait_gated[key] = "pinned"
     receipt = {**build, "packageResolvedSha256": hashlib.sha256(lock_bytes).hexdigest(), "packages": observed}
-    # Maps without a trait-gated package (every 7.53.0 ref) keep the receipt shape the hosted checker froze.
+    # Maps without a trait-gated package (the published two-pin refs) keep the receipt shape the hosted checker froze.
     if trait_gated:
         receipt["traitGatedPackages"] = trait_gated
     return receipt

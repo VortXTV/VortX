@@ -4,7 +4,7 @@ import Combine
 import Foundation
 
 // Test-only module named AetherEngine. It supplies actual @Published willSet behavior
-// and the public 7.81.0 seek-event shape; the maintained VortXAetherPlayer is unchanged.
+// and the public 7.53.0 seek-event shape; the maintained VortXAetherPlayer is unchanged.
 public enum PlaybackState: Equatable { case idle, loading, playing, paused, seeking, ended, error(String) }
 public enum VideoFormat { case sdr, hdr10, hdr10Plus, hlg, dolbyVision }
 public enum VideoGravity { case resizeAspect, resizeAspectFill, resize }
@@ -36,15 +36,12 @@ public struct ExternalSubtitleTrack {
 }
 @MainActor public final class PreparedExternalSubtitle { public func discard() {} }
 public struct SeekEvent {
-    // 7.71.0 added the remote-command and Picture in Picture origins and `departure`, 7.78.0 the
-    // timeline-origin rejection; the outcome cases are unchanged from 7.53.0.
-    public enum Origin: Equatable { case programmatic, nativeScrub, deferred, remoteCommand, pictureInPicture }
-    public enum Rejection: Equatable { case noActiveSession, liveWithoutDVR, sourceNotSeekable, beforeTimelineOrigin }
+    public enum Origin: Equatable { case programmatic, nativeScrub, deferred }
+    public enum Rejection: Equatable { case noActiveSession, liveWithoutDVR, sourceNotSeekable }
     public enum Outcome { case began, landed(renderedTime: Double), stalled, superseded, rejected(Rejection) }
     public var id: UInt64; public var origin: Origin; public var outcome: Outcome; public var target: Double
-    public var departure: Double?
-    public init(id: UInt64, origin: Origin = .programmatic, outcome: Outcome, target: Double, departure: Double? = nil) {
-        self.id = id; self.origin = origin; self.outcome = outcome; self.target = target; self.departure = departure
+    public init(id: UInt64, origin: Origin = .programmatic, outcome: Outcome, target: Double) {
+        self.id = id; self.origin = origin; self.outcome = outcome; self.target = target
     }
 }
 public final class AetherPlayerView: NSView {}
@@ -86,7 +83,8 @@ public final class AetherPlayerView: NSView {}
     public var activeVideoDecoder: String?, activeAudioDecoder: String?
     public var audioDelivery = AudioDelivery.pcm
     public var videoRoute = "synthetic"
-    /// 7.81.0: on by default; on iOS it also picks the native AVPlayer's background policy (AE#1080).
+    /// 7.53.0: on by default; the master switch for background playback (iOS: Picture in Picture and
+    /// background audio; tvOS: Picture in Picture keepalive).
     public var backgroundPlaybackEnabled = true
     private let seekSubject = PassthroughSubject<SeekEvent,Never>()
     public var seekEvents: AnyPublisher<SeekEvent,Never> { seekSubject.eraseToAnyPublisher() }
@@ -104,10 +102,7 @@ public final class AetherPlayerView: NSView {}
         audioTracks = []; subtitleTracks = []; activeAudioTrackIndex = nil; activeSubtitleTrackIndex = nil
         mediaChapters = []; subtitleCues = []; secondarySubtitleCues = []; isSecondarySubtitleActive = false
     }
-    /// 7.81.0 (since 7.54.0): `seek(to:)` is `seek(to:exact: false)`. Records each request for the wrapper tests.
-    public var seekRequests: [(seconds: Double, exact: Bool)] = []
-    public func seek(to seconds: Double) async { await seek(to: seconds, exact: false) }
-    public func seek(to seconds: Double, exact: Bool) async { seekRequests.append((seconds, exact)) }
+    public func seek(to seconds: Double) async {}
     public func setRate(_ rate: Float) {}
     public func setAudioDelay(_ seconds: Double) {}
     public func selectAudioTrack(index: Int) { activeAudioTrackIndex = index }

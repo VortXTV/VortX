@@ -104,7 +104,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
         onBufferedPosition?(999); onTracksChanged?(); onFirstFrame?()
         onSubtitleText?("retired cue")
     }
-    func seek(to seconds: Double, exact: Bool) async { seeks.append(seconds) }
+    func seek(to seconds: Double) async { seeks.append(seconds) }
     func setRate(_ rate: Double) {}
     func setVideoSize(_ mode: String) {}
     func setAudioDelay(_ seconds: Double) {}
