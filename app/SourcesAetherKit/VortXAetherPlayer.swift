@@ -136,12 +136,6 @@ public final class VortXAetherPlayer {
         get { Double(engine.volume) }
         set { engine.volume = Float(min(max(newValue, 0), 1)) }
     }
-    /// The app's background choice, handed to the engine as is. The engine starts with it on, which since
-    /// 7.69.1 also lets a native iOS video keep its sound in the background (AE#1080).
-    public var keepsPlayingInBackground: Bool {
-        get { engine.backgroundPlaybackEnabled }
-        set { engine.backgroundPlaybackEnabled = newValue }
-    }
 
     public var currentTime: Double { engine.currentTime }
     public var duration: Double { engine.duration }
@@ -335,7 +329,7 @@ public final class VortXAetherPlayer {
             landedPosition = nil
             deferredSupersessionRevision = event.origin == .deferred ? clockPublicationRevision : nil
         case .rejected(let reason):
-            // AetherEngine 7.53.0 and later restore a refused forward-only deferred seek's clock from
+            // 7.53.0 restores a refused forward-only deferred seek's clock from
             // nativeHost.currentTime/sourceTime AFTER superseding its ticket and
             // BEFORE this rejection. Require that exact sequence; a generic
             // rejection cannot turn a stalled/superseded target into a landing.
@@ -468,8 +462,7 @@ public final class VortXAetherPlayer {
 
 /// Maps authored bitmap canvases onto the actual displayed video rectangle. Input and returned
 /// rectangles use top-left coordinates; a cropped rip keeps the subtitle canvas width-aligned,
-/// vertically centered, matching AetherEngine's documented SubtitleImage contract (7.53.0 through 7.81.0;
-/// 7.81.0 states the coded-pixel canvas rule for anamorphic video that `imageRect` already follows).
+/// vertically centered, matching AetherEngine7.53 SubtitleImage's documented contract.
 @MainActor
 final class VortXAetherSubtitleCanvas: VortXAetherBridgeView {
     private var images: [SubtitleImage] = []

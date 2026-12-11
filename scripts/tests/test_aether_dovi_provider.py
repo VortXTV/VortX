@@ -1,11 +1,9 @@
 """Synthetic rejection tests for the real-provider inspector; no compiler or network."""
 import importlib.util
-import os
 from pathlib import Path
 import shutil
 import stat
 import struct
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -232,138 +230,6 @@ class StagingPermissionTests(unittest.TestCase):
                     provider.extend(package, built_provider, work)
                 run.assert_not_called()
                 self.assertFalse(work.exists())
-
-
-def git(directory, *args, **kwargs):
-    environment = {**os.environ, "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
-                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    return subprocess.check_output(["git", "-C", str(directory), "-c", "user.name=fixture",
-                                    "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", *args],
-                                   env=environment, text=True, **kwargs).strip()
-
-
-CAPI = "pub fn dovi_parse_rpu() {}\n"
-PATCH_BODY = (b"diff --git a/dolby_vision/src/capi.rs b/dolby_vision/src/capi.rs\n"
-              b"--- a/dolby_vision/src/capi.rs\n+++ b/dolby_vision/src/capi.rs\n"
-              b"@@ -1 +1,2 @@\n pub fn dovi_parse_rpu() {}\n+pub fn dovi_rpu_set_polynomial_mapping() {}\n")
-
-
-def header(names):
-    return "\n".join(f"int32_t {name}(void);" for name in names).encode()
-
-
-class PatchedSourceTests(unittest.TestCase):
-    """LibDovi 2.2.0 adds one C function as a published patch; the patch and its tree are bound."""
-
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name).resolve()
-        self.source = self.root / "dovi-source"
-        (self.source / "dolby_vision/src").mkdir(parents=True)
-        (self.source / "dolby_vision/Cargo.lock").write_text("# fixture lock\n")
-        (self.source / "dolby_vision/src/capi.rs").write_text(CAPI)
-        git(self.source, "init", "-q")
-        git(self.source, "add", "-A")
-        git(self.source, "commit", "-q", "-m", "fixture")
-        self.package = self.root / "LibDovi"
-        (self.package / "patches").mkdir(parents=True)
-        (self.package / "patches" / provider.PATCH).write_bytes(PATCH_BODY)
-        expected = self.root / "expected"
-        shutil.copytree(self.source, expected, symlinks=True)
-        git(expected, "update-index", "-q", "--refresh")
-        git(expected, "apply", "--index", "-", input=PATCH_BODY.decode())
-        pins = {"SOURCE": git(self.source, "rev-parse", "HEAD"), "SOURCE_TREE": git(self.source, "rev-parse", "HEAD^{tree}"),
-                "LOCK": provider.sha((self.source / "dolby_vision/Cargo.lock").read_bytes()),
-                "PATCH_SHA256": provider.sha(PATCH_BODY), "PATCHED_TREE": git(expected, "write-tree")}
-        shutil.rmtree(expected)
-        for name, value in pins.items():
-            patcher = mock.patch.object(provider, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.patched = self.root / "patched-dovi-source"
-
-    def test_published_patch_builds_a_bound_fresh_copy_and_leaves_the_pristine_source_clean(self):
-        provider.prepare_patched(self.source, self.package, self.patched, self.root)
-        provider.patched_clean(self.patched)
-        provider.source_clean(self.source)
-        self.assertIn("dovi_rpu_set_polynomial_mapping", (self.patched / "dolby_vision/src/capi.rs").read_text())
-        self.assertEqual(CAPI, (self.source / "dolby_vision/src/capi.rs").read_text())
-
-    def test_a_different_or_extra_patch_fails_before_any_copy(self):
-        (self.package / "patches" / provider.PATCH).write_bytes(PATCH_BODY.replace(b"polynomial", b"polynomials"))
-        with self.assertRaisesRegex(ValueError, "LibDovi C API patch changed"):
-            provider.prepare_patched(self.source, self.package, self.patched, self.root)
-        self.assertFalse(os.path.lexists(self.patched))
-        (self.package / "patches" / provider.PATCH).write_bytes(PATCH_BODY)
-        (self.package / "patches" / "0002-unreviewed.patch").write_bytes(PATCH_BODY)
-        with self.assertRaisesRegex(ValueError, "LibDovi patch set changed"):
-            provider.prepare_patched(self.source, self.package, self.patched, self.root)
-        self.assertFalse(os.path.lexists(self.patched))
-
-    def test_a_patch_with_the_reviewed_digest_but_another_result_tree_fails(self):
-        with mock.patch.object(provider, "PATCHED_TREE", "0" * 40):
-            with self.assertRaisesRegex(ValueError, "patched source tree differs"):
-                provider.prepare_patched(self.source, self.package, self.patched, self.root)
-
-    def test_patched_copy_cannot_change_after_preparation(self):
-        provider.prepare_patched(self.source, self.package, self.patched, self.root)
-        capi = self.patched / "dolby_vision/src/capi.rs"
-        capi.write_text(capi.read_text() + "pub fn dovi_extra() {}\n")
-        with self.assertRaisesRegex(ValueError, "differs from its reviewed index"):
-            provider.patched_clean(self.patched)
-        capi.write_text(CAPI + "pub fn dovi_rpu_set_polynomial_mapping() {}\n")
-        provider.patched_clean(self.patched)
-        (self.patched / "dolby_vision/build.rs").write_text("fn main() {}\n")
-        with self.assertRaisesRegex(ValueError, "untracked patched source inputs"):
-            provider.patched_clean(self.patched)
-
-    def test_pristine_source_must_stay_clean(self):
-        (self.source / "dolby_vision/src/capi.rs").write_text(CAPI + "// local edit\n")
-        with self.assertRaisesRegex(ValueError, "dirty library source"):
-            provider.prepare_patched(self.source, self.package, self.patched, self.root)
-        self.assertFalse(os.path.lexists(self.patched))
-
-
-class ProducerReceiptTests(unittest.TestCase):
-    def receipt(self, **changes):
-        build = {"schema": 1, "sourceCommit": provider.SOURCE, "sourceTree": provider.SOURCE_TREE,
-                 "packageCommit": provider.PACKAGE, "patch": provider.PATCH, "patchSHA256": provider.PATCH_SHA256,
-                 "patchedTree": provider.PATCHED_TREE, "sourceFiles": {"dolby_vision/Cargo.lock": provider.LOCK},
-                 "toolchain": "nightly-2026-07-19", "cargoCVersion": "0.10.26+cargo-0.100.0",
-                 "compiled": True, "apiLinked": True, "runtimeTested": False}
-        build.update(changes)
-        return build
-
-    def test_receipt_binds_pristine_source_patch_and_patched_tree(self):
-        provider.bind_build(self.receipt())
-        for changes in ({"patchSHA256": "0" * 64}, {"patchedTree": provider.SOURCE_TREE}, {"patch": "0002-other.patch"},
-                        {"sourceTree": provider.PATCHED_TREE}, {"sourceCommit": "0" * 40},
-                        {"packageCommit": "0d7cce1d6836a30d13a3a2326e50a153af53f014"}):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                provider.bind_build(self.receipt(**changes))
-        missing = self.receipt()
-        del missing["patchedTree"]
-        with self.assertRaises(ValueError):
-            provider.bind_build(missing)
-
-    def test_pins_are_libdovi_2_2_0_over_pristine_libdovi_3_4_0(self):
-        self.assertEqual(provider.PACKAGE, "caff700968700467c089a3f38c8b4180620518b5")
-        self.assertEqual(provider.SOURCE, "d1abe0e27ff2c7ab3339614d06db9f8a058af6b2")
-        self.assertEqual(provider.SOURCE_TREE, "b2183f7cc3d62918ad43b346835a2dab7d2ad875")
-        self.assertEqual(provider.PATCHED_TREE, "3c3f66c2c0cc22c031e12826877c76cf9e321043")
-        self.assertEqual(provider.PATCH_SHA256, "50355317552dc0c33ac696988b62e593d7a558dd7fa2c3e187fdcfbcd65e5fec")
-
-    def test_api_roster_is_the_25_functions_of_libdovi_2_2_0(self):
-        names = [f"dovi_fixture_{index}" for index in range(24)] + ["dovi_rpu_set_polynomial_mapping"]
-        self.assertEqual(sorted(names), provider.api_symbols(header(names)))
-        commented = header(names) + b"\n// int32_t dovi_commented_out(void);\n/* int32_t dovi_blocked(void); */"
-        self.assertEqual(sorted(names), provider.api_symbols(commented))
-        for changed in (names[:-1], names + ["dovi_new_function"]):
-            with self.subTest(count=len(changed)), self.assertRaisesRegex(ValueError, "C API roster changed"):
-                provider.api_symbols(header(changed))
-        with self.assertRaisesRegex(ValueError, "C API roster changed"):
-            provider.api_symbols(header([f"dovi_fixture_{index}" for index in range(25)]))
 
 
 if __name__ == "__main__":

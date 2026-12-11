@@ -172,7 +172,6 @@ final class AetherEngineController: NSObject, PlayerEngine {
             return token
         }
         loadedResumeOriginSeconds = start?.doubleValue ?? 0
-        player.keepsPlayingInBackground = Self.keepsPlayingInBackground
         player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay) { [weak self] (error: NSError?) in
             guard let self, activeLoadToken == token else { return }
             guard let error else {
@@ -186,18 +185,6 @@ final class AetherEngineController: NSObject, PlayerEngine {
             emit(MPVProperty.endFileError, error.localizedDescription)
         }
         return token
-    }
-
-    /// What AetherEngine may do once the app leaves the foreground. The engine's own default is on, and since
-    /// 7.69.1 that also keeps a native iOS video's sound going (AE#1080). iOS follows the viewer's "Keep playing
-    /// in background" choice instead, as the libmpv and AVPlayer lanes do. The choice exists only on iOS and
-    /// syncs to every device, so tvOS and macOS keep the engine default, as before.
-    static var keepsPlayingInBackground: Bool {
-        #if os(iOS)
-        return PlaybackSettings.keepPlayingInBackground
-        #else
-        return true
-        #endif
     }
 
     func invalidateLoadToken() {

@@ -36,9 +36,7 @@ def main():
     provider.package_owned(args.package, args.owned_root)
     receipt = json.loads(provider.read(args.work / "extension-receipt.json"))
     provider.need(receipt["packageCommit"] == provider.PACKAGE and
-                  receipt["provider"]["sourceCommit"] == provider.SOURCE and
-                  receipt["provider"].get("patchSHA256") == provider.PATCH_SHA256 and
-                  receipt["provider"].get("patchedTree") == provider.PATCHED_TREE, "unbound extension receipt")
+                  receipt["provider"]["sourceCommit"] == provider.SOURCE, "unbound extension receipt")
     xc = args.package / "Dovi.xcframework"
     provider.need(provider.manifest(xc) == receipt["after"], "admitted package changed")
     info = plistlib.loads(provider.read(xc / "Info.plist"))

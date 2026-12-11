@@ -84,9 +84,6 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     func setAudioDelay(_ seconds: Double)
     /// 0...1.
     var volume: Double { get set }
-    /// Whether playback may go on once the app leaves the foreground (iOS: background audio, a native video's
-    /// sound included; tvOS: Picture in Picture keepalive). Starts at the engine's own default, on.
-    var keepsPlayingInBackground: Bool { get set }
 
     var currentTime: Double { get }
     var duration: Double { get }
