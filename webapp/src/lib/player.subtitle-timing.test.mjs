@@ -169,7 +169,7 @@ const assertExactTimes = (cues, times, what) => {
 };
 
 const player = await import("./player.ts");
-const { TIMING_COPY, SUBTITLE_TIMING_STORE_KEY } = await import("./subtitleTimingContract.ts");
+const { TIMING_COPY, SUBTITLE_TIMING_STORE_KEY, VIEWER_FILE_MAX_BYTES } = await import("./subtitleTimingContract.ts");
 const { retimeCues } = await import("./subtitleCues.ts");
 const hooks = player.__playerTestHooks;
 const status = () => hooks.subtitleTimingSnapshot()?.status;
@@ -424,5 +424,178 @@ test("a saved timing restores on the next play of the same title, under a key th
   video = state.controls.at(-1).video;
   await waitFor(() => video.children[0]?.track.mode === "showing", "the same file on another title");
   assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER, "another title has no saved timing for the file");
+  player.close();
+});
+
+// A viewer's own subtitle file (design S6, task W6): it is added through the controls, shown at once, timed
+// like any app file, carried by the play session across a source fallback, and dropped when the title ends.
+
+/** A picked or dropped file: a name, a declared size, and bytes counted each time they are read. */
+function ownFile(name, content, { size, gate } = {}) {
+  const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
+  return {
+    name,
+    size: size ?? bytes.byteLength,
+    reads: 0,
+    async arrayBuffer() {
+      this.reads += 1;
+      if (gate) await gate;
+      return bytes.slice().buffer;
+    },
+  };
+}
+const OWN_CUES = [[2_000, 3_000, "Mine one"], [9_500, 11_000, "Mine two"]];
+const settle = () => new Promise((done) => setTimeout(done, 20));
+
+test("an own file shows at once, takes timing, survives a source fallback, and is gone when the title ends", async () => {
+  serve("https://subs.test/i/fr.srt", FILE_CUES);
+  const subtitles = () => Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url: "https://subs.test/i/fr.srt" }]);
+  await player.play("https://media.test/i-one.mp4", "I", {
+    fallbacks: ["https://media.test/i-one.mp4", "https://media.test/i-two.mp4"],
+    subtitles: subtitles(),
+  });
+  const first = state.controls.at(-1);
+  await waitFor(() => first.video.trackLabelled("FR")?.track.mode === "showing", "the add-on file shows");
+  const toasts = state.toasts.length;
+  first.ctx.onSubtitleFile(ownFile("Movie.en.srt", srt(OWN_CUES)));
+  await waitFor(() => first.video.trackLabelled("Movie.en.srt")?.track.mode === "showing", "the own file attaches and shows");
+  assert.equal(first.video.trackLabelled("FR").track.mode, "disabled", "it replaces the add-on file on screen");
+  assert.deepEqual(state.toasts.slice(toasts), [TIMING_COPY.N_FILE_ADDED]);
+  const snapshot = hooks.subtitleTimingSnapshot();
+  assert.match(snapshot.active.key, /^file:[0-9a-f]{64}$/, "keyed by the hash of its bytes");
+  assert.deepEqual(snapshot.active.cues.map((cue) => cue.text), ["Mine one", "Mine two"], "its lines are kept for the tools");
+  assert.equal(snapshot.state.subtitle.kind, "file", "the machine knows it is an own file");
+  assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER);
+  const ownElement = first.video.trackLabelled("Movie.en.srt");
+  const oldCues = await browserLoads(ownElement);
+  const loaded = timesOf(oldCues);
+  assert.deepEqual(loaded, OWN_CUES.map(([start, end]) => [start, end]));
+  hooks.subtitleTimingAction({ type: "step", deltaSeconds: 0.5 });
+  hooks.flushSubtitleTiming();
+  assertExactTimes(oldCues, shifted(loaded, 500), "a step moves the own file's cues in place");
+  const retired = oldCues.map((cue) => [cue.startTime, cue.endTime, cue.writes]);
+
+  first.ctx.onTryNextSource();
+  const current = state.controls.at(-1);
+  const restored = current.video.trackLabelled("Movie.en.srt");
+  assert.ok(restored, "the own file is attached to the new source from memory, with no fetch");
+  assert.equal(restored.track.mode, "showing", "and shown again");
+  await waitFor(() => current.video.trackLabelled("FR"), "the add-on file attaches to the new source");
+  await settle();
+  assert.equal(current.video.trackLabelled("FR").track.mode, "disabled", "the language policy does not replace the own file");
+  assert.equal(current.video.children.at(-1), restored, "add-on files are listed before own files");
+  assert.equal(status(), fill("ST_HAND", "+0.5"), "its hand timing is carried by the play session");
+  const cues = await browserLoads(restored);
+  assertExactTimes(cues, shifted(loaded, 500), "the new track shows the same timing once its cues load");
+  ownElement.dispatchEvent(new Event("load"));
+  assert.deepEqual(oldCues.map((cue) => [cue.startTime, cue.endTime, cue.writes]), retired, "the retired track is never written again");
+  assert.equal(restored.srcWrites, 1);
+
+  await player.play("https://media.test/j.mp4", "J", { subtitles: subtitles() });
+  const next = state.controls.at(-1);
+  await waitFor(() => next.video.trackLabelled("FR")?.track.mode === "showing", "the next title shows its own add-on file");
+  await settle();
+  assert.equal(next.video.trackLabelled("Movie.en.srt"), undefined, "the own file does not follow to the next title");
+  assert.equal(next.video.children.length, 1);
+  assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER);
+  player.close();
+});
+
+test("a file too big or not a subtitle adds nothing and says why; a read that ends after the title is dropped", async () => {
+  await player.play("https://media.test/k-one.mp4", "K", { fallbacks: ["https://media.test/k-one.mp4", "https://media.test/k-two.mp4"] });
+  const first = state.controls.at(-1);
+  const toasts = state.toasts.length;
+  const big = ownFile("big.srt", srt(OWN_CUES), { size: VIEWER_FILE_MAX_BYTES + 1 });
+  first.ctx.onSubtitleFile(big);
+  await waitFor(() => state.toasts.length === toasts + 1, "a too big file is answered");
+  assert.equal(state.toasts.at(-1), TIMING_COPY.N_FILE_TOO_BIG);
+  assert.equal(big.reads, 0, "it is refused before it is read");
+  for (const refused of [
+    ownFile("subs.zip", new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x08, 0x00, 0x31, 0x0a])),
+    ownFile("page.srt", "<!doctype html><title>Not found</title>"),
+  ]) {
+    const before = state.toasts.length;
+    first.ctx.onSubtitleFile(refused);
+    await waitFor(() => state.toasts.length === before + 1, `${refused.name} is answered`);
+    assert.equal(state.toasts.at(-1), TIMING_COPY.N_FILE_UNREADABLE, refused.name);
+  }
+  assert.equal(first.video.children.length, 0, "nothing is attached");
+  assert.equal(hooks.subtitleTimingSnapshot().active, null);
+  assert.equal(status(), TIMING_COPY.ST_ORIGINAL);
+
+  // A read that ends after a source fallback still belongs to this title: it joins the new source.
+  const acrossFallback = deferred();
+  first.ctx.onSubtitleFile(ownFile("slow.srt", srt(OWN_CUES), { gate: acrossFallback.promise }));
+  first.ctx.onTryNextSource();
+  const current = state.controls.at(-1);
+  acrossFallback.resolve();
+  await waitFor(() => current.video.trackLabelled("slow.srt")?.track.mode === "showing", "the file joins the current source");
+  assert.equal(first.video.children.length, 0, "nothing reaches the retired source");
+
+  // A read that ends after the title ended is dropped: no track, no notice, no timing.
+  const afterTitle = deferred();
+  current.ctx.onSubtitleFile(ownFile("late.srt", srt(OWN_CUES), { gate: afterTitle.promise }));
+  await player.play("https://media.test/m.mp4", "M", {});
+  const next = state.controls.at(-1);
+  const toastsBefore = state.toasts.length;
+  afterTitle.resolve();
+  await settle();
+  assert.equal(next.video.children.length, 0, "the late file is not attached to the next title");
+  assert.equal(current.video.trackLabelled("late.srt"), undefined);
+  assert.equal(state.toasts.length, toastsBefore, "no notice");
+  assert.equal(hooks.subtitleTimingSnapshot().active, null);
+  player.close();
+});
+
+test("the same file again shows its one track, and the same bytes restore their saved timing on a later play", async () => {
+  const item = { id: "tt0000011", type: "movie", name: "L" };
+  await player.play("https://media.test/l.mp4", "L", { item });
+  let { ctx, video } = state.controls.at(-1);
+  ctx.onSubtitleFile(ownFile("Private Name.srt", srt(OWN_CUES)));
+  await waitFor(() => video.children[0]?.track.mode === "showing", "the file shows");
+  hooks.subtitleTimingAction({ type: "step", deltaSeconds: -0.3 });
+  ctx.onSelectSubtitle(null);
+  assert.equal(status(), TIMING_COPY.ST_ORIGINAL, "subtitles off");
+  const toasts = state.toasts.length;
+  ctx.onSubtitleFile(ownFile("Private Name.srt", srt(OWN_CUES)));
+  await waitFor(() => video.children[0].track.mode === "showing", "adding it again shows the track already attached");
+  assert.equal(video.children.length, 1, "no second track");
+  assert.deepEqual(state.toasts.slice(toasts), [TIMING_COPY.N_FILE_ADDED]);
+  assert.equal(status(), fill("ST_HAND", "-0.3"), "its saved timing comes back with it");
+  player.close();
+
+  const saved = [...values.entries()].filter(([key]) => key === SUBTITLE_TIMING_STORE_KEY || key.startsWith(SUBTITLE_TIMING_STORE_KEY + "."));
+  const stored = saved.map(([, value]) => value).join("\n");
+  assert.match(stored, /file:[0-9a-f]{64}/, "the own file is saved under the hash of its bytes");
+  assert.doesNotMatch(stored, /Private|Name\.srt|Mine one/, "never its name or its text");
+
+  await player.play("https://media.test/l.mp4", "L", { item });
+  ({ ctx, video } = state.controls.at(-1));
+  ctx.onSubtitleFile(ownFile("renamed copy.srt", srt(OWN_CUES)));
+  await waitFor(() => video.children[0]?.track.mode === "showing", "the same bytes under another name show");
+  assert.equal(status(), fill("ST_HAND", "-0.3"), "and restore the saved timing");
+  const cues = await browserLoads(video.children[0]);
+  assertExactTimes(cues, shifted(OWN_CUES.map(([start, end]) => [start, end]), -300));
+  player.close();
+});
+
+test("a title keeps at most eight own files; one more is refused with the limit notice, a known one still shows", async () => {
+  await player.play("https://media.test/n.mp4", "N", {});
+  const { ctx, video } = state.controls.at(-1);
+  const file = (n) => ownFile(`own-${n}.srt`, srt([[1_000 + n, 2_000 + n, `Line ${n}`]]));
+  for (let n = 0; n < 8; n += 1) {
+    ctx.onSubtitleFile(file(n));
+    await waitFor(() => video.trackLabelled(`own-${n}.srt`)?.track.mode === "showing", `file ${n} shows`);
+  }
+  const toasts = state.toasts.length;
+  ctx.onSubtitleFile(file(8));
+  await waitFor(() => state.toasts.length === toasts + 1, "the ninth file is answered");
+  assert.equal(state.toasts.at(-1), TIMING_COPY.N_SUB_LIMIT);
+  assert.equal(video.children.length, 8, "nothing more is attached");
+  assert.equal(video.trackLabelled("own-7.srt").track.mode, "showing", "the subtitle on screen stays");
+  ctx.onSubtitleFile(file(2));
+  await waitFor(() => video.trackLabelled("own-2.srt").track.mode === "showing", "a file already kept is shown again");
+  assert.equal(state.toasts.at(-1), TIMING_COPY.N_FILE_ADDED);
+  assert.equal(video.children.length, 8);
   player.close();
 });

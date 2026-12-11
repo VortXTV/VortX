@@ -306,7 +306,7 @@ function srtTimestampToVtt(_match: string, hours: string, minutes: string, secon
 }
 
 /** Plain text cues as WebVTT: every line escaped, so no cue text can open markup or a second cue. */
-function cuesToVtt(cues: readonly Cue[]): string {
+export function cuesToVtt(cues: readonly Cue[]): string {
   const blocks = cues.map((cue) => `${vttTime(cue.startMs)} --> ${vttTime(cue.endMs)}\n${cue.text.split("\n").map(escapeCueText).join("\n")}`);
   return "WEBVTT\n\n" + blocks.join("\n\n") + "\n";
 }

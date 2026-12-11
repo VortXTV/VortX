@@ -42,7 +42,7 @@ class FakeVideo extends EventTarget {
 }
 
 /** Real controls over a stand-in player: actions run through the timing machine as player.ts runs them. */
-function mount(cues, { key = "addon:one" } = {}) {
+function mount(cues, { key = "addon:one", onSubtitleFile } = {}) {
   const host = dom.document.createElement("div");
   dom.document.body.appendChild(host);
   const video = new FakeVideo();
@@ -55,6 +55,7 @@ function mount(cues, { key = "addon:one" } = {}) {
     title: "Timing",
     skipStep: 10,
     onSelectSubtitle() {},
+    onSubtitleFile,
     timing: () => ({ state: machine, status: statusText(machine), active }),
     onTimingAction(action) {
       actions.push(action);
@@ -316,5 +317,79 @@ test("past either end of the line list the arrows add lines, up to the file's la
   dom.document.activeElement.dispatchEvent(keydown("ArrowUp"));
   assert.equal(shown()[0], 2, "earlier lines are added");
   assert.equal(dom.document.activeElement, ui.line(41));
+  ui.dispose();
+});
+
+// A viewer's own subtitle file (design S6, task W6): "Add subtitle file" ends the subtitle list, whether or
+// not the source has subtitles, and opens a hidden file picker; a file picked there or dropped on the player
+// goes to the player as it is, and nothing is read here.
+test("Add subtitle file ends the subtitle list and opens the hidden picker; a picked or dropped file goes to the player", () => {
+  const files = [];
+  const ui = mount(LINES, { onSubtitleFile: (file) => files.push(file) });
+  ui.video.textTracks = [];
+  ui.openMenu();
+  assert.equal(ui.menu.querySelector(".pl-menu-empty")?.textContent, "No subtitles for this source");
+  const add = ui.menu.querySelector('[data-action="player-subtitle-file"]');
+  assert.equal(add?.textContent, TIMING_COPY.R_ADD_FILE, "the row is there even with no subtitles");
+  ui.video.textTracks = [{ kind: "subtitles", language: "fr", label: "FR", mode: "showing" }];
+  ui.controller.refreshSubtitles();
+  const buttons = ui.menu.querySelectorAll("button[data-action]").map((button) => button.dataset.action);
+  assert.deepEqual(buttons.slice(0, 3), ["player-subtitle", "player-subtitle", "player-subtitle-file"], "Off, the track, then the row");
+  const input = ui.host.querySelector("#pl-subfile");
+  assert.equal(input.localName, "input");
+  assert.equal(input.getAttribute("type"), "file");
+  assert.equal(input.hidden, true, "the picker input is never shown");
+  assert.equal(ui.menu.contains(input), false, "a redrawn menu never replaces the input while the picker is open");
+  let opened = 0;
+  input.click = () => { opened += 1; };
+  const row = ui.menu.querySelector('[data-action="player-subtitle-file"]');
+  row.focus();
+  row.click();
+  assert.equal(opened, 1, "the row opens the picker, by keyboard as by pointer");
+  assert.equal(ui.menu.hidden, true, "the menu closes while the picker is open");
+
+  const picked = { name: "picked.srt", size: 10, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) };
+  input.files = [picked];
+  input.value = "C:\\fakepath\\picked.srt";
+  input.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  assert.deepEqual(files, [picked], "the picked file goes to the player as it is");
+  assert.equal(input.value, "", "cleared, so the same file can be picked again");
+  input.files = [];
+  input.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  assert.equal(files.length, 1, "a cancelled picker changes nothing");
+
+  const stage = ui.host.querySelector("#pl-stage");
+  const over = new FakeEvent("dragover", { bubbles: true, dataTransfer: { types: ["Files"], files: [], dropEffect: "none" } });
+  stage.dispatchEvent(over);
+  assert.equal(over.defaultPrevented, true, "a file dragged over the player can be dropped");
+  assert.equal(over.dataTransfer.dropEffect, "copy");
+  const dropped = { name: "dropped.vtt", size: 10, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) };
+  const drop = new FakeEvent("drop", { bubbles: true, dataTransfer: { types: ["Files"], files: [dropped, picked] } });
+  stage.dispatchEvent(drop);
+  assert.equal(drop.defaultPrevented, true, "the browser does not open the dropped file");
+  assert.deepEqual(files, [picked, dropped], "the first dropped file goes to the player");
+  const textOver = new FakeEvent("dragover", { bubbles: true, dataTransfer: { types: ["text/plain"], files: [] } });
+  stage.dispatchEvent(textOver);
+  assert.equal(textOver.defaultPrevented, false, "dragged text is left alone");
+  const textDrop = new FakeEvent("drop", { bubbles: true, dataTransfer: { types: ["text/plain"], files: [] } });
+  stage.dispatchEvent(textDrop);
+  assert.equal(textDrop.defaultPrevented, false);
+  assert.equal(files.length, 2);
+
+  const host = ui.host;
+  ui.dispose();
+  const late = new FakeEvent("drop", { bubbles: true, dataTransfer: { types: ["Files"], files: [dropped] } });
+  host.dispatchEvent(late);
+  assert.equal(late.defaultPrevented, false, "closed controls take no drop");
+  assert.equal(files.length, 2);
+});
+
+test("without a file handler there is no Add subtitle file row and a drop is left to the browser", () => {
+  const ui = mount(LINES);
+  ui.openMenu();
+  assert.equal(ui.menu.querySelector('[data-action="player-subtitle-file"]'), null);
+  const drop = new FakeEvent("drop", { bubbles: true, dataTransfer: { types: ["Files"], files: [{ name: "x.srt" }] } });
+  ui.host.querySelector("#pl-stage").dispatchEvent(drop);
+  assert.equal(drop.defaultPrevented, false);
   ui.dispose();
 });

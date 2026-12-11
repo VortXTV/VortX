@@ -279,3 +279,42 @@ test("the ear bar is a fixed element of the player template and the markup extra
   assert.doesNotMatch(module, /outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.write|getCueAsHTML/);
   assert.doesNotMatch(module, /\bfetch\(|sendBeacon|XMLHttpRequest|WebSocket|localStorage/, "the timing surfaces send and store nothing");
 });
+
+// Own subtitle files (design S6, task W6): a file's name becomes a track label and a subtitle menu row, and its
+// text becomes cues in a WebVTT the player attaches. Both stay text, and reading a file sends and stores nothing.
+test("an own subtitle file's name and text stay text, and reading it sends and stores nothing", async () => {
+  const { readSubtitleFile } = await import("./subtitleFile.ts");
+  const hostile = '<img data-dom-xss-probe src=x onerror="globalThis.__domXss = true">';
+  const text = `1\n00:00:01,000 --> 00:00:02,000\n<i>${hostile}</i> &lt;script&gt;x()&lt;/script&gt; --> ${attack}\n`;
+  const bytes = new TextEncoder().encode(text);
+  const result = await readSubtitleFile({ name: `${attack}.srt`, size: bytes.byteLength, arrayBuffer: async () => bytes.slice().buffer });
+  assert.equal(result.ok, true);
+  assert.equal(/<img|<script|<i>|<span/i.test(result.sub.vtt), false, "the track's WebVTT holds no markup");
+  assert.ok(result.sub.vtt.includes("&lt;script&gt;"), "markup written as text in the file stays text");
+  assert.equal(result.sub.vtt.split("\n").filter((line) => line.includes("-->")).length, 1, "cue text cannot open a second cue");
+
+  const markup = subtitleMenuItems()([{ label: result.sub.label, value: "0", active: true }], "player-subtitle");
+  assert.equal(/<img|<span/i.test(markup), false, "the file name in the subtitle menu is text");
+  assert.ok(markup.includes("&lt;img data-dom-xss-probe"));
+  const { createFakeDom } = await import("./fixtures/fakeDom.mjs");
+  const { document } = createFakeDom();
+  const box = document.createElement("div");
+  box.innerHTML = markup;
+  assert.equal(box.querySelectorAll("img, span, [data-dom-xss-probe], [onerror], [data-x]").length, 0);
+  assert.equal(box.textContent, result.sub.label, "shown exactly as named");
+
+  const module = readFileSync(new URL("./subtitleFile.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(module, /innerHTML|outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.|\beval\(|new Function/);
+  assert.doesNotMatch(module, /\bfetch\(|sendBeacon|XMLHttpRequest|WebSocket|localStorage|sessionStorage|indexedDB/, "a file is read in memory only");
+  const own = sourcePart("./player.ts", "// ---- Own subtitle files", "// ---- Subtitle timing");
+  assert.match(own, /element\.label = /, "the extraction covers the own file's track");
+  assert.doesNotMatch(own, /innerHTML|outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.write|\bfetch\(|sendBeacon|XMLHttpRequest|WebSocket/);
+});
+
+test("the subtitle file picker is a fixed hidden input of the player template, and the picker and drop code write no markup", () => {
+  const { stage } = controlsShell({ title: attack, skipStep: 10, onSubtitleFile: () => undefined });
+  assert.match(stage.innerHTML, /<input class="pl-subfile" id="pl-subfile" type="file" hidden tabindex="-1" aria-hidden="true">/);
+  const picker = sourcePart("./playerControls.ts", "// ---- own subtitle file", "// ---- snapshot / frame grab");
+  assert.match(picker, /onSubtitleFile/, "the extraction covers the picker and drop code");
+  assert.doesNotMatch(picker, /innerHTML|outerHTML|insertAdjacentHTML|DOMParser|textContent\s*=|\.label\s*=/);
+});

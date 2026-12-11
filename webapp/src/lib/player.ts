@@ -12,6 +12,7 @@ import { decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtit
 import {
   AUTO_TIMING_DEFAULT,
   SUBTITLE_KEY_PREFIXES,
+  TIMING_COPY,
   VIEWER_FILE_MAX_BYTES,
   frameRatioById,
   type FrameRatio,
@@ -26,6 +27,7 @@ import {
   type TimingState,
 } from "./subtitleTiming";
 import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
+import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput } from "./subtitleFile";
 
 /** The slim title context the player needs to record Continue Watching progress. */
 interface CWItem {
@@ -126,6 +128,7 @@ function teardownMedia(host: HTMLElement | null): void {
   // only when the session itself has ended (play() or close() moved playToken on); a source fallback keeps it.
   cancelSubtitleRewrite();
   sourceAppSubtitles = [];
+  sourceOwnFileSink = null;
   if (subtitleTiming && subtitleTiming.token !== playToken) subtitleTiming = null;
   if (hls) {
     hls.destroy();
@@ -246,6 +249,11 @@ async function mountAndLoad(
     onNextEpisode: opts.onNextEpisode,
     onTryNextSource: hasNext ? () => advanceSource(host, "manual") : undefined,
     onSelectSubtitle: selectSubtitle,
+    // A file picked or dropped on this source is read for the play session; it joins whichever source is
+    // current when the read ends, and is dropped if the title ended meanwhile.
+    onSubtitleFile: (file) => {
+      if (isCurrentSource()) void addOwnSubtitleFile(file);
+    },
     // The Timing group reads and changes the play session's timing only while this source is current.
     timing: () => (isCurrentSource() ? subtitleTimingSnapshot() : null),
     onTimingAction: (action) => isCurrentSource() && subtitleTimingAction(action),
@@ -263,26 +271,43 @@ async function mountAndLoad(
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");
   });
-  // Add-on tracks must attach to this source and respect an explicit CC or keyboard selection. Each one
-  // attaches (and refreshes the subtitle menu) as soon as its file is ready. After a fallback the file the
-  // session showed before is shown again as it arrives; the language policy runs only when there is none.
+  // App tracks (add-on files and the viewer's own files) attach to this source and respect an explicit CC or
+  // keyboard selection. Each add-on track attaches (and refreshes the subtitle menu) as soon as its file is
+  // ready. After a fallback the file the session showed before is shown again as it arrives; the language
+  // policy runs only when there is none.
+  const refreshSubtitles = () => {
+    if (!isCurrentSource()) return;
+    syncSubtitleTiming(vid, "policy");
+    controller?.refreshSubtitles();
+  };
+  let restoredAttached = false;
+  const onAttached = (sub: AppSubtitle, element: HTMLTrackElement) => {
+    sourceAppSubtitles = [...sourceAppSubtitles, sub];
+    // Cues load after the track is attached (and only once it is not disabled): time them as they arrive.
+    element.addEventListener("load", () => {
+      if (isCurrentSource()) rewriteAppSubtitles();
+    });
+    if (restoreChoice?.kind !== "app" || restoreChoice.key !== sub.key) return;
+    restoredAttached = true;
+    if (!subtitleSelectionMade) showOnly(sub.track);
+  };
+  const attachOwnFile = (own: OwnSubtitleFile): AppSubtitle => {
+    const { sub, element } = attachOwnSubtitleTrack(vid, own);
+    onAttached(sub, element);
+    return sub;
+  };
+  // The viewer's own files belong to the play session: they attach to every source from memory, after the
+  // add-on files, and the one the session showed is shown again at once. A file read while this source is
+  // current attaches here (once; the same file again shows its track) and is shown.
+  const ownFiles = liveSubtitleTiming()?.ownFiles ?? [];
+  for (const own of ownFiles) attachOwnFile(own);
+  if (ownFiles.length) refreshSubtitles();
+  sourceOwnFileSink = (own) => {
+    if (!isCurrentSource()) return;
+    const sub = sourceAppSubtitles.find((attached) => attached.key === own.key) ?? attachOwnFile(own);
+    selectSubtitle(sub.track);
+  };
   if (opts.subtitles) {
-    const refreshSubtitles = () => {
-      if (!isCurrentSource()) return;
-      syncSubtitleTiming(vid, "policy");
-      controller?.refreshSubtitles();
-    };
-    let restoredAttached = false;
-    const onAttached = (sub: AppSubtitle, element: HTMLTrackElement) => {
-      sourceAppSubtitles = [...sourceAppSubtitles, sub];
-      // Cues load after the track is attached (and only once it is not disabled): time them as they arrive.
-      element.addEventListener("load", () => {
-        if (isCurrentSource()) rewriteAppSubtitles();
-      });
-      if (restoreChoice?.kind !== "app" || restoreChoice.key !== sub.key) return;
-      restoredAttached = true;
-      if (!subtitleSelectionMade) showOnly(sub.track);
-    };
     // The language policy waits while the session's file may still arrive; if every file has settled without
     // it (it failed on this source), the policy picks as on a first source. Subtitles turned off stay off.
     const policyApplies = (allSettled: boolean) =>
@@ -780,9 +805,9 @@ async function addSubtitleTracks(
   await Promise.all(subs.map(async (sub, index) => settle(index, await loadSubtitleFile(sub, index))));
 }
 
-/** Attach one track before any later listed track already attached, starting disabled (a browser may
- *  pick a default on its own; the caller decides). Returns the attached list in list order. The track's
- *  source is written here once and never again: timing changes its cues in place. */
+/** Attach one track before any later listed track already attached, and before the viewer's own files,
+ *  starting disabled (a browser may pick a default on its own; the caller decides). Returns the attached list
+ *  in list order. The track's source is written here once and never again: timing changes its cues in place. */
 function attachSubtitleTrack(
   video: HTMLVideoElement,
   attached: AttachedSubtitle[],
@@ -796,7 +821,9 @@ function attachSubtitleTrack(
   element.label = sub.label || sub.lang.toUpperCase();
   element.src = url;
   const at = attached.findIndex((entry) => entry.index > index);
-  if (at >= 0) video.insertBefore(element, attached[at].element);
+  // Before a later listed add-on track, else before the viewer's own files, which always end the list.
+  const before = at >= 0 ? attached[at].element : ownTrackElements.get(video)?.[0];
+  if (before) video.insertBefore(element, before);
   else video.appendChild(element);
   element.track.mode = "disabled";
   const position = at >= 0 ? at : attached.length;
@@ -855,6 +882,63 @@ async function addonSubtitleKey(url: string, index: number): Promise<string> {
   return `${SUBTITLE_KEY_PREFIXES.addon}#${index}`;
 }
 
+// ---- Own subtitle files (design S6) ---------------------------------------------------------------------
+//
+// A file the viewer picks in the Subtitles menu or drops on the player is read in memory (subtitleFile.ts),
+// kept in the play session so it survives a source fallback, and dropped with the session when the title
+// ends. Its track is built from the WebVTT of its plain cues and named by its file name, as text. Nothing
+// about it is sent or saved except its hand timing, under "file:" and the hash of its bytes.
+
+/** Own files kept for one title; one more is refused with N_SUB_LIMIT. */
+const OWN_FILES_PER_TITLE_MAX = 8;
+
+/** Each source's own-file track elements, in the order added: add-on tracks are attached before them. */
+const ownTrackElements = new WeakMap<HTMLVideoElement, readonly HTMLTrackElement[]>();
+/** The current source's way to attach (once) and show an own file; set per source, cleared in teardownMedia. */
+let sourceOwnFileSink: ((own: OwnSubtitleFile) => void) | null = null;
+
+/** Read a picked or dropped file for the current play session, then attach it to the current source and show
+ *  it. A refused file adds nothing and says why; the same file again shows its track; a read that ends after
+ *  the title ended is dropped without a word. */
+async function addOwnSubtitleFile(file: SubtitleFileInput): Promise<void> {
+  const token = playToken;
+  const result = await readSubtitleFile(file);
+  const session = liveSubtitleTiming();
+  if (token !== playToken || !session) return;
+  if (!result.ok) {
+    controller?.toast(result.reason === "tooBig" ? TIMING_COPY.N_FILE_TOO_BIG : TIMING_COPY.N_FILE_UNREADABLE);
+    return;
+  }
+  const own = session.ownFiles.find((kept) => kept.key === result.sub.key);
+  if (!own && session.ownFiles.length >= OWN_FILES_PER_TITLE_MAX) {
+    controller?.toast(TIMING_COPY.N_SUB_LIMIT);
+    return;
+  }
+  if (!own) subtitleTiming = { ...session, ownFiles: [...session.ownFiles, result.sub] };
+  sourceOwnFileSink?.(own ?? result.sub);
+  controller?.toast(TIMING_COPY.N_FILE_ADDED);
+}
+
+/** Attach an own file's track to a source's video, after every add-on track, starting disabled. Its source is
+ *  a blob: URL of the file's WebVTT, released with the source, and written once. */
+function attachOwnSubtitleTrack(
+  video: HTMLVideoElement,
+  own: OwnSubtitleFile,
+): { sub: AppSubtitle; element: HTMLTrackElement } {
+  const url = URL.createObjectURL(new Blob([own.vtt], { type: "text/vtt" }));
+  subtitleBlobs.push(url);
+  const element = document.createElement("track");
+  element.kind = "subtitles";
+  element.label = own.label;
+  element.src = url;
+  video.appendChild(element);
+  element.track.mode = "disabled";
+  ownTrackElements.set(video, [...(ownTrackElements.get(video) ?? []), element]);
+  const { key, lang, label, cues } = own;
+  const sub: AppSubtitle = Object.freeze({ key, lang, label, cues, track: element.track });
+  return { sub, element };
+}
+
 // ---- Subtitle timing (design S5) ------------------------------------------------------------------------
 //
 // The timing machine (subtitleTiming.ts) runs for the whole play session, so the hand timing and the chosen
@@ -888,6 +972,8 @@ interface SubtitleTimingSession {
   readonly delaySeconds: number;
   /** The machine's mounted file and its base: the file's own times (ratioId null) or a frame rate ratio. */
   readonly mount: { readonly key: string; readonly ratioId: FrameRatioId | null } | null;
+  /** The viewer's own files for this title, in the order added; attached to every source. */
+  readonly ownFiles: readonly OwnSubtitleFile[];
 }
 
 /** The timing changes a viewer makes from the Timing menu (defined with the menu, in playerTiming.ts). */
@@ -914,6 +1000,7 @@ function newSubtitleTimingSession(token: number, item: CWItem | undefined): Subt
     choice: null,
     delaySeconds: 0,
     mount: null,
+    ownFiles: [],
   };
 }
 
@@ -943,7 +1030,8 @@ function syncSubtitleTiming(video: HTMLVideoElement, origin: "viewer" | "policy"
       return;
     }
     const record = loadTiming(timingKey(session.resumeId, app.key));
-    dispatchTiming({ type: "mount", subtitleKey: app.key, kind: "addon", eligible: true, record });
+    const kind = app.key.startsWith(SUBTITLE_KEY_PREFIXES.file) ? "file" : "addon";
+    dispatchTiming({ type: "mount", subtitleKey: app.key, kind, eligible: true, record });
     rewriteAppSubtitles();
     return;
   }

@@ -4,6 +4,7 @@ import { escapeHtml } from "./dom";
 import { getSettings, updateSettings } from "./settings";
 import { skipLabel } from "./skip";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
+import { TIMING_COPY } from "./subtitleTimingContract";
 
 // A full custom control chrome for the web player's <video>, replacing the bare native controls. Built in
 // the app's vanilla-DOM idiom (no player library, so ~0 extra bundle and it matches the design tokens):
@@ -12,7 +13,8 @@ import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./
 //   - volume (mute + slider), remembered across sessions
 //   - a settings menu: Quality (from hls.js levels), Speed, Audio track (from hls.js audio tracks)
 //   - an in-player Subtitles menu (the loaded <track>s, styled by the app's subtitle settings), with the
-//     subtitle Timing group, its frame rate list and line picker, and the "Time it by ear" bar (playerTiming.ts)
+//     subtitle Timing group, its frame rate list and line picker, and the "Time it by ear" bar (playerTiming.ts),
+//     and "Add subtitle file" (a hidden file picker, plus a file dropped on the player)
 //   - Picture in Picture, Cast (Remote Playback API), Fullscreen
 //   - a buffering spinner, click-to-toggle, double-click fullscreen, and auto-hide on inactivity
 // player.ts owns the media (HLS attach, subtitles, resume/progress); this owns the UI. The two talk via the
@@ -71,6 +73,8 @@ export interface PlayerControlsCtx {
   timing?: () => TimingSnapshot | null;
   /** Ask for a timing change from the Timing group or a tool; false when nothing changed. */
   onTimingAction?: (action: TimingAction) => boolean;
+  /** A subtitle file the viewer picked or dropped on the player, unread. Absent: no "Add subtitle file". */
+  onSubtitleFile?: (file: File) => void;
 }
 
 export interface PlayerController {
@@ -192,7 +196,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
       <div class="pl-menu" id="pl-menu-settings" role="menu" hidden></div>
       <div class="pl-menu" id="pl-menu-subs" role="menu" hidden></div>
-      <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>`;
+      <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>
+      ${ctx.onSubtitleFile ? '<input class="pl-subfile" id="pl-subfile" type="file" hidden tabindex="-1" aria-hidden="true">' : ""}`;
   host.appendChild(stageRoot);
   // Set the (untrusted, add-on-supplied) title as plain text so it can never be reinterpreted as HTML.
   const titleEl = stageRoot.querySelector<HTMLElement>("#pl-title");
@@ -435,8 +440,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       { label: "On", value: "box", active: s.subtitleEdge === "box" },
       { label: "Off", value: "outline", active: s.subtitleEdge !== "box" },
     ];
+    // "Add subtitle file" ends the subtitle list, whether or not this source has subtitles.
+    const addFile = ctx.onSubtitleFile
+      ? `<button class="pl-menu-item" role="menuitem" data-action="player-subtitle-file">${escapeHtml(TIMING_COPY.R_ADD_FILE)}</button>`
+      : "";
     subsMenu.innerHTML =
-      `<div class="pl-menu-h">Subtitles</div>${tracks.length ? menuItems(rows, "player-subtitle") : '<div class="pl-menu-empty">No subtitles for this source</div>'}` +
+      `<div class="pl-menu-h">Subtitles</div>${tracks.length ? menuItems(rows, "player-subtitle") : '<div class="pl-menu-empty">No subtitles for this source</div>'}${addFile}` +
       timing.groupMarkup(anyShowing) +
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}`;
@@ -548,6 +557,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const tracks = Array.from(video.textTracks).filter((t) => t.kind === "subtitles" || t.kind === "captions");
       ctx.onSelectSubtitle(tracks[Number(value)] ?? null);
       closeMenus();
+    } else if (action === "player-subtitle-file") {
+      closeMenus();
+      subtitleFileInput?.click();
     } else if (action === "player-aspect") {
       const fit = value === "cover" || value === "fill" ? value : "contain";
       video.style.objectFit = fit;
@@ -570,6 +582,34 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       buildSubsMenu();
     }
   });
+
+  // ---- own subtitle file ----
+  // The hidden picker lives in the fixed template, outside the menu, so a menu redraw never replaces it while
+  // the picker is open. A picked or dropped file goes to the player unread (it reads and checks the file).
+  // Only a drag that carries files is taken from the browser; dragged text or links are left alone.
+  const subtitleFileInput = ctx.onSubtitleFile ? $<HTMLInputElement>("pl-subfile") : null;
+  const onSubtitleFilePicked = () => {
+    const file = subtitleFileInput?.files?.[0];
+    if (subtitleFileInput) subtitleFileInput.value = ""; // so the same file can be picked again
+    if (file) ctx.onSubtitleFile?.(file);
+  };
+  const carriesFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const onFileDragOver = (e: DragEvent) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+  };
+  const onFileDrop = (e: DragEvent) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    const file = e.dataTransfer?.files?.[0];
+    if (file) ctx.onSubtitleFile?.(file);
+  };
+  if (ctx.onSubtitleFile) {
+    subtitleFileInput?.addEventListener("change", onSubtitleFilePicked);
+    host.addEventListener("dragover", onFileDragOver);
+    host.addEventListener("drop", onFileDrop);
+  }
 
   // ---- snapshot / frame grab ----
   const flash = (msg: string) => {
@@ -749,6 +789,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.clearTimeout(sleepTimer);
       window.clearTimeout(tapTimer);
       document.removeEventListener("keydown", onDocKeydown, true);
+      subtitleFileInput?.removeEventListener("change", onSubtitleFilePicked);
+      host.removeEventListener("dragover", onFileDragOver);
+      host.removeEventListener("drop", onFileDrop);
       timing.dispose();
     },
   };
