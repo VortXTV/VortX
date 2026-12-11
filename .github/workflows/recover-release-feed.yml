@@ -24,6 +24,8 @@ on:
         required: true
         type: string
 
+permissions: {}
+
 concurrency:
   group: vortx-published-feed-recovery
   cancel-in-progress: false

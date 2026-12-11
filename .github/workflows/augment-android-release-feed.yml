@@ -28,6 +28,8 @@ on:
         required: true
         type: string
 
+permissions: {}
+
 concurrency:
   group: vortx-android-feed-augmentation
   cancel-in-progress: false

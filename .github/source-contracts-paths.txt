@@ -166,3 +166,4 @@ scripts/source-contracts-changed.sh
 scripts/test-source-contracts-changed.sh
 scripts/tests/lib/workflow_yaml.rb
 scripts/tests/source-contracts-gate.test.rb
+scripts/tests/workflow-policy.test.rb
