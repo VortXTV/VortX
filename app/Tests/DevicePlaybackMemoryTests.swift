@@ -12,7 +12,10 @@
 //   5. a published sign-out forgets the account's memory and records the device as signed out;
 //   6. a launch reconciles the memory with the saved session, so a sign-out or an adoption that was cut
 //      short never leaves one account's memory waiting for whoever uses the device next, while what a
-//      signed-out device remembers stays its own across launches.
+//      signed-out device remembers stays its own across launches;
+//   7. memory a build that recorded no owner wrote (no owner record at all) is the saved session's, as
+//      that build treated it: the first launch after the update claims it and forgets nothing. A purge
+//      records the memory as nobody's, so a missing record can only mean that build wrote it.
 
 import Foundation
 
@@ -232,18 +235,23 @@ struct DevicePlaybackMemoryTests {
                 && Fixture.isIntact() && Fixture.stamp == "account-a",
                "the account that owns the memory adopting again keeps it")
         expect(DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: "account-b", defaults: defaults)
-                && Fixture.isEmpty() && Fixture.stamp == nil,
-               "another account adopting the device inherits nothing, and the memory is left unowned")
+                && Fixture.isEmpty() && Fixture.stamp == DevicePlaybackMemory.unclaimedOwner,
+               "another account adopting the device inherits nothing, and the memory is recorded as nobody's")
         expect(Fixture.unrelated.allSatisfy { defaults.string(forKey: $0.key) == $0.value },
                "an adoption leaves every other preference alone")
         Fixture.populate()
         expect(DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: "account-b", defaults: defaults)
                 && Fixture.isEmpty(),
-               "an account adopting a device whose memory has no recorded owner inherits nothing left on it")
+               "an account adopting a device whose memory is recorded as nobody's inherits nothing left on it")
+        Fixture.populate()
+        defaults.removeObject(forKey: DevicePlaybackMemory.ownerKey)
+        expect(DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: "account-b", defaults: defaults)
+                && Fixture.isEmpty(),
+               "an account adopting a device whose memory has no owner record at all inherits nothing left on it")
         Fixture.populate()
         DevicePlaybackMemory.claim(accountID: nil, defaults: defaults)
         expect(DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: "account-b", defaults: defaults)
-                && Fixture.isEmpty() && Fixture.stamp == nil,
+                && Fixture.isEmpty() && Fixture.stamp == DevicePlaybackMemory.unclaimedOwner,
                "an account adopting a signed-out device inherits nothing the signed-out device remembered")
         DevicePlaybackMemory.claim(accountID: "account-b", defaults: defaults)
         Fixture.populate()
@@ -251,8 +259,8 @@ struct DevicePlaybackMemoryTests {
         expect(Fixture.stamp == "account-b" && Fixture.isIntact(),
                "deleting a profile keeps the account's claim on the rest")
         DevicePlaybackMemory.purge(defaults: defaults)
-        expect(Fixture.stamp == nil && Fixture.isEmpty(),
-               "the account purge drops the claim with the memory")
+        expect(Fixture.stamp == DevicePlaybackMemory.unclaimedOwner && Fixture.isEmpty(),
+               "the account purge drops the claim with the memory and records the memory as nobody's")
 
         // 5. The published sign-out. The account's memory goes, and the device is recorded as signed out,
         // so what it remembers from then on is its own.
@@ -263,8 +271,10 @@ struct DevicePlaybackMemoryTests {
                "a published sign-out forgets the account's memory and records the device as signed out")
         expect(Fixture.unrelated.allSatisfy { defaults.string(forKey: $0.key) == $0.value },
                "a published sign-out leaves every other preference alone")
-        expect(UUID(uuidString: DevicePlaybackMemory.signedOutOwner) == nil,
-               "the signed-out owner can never be an account id, which is always a UUID")
+        expect(UUID(uuidString: DevicePlaybackMemory.signedOutOwner) == nil
+                && UUID(uuidString: DevicePlaybackMemory.unclaimedOwner) == nil
+                && DevicePlaybackMemory.unclaimedOwner != DevicePlaybackMemory.signedOutOwner,
+               "neither the signed-out owner nor nobody can ever be an account id, which is always a UUID")
 
         // 6. Launch. The saved session decides, not what the last run managed to publish.
         // A sign-out that deleted the saved session and never published: the next launch has no session.
@@ -279,11 +289,17 @@ struct DevicePlaybackMemoryTests {
         expect(!DevicePlaybackMemory.reconcile(savedAccountID: nil, defaults: defaults)
                 && Fixture.isIntact() && Fixture.stamp == DevicePlaybackMemory.signedOutOwner,
                "a signed-out launch keeps what the signed-out device remembered")
-        // Memory from before owners were recorded proves nothing about who wrote it.
+        // 7. Memory a build that recorded no owner wrote: that build kept it for the saved session.
         defaults.removeObject(forKey: DevicePlaybackMemory.ownerKey)
+        expect(!DevicePlaybackMemory.reconcile(savedAccountID: nil, defaults: defaults)
+                && Fixture.isIntact() && Fixture.stamp == DevicePlaybackMemory.signedOutOwner,
+               "the first signed-out launch after the update keeps what the device remembered and records it as the signed-out device's")
+        // Memory a purge recorded as nobody's, written to afterwards, is not the saved session's.
+        DevicePlaybackMemory.purge(defaults: defaults)
+        Fixture.populate()
         expect(DevicePlaybackMemory.reconcile(savedAccountID: nil, defaults: defaults)
                 && Fixture.isEmpty() && Fixture.stamp == DevicePlaybackMemory.signedOutOwner,
-               "a signed-out launch that finds memory with no recorded owner forgets it")
+               "a signed-out launch that finds memory recorded as nobody's forgets it")
         // An adoption cut short after the new session was saved: the saved account is not the owner.
         Fixture.populate()
         DevicePlaybackMemory.claim(accountID: "account-a", defaults: defaults)
@@ -300,11 +316,19 @@ struct DevicePlaybackMemoryTests {
         expect(!DevicePlaybackMemory.reconcile(savedAccountID: "account-b", defaults: defaults)
                 && Fixture.isIntact() && Fixture.stamp == "account-b",
                "a launch that restores the account that owns the memory keeps it")
-        // Memory with no recorded owner proves nothing about who wrote it.
+        // 7. The first launch after the update with a saved account.
         defaults.removeObject(forKey: DevicePlaybackMemory.ownerKey)
+        expect(!DevicePlaybackMemory.reconcile(savedAccountID: "account-b", defaults: defaults)
+                && Fixture.isIntact() && Fixture.stamp == "account-b",
+               "the first launch after the update keeps the saved account's memory and records it as that account's")
+        expect(!DevicePlaybackMemory.reconcile(savedAccountID: "account-b", defaults: defaults)
+                && Fixture.isIntact() && Fixture.stamp == "account-b",
+               "and the next launch keeps it as that account's")
+        DevicePlaybackMemory.purge(defaults: defaults)
+        Fixture.populate()
         expect(DevicePlaybackMemory.reconcile(savedAccountID: "account-b", defaults: defaults)
                 && Fixture.isEmpty() && Fixture.stamp == "account-b",
-               "a launch that finds memory with no recorded owner forgets it and claims the device")
+               "a launch that finds memory recorded as nobody's forgets it and claims the device")
         expect(Fixture.unrelated.allSatisfy { defaults.string(forKey: $0.key) == $0.value },
                "a launch leaves every other preference alone")
         expect(!DevicePlaybackMemory.profileKeyPrefixes.contains { DevicePlaybackMemory.ownerKey.hasPrefix($0) }

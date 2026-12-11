@@ -17,25 +17,32 @@ import Foundation
 /// signed-out device. Each boundary writes that record only after the owner it names is durable, and a
 /// launch compares it with the saved session, so a sign-out or an adoption that is cut short between its
 /// saved step and its published step is settled at the next launch, while what a signed-out device
-/// remembers stays its own.
+/// remembers stays its own. A purge records the memory as nobody's (`unclaimedOwner`), so a missing record
+/// only ever means a build that recorded no owner wrote the memory. That build kept it for whoever's
+/// session was saved, so the first launch after the update claims it for the saved session as it is.
 @MainActor
 enum DevicePlaybackMemory {
     /// One saved value per profile: `<prefix><profile id>`, plus any suffixed copy kept under the same key.
     static let profileKeyPrefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]
     /// Device-wide values of the same class: the pending external player handoffs.
     static let deviceKeys = [InfuseReturnPolicy.storeKey]
-    /// Who the memory belongs to: an account id, or `signedOutOwner`. Absent means nothing proves who wrote it.
+    /// Who the memory belongs to: an account id, `signedOutOwner` or `unclaimedOwner`. Absent means a build
+    /// that recorded no owner wrote it.
     static let ownerKey = "vortx.devicePlaybackMemory.owner"
     /// The owner recorded while no account is signed in. Account ids are UUIDs, so it never names one.
     static let signedOutOwner = "signed-out-device"
+    /// The owner a purge records: the memory is nobody's until a claim names its owner. Neither an account
+    /// id nor `signedOutOwner`, so an absent record can only mean a build that recorded no owner wrote it.
+    static let unclaimedOwner = "unclaimed"
 
     /// The account boundary. Forgets the whole class for every profile that ever used this device: the next
     /// account reuses the owner profile id, and a profile that left the roster leaves its keys behind. The
-    /// owner record goes with it.
+    /// owner record goes with it, and the memory is recorded as nobody's until a claim names its owner.
     static func purge(defaults: UserDefaults = .standard) {
         remove(from: defaults) { key in
             key == ownerKey || deviceKeys.contains(key) || profileKeyPrefixes.contains { key.hasPrefix($0) }
         }
+        defaults.set(unclaimedOwner, forKey: ownerKey)
     }
 
     /// The published sign-out. The account's memory goes, and the device is recorded as signed out, so
@@ -71,12 +78,19 @@ enum DevicePlaybackMemory {
     }
 
     /// Launch. `savedAccountID` is the account of the saved session, nil when it is confirmed that none is
-    /// saved. The memory stays only when it is recorded as that owner's (the account, or the signed-out
-    /// device); anything else is forgotten and the device is recorded as that owner's. An unreadable saved
-    /// session proves nothing about the owner, so the caller does not reconcile on it.
+    /// saved. The memory stays when it is recorded as that owner's (the account, or the signed-out device),
+    /// or when it has no owner record at all: a build that recorded no owner wrote it and kept it for the
+    /// saved session, so the first launch after the update claims it as it is. Anything else is forgotten
+    /// and the device is recorded as that owner's. An unreadable saved session proves nothing about the
+    /// owner, so the caller does not reconcile on it. Returns whether the memory was forgotten.
     @discardableResult
     static func reconcile(savedAccountID: String?, defaults: UserDefaults = .standard) -> Bool {
-        guard defaults.string(forKey: ownerKey) != (savedAccountID ?? signedOutOwner) else { return false }
+        let recorded = defaults.string(forKey: ownerKey)
+        guard recorded != (savedAccountID ?? signedOutOwner) else { return false }
+        guard recorded != nil else {
+            claim(accountID: savedAccountID, defaults: defaults)
+            return false
+        }
         purge(defaults: defaults)
         claim(accountID: savedAccountID, defaults: defaults)
         return true
