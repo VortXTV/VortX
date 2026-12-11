@@ -73,6 +73,17 @@ done
 tips=""
 commits=""
 
+# What this clone knows the destination holds: the commits its remote-tracking refs name. Only
+# refs that are not symbolic count. A symbolic ref under refs/remotes/<remote>/ that names another
+# ref there adds nothing, and one that ends at a local branch (refs/remotes/<remote>/HEAD pointed
+# at the branch being pushed, say) would make the commits being pushed look already published.
+tracking="$(git for-each-ref --format='%(if)%(symref)%(then)%(else)%(objectname)%(end)' \
+    "refs/remotes/$remote_name/")" || {
+    say "PUSH BLOCKED  engine leak guard: could not list the remote-tracking refs of '$remote_name', refusing to guess"
+    exit 1
+}
+known="$(printf '%s\n' "$tracking" | awk 'NF { print "^" $1 }')"
+
 while read -r local_ref local_sha remote_ref remote_sha; do
     [ -n "${local_sha:-}" ] || continue
     # Deleting a remote ref transfers no objects and cannot leak anything.
@@ -89,13 +100,12 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     # not here, so it falls back to the new-ref rule: every commit no remote-tracking ref of
     # this remote has. A listing that still fails blocks the push; an empty list read from a
     # failed command is exactly how this guard would fail open.
+    old=""
     if [ "${remote_sha:-$ZERO}" != "$ZERO" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
-        new="$(git rev-list "$local_sha" "^$remote_sha" --not --remotes="$remote_name")"
-        rc=$?
-    else
-        new="$(git rev-list "$local_sha" --not --remotes="$remote_name")"
-        rc=$?
+        old="^$remote_sha"
     fi
+    new="$(printf '%s\n' "$local_sha" "$old" "$known" | awk 'NF' | git rev-list --stdin)"
+    rc=$?
     if [ "$rc" -ne 0 ]; then
         say "PUSH BLOCKED  engine leak guard: could not list the commits pushed to ${remote_ref:-?} (git rev-list rc=$rc), refusing to guess"
         exit 1
@@ -120,27 +130,39 @@ fi
 # Its one route is the reviewed artifact baseline: the hits are filtered through
 # ARTIFACT_BASELINE as it is at the destination's remote-tracking default branch (the branch
 # refs/remotes/<remote>/HEAD names, else refs/remotes/<remote>/main), never as the commits being
-# pushed, the index or the working tree hold it, so a push cannot list its own files. No such
-# ref, or no such file there: no baseline, every hit counts. A file there that cannot be read,
-# or that the scanner's artifact-baseline mode rejects, refuses the push.
+# pushed, the index or the working tree hold it, so a push cannot list its own files. A symbolic
+# ref is followed to the ref it ends at, and only a ref under refs/remotes/<remote>/ counts: one
+# that ends at a local branch is not the destination's. No such ref, or no such file there: no
+# baseline, every hit counts. A file there that cannot be read, or that the scanner's
+# artifact-baseline mode rejects, refuses the push.
+#
+# The route trusts what this clone's remote-tracking refs say the destination holds, and the
+# destination's review of its default branch. Moving those refs by hand (git update-ref, git
+# remote set-head) or pushing to the default branch without review defeats it, as --no-verify
+# defeats the whole hook; the scheduled CI sweep reads the default branch itself.
 ARTIFACT_BASELINE=".github/engine-leak-artifact-baseline.txt"
 BASELINE_COPY="engine-leak-artifact-baseline.txt"
 scratch=""
 baseline_ref=""
 trap '[ -z "$scratch" ] || rm -rf "$scratch"' EXIT
 
+# The ref <ref> ends at, followed through symbolic refs, when that is a remote-tracking ref of
+# the destination that names a commit; nothing otherwise.
+tracking_ref() { # <ref>
+    local target
+    target="$(git symbolic-ref -q "$1" 2>/dev/null)" || target="$1"
+    case "$target" in
+        "refs/remotes/$remote_name/"?*) : ;;
+        *) return 1 ;;
+    esac
+    git rev-parse -q --verify "$target^{commit}" >/dev/null 2>&1 || return 1
+    printf '%s\n' "$target"
+}
+
 # The remote-tracking ref of the destination's default branch, or nothing when there is none.
 default_branch_ref() {
-    local ref
-    ref="$(git symbolic-ref -q "refs/remotes/$remote_name/HEAD" 2>/dev/null)"
-    if [ -n "$ref" ] && git rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1; then
-        printf '%s\n' "$ref"
-        return
-    fi
-    ref="refs/remotes/$remote_name/main"
-    if git rev-parse -q --verify "$ref^{commit}" >/dev/null 2>&1; then
-        printf '%s\n' "$ref"
-    fi
+    tracking_ref "refs/remotes/$remote_name/HEAD" || tracking_ref "refs/remotes/$remote_name/main" \
+        || true
 }
 
 refuse_baseline() { # <why>
@@ -152,26 +174,33 @@ refuse_baseline() { # <why>
 }
 
 # Drops from $artifacts every hit the baseline at the default branch lists, or refuses the push.
+# The commit is resolved once, so every read below sees the same one.
 apply_artifact_baseline() {
-    local entry remaining
+    local commit entry remaining status
     baseline_ref="$(default_branch_ref)"
     [ -n "$baseline_ref" ] || return 0
-    entry="$(git ls-tree "$baseline_ref" -- "$ARTIFACT_BASELINE" 2> "$scratch/filter.err")" \
+    commit="$(git rev-parse -q --verify "$baseline_ref^{commit}")" || refuse_baseline "cannot be read"
+    entry="$(git ls-tree "$commit" -- "$ARTIFACT_BASELINE" 2> "$scratch/filter.err")" \
         || refuse_baseline "cannot be read"
     [ -n "$entry" ] || return 0
     case "$entry" in
         "100644 blob "*|"100755 blob "*) : ;;
         *) refuse_baseline "is not a regular file" ;;
     esac
-    git show --no-textconv "$baseline_ref:$ARTIFACT_BASELINE" > "$scratch/$BASELINE_COPY" \
+    git show --no-textconv "$commit:$ARTIFACT_BASELINE" > "$scratch/$BASELINE_COPY" \
         2> "$scratch/filter.err" || refuse_baseline "cannot be read"
+    # The scanner exits 0 when no hit remains and 1 when some do, printing them. Any other answer,
+    # exit 1 with nothing printed among them, says nothing about which hits remain.
     remaining="$(printf '%s\n' "$artifacts" \
-        | (cd "$scratch" && "$SCANNER" artifact-baseline "$BASELINE_COPY") 2> "$scratch/filter.err")"
-    case $? in
-        0) artifacts="" ;;
-        1) artifacts="$remaining" ;;
-        *) refuse_baseline "could not be applied" ;;
-    esac
+        | "$SCANNER" artifact-baseline "$scratch/$BASELINE_COPY" 2> "$scratch/filter.err")"
+    status=$?
+    if [ "$status" -eq 0 ] && [ -z "$remaining" ]; then
+        artifacts=""
+    elif [ "$status" -eq 1 ] && [ -n "$remaining" ]; then
+        artifacts="$remaining"
+    else
+        refuse_baseline "could not be applied"
+    fi
     baseline_note="$baseline_ref:$ARTIFACT_BASELINE"
 }
 
@@ -205,7 +234,7 @@ if [ -n "$new_commits" ]; then
         say "PUSH BLOCKED  engine leak guard: artifacts probe failed, refusing to guess"
         exit 1
     fi
-    baseline_note="none, no $ARTIFACT_BASELINE at refs/remotes/$remote_name/HEAD or main"
+    baseline_note="none, no $ARTIFACT_BASELINE at a remote-tracking refs/remotes/$remote_name/HEAD or main"
     [ "$rc" -eq 0 ] || apply_artifact_baseline
     if [ -n "$artifacts" ]; then
         say ""
@@ -241,6 +270,8 @@ if [ -n "$new_commits" ]; then
         say "    '$remote_name' first: it carries no binary, so it pushes. Then fetch and"
         say "    push the file again. This hook reads that file only as the remote-tracking"
         say "    default branch holds it, never from the commits being pushed."
+        say "    An entry's path ends at its first \" # \", so a path holding \" # \" cannot be"
+        say "    listed."
         say ""
         say "    Only commits that no remote-tracking ref of '$remote_name' contains are read."
         say "    If the commits listed are already on the destination (a remote this clone"
