@@ -4,7 +4,8 @@
 # 1. The timing coordinator against a fake player: the real adapter, contract, math, machine, seam, scope,
 #    saved timings and hand tools, compiled with app/SourcesShared/SubtitleTimingCoordinator.swift (and its
 #    port and support files) and app/Tests/SubtitleTimingCoordinatorTests.swift plus
-#    app/Tests/SubtitleTimingToolCoordinatorTests.swift and app/Tests/SubtitleTimingSettingTests.swift (the
+#    app/Tests/SubtitleTimingToolCoordinatorTests.swift, app/Tests/SubtitleTimingCoordinatorLifecycleTests.swift
+#    (rule 1b and the end of playback) and app/Tests/SubtitleTimingSettingTests.swift (the
 #    "Automatic subtitle timing" setting, task A10, read through the real TrackPreferences struct copied out
 #    of app/Sources/Player/TrackPreferences.swift) and app/Tests/SubtitleCandidateFallbackTests.swift (the
 #    quiet candidate check of design S4, task A8: app/SourcesShared/SubtitleCandidateFallback.swift with the
@@ -103,6 +104,7 @@ compile "$out/engine-double.swift" \
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/Tests/SubtitleTimingCoordinatorTests.swift \
   app/Tests/SubtitleTimingToolCoordinatorTests.swift \
+  app/Tests/SubtitleTimingCoordinatorLifecycleTests.swift \
   app/Tests/SubtitleTimingSettingTests.swift \
   app/Tests/SubtitleCandidateFallbackTests.swift -o "$out/coordinator-tests"
 SUBTITLE_TIMING_SURFACE_DEFAULTS="$PWD/$out/surface-defaults" \

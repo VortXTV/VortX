@@ -73,11 +73,12 @@ final class SubtitleTimingCoordinator: ObservableObject {
         let url: String
     }
 
-    /// One event's effects. A delay reset the player did not confirm skips the attempt that follows it in the
-    /// same list; the machine then hears `delayResetFailed` once the list has run (rule 1b).
+    /// One event's effects. When the player does not confirm a delay reset, the machine's answer to
+    /// `delayResetFailed` replaces everything queued behind that reset in the same list (rule 1b).
     private struct Batch {
         var effects: [SubtitleTimingEffect]
-        var resetFailed = false
+        /// The machine's list number when this list reset the delay; only that open list is answered.
+        var resetList: Int?
         /// The machine before a viewer change, put back when the change's prepared file cannot be shown.
         var undo: SubtitleTimingMachine?
         /// The pick of a mount event, offered again without prepared files when its saved ratio cannot be shown.
@@ -484,7 +485,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         default: if SubtitleCandidateCheck.isTimingChange(event) { candidateCheck.cancel() }
         }
         if !effects.isEmpty {
-            var batch = Batch(effects: effects)
+            var batch = Batch(effects: effects, resetList: resetList(of: effects))
             switch event {
             case .step, .toolDelta, .chooseRatio: batch.undo = before
             case .mount(let mount): batch.restoring = mount
@@ -500,7 +501,13 @@ final class SubtitleTimingCoordinator: ObservableObject {
     private func followUp(_ event: SubtitleTimingEvent) {
         refreshContext(for: event)
         let effects = machine.apply(event)
-        if !effects.isEmpty { batches.insert(Batch(effects: effects), at: 0) }
+        if !effects.isEmpty { batches.insert(Batch(effects: effects, resetList: resetList(of: effects)), at: 0) }
+    }
+
+    /// The list a reset failure of these effects answers: the machine's open list when it just reset the delay.
+    /// The load boundary's own reset is the coordinator's, never the machine's, and has none.
+    private func resetList(of effects: [SubtitleTimingEffect]) -> Int? {
+        effects.contains(.resetDelay) ? machine.openResetList : nil
     }
 
     private func refreshContext(for event: SubtitleTimingEvent) {
@@ -544,8 +551,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         defer { pumping = false }
         while waiting == nil, !batches.isEmpty {
             guard !batches[0].effects.isEmpty else {
-                let finished = batches.removeFirst()
-                if finished.resetFailed { followUp(.delayResetFailed) }
+                batches.removeFirst()
                 continue
             }
             run(batches[0].effects.removeFirst())
@@ -571,7 +577,6 @@ final class SubtitleTimingCoordinator: ObservableObject {
         case .reselect(let id):
             _ = port.reselect(id)
         case .startAttempt(let subtitleKey, let attempt):
-            guard batches.first?.resetFailed != true else { return }
             guard let current = mounting, current.subtitleKey == subtitleKey, let action = current.action else { return }
             launch(action, url: current.url, attempt: attempt, standalone: true)
         case .showNotice(let line):
@@ -587,14 +592,14 @@ final class SubtitleTimingCoordinator: ObservableObject {
     }
 
     /// Mounts the original file once per mount. An attempt that follows in the same list rides on the mount
-    /// (the player mounts, reports, then aligns), unless the delay reset before it was not confirmed.
+    /// (the player mounts, reports, then aligns); a reset the player did not confirm has already removed it.
     private func mountRaw(_ subtitleKey: String) {
         guard let current = mounting, current.subtitleKey == subtitleKey, !current.rawOnScreen,
               let action = current.action else { return }
         var attempt: Int?
         if case .startAttempt(let key, let number)? = batches.first?.effects.first, key == subtitleKey {
             batches[0].effects.removeFirst()
-            if !batches[0].resetFailed { attempt = number }
+            attempt = number
         }
         launch(action, url: current.url, attempt: attempt, standalone: false)
     }
@@ -733,8 +738,27 @@ final class SubtitleTimingCoordinator: ObservableObject {
     private func resetFinished(_ confirmed: Bool, ticket finished: Int) {
         guard case .reset(let current)? = waiting, current == finished else { return }
         waiting = nil
-        if !confirmed, !batches.isEmpty { batches[0].resetFailed = true }
+        if !confirmed { resetFailed() }
         pump()
+    }
+
+    /// Rule 1b: the player did not confirm the zero write of the list now running. While the machine still holds
+    /// that list open, its answer replaces everything queued behind the reset: no attempt starts and nothing
+    /// writes, saves or posts a timing on an unknown delay. A later event that already replaced the list decides
+    /// the delay itself, so the list keeps its mount and only its attempt is dropped.
+    private func resetFailed() {
+        guard !batches.isEmpty else { return }
+        guard let list = batches[0].resetList, list == machine.openResetList else {
+            batches[0].effects.removeAll {
+                switch $0 {
+                case .startAttempt: true
+                default: false
+                }
+            }
+            return
+        }
+        refreshContext(for: .delayResetFailed)
+        batches[0] = Batch(effects: machine.apply(.delayResetFailed))
     }
 
     private func mountFinished(_ mounted: Bool, ticket finished: Int) {

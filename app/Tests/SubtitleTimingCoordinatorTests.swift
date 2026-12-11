@@ -866,6 +866,7 @@ enum SubtitleTimingCoordinatorTests {
         group("parsed cues land on the millisecond grid", parsedCuesLandOnTheMillisecondGrid)
         group("an own file's notices show and its hand value is never posted", viewerFileNoticesAndNoPost)
         runToolCoordinatorTests()
+        runLifecycleCoordinatorTests()
         runSettingCoordinatorTests()
         runCandidateFallbackTests()
         for coordinator in made {
