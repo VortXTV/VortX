@@ -304,9 +304,24 @@ let NSURLSessionDownloadTaskResumeData = "synthetic-resume-data"
     #endif
     func record(id: UUID) -> DownloadRecord? { records.first { $0.id == id } }
     func refreshSeasonBoundaries(libraryID: String, type: String, owner: PlaybackMutationTarget, afterEnqueuing: DownloadRecord) {}
-    func upsert(_ record: DownloadRecord) { records.removeAll { $0.id == record.id }; records.append(record) }
-    func update(id: UUID, persistIndex: Bool = true, _ mutation: (inout DownloadRecord) -> Void) { guard let index = records.firstIndex(where: { $0.id == id }) else { return }; mutation(&records[index]) }
-    func remove(id: UUID) { if let record = record(id: id) { try? FileManager.default.removeItem(at: fileURL(for: record)) }; records.removeAll { $0.id == id } }
+    /// How often the whole index was written, as the production store writes it on each change.
+    var indexWrites = 0
+    func upsert(_ record: DownloadRecord) { records.removeAll { $0.id == record.id }; records.append(record); indexWrites += 1 }
+    func update(id: UUID, persistIndex: Bool = true, _ mutation: (inout DownloadRecord) -> Void) {
+        guard let index = records.firstIndex(where: { $0.id == id }) else { return }
+        mutation(&records[index]); if persistIndex { indexWrites += 1 }
+    }
+    #if !BASELINE
+    func update(ids: [UUID], _ mutation: (inout DownloadRecord) -> Void) {
+        var changed = false
+        for id in ids { if let index = records.firstIndex(where: { $0.id == id }) { mutation(&records[index]); changed = true } }
+        if changed { indexWrites += 1 }
+    }
+    #endif
+    func remove(id: UUID) {
+        if let record = record(id: id) { try? FileManager.default.removeItem(at: fileURL(for: record)) }
+        records.removeAll { $0.id == id }; indexWrites += 1
+    }
 }
 @MainActor final class MacDownloadLocations {
     static let shared = MacDownloadLocations()
@@ -703,6 +718,28 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("another account signing in after a sign-out ends every transfer the previous account left unfinished",
               [heldRunning, heldWaiting, heldPaused].allSatisfy { handedOver.store.record(id: $0.id) == nil })
         check("no request carries a departed account's address after its sign-out", asked(handedOver) == askedAtSignOut)
+
+        // A boundary that changes many records writes the index once for each kind of change, not once per record.
+        VortXSyncManager.shared.sign(in: nil)
+        let many = reset(); many.maxConcurrentDownloads = 0
+        many.applyAccountBoundary(.signedOut)
+        var guestQueue: [DownloadRecord] = []
+        for index in 0..<6 { guestQueue.append(await queue(many, "many-guest-\(index)")) }
+        VortXSyncManager.shared.sign(in: accountA)
+        let writesBeforeClaim = many.store.indexWrites
+        many.applyAccountBoundary(.account(accountID(accountA)))
+        check("an account taking six transfers the signed-out device queued writes the index once",
+              many.store.indexWrites - writesBeforeClaim == 1
+                && guestQueue.allSatisfy { many.store.record(id: $0.id)?.ownerAccountID == accountID(accountA) })
+        for record in guestQueue {
+            many.store.update(id: record.id) { $0.state = .completed; $0.headers = ["Authorization": "ordinary-direct-header"] }
+        }
+        VortXSyncManager.shared.sign(in: nil)
+        let writesBeforeSignOut = many.store.indexWrites
+        many.applyAccountBoundary(.signedOut)
+        check("a sign-out that forgets the address of six finished downloads writes the index once",
+              many.store.indexWrites - writesBeforeSignOut == 1
+                && guestQueue.allSatisfy { many.store.record(id: $0.id)?.headers == nil && many.store.record(id: $0.id)?.remoteURL == "" })
 
         // Another account replacing the signed-in one in place.
         VortXSyncManager.shared.sign(in: accountA)

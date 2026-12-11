@@ -134,22 +134,24 @@ check(ordered(apply, [
   'boundaryOwner = owner',
   'let items = store.records.map { boundaryItem($0) }',
   'DownloadAccountBoundary.plan(for: owner, items: items, firstOwner: firstOwner)',
-  'for id in plan.retire + plan.hold where store.record(id: id)?.state == .queued {',
+  'store.update(ids: (plan.retire + plan.hold).filter { store.record(id: $0)?.state == .queued }) {',
   '$0.state = .paused',
+  'store.update(ids: plan.hold) { $0.heldForOwner = true }',
   'for id in plan.hold {',
-  '$0.heldForOwner = true',
   'pause(id: id)',
-  'for id in plan.retire {',
-  'cancel(id: id)',
-  'forgetAddress(id: id)',
-  'for id in plan.forgetAddress { forgetAddress(id: id) }',
+  'for id in plan.retire { cancel(id: id) }',
+  'forgetAddress(ids: plan.retire + plan.forgetAddress)',
   'if case .account(let account) = owner {',
-  'for id in plan.claim { store.update(id: id) { $0.ownerAccountID = account; $0.queuedSignedOut = nil } }',
-  'for id in plan.keepUnknown { store.update(id: id) { $0.ownerUnknown = true } }',
-  'for id in plan.resumeHeld {',
-  '$0.heldForOwner = nil',
-  'resume(id: id)',
-]), 'the download manager names the new owner first, takes every ending or held transfer out of the queue, then holds, retires, forgets, claims and restarts exactly what the policy planned');
+  'store.update(ids: plan.claim) { $0.ownerAccountID = account; $0.queuedSignedOut = nil }',
+  'store.update(ids: plan.keepUnknown) { $0.ownerUnknown = true }',
+  'store.update(ids: plan.resumeHeld) { $0.heldForOwner = nil }',
+  'for id in plan.resumeHeld where store.record(id: id)?.state == .paused { resume(id: id) }',
+]) && count(apply, 'store.update(id:') === 1,
+  'the download manager names the new owner first, takes every ending or held transfer out of the queue, then holds, retires, forgets, claims and restarts exactly what the policy planned, writing the index once for each kind of change');
+const batched = slice(read('app/SourcesShared/DownloadStore.swift'), '    func update(ids: [UUID], _ mutate: (inout DownloadRecord) -> Void) {', '\n    }\n');
+check(ordered(batched, ['var next = records', 'for id in ids {', 'mutate(&copy)', 'guard changed else { return }', 'records = next', 'persist()'])
+  && count(batched, 'persist()') === 1,
+  'a batched store update writes the index once, after every record changed');
 const item = slice(manager, '    private func boundaryItem(_ record: DownloadRecord) -> DownloadAccountBoundary.Item {', '\n    }\n');
 check(ordered(item, [
   'ownerAccountID: record.ownerAccountID, queuedSignedOut: record.queuedSignedOut == true,',
@@ -168,8 +170,8 @@ check(ordered(apply, [
   'guard !plan.isEmpty else {',
   'if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }',
   'boundaryHoldsAdmission = true',
-  'for id in plan.retire + plan.hold where store.record(id: id)?.state == .queued {',
-  'for id in plan.resumeHeld {',
+  'store.update(ids: (plan.retire + plan.hold).filter { store.record(id: $0)?.state == .queued }) {',
+  'for id in plan.resumeHeld where store.record(id: id)?.state == .paused { resume(id: id) }',
   'boundaryHoldsAdmission = false',
   'let admissionAsked = boundaryDeferredAdmission || ownerChanged',
   'admitAfterBoundary(leavesSystemTask: leavesSystemTask, admissionAsked: admissionAsked)',
@@ -215,7 +217,7 @@ check(ordered(finished, [
 const discard = slice(manager, '    private func discardUnrecordedFile(_ file: URL) {', '\n    }\n');
 check(ordered(discard, ['guard !store.records.contains(where: {', '$0.localFilename == file.lastPathComponent', 'try? FileManager.default.removeItem(at: file)']),
   'a finished file is deleted only when no record holds it');
-const forget = slice(manager, '    private func forgetAddress(id: UUID) {', '\n    }\n');
+const forget = slice(manager, '    private func forgetAddress(ids: [UUID]) {', '\n    }\n');
 check(ordered(forget, ['$0.headers = nil', 'if $0.remoteURL != Self.nativeSourceMarker { $0.remoteURL = "" }']),
   'forgetting an address drops the request headers and the resolved address, and keeps the marker that holds none');
 const hls = slice(manager, '    private func isHLSRecord(_ record: DownloadRecord) -> Bool {', '\n    }\n');

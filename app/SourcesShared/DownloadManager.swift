@@ -508,13 +508,13 @@ final class DownloadManager: NSObject, ObservableObject {
             store.record(id: id).map(awaitsReconnection) == true
         }
         // Every transfer this boundary ends or holds is taken out of the queue first, so its address is
-        // not requested again here.
-        for id in plan.retire + plan.hold where store.record(id: id)?.state == .queued {
-            store.update(id: id) { $0.state = .paused; $0.taskIdentifier = nil }
+        // not requested again here. Each kind of change below writes the index once for all its records.
+        store.update(ids: (plan.retire + plan.hold).filter { store.record(id: $0)?.state == .queued }) {
+            $0.state = .paused; $0.taskIdentifier = nil
         }
+        // Held like a pause: the address, headers and partial bytes stay for the account that queued it.
+        store.update(ids: plan.hold) { $0.heldForOwner = true }
         for id in plan.hold {
-            // Held like a pause: the address, headers and partial bytes stay for the account that queued it.
-            store.update(id: id) { $0.heldForOwner = true }
             pause(id: id)
             if store.record(id: id)?.state == .downloading {
                 // The system runs it outside this process. The reconnection pass keeps a task only for a
@@ -523,21 +523,16 @@ final class DownloadManager: NSObject, ObservableObject {
                 leavesSystemTask = true
             }
         }
-        for id in plan.retire {
-            cancel(id: id)
-            // A record whose removal is still pending, or was refused, must not be resumable meanwhile.
-            forgetAddress(id: id)
-        }
-        for id in plan.forgetAddress { forgetAddress(id: id) }
+        for id in plan.retire { cancel(id: id) }
+        // A record whose removal is still pending, or was refused, must not be resumable meanwhile.
+        forgetAddress(ids: plan.retire + plan.forgetAddress)
         if case .account(let account) = owner {
-            for id in plan.claim { store.update(id: id) { $0.ownerAccountID = account; $0.queuedSignedOut = nil } }
+            store.update(ids: plan.claim) { $0.ownerAccountID = account; $0.queuedSignedOut = nil }
         }
-        for id in plan.keepUnknown { store.update(id: id) { $0.ownerUnknown = true } }
-        for id in plan.resumeHeld {
-            store.update(id: id) { $0.heldForOwner = nil }
-            // One that failed while held (a native source that closed) keeps its own retry state.
-            if store.record(id: id)?.state == .paused { resume(id: id) }
-        }
+        store.update(ids: plan.keepUnknown) { $0.ownerUnknown = true }
+        store.update(ids: plan.resumeHeld) { $0.heldForOwner = nil }
+        // One that failed while held (a native source that closed) keeps its own retry state.
+        for id in plan.resumeHeld where store.record(id: id)?.state == .paused { resume(id: id) }
         boundaryHoldsAdmission = false
         let admissionAsked = boundaryDeferredAdmission || ownerChanged
         boundaryDeferredAdmission = false
@@ -596,8 +591,8 @@ final class DownloadManager: NSObject, ObservableObject {
         DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner)
     }
 
-    private func forgetAddress(id: UUID) {
-        store.update(id: id) {
+    private func forgetAddress(ids: [UUID]) {
+        store.update(ids: ids) {
             $0.headers = nil
             if $0.remoteURL != Self.nativeSourceMarker { $0.remoteURL = "" }
         }
