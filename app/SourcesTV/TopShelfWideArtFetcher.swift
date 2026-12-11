@@ -299,6 +299,34 @@ enum TopShelfWideArtFetcher {
         }
     }
 
+    /// How reading one body ended.
+    enum BodyRead: Equatable, Sendable {
+        /// The whole body, at most `maxSourceBytes`.
+        case complete(Data)
+        /// The body runs past `maxSourceBytes`; the rest is never read.
+        case tooLarge
+        /// The task was cancelled while the body was read.
+        case cancelled
+    }
+
+    /// Reads `bytes` whole, at most `maxSourceBytes`, into one byte array turned into `Data` once at the end.
+    /// Appending to `Data` one byte at a time costs several times as much for the same bytes. Leaving the sequence
+    /// early ends the request, so a body that runs past the cap is never read whole. Cancellation is looked at
+    /// every `cancellationStride` bytes.
+    static func readBody<Bytes: AsyncSequence>(_ bytes: Bytes, expectedLength: Int64) async throws -> BodyRead
+        where Bytes.Element == UInt8 {
+        var buffer: [UInt8] = []
+        if expectedLength > 0 {
+            buffer.reserveCapacity(Int(clamping: min(expectedLength, Int64(maxSourceBytes))))
+        }
+        for try await byte in bytes {
+            guard buffer.count < maxSourceBytes else { return .tooLarge }
+            if buffer.count % cancellationStride == 0, Task.isCancelled { return .cancelled }
+            buffer.append(byte)
+        }
+        return .complete(Data(buffer))
+    }
+
     // MARK: Fetching
 
     /// Ask `address` for its image and, when it is accepted, write the JPEG to `temporary`, no wider than
@@ -318,7 +346,7 @@ enum TopShelfWideArtFetcher {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("image/*", forHTTPHeaderField: "Accept")
         let http: HTTPURLResponse
-        var body = Data()
+        let body: Data
         do {
             let (bytes, response) = try await session.bytes(for: request)
             guard let reply = response as? HTTPURLResponse, let final = reply.url, isSecure(final) else {
@@ -326,14 +354,10 @@ enum TopShelfWideArtFetcher {
             }
             if let refusal = headRefusal(statusCode: reply.statusCode, mimeType: reply.mimeType,
                                          expectedLength: reply.expectedContentLength) { return refusal }
-            if reply.expectedContentLength > 0 {
-                body.reserveCapacity(Int(clamping: min(reply.expectedContentLength, Int64(maxSourceBytes))))
-            }
-            for try await byte in bytes {
-                // Leaving the sequence ends the request, so a body that runs past the cap is never read whole.
-                guard body.count < maxSourceBytes else { return .refusedSize }
-                if body.count % cancellationStride == 0, Task.isCancelled { return .cancelled }
-                body.append(byte)
+            switch try await readBody(bytes, expectedLength: reply.expectedContentLength) {
+            case .tooLarge: return .refusedSize
+            case .cancelled: return .cancelled
+            case let .complete(read): body = read
             }
             http = reply
         } catch {

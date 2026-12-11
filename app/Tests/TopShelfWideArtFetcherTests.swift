@@ -192,6 +192,43 @@ check(tiff.map { Fetcher.encodeJPEG($0, maxPixelWidth: Fetcher.maxPixelWidth) ==
 
 // MARK: The head of a response
 
+section("a body is read into one byte buffer, up to the cap")
+struct Zeros: AsyncSequence, Sendable {
+    typealias Element = UInt8
+    let count: Int
+    struct AsyncIterator: AsyncIteratorProtocol {
+        var left: Int
+        mutating func next() async -> UInt8? {
+            guard left > 0 else { return nil }
+            left -= 1
+            return 0
+        }
+    }
+    func makeAsyncIterator() -> AsyncIterator { AsyncIterator(left: count) }
+}
+final class BodyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Fetcher.BodyRead?
+    func set(_ read: Fetcher.BodyRead?) { lock.lock(); stored = read; lock.unlock() }
+    var value: Fetcher.BodyRead? { lock.lock(); defer { lock.unlock() }; return stored }
+}
+func readZeros(_ count: Int, cancelledFirst: Bool = false) -> Fetcher.BodyRead? {
+    let box = BodyBox()
+    let done = DispatchSemaphore(value: 0)
+    let task = Task.detached { () async -> Void in
+        if cancelledFirst { while !Task.isCancelled { await Task.yield() } }
+        box.set(try? await Fetcher.readBody(Zeros(count: count), expectedLength: Int64(count)))
+        done.signal()
+    }
+    if cancelledFirst { task.cancel() }
+    done.wait()
+    return box.value
+}
+check(readZeros(3) == .complete(Data([0, 0, 0])), "a short body is read whole")
+check(readZeros(Fetcher.maxSourceBytes) == .complete(Data(count: Fetcher.maxSourceBytes)), "a body of exactly the cap is read whole")
+check(readZeros(Fetcher.maxSourceBytes + 1) == .tooLarge, "a body one byte over the cap is refused before it is read whole")
+check(readZeros(3, cancelledFirst: true) == .cancelled, "a cancelled task stops reading")
+
 section("the head of a response")
 check(Fetcher.headRefusal(statusCode: 404, mimeType: "image/jpeg", expectedLength: 1000) == .refusedStatus,
       "a missing image is refused before its body is read")

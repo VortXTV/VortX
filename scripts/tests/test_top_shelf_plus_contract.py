@@ -1429,6 +1429,27 @@ def decode_queue_contract(fetcher: str) -> None:
 
 
 INSPECTED = "private static func inspected("
+READ_BODY = "static func readBody<"
+READ_LOOP = ("var buffer: [UInt8] = [] if expectedLength > 0 { buffer.reserveCapacity(Int(clamping: "
+             "min(expectedLength, Int64(maxSourceBytes)))) } for try await byte in bytes { "
+             "guard buffer.count < maxSourceBytes else { return .tooLarge } "
+             "if buffer.count % cancellationStride == 0, Task.isCancelled { return .cancelled } "
+             "buffer.append(byte) } return .complete(Data(buffer))")
+FETCH_READ = "switch try await readBody(bytes, expectedLength: reply.expectedContentLength) {"
+
+
+def body_read_contract(fetcher: str) -> None:
+    """A body is read into one byte array under the cap and turned into `Data` once, never appended byte by byte.
+
+    Appending one byte at a time to `Data` costs several times the array append for the same bytes, on every
+    image the shelf asks for. The fetch reads its one response through `readBody` alone.
+    """
+    code = scan(fetcher, keep_literals=False)
+    if squeeze(block(code, READ_BODY)) != READ_LOOP:
+        raise ValueError("a body is not read into one byte array under the cap, looking at cancellation")
+    fetch = squeeze(block(code, FETCH))
+    if FETCH_READ not in fetch or "for try await" in fetch:
+        raise ValueError("the fetch reads its body somewhere other than readBody")
 
 
 def signature_first_contract(fetcher: str) -> None:
@@ -1500,6 +1521,11 @@ def _() -> None:
                                            "        } onCancel: {\n"))
     rejects(decode_queue_contract, changed(fetcher, "        guard ticket?.isCancelled != true,\n              let destination",
                                            "        guard let destination"))
+
+
+@check("a body is read into one byte array under the cap, through readBody alone")
+def _() -> None:
+    body_read_contract(read(FETCHER))
 
 
 @check("ImageIO reads a body only after its signature, and checks the type before counting frames")
