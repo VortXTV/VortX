@@ -1399,7 +1399,10 @@ struct TVPlayerView: View {
                 resumeSeconds = 0   // selftest / no library context, nothing to resume
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+        // UserDefaults posts on the writing thread, and defaults are written off main while this player is up
+        // (the usenet memory saves on its own queue after a release's first frame). Main-actor action: hop first.
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in
             refreshAutoSkipSettings()
         }
         .onReceive(PlaybackTitleQueue.shared.$change) { _ in
