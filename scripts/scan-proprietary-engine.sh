@@ -173,6 +173,9 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #        holds, but a checksum test on every 512-byte block would refuse genuine files by chance.
 #      - RAR 1.4 archives ("RE~^", four printable bytes) and formats not named here (cab, cpio,
 #        arj, lzh, dmg, iso and the like).
+#      - A zip member name given by a Unicode path extra field (0x7075) in its local header.
+#        libarchive writes the member under that name, while the name rules read the name the
+#        directory gives. The member body is still held to every other rule.
 #    And the baseline route trusts what it is told. The pre-push hook reads the baseline at the
 #    destination's default branch as this clone's remote-tracking refs record it, so refs moved
 #    by hand (git update-ref, git remote set-head to a branch anyone pushed) or an unreviewed
