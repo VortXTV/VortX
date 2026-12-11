@@ -63,10 +63,14 @@ new_repo() { # <name>
     git -C "$tmp/$name" config user.email "guard-verify@vortx.invalid"
     git -C "$tmp/$name" config commit.gpgsign false
     git -C "$tmp/$name" remote add origin "file://$tmp/$name.git"
-    mkdir -p "$tmp/$name/.git/hooks" "$tmp/$name/.git/scripts"
-    cp "$SRC_HOOK" "$tmp/$name/.git/hooks/pre-push"
-    cp "$SRC_SCANNER" "$tmp/$name/.git/scripts/scan-proprietary-engine.sh"
-    chmod +x "$tmp/$name/.git/hooks/pre-push" "$tmp/$name/.git/scripts/scan-proprietary-engine.sh"
+    install_guard "$tmp/$name"
+}
+
+install_guard() { # <work tree>: the hook and its scanner, laid out as install-git-hooks.sh lays them out
+    mkdir -p "$1/.git/hooks" "$1/.git/scripts"
+    cp "$SRC_HOOK" "$1/.git/hooks/pre-push"
+    cp "$SRC_SCANNER" "$1/.git/scripts/scan-proprietary-engine.sh"
+    chmod +x "$1/.git/hooks/pre-push" "$1/.git/scripts/scan-proprietary-engine.sh"
 }
 
 # --- 1. fires: engine content to a remote whose visibility cannot be established --------
@@ -189,17 +193,21 @@ git -C "$tmp/artso" add -f vortx-core-free/libfoo.so
 git -C "$tmp/artso" commit --quiet -m "native library"
 push_expect_artifact artso "force-added .so is refused" ""
 
-# A genuine file can be refused by chance. The refusal has to name the one reviewed route for it,
-# the exact-blob artifact baseline that lists the Gradle wrapper jar, and say it takes a reviewed
-# commit, so nobody renames or re-encodes a file to get it past the probe.
+# A genuine file can be refused by chance. The refusal has to name the one reviewed route for it:
+# a reviewed commit that lists the exact blob and path in the artifact baseline lands on the
+# default branch first, then a fetch and a second push. Nobody renames or re-encodes a file to get
+# it past the probe.
 out="$(cd "$tmp/artso" && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin main 2>&1)"
 rc=$?
 if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT' \
    && printf '%s' "$out" | grep -qF '.github/engine-leak-artifact-baseline.txt' \
-   && printf '%s' "$out" | grep -qF 'reviewed commit'; then
-    ok "artifacts: the refusal names the exact-blob baseline and a reviewed commit (exit $rc)"
+   && printf '%s' "$out" | grep -qF 'reviewed commit' \
+   && printf '%s' "$out" | grep -qF 'lands on the default branch' \
+   && printf '%s' "$out" | grep -qF 'git fetch origin' \
+   && printf '%s' "$out" | grep -qF 'Do not rename or re-encode the file'; then
+    ok "artifacts: the refusal names the reviewed baseline route: default branch first, then fetch (exit $rc)"
 else
-    bad "artifacts: the refusal does not name the exact-blob baseline and a reviewed commit (exit $rc)"
+    bad "artifacts: the refusal does not name the reviewed baseline route (exit $rc)"
     printf '%s\n' "$out" | sed 's/^/      /' >&2
 fi
 
@@ -445,21 +453,26 @@ note_expect() { # <probe output> <dir> <file:reason>...: the archive note for ea
     done
 }
 
+push_branch() { # <repo> <branch>: pushes the branch to origin, setting push_out and push_rc
+    push_out="$(cd "$tmp/$1" \
+        && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin "$2" 2>&1)"
+    push_rc=$?
+}
+
 push_refuses() { # <repo> <branch> <label> <rule> <path>...: pushing the branch to origin is refused, naming every path with that rule
-    local name="$1" branch="$2" label="$3" rule="$4" out rc path missed=0
+    local name="$1" branch="$2" label="$3" rule="$4" path missed=0
     shift 4
-    out="$(cd "$tmp/$name" \
-        && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin "$branch" 2>&1)"
-    rc=$?
+    push_branch "$name" "$branch"
     for path in "$@"; do
-        if [ "$rc" -ne 0 ] && probe_has "$(printf '%s\n' "$out" | sed 's/^[[:space:]]*//')" "$path" "$rule"; then
+        if [ "$push_rc" -ne 0 ] \
+           && probe_has "$(printf '%s\n' "$push_out" | sed 's/^[[:space:]]*//')" "$path" "$rule"; then
             ok "artifacts: $label: the push is refused and names $path ($rule)"
         else
-            bad "artifacts: $label: the push did not refuse $path by the $rule rule (exit $rc)"
+            bad "artifacts: $label: the push did not refuse $path by the $rule rule (exit $push_rc)"
             missed=1
         fi
     done
-    [ "$missed" -eq 0 ] || printf '%s\n' "$out" | sed 's/^/      /' >&2
+    [ "$missed" -eq 0 ] || printf '%s\n' "$push_out" | sed 's/^/      /' >&2
 }
 
 put_text() { # <repo> <path>...: plain text at each path, no header bytes of any kind
@@ -1062,10 +1075,10 @@ probe_expect artformats magic $formats_magic
 probe_expect artformats archive $formats_stub
 push_expect_artifact artformats "bzip2, zstd, lz4, RAR, v7 tar and stub-prefixed RAR and 7z data are refused at push time" ""
 
-# The artifact baseline lists blobs already public, as "<blob-oid> <path> # <reason>". CI filters
-# probe output through it with the scanner's artifact-baseline mode. The key is the exact blob
-# at the exact path: a changed blob at a baselined path is reported again, and so is a
-# baselined blob at any other path. The pre-push hook applies no baseline at all.
+# The artifact baseline lists blobs already public, or reviewed, as "<blob-oid> <path> # <reason>".
+# CI and the pre-push hook filter probe output through it with the scanner's artifact-baseline
+# mode. The key is the exact blob at the exact path: a changed blob at a baselined path is
+# reported again, and so is a baselined blob at any other path.
 new_repo artbase
 mkdir -p "$tmp/artbase/gradle/wrapper" "$tmp/artbase/libs"
 mkbin jar "$tmp/artbase/gradle/wrapper/gradle-wrapper.jar" one
@@ -1138,6 +1151,19 @@ else
     printf '%s\n' "$filter_out" | sed 's/^/      /' >&2
 fi
 
+# A baseline line that is not blank, a comment or an entry is an error too, not a line that
+# lists nothing: a mistyped entry must not pass for a reviewed one, nor a file that is not a
+# baseline at all.
+printf '# test baseline\n\n%s gradle/wrapper/gradle-wrapper.jar # the public wrapper\nnot an entry\n' \
+    "$base_oid" > "$tmp/artbase-bad.baseline"
+baseline_filter "$tmp/artbase-bad.baseline" ""
+if [ "$filter_rc" -eq 2 ] && printf '%s' "$filter_out" | grep -q 'line 4 is not a comment or an entry'; then
+    ok "artifact baseline: a line that is not a comment or an entry is an error (filter exit 2)"
+else
+    bad "artifact baseline: a line that is not a comment or an entry gave filter exit $filter_rc"
+    printf '%s\n' "$filter_out" | sed 's/^/      /' >&2
+fi
+
 # The real baseline lists this repository's tracked Gradle wrapper jar by its exact blob, and
 # nothing else at that path.
 wrapper_path="android/gradle/wrapper/gradle-wrapper.jar"
@@ -1156,6 +1182,162 @@ else
     bad "artifact baseline: $wrapper_path blob ${real_oid:-?}: filter exit $real_rc, other blob exit $filter_rc"
     printf '%s\n' "$base_new" "$other_new" | sed 's/^/      /' >&2
 fi
+
+# The reviewed baseline route at push time. The hook filters the probe's hits through
+# .github/engine-leak-artifact-baseline.txt as it is at the destination's remote-tracking default
+# branch: the branch refs/remotes/<remote>/HEAD names, else refs/remotes/<remote>/main. It never
+# reads the file from the commits being pushed, the index or the working tree, so a push cannot
+# list its own files. A genuine image refused by chance gets through once a reviewed commit that
+# lists its exact blob and path has landed on the default branch (it carries no binary, so it
+# pushes) and been fetched. A baseline there that cannot be read, or that the artifact-baseline
+# mode rejects, refuses the push.
+ROUTE_BASELINE=".github/engine-leak-artifact-baseline.txt"
+
+push_passes() { # <repo> <branch> <label>: the push succeeds with no guard output and the remote holds the branch
+    push_branch "$1" "$2"
+    if [ "$push_rc" -eq 0 ] \
+       && ! printf '%s' "$push_out" | grep -qE 'PUSH BLOCKED|ARTIFACT|engine leak guard|scan-proprietary-engine' \
+       && [ "$(git --git-dir="$tmp/$1.git" rev-parse -q --verify "refs/heads/$2")" \
+            = "$(git -C "$tmp/$1" rev-parse "$2")" ]; then
+        ok "$3 (push exit 0, no guard output)"
+    else
+        bad "$3: push exit $push_rc"
+        printf '%s\n' "$push_out" | sed 's/^/      /' >&2
+    fi
+}
+
+push_fails_on_baseline() { # <repo> <branch> <label> <reason>: the push is refused over the baseline itself, and the remote never gets the branch
+    push_branch "$1" "$2"
+    if [ "$push_rc" -ne 0 ] && printf '%s' "$push_out" | grep -q 'PUSH BLOCKED' \
+       && printf '%s' "$push_out" | grep -qF "artifact baseline at refs/remotes/origin/main:$ROUTE_BASELINE" \
+       && printf '%s' "$push_out" | grep -qF "$4" \
+       && ! git --git-dir="$tmp/$1.git" rev-parse -q --verify "refs/heads/$2" >/dev/null; then
+        ok "$3 (push exit $push_rc, $4)"
+    else
+        bad "$3: push exit $push_rc, or the refusal does not name the baseline and $4"
+        printf '%s\n' "$push_out" | sed 's/^/      /' >&2
+    fi
+}
+
+review_push() { # <label>: commits every change in the reviewer's clone and pushes it to origin main
+    local out rc
+    git -C "$tmp/artroute-review" commit --quiet -am "$1"
+    out="$(cd "$tmp/artroute-review" && git push origin main 2>&1)"
+    rc=$?
+    if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qE 'PUSH BLOCKED|ARTIFACT'; then
+        ok "baseline route: $1: a baseline commit carries no binary and pushes (exit 0)"
+    else
+        bad "baseline route: $1: the baseline commit did not push (exit $rc)"
+        printf '%s\n' "$out" | sed 's/^/      /' >&2
+    fi
+}
+
+new_repo artroute
+mkdir -p "$tmp/artroute/.github" "$tmp/artroute/screens"
+printf '# reviewed artifact baseline\n' > "$tmp/artroute/$ROUTE_BASELINE"
+git -C "$tmp/artroute" add -A
+git -C "$tmp/artroute" commit --quiet -m "an artifact baseline that lists nothing yet"
+push_passes artroute main "baseline route: the default branch and its baseline push"
+git -C "$tmp/artroute" checkout --quiet -b shots
+mkbin png "$tmp/artroute/screens/shot.png" local-method
+git -C "$tmp/artroute" add -A
+git -C "$tmp/artroute" commit --quiet -m "a screenshot"
+route_oid="$(git -C "$tmp/artroute" rev-parse HEAD:screens/shot.png)"
+route_entry="$route_oid screens/shot.png # reviewed: a genuine screenshot"
+
+# (a) A PNG holding a zip signature by chance is refused.
+push_refuses artroute shots "baseline route: a PNG holding a zip signature by chance" archive screens/shot.png
+
+# (b) Listing it in the baseline in the same push does not help: the commit, the index and the
+# working tree all list it, and the refusal names the baseline it did read.
+printf '%s\n' "$route_entry" >> "$tmp/artroute/$ROUTE_BASELINE"
+git -C "$tmp/artroute" add -A
+git -C "$tmp/artroute" commit --quiet -m "list the screenshot in the same push"
+push_refuses artroute shots "baseline route: the PNG listed in the commits being pushed" archive screens/shot.png
+if printf '%s' "$push_out" | grep -qF "refs/remotes/origin/main:$ROUTE_BASELINE"; then
+    ok "baseline route: the refusal names the baseline it read, refs/remotes/origin/main:$ROUTE_BASELINE"
+else
+    bad "baseline route: the refusal does not name refs/remotes/origin/main:$ROUTE_BASELINE"
+    printf '%s\n' "$push_out" | sed 's/^/      /' >&2
+fi
+git -C "$tmp/artroute" reset --quiet --hard HEAD~1
+
+# (c) A reviewed commit lists it on the default branch first, from another clone. Until that is
+# fetched the push is still refused; once fetched, it passes.
+git clone --quiet --branch main "file://$tmp/artroute.git" "$tmp/artroute-review" >/dev/null 2>&1
+git -C "$tmp/artroute-review" config user.name "engine leak guard verify"
+git -C "$tmp/artroute-review" config user.email "guard-verify@vortx.invalid"
+install_guard "$tmp/artroute-review"
+printf '%s\n' "$route_entry" >> "$tmp/artroute-review/$ROUTE_BASELINE"
+review_push "list a reviewed screenshot in the artifact baseline"
+push_refuses artroute shots "baseline route: before the reviewed entry is fetched" archive screens/shot.png
+git -C "$tmp/artroute" fetch --quiet origin
+push_passes artroute shots "baseline route: once the reviewed entry on the default branch is fetched, the PNG pushes"
+
+# The default branch is the one refs/remotes/origin/HEAD names, when it names one. Pointed at a
+# branch whose baseline lists nothing, the same PNG in a new commit is refused although
+# origin/main lists it; pointed back at main, it passes.
+git -C "$tmp/artroute" push --quiet origin "$(git -C "$tmp/artroute" rev-list --max-parents=0 origin/main):refs/heads/trunk" >/dev/null 2>&1
+git -C "$tmp/artroute" remote set-head origin trunk >/dev/null
+git -C "$tmp/artroute" checkout --quiet -b shots-again origin/main
+mkdir -p "$tmp/artroute/screens"
+git -C "$tmp/artroute" show shots:screens/shot.png > "$tmp/artroute/screens/shot.png"
+git -C "$tmp/artroute" add -A
+git -C "$tmp/artroute" commit --quiet -m "the screenshot again"
+push_refuses artroute shots-again "baseline route: origin/HEAD names a branch whose baseline lists nothing" archive screens/shot.png
+git -C "$tmp/artroute" remote set-head origin main >/dev/null
+push_passes artroute shots-again "baseline route: origin/HEAD names main again, the PNG pushes"
+
+# (d) A changed blob at the reviewed path is refused, and the refusal names the new blob.
+git -C "$tmp/artroute" checkout --quiet shots
+mkbin png "$tmp/artroute/screens/shot.png" local-name
+git -C "$tmp/artroute" add -A
+git -C "$tmp/artroute" commit --quiet -m "a different screenshot at the reviewed path"
+changed_png="$(git -C "$tmp/artroute" rev-parse HEAD:screens/shot.png)"
+push_refuses artroute shots "baseline route: a changed blob at the reviewed path" archive screens/shot.png
+if [ "$changed_png" != "$route_oid" ] && printf '%s' "$push_out" | grep -q " $changed_png archive\$"; then
+    ok "baseline route: the refusal names the changed blob $changed_png"
+else
+    bad "baseline route: the refusal does not name the changed blob $changed_png"
+    printf '%s\n' "$push_out" | sed 's/^/      /' >&2
+fi
+git -C "$tmp/artroute" reset --quiet --hard HEAD~1
+
+# (e) The reviewed blob at another path is refused.
+cp "$tmp/artroute/screens/shot.png" "$tmp/artroute/screens/copy.png"
+git -C "$tmp/artroute" add -A
+git -C "$tmp/artroute" commit --quiet -m "the reviewed screenshot, elsewhere"
+push_refuses artroute shots "baseline route: the reviewed blob at another path" archive screens/copy.png
+git -C "$tmp/artroute" reset --quiet --hard HEAD~1
+
+# (f) A baseline at the remote tip that the artifact-baseline mode rejects fails the push closed,
+# although it still lists the PNG.
+printf 'this line is not an entry\n' >> "$tmp/artroute-review/$ROUTE_BASELINE"
+review_push "a malformed line in the artifact baseline"
+git -C "$tmp/artroute" fetch --quiet origin
+git -C "$tmp/artroute" checkout --quiet -b shots-bad origin/main
+mkdir -p "$tmp/artroute/screens"
+git -C "$tmp/artroute" show shots:screens/shot.png > "$tmp/artroute/screens/shot.png"
+git -C "$tmp/artroute" add -A
+git -C "$tmp/artroute" commit --quiet -m "the screenshot over a malformed baseline"
+push_fails_on_baseline artroute shots-bad \
+    "baseline route: a baseline at the remote tip that the artifact-baseline mode rejects fails closed" \
+    "not a comment or an entry"
+
+# A baseline path at the remote tip that is not a regular file cannot be read as one: refused.
+new_repo artroutedir
+mkdir -p "$tmp/artroutedir/$ROUTE_BASELINE" "$tmp/artroutedir/screens"
+printf '%s\n' "$route_entry" > "$tmp/artroutedir/$ROUTE_BASELINE/entries"
+git -C "$tmp/artroutedir" add -A
+git -C "$tmp/artroutedir" commit --quiet -m "a directory where the baseline belongs"
+push_passes artroutedir main "baseline route: a directory at the baseline path pushes when nothing is refused"
+git -C "$tmp/artroutedir" checkout --quiet -b shots
+git -C "$tmp/artroute" show shots:screens/shot.png > "$tmp/artroutedir/screens/shot.png"
+git -C "$tmp/artroutedir" add -A
+git -C "$tmp/artroutedir" commit --quiet -m "a screenshot"
+push_fails_on_baseline artroutedir shots \
+    "baseline route: a baseline path at the remote tip that is not a regular file fails closed" \
+    "is not a regular file"
 
 # Content hidden from the marker sweep. A committed .gitattributes can mark engine source
 # binary, -diff or -text, and a NUL byte makes git treat a file as binary; `git grep -I` skips
