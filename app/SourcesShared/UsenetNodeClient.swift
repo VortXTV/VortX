@@ -29,7 +29,7 @@ enum UsenetNodeClient {
         "nzb_segment_gap", "nzb_duplicate_segment", "nzb_claim_mismatch", "yenc_crc", "archive_volume_gap",
         "article_missing",
         // Every article of the release was missing on every provider tried: the release is gone, not slow.
-        "missing_on_all_providers",
+        missingOnEveryProviderCode,
     ]
 
     /// Whether `reason` is one of the engine's fixed codes: an exact code above, or an indexer's non-2xx
@@ -135,49 +135,212 @@ enum UsenetNodeClient {
         let lease: OperationLease?
     }
 
-    /// What one create learned about the release, read only from an engine that advertises release outcomes
-    /// (`"releaseOutcomes": {"version": 1}` in `/nzb/capabilities`). The post hash names the release however
-    /// many NZB links reach it; it is a fixed-shape digest, never provider or indexer text.
+    // MARK: Release outcomes (the engine's `"outcomes"` capability, version 2)
+
+    /// The engine's code for a release whose articles were missing on every provider asked. The only failure the
+    /// engine remembers as dead.
+    static let missingOnEveryProviderCode = "missing_on_every_provider"
+    static let releaseOutcomesVersion = 2
+    static let releaseOutcomesPath = "/nzb/outcomes"
+    static let forgetReleaseOutcomesPath = "/nzb/outcomes/forget"
+    /// The engine refuses a lookup with more entries in any list, or a longer link (400 invalid_request).
+    static let outcomeLookupLimit = 512
+    static let outcomeLinkByteLimit = 8192
+
+    /// What one create learned about the release, read only from an engine that advertises release outcomes.
+    /// The post hash names the release however many NZB links reach it; it is a fixed-shape digest, never
+    /// provider or indexer text.
     struct ReleaseReport: Sendable, Equatable {
-        enum Remembered: String, Sendable { case dead, played }
         /// 64 lowercase hex characters, or nil when the engine sent none or anything else.
         let postHash: String?
-        /// The verdict the engine itself has stored for this post, when it has one.
-        let remembered: Remembered?
         /// The engine reached the providers and every article was missing on all of them.
-        let missingOnAllProviders: Bool
+        let missingOnEveryProvider: Bool
         /// The create succeeded and returned a stream key.
         let opened: Bool
-
-        /// A release is dead only when every routed attempt reported it missing on every provider. A timeout,
-        /// an indexer refusal, an attempt with no report (an older engine) or no attempt at all keeps it alive.
-        static func deadAcrossAttempts(_ reports: [ReleaseReport?]) -> Bool {
-            !reports.isEmpty && reports.allSatisfy { $0?.missingOnAllProviders == true }
-        }
     }
 
-    /// Whether `/nzb/capabilities` advertises release outcomes this app understands (version 1 only).
+    /// Whether `/nzb/capabilities` advertises the release outcomes this app reads (`"outcomes"`, version 2).
     static func advertisesReleaseOutcomes(_ capabilities: Data) -> Bool {
         guard let object = try? JSONSerialization.jsonObject(with: capabilities) as? [String: Any],
-              let outcomes = object["releaseOutcomes"] as? [String: Any],
-              let version = outcomes["version"] as? Int else { return false }
-        return version == 1
+              let outcomes = object["outcomes"] as? [String: Any],
+              let version = outcomes["version"] as? NSNumber,
+              CFGetTypeID(version) == CFNumberGetTypeID() else { return false }
+        return version == NSNumber(value: releaseOutcomesVersion)
     }
 
     /// The release report in one `/nzb/create` answer. Anything outside the fixed shapes is dropped.
     static func releaseReport(statusCode: Int, body: Data) -> ReleaseReport {
         let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
-        let hash = (object?["postHash"] as? String).flatMap { value -> String? in
-            guard value.utf8.count == 64,
-                  value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
-            return value
-        }
-        let remembered = (object?["releaseVerdict"] as? String).flatMap(ReleaseReport.Remembered.init(rawValue:))
         let succeeded = (200...299).contains(statusCode)
         let key = object?["key"] as? String
-        return ReleaseReport(postHash: hash, remembered: remembered,
-                             missingOnAllProviders: !succeeded && object?["error"] as? String == "missing_on_all_providers",
+        return ReleaseReport(postHash: postHash(object?["postHash"]),
+                             missingOnEveryProvider: !succeeded && object?["error"] as? String == missingOnEveryProviderCode,
                              opened: succeeded && !(key ?? "").isEmpty)
+    }
+
+    private static func postHash(_ value: Any?) -> String? {
+        guard let value = value as? String, value.utf8.count == 64,
+              value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        return value
+    }
+
+    /// What the engine remembers about one link or post (`POST /nzb/outcomes`). A dead verdict comes only from a
+    /// link whose NZB lists the very articles found missing; a dead hint says another NZB of the same post was
+    /// dead, and must never be shown or ranked as dead. Times are the engine's Unix seconds.
+    enum ReleaseOutcome: Sendable, Equatable {
+        /// A link or post the engine knows, with no verdict standing.
+        case known(postHash: String)
+        case dead(postHash: String, at: TimeInterval, expires: TimeInterval)
+        case played(postHash: String, at: TimeInterval, expires: TimeInterval)
+        case deadHint(postHash: String, at: TimeInterval, expires: TimeInterval)
+
+        var postHash: String {
+            switch self {
+            case .known(let hash), .dead(let hash, _, _), .played(let hash, _, _), .deadHint(let hash, _, _): return hash
+            }
+        }
+    }
+
+    /// One lookup, already inside the engine's limits. `servers` holds provider endpoints only.
+    struct OutcomeLookup: Sendable, Equatable {
+        let nzbURLs: [String]
+        let postHashes: [String]
+        let servers: [String]
+    }
+
+    /// The engine's answer, entry for entry in request order (nil: nothing known).
+    struct ReleaseOutcomes: Sendable, Equatable {
+        let links: [ReleaseOutcome?]
+        let posts: [ReleaseOutcome?]
+    }
+
+    /// Builds a lookup the engine accepts: at most `outcomeLookupLimit` links (each at most
+    /// `outcomeLinkByteLimit` bytes) and well-formed post hashes, each once, in order. Each saved server is
+    /// reduced to the provider endpoint the engine compares (`scheme://host:port` plus the connection count
+    /// path its parser requires), so no account name or password ever leaves in a lookup.
+    static func outcomeLookup(nzbURLs: [String], postHashes: [String], servers: [String]) -> OutcomeLookup {
+        func unique(_ values: [String]) -> [String] {
+            var seen = Set<String>()
+            return values.filter { seen.insert($0).inserted }
+        }
+        let links = unique(nzbURLs.filter { !$0.isEmpty && $0.utf8.count <= outcomeLinkByteLimit })
+        let posts = unique(postHashes.compactMap { postHash($0) })
+        let endpoints = unique(servers.compactMap(outcomeServer))
+        return OutcomeLookup(nzbURLs: Array(links.prefix(outcomeLookupLimit)),
+                             postHashes: Array(posts.prefix(outcomeLookupLimit)),
+                             servers: Array(endpoints.prefix(outcomeLookupLimit)))
+    }
+
+    /// `nntps://user:password@News.Example:563/8` -> `nntps://news.example:563/1`. Nil for anything that is not
+    /// an NNTP server the engine would accept.
+    static func outcomeServer(_ raw: String) -> String? {
+        guard var parts = URLComponents(string: raw), let scheme = parts.scheme?.lowercased(),
+              scheme == "nntp" || scheme == "nntps", let host = parts.percentEncodedHost, !host.isEmpty,
+              parts.query == nil, parts.fragment == nil else { return nil }
+        let port = parts.port ?? (scheme == "nntps" ? 563 : 119)
+        guard (1...65535).contains(port) else { return nil }
+        parts = URLComponents()
+        parts.scheme = scheme
+        parts.percentEncodedHost = host.lowercased()
+        parts.port = port
+        parts.path = "/1"
+        return parts.string
+    }
+
+    /// The JSON body of a lookup; `servers` is left out when empty, so the engine judges by the providers it
+    /// last used.
+    static func outcomeLookupBody(_ lookup: OutcomeLookup) -> Data? {
+        var body: [String: Any] = ["nzbUrls": lookup.nzbURLs, "postHashes": lookup.postHashes]
+        if !lookup.servers.isEmpty { body["servers"] = lookup.servers }
+        return try? JSONSerialization.data(withJSONObject: body)
+    }
+
+    /// One answer entry. A posts entry is never dead: a lookup by post hash alone can only hint. Anything
+    /// malformed reads as nothing known; an unknown outcome reads as known without a verdict.
+    static func releaseOutcome(_ entry: Any?, fromPosts: Bool) -> ReleaseOutcome? {
+        guard let entry = entry as? [String: Any], let hash = postHash(entry["postHash"]) else { return nil }
+        func seconds(_ value: Any?) -> TimeInterval? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFNumberGetTypeID() else { return nil }
+            return number.doubleValue
+        }
+        if let hint = entry["deadHint"] as? [String: Any] {
+            guard let at = seconds(hint["at"]), let expires = seconds(hint["expires"]) else { return .known(postHash: hash) }
+            return .deadHint(postHash: hash, at: at, expires: expires)
+        }
+        guard let outcome = entry["outcome"] as? String,
+              let at = seconds(entry["at"]), let expires = seconds(entry["expires"]) else { return .known(postHash: hash) }
+        switch outcome {
+        case "dead": return fromPosts ? .deadHint(postHash: hash, at: at, expires: expires)
+                                      : .dead(postHash: hash, at: at, expires: expires)
+        case "played": return .played(postHash: hash, at: at, expires: expires)
+        default: return .known(postHash: hash)
+        }
+    }
+
+    /// The engine's answer to `lookup`, or nil for a refusal or an answer that does not match the request.
+    static func releaseOutcomes(statusCode: Int, body: Data, for lookup: OutcomeLookup) -> ReleaseOutcomes? {
+        guard statusCode == 200, let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let links = object["links"] as? [Any], let posts = object["posts"] as? [Any],
+              links.count == lookup.nzbURLs.count, posts.count == lookup.postHashes.count else { return nil }
+        return ReleaseOutcomes(links: links.map { releaseOutcome($0, fromPosts: false) },
+                               posts: posts.map { releaseOutcome($0, fromPosts: true) })
+    }
+
+    /// How one lookup went: answered, an engine that does not advertise release outcomes, or no answer.
+    enum OutcomeLookupResult: Sendable, Equatable {
+        case answered(ReleaseOutcomes)
+        case notAdvertised
+        case failed
+    }
+
+    /// Asks the local engine what it remembers about `lookup`'s links and posts. Only a literal loopback engine
+    /// that advertises release outcomes is asked; nothing is sent to any other.
+    static func lookUpReleaseOutcomes(base: String, lookup: OutcomeLookup, session: URLSession) async -> ReleaseOutcomes? {
+        if case .answered(let outcomes) = await releaseOutcomesLookup(base: base, lookup: lookup, session: session) {
+            return outcomes
+        }
+        return nil
+    }
+
+    static func releaseOutcomesLookup(base: String, lookup: OutcomeLookup, session: URLSession) async -> OutcomeLookupResult {
+        guard let origin = NativeTransportPolicy.localControlBase(base) else { return .failed }
+        switch await advertisesReleaseOutcomes(origin: origin, session: session) {
+        case false?: return .notAdvertised
+        case nil: return .failed
+        case true?: break
+        }
+        guard let payload = outcomeLookupBody(lookup) else { return .failed }
+        var request = URLRequest(url: origin.appendingPathComponent(String(releaseOutcomesPath.dropFirst())))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = payload
+        request.timeoutInterval = 4
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, response) = try? await session.data(for: request, delegate: NoRedirects()),
+              let outcomes = releaseOutcomes(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
+                                             body: data, for: lookup) else { return .failed }
+        return .answered(outcomes)
+    }
+
+    /// Asks the local engine to forget every release it remembers. True once the engine answered 204.
+    static func forgetReleaseOutcomes(base: String, session: URLSession) async -> Bool {
+        guard let origin = NativeTransportPolicy.localControlBase(base),
+              await advertisesReleaseOutcomes(origin: origin, session: session) == true else { return false }
+        var request = URLRequest(url: origin.appendingPathComponent(String(forgetReleaseOutcomesPath.dropFirst())))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 4
+        guard let (_, response) = try? await session.data(for: request, delegate: NoRedirects()) else { return false }
+        return (response as? HTTPURLResponse)?.statusCode == 204
+    }
+
+    /// nil when the engine could not be asked.
+    private static func advertisesReleaseOutcomes(origin: URL, session: URLSession) async -> Bool? {
+        var probe = URLRequest(url: origin.appendingPathComponent("nzb/capabilities"))
+        probe.timeoutInterval = 2
+        probe.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (capabilities, response) = try? await session.data(for: probe, delegate: NoRedirects()),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return advertisesReleaseOutcomes(capabilities)
     }
 
     /// One native create, not one server. Copies of a playback reference share this lease; explicit
@@ -454,7 +617,7 @@ enum UsenetLocalFailure: Equatable {
     case incomplete
     case providersCouldNotFetch
     /// Every article of the release was missing on every provider tried: removed or expired everywhere.
-    case missingOnAllProviders
+    case missingOnEveryProvider
     case tooLarge
     case other
 
@@ -462,8 +625,8 @@ enum UsenetLocalFailure: Equatable {
                                           "nzb_claim_mismatch", "yenc_crc", "archive_volume_gap", "article_missing"]
 
     init(reason: String) {
-        if reason.contains("missing_on_all_providers") {
-            self = .missingOnAllProviders
+        if reason.contains(UsenetNodeClient.missingOnEveryProviderCode) {
+            self = .missingOnEveryProvider
         } else if let range = reason.range(of: "nzb_indexer_error") {
             let code = reason[range.upperBound...].hasPrefix("_code_")
                 ? Int(reason[range.upperBound...].dropFirst("_code_".count)) : nil
@@ -499,7 +662,7 @@ enum UsenetLocalFailure: Equatable {
     /// still be on TorBox's.
     static func cloudCanRecover(_ reason: String) -> Bool {
         switch UsenetLocalFailure(reason: reason) {
-        case .providerTimeout, .incomplete, .unsupportedArchive, .missingOnAllProviders: return true
+        case .providerTimeout, .incomplete, .unsupportedArchive, .missingOnEveryProvider: return true
         default: return false
         }
     }
@@ -525,7 +688,7 @@ enum UsenetFailureMessage {
             return "This NZB is incomplete or damaged, so it can't be played from your usenet providers. Try another release."
         case .providersCouldNotFetch:
             return "Your usenet providers couldn't fetch this release. It may have been removed or be incomplete. Try another release."
-        case .missingOnAllProviders:
+        case .missingOnEveryProvider:
             return "This release is no longer available on any of your usenet providers. Try another release."
         case .tooLarge:
             return "This release is too large to open on this device right now. Try another release."

@@ -72,7 +72,7 @@ private enum UsenetReleaseMemoryTests {
         reportParsing()
         await wire()
         await memory()
-        resolverOutcomes()
+        await resolverOutcomes()
         providerChanges()
         await backgroundChangeWhileMainReads()
         if failures > 0 {
@@ -83,61 +83,56 @@ private enum UsenetReleaseMemoryTests {
     }
 
     static func vocabulary() {
-        check(UsenetNodeClient.isNativeReason("missing_on_all_providers"),
-              "the missing-on-every-provider code is in the fixed vocabulary")
-        check(UsenetLocalFailure(reason: "http_502_missing_on_all_providers") == .missingOnAllProviders,
+        let missing = UsenetNodeClient.missingOnEveryProviderCode
+        check(missing == "missing_on_every_provider", "the missing code is the engine's")
+        check(UsenetNodeClient.isNativeReason(missing), "the missing-on-every-provider code is in the fixed vocabulary")
+        check(UsenetLocalFailure(reason: "http_502_\(missing)") == .missingOnEveryProvider,
               "the missing-on-every-provider code has its own failure kind")
         check(UsenetLocalFailure(reason: "http_502_provider_unavailable") == .providersCouldNotFetch,
               "provider_unavailable keeps its own meaning")
         check(UsenetLocalFailure(reason: "http_502_article_missing") == .incomplete,
               "a single missing article stays an incomplete release")
-        let message = UsenetFailureMessage.forLocalReason("http_502_missing_on_all_providers") ?? ""
+        let message = UsenetFailureMessage.forLocalReason("http_502_\(missing)") ?? ""
         check(message.contains("any of your usenet providers") && !message.lowercased().contains("engine"),
               "the viewer copy is plain and never names an engine")
-        check(UsenetLocalFailure.cloudCanRecover("http_502_missing_on_all_providers"),
+        check(UsenetLocalFailure.cloudCanRecover("http_502_\(missing)"),
               "TorBox may still fetch a release missing on the viewer's own providers")
         check(!UsenetLocalFailure.cloudCanRecover("http_502_nzb_indexer_error"),
               "an indexer refusal is still never sent to TorBox")
     }
 
     static func reportParsing() {
-        let advertised = capabilitiesV1 + #","releaseOutcomes":{"version":1}}"#
+        let advertised = capabilitiesV1 + #","outcomes":{"version":2}}"#
         check(UsenetNodeClient.advertisesReleaseOutcomes(Data(advertised.utf8)),
-              "version 1 release outcomes are read")
+              "version 2 release outcomes are read")
         check(!UsenetNodeClient.advertisesReleaseOutcomes(Data((capabilitiesV1 + "}").utf8)),
               "an engine without the field is not asked for release reports")
-        check(!UsenetNodeClient.advertisesReleaseOutcomes(Data((capabilitiesV1 + #","releaseOutcomes":{"version":2}}"#).utf8)),
+        check(!UsenetNodeClient.advertisesReleaseOutcomes(Data((capabilitiesV1 + #","outcomes":{"version":1}}"#).utf8)),
               "an unknown release outcome version is ignored")
-        check(!UsenetNodeClient.advertisesReleaseOutcomes(Data((capabilitiesV1 + #","releaseOutcomes":true}"#).utf8)),
+        check(!UsenetNodeClient.advertisesReleaseOutcomes(Data((capabilitiesV1 + #","outcomes":true}"#).utf8)),
               "a release outcome field of the wrong shape is ignored")
+        check(!UsenetNodeClient.advertisesReleaseOutcomes(Data((capabilitiesV1 + #","releaseOutcomes":{"version":1}}"#).utf8)),
+              "the old guessed field is not read")
 
         let opened = UsenetNodeClient.releaseReport(statusCode: 200,
-            body: Data(#"{"key":"abc","postHash":"\#(hashA)","releaseVerdict":"played"}"#.utf8))
-        check(opened == .init(postHash: hashA, remembered: .played, missingOnAllProviders: false, opened: true),
-              "a successful create returns the post hash and the remembered verdict")
+            body: Data(#"{"key":"abc","postHash":"\#(hashA)"}"#.utf8))
+        check(opened == .init(postHash: hashA, missingOnEveryProvider: false, opened: true),
+              "a successful create returns the post hash")
         let missing = UsenetNodeClient.releaseReport(statusCode: 502,
-            body: Data(#"{"error":"missing_on_all_providers","postHash":"\#(hashB)"}"#.utf8))
-        check(missing == .init(postHash: hashB, remembered: nil, missingOnAllProviders: true, opened: false),
+            body: Data(#"{"error":"missing_on_every_provider","postHash":"\#(hashB)"}"#.utf8))
+        check(missing == .init(postHash: hashB, missingOnEveryProvider: true, opened: false),
               "a release missing on every provider reports its hash")
-        let remembered = UsenetNodeClient.releaseReport(statusCode: 502,
-            body: Data(#"{"error":"missing_on_all_providers","postHash":"\#(hashB)","releaseVerdict":"dead"}"#.utf8))
-        check(remembered.remembered == .dead, "a remembered dead verdict is read")
         for bad in [String(hashA.dropLast()), hashA.uppercased(), hashA + "0", "../" + hashA.dropFirst(3)] {
             let report = UsenetNodeClient.releaseReport(statusCode: 200,
-                body: Data(#"{"key":"abc","postHash":"\#(bad)","releaseVerdict":"maybe"}"#.utf8))
-            check(report.postHash == nil && report.remembered == nil, "a malformed hash or verdict is dropped (\(bad.count))")
+                body: Data(#"{"key":"abc","postHash":"\#(bad)"}"#.utf8))
+            check(report.postHash == nil, "a malformed hash is dropped (\(bad.count))")
         }
         let timeout = UsenetNodeClient.releaseReport(statusCode: 504,
             body: Data(#"{"error":"provider_timeout","postHash":"\#(hashA)"}"#.utf8))
         let refused = UsenetNodeClient.releaseReport(statusCode: 502, body: Data(#"{"error":"nzb_indexer_error"}"#.utf8))
-        check(!timeout.missingOnAllProviders && !refused.missingOnAllProviders,
-              "a provider timeout or an indexer refusal is never a missing release")
-        typealias Report = UsenetNodeClient.ReleaseReport
-        check(Report.deadAcrossAttempts([missing, remembered]), "every route missing the release makes it dead")
-        check(!Report.deadAcrossAttempts([missing, timeout]), "one route that timed out keeps the release alive")
-        check(!Report.deadAcrossAttempts([missing, nil]), "a route without a report keeps the release alive")
-        check(!Report.deadAcrossAttempts([]), "no attempt is never a dead release")
-        check(!Report.deadAcrossAttempts([refused]), "an indexer refusal never records dead")
+        let guessed = UsenetNodeClient.releaseReport(statusCode: 502, body: Data(#"{"error":"missing_on_all_providers"}"#.utf8))
+        check(!timeout.missingOnEveryProvider && !refused.missingOnEveryProvider && !guessed.missingOnEveryProvider,
+              "a provider timeout, an indexer refusal or another code is never a missing release")
     }
 
     static func wire() async {
@@ -145,7 +140,7 @@ private enum UsenetReleaseMemoryTests {
         configuration.protocolClasses = [FakeEngine.self]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        let advertised = capabilitiesV1 + #","releaseOutcomes":{"version":1}}"#
+        let advertised = capabilitiesV1 + #","outcomes":{"version":2}}"#
         func create(_ reports: Reports) async throws -> UsenetNodeClient.CreatedStream {
             try await UsenetNodeClient.createStream(
                 base: "http://127.0.0.1:45679", nzbURLs: ["https://nzb.example/one.nzb"],
@@ -157,17 +152,17 @@ private enum UsenetReleaseMemoryTests {
                          createBody: #"{"key":"0123456789abcdef0123456789abcdef","postHash":"\#(hashA)"}"#)
         let openedReports = Reports()
         if let created = try? await create(openedReports) { created.lease?.close() }
-        check(openedReports.all == [.init(postHash: hashA, remembered: nil, missingOnAllProviders: false, opened: true)],
+        check(openedReports.all == [.init(postHash: hashA, missingOnEveryProvider: false, opened: true)],
               "a create on an engine that advertises release outcomes reports the post hash")
 
         FakeEngine.serve(capabilities: advertised, createStatus: 502,
-                         createBody: #"{"error":"missing_on_all_providers","postHash":"\#(hashB)"}"#)
+                         createBody: #"{"error":"missing_on_every_provider","postHash":"\#(hashB)"}"#)
         let missingReports = Reports()
         var thrown: Error?
         do { _ = try await create(missingReports) } catch { thrown = error }
-        check((thrown as? UsenetNodeClient.ClientError) == .nativeFailed(502, "missing_on_all_providers"),
+        check((thrown as? UsenetNodeClient.ClientError) == .nativeFailed(502, "missing_on_every_provider"),
               "a release missing on every provider fails with its fixed code")
-        check(missingReports.all.first?.missingOnAllProviders == true && missingReports.all.first?.postHash == hashB,
+        check(missingReports.all.first?.missingOnEveryProvider == true && missingReports.all.first?.postHash == hashB,
               "the failed create still reports the post hash")
 
         FakeEngine.serve(capabilities: capabilitiesV1 + "}", createStatus: 200,
@@ -264,32 +259,42 @@ private enum UsenetReleaseMemoryTests {
               "a captured snapshot answers the same as the memory")
     }
 
-    /// The routed resolver's actual rule for what one resolve teaches the memory.
-    static func resolverOutcomes() {
+    /// The routed resolver's actual rule for what one resolve teaches the memory. The engine keeps the dead and
+    /// played book; the memory only ties links to posts and asks the engine again.
+    static func resolverOutcomes() async {
         let suite = "usenet-release-memory-tests"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
         let memory = UsenetReleaseMemory(defaults: defaults)
+        // An earlier check's save can still land in the suite after it was cleared: start from nothing.
+        memory.forgetAll()
         let link = ["https://indexer.example/api?t=get&id=7&apikey=KEY"]
+        let sibling = ["https://other.example/api?t=get&id=9&apikey=KEY2"]
         typealias Report = UsenetNodeClient.ReleaseReport
-        let missing = Report(postHash: hashA, remembered: nil, missingOnAllProviders: true, opened: false)
-        let timedOut = Report(postHash: hashA, remembered: nil, missingOnAllProviders: false, opened: false)
-        let opened = Report(postHash: hashA, remembered: nil, missingOnAllProviders: false, opened: true)
-        let playedBefore = Report(postHash: hashA, remembered: .played, missingOnAllProviders: false, opened: true)
+        let missing = Report(postHash: hashA, missingOnEveryProvider: true, opened: false)
+        let opened = Report(postHash: hashA, missingOnEveryProvider: false, opened: true)
 
-        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [nil, nil], opened: false, excluding: [], memory: memory)
-        check(memory.recordCount == 0, "an engine without release reports teaches the memory nothing")
-        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [missing, timedOut], opened: false, excluding: [], memory: memory)
-        check(memory.verdict(forNZBURLs: link) == nil, "a route that timed out keeps the release off the dead list")
-        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [missing], opened: false, excluding: [.addonNNTP], memory: memory)
-        check(memory.verdict(forNZBURLs: link) == nil, "a resolve that skipped a route never records dead")
-        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [missing, missing], opened: false, excluding: [], memory: memory)
-        check(memory.verdict(forNZBURLs: link) == .dead, "every route missing the release records it dead")
-        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [missing, opened], opened: true, excluding: [], memory: memory)
-        check(memory.verdict(forNZBURLs: link) == nil, "a release that opened on a later route is no longer dead")
-        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [playedBefore], opened: true, excluding: [], memory: memory)
-        check(memory.verdict(forNZBURLs: link) == .played, "the engine's stored played verdict is kept")
+        let revision = memory.revision
+        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [nil, nil], opened: false, memory: memory)
+        check(memory.recordCount == 0 && memory.revision == revision && memory.staleEngineLinks().isEmpty,
+              "an engine without release reports teaches the memory nothing")
+        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [missing, missing], opened: false, memory: memory)
+        check(memory.verdict(forNZBURLs: link) == nil && memory.recordCount == 0,
+              "a missing release is never recorded dead from a report: the engine's own book says so")
+        check(memory.staleEngineLinks().contains(UsenetReleaseMemory.linkKey(link[0])) && memory.revision != revision,
+              "the engine is asked about the release again, so open lists mark it")
+        check(memory.knownPostHashes(forNZBURLs: link) == [hashA], "the post the engine read is known for lookups by post")
+        memory.recordPlayed(nzbURLs: sibling, postHash: hashA)
+        check(memory.verdict(forNZBURLs: link) == .played, "a played mark for the post reaches every link tied to it")
+        memory.applyEngineAnswers([.init(nzbURL: link[0], postHash: hashA, verdict: nil, at: 0, expires: 0)])
+        check(memory.staleEngineLinks().isEmpty, "the engine's answer settles the link")
+        UsenetLocalResolver.rememberRelease(nzbURLs: link, attempts: [missing, opened], opened: true, memory: memory)
+        check(memory.staleEngineLinks().contains(UsenetReleaseMemory.linkKey(link[0]))
+              && memory.verdict(forNZBURLs: link) == .played,
+              "a release that opened on a later route stays tied to its post and is asked about again")
+        // Its saves must land before the next check reads the same suite.
+        await memory.savesWritten()
     }
 
     /// The Beta 10 Apple TV launch freeze, in this memory's shape. The routed resolver records outcomes off the

@@ -1,0 +1,410 @@
+// The engine's usenet release outcome contract, read from the shared fixture both apps decode
+// (scripts/fixtures/usenet-release-outcomes-v1.json): the capability, the create answers and their fixed codes,
+// the POST /nzb/outcomes request and answer, and what the device memory and ranker make of a dead verdict
+// versus a dead hint. The Android unit test UsenetOutcomeContractTest decodes the same file, so the two apps
+// and the engine cannot drift apart again. No app, provider account or saved app data: the wire checks run
+// against an injected local session, and the memory runs on its own defaults suite, removed by the runner.
+// Run from repository root: bash scripts/test-usenet-release-memory.sh
+
+import Foundation
+
+private let fixturePath = "scripts/fixtures/usenet-release-outcomes-v1.json"
+/// The post hash in the fixture's literal samples.
+private let fixtureHash = "28a4d726c0ffee" + String(repeating: "0", count: 50)
+
+private func json(_ value: Any) -> Data {
+    (try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed])) ?? Data()
+}
+
+/// Serves the fixture's capability and lookup answer, and keeps every request body it was sent.
+private final class OutcomeEngine: URLProtocol, @unchecked Sendable {
+    private final class State: @unchecked Sendable {
+        let lock = NSLock()
+        var capabilities = Data()
+        var lookupStatus = 200
+        var lookupBody = Data()
+        /// Answer each listed link instead of a fixed body: dead for a link naming "dead", nothing otherwise.
+        var byLink = false
+        var bodies: [String: [Data]] = [:]
+        var sawOrigin = false
+    }
+    private static let state = State()
+    static func serve(capabilities: Data, lookupStatus: Int, lookupBody: Data, byLink: Bool = false) {
+        state.lock.withLock {
+            state.capabilities = capabilities
+            state.lookupStatus = lookupStatus
+            state.lookupBody = lookupBody
+            state.byLink = byLink
+            state.bodies = [:]
+            state.sawOrigin = false
+        }
+    }
+    static func sent(_ path: String) -> [Data] { state.lock.withLock { state.bodies[path] ?? [] } }
+    static var sawOrigin: Bool { state.lock.withLock { state.sawOrigin } }
+    /// The links of every lookup sent so far, one list per request.
+    static func askedLinks() -> [[String]] {
+        sent("/nzb/outcomes").map {
+            ((try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["nzbUrls"] as? [String]) ?? []
+        }
+    }
+
+    private static func answer(byLink body: Data) -> Data {
+        let request = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+        let links: [Any] = (request["nzbUrls"] as? [String] ?? []).map { link -> Any in
+            guard link.contains("dead") else { return NSNull() }
+            return ["postHash": fixtureHash, "outcome": "dead", "at": 1_796_990_000, "expires": 1_799_582_000] as [String: Any]
+        }
+        let posts: [Any] = (request["postHashes"] as? [String] ?? []).map { _ in NSNull() }
+        return json(["links": links, "posts": posts])
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let path = request.url!.path
+        var body = request.httpBody ?? Data()
+        if body.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read <= 0 { break }
+                body.append(buffer, count: read)
+            }
+            stream.close()
+        }
+        let origin = request.value(forHTTPHeaderField: "Origin") != nil
+        let (status, answer): (Int, Data) = Self.state.lock.withLock {
+            Self.state.bodies[path, default: []].append(body)
+            if origin { Self.state.sawOrigin = true }
+            switch path {
+            case "/nzb/capabilities": return (200, Self.state.capabilities)
+            case "/nzb/outcomes" where Self.state.byLink: return (200, Self.answer(byLink: body))
+            case "/nzb/outcomes": return (Self.state.lookupStatus, Self.state.lookupBody)
+            case "/nzb/outcomes/forget": return (204, Data())
+            default: return (404, Data())
+            }
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: answer)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@main @MainActor
+private enum UsenetOutcomeContractTests {
+    static var failures = 0
+    static func check(_ condition: Bool, _ name: String) {
+        if condition { print("PASS: \(name)") } else { failures += 1; print("FAIL: \(name)") }
+    }
+
+    static func main() async throws {
+        guard let data = FileManager.default.contents(atPath: fixturePath),
+              let fixture = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            print("FAIL: the shared fixture \(fixturePath) is readable")
+            exit(1)
+        }
+        capability(fixture)
+        createAnswers(fixture)
+        lookupRequest(fixture)
+        lookupAnswer(fixture)
+        deadVersusHint(fixture)
+        await wire(fixture)
+        await listLookups(fixture)
+        if failures > 0 {
+            print("\(failures) usenet outcome contract check(s) failed")
+            exit(1)
+        }
+        print("Usenet outcome contract checks passed")
+    }
+
+    static func capability(_ fixture: [String: Any]) {
+        let capabilities = fixture["capabilities"] as? [String: Any] ?? [:]
+        let outcomes = capabilities["outcomes"] as? [String: Any] ?? [:]
+        check(UsenetNodeClient.advertisesReleaseOutcomes(json(capabilities)),
+              "the engine's outcomes capability (version 2) is read")
+        for (index, other) in (fixture["notAdvertised"] as? [Any] ?? []).enumerated() {
+            check(!UsenetNodeClient.advertisesReleaseOutcomes(json(other)),
+                  "a capability the engine never sends is not read as outcomes (\(index))")
+        }
+        check(outcomes["missingCode"] as? String == UsenetNodeClient.missingOnEveryProviderCode,
+              "the app's missing code is the engine's")
+        check(outcomes["lookup"] as? String == UsenetNodeClient.releaseOutcomesPath
+              && outcomes["forget"] as? String == UsenetNodeClient.forgetReleaseOutcomesPath,
+              "the app asks and forgets on the engine's paths")
+        check(outcomes["hint"] as? String == "deadHint", "the engine names its hint deadHint")
+        check((outcomes["deadSeconds"] as? Int).map(TimeInterval.init) == UsenetReleaseMemory.deadLifetime
+              && (outcomes["playedSeconds"] as? Int).map(TimeInterval.init) == UsenetReleaseMemory.playedLifetime,
+              "the device memory keeps verdicts as long as the engine does")
+
+        let missing = UsenetNodeClient.missingOnEveryProviderCode
+        check(UsenetNodeClient.isNativeReason(missing), "the engine's missing code is in the fixed vocabulary")
+        check(!UsenetNodeClient.isNativeReason("missing_on_all_providers"), "the guessed missing code is gone")
+        check(UsenetLocalFailure(reason: "http_502_\(missing)") == .missingOnEveryProvider,
+              "the engine's missing code has its own failure kind")
+        check(UsenetLocalFailure.cloudCanRecover("http_502_\(missing)"),
+              "TorBox may still fetch a release missing on the viewer's own providers")
+        check(UsenetFailureMessage.forLocalReason("http_502_\(missing)")?.contains("any of your usenet providers") == true,
+              "the viewer reads a plain message for a release missing everywhere")
+    }
+
+    static func createAnswers(_ fixture: [String: Any]) {
+        for (index, sample) in (fixture["create"] as? [[String: Any]] ?? []).enumerated() {
+            let status = sample["status"] as? Int ?? 0
+            let expect = sample["expect"] as? [String: Any] ?? [:]
+            let report = UsenetNodeClient.releaseReport(statusCode: status, body: json(sample["body"] ?? [:]))
+            let wanted = UsenetNodeClient.ReleaseReport(
+                postHash: expect["postHash"] as? String,
+                missingOnEveryProvider: expect["missingOnEveryProvider"] as? Bool ?? false,
+                opened: expect["opened"] as? Bool ?? false)
+            check(report == wanted, "create answer \(index) (\(status)) reads as the contract says")
+        }
+    }
+
+    static func lookupRequest(_ fixture: [String: Any]) {
+        let lookup = fixture["lookup"] as? [String: Any] ?? [:]
+        let request = lookup["request"] as? [String: Any] ?? [:]
+        let links = request["nzbUrls"] as? [String] ?? []
+        let posts = request["postHashes"] as? [String] ?? []
+        let endpoints = request["servers"] as? [String] ?? []
+        let saved = "nntps://viewer:PROVIDER-SECRET@News.Example:563/8"
+        let built = UsenetNodeClient.outcomeLookup(nzbURLs: links, postHashes: posts, servers: [saved])
+        let body = UsenetNodeClient.outcomeLookupBody(built).flatMap {
+            try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+        } ?? [:]
+        check(body["nzbUrls"] as? [String] == links && body["postHashes"] as? [String] == posts,
+              "the lookup sends the links and post hashes in the engine's field names and order")
+        let servers = body["servers"] as? [String] ?? []
+        let text = String(decoding: UsenetNodeClient.outcomeLookupBody(built) ?? Data(), as: UTF8.self)
+        check(servers.count == 1 && !text.contains("PROVIDER-SECRET") && !text.contains("viewer") && !text.contains("@"),
+              "the lookup never sends a provider account or password")
+        check(servers.map(endpoint) == endpoints,
+              "each server the lookup sends names the engine's provider endpoint (scheme://host:port)")
+        check(Set(body.keys).isSubset(of: Set(request.keys)), "the lookup sends only fields the engine reads")
+
+        let limit = lookup["maxEntries"] as? Int ?? 0
+        let bytes = lookup["maxUrlBytes"] as? Int ?? 0
+        let many = (0...limit).map { "https://indexer.example/nzb/\($0)" }
+        let long = "https://indexer.example/nzb/" + String(repeating: "a", count: bytes)
+        let bounded = UsenetNodeClient.outcomeLookup(nzbURLs: many + [long], postHashes: posts + ["nothex"], servers: [])
+        check(bounded.nzbURLs.count == limit && !bounded.nzbURLs.contains(long),
+              "the lookup stays inside the engine's entry and link-size limits")
+        check(bounded.postHashes == posts, "only well-formed post hashes are sent")
+        let withoutServers = UsenetNodeClient.outcomeLookupBody(bounded).flatMap {
+            try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+        } ?? [:]
+        check(withoutServers["servers"] == nil, "with no saved provider the engine judges by the providers it last used")
+    }
+
+    /// `nntps://news.example:563/8` -> `nntps://news.example:563`: the part of a server the engine keeps.
+    static func endpoint(_ server: String) -> String {
+        guard let parts = URLComponents(string: server), let scheme = parts.scheme, let host = parts.host,
+              let port = parts.port else { return server }
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    static func kind(_ outcome: UsenetNodeClient.ReleaseOutcome?) -> String {
+        switch outcome {
+        case nil: return "nothing"
+        case .known?: return "known"
+        case .dead?: return "dead"
+        case .played?: return "played"
+        case .deadHint?: return "deadHint"
+        }
+    }
+
+    static func lookupAnswer(_ fixture: [String: Any]) {
+        let lookup = fixture["lookup"] as? [String: Any] ?? [:]
+        let request = lookup["request"] as? [String: Any] ?? [:]
+        let built = UsenetNodeClient.outcomeLookup(nzbURLs: request["nzbUrls"] as? [String] ?? [],
+                                                   postHashes: request["postHashes"] as? [String] ?? [], servers: [])
+        let expect = lookup["expect"] as? [String: [String]] ?? [:]
+        let answer = UsenetNodeClient.releaseOutcomes(statusCode: 200, body: json(lookup["response"] ?? [:]), for: built)
+        check(answer?.links.map(kind) == expect["links"] && answer?.posts.map(kind) == expect["posts"],
+              "the engine's literal answer reads as a dead link and a hinted post")
+        if case .dead(let hash, let at, let expires)? = answer?.links.first {
+            check(hash == built.postHashes.first && at == 1_796_990_000 && expires == 1_799_582_000,
+                  "a dead verdict keeps its post hash and lifetime")
+        } else {
+            check(false, "a dead verdict keeps its post hash and lifetime")
+        }
+        for (index, sample) in (lookup["entries"] as? [[String: Any]] ?? []).enumerated() {
+            let fromPosts = sample["from"] as? String == "posts"
+            let entry = sample["entry"] is NSNull ? nil : sample["entry"]
+            check(kind(UsenetNodeClient.releaseOutcome(entry, fromPosts: fromPosts)) == sample["expect"] as? String,
+                  "lookup entry \(index) from \(fromPosts ? "posts" : "links") reads as \(sample["expect"] ?? "?")")
+        }
+        let shortAnswer = json(["links": [], "posts": []])
+        check(UsenetNodeClient.releaseOutcomes(statusCode: 200, body: shortAnswer, for: built) == nil,
+              "an answer that does not match the request order is dropped whole")
+        let invalid = lookup["invalid"] as? [String: Any] ?? [:]
+        check(UsenetNodeClient.releaseOutcomes(statusCode: invalid["status"] as? Int ?? 0,
+                                               body: json(invalid["body"] ?? [:]), for: built) == nil,
+              "a refused lookup marks nothing")
+    }
+
+    /// A dead verdict sinks its row and reads Unavailable; a dead hint never does.
+    static func deadVersusHint(_ fixture: [String: Any]) {
+        let suite = "usenet-release-memory-tests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let lookup = fixture["lookup"] as? [String: Any] ?? [:]
+        let entries = (lookup["entries"] as? [[String: Any]] ?? []).filter { $0["from"] as? String == "links" }
+        func entry(_ expect: String) -> Any? { entries.first { $0["expect"] as? String == expect }?["entry"] }
+        let now = Date(timeIntervalSince1970: 1_796_990_060)
+        let deadLink = "https://indexer.example/getnzb/abc.nzb?apikey=K"
+        let otherLink = "https://other-indexer.example/getnzb/same-post.nzb?apikey=K2"
+        let playedLink = "https://indexer.example/getnzb/played.nzb?apikey=K"
+        let unseenLink = "https://indexer.example/getnzb/unseen.nzb?apikey=K"
+
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        memory.recordPlayed(nzbURLs: [unseenLink], postHash: nil, now: now)
+        let answers = UsenetReleaseOutcomes.engineAnswers(
+            nzbURLs: [deadLink, otherLink, playedLink, unseenLink], knownPostHashes: [nil, nil, nil, nil],
+            outcomes: UsenetNodeClient.ReleaseOutcomes(
+                links: [UsenetNodeClient.releaseOutcome(entry("dead"), fromPosts: false),
+                        UsenetNodeClient.releaseOutcome(entry("deadHint"), fromPosts: false),
+                        UsenetNodeClient.releaseOutcome(entry("played"), fromPosts: false),
+                        nil],
+                posts: []),
+            postHashes: [])
+        memory.applyEngineAnswers(answers)
+        check(memory.verdict(forNZBURLs: [deadLink], now: now) == .dead, "a dead link verdict is dead")
+        check(memory.verdict(forNZBURLs: [otherLink], now: now) == nil,
+              "another link of the post with only a dead hint is never dead")
+        check(memory.verdict(forNZBURLs: [playedLink], now: now) == .played, "a played verdict reads played")
+        check(memory.verdict(forNZBURLs: [unseenLink], now: now) == .played,
+              "a link the engine knows nothing about falls back to the device memory")
+        check(memory.verdict(forNZBURLs: [deadLink], now: Date(timeIntervalSince1970: 1_799_582_001)) == nil,
+              "an engine verdict ends when the engine says it expires")
+
+        let hintPost = UsenetReleaseOutcomes.engineAnswers(
+            nzbURLs: [otherLink], knownPostHashes: [fixtureHash],
+            outcomes: UsenetNodeClient.ReleaseOutcomes(
+                links: [nil], posts: [UsenetNodeClient.releaseOutcome(entry("dead"), fromPosts: true)]),
+            postHashes: [fixtureHash])
+        memory.applyEngineAnswers(hintPost)
+        check(memory.verdict(forNZBURLs: [otherLink], now: now) == nil,
+              "a post looked up by its hash is never dead, even if an answer says so")
+
+        let snapshot = memory.snapshot()
+        check(snapshot.verdict(forNZBURLs: [deadLink], now: now) == .dead
+              && snapshot.verdict(forNZBURLs: [otherLink], now: now) == nil,
+              "a captured snapshot keeps the dead and hint distinction")
+        let before = memory.revision
+        memory.engineAnswersStale(nzbURLs: [deadLink])
+        check(memory.revision != before && memory.staleEngineLinks().contains(UsenetReleaseMemory.linkKey(deadLink))
+              && memory.verdict(forNZBURLs: [deadLink], now: now) == nil,
+              "a link the engine may have changed is asked again and not trusted meanwhile")
+        memory.forgetAll()
+        check(memory.verdict(forNZBURLs: [playedLink], now: now) == nil, "forgetting clears the engine's answers too")
+    }
+
+    static func wire(_ fixture: [String: Any]) async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [OutcomeEngine.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let lookup = fixture["lookup"] as? [String: Any] ?? [:]
+        let request = lookup["request"] as? [String: Any] ?? [:]
+        let capabilities = json(fixture["capabilities"] ?? [:])
+        let built = UsenetNodeClient.outcomeLookup(nzbURLs: request["nzbUrls"] as? [String] ?? [],
+            postHashes: request["postHashes"] as? [String] ?? [],
+            servers: ["nntps://viewer:PROVIDER-SECRET@news.example:563/8"])
+        let base = "http://127.0.0.1:45680"
+
+        OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: json(lookup["response"] ?? [:]))
+        let answer = await UsenetNodeClient.lookUpReleaseOutcomes(base: base, lookup: built, session: session)
+        check(answer?.links.map(kind) == ["dead"] && answer?.posts.map(kind) == ["deadHint"],
+              "an engine that advertises outcomes is asked and answers in request order")
+        let sent = OutcomeEngine.sent("/nzb/outcomes").first.flatMap {
+            try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+        } ?? [:]
+        check(sent["nzbUrls"] as? [String] == built.nzbURLs && sent["postHashes"] as? [String] == built.postHashes
+              && (sent["servers"] as? [String])?.map(endpoint) == request["servers"] as? [String],
+              "the request the engine receives matches the contract")
+
+        OutcomeEngine.serve(capabilities: json(["releaseOutcomes": ["version": 1]]), lookupStatus: 200,
+                            lookupBody: json(lookup["response"] ?? [:]))
+        let older = await UsenetNodeClient.lookUpReleaseOutcomes(base: base, lookup: built, session: session)
+        check(older == nil && OutcomeEngine.sent("/nzb/outcomes").isEmpty,
+              "an engine that does not advertise outcomes is never asked")
+
+        check(await UsenetNodeClient.lookUpReleaseOutcomes(base: "http://indexer.example:80", lookup: built,
+                                                           session: session) == nil,
+              "a lookup goes only to the local engine")
+
+        let forget = fixture["forget"] as? [String: Any] ?? [:]
+        OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data())
+        let forgot = await UsenetNodeClient.forgetReleaseOutcomes(base: base, session: session)
+        check(forgot && OutcomeEngine.sent(forget["path"] as? String ?? "").count == 1,
+              "forgetting remembered releases asks the engine to forget its own")
+        check(!OutcomeEngine.sawOrigin, "no request carries an Origin header (the engine refuses those)")
+    }
+
+    /// One source list asks the engine about its usenet rows once, marks them before playback, and asks again
+    /// only for a row a play attempt may have changed, or for a new list.
+    static func listLookups(_ fixture: [String: Any]) async {
+        let suite = "usenet-release-memory-tests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [OutcomeEngine.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        final class Box: @unchecked Sendable { var base: String? }
+        let engine = Box()
+        let engineBase: @MainActor () -> String? = { engine.base }
+        let savedServers: @Sendable () -> [String] = { ["nntps://viewer:PROVIDER-SECRET@news.example:563/8"] }
+        let lookups = UsenetReleaseLookups(memory: memory, endpoint: engineBase, servers: savedServers, session: session)
+        let dead = "https://indexer.example/getnzb/dead.nzb?apikey=K"
+        let fine = "https://indexer.example/getnzb/fine.nzb?apikey=K"
+        let later = "https://indexer.example/getnzb/later-dead.nzb?apikey=K"
+        let now = Date(timeIntervalSince1970: 1_796_990_060)
+        OutcomeEngine.serve(capabilities: json(fixture["capabilities"] ?? [:]), lookupStatus: 200, lookupBody: Data(),
+                            byLink: true)
+
+        lookups.ask(nzbURLs: [dead, fine], list: "film")
+        await lookups.settled()
+        check(OutcomeEngine.askedLinks().isEmpty, "with no local engine running nothing is asked")
+        engine.base = "http://127.0.0.1:45680"
+        lookups.ask(nzbURLs: [dead, fine], list: "film")
+        await lookups.settled()
+        check(OutcomeEngine.askedLinks() == [[dead, fine]], "the list's usenet links are asked in one lookup")
+        check(memory.verdict(forNZBURLs: [dead], now: now) == .dead && memory.verdict(forNZBURLs: [fine], now: now) == nil,
+              "the engine's answer marks the dead row before anything is played")
+        let sentServers = OutcomeEngine.sent("/nzb/outcomes").first.flatMap {
+            (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["servers"] as? [String]
+        } ?? []
+        check(sentServers.map(endpoint) == ["nntps://news.example:563"], "the list's lookup names the saved providers")
+
+        lookups.ask(nzbURLs: [dead, fine], list: "film")
+        await lookups.settled()
+        check(OutcomeEngine.askedLinks().count == 1, "the same list never asks twice for the same rows")
+        lookups.ask(nzbURLs: [dead, fine, later], list: "film")
+        await lookups.settled()
+        check(OutcomeEngine.askedLinks().last == [later], "a row that arrives later is asked on its own")
+        memory.engineAnswersStale(nzbURLs: [fine])
+        lookups.ask(nzbURLs: [dead, fine, later], list: "film")
+        await lookups.settled()
+        check(OutcomeEngine.askedLinks().last == [fine], "a row a play attempt may have changed is asked again")
+        lookups.ask(nzbURLs: [dead, fine], list: "next episode")
+        await lookups.settled()
+        check(OutcomeEngine.askedLinks().last == [dead, fine], "a new source list asks again")
+
+        OutcomeEngine.serve(capabilities: json(["releaseOutcomes": ["version": 1]]), lookupStatus: 200,
+                            lookupBody: Data(), byLink: true)
+        lookups.ask(nzbURLs: [dead, fine], list: "older engine")
+        await lookups.settled()
+        lookups.ask(nzbURLs: [dead, fine], list: "older engine")
+        await lookups.settled()
+        check(OutcomeEngine.askedLinks().isEmpty && OutcomeEngine.sent("/nzb/capabilities").count == 1,
+              "an engine without outcomes is checked once per list and never asked")
+    }
+}

@@ -173,19 +173,18 @@ enum UsenetLocalResolver {
         var attempts: [UsenetNodeClient.ReleaseReport?] { lock.withLock { finished } }
     }
 
-    /// Teach the device memory what one resolve learned. Only an engine that advertises release outcomes
-    /// sends reports, so an older engine leaves the memory untouched. A release is remembered dead only when
-    /// every route was tried (nothing excluded) and every one found it missing on all its providers.
+    /// Teach the device memory what one resolve learned. Only an engine that advertises release outcomes sends
+    /// reports, so an older engine leaves the memory untouched. Such an engine keeps the dead and played book
+    /// itself (dead only for the very articles found missing on every provider), so the memory never records
+    /// dead from a report: it ties the links to the post the engine read and asks the engine about these links
+    /// again, which marks the row in every open list.
     static func rememberRelease(nzbURLs: [String], attempts: [UsenetNodeClient.ReleaseReport?], opened: Bool,
-                                excluding: Set<DebridUsenetRoute>, memory: UsenetReleaseMemory) {
-        let hash = attempts.compactMap { $0?.postHash }.last
-        if opened {
-            guard let report = attempts.last ?? nil, report.opened else { return }
+                                memory: UsenetReleaseMemory) {
+        guard attempts.contains(where: { $0 != nil }) else { return }
+        memory.engineAnswersStale(nzbURLs: nzbURLs)
+        if opened, let report = attempts.last ?? nil, report.opened {
             memory.recordOpened(nzbURLs: nzbURLs, postHash: report.postHash)
-            if report.remembered == .played { memory.recordPlayed(nzbURLs: nzbURLs, postHash: report.postHash) }
-        } else if excluding.isEmpty, UsenetNodeClient.ReleaseReport.deadAcrossAttempts(attempts) {
-            memory.recordDead(nzbURLs: nzbURLs, postHash: hash)
-        } else if let hash {
+        } else if let hash = attempts.compactMap({ $0?.postHash }).last {
             memory.link(nzbURLs: nzbURLs, postHash: hash)
         }
     }
@@ -350,12 +349,10 @@ enum UsenetLocalResolver {
                 throw error
             }
         }) else {
-            rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: false,
-                            excluding: excluding, memory: releaseMemory)
+            rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: false, memory: releaseMemory)
             throw ResolveError.attemptsFailed(lastFailure.reason ?? "resolver_error")
         }
-        rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true,
-                        excluding: excluding, memory: releaseMemory)
+        rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true, memory: releaseMemory)
         return RoutedStream(url: created.url, route: route, nativeLease: created.lease)
         #endif
     }
@@ -499,13 +496,35 @@ struct UsenetProviderView: View {
                 .foregroundStyle(Theme.Palette.textTertiary)
             Button("Forget remembered releases") {
                 UsenetReleaseMemory.shared.forgetAll()
+                Self.forgetEngineReleases()
                 rememberedReleases = UsenetReleaseMemory.shared.recordCount
                 isError = false
                 statusMessage = "Remembered releases forgotten."
             }
             .buttonStyle(ChipButtonStyle(selected: false))
-            .disabled(rememberedReleases == 0)
+            .disabled(rememberedReleases == 0 && !Self.engineMayRemember)
         }
+    }
+
+    /// The local engine keeps its own book of releases, which this screen cannot count, so the control stays
+    /// available while one runs. Lite has no engine.
+    private static var engineMayRemember: Bool {
+        #if VORTX_NO_EMBEDDED_SERVER
+        return false
+        #else
+        return StremioServer.usenetEndpoint != nil
+        #endif
+    }
+
+    /// Ask the local engine to forget its book too, then drop whatever the open lists learned from it meanwhile.
+    private static func forgetEngineReleases() {
+        #if !VORTX_NO_EMBEDDED_SERVER
+        guard let base = StremioServer.usenetEndpoint?.base else { return }
+        let memory = UsenetReleaseMemory.shared
+        Task.detached(priority: .utility) {
+            if await UsenetReleaseOutcomes.forget(base: base) { memory.forgetAll() }
+        }
+        #endif
     }
 
     // MARK: Saved server list

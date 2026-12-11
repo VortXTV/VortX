@@ -6,8 +6,13 @@ import Foundation
 /// and labels both kinds; nothing is ever hidden.
 ///
 /// A release is one post, however many NZB links reach it. An engine that advertises release outcomes returns
-/// the post's hash with every create, so a second indexer's link to the same post shares the verdict once the
+/// the post's hash with every create, so a second indexer's link to the same post shares a played mark once the
 /// engine has read it. Without a hash a verdict is kept for the link alone.
+///
+/// Such an engine keeps its own book of dead and played releases (`POST /nzb/outcomes`). Its answers for the
+/// links of an open source list are held here in memory only, never saved, and win over this device's own
+/// marks: a dead verdict comes only from the engine's answer for that very link, and a dead hint (another NZB of
+/// the post was dead) is never read as dead. Without such an engine, this device's own marks are the fallback.
 ///
 /// Per device, never synced. Only digests are saved: an NZB link can carry an indexer API key, so neither a
 /// link nor its host is ever written. Dead verdicts are cleared when a usenet provider is added or changed
@@ -48,17 +53,48 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         var releases: [String: Record] = [:]
     }
 
+    /// What the on-device engine answered for one listed NZB link. `verdict` is nil when the engine knows nothing
+    /// standing for it (no entry, a known link, or a dead hint). Times are Unix seconds.
+    struct EngineAnswer: Sendable, Equatable {
+        let nzbURL: String
+        /// The full post hash the engine named for the link, when it named one.
+        let postHash: String?
+        let verdict: Verdict?
+        let at: TimeInterval
+        let expires: TimeInterval
+    }
+
+    fileprivate struct EngineVerdict: Equatable, Sendable {
+        let verdict: Verdict
+        let at: TimeInterval
+        let expires: TimeInterval
+    }
+
+    /// The engine's answers, in memory only. Keyed by link digest, like the saved memory.
+    fileprivate struct Engine: Equatable, Sendable {
+        /// Every link the engine answered for; nil when it holds no verdict for it.
+        var answers: [String: EngineVerdict?] = [:]
+        /// Links a play attempt may have changed in the engine's book: asked again, not trusted meanwhile.
+        var stale: Set<String> = []
+        /// Link digest -> the full post hash, for lookups by post. Learned from creates and answers.
+        var posts: [String: String] = [:]
+        /// Advances when every answer is dropped (forget, a provider change), so lists ask again.
+        var generation = 0
+    }
+
     /// A captured, immutable view for ranking work off the main thread.
     struct Snapshot: Sendable, Equatable {
-        static let empty = Snapshot(state: State(), revision: 0)
+        static let empty = Snapshot(state: State(), engine: [:], revision: 0)
         fileprivate let state: State
+        fileprivate let engine: [String: EngineVerdict?]
         let revision: Int
 
-        var isEmpty: Bool { state.releases.isEmpty }
+        var isEmpty: Bool { state.releases.isEmpty && !engine.values.contains { $0 != nil } }
 
         func verdict(forNZBURLs urls: [String], now: Date = Date()) -> Verdict? {
-            guard !state.releases.isEmpty else { return nil }
-            return UsenetReleaseMemory.verdict(in: state, keys: urls.map(UsenetReleaseMemory.linkKey), now: now)
+            guard !isEmpty else { return nil }
+            return UsenetReleaseMemory.verdict(in: state, engine: engine, keys: urls.map(UsenetReleaseMemory.linkKey),
+                                               now: now)
         }
     }
 
@@ -66,6 +102,8 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// Guards `state` and `changes` only. Never held across a UserDefaults call (see `scheduleSave`).
     private let lock = NSLock()
     private var state: State
+    /// Never saved. Guarded by `lock`.
+    private var engine = Engine()
     private var changes = 0
     /// Saves run here, one at a time and in order, outside `lock`.
     private let saver = DispatchQueue(label: "vortx.usenetReleaseMemory.save", qos: .utility)
@@ -78,17 +116,15 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     }
 
     var revision: Int { lock.withLock { changes } }
-    var recordCount: Int { lock.withLock { state.releases.count } }
+    /// This device's own marks plus the engine verdicts the open lists were told about.
+    var recordCount: Int { lock.withLock { state.releases.count + engine.answers.values.filter { $0 != nil }.count } }
 
     func snapshot() -> Snapshot {
-        lock.withLock { Snapshot(state: state, revision: changes) }
+        lock.withLock { Snapshot(state: state, engine: engine.answers, revision: changes) }
     }
 
     func verdict(forNZBURLs urls: [String], now: Date = Date()) -> Verdict? {
-        lock.withLock {
-            guard !state.releases.isEmpty else { return nil }
-            return Self.verdict(in: state, keys: urls.map(Self.linkKey), now: now)
-        }
+        snapshot().verdict(forNZBURLs: urls, now: now)
     }
 
     /// Every attempt reached providers and the release's articles were missing on all of them.
@@ -103,6 +139,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     /// The release opened: tie its links to the post, and a dead verdict for it no longer holds.
     func recordOpened(nzbURLs: [String], postHash: String?, now: Date = Date()) {
+        learnPost(nzbURLs: nzbURLs, postHash: postHash)
         mutate { state in
             let keys = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now)
             for key in keys where state.releases[key]?.verdict == .dead { state.releases[key] = nil }
@@ -111,17 +148,93 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     /// Tie the links to the post the engine read, without an outcome of their own.
     func link(nzbURLs: [String], postHash: String, now: Date = Date()) {
+        learnPost(nzbURLs: nzbURLs, postHash: postHash)
         mutate { state in _ = Self.attach(&state, links: nzbURLs.map(Self.linkKey), postHash: postHash, now: now) }
     }
 
-    /// A usenet provider was added or changed: what was missing everywhere may be found now.
+    /// A usenet provider was added or changed: what was missing everywhere may be found now. The engine judges
+    /// its own book against the new providers, so every list asks it again.
     func clearDead() {
+        dropEngineAnswers()
         mutate { state in state.releases = state.releases.filter { $0.value.verdict != .dead } }
     }
 
     /// The viewer's "Forget remembered releases".
     func forgetAll() {
+        dropEngineAnswers()
         mutate { state in state = State() }
+    }
+
+    // MARK: Engine answers (in memory only)
+
+    /// Take the engine's answers for listed links. A link answered again replaces its earlier answer.
+    func applyEngineAnswers(_ answers: [EngineAnswer]) {
+        changeEngine { engine in
+            if engine.answers.count + answers.count > Self.engineCapacity { engine.answers.removeAll() }
+            for answer in answers {
+                let key = Self.linkKey(answer.nzbURL)
+                engine.stale.remove(key)
+                if let hash = answer.postHash.flatMap(Self.fullPostHash) { engine.posts[key] = hash }
+                engine.answers[key] = answer.verdict.map { EngineVerdict(verdict: $0, at: answer.at, expires: answer.expires) }
+            }
+            if engine.posts.count > Self.engineCapacity { engine.posts.removeAll() }
+        }
+    }
+
+    /// A play attempt may have changed what the engine remembers for these links: drop their answers and ask
+    /// again.
+    func engineAnswersStale(nzbURLs: [String]) {
+        changeEngine { engine in
+            for key in nzbURLs.map(Self.linkKey) {
+                engine.answers[key] = nil
+                engine.stale.insert(key)
+            }
+        }
+    }
+
+    /// Links to ask the engine about again, by link digest.
+    func staleEngineLinks() -> Set<String> { lock.withLock { engine.stale } }
+
+    /// Advances whenever every engine answer was dropped; a list that saw another value asks again.
+    var engineGeneration: Int { lock.withLock { engine.generation } }
+
+    /// The full post hash each link is known to reach, in order, for a lookup by post.
+    func knownPostHashes(forNZBURLs urls: [String]) -> [String?] {
+        let keys = urls.map(Self.linkKey)
+        return lock.withLock { keys.map { engine.posts[$0] } }
+    }
+
+    private func dropEngineAnswers() {
+        changeEngine { engine in
+            engine.answers.removeAll()
+            engine.stale.removeAll()
+            engine.generation &+= 1
+        }
+    }
+
+    private func learnPost(nzbURLs: [String], postHash: String?) {
+        guard let hash = postHash.flatMap(Self.fullPostHash) else { return }
+        let keys = nzbURLs.map(Self.linkKey)
+        lock.withLock {
+            if engine.posts.count + keys.count > Self.engineCapacity { engine.posts.removeAll() }
+            for key in keys { engine.posts[key] = hash }
+        }
+    }
+
+    /// Engine answers are never saved, so a change only advances the revision and tells the lists.
+    private func changeEngine(_ change: (inout Engine) -> Void) {
+        let changed: Bool = lock.withLock {
+            var next = engine
+            change(&next)
+            let visible = next.answers != engine.answers || next.generation != engine.generation
+                || !next.stale.isSubset(of: engine.stale)
+            engine = next
+            guard visible else { return false }
+            changes &+= 1
+            return true
+        }
+        guard changed else { return }
+        NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
     /// Returns once every change made before the call is saved. It suspends instead of blocking a thread, so it
@@ -172,12 +285,18 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     }
 
     private static let digestCache = DigestCache()
+    /// How many engine answers and post hashes are held in memory before they are dropped and asked again.
+    private static let engineCapacity = 4_096
 
-    private static func postKey(_ hash: String) -> String? {
+    private static func fullPostHash(_ hash: String) -> String? {
         guard hash.utf8.count == 64, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             return nil
         }
-        return "p" + hash.prefix(32)
+        return hash
+    }
+
+    private static func postKey(_ hash: String) -> String? {
+        fullPostHash(hash).map { "p" + $0.prefix(32) }
     }
 
     // MARK: Internals
@@ -209,6 +328,19 @@ final class UsenetReleaseMemory: @unchecked Sendable {
             }
         }
         return keys
+    }
+
+    /// The engine's verdict when it holds one for any of the links (newest first), else this device's own.
+    private static func verdict(in state: State, engine: [String: EngineVerdict?], keys: [String], now: Date) -> Verdict? {
+        let seconds = now.timeIntervalSince1970
+        var newest: EngineVerdict?
+        for key in keys {
+            guard let answer = engine[key] ?? nil, seconds < answer.expires else { continue }
+            if answer.at > (newest?.at ?? -.infinity) { newest = answer }
+        }
+        if let newest { return newest.verdict }
+        guard !state.releases.isEmpty else { return nil }
+        return verdict(in: state, keys: keys, now: now)
     }
 
     private static func verdict(in state: State, keys: [String], now: Date) -> Verdict? {

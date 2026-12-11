@@ -220,6 +220,17 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let inputsHash: Int
     }
 
+    /// Asks the local engine what it remembers about this list's usenet rows (`POST /nzb/outcomes`), once per
+    /// list, so a known-dead row is listed last before anything plays. Saved providers are read off the main
+    /// thread, and only their endpoints are sent.
+    private lazy var releaseLookups: UsenetReleaseLookups = {
+        let endpoint: @MainActor () -> String? = { StremioServer.usenetEndpoint?.base }
+        let servers: @Sendable () -> [String] = {
+            UsenetProviderStore.loadEnabledServers().filter { $0.enabled && $0.isValid }.map(\.nntpServerURL)
+        }
+        return UsenetReleaseLookups(endpoint: endpoint, servers: servers)
+    }()
+
     private struct OutputIdentity: Equatable {
         let metaId: String
         let streamId: String?
@@ -446,6 +457,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
+        // The engine's answer lands in the release memory, whose change rebuilds this list with the rows marked.
+        releaseLookups.ask(nzbURLs: raw.flatMap { $0.streams.flatMap(\.usenetURLs) },
+                           list: "\(ctx.metaId)\u{1F}\(ctx.streamId ?? "")")
         // An own indexer that refused an NZB for this title today ranks below the other indexers' rows, through
         // the same demotion as a just-failed provider. Snapshotted here; empty (and free) when nothing refused.
         let refusedHosts: Set<String> = ctx.metaId.isEmpty ? [] : UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)

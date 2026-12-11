@@ -1,6 +1,6 @@
 // Remembered usenet releases in the actual ranker: a known-dead release is sorted last and labelled
-// "Unavailable", never hidden; a release that played is labelled "Played fine"; every other row ranks exactly
-// as before. Compiled with the actual StreamRanking and value types (see scripts/test-usenet-release-memory.sh);
+// "Unavailable", never hidden; a release that played is labelled "Played fine"; a release the local engine only
+// hints about, and every other row, ranks exactly as before. Compiled with the actual StreamRanking and value types (see scripts/test-usenet-release-memory.sh);
 // no app, store, network or saved data.
 
 import Foundation
@@ -114,6 +114,33 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
             continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
         check(addonPresented[0].streams == [played, other, dead] && addonBest == played,
               "the add-on order worker moves only the known-dead release last")
+
+        // The local engine's answers (POST /nzb/outcomes): a dead verdict for the link itself sinks and labels the
+        // row; a dead hint (another NZB of the same post was dead) reaches the memory without a verdict and
+        // changes nothing.
+        let engineMemory = UsenetReleaseMemory(defaults: defaults)
+        engineMemory.forgetAll()
+        let now = Date().timeIntervalSince1970
+        let postHash = String(repeating: "c3", count: 32)
+        engineMemory.applyEngineAnswers([
+            .init(nzbURL: deadLink, postHash: postHash, verdict: .dead, at: now, expires: now + 86_400),
+            .init(nzbURL: playedLink, postHash: postHash, verdict: nil, at: 0, expires: 0),
+        ])
+        let answered = engineMemory.snapshot()
+        let engineRanked = live(answered) { StreamRanking.rankedGroups(groups) }
+        check(engineRanked[0].streams.last == dead && live(answered) { StreamRanking.releaseLabel(dead) } == "Unavailable",
+              "the engine's dead verdict sinks its row and reads Unavailable")
+        check(live(answered) { StreamRanking.releaseLabel(played) } == nil,
+              "a row the engine only hints about carries no label")
+        let hintOnly = UsenetReleaseMemory(defaults: defaults)
+        hintOnly.forgetAll()
+        hintOnly.applyEngineAnswers([.init(nzbURL: deadLink, postHash: postHash, verdict: nil, at: 0, expires: 0)])
+        check(live(hintOnly.snapshot()) { StreamRanking.rankedGroups(groups) } == before,
+              "a dead hint never moves a row")
+        let expired = UsenetReleaseMemory(defaults: defaults)
+        expired.forgetAll()
+        expired.applyEngineAnswers([.init(nzbURL: deadLink, postHash: postHash, verdict: .dead, at: now - 100, expires: now - 1)])
+        check(live(expired.snapshot()) { StreamRanking.releaseLabel(dead) } == nil, "an expired engine verdict is gone")
 
         if failures > 0 {
             print("\(failures) usenet release ranking check(s) failed")

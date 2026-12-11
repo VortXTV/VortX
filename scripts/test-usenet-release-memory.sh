@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Usenet release memory (Apple): the fixed failure vocabulary, the release report an engine that advertises it
-# returns with each create, the per-device memory with its lifetimes and provider-change clearing, and the
-# ranker that sinks known-dead releases last and labels them. No app build, network, player, provider account
-# or saved app data: the memory runs on its own defaults suite, removed again when the script ends, along with
-# the build directory when this run created it empty.
+# returns with each create, the per-device memory with its lifetimes and provider-change clearing, the engine's
+# outcome contract as the shared fixture states it (scripts/fixtures/usenet-release-outcomes-v1.json, also read by
+# the Android unit tests), and the ranker that sinks known-dead releases last and labels them. No app build,
+# network, player, provider account or saved app data: the memory runs on its own defaults suite, removed again
+# when the script ends, along with the build directory when this run created it empty.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p app/build
@@ -66,12 +67,20 @@ printf '%s\n' 'Usenet release memory, report and vocabulary'
   sed -n '/^    static func rememberRelease(/,/^    }/p' app/SourcesShared/UsenetProvider.swift
   printf '%s\n' '}'
 } > "$release_dir/resolver.swift"
-grep -q 'memory.recordDead(nzbURLs: nzbURLs, postHash: hash)' "$release_dir/resolver.swift"
+grep -q 'memory.engineAnswersStale(nzbURLs: nzbURLs)' "$release_dir/resolver.swift"
+if grep -q 'recordDead' "$release_dir/resolver.swift"; then echo 'The resolver records dead from a report' >&2; exit 1; fi
 nice -n 15 xcrun swiftc "${swift_flags[@]}" \
   app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
   app/SourcesShared/UsenetReleaseMemory.swift app/SourcesShared/UsenetRoutingPolicy.swift \
   "$release_dir/resolver.swift" app/Tests/UsenetReleaseMemoryTests.swift -o "$release_dir/memory"
 "$release_dir/memory"
+
+printf '%s\n' 'Usenet outcome contract (the engine samples in scripts/fixtures/usenet-release-outcomes-v1.json)'
+nice -n 15 xcrun swiftc "${swift_flags[@]}" \
+  app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
+  app/SourcesShared/UsenetReleaseMemory.swift app/SourcesShared/UsenetReleaseOutcomes.swift \
+  app/Tests/UsenetOutcomeContractTests.swift -o "$release_dir/contract"
+"$release_dir/contract"
 
 printf '%s\n' 'Usenet release ranking (actual ranker and value types)'
 node scripts/extract-ranking-cache-fixtures.cjs "$PWD" > "$release_dir/Fixtures.swift"

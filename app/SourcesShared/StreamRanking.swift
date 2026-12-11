@@ -210,9 +210,10 @@ enum StreamRanking {
     /// explicit "play THIS" and still wins, exactly as it does in add-on order.
     static let deadReleaseSink = -500_000
 
-    /// What this device remembers about a usenet row's release; nil for every other row and whenever nothing
-    /// is remembered (always, in Lite, which never records). The off-main source-list worker passes its
-    /// captured snapshot; everything else reads the device memory.
+    /// What is remembered about a usenet row's release: the local engine's verdict for one of its links when
+    /// the engine holds one (a dead hint never counts), else this device's own marks; nil for every other row
+    /// and whenever nothing is remembered. The off-main source-list worker passes its captured snapshot;
+    /// everything else reads the device memory.
     static func releaseVerdict(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> UsenetReleaseMemory.Verdict? {
         guard s.isUsenet else { return nil }
         if let captured = snapshot ?? UsenetReleaseMemory.readingOverride.get() {
