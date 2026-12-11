@@ -37,6 +37,11 @@ sed 's/#if os(macOS)/#if USENET_ADMISSION_MAC/g' "$usenet_test_dir/availability-
   sed -n '/    private static func playablePairs(/,/^    }/p' app/SourcesShared/StreamRanking.swift \
     | sed 's/private static/static/'
   sed -n '/    static func best(_ groups: \[CoreStreamSourceGroup\], pin:/,/^    }/p' app/SourcesShared/StreamRanking.swift
+  # The add-on-order pick skips a remembered dead release; this harness remembers none.
+  for anchor in 'static func releaseVerdict(' 'static func knownDeadLast(_ streams:' \
+    'static func knownDeadLast(_ groups:' 'static func firstPlayable('; do
+    sed -n "/    \(private \)\{0,1\}$anchor/,/^    }/p" app/SourcesShared/StreamRanking.swift | sed 's/private static/static/'
+  done
   printf '%s\n' '}' '@MainActor struct ProductionEpisodeWatchAdmission {' \
     '    let shownVideo: CoreVideo' '    let season: Int' '    let debridKeys: WatchAdmissionDebridKeys'
   # Keep the actual UI admission chain, including its positive semantic episode check. Only inert
@@ -63,7 +68,7 @@ sed 's/#if os(macOS)/#if USENET_ADMISSION_MAC/g' "$usenet_test_dir/availability-
   printf '%s\n' '}'
   sed -n '/^enum UsenetLocalResolver {/,/^\/\/ MARK: - Settings screen/p' app/SourcesShared/UsenetProvider.swift | sed '$d'
 } > "$usenet_test_dir/production-methods.swift"
-for marker in 'struct CoreStream:' 'static func playableTorrentFileIndex(' \
+for marker in 'struct CoreStream:' 'static func playableTorrentFileIndex(' 'static func firstPlayable(' \
   'static func mayResolveTorrentWithoutURL(' 'static func usableTorrentFallbackURL(' \
   'static func mayResolveEpisodeTorrentWithoutURL(' 'private func debridHint(for target: CoreVideo)' \
   'private func canResolveEpisodeWithoutURL(' 'private func canAttemptEpisodePlayback(' \
@@ -85,7 +90,9 @@ for variant in mobile mac lite; do
     "$usenet_test_dir/availability.swift" "$usenet_test_dir/production-methods.swift" \
     app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/UsenetProviderConfiguration.swift \
     app/SourcesShared/UsenetRoutingPolicy.swift app/SourcesShared/NativeTransportPolicy.swift \
-    app/SourcesShared/UsenetNodeClient.swift app/Tests/AppleNZBOwnerFixture.swift app/Tests/AppleUsenetAdmissionTests.swift \
+    app/SourcesShared/UsenetNodeClient.swift app/SourcesShared/UsenetReleaseMemory.swift \
+    app/SourcesShared/UsenetReleaseOutcomes.swift \
+    app/Tests/AppleNZBOwnerFixture.swift app/Tests/AppleUsenetAdmissionTests.swift \
     -o "$usenet_test_dir/$variant"
   "$usenet_test_dir/$variant" || runtime_failed=1
 done

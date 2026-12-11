@@ -668,6 +668,22 @@ extension UsenetNodeClient {
         let validWarmResult = await stillOwned.value
         check(validWarmResult != nil, "actual public entry keeps same-owner warm after resolve-job change")
         validWarmResult?.nativeUsenetLease?.close()
+
+        // The account boundary closes every operation this process still holds, a stream being played and a
+        // create still waiting alike, and its wait ends only once the engine took each cancel.
+        let streaming = try await create()
+        let beforeHeld = try await creates().count
+        let held = Task { try await create("pending") }
+        _ = await eventually { (try? await creates().count) == beforeHeld + 1 }
+        let heldID = try await creates().last!["operationId"] as? String ?? "held"
+        UsenetNodeClient.OperationLease.retireAll()
+        await UsenetNodeClient.OperationLease.settleCancels()
+        let streamingCancelled = await cancelled(streaming.lease!.id)
+        let heldCancelled = await cancelled(heldID)
+        check(streamingCancelled && heldCancelled && streaming.lease!.isClosed,
+              "the account boundary closes every operation and waits until the engine took each cancel")
+        held.cancel()
+        _ = try? await held.value
         #endif
         print("RESULT \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }

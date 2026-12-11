@@ -2,6 +2,7 @@ import type { Stream } from "./types";
 import type { StreamGroup } from "./addon";
 import type { Settings, SourceType } from "./settings";
 import { torrentsAvailable } from "./desktop";
+import { EMPTY_RELEASES, type ReleaseSnapshot } from "./usenetReleaseMemory";
 
 // Ranks loaded streams so the strongest source surfaces first and "Watch" can auto-pick one, and
 // groups them per add-on for the source filter + quality picker. A focused port of the Apple app's
@@ -217,13 +218,49 @@ export function rankScore(s: Stream, sourceOrder?: readonly unknown[]): number {
   return score(s) + tierWeight(sourceTypeOf(s), sourceOrder);
 }
 
+// ---- Remembered usenet releases ----------------------------------------------------------------
+// A usenet link this browser could not load at all is listed after every other source (in both ranking
+// modes) and labelled; it is never hidden, so a list of only those still offers one.
+
+/** Below any quality score, so a known-dead link never outranks a live one. */
+const DEAD_RELEASE_SINK = -1_000_000;
+
+/** The order kept, with known-dead streams moved after the rest. */
+function knownDeadLast(streams: Stream[], releases: ReleaseSnapshot): Stream[] {
+  if (releases.isEmpty) return streams;
+  const dead = streams.filter((s) => releases.verdict(s) === "dead");
+  if (!dead.length) return streams;
+  return [...streams.filter((s) => releases.verdict(s) !== "dead"), ...dead];
+}
+
+/** The streams not known to be dead, or the whole pool when every one is. */
+function preferNotDead(pool: Stream[], releases: ReleaseSnapshot): Stream[] {
+  if (releases.isEmpty) return pool;
+  const alive = pool.filter((s) => releases.verdict(s) !== "dead");
+  return alive.length ? alive : pool;
+}
+
+/** The viewer-facing label for a remembered release, or null. */
+export function releaseLabel(s: Stream, releases: ReleaseSnapshot = EMPTY_RELEASES): string | null {
+  switch (releases.verdict(s)) {
+    case "dead":
+      return "Unavailable";
+    case "played":
+      return "Played fine";
+    default:
+      return null;
+  }
+}
+
 /** Group the add-on stream responses into playable, per-add-on, best-first ranked groups. When
  *  `keepAddonOrder` is set (the "Use add-on ranking order" setting), the add-on's own order is preserved
- *  instead of VortX's ranking; otherwise `sourceOrder` (the saved source-type order) ranks first. */
+ *  instead of VortX's ranking; otherwise `sourceOrder` (the saved source-type order) ranks first. Known-dead
+ *  usenet links go last either way. */
 export function rankedGroups(
   groups: StreamGroup[],
   keepAddonOrder = false,
   sourceOrder?: readonly unknown[],
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
 ): RankedGroup[] {
   const ranked: RankedGroup[] = [];
   for (const group of groups) {
@@ -238,7 +275,7 @@ export function rankedGroups(
     ranked.push({
       base: group.transportUrl,
       addon: group.addonName,
-      streams: scored.map((x) => x.stream),
+      streams: knownDeadLast(scored.map((x) => x.stream), releases),
     });
   }
   return ranked;
@@ -319,8 +356,13 @@ export function isWebReady(s: Stream): boolean {
  *  ranked by the saved source-type order, then quality, WITHIN each audio-decodability bucket, so we never
  *  drop from a decodable 4K to a decodable 480p unnecessarily, and undecodable-audio sources stay as a last
  *  resort rather than vanishing (some browsers/OSes DO carry the codec, so they can still work). On mobile
- *  the mobile-friendly filter is applied to the decodable bucket first as well. */
-export function playbackFallbacks(groups: RankedGroup[], sourceOrder?: readonly unknown[]): Stream[] {
+ *  the mobile-friendly filter is applied to the decodable bucket first as well. Known-dead usenet links go
+ *  last. */
+export function playbackFallbacks(
+  groups: RankedGroup[],
+  sourceOrder?: readonly unknown[],
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
+): Stream[] {
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return [];
   const byScore = (a: Stream, b: Stream): number => rankScore(b, sourceOrder) - rankScore(a, sourceOrder);
@@ -331,19 +373,23 @@ export function playbackFallbacks(groups: RankedGroup[], sourceOrder?: readonly 
   if (isMobileBrowser()) {
     const friendly = decodable.filter(isMobileFriendly);
     const rest = decodable.filter((s) => !isMobileFriendly(s));
-    return [...friendly, ...rest, ...undecodable];
+    return knownDeadLast([...friendly, ...rest, ...undecodable], releases);
   }
-  return [...decodable, ...undecodable];
+  return knownDeadLast([...decodable, ...undecodable], releases);
 }
 
 /** The single best playable stream across all groups, for the one-press "Watch". In a browser, prefers a
  *  web-ready source (decodable audio, no HEVC, a browser-muxable container) so Watch doesn't auto-pick a
  *  DTS-HD/TrueHD or MKV remux that plays silently or renders a black <video>; falls back to the ranked best
  *  when nothing is web-ready. */
-export function best(groups: RankedGroup[], sourceOrder?: readonly unknown[]): Stream | undefined {
+export function best(
+  groups: RankedGroup[],
+  sourceOrder?: readonly unknown[],
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
+): Stream | undefined {
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return undefined;
-  return highest(webReadyPool(all), sourceOrder);
+  return highest(webReadyPool(preferNotDead(all, releases)), sourceOrder);
 }
 
 function highest(pool: Stream[], sourceOrder?: readonly unknown[]): Stream {
@@ -365,9 +411,10 @@ export function pickPreferred(
   groups: RankedGroup[],
   maxRes: number,
   sourceOrder?: readonly unknown[],
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
 ): Stream | undefined {
-  if (!maxRes) return best(groups, sourceOrder);
-  const all = groups.flatMap((g) => g.streams).filter(isPlayable);
+  if (!maxRes) return best(groups, sourceOrder, releases);
+  const all = preferNotDead(groups.flatMap((g) => g.streams).filter(isPlayable), releases);
   if (!all.length) return undefined;
   const eligible = all.filter((s) => {
     const r = resolutionOf(s);
@@ -418,8 +465,14 @@ export interface QualityOption {
 }
 
 /** Distinct flavor variants inside one resolution tier ("Dolby Vision - Remux - 12.4 GB"), best-first. */
-export function variantOptions(groups: RankedGroup[], wanted: string): QualityOption[] {
+export function variantOptions(
+  groups: RankedGroup[],
+  wanted: string,
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
+): QualityOption[] {
   const playable = groups.flatMap((g) => g.streams).filter((s) => tierOf(s) === wanted);
+  // A known-dead usenet link only stands for its flavor when no other source of that flavor exists.
+  const rank = (s: Stream): number => score(s) + (releases.verdict(s) === "dead" ? DEAD_RELEASE_SINK : 0);
   const bestByKey: Record<string, { score: number; stream: Stream }> = {};
   for (const s of playable) {
     const t = qualityText(s);
@@ -433,7 +486,7 @@ export function variantOptions(groups: RankedGroup[], wanted: string): QualityOp
     else if (t.includes("truehd")) tags.push("TrueHD");
     else if (t.includes("dts-hd") || t.includes("dts hd")) tags.push("DTS-HD");
     const key = tags.length ? tags.join(" · ") : "Standard";
-    const sc = score(s);
+    const sc = rank(s);
     if (bestByKey[key] && bestByKey[key].score >= sc) continue;
     bestByKey[key] = { score: sc, stream: s };
   }
@@ -443,7 +496,7 @@ export function variantOptions(groups: RankedGroup[], wanted: string): QualityOp
       const size = sizeMatch ? sizeMatch[0].toUpperCase().replace("GIB", "GB") : null;
       return { label: size ? `${key}  ·  ${size}` : key, stream: v.stream };
     })
-    .sort((a, b) => score(b.stream) - score(a.stream))
+    .sort((a, b) => rank(b.stream) - rank(a.stream))
     .slice(0, 8);
 }
 

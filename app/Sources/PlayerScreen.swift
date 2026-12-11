@@ -4883,6 +4883,11 @@ struct PlayerScreen: View {
             fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
             linkSavedAt: ref != nil ? Date() : nil),
             profileID: ProfileStore.shared.activeID)
+        // The first frame of a usenet release: the source list marks it "Played fine" for two weeks, whatever
+        // route played it.
+        if let played = currentStream, played.isUsenet {
+            UsenetReleaseMemory.shared.recordPlayed(nzbURLs: played.usenetURLs, postHash: nil)
+        }
     }
 
     // MARK: - Load failure / auto-recovery
@@ -12709,7 +12714,7 @@ struct PlayerScreen: View {
                 for stream in best {
                     guard count < maxInPlayerSources, let sURL = playableURL(for: stream) else { continue }
                     count += 1
-                    let info = StreamRanking.sourceDetail(stream)
+                    let info = StreamRanking.sourceRowDetail(stream)
                     let name = String(sourceLabel(stream).prefix(40))
                     rs.append(Row(label: "\(info.tags)   \(name)", detail: info.size ?? "",
                                   selected: sURL == curURL,

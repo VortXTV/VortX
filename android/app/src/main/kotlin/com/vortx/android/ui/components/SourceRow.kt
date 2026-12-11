@@ -18,16 +18,18 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassRow
 
 /// One ranked source (DESIGN-SYSTEM.md §3 "Source row"): a surface-card row, leading play/download
 /// icon, then the badge line in a fixed order: Pinned, the edged [quality] pill (none when the quality is
-/// unknown), the [addon] badge, TORRENT when [isTorrent], the cached badge, then the range and audio
-/// [pills]. Under it one quiet [facts] line (source class, codec, Direct, size, seeders, language codes),
-/// then the add-on-authored [title] and [description]. Tapping resolves + plays; [enabled] dims + disables
-/// the row while another resolve is in flight.
+/// unknown), the [addon] badge, TORRENT when [isTorrent], the cached badge, the remembered usenet [release]
+/// ("Unavailable" or "Played fine"), then the range and audio [pills]. Under it one quiet [facts] line
+/// (source class, codec, Direct, size, seeders, language codes), then the add-on-authored [title] and
+/// [description]. Tapping resolves + plays; [enabled] dims + disables the row while another resolve is in
+/// flight.
 ///
 /// [pinned] marks the stream the user's source pin floats to the top (Apple's per-row pin badge, #15);
 /// [onLongClick] (additive: null keeps every existing call site unchanged) opens the pin menu the
@@ -57,6 +59,8 @@ fun SourceRow(
     compact: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     description: String? = null,
+    /// What this device remembers about a usenet release ("Unavailable" or "Played fine"), null for none.
+    release: String? = null,
 ) {
     val colors = VortXTheme.colors
     Row(
@@ -65,12 +69,7 @@ fun SourceRow(
             .vortxGlassRow()
             .semantics {
                 contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)
-                stateDescription = when {
-                    !enabled -> "Unavailable while another source is starting"
-                    cached -> "Cached"
-                    pinned -> "Pinned"
-                    else -> "Available"
-                }
+                stateDescription = sourceRowStateDescription(enabled, cached, pinned, release)
             }
             .then(
                 if (onLongClick != null) {
@@ -101,6 +100,7 @@ fun SourceRow(
                 if (isTorrent) Badge("Torrent")
                 // DET-8: the instant-from-cache badge, cream on the accent tint so it reads as the decisive signal.
                 if (cached) Badge("⚡ Cached", style = BadgeStyle.Status)
+                release?.let { Badge(it) }
                 pills.forEach { Badge(it) }
             }
             if (facts.isNotEmpty()) {
@@ -118,3 +118,27 @@ fun SourceRow(
         }
     }
 }
+
+/**
+ * What TalkBack says about a source row's state. The row's semantics replace its badge texts, so the release label
+ * the row shows is spoken here too: a known-dead release is "Unavailable on your providers" (never "Available"), and
+ * one that played is "Played fine". The waiting state does not say "Unavailable", so the two never read alike.
+ */
+internal fun sourceRowStateDescription(enabled: Boolean, cached: Boolean, pinned: Boolean, release: String?): String {
+    val state = when {
+        !enabled -> "Waiting for another source to start"
+        cached -> "Cached"
+        pinned -> "Pinned"
+        else -> null
+    }
+    val remembered = release?.let(::sourceRowSpokenRelease)
+    return when {
+        state == null -> remembered ?: "Available"
+        remembered == null -> state
+        else -> "$state, ${remembered.replaceFirstChar { it.lowercase() }}"
+    }
+}
+
+/** A remembered usenet release as TalkBack says it, on the phone and TV rows alike. */
+internal fun sourceRowSpokenRelease(release: String): String =
+    if (release == StreamRanking.RELEASE_DEAD_LABEL) "Unavailable on your providers" else release

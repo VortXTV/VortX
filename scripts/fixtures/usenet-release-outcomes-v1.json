@@ -1,0 +1,100 @@
+{
+  "about": "Usenet release outcomes as the on-device engine sends them (GET /nzb/capabilities key outcomes, version 2). Literal request and response samples with the reading the apps must give each one. Data only. The Apple and Android contract tests decode this file.",
+  "capabilities": {
+    "outcomes": {
+      "version": 2,
+      "postHash": "sha256-playable-first-segment-ids-v2",
+      "deadIdentity": "sha256-playable-message-ids-v1",
+      "hint": "deadHint",
+      "deadSeconds": 2592000,
+      "playedSeconds": 1209600,
+      "missingCode": "missing_on_every_provider",
+      "lookup": "/nzb/outcomes",
+      "forget": "/nzb/outcomes/forget",
+      "clearsDead": "provider-added-or-changed",
+      "clearsPlayed": "provider-removed-or-changed",
+      "scope": "device"
+    }
+  },
+  "notAdvertised": [
+    {},
+    {"releaseOutcomes": {"version": 1}},
+    {"outcomes": {"version": 1}},
+    {"outcomes": {"version": 3}},
+    {"outcomes": {"version": "2"}},
+    {"outcomes": true}
+  ],
+  "create": [
+    {
+      "status": 200,
+      "body": {"key": "0123456789abcdef0123456789abcdef", "postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000"},
+      "expect": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "missingOnEveryProvider": false, "opened": true}
+    },
+    {
+      "status": 502,
+      "body": {"error": "missing_on_every_provider", "postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000"},
+      "expect": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "missingOnEveryProvider": true, "opened": false}
+    },
+    {
+      "status": 502,
+      "body": {"error": "article_missing", "postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000"},
+      "expect": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "missingOnEveryProvider": false, "opened": false}
+    },
+    {
+      "status": 502,
+      "body": {"error": "provider_unavailable", "postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000"},
+      "expect": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "missingOnEveryProvider": false, "opened": false}
+    },
+    {
+      "status": 504,
+      "body": {"error": "provider_timeout"},
+      "expect": {"postHash": null, "missingOnEveryProvider": false, "opened": false}
+    },
+    {
+      "status": 502,
+      "body": {"error": "article_integrity_failed", "integrity": "yenc_crc", "postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000"},
+      "expect": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "missingOnEveryProvider": false, "opened": false}
+    }
+  ],
+  "lookup": {
+    "path": "/nzb/outcomes",
+    "maxEntries": 512,
+    "maxUrlBytes": 8192,
+    "request": {
+      "nzbUrls": ["https://indexer.example/getnzb/abc.nzb?apikey=K"],
+      "postHashes": ["28a4d726c0ffee00000000000000000000000000000000000000000000000000"],
+      "servers": ["nntps://news.example:563/1"]
+    },
+    "response": {
+      "links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}],
+      "posts": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "deadHint": {"at": 1796990000, "expires": 1799582000}}]
+    },
+    "expect": {"links": ["dead"], "posts": ["deadHint"]},
+    "entries": [
+      {"from": "links", "entry": null, "expect": "nothing"},
+      {"from": "links", "entry": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000"}, "expect": "known"},
+      {"from": "links", "entry": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, "expect": "dead"},
+      {"from": "links", "entry": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "played", "at": 1796990000, "expires": 1798199600}, "expect": "played"},
+      {"from": "links", "entry": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "deadHint": {"at": 1796990000, "expires": 1799582000}}, "expect": "deadHint"},
+      {"from": "posts", "entry": null, "expect": "nothing"},
+      {"from": "posts", "entry": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "played", "at": 1796990000, "expires": 1798199600}, "expect": "played"},
+      {"from": "posts", "entry": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "deadHint": {"at": 1796990000, "expires": 1799582000}}, "expect": "deadHint"},
+      {"from": "posts", "entry": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, "expect": "deadHint"},
+      {"from": "links", "entry": {"postHash": "28A4D726C0FFEE00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, "expect": "nothing"},
+      {"from": "links", "entry": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "gone", "at": 1796990000, "expires": 1799582000}, "expect": "known"}
+    ],
+    "invalid": {"status": 400, "body": {"error": "invalid_request"}}
+  },
+  "rows": {
+    "about": "One source row lists every mirror link of one release. Each case is the engine's answer for the row's links, in the row's order, and the verdict the row must read (null: none). A row is dead only when every link the engine answered for is dead; one played link makes it played.",
+    "cases": [
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, null], "expect": null},
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "deadHint": {"at": 1796990000, "expires": 1799582000}}], "expect": null},
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000"}], "expect": null},
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}], "expect": "dead"},
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "played", "at": 1796990000, "expires": 1798199600}], "expect": "played"},
+      {"links": [null, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "played", "at": 1796990000, "expires": 1798199600}], "expect": "played"}
+    ]
+  },
+  "forget": {"path": "/nzb/outcomes/forget", "status": 204}
+}

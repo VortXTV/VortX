@@ -47,8 +47,9 @@ private func runSourceRowBadgeContracts() throws {
     expect(inOrder(tvPills, ["pin.fill", "SourceRowBadge(text: \"✓ PLAYED\", style: .status)",
                              "SourceRowBadge(text: quality, style: .quality)", "SourceRowBadge(text: addon.uppercased())",
                              "SourceRowBadge(text: \"TORRENT\")", "SourceRowBadge(text: \"⚡ CACHED\", style: .status)",
+                             "if let release { SourceRowBadge(text: release.uppercased(), spoken: release)",
                              "ForEach(facts.pills, id: \\.self)"]),
-           "Apple TV pills keep the order pin, PLAYED, quality, add-on, TORRENT, CACHED, then range and audio")
+           "Apple TV pills keep the order pin, PLAYED, quality, add-on, TORRENT, CACHED, remembered release, then range and audio")
     expect(tvPills.contains("if withFacts, let quality = facts.quality {")
            && inOrder(tvPills, ["if withFacts {", "ForEach(facts.pills"])
            && tvPills.contains("if facts.showsCached {"),
@@ -67,6 +68,7 @@ private func runSourceRowBadgeContracts() throws {
     expect(line(tvPills, "\"✓ PLAYED\"").contains(".modifier(fit(.whole, withFacts))")
            && line(tvPills, "\"TORRENT\"").contains(".modifier(fit(.whole, withFacts))")
            && line(tvPills, "\"⚡ CACHED\"").contains(".modifier(fit(.whole, withFacts))")
+           && line(tvPills, "release.uppercased()").contains(".modifier(fit(.whole, withFacts))")
            && line(tvPills, "style: .quality)").contains(".fixedSize()")
            && line(tvPills, "spoken: StreamRanking.spokenPill(pill)").contains(".fixedSize()"),
            "status, quality, TORRENT, range and audio pills are never cut on a normal row")
@@ -89,8 +91,10 @@ private func runSourceRowBadgeContracts() throws {
     let flow = section(phone, from: "FlowLayout(spacing: 8, constrainOversizedItems: true) {", to: "#if os(macOS)")
     expect(inOrder(flow, ["pin.fill", "SourceRowBadge(text: quality, style: .quality)",
                           "SourceRowBadge(text: addon.uppercased())", "SourceRowBadge(text: \"TORRENT\")",
-                          "SourceRowBadge(text: \"⚡ CACHED\", style: .status)", "ForEach(facts.pills, id: \\.self)"]),
-           "iPhone, iPad and Mac pills keep the order pin, quality, add-on, TORRENT, CACHED, then range and audio")
+                          "SourceRowBadge(text: \"⚡ CACHED\", style: .status)",
+                          "if let release { SourceRowBadge(text: release.uppercased(), spoken: release) }",
+                          "ForEach(facts.pills, id: \\.self)"]),
+           "iPhone, iPad and Mac pills keep the order pin, quality, add-on, TORRENT, CACHED, remembered release, then range and audio")
     expect(flow.contains("if let quality = facts.quality {") && flow.contains("if facts.showsCached {"),
            "no quality pill when the quality is unknown; CACHED follows the parsed facts")
     expect(phone.contains("""
@@ -124,12 +128,19 @@ private func runSourceRowBadgeContracts() throws {
            && tvRow.contains("TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent")
            && tvRow.contains("compact: compactLabels)"),
            "the Apple TV row draws its badge line from the parsed facts and the Compact labels setting")
+    expect(tvRow.contains("let release = compactLabels || !showsRelease ? nil : StreamRanking.releaseLabel(stream)")
+           && tvRow.contains("lastPlayed: lastPlayed, release: release, compact: compactLabels)")
+           && tvRow.contains("StreamRanking.sourceRowDetail(stream, showsRelease: showsRelease)"),
+           "the Apple TV row pills the remembered release on normal rows; a compact row's parsed line leads with it")
     let iosDetail = try source("app/SourcesiOS/iOSDetailView.swift")
     let iosRow = section(iosDetail, from: "struct iOSStreamLabel: View {", to: "private struct iOSLoadingRow")
     expect(iosRow.contains("StreamRanking.rowFacts(stream, debridCached: debridCached)")
            && iosRow.contains("iOSSourceRowBadges(addon: addon, stream: stream, facts: facts")
            && iosRow.contains("compactLabels: compactLabels)"),
            "the iPhone, iPad and Mac row draws its badges from the parsed facts and the Compact labels setting")
+    expect(iosRow.contains("let release = StreamRanking.releaseLabel(stream)")
+           && iosRow.contains("release: release, compactLabels: compactLabels)"),
+           "the iPhone, iPad and Mac row pills the remembered release")
     print("SourceRowBadgeContractTests: \(checks) checks passed")
 }
 

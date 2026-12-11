@@ -46,6 +46,8 @@ import com.vortx.android.player.PlayerSourceSwitchResolution
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexServeSource
 import com.vortx.android.trailer.TrailerCoordinator
+import com.vortx.android.usenet.UsenetPlayedLatch
+import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.profile.LastStreamStore
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.randompick.RandomEpisodeAccess
@@ -647,6 +649,12 @@ class DetailViewModel(
 
     private val _streams = MutableStateFlow<UiState<List<StreamGroup>>>(UiState.Loading)
     val streams: StateFlow<UiState<List<StreamGroup>>> = _streams.asStateFlow()
+    /// The release memory the source list was last ranked with. Device-wide, so it is not fenced to a request;
+    /// the source rows read their release label from it and redraw when only a label changed.
+    private val _releaseMemory = MutableStateFlow(
+        UsenetReleaseMemory.installed()?.snapshot() ?: UsenetReleaseMemory.Snapshot.EMPTY,
+    )
+    val releaseMemory: StateFlow<UsenetReleaseMemory.Snapshot> = _releaseMemory.asStateFlow()
 
     /// The current playback request. null means "not playing"; a [Playable] means the player should be
     /// shown. The screen observes this and routes to the player; [clearPlayback] returns here on back.
@@ -920,6 +928,7 @@ class DetailViewModel(
         }
         viewModelScope.launch {
             sourceModel.state.collect { st ->
+                _releaseMemory.value = st.releases
                 val token = sourceRequestFence.currentToken()
                 if (
                     sourcesReady &&
@@ -2520,8 +2529,25 @@ class DetailViewModel(
         return true
     }
 
+    /** Saves where the last stream stopped. The player's close calls this too, so it never judges the release. */
     fun recordLastStreamProgress(positionMs: Long, force: Boolean = false) {
         lastStreamStore.saveProgress(id, positionMs, force)
+    }
+
+    /** Proves, per playing source, that a usenet release really played (see [UsenetPlayedLatch]). */
+    private val releasePlayed = UsenetPlayedLatch<StreamSource>()
+
+    /**
+     * A progress point from the player: saves it, and remembers a usenet release as played fine once real
+     * playback has moved past its first point. The close flush goes through [recordLastStreamProgress] only, so
+     * a source that never showed a frame is never marked played and a dead verdict is never overwritten.
+     */
+    fun recordPlaybackProgress(positionMs: Long) {
+        recordLastStreamProgress(positionMs)
+        val source = lastPlayedSource?.takeIf { it.isUsenet } ?: return
+        if (releasePlayed.progress(source, positionMs)) {
+            UsenetReleaseMemory.installed()?.recordPlayed(source.usenetUrls, null)
+        }
     }
 
     fun clearPlayback() {

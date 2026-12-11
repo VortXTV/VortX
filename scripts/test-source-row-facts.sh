@@ -14,6 +14,7 @@ export SWIFT_MODULE_CACHE_PATH="$dir/mc"
   "$dir/Fixtures.swift" \
   app/SourcesShared/RankingMemo.swift \
   app/SourcesShared/StreamRanking.swift \
+  app/SourcesShared/UsenetReleaseMemory.swift \
   app/SourcesShared/SourceTitleMatch.swift \
   app/SourcesShared/UsenetStreamValidation.swift \
   app/SourcesShared/SourceSettlementPolicy.swift \

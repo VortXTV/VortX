@@ -96,6 +96,8 @@ struct VortXiOSApp: App {
         // its FIRST verdict (launchOffline) is ready to route an offline launch to Downloads / Settings
         // and the shell's "You're offline" banner tracks the live (debounced) state.
         ConnectivityMonitor.shared.start()
+        // The account boundary also asks the local engine to forget its book of usenet releases.
+        UsenetLocalResolver.installAccountBoundaryForget()
         #if !VORTX_NO_EMBEDDED_SERVER
         if !PlaybackSettings.torrentsDisabled,
            !ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") {

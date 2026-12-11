@@ -1,14 +1,16 @@
 import SwiftUI
 
-/// The badge area of an iPhone, iPad or Mac source row: pin, quality, add-on, TORRENT, CACHED, then range and
-/// audio pills, all wrapping. The Mac adds the quiet facts line under the pills on every row. iPhone and
-/// iPad keep today's parsed line, shown only with Compact labels on.
+/// The badge area of an iPhone, iPad or Mac source row: pin, quality, add-on, TORRENT, CACHED, the remembered
+/// usenet release, then range and audio pills, all wrapping. The Mac adds the quiet facts line under the
+/// pills on every row. iPhone and iPad keep today's parsed line, shown only with Compact labels on.
 struct iOSSourceRowBadges: View {
     let addon: String
     let stream: CoreStream
     let facts: SourceRowFacts
     let pinned: Bool
     let enabled: Bool
+    /// The usenet release this device remembers ("Unavailable", "Played fine"), or nil.
+    let release: String?
     let compactLabels: Bool
 
     var body: some View {
@@ -32,6 +34,8 @@ struct iOSSourceRowBadges: View {
                 // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent)
                 // OR the add-on already advertises the source as cached. Never on the viewer's own server.
                 if facts.showsCached { SourceRowBadge(text: "⚡ CACHED", style: .status) }
+                // A usenet release this device remembers: missing on every provider (listed last) or played.
+                if let release { SourceRowBadge(text: release.uppercased(), spoken: release) }
                 ForEach(facts.pills, id: \.self) { pill in
                     SourceRowBadge(text: pill, spoken: StreamRanking.spokenPill(pill))
                 }

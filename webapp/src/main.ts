@@ -30,6 +30,8 @@ import { applySettings } from "./lib/settings";
 import { ensureValidSession, startAccountSync, subscribe } from "./lib/account";
 import { sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
 import { initTvPlatform } from "./lib/tvnav";
+import { activeScope } from "./lib/profiles";
+import { setReleaseAccount, setReleaseScope } from "./lib/usenetReleaseMemory";
 
 // VortX web client entry point. Flow: load installed add-ons (Cinemeta + user stream add-ons) ->
 // hash-routed surfaces (Home board, Discover grid, Search, Detail, Add-ons). Detail resolves streams
@@ -377,6 +379,9 @@ function normalizeApproveEntry(): void {
 
 async function start(): Promise<void> {
   startSessionAuthority();
+  // Remembered usenet links are kept per account and profile; leaving an account forgets them for every one.
+  setReleaseScope(activeScope);
+  setReleaseAccount(sessionOwner().session?.account.id ?? null);
   const app = el("app");
   if (!app) return;
   normalizeApproveEntry(); // rescue the legacy /approve?c=..&k=.. path form into the hash route (#153)
@@ -400,6 +405,7 @@ async function start(): Promise<void> {
   subscribe((next) => {
     const { revision, mode } = sessionOwner();
     if (accountRevision === revision) return;
+    setReleaseAccount(next?.account.id ?? null);
     const sameData = addonOwner && next && addonOwner.account.id === next.account.id &&
       addonOwner.dataKey.length === next.dataKey.length && addonOwner.dataKey.every((byte, index) => byte === next.dataKey[index]);
     const dataRetired = !sameData || mode === "blocked";

@@ -8513,13 +8513,15 @@ struct iOSStreamLabel: View {
         // media server. Owner's streams are pre-resolved debrid-ADDON links, so the native hash check collects
         // nothing; the text-marker path is what actually lights the badge for him.
         let facts = StreamRanking.rowFacts(stream, debridCached: debridCached)
+        // A usenet release this device remembers: missing on every provider (listed last) or played.
+        let release = StreamRanking.releaseLabel(stream)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 26))
                 .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
             VStack(alignment: .leading, spacing: 6) {
                 iOSSourceRowBadges(addon: addon, stream: stream, facts: facts, pinned: pinned, enabled: enabled,
-                                   compactLabels: compactLabels)
+                                   release: release, compactLabels: compactLabels)
                 if !compactLabels {
                     let lines = SourcePresentationPolicy.text(
                         name: stream.name, description: stream.description,

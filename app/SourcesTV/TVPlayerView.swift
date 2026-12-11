@@ -1886,6 +1886,11 @@ struct TVPlayerView: View {
                 fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
                 linkSavedAt: ref != nil ? Date() : nil),
                 profileID: ProfileStore.shared.activeID)
+            // The first frame of a usenet release: the source list marks it "Played fine" for two weeks. Every
+            // route counts, Lite's TorBox route included; without a post hash the mark is kept by NZB link.
+            if let played = curSourceStream, played.isUsenet {
+                UsenetReleaseMemory.shared.recordPlayed(nzbURLs: played.usenetURLs, postHash: nil)
+            }
         }
         if !isCurrentLiveStream, let m = curMeta {
             ScrobbleCoordinator.shared.playbackStarted(
@@ -4310,7 +4315,7 @@ struct TVPlayerView: View {
                 for stream in best {
                     guard count < maxInPlayerSources else { break }
                     count += 1
-                    let info = StreamRanking.sourceDetail(stream)
+                    let info = StreamRanking.sourceRowDetail(stream)
                     let name = String(sourceLabel(stream).prefix(40))
                     rows.append(OptionRow(
                         accessibilityID: "sources.stream.\(groupIdentity).\(VXProbeRedaction.identityToken(stream.id))",

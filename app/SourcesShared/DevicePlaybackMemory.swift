@@ -25,8 +25,9 @@ import Foundation
 enum DevicePlaybackMemory {
     /// One saved value per profile: `<prefix><profile id>`, plus any suffixed copy kept under the same key.
     static let profileKeyPrefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]
-    /// Device-wide values of the same class: the pending external player handoffs.
-    static let deviceKeys = [InfuseReturnPolicy.storeKey]
+    /// Device-wide values of the same class: the pending external player handoffs, and the usenet releases
+    /// this device remembers as missing everywhere or played.
+    static let deviceKeys = [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey]
     /// Who the memory belongs to: an account id, `signedOutOwner` or `unclaimedOwner`. Absent means a build
     /// that recorded no owner wrote it.
     static let ownerKey = "vortx.devicePlaybackMemory.owner"
@@ -106,5 +107,11 @@ enum DevicePlaybackMemory {
         // The last stream store keeps a per-profile view in memory and writes the whole value back through
         // it, so the view must go with the saved value or the next write would restore what was purged.
         LastStreamStore.invalidateCache()
+        // The release memory writes its whole value back the same way, from its own save queue. Forgetting
+        // through it orders that save after any it already queued, so an older save cannot put back what this
+        // removed. The local engine's device-wide book of releases goes too, asked off the main thread.
+        if defaults === UserDefaults.standard, isOwned(UsenetReleaseMemory.storeKey) {
+            UsenetReleaseMemory.shared.forgetAtAccountBoundary()
+        }
     }
 }

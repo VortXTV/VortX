@@ -164,6 +164,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // signature or the list would keep serving the pre-pick order until something else moved.
         hasher.combine(sticky?.addon)
         hasher.combine(sticky?.bingeGroup)
+        // A remembered usenet release (dead or played) re-orders and re-labels rows without moving any epoch.
+        hasher.combine(UsenetReleaseMemory.shared.revision)
         let signature = Signature(streamsEpoch: core.streamsEpoch,
                                   torboxEpoch: torbox.epoch,
                                   singularityEpoch: singularity.epoch,
@@ -217,6 +219,17 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let settlementDeadlineExpired: Bool
         let inputsHash: Int
     }
+
+    /// Asks the local engine what it remembers about this list's usenet rows (`POST /nzb/outcomes`), once per
+    /// list, so a known-dead row is listed last before anything plays. Saved providers are read off the main
+    /// thread, and only their endpoints are sent.
+    private lazy var releaseLookups: UsenetReleaseLookups = {
+        let endpoint: @MainActor () -> String? = { StremioServer.usenetEndpoint?.base }
+        let servers: @Sendable () -> [String] = {
+            UsenetProviderStore.loadEnabledServers().filter { $0.enabled && $0.isValid }.map(\.nntpServerURL)
+        }
+        return UsenetReleaseLookups(endpoint: endpoint, servers: servers)
+    }()
 
     private struct OutputIdentity: Equatable {
         let metaId: String
@@ -308,6 +321,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             mediaServers.$settlementEpoch.map { _ in () }.eraseToAnyPublisher(),
             debridCache.$cachedHashes.map { _ in () }.eraseToAnyPublisher(), // cache awareness re-ranks
             trigger.eraseToAnyPublisher(),                                 // context change / manual nudge
+            // A usenet release remembered dead or played re-orders and re-labels rows. Posted from any thread;
+            // the throttle below delivers on main.
+            NotificationCenter.default.publisher(for: UsenetReleaseMemory.didChange)
+                .map { _ in () }.eraseToAnyPublisher(),
         ]
         if let jsProvider {
             events.append(jsProvider.$groups.map { _ in () }.eraseToAnyPublisher())         // JS provider groups replaced
@@ -440,6 +457,12 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
+        // The engine's answer lands in the release memory, whose change rebuilds this list with the rows marked.
+        // Rows with their own add-on servers are created on those first, so the engine never judges them here.
+        releaseLookups.ask(nzbURLs: UsenetReleaseOutcomes.judgedLinks(raw.flatMap { group in
+                               group.streams.map { (nzbURLs: $0.usenetURLs, addonServers: $0.usenetServers) }
+                           }),
+                           list: "\(ctx.metaId)\u{1F}\(ctx.streamId ?? "")")
         // An own indexer that refused an NZB for this title today ranks below the other indexers' rows, through
         // the same demotion as a just-failed provider. Snapshotted here; empty (and free) when nothing refused.
         let refusedHosts: Set<String> = ctx.metaId.isEmpty ? [] : UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)
@@ -523,7 +546,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             audioLanguages: TrackPreferences.$audioLanguagesOverride.withValue(ctx.sessionAudioLanguages) {
                 TrackPreferences.current.audioLanguages
             },
-            isKids: ctx.isKids)
+            isKids: ctx.isKids,
+            releases: UsenetReleaseMemory.shared.snapshot())
         // SourceListModel is a real MainActor reference (implicitly Sendable).
         // Carry only the original Bridge identity across the detached hop.
         let owner = self

@@ -158,6 +158,7 @@ import com.vortx.android.ui.viewmodel.StremioXViewModelFactory
 import com.vortx.android.ui.viewmodel.detailAudioLanguageOptions
 import com.vortx.android.ui.viewmodel.resolveRelatedDetailTitle
 import com.vortx.android.ui.viewmodel.rememberReplacingViewModelStoreOwner
+import com.vortx.android.usenet.UsenetReleaseMemory
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -207,6 +208,7 @@ fun DetailScreen(
 ) {
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
+    val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
@@ -733,6 +735,7 @@ fun DetailScreen(
                         SurfaceCard(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
                             SourcesSection(
                                 state = streamsState,
+                                releases = releaseMemory,
                                 quickFilterScope = viewModel to selectedEpisodeId,
                                 currentCacheRevision = maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value),
                                 resolving = resolving,
@@ -2209,6 +2212,7 @@ private val sourceSortOptions: List<Pair<String, String>> = listOf(
 @Composable
 private fun SourcesSection(
     state: UiState<List<StreamGroup>>,
+    releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
     resolving: Boolean,
@@ -2472,6 +2476,7 @@ private fun SourcesSection(
                             val rowMenuIdentity = sourceRowMenuIdentity(group, source)
                             StreamRowWithPinMenu(
                                 source = source,
+                                release = StreamRanking.releaseLabel(source, releases),
                                 pinned = pinned,
                                 resolving = resolving,
                                 pin = pin,
@@ -2567,6 +2572,8 @@ private fun SourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onT
 @Composable
 private fun StreamRowWithPinMenu(
     source: StreamSource,
+    // What this device remembers about the usenet release, read by the caller from the list state it renders.
+    release: String?,
     pinned: Boolean,
     resolving: Boolean,
     pin: DetailViewModel.PinUi,
@@ -2601,6 +2608,7 @@ private fun StreamRowWithPinMenu(
             pinned = pinned,
             cached = facts.showsCached,
             compact = compact,
+            release = release,
             onClick = { onPlay(source) },
             onLongClick = onOpenMenu,
         )

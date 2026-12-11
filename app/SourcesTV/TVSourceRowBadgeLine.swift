@@ -1,14 +1,18 @@
 import SwiftUI
 
 /// The badge line of an Apple TV source row, in the fixed order: pin, PLAYED, quality, add-on, TORRENT,
-/// CACHED, then range and audio pills and the quiet facts. Compact labels rows keep today's pills only (no
-/// quality pill, no range or audio pills, no facts); their parsed line below already lists those.
+/// CACHED, the remembered usenet release, then range and audio pills and the quiet facts. Compact labels rows
+/// keep today's pills only (no quality pill, no range or audio pills, no facts); their parsed line below
+/// already lists those, and leads with the remembered release.
 struct TVSourceRowBadgeLine: View {
     let addon: String
     let facts: SourceRowFacts
     let isTorrent: Bool
     let pinned: Bool
     let lastPlayed: Bool
+    /// The usenet release this device remembers ("Unavailable", "Played fine"), or nil. The row passes nil
+    /// on a compact row and where PLAYED already says it played.
+    let release: String?
     let compact: Bool
 
     var body: some View {
@@ -48,6 +52,8 @@ struct TVSourceRowBadgeLine: View {
         // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent) OR the
         // add-on already advertises the source as cached. Never on the viewer's own media server.
         if facts.showsCached { SourceRowBadge(text: "⚡ CACHED", style: .status).modifier(fit(.whole, withFacts)) }
+        // A usenet release this device remembers: missing on every provider (listed last) or played.
+        if let release { SourceRowBadge(text: release.uppercased(), spoken: release).modifier(fit(.whole, withFacts)) }
         if withFacts {
             ForEach(facts.pills, id: \.self) { pill in
                 SourceRowBadge(text: pill, spoken: StreamRanking.spokenPill(pill)).fixedSize()

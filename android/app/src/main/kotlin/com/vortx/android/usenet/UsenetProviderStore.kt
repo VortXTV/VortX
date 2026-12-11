@@ -111,8 +111,15 @@ internal class UsenetProviderStore(
                 ) {
                     false
                 } else {
+                    val previous = raw?.let(UsenetProviderServerList::decode)?.servers.orEmpty()
                     val saved = store.set(mapOf(storageKey(owner) to next.toJson().toString()))
-                    if (saved) bump(owner)
+                    if (saved) {
+                        bump(owner)
+                        // A new or edited provider may carry a release the old ones were missing.
+                        if (UsenetReleaseMemory.providersAddedOrChanged(releaseIdentities(previous), releaseIdentities(servers))) {
+                            UsenetReleaseMemory.installed()?.clearDead()
+                        }
+                    }
                     saved
                 }
             }
@@ -160,6 +167,8 @@ internal class UsenetProviderStore(
         UsenetCredentialOwnerPolicy.permits(owner, currentOwner()) && revision(owner) == expectedRevision
 
     private fun storageKey(owner: DebridOwnerToken): String = UsenetCredentialOwnerPolicy.storageKey(PREFIX, owner)
+    private fun releaseIdentities(servers: List<UsenetProviderServer>): List<String> = servers.filter { it.enabled }
+        .map { UsenetReleaseMemory.providerIdentity(it.host, it.port, it.username, it.useSSL) }
     private fun revision(owner: DebridOwnerToken): Long = revisions.getOrPut(storageKey(owner)) { AtomicLong() }.get()
     private fun bump(owner: DebridOwnerToken) { revisions.getOrPut(storageKey(owner)) { AtomicLong() }.incrementAndGet() }
 

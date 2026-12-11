@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
 import com.vortx.android.ui.components.sourceAuthoredText
 import com.vortx.android.ui.components.sourceRowSpokenLabel
+import com.vortx.android.ui.components.sourceRowSpokenRelease
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +72,7 @@ import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.detailAudioLanguageOptions
+import com.vortx.android.usenet.UsenetReleaseMemory
 
 /// The 10-foot source-list DEPTH for the TV Detail page, the couch analogue of the phone
 /// [com.vortx.android.ui.screens.DetailScreen] `SourcesSection` and the mirror of Apple
@@ -89,6 +91,7 @@ import com.vortx.android.ui.viewmodel.detailAudioLanguageOptions
 @Composable
 fun TvSourceList(
     streamsState: UiState<List<StreamGroup>>,
+    releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
     best: StreamSource?,
@@ -118,6 +121,7 @@ fun TvSourceList(
         )
         is UiState.Success -> TvSourceListContent(
             groups = s.data,
+            releases = releases,
             quickFilterScope = quickFilterScope,
             currentCacheRevision = currentCacheRevision,
             best = best,
@@ -143,6 +147,7 @@ fun TvSourceList(
 @Composable
 private fun TvSourceListContent(
     groups: List<StreamGroup>,
+    releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
     best: StreamSource?,
@@ -276,6 +281,7 @@ private fun TvSourceListContent(
         }
         TvSourceResultsList(
             items = items,
+            releases = releases,
             listState = listState,
             total = facetCount,
             best = best,
@@ -334,6 +340,7 @@ private fun TvSourceSectionTabs(
 @Composable
 private fun TvSourceResultsList(
     items: List<TvSourceItem>,
+    releases: UsenetReleaseMemory.Snapshot,
     listState: LazyListState,
     total: Int,
     best: StreamSource?,
@@ -414,6 +421,7 @@ private fun TvSourceResultsList(
                         ?.let { SourcePinStore.matches(entry.source, entry.addon, it) } == true
                     TvSourceDepthRow(
                         source = entry.source,
+                        release = StreamRanking.releaseLabel(entry.source, releases),
                         pinned = pinned,
                         resolving = resolving,
                         pin = pin,
@@ -675,6 +683,9 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
 @Composable
 private fun TvSourceDepthRow(
     source: StreamSource,
+    // What this device remembers about a usenet release: "Unavailable" (listed last) or "Played fine", read by
+    // the caller from the list state it renders.
+    release: String?,
     pinned: Boolean,
     resolving: Boolean,
     pin: DetailViewModel.PinUi,
@@ -699,11 +710,16 @@ private fun TvSourceDepthRow(
     val seeders = remember(source) { if (source.isTorrent) StreamRanking.displaySeeders(source) else null }
     val size = StreamRanking.sizeText(source)
     // What a screen reader hears: the add-on, its own text, then the formats spelled out ("Dolby Vision",
-    // "18.4 gigabytes", "212 seeders"), the same wording as the phone row. Instant and Pinned stay a state.
+    // "18.4 gigabytes", "212 seeders"), the same wording as the phone row. Instant, Pinned and the remembered
+    // release stay a state; the label replaces the badge texts, so the release is spoken here.
     val spokenLabel = remember(source, facts) {
         sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description), StreamRanking.spokenRowFacts(facts))
     }
-    val spokenState = listOfNotNull("Instant".takeIf { cached }, "Pinned".takeIf { pinned }).joinToString(", ")
+    val spokenState = listOfNotNull(
+        "Instant".takeIf { cached },
+        "Pinned".takeIf { pinned },
+        release?.let(::sourceRowSpokenRelease),
+    ).joinToString(", ")
     // The neutral pills sit on surface3 at rest; a focused row is itself surface3, so they switch to canvas
     // there to keep their shape.
     var focused by remember { mutableStateOf(false) }
@@ -738,8 +754,8 @@ private fun TvSourceDepthRow(
             ),
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
-                tvSourceReleaseText(source, compact)?.let { release ->
-                    Text(text = release, style = VortXTheme.type.body)
+                tvSourceReleaseText(source, compact)?.let { releaseText ->
+                    Text(text = releaseText, style = VortXTheme.type.body)
                 }
                 // The meta line: the edged quality pill, then add-on, size and seeders (class and codec live
                 // in the facts tail below, never here).
@@ -771,15 +787,24 @@ private fun TvSourceDepthRow(
                         )
                     }
                 }
-                // Ranker-derived badges: the Cached "Instant" mark, a Pinned mark, the range and audio pills (or a
-                // plain junk word), then the quiet facts tail (class, codec, Direct, language codes). It wraps
-                // inside the row, so the couch pane never scrolls a badge strip inside a focused row.
-                if (cached || pinned || facts.pills.isNotEmpty() || facts.tvTail.isNotEmpty()) {
+                // Ranker-derived badges: the remembered usenet release, the Cached "Instant" mark, a Pinned mark,
+                // the range and audio pills (or a plain junk word), then the quiet facts tail (class, codec, Direct,
+                // language codes). It wraps inside the row, so the couch pane never scrolls a badge strip inside a
+                // focused row.
+                if (release != null || cached || pinned || facts.pills.isNotEmpty() || facts.tvTail.isNotEmpty()) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                         modifier = Modifier.padding(top = 6.dp),
                     ) {
+                        // What this device remembers about a usenet release leads the line, as a neutral pill.
+                        if (release != null) {
+                            TvSourceBadge(
+                                text = release,
+                                tint = if (focused) colors.canvas else colors.surface3,
+                                onTint = colors.textPrimary,
+                            )
+                        }
                         // Cream on the accent tint, no edge, like the phone's cached badge: at least 6.2:1 for
                         // every accent at rest and focused (light ink on the bright Crimson fill was 2.6:1).
                         if (cached) {

@@ -142,19 +142,27 @@ private enum Fixture {
         LastStreamStore.invalidateCache()
         _ = LastStreamStore.entry(for: "tt0001", profileID: corrupt)   // keeps the raw bytes aside
         defaults.set(handoffs, forKey: InfuseReturnPolicy.storeKey)
+        UsenetReleaseMemory.shared.recordDead(nzbURLs: [releaseLink], postHash: nil)
         for (key, value) in unrelated { defaults.set(value, forKey: key) }
         // Read once so the per-profile memo of the last stream store is populated, as it is in a running app.
         for profile in [owner, second] { _ = LastStreamStore.entry(for: "tt0001", profileID: profile) }
     }
 
+    /// A usenet release this device remembers as missing on every provider.
+    static let releaseLink = "https://indexer.example/api?t=get&id=1&apikey=KEY"
+
     static func savedKeys(ofClass prefixes: [String]) -> [String] {
         defaults.dictionaryRepresentation().keys.filter { key in prefixes.contains { key.hasPrefix($0) } }
     }
 
-    /// True when nothing of the class is left for any profile, in the saved values or the in-memory view.
-    static func isEmpty() -> Bool {
+    /// True when nothing of the class is left for any profile, in the saved values or the in-memory view. The
+    /// release memory saves from its own queue, so its saved value is checked after its saves are written (1).
+    /// `releases` false leaves the release memory out: a purge through a stand-in for the standard defaults
+    /// (8) does not reach it, because its forget goes through `UsenetReleaseMemory.shared`, not `defaults`.
+    static func isEmpty(releases: Bool = true) -> Bool {
         savedKeys(ofClass: [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]).isEmpty
             && defaults.object(forKey: InfuseReturnPolicy.storeKey) == nil
+            && (!releases || UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == nil)
             && LastStreamStore.entry(for: "tt0001", profileID: owner) == nil
     }
 
@@ -163,6 +171,7 @@ private enum Fixture {
         LastStreamStore.entry(for: "tt0001", profileID: owner) == entry("first")
             && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults) == pick("tt0001")
             && defaults.data(forKey: InfuseReturnPolicy.storeKey) == handoffs
+            && UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == .dead
     }
 
     static var stamp: String? { defaults.string(forKey: DevicePlaybackMemory.ownerKey) }
@@ -171,6 +180,7 @@ private enum Fixture {
         let prefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]
         for key in savedKeys(ofClass: prefixes) { defaults.removeObject(forKey: key) }
         defaults.removeObject(forKey: InfuseReturnPolicy.storeKey)
+        UsenetReleaseMemory.shared.forgetAll()
         defaults.removeObject(forKey: DevicePlaybackMemory.ownerKey)
         for key in unrelated.keys { defaults.removeObject(forKey: key) }
         LastStreamStore.invalidateCache()
@@ -180,7 +190,7 @@ private enum Fixture {
 @main
 struct DevicePlaybackMemoryTests {
     @MainActor
-    static func main() {
+    static func main() async {
         var passed = 0
         var failed = 0
         func expect(_ condition: Bool, _ message: String) {
@@ -201,8 +211,8 @@ struct DevicePlaybackMemoryTests {
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
                "the per-profile families are the last stream and the prepared pick")
-        expect(DevicePlaybackMemory.deviceKeys == [InfuseReturnPolicy.storeKey],
-               "the device-wide family is the pending external player handoffs")
+        expect(DevicePlaybackMemory.deviceKeys == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey],
+               "the device-wide family is the pending external player handoffs and the remembered usenet releases")
 
         // 1. The account purge.
         Fixture.populate()
@@ -212,7 +222,41 @@ struct DevicePlaybackMemoryTests {
                 && defaults.data(forKey: Fixture.lastStreamKey(Fixture.corrupt) + ".undecodable") != nil
                 && defaults.data(forKey: InfuseReturnPolicy.storeKey) != nil,
                "the fixture holds a last stream, a prepared pick, a kept-aside blob and a handoff")
+        final class EngineForgets: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+            var owedWhenAsked = 0
+            var confirms = true
+            func add(owed: Bool) { lock.withLock { count += 1; if owed { owedWhenAsked += 1 } } }
+            var current: Int { lock.withLock { count } }
+            var owed: Int { lock.withLock { owedWhenAsked } }
+            var confirming: Bool {
+                get { lock.withLock { confirms } }
+                set { lock.withLock { confirms = newValue } }
+            }
+        }
+        let engineForgets = EngineForgets()
+        UsenetReleaseMemory.installEngineForget {
+            // A quit right now must still owe the forget: the purge saves it before the engine is asked.
+            engineForgets.add(owed: UsenetReleaseMemory(defaults: .standard).engineForgetOwed)
+            return engineForgets.confirming
+        }
         DevicePlaybackMemory.purge(defaults: defaults)
+        for _ in 0..<200 where engineForgets.current == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+        expect(engineForgets.current == 1,
+               "the account purge asks the local engine to forget its device-wide book of releases")
+        expect(engineForgets.owed == 1, "the account purge saves the engine forget as owed before it asks the engine")
+        for _ in 0..<200 where UsenetReleaseMemory.shared.engineForgetOwed { try? await Task.sleep(for: .milliseconds(10)) }
+        expect(!UsenetReleaseMemory.shared.engineForgetOwed && !UsenetReleaseMemory(defaults: defaults).engineForgetOwed,
+               "a forget the engine confirmed is owed no more, after a restart too")
+        engineForgets.confirming = false
+        DevicePlaybackMemory.purge(defaults: defaults)
+        for _ in 0..<200 where engineForgets.current == 1 { try? await Task.sleep(for: .milliseconds(10)) }
+        DevicePlaybackMemory.purge(defaults: defaults)
+        for _ in 0..<200 where engineForgets.current == 2 { try? await Task.sleep(for: .milliseconds(10)) }
+        expect(engineForgets.current == 3 && UsenetReleaseMemory(defaults: defaults).engineForgetOwed,
+               "a forget no engine took survives the next purge and a restart")
+        engineForgets.confirming = true
         for (name, profile) in [("the owner profile", owner), ("another profile", second)] {
             expect(LastStreamStore.entry(for: "tt0001", profileID: profile) == nil
                     && LastStreamStore.entry(for: "tt0002", profileID: profile) == nil,
@@ -224,6 +268,14 @@ struct DevicePlaybackMemoryTests {
                "no saved value of the class is left for any profile, kept-aside copies included")
         expect(defaults.object(forKey: InfuseReturnPolicy.storeKey) == nil,
                "the account purge forgets the pending external player handoffs")
+        await UsenetReleaseMemory.shared.savesWritten()
+        expect(defaults.object(forKey: UsenetReleaseMemory.storeKey) == nil
+                && UsenetReleaseMemory.shared.verdict(forNZBURLs: [Fixture.releaseLink]) == nil,
+               "the account purge forgets the remembered usenet releases, saved and in memory")
+        UsenetReleaseMemory.shared.recordPlayed(nzbURLs: ["https://indexer.example/nzb/after"], postHash: nil)
+        expect(UsenetReleaseMemory.shared.verdict(forNZBURLs: [Fixture.releaseLink]) == nil,
+               "a release remembered after the purge does not bring back what the purge forgot")
+        UsenetReleaseMemory.shared.forgetAll()
         expect(Fixture.unrelated.allSatisfy { defaults.string(forKey: $0.key) == $0.value },
                "source choices, pins, saved links, subtitle memory and settings survive the account purge")
 
@@ -377,7 +429,10 @@ struct DevicePlaybackMemoryTests {
         let whole = StoppingDefaults(budget: .max)
         DevicePlaybackMemory.purge(defaults: whole)
         let writes = whole.writes
-        expect(writes > 2 && Fixture.isEmpty() && Fixture.stamp == DevicePlaybackMemory.unclaimedOwner,
+        // The stand-in counts and stops the writes through `defaults`. The release memory forgets through its own
+        // shared store, only on a purge of the standard defaults themselves (1); the next launch's reconcile below
+        // is one, so every stopped purge still ends with the release memory forgotten too.
+        expect(writes > 2 && Fixture.isEmpty(releases: false) && Fixture.stamp == DevicePlaybackMemory.unclaimedOwner,
                "a purge that runs to the end forgets the memory and records it as nobody's")
         accountMemory()
         DevicePlaybackMemory.purge(defaults: StoppingDefaults(budget: 1))
@@ -404,6 +459,7 @@ struct DevicePlaybackMemoryTests {
 
         // `exit` skips deferred work, so the values this run wrote are removed here on both outcomes.
         Fixture.removeEverything()
+        await UsenetReleaseMemory.shared.savesWritten()
         print("")
         print(failed == 0 ? "ALL PASS (\(passed) checks)" : "FAILURES: \(failed) of \(passed + failed) checks")
         if failed != 0 { exit(1) }

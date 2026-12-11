@@ -68,6 +68,8 @@ struct VortXTVApp: App {
         // its FIRST verdict (launchOffline) is ready to land an offline launch on the Library tab (where
         // Downloads live) and the shell's "You're offline" chip tracks the live (debounced) state.
         ConnectivityMonitor.shared.start()
+        // The account boundary also asks the local engine to forget its book of usenet releases.
+        UsenetLocalResolver.installAccountBoundaryForget()
         // Embed Stremio's streaming server on :11470 (nodejs-mobile retargeted to tvOS), so
         // torrent / non-web-ready streams the server must fetch & remux can play on Apple TV.
         // On by default; -stremiox-no-server disables it for isolation testing.

@@ -1,0 +1,155 @@
+// Remembered usenet releases in the actual ranker: a known-dead release is sorted last and labelled
+// "Unavailable", never hidden; a release that played is labelled "Played fine"; a release the local engine only
+// hints about, and every other row, ranks exactly as before. Compiled with the actual StreamRanking and value types (see scripts/test-usenet-release-memory.sh);
+// no app, store, network or saved data.
+
+import Foundation
+
+// Peripheral routing and profile policy are not this test's scope. A usenet row is playable through its NZB
+// link here, as it is in the app once a provider is configured.
+extension CoreStream {
+    var playableURL: URL? { (url ?? usenetURLs.first).flatMap(URL.init(string:)) }
+    var isYouTubeTrailer: Bool { url == nil && infoHash == nil && ytId != nil }
+}
+enum ProfileStore { static func activeIsKids() -> Bool { false } }
+struct RankingAudioSnapshot { let audioLanguages: [String] }
+enum TrackPreferences {
+    @TaskLocal static var audioLanguagesOverride: [String]?
+    static var current: RankingAudioSnapshot { RankingAudioSnapshot(audioLanguages: audioLanguagesOverride ?? []) }
+}
+
+private func prefs(addonOrder: Bool = false) -> SourcePreferences.Snapshot {
+    SourcePreferences.Snapshot(useAddonOrder: addonOrder, typeOrder: SourceType.allCases, noFiltersActive: true,
+        keywordsAreRegex: false, excludeRegex: nil, includeRegex: nil,
+        excludeTerms: [], includeTerms: [], preferTerms: [], avoidBehavior: "hide",
+        autoPickBest: false, safetyMode: "off", instantOnly: false, hideDeadTorrents: false,
+        excludeAV1: false, hdrOnly: false, maxResolution: 0, minResolution: 0,
+        hideUnknownResolution: false, preferredAudioOnly: false, maxFileSizeGB: 0)
+}
+private func usenet(_ name: String, _ link: String) throws -> CoreStream {
+    try JSONDecoder().decode(CoreStream.self, from: Data(#"{"nzbUrl":"\#(link)","name":"\#(name)"}"#.utf8))
+}
+private func direct(_ name: String, _ link: String) throws -> CoreStream {
+    try JSONDecoder().decode(CoreStream.self, from: Data(#"{"url":"\#(link)","name":"\#(name)"}"#.utf8))
+}
+
+@main @MainActor enum UsenetReleaseRankingTests {
+    static var failures = 0
+    static func check(_ condition: Bool, _ name: String) {
+        if condition { print("PASS: \(name)") } else { failures += 1; print("FAIL: \(name)") }
+    }
+
+    static func main() throws {
+        let suite = "usenet-release-memory-tests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let deadLink = "https://indexer.example/api?t=get&id=dead&apikey=KEY"
+        let playedLink = "https://indexer.example/api?t=get&id=played&apikey=KEY"
+        let dead = try usenet("Film 2026 2160p REMUX DV Atmos", deadLink)
+        let played = try usenet("Film 2026 1080p WEB-DL", playedLink)
+        let other = try usenet("Film 2026 720p WEB-DL", "https://indexer.example/api?t=get&id=other&apikey=KEY")
+        let web = try direct("Film 2026 1080p WEB", "https://cdn.example/film.mkv")
+        let groups = [CoreStreamSourceGroup(id: "nzb", addon: "Indexer", streams: [dead, played, other]),
+                      CoreStreamSourceGroup(id: "web", addon: "Direct", streams: [web])]
+
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        let empty = memory.snapshot()
+        memory.recordDead(nzbURLs: [deadLink], postHash: nil)
+        memory.recordPlayed(nzbURLs: [playedLink], postHash: nil)
+        let remembered = memory.snapshot()
+
+        func live<T>(_ snapshot: UsenetReleaseMemory.Snapshot, addonOrder: Bool = false, _ body: () -> T) -> T {
+            UsenetReleaseMemory.readingOverride.withValue(snapshot) {
+                SourcePreferences.readingOverride.withValue(prefs(addonOrder: addonOrder)) { body() }
+            }
+        }
+
+        let before = live(empty) { StreamRanking.rankedGroups(groups) }
+        check(before[0].streams.first == dead, "with nothing remembered the 4K release still ranks first")
+        check(live(empty) { StreamRanking.releaseLabel(dead) } == nil, "with nothing remembered no row is labelled")
+
+        let ranked = live(remembered) { StreamRanking.rankedGroups(groups) }
+        check(ranked[0].streams.last == dead && ranked[0].streams.count == 3,
+              "a known-dead release is sorted last and still listed")
+        check(live(remembered) { StreamRanking.best(groups) } != dead,
+              "the one-press pick never starts on a known-dead release")
+        check(live(remembered) { StreamRanking.best(groups, continuity: "2160p remux") } != dead,
+              "a quality hint cannot lift a known-dead release above the others")
+        check(live(remembered) { StreamRanking.rankedCandidates(groups, continuity: nil).last } == dead,
+              "failover tries a known-dead release last")
+        check(live(remembered) { StreamRanking.releaseLabel(dead) } == "Unavailable", "a known-dead release reads Unavailable")
+        check(live(remembered) { StreamRanking.releaseLabel(played) } == "Played fine", "a release that played reads Played fine")
+        check(live(remembered) { StreamRanking.releaseLabel(other) } == nil && live(remembered) { StreamRanking.releaseLabel(web) } == nil,
+              "other rows carry no release label")
+        check(live(remembered) { !StreamRanking.sourceDetail(dead).tags.contains("Unavailable")
+                                 && !StreamRanking.sourceDetail(played).tags.contains("Played fine") },
+              "the Watch button and the download picker never carry a release label")
+        check(live(remembered) { StreamRanking.sourceRowDetail(dead).tags.hasPrefix("Unavailable · ")
+                                 && !StreamRanking.sourceRowDetail(played, showsRelease: false).tags.contains("Played fine") },
+              "a compact source row leads with the label, unless the row already says it played")
+
+        let addonOrder = live(remembered, addonOrder: true) { StreamRanking.rankedGroups(groups) }
+        check(addonOrder[0].streams == [played, other, dead],
+              "add-on order keeps the add-on's order and moves only the known-dead release last")
+        check(live(remembered, addonOrder: true) { StreamRanking.best(groups) } == played,
+              "add-on order picks the first release not known dead")
+        check(live(remembered, addonOrder: true) { StreamRanking.best(groups, continuity: nil, sticky: (addon: "Indexer", bingeGroup: nil)) } == played,
+              "add-on order with a hint also skips the known-dead release")
+
+        let allDead = [CoreStreamSourceGroup(id: "nzb", addon: "Indexer", streams: [dead])]
+        check(live(remembered) { StreamRanking.best(allDead) } == dead,
+              "when every release is known dead the list still offers one to try")
+
+        let worker = StreamRanking.WorkerPreferences(source: prefs(), audioLanguages: [], isKids: false,
+                                                     releases: remembered)
+        let (presented, best, _, _) = StreamRanking.capturedPresentation(groups, preferences: worker,
+            continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+        check(presented[0].streams.last == dead && best != dead,
+              "the source list worker sorts the known-dead release last from its captured memory")
+        let unchanged = StreamRanking.WorkerPreferences(source: prefs(), audioLanguages: [], isKids: false)
+        let (plain, _, _, _) = StreamRanking.capturedPresentation(groups, preferences: unchanged,
+            continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+        check(plain[0].streams.first == dead, "a worker without captured memory ranks exactly as before")
+        let addonWorker = StreamRanking.WorkerPreferences(source: prefs(addonOrder: true), audioLanguages: [],
+                                                          isKids: false, releases: remembered)
+        let (addonPresented, addonBest, _, _) = StreamRanking.capturedPresentation(groups, preferences: addonWorker,
+            continuity: nil, pin: nil, sticky: nil, providerPenalty: nil, debridCachedHashes: [])
+        check(addonPresented[0].streams == [played, other, dead] && addonBest == played,
+              "the add-on order worker moves only the known-dead release last")
+
+        // The local engine's answers (POST /nzb/outcomes): a dead verdict for the link itself sinks and labels the
+        // row; a dead hint (another NZB of the same post was dead) reaches the memory without a verdict and
+        // changes nothing.
+        let engineMemory = UsenetReleaseMemory(defaults: defaults)
+        engineMemory.forgetAll()
+        let now = Date().timeIntervalSince1970
+        let postHash = String(repeating: "c3", count: 32)
+        engineMemory.applyEngineAnswers([
+            .init(nzbURL: deadLink, postHash: postHash, verdict: .dead, at: now, expires: now + 86_400),
+            .init(nzbURL: playedLink, postHash: postHash, verdict: nil, at: 0, expires: 0),
+        ])
+        let answered = engineMemory.snapshot()
+        let engineRanked = live(answered) { StreamRanking.rankedGroups(groups) }
+        check(engineRanked[0].streams.last == dead && live(answered) { StreamRanking.releaseLabel(dead) } == "Unavailable",
+              "the engine's dead verdict sinks its row and reads Unavailable")
+        check(live(answered) { StreamRanking.releaseLabel(played) } == nil,
+              "a row the engine only hints about carries no label")
+        let hintOnly = UsenetReleaseMemory(defaults: defaults)
+        hintOnly.forgetAll()
+        hintOnly.applyEngineAnswers([.init(nzbURL: deadLink, postHash: postHash, verdict: nil, at: 0, expires: 0)])
+        check(live(hintOnly.snapshot()) { StreamRanking.rankedGroups(groups) } == before,
+              "a dead hint never moves a row")
+        let expired = UsenetReleaseMemory(defaults: defaults)
+        expired.forgetAll()
+        expired.applyEngineAnswers([.init(nzbURL: deadLink, postHash: postHash, verdict: .dead, at: now - 100, expires: now - 1)])
+        check(live(expired.snapshot()) { StreamRanking.releaseLabel(dead) } == nil, "an expired engine verdict is gone")
+
+        if failures > 0 {
+            print("\(failures) usenet release ranking check(s) failed")
+            exit(1)
+        }
+        print("Usenet release ranking checks passed")
+    }
+}

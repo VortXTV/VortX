@@ -88,15 +88,29 @@ enum UsenetProviderStore {
         guard CredentialScopeRegistry.shared.isCurrent(capture) else { return false }
         // Never overwrite an unreadable or malformed existing item during an ordinary edit.
         // Explicit clear() is the deliberate recovery path for such data.
+        let previous: [UsenetProviderServer]
         switch Keychain.confirmedString(ownerAccount) {
         case .failure: return false
         case .value(let existing):
-            guard let existingData = existing.data(using: .utf8), UsenetProviderServerList.decode(existingData) != nil else { return false }
-        case .missing: break
+            guard let existingData = existing.data(using: .utf8),
+                  let decoded = UsenetProviderServerList.decode(existingData) else { return false }
+            previous = decoded.enabledServers
+        case .missing: previous = []
         }
         let ok = Keychain.set(json, for: ownerAccount) == .success
+        // An added, edited or re-enabled provider may carry what the others lost, so releases remembered as
+        // missing everywhere are tried again. Played marks stay.
+        if ok, UsenetReleaseMemory.providersAddedOrChanged(previous: releaseIdentities(previous),
+                                                           current: releaseIdentities(list.enabledServers)) {
+            UsenetReleaseMemory.shared.clearDead()
+        }
         refreshAvailability()
         return ok
+    }
+
+    private static func releaseIdentities(_ servers: [UsenetProviderServer]) -> [String] {
+        servers.map { UsenetReleaseMemory.providerIdentity(host: $0.host, port: $0.port, username: $0.username,
+                                                           useSSL: $0.useSSL) }
     }
 
     /// Remove the current owner's saved servers and republish availability.
@@ -145,6 +159,34 @@ enum UsenetLocalResolver {
         private var value: String?
         var reason: String? { lock.withLock { value } }
         func record(_ reason: String) { lock.withLock { value = reason } }
+    }
+
+    /// The release report each routed attempt ended with (nil for an attempt whose engine sent none).
+    /// Attempts run one at a time, so one current slot is enough.
+    private final class ReleaseReports: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: UsenetNodeClient.ReleaseReport?
+        private var finished: [UsenetNodeClient.ReleaseReport?] = []
+        func begin() { lock.withLock { current = nil } }
+        func heard(_ report: UsenetNodeClient.ReleaseReport) { lock.withLock { current = report } }
+        func finish() { lock.withLock { finished.append(current) } }
+        var attempts: [UsenetNodeClient.ReleaseReport?] { lock.withLock { finished } }
+    }
+
+    /// Teach the device memory what one resolve learned. Only an engine that advertises release outcomes sends
+    /// reports, so an older engine leaves the memory untouched. Such an engine keeps the dead and played book
+    /// itself (dead only for the very articles found missing on every provider), so the memory never records
+    /// dead from a report: it ties the links to the post the engine read and asks the engine about these links
+    /// again, which marks the row in every open list.
+    static func rememberRelease(nzbURLs: [String], attempts: [UsenetNodeClient.ReleaseReport?], opened: Bool,
+                                memory: UsenetReleaseMemory) {
+        guard attempts.contains(where: { $0 != nil }) else { return }
+        memory.engineAnswersStale(nzbURLs: nzbURLs)
+        if opened, let report = attempts.last ?? nil, report.opened {
+            memory.recordOpened(nzbURLs: nzbURLs, postHash: report.postHash)
+        } else if let hash = attempts.compactMap({ $0?.postHash }).last {
+            memory.link(nzbURLs: nzbURLs, postHash: hash)
+        }
     }
 
     enum ResolveError: Error, Equatable {
@@ -236,6 +278,7 @@ enum UsenetLocalResolver {
                               excluding: Set<DebridUsenetRoute> = [],
                               selection: UsenetNodeClient.Selection = .init(),
                               onAttempt: @escaping @Sendable (DebridUsenetRoute, String, Int) -> Void = { _, _, _ in },
+                              releaseMemory: UsenetReleaseMemory = .shared,
                               ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> RoutedStream? {
         #if VORTX_NO_EMBEDDED_SERVER
         throw ResolveError.unavailable
@@ -260,15 +303,18 @@ enum UsenetLocalResolver {
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
         let lastFailure = LastFailure()
+        let releases = ReleaseReports()
+        let hearRelease: @Sendable (UsenetNodeClient.ReleaseReport) -> Void = { releases.heard($0) }
 
         // This is the same serial/cancellation policy exercised by the injected transport regression test.
         guard let (route, created) = try await UsenetRoutingPolicy.firstSuccessful(attempts, create: { attempt in
             let started = Date()
+            releases.begin()
             func elapsed() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
             func create(_ chosen: UsenetNodeClient.Selection) async throws -> UsenetNodeClient.CreatedStream {
                 try await UsenetNodeClient.createStream(
                     endpoint: endpoint, nzbURLs: validNZBs, servers: attempt.servers, session: session, timeout: requestTimeout,
-                    selection: chosen, ownerIsCurrent: ownerIsCurrent
+                    selection: chosen, onRelease: hearRelease, ownerIsCurrent: ownerIsCurrent
                 )
             }
             do {
@@ -293,16 +339,20 @@ enum UsenetLocalResolver {
                     result = retried
                 }
                 onAttempt(attempt.route, "ready", elapsed())
+                releases.finish()
                 return result
             } catch {
                 let reason = UsenetNodeClient.failureReason(error)
                 lastFailure.record(reason)
                 onAttempt(attempt.route, reason, elapsed())
+                releases.finish()
                 throw error
             }
         }) else {
+            rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: false, memory: releaseMemory)
             throw ResolveError.attemptsFailed(lastFailure.reason ?? "resolver_error")
         }
+        rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true, memory: releaseMemory)
         return RoutedStream(url: created.url, route: route, nativeLease: created.lease)
         #endif
     }
@@ -326,6 +376,22 @@ enum UsenetLocalResolver {
             if !target.stillOwnsCurrentContext(core: CoreBridge.shared) { return "playback_context" }
             return nil
         }
+    }
+
+    /// Lets the account boundary (`DevicePlaybackMemory`) ask the running local engine to forget its device-wide
+    /// book of releases, so the next account never reads what the previous one played or lost. The boundary first
+    /// closes every native operation and the engine is asked once it took their cancels. Installed once at
+    /// launch; Lite has no engine and installs nothing.
+    static func installAccountBoundaryForget() {
+        #if !VORTX_NO_EMBEDDED_SERVER
+        UsenetReleaseMemory.installEngineForget {
+            guard let base = StremioServer.usenetEndpoint?.base else { return false }
+            return await UsenetReleaseOutcomes.forget(base: base)
+        }
+        let retire: @Sendable () -> Void = { UsenetNodeClient.OperationLease.retireAll() }
+        let settle: @Sendable () async -> Void = { await UsenetNodeClient.OperationLease.settleCancels() }
+        UsenetReleaseMemory.installOperationRetirement(retire: retire, settle: settle)
+        #endif
     }
 
     /// An explicit tap waits briefly for the selected local engine to publish its endpoint.
@@ -379,6 +445,7 @@ struct UsenetProviderView: View {
 
     @State private var statusMessage: String?
     @State private var isError = false
+    @State private var rememberedReleases = 0
 
     var body: some View {
         ScrollView {
@@ -412,6 +479,7 @@ struct UsenetProviderView: View {
                     Button("Undo remove") { undoDelete() }
                         .buttonStyle(ChipButtonStyle(selected: false))
                 }
+                rememberedReleasesSection
             }
             .padding(.horizontal, Theme.Space.screenInset)
             .padding(.vertical, Theme.Space.xl)
@@ -425,6 +493,58 @@ struct UsenetProviderView: View {
             }
         }
         .onDisappear { password = ""; pendingUndo = nil }
+    }
+
+    // MARK: Remembered releases
+
+    /// Lite plays usenet only through TorBox, which never says a release is missing on every provider, so Lite
+    /// remembers played releases only and its note promises nothing more. A full build promises missing
+    /// releases only once the local engine has said it marks them (an engine without release outcomes does not).
+    #if VORTX_NO_EMBEDDED_SERVER
+    private static var rememberedReleasesNote: String { UsenetReleaseMemory.rememberedReleasesNote(marksMissing: false) }
+    #else
+    private static var rememberedReleasesNote: String {
+        UsenetReleaseMemory.rememberedReleasesNote(marksMissing: UsenetReleaseMemory.shared.engineMarksMissing)
+    }
+    #endif
+
+    private var rememberedReleasesSection: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.md) {
+            Text(Self.rememberedReleasesNote)
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Palette.textTertiary)
+            Button("Forget remembered releases") {
+                UsenetReleaseMemory.shared.forgetAll()
+                Self.forgetEngineReleases()
+                rememberedReleases = UsenetReleaseMemory.shared.recordCount
+                isError = false
+                statusMessage = "Remembered releases forgotten."
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+            .disabled(rememberedReleases == 0 && !Self.engineMayRemember)
+        }
+    }
+
+    /// The local engine keeps its own book of releases, which this screen cannot count, so the control stays
+    /// available while one runs. Lite has no engine.
+    private static var engineMayRemember: Bool {
+        #if VORTX_NO_EMBEDDED_SERVER
+        return false
+        #else
+        return StremioServer.usenetEndpoint != nil
+        #endif
+    }
+
+    /// Ask the local engine to forget its book too. Once it did, the forget owed since an account boundary is paid
+    /// and whatever the open lists learned from it meanwhile is dropped (`UsenetReleaseOutcomes.forgetOnEngine`).
+    private static func forgetEngineReleases() {
+        #if !VORTX_NO_EMBEDDED_SERVER
+        guard let base = StremioServer.usenetEndpoint?.base else { return }
+        let memory = UsenetReleaseMemory.shared
+        Task.detached(priority: .utility) {
+            _ = await UsenetReleaseOutcomes.forgetOnEngine(base: base, memory: memory)
+        }
+        #endif
     }
 
     // MARK: Saved server list
@@ -577,6 +697,7 @@ struct UsenetProviderView: View {
             return
         }
         let stored = UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers ?? []
+        rememberedReleases = UsenetReleaseMemory.shared.recordCount
         storedPasswordIDs = Set(stored.filter { !$0.password.isEmpty }.map(\.id))
         servers = stored.map { var redacted = $0; redacted.password = ""; return redacted }
         if servers.isEmpty, !isAdding, editingID == nil { closeEditor() }

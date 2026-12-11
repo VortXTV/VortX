@@ -82,6 +82,14 @@ enum SettingsBackup {
         // Which account this device's last streams, prepared picks and pending handoffs belong to. It
         // describes values that never leave the device, so it must not arrive from another one either.
         "vortx.devicePlaybackMemory.owner",
+        // Usenet releases this device found missing on every provider or played. The verdict depends on this
+        // device's providers, it is forgotten at this device's account boundary, and an account copy would
+        // bring a purged memory back.
+        "vortx.usenetReleaseMemory.v1",
+        // The local engine's forget owed since this device's last account boundary, and the last one it
+        // confirmed. A copy from another device could pay a debt that is not its own, or bring a paid one back.
+        "vortx.usenetReleaseMemory.engineForgetOwed",
+        "vortx.usenetReleaseMemory.engineForgetPaid",
         // Network shares are addresses on this device's network, and their passwords stay in this
         // device's Keychain, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",

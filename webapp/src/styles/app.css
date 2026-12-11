@@ -1986,8 +1986,8 @@ video::cue {
   outline: none;
 }
 
-/* Source row pills (detail.ts streamRow): the quality pill (cream on the accent tint with an accent edge, the
-   only pill with an edge), the green cached chip, and neutral range, audio and junk-word pills. */
+/* Source row pills (detail.ts streamRow): the quality pill (cream on the accent tint with an accent edge), the
+   green cached chip, the remembered usenet release, and neutral range, audio and junk-word pills. */
 .qtag {
   display: inline-flex;
   align-items: center;
@@ -2011,6 +2011,15 @@ video::cue {
   color: #0f140f;
   background: #7ad48d;
   border-color: transparent;
+}
+/* Remembered usenet links (usenetReleaseMemory.ts): one this browser could not load, and one that played. */
+.qtag-dead {
+  color: var(--text);
+  border-color: var(--danger);
+  background: transparent;
+}
+.qtag-played {
+  color: var(--muted);
 }
 
 /* Home rail hide control (board.ts): a subtle x on each rail header, revealed on hover; plus the

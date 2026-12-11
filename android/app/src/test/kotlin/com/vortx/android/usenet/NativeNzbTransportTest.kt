@@ -178,6 +178,43 @@ class NativeNzbTransportTest {
         }
     }
 
+    @Test fun `release outcomes reach the route only from an engine that advertises them`() = runBlocking {
+        val hash = "c3".repeat(32)
+        Fixture().use { fixture ->
+            for (capabilities in listOf(CAPABILITIES, CAPABILITIES_WITH_RELEASES)) {
+                for ((status, body) in listOf(
+                    Pair(200, """{"key":"${"a".repeat(32)}","postHash":"$hash"}"""),
+                    Pair(502, """{"error":"missing_on_every_provider","postHash":"$hash"}"""),
+                )) {
+                    fixture.handle = { exchange ->
+                        when (exchange.requestURI.path) {
+                            "/nzb/capabilities" -> exchange.reply(200, capabilities)
+                            "/nzb/create" -> exchange.reply(status, body)
+                            else -> exchange.reply(204)
+                        }
+                    }
+                    val heard = CopyOnWriteArrayList<NativeNzbTransport.ReleaseReport>()
+                    try {
+                        fixture.transport().create(mirrors, servers, 3_000, onRelease = { heard += it }) { true }.lease.close()
+                        assertEquals(200, status)
+                    } catch (error: NativeNzbTransport.Unavailable) {
+                        assertEquals(502, status)
+                        assertEquals("missing_on_every_provider", error.reason)
+                        assertEquals(UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER, UsenetLocalFailure.of(error.reason))
+                    }
+                    if (capabilities == CAPABILITIES) {
+                        assertTrue("an engine that does not advertise outcomes teaches nothing", heard.isEmpty())
+                    } else {
+                        val report = heard.single()
+                        assertEquals(hash, report.postHash)
+                        assertEquals(status == 200, report.opened)
+                        assertEquals(status == 502, report.missingOnEveryProvider)
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun `unsupported artifact sends no credentials and redirects are never followed`() = runBlocking {
         Fixture().use { redirected -> Fixture().use { fixture ->
             var leaked = false
@@ -191,6 +228,49 @@ class NativeNzbTransportTest {
             catch (_: NativeNzbTransport.Unavailable) { }
         } }
     }
+
+    @Test fun `the account boundary closes every create and stream, and waits until the engine took each cancel`() =
+        runBlocking {
+            Fixture().use { fixture ->
+                val created = CopyOnWriteArrayList<String>()
+                val held = CompletableDeferred<String>()
+                val releaseCreate = CountDownLatch(1)
+                val answerCancels = CountDownLatch(1)
+                val canceled = CopyOnWriteArrayList<String>()
+                fixture.handle = { exchange ->
+                    when {
+                        exchange.requestURI.path == "/nzb/capabilities" -> exchange.reply(200, CAPABILITIES)
+                        exchange.requestURI.path == "/nzb/create" -> {
+                            val id = JSONObject(exchange.requestBody.bufferedReader().readText()).getString("operationId")
+                            created += id
+                            if (created.size == 2) { held.complete(id); releaseCreate.await(4, TimeUnit.SECONDS) }
+                            runCatching { exchange.reply(200, """{"key":"${"d".repeat(32)}"}""") }
+                        }
+                        exchange.requestURI.path.endsWith("/cancel") -> {
+                            answerCancels.await(4, TimeUnit.SECONDS)
+                            canceled += exchange.requestURI.path.split('/')[3]
+                            exchange.reply(204)
+                        }
+                        else -> error("Unexpected route")
+                    }
+                }
+                val transport = fixture.transport()
+                val playing = transport.create(mirrors, servers, 3_000) { true }
+                val preparing = async(Dispatchers.IO) { runCatching { transport.create(mirrors, servers, 5_000) { true } } }
+                val preparingId = withTimeout(2_000) { held.await() }
+                NativeNzbTransport.retireAllOperations()
+                val settling = async(Dispatchers.IO) { NativeNzbTransport.settleOperationCancels() }
+                kotlinx.coroutines.delay(300)
+                assertFalse("the boundary waits while a cancel is still on its way", settling.isCompleted)
+                answerCancels.countDown()
+                withTimeout(5_000) { settling.await() }
+                assertEquals("the stream and the create still being prepared were both cancelled when the wait ended",
+                    setOf(created.first(), preparingId), canceled.toSet())
+                releaseCreate.countDown()
+                preparing.await().getOrNull()?.lease?.close()
+                playing.lease.close()
+            }
+        }
 
     @Test fun `cancellation before key retires precreated ID while successor remains independent`() = runBlocking {
         Fixture().use { fixture ->
@@ -538,6 +618,7 @@ class NativeNzbTransportTest {
 
     companion object {
         internal const val CAPABILITIES = """{"version":1,"raw":true,"multipartYenc":true,"checksumsRequired":true,"archives":["rar4-store","rar5-store","7z-copy"],"operationCancellation":true,"operationIdFormat":"uuid","selection":{"fileIdx":true,"fileMustInclude":true,"episode":true,"fileIdxOrder":"nzb-media-or-archive-entry-order","regexSyntax":"bare-or-js-ims"}}"""
+        internal val CAPABILITIES_WITH_RELEASES = CAPABILITIES.dropLast(1) + ""","outcomes":{"version":2}}"""
         private fun HttpExchange.reply(status: Int, body: String = "") {
             val bytes = body.toByteArray()
             sendResponseHeaders(status, if (status == 204) -1 else bytes.size.toLong())

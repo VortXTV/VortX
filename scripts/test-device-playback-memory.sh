@@ -21,6 +21,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=c
   app/SourcesShared/LastStreamStore.swift \
   app/SourcesShared/InfuseReturn.swift \
   app/SourcesShared/DevicePlaybackMemory.swift \
+  app/SourcesShared/UsenetReleaseMemory.swift \
   app/Tests/DevicePlaybackMemoryTests.swift -o "$memory_dir/device-playback-memory-tests"
 "$memory_dir/device-playback-memory-tests"
 node - <<'NODE'
@@ -173,6 +174,15 @@ const handoffKey = literal('app/SourcesShared/InfuseReturn.swift', 'static let s
 check(handoffKey !== '' && localKeys.includes(`"${handoffKey}"`), 'settings sync keeps the pending handoffs on the device');
 const ownerKey = literal('app/SourcesShared/DevicePlaybackMemory.swift', 'static let ownerKey');
 check(ownerKey !== '' && localKeys.includes(`"${ownerKey}"`), 'settings sync keeps the memory owner record on the device');
+const releaseKey = literal('app/SourcesShared/UsenetReleaseMemory.swift', 'static let storeKey');
+check(releaseKey !== '' && localKeys.includes(`"${releaseKey}"`),
+  'settings sync keeps the remembered usenet releases on the device');
+// The engine forget owed since this device's last account boundary is a statement about this device's engine:
+// a copy from another device could pay or bring back a debt that is not its own.
+for (const declaration of ['static let engineForgetOwedKey', 'static let engineForgetPaidKey']) {
+  const debtKey = literal('app/SourcesShared/UsenetReleaseMemory.swift', declaration);
+  check(debtKey !== '' && localKeys.includes(`"${debtKey}"`), `settings sync keeps ${debtKey} on the device`);
+}
 const coordinator = read('app/SourcesShared/InfuseReturnCoordinator.swift');
 check(coordinator.includes('\n    private static let storeKey = InfuseReturnPolicy.storeKey\n')
   && !coordinator.includes(`"${handoffKey}"`)

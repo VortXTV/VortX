@@ -5058,18 +5058,23 @@ struct CoreStreamList: View {
         // when EITHER the native coordinator confirmed this raw torrent's hash OR the add-on's own text
         // advertises it cached (⚡ / [RD+] / "cached" / …), and never for the viewer's own media server.
         let facts = StreamRanking.rowFacts(stream, debridCached: debridCached)
+        // A usenet release this device remembers: missing on every provider (listed last) or played. Compact
+        // rows already lead their detail line with it.
+        // A row that already shows "✓ PLAYED" (the source this title last played) does not repeat "Played fine".
+        let showsRelease = !(lastPlayed && StreamRanking.releaseVerdict(stream) == .played)
+        let release = compactLabels || !showsRelease ? nil : StreamRanking.releaseLabel(stream)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 30))
                 .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
             VStack(alignment: .leading, spacing: 8) {
                 TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent, pinned: pinned,
-                                     lastPlayed: lastPlayed, compact: compactLabels)
+                                     lastPlayed: lastPlayed, release: release, compact: compactLabels)
                 if compactLabels {
                     // Compact rows (#117): one parsed line ("4K · Remux · DV · Atmos · 12.4 GB") from the
                     // SAME StreamRanking parse that powers the Watch affordances, instead of the add-on's
                     // raw release name + multi-line blurb.
-                    let info = StreamRanking.sourceDetail(stream)
+                    let info = StreamRanking.sourceRowDetail(stream, showsRelease: showsRelease)
                     Text(info.size.map { "\(info.tags) · \($0)" } ?? info.tags)
                         .font(Theme.Typography.cardTitle)
                         .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
