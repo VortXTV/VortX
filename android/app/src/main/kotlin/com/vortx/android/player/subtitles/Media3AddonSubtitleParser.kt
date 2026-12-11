@@ -22,7 +22,10 @@ internal object Media3AddonSubtitleParser {
         val presentation: SubtitleCuePresentation,
         canonicalSrt: ByteArray,
         alignmentSrt: ByteArray?,
+        cues: List<TimedCue>,
     ) {
+        /** The drawn cues with their plain text, in start order, kept for the hand tools (design S3). */
+        val cues: List<TimedCue> = Collections.unmodifiableList(ArrayList(cues))
         private val ownedCanonicalSrt = canonicalSrt.copyOf()
         private val ownedAlignmentSrt = alignmentSrt?.copyOf()
         fun canonicalSrtBytes(): ByteArray = ownedCanonicalSrt.copyOf()
@@ -76,6 +79,7 @@ internal object Media3AddonSubtitleParser {
         val index = SubtitleReferencePresentationCore.IntervalIndex(source)
         val cues = Collections.unmodifiableList(ordered.map { it.cue })
         val canonical = canonicalSrt(ordered, permitsUse, isCancelled) ?: return null
+        val kept = source.map { TimedCue(it.startMs, it.endMs, it.text) }
         val alignment = if (format == Format.SRT && raw.size <= Media3OwnedSubtitleSrtEnvelope.maximumBytes &&
             Media3OwnedSubtitleSrtEnvelope.inspect(raw) != null && Media3OwnedSubtitlePresentation.prepareSrt(raw) != null) raw.copyOf() else null
         return Parsed(object : SubtitleCuePresentation {
@@ -84,7 +88,7 @@ internal object Media3AddonSubtitleParser {
                 return if (active.isEmpty()) emptyList() else Collections.unmodifiableList(active.map { cues[it] })
             }
             override fun boundaryIdentity(mediaMs: Long): Int = index.boundaryAt(mediaMs)
-        }, canonical, alignment)
+        }, canonical, alignment, kept)
     }
 
     private fun decode(bytes: ByteArray): String? = try {

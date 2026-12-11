@@ -30,6 +30,36 @@ class MpvTrackSnapshotTest {
     }
 }
 
+class MpvSubtitleVariantListTest {
+    @Test fun `timing variants add no row and keep the subtitle's own name`() {
+        val ledger = com.vortx.android.player.subtitles.SubtitleMountLedger()
+        ledger.record("addon:A", com.vortx.android.player.subtitles.SubtitleMountBase.Original, 3, 10)
+        ledger.record("addon:A", com.vortx.android.player.subtitles.SubtitleMountBase.EngineCorrected, 4, 10)
+        val snapshot = requireNotNull(parseMpvTrackSnapshot("""[
+          {"id":1,"type":"sub","lang":"eng","title":"English"},
+          {"id":3,"type":"sub","external":true,"title":"Addon English","lang":"eng"},
+          {"id":4,"type":"sub","external":true,"selected":true}
+        ]""")).hidingMountedVariants(ledger)
+        assertEquals(listOf(1, 4), snapshot.subtitles.map { it.id })
+        assertEquals("Addon English", snapshot.subtitles[1].title)
+        assertTrue(snapshot.subtitles[1].selected)
+        assertFalse(snapshot.subtitles.any { it.title == "sub 4" })
+    }
+
+    @Test fun `reference facts come from the reference track and unknown values stay unknown`() {
+        val list = """[{"id":1,"type":"audio","lang":"eng"},{"id":2,"type":"sub","lang":"jpn","forced":false},
+          {"id":3,"type":"sub","forced":true},{"id":4,"type":"sub","lang":"","forced":"yes"},{"id":5,"type":"sub"}]"""
+        assertEquals("jpn" to false, mpvReferenceTrackFacts(list, 2))
+        assertEquals(null to true, mpvReferenceTrackFacts(list, 3))
+        assertEquals(null to null, mpvReferenceTrackFacts(list, 4))
+        assertEquals(null to null, mpvReferenceTrackFacts(list, 5))
+        assertEquals(null to null, mpvReferenceTrackFacts(list, 1))
+        assertEquals(null to null, mpvReferenceTrackFacts(list, 9))
+        assertEquals(null to null, mpvReferenceTrackFacts("not json", 2))
+        assertEquals(null to null, mpvReferenceTrackFacts(null, 2))
+    }
+}
+
 class MpvPrimarySubtitleVisibilityTest {
     // Writing `sid` mid-play makes mpv run a demuxer refresh-seek that discards the forward cache. Off and
     // turning the held track back on must be visibility-only writes.

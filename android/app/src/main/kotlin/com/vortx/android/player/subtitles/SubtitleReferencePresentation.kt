@@ -58,15 +58,17 @@ internal object SubtitleReferencePresentation {
      * Main-looper publication state. Pass player.currentPosition at each tick and after seeks.
      * Within the same prepared boundary the exact immutable list is reused, with no cue scan or
      * SubtitleView redraw. A replacement Prepared refreshes even when its boundary number matches.
+     * [delayMs] is the viewer's overlay delay: each cue is drawn at its own time plus the delay.
      */
     class Clock {
         private val identity = SubtitleReferencePresentationCore.BoundaryClock()
         private var visible: List<Cue> = emptyList()
 
-        fun sample(prepared: SubtitleCuePresentation, mediaMs: Long): Update {
-            val boundary = prepared.boundaryIdentity(mediaMs)
+        fun sample(prepared: SubtitleCuePresentation, mediaMs: Long, delayMs: Long = 0L): Update {
+            val cueMs = SubtitleReferencePresentationCore.cueTimeAt(mediaMs, delayMs)
+            val boundary = prepared.boundaryIdentity(cueMs)
             val changed = identity.changed(prepared, boundary)
-            if (changed) visible = prepared.lookup(mediaMs)
+            if (changed) visible = prepared.lookup(cueMs)
             return Update(changed, visible, boundary)
         }
 

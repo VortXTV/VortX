@@ -1,0 +1,513 @@
+package com.vortx.android.player
+
+import com.vortx.android.player.subtitles.SubtitleCorrectionSummary
+import com.vortx.android.player.subtitles.SubtitleEarTool
+import com.vortx.android.player.subtitles.SubtitleFrameRatio
+import com.vortx.android.player.subtitles.SubtitleKind
+import com.vortx.android.player.subtitles.SubtitleMountBase
+import com.vortx.android.player.subtitles.SubtitleReferenceFacts
+import com.vortx.android.player.subtitles.SubtitleTimingBaseKind
+import com.vortx.android.player.subtitles.SubtitleTimingNotice
+import com.vortx.android.player.subtitles.SubtitleTimingRecord
+import com.vortx.android.player.subtitles.SubtitleTimingRow
+import com.vortx.android.player.subtitles.SubtitleTimingSession
+import com.vortx.android.player.subtitles.SubtitleTimingState
+import com.vortx.android.player.subtitles.SubtitleTimingContract
+import com.vortx.android.player.subtitles.SubtitleTimingMath
+import com.vortx.android.player.subtitles.SubtitleTimingStatus
+import com.vortx.android.player.subtitles.TimedCue
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+
+/** The S1 host (task K6) with a fake player: effects run in order and verdicts come from the event flow. */
+class PlayerSubtitleTimingHostTest {
+    private val facts = SubtitleReferenceFacts(200, "eng", false)
+    private val srt = "1\n00:00:01,000 --> 00:00:02,000\nx\n\n".toByteArray()
+
+    private class FakePort : PlayerSubtitleTimingPort {
+        val calls = mutableListOf<String>()
+        var resetConfirms = true
+        var reselectWorks = true
+        var remountWorks = true
+        val saved = mutableMapOf<String, SubtitleTimingRecord?>()
+        var remounted: PlayerSubtitleSelection? = null
+        /** The kept lines of the original file, as the screen would parse them. */
+        var original: List<TimedCue>? = null
+        var lastPrepared: ByteArray? = null
+        var cueReads = 0
+
+        override suspend fun resetDelay(): Boolean = resetConfirms.also { calls += "reset" }
+        override fun applyDelay(seconds: Double): Boolean { calls += "delay $seconds"; return true }
+        override suspend fun mountPrepared(key: String, base: SubtitleMountBase, srt: ByteArray?): PlayerSubtitleMountResult {
+            calls += "prepared $key ${base.id} ${srt?.size}"
+            lastPrepared = srt
+            return PlayerSubtitleMountResult.MOUNTED
+        }
+        override suspend fun originalCues(key: String): List<TimedCue>? = original.also { cueReads += 1 }
+        override suspend fun parsedCues(srt: ByteArray): List<TimedCue>? = null
+        override fun reselect(key: String, base: SubtitleMountBase): Boolean {
+            calls += "reselect $key ${base.id}"
+            return reselectWorks
+        }
+        override suspend fun remountRaw(key: String, bind: (PlayerSubtitleSelection) -> Unit): Boolean {
+            if (!remountWorks) return false.also { calls += "remount refused $key" }
+            val request = PlayerSubtitleSelection(Any(), Any(), null)
+            bind(request)
+            remounted = request
+            calls += "remount $key"
+            return true
+        }
+        override fun save(key: String, record: SubtitleTimingRecord?) { calls += "save $key"; saved[key] = record }
+    }
+
+    private val everything = SubtitleTimingCapabilities(
+        settingOn = true, communityGate = true, playerCanCheck = true, embeddedDelay = true, externalDelay = true)
+
+    private fun host(port: FakePort, capabilities: SubtitleTimingCapabilities = everything): Pair<PlayerSubtitleTimingHost, SubtitleTimingSession> {
+        val session = SubtitleTimingSession(null)
+        return PlayerSubtitleTimingHost(session, port).also { it.updateCapabilities(capabilities) } to session
+    }
+
+    private fun corrected(shiftMs: Long, ratePpm: Int = 0) = SubtitleTimingVerdict.Corrected(
+        SubtitleCorrectionSummary(shiftMs, ratePpm, 0, foldable = true, confidence = 900), srt, facts)
+
+    @Test fun aMountResetsTheDelayBeforeTheRawFileAndOnlyItsOwnRequestsVerdictCorrectsIt() = runBlocking {
+        val port = FakePort()
+        val (host, session) = host(port)
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { port.calls += "raw" }
+        assertEquals(listOf("reset", "raw"), port.calls)
+        assertEquals(SubtitleTimingState.Checking, session.timingState)
+        assertEquals(listOf(SubtitleTimingStatus.ST_CHECKING), host.ui.value.statusRows.map { it.entry })
+        assertEquals("addon:a", host.ui.value.activeKey)
+        assertTrue(host.ui.value.externalActive)
+
+        // A verdict for any other request (an older pick) changes nothing.
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(PlayerSubtitleSelection(Any(), Any(), null), corrected(1500)))
+        assertEquals(SubtitleTimingState.Checking, session.timingState)
+
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Mounted(request))
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(1500)))
+        assertTrue(session.timingState is SubtitleTimingState.Corrected)
+        val ui = host.ui.value
+        assertEquals(SubtitleTimingNotice.N_CORRECTED, ui.notice?.entry)
+        assertEquals("+1.5", ui.notice?.d)
+        assertEquals(setOf("addon:a"), ui.fits)
+        assertEquals(SubtitleTimingRow.R_USE_ORIGINAL, ui.rows.first())
+        // The same verdict delivered again is not a second result.
+        val serial = ui.noticeSerial
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(1500)))
+        assertEquals(serial, host.ui.value.noticeSerial)
+    }
+
+    @Test fun aPlayerThatCannotCheckLeavesTheOriginalTimingAndThenTheHeldCommunityShiftApplies() = runBlocking {
+        val port = FakePort()
+        val (host, session) = host(port)
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("pool:7", SubtitleKind.POOL, eligible = true, record = null, request = request) { port.calls += "raw" }
+        host.communityShift(2_000)
+        assertEquals(SubtitleTimingState.Checking, session.timingState)
+        assertFalse(port.calls.any { it.startsWith("delay") })
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, SubtitleTimingVerdict.PlayerCannot))
+        assertTrue(port.calls.contains("delay 2.0"))
+        assertEquals(SubtitleTimingStatus.ST_COMMUNITY, host.ui.value.statusRows.single().entry)
+        assertEquals(SubtitleTimingNotice.N_COMMUNITY, host.ui.value.notice?.entry)
+        assertTrue(host.ui.value.fits.isEmpty())
+    }
+
+    @Test fun anUnconfirmedResetMountsTheFileWithNoAttempt() = runBlocking {
+        val port = FakePort().apply { resetConfirms = false }
+        val (host, session) = host(port)
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { port.calls += "raw" }
+        assertEquals(listOf("reset", "raw"), port.calls)
+        assertEquals(SubtitleTimingStatus.ST_ORIGINAL_PLAYER, host.ui.value.statusRows.single().entry)
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(1500)))
+        assertFalse(session.timingState is SubtitleTimingState.Corrected)
+    }
+
+    @Test fun aSavedHandTimingIsRestoredWithoutAnAttemptAndStepsAreSavedPerSubtitle() = runBlocking {
+        val port = FakePort()
+        val (host, session) = host(port)
+        val record = SubtitleTimingRecord(12, SubtitleTimingBaseKind.NONE, null, 0, folded = false)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = record, request = null) { port.calls += "raw" }
+        assertEquals(listOf("raw", "delay 1.2"), port.calls)
+        assertEquals(SubtitleTimingStatus.ST_HAND, host.ui.value.statusRows.single().entry)
+        assertEquals(1.2, host.ui.value.handSeconds, 0.0)
+        assertEquals(SubtitleTimingRow.R_BACK_AUTO, host.ui.value.rows.first())
+
+        port.calls.clear()
+        host.step(-0.5)
+        assertEquals(listOf("delay 0.7", "save addon:a"), port.calls)
+        assertEquals(7L, port.saved["addon:a"]?.handTenths)
+        assertTrue(session.timingState is SubtitleTimingState.Hand)
+    }
+
+    @Test fun backToAutomaticForgetsTheRecordAndMountsTheFileAgainForANewAttempt() = runBlocking {
+        val port = FakePort()
+        val (host, session) = host(port)
+        val record = SubtitleTimingRecord(12, SubtitleTimingBaseKind.NONE, null, 0, folded = false)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = record, request = null) { port.calls += "raw" }
+        port.calls.clear()
+        host.pick(SubtitleTimingRow.R_BACK_AUTO)
+        assertEquals(listOf("save addon:a", "reset", "reselect addon:a original", "remount addon:a"), port.calls)
+        assertNull(port.saved["addon:a"])
+        assertEquals(SubtitleTimingState.Checking, session.timingState)
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(checkNotNull(port.remounted), SubtitleTimingVerdict.NoReference))
+        assertEquals(SubtitleTimingStatus.ST_ORIGINAL_NOREF, host.ui.value.statusRows.single().entry)
+        assertEquals(SubtitleTimingNotice.N_NO_AUTO, host.ui.value.notice?.entry)
+    }
+
+    // Rule 1b for every list that resets the delay: when the zero write is not confirmed the machine's answer
+    // replaces the rest of the list, so nothing queued behind the reset (an attempt, a save) runs on its own.
+    @Test fun anUnconfirmedResetWithTheSettingOffMountsTheFileAndSaysThisPlayerCannotCheck() = runBlocking {
+        val port = FakePort().apply { resetConfirms = false }
+        val (host, session) = host(port, everything.copy(settingOn = false))
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = null) { port.calls += "raw" }
+        assertEquals(listOf("reset", "raw"), port.calls)
+        assertEquals(SubtitleTimingState.Original(com.vortx.android.player.subtitles.SubtitleTimingOriginalReason.PLAYER_CANNOT),
+            session.timingState)
+        assertEquals(SubtitleTimingStatus.ST_ORIGINAL_PLAYER, host.ui.value.statusRows.single().entry)
+    }
+
+    @Test fun anUnconfirmedResetAfterUseOriginalLeavesTheCorrectionAndSavesNothing() = runBlocking {
+        val port = FakePort()
+        val (host, session) = host(port)
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { port.calls += "raw" }
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Mounted(request))
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(1500)))
+        port.calls.clear()
+        port.resetConfirms = false
+        host.pick(SubtitleTimingRow.R_USE_ORIGINAL)
+        assertEquals(listOf("reset"), port.calls)
+        assertFalse(port.saved.containsKey("addon:a"))
+        assertEquals(SubtitleTimingState.Corrected(com.vortx.android.player.subtitles.SubtitleTimingSource.REFERENCE, 1500, true),
+            session.timingState)
+        assertEquals(SubtitleTimingStatus.ST_CORRECTED, host.ui.value.statusRows.single().entry)
+        assertEquals(SubtitleTimingRow.R_USE_ORIGINAL, host.ui.value.rows.first())
+    }
+
+    @Test fun anUnconfirmedResetOnBackToAutomaticReselectsTheFileWithNoAttempt() = runBlocking {
+        for (settingOn in listOf(true, false)) {
+            val port = FakePort()
+            val (host, session) = host(port, everything.copy(settingOn = settingOn))
+            val record = SubtitleTimingRecord(12, SubtitleTimingBaseKind.NONE, null, 0, folded = false)
+            host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = record, request = null) { port.calls += "raw" }
+            port.calls.clear()
+            port.resetConfirms = false
+            host.pick(if (settingOn) SubtitleTimingRow.R_BACK_AUTO else SubtitleTimingRow.R_REMOVE_HAND)
+            assertEquals("setting $settingOn", listOf("save addon:a", "reset", "reselect addon:a original"), port.calls)
+            assertNull(port.remounted)
+            assertEquals(SubtitleTimingState.Original(com.vortx.android.player.subtitles.SubtitleTimingOriginalReason.PLAYER_CANNOT),
+                session.timingState)
+            assertEquals(SubtitleTimingStatus.ST_ORIGINAL_PLAYER, host.ui.value.statusRows.single().entry)
+            assertEquals(if (settingOn) SubtitleTimingNotice.N_NO_AUTO else null, host.ui.value.notice?.entry)
+        }
+    }
+
+    @Test fun aStepAfterAnEngineCorrectionWithDriftMountsTheEnginesFileFirst() = runBlocking {
+        val port = FakePort()
+        val (host, _) = host(port)
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { }
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(800, ratePpm = 40_000)))
+        assertEquals(SubtitleTimingStatus.ST_CORRECTED_RATE, host.ui.value.statusRows.single().entry)
+        port.calls.clear()
+        host.step(0.1)
+        assertEquals(listOf("prepared addon:a engineCorrected ${srt.size}", "delay 0.1", "save addon:a"), port.calls)
+    }
+
+    @Test fun anEmbeddedTrackOnAPlayerWithNoDelayShowsTheFixedLinesAndNoRows() = runBlocking {
+        val port = FakePort()
+        val (host, _) = host(port, everything.copy(embeddedDelay = false))
+        host.mount("embedded:en:x", SubtitleKind.EMBEDDED, eligible = false, record = null, request = null) { }
+        val ui = host.ui.value
+        assertEquals(listOf(SubtitleTimingStatus.ST_FIXED, SubtitleTimingStatus.ST_FIXED_HINT), ui.statusRows.map { it.entry })
+        assertTrue(ui.rows.isEmpty())
+        assertFalse(ui.externalActive)
+    }
+
+    // H6: the viewer's pick of an embedded track is drawn only after the delay of the subtitle before it is gone,
+    // exactly where an external subtitle's raw mount goes; a restored hand value is written after the pick.
+    @Test fun anEmbeddedPickIsSelectedOnlyAfterTheDelayIsReset() = runBlocking {
+        val port = FakePort()
+        val (host, session) = host(port)
+        host.mount("embedded:eng:1", SubtitleKind.EMBEDDED, eligible = false, record = null, request = null) {
+            port.calls += "select"
+        }
+        assertEquals(listOf("reset", "select"), port.calls)
+        assertEquals(SubtitleTimingState.Original(com.vortx.android.player.subtitles.SubtitleTimingOriginalReason.NOT_ELIGIBLE),
+            session.timingState)
+
+        port.calls.clear()
+        val record = SubtitleTimingRecord(12, SubtitleTimingBaseKind.NONE, null, 0, folded = false)
+        host.mount("embedded:eng:2", SubtitleKind.EMBEDDED, eligible = false, record = record, request = null) {
+            port.calls += "select"
+        }
+        assertEquals(listOf("select", "delay 1.2"), port.calls)
+
+        // An unconfirmed zero write still shows the viewer's pick, once, after the reset was tried.
+        port.calls.clear()
+        port.resetConfirms = false
+        host.mount("embedded:eng:3", SubtitleKind.EMBEDDED, eligible = false, record = null, request = null) {
+            port.calls += "select"
+        }
+        assertEquals(listOf("reset", "select"), port.calls)
+    }
+
+    @Test fun theToolRowsAreOfferedForAnExternalSubtitleAndOffClearsTheSubtitle() = runBlocking {
+        val port = FakePort()
+        val (host, _) = host(port)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = false, record = null, request = null) { }
+        assertTrue(PlayerSubtitleTimingHost.SURFACE_ROWS.containsAll(host.ui.value.rows))
+        assertTrue(host.ui.value.rows.containsAll(listOf(SubtitleTimingRow.R_LINE, SubtitleTimingRow.R_TAP, SubtitleTimingRow.R_RATIO)))
+        // No player exposes an embedded track's text: no line tool and no frame rate fix, but the ear tool works.
+        host.mount("embedded:eng:0", SubtitleKind.EMBEDDED, eligible = false, record = null, request = null) { }
+        assertFalse(host.ui.value.rows.contains(SubtitleTimingRow.R_LINE))
+        assertFalse(host.ui.value.rows.contains(SubtitleTimingRow.R_RATIO))
+        assertTrue(host.ui.value.rows.contains(SubtitleTimingRow.R_TAP))
+        host.subtitleOff()
+        assertNull(host.ui.value.activeKey)
+        assertEquals(SubtitleTimingStatus.ST_ORIGINAL, host.ui.value.statusRows.single().entry)
+    }
+
+    @Test fun aPlayerThatKeepsNoVariantsMountsTheOriginalFileAgainForUseOriginal() = runBlocking {
+        val port = FakePort().apply { reselectWorks = false }
+        val (host, session) = host(port)
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { }
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(1500)))
+        port.calls.clear()
+        host.pick(SubtitleTimingRow.R_USE_ORIGINAL)
+        assertEquals(listOf("reset", "reselect addon:a original", "remount addon:a", "save addon:a"), port.calls)
+        // The original file mounted again carries no attempt: its verdict is not a result. The viewer's choice
+        // is a hand timing of zero, which no player may correct over.
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(checkNotNull(port.remounted), corrected(900)))
+        assertTrue(session.timingState is SubtitleTimingState.Hand)
+        assertEquals(SubtitleTimingStatus.ST_HAND_ORIGINAL, host.ui.value.statusRows.single().entry)
+        assertFalse(permitsAutomaticAttempt(session.timingState))
+    }
+
+    @Test fun anAttemptThatCannotMountTheFileAgainEndsAsOneThePlayerCannotCheck() = runBlocking {
+        val port = FakePort().apply { remountWorks = false }
+        val (host, session) = host(port)
+        val record = SubtitleTimingRecord(12, SubtitleTimingBaseKind.NONE, null, 0, folded = false)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = record, request = null) { }
+        host.pick(SubtitleTimingRow.R_BACK_AUTO)
+        assertTrue(port.calls.contains("remount refused addon:a"))
+        assertEquals(SubtitleTimingStatus.ST_ORIGINAL_PLAYER, host.ui.value.statusRows.single().entry)
+        assertFalse(session.timingState == SubtitleTimingState.Checking)
+    }
+
+    @Test fun aFileThatNeverReachedTheScreenTakesItsTimingStateWithIt() = runBlocking {
+        val port = FakePort()
+        val (host, _) = host(port)
+        val failed = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = failed) {
+            host.mountEnded(failed, PlayerExternalSubtitleSelectionResult.FAILED)
+        }
+        assertNull(host.ui.value.activeKey)
+        assertFalse(host.ui.value.externalActive)
+
+        val full = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:b", SubtitleKind.ADDON, eligible = true, record = null, request = full) {
+            host.mountEnded(full, PlayerExternalSubtitleSelectionResult.LIMIT)
+        }
+        assertNull(host.ui.value.activeKey)
+        assertEquals(SubtitleTimingNotice.N_SUB_LIMIT, host.ui.value.notice?.entry)
+
+        val shown = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:c", SubtitleKind.ADDON, eligible = true, record = null, request = shown) {
+            host.mountEnded(shown, PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT)
+        }
+        assertEquals("addon:c", host.ui.value.activeKey)
+        assertEquals(SubtitleTimingStatus.ST_CHECKING, host.ui.value.statusRows.single().entry)
+    }
+
+    @Test fun aNewerMountStopsWhatTheOlderOneHadLeftToDo() = runBlocking {
+        val port = FakePort()
+        val (host, session) = host(port)
+        val record = SubtitleTimingRecord(12, SubtitleTimingBaseKind.NONE, null, 0, folded = false)
+        val newer = PlayerSubtitleSelection(Any(), Any(), null)
+        // While the older file is mounting, the viewer picks another one.
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = record, request = PlayerSubtitleSelection(Any(), Any(), null)) {
+            port.calls += "raw a"
+            host.mount("addon:b", SubtitleKind.ADDON, eligible = true, record = null, request = newer) { port.calls += "raw b" }
+        }
+        // The older hand delay is never written over the newer subtitle.
+        assertEquals(listOf("raw a", "reset", "raw b"), port.calls)
+        assertEquals("addon:b", host.ui.value.activeKey)
+        assertEquals(SubtitleTimingState.Checking, session.timingState)
+    }
+
+    private fun lines(vararg startsMs: Long) = startsMs.mapIndexed { index, start -> TimedCue(start, start + 1_500, "line $index") }
+
+    private suspend fun mounted(port: FakePort, key: String = "addon:a"): Pair<PlayerSubtitleTimingHost, SubtitleTimingSession> {
+        val (host, session) = host(port)
+        host.mount(key, SubtitleKind.ADDON, eligible = false, record = null, request = null) { }
+        port.calls.clear()
+        return host to session
+    }
+
+    @Test fun aFrameRateChoiceMountsTheKeptLinesRetimedAndOffKeepsTheHandValue() = runBlocking {
+        val port = FakePort().apply { original = lines(1_000, 600_000) }
+        val (host, session) = mounted(port)
+        host.step(0.5)
+        port.calls.clear()
+        val ratio = SubtitleFrameRatio.R25_23976
+        host.chooseRatio(ratio)
+        val expected = checkNotNull(SubtitleTimingMath.srt(checkNotNull(SubtitleTimingMath.retimed(lines(1_000, 600_000), ratio))))
+        assertEquals(listOf("prepared addon:a ratio:r25_23976 ${expected.size}", "delay 0.5", "save addon:a"), port.calls)
+        assertArrayEquals(expected, port.lastPrepared)
+        assertEquals(ratio, host.ui.value.ratio)
+        assertEquals(ratio, (session.timingState as SubtitleTimingState.Hand).ratio)
+
+        port.calls.clear()
+        host.chooseRatio(null)
+        assertEquals(listOf("reselect addon:a original", "delay 0.5", "save addon:a"), port.calls)
+        val hand = session.timingState as SubtitleTimingState.Hand
+        assertEquals(SubtitleTimingBaseKind.NONE, hand.baseKind)
+        assertEquals(5L, hand.tenths)
+        assertNull(host.ui.value.ratio)
+    }
+
+    @Test fun aFrameRateThatPushesALinePastTheTimelineIsRefusedAndNothingChanges() = runBlocking {
+        val last = SubtitleTimingContract.CUE_TIMELINE_MAX_MS - 10_000
+        val port = FakePort().apply { original = lines(1_000, last) }
+        val (host, session) = mounted(port)
+        val before = session.timingState
+        host.chooseRatio(SubtitleFrameRatio.R25_23976)
+        assertTrue(port.calls.isEmpty())
+        assertEquals(before, session.timingState)
+        // With no kept lines there is nothing to retime either.
+        port.original = null
+        host.mount("addon:b", SubtitleKind.ADDON, eligible = false, record = null, request = null) { }
+        port.calls.clear()
+        host.chooseRatio(SubtitleFrameRatio.R24_25)
+        assertTrue(port.calls.isEmpty())
+        assertNull(host.ui.value.ratio)
+    }
+
+    @Test fun aSavedFrameRateFixIsMountedAgainFromTheKeptLines() = runBlocking {
+        val port = FakePort().apply { original = lines(1_000, 600_000) }
+        val (host, _) = host(port)
+        val record = SubtitleTimingRecord(3, SubtitleTimingBaseKind.RATIO, SubtitleFrameRatio.R24_25.id, 0, folded = false)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = record, request = null) { port.calls += "raw" }
+        val size = SubtitleTimingMath.srt(checkNotNull(SubtitleTimingMath.retimed(lines(1_000, 600_000), SubtitleFrameRatio.R24_25)))?.size
+        assertTrue(port.calls.toString(), port.calls.contains("prepared addon:a ratio:r24_25 $size"))
+        assertFalse(port.calls.contains("raw"))
+    }
+
+    @Test fun aLinePickedAtAPauseSetsTheHandValueAndResumesOnlyAfterTheToolsOwnPause() = runBlocking {
+        val port = FakePort().apply { original = lines(598_000, 601_000, 605_000) }
+        val (host, session) = mounted(port)
+        host.playback(paused = true, positionMs = 600_000)
+        host.openLine()
+        val list = checkNotNull(host.ui.value.line)
+        assertFalse(list.waiting)
+        assertEquals(listOf(0, 1, 2), list.lines.map { it.index })
+        assertEquals(1, list.focusIndex) // nearest to the pause less the reaction allowance
+        assertEquals("line 1", list.lines[1].text)
+
+        // The viewer paused: the pick does not resume playback.
+        assertFalse(host.pickLine(1))
+        assertEquals(listOf("delay -1.2", "save addon:a"), port.calls)
+        assertEquals(SubtitleTimingNotice.N_HAND, host.ui.value.notice?.entry)
+        assertNull("the picker closes", host.ui.value.line)
+
+        // Opened while playing: no list, the tool waits. Its own Pause anchors and the pick resumes.
+        port.calls.clear()
+        host.playback(paused = false, positionMs = 604_000)
+        host.openLine()
+        assertTrue(checkNotNull(host.ui.value.line).waiting)
+        assertTrue(checkNotNull(host.ui.value.line).lines.isEmpty())
+        assertFalse("nothing to pick while waiting", host.pickLine(2))
+        assertTrue(port.calls.isEmpty())
+        assertTrue(host.requestLinePause())
+        host.playback(paused = true, positionMs = 606_000)
+        assertTrue(host.pickLine(2))
+        assertEquals(listOf("delay 0.8", "save addon:a"), port.calls)
+        assertEquals(8L, (session.timingState as SubtitleTimingState.Hand).tenths)
+    }
+
+    @Test fun aSeekWhileTheLineToolIsOpenDropsTheAnchorAndAPauseAfterASeekIsNotAnAnchor() = runBlocking {
+        val port = FakePort().apply { original = lines(598_000, 601_000) }
+        val (host, _) = mounted(port)
+        host.playback(paused = true, positionMs = 600_000)
+        host.openLine()
+        host.seeked(positionMs = 640_000)
+        assertTrue(checkNotNull(host.ui.value.line).waiting)
+        assertFalse(host.pickLine(1))
+        host.closeLine()
+        // Opened while paused but after a seek since the pause: the tool waits for a new pause.
+        host.openLine()
+        assertTrue(checkNotNull(host.ui.value.line).waiting)
+        assertTrue(port.calls.isEmpty())
+    }
+
+    @Test fun twoMatchedLinesFarApartApplyTheFrameRateFixTheyMeasure() = runBlocking {
+        val ratio = SubtitleFrameRatio.R25_23976
+        val port = FakePort().apply { original = lines(60_000, 1_200_000) }
+        val (host, session) = mounted(port)
+        host.playback(paused = true, positionMs = 60_000L * 1001 / 960 + 250)
+        host.openLine()
+        host.pickLine(0)
+        assertEquals(26L, (session.timingState as SubtitleTimingState.Hand).tenths)
+        port.calls.clear()
+        host.playback(paused = false, positionMs = 70_000)
+        host.playback(paused = true, positionMs = 1_200_000L * 1001 / 960 + 400 + 250)
+        host.openLine()
+        host.pickLine(1)
+        val hand = session.timingState as SubtitleTimingState.Hand
+        assertEquals(ratio, hand.ratio)
+        assertEquals(4L, hand.tenths)
+        assertTrue(port.calls.toString(), port.calls.first().startsWith("prepared addon:a ratio:r25_23976"))
+        assertEquals("delay 0.4", port.calls.filter { it.startsWith("delay") }.last())
+        assertEquals(SubtitleTimingNotice.N_RATIO, host.ui.value.notice?.entry)
+        assertEquals(ratio, host.ui.value.notice?.ratio)
+    }
+
+    @Test fun theEarToolSetsTheHandValueFromTwoPressesAndAPauseBetweenThemCancels() = runBlocking {
+        val port = FakePort()
+        val (host, session) = mounted(port)
+        host.openEar(SubtitleEarTool.Form.TOUCH)
+        host.earPress(SubtitleEarTool.Control.HEAR, 100_000)
+        assertTrue(checkNotNull(host.ui.value.ear).heard)
+        host.earPress(SubtitleEarTool.Control.SEE, 101_500)
+        assertEquals(listOf("delay -1.5", "save addon:a"), port.calls)
+        assertEquals(-15L, (session.timingState as SubtitleTimingState.Hand).tenths)
+        assertNull("an accepted result closes the bar", host.ui.value.ear)
+
+        port.calls.clear()
+        host.openEar(SubtitleEarTool.Form.REMOTE)
+        host.earPress(SubtitleEarTool.Control.MARK, 200_000)
+        assertEquals(1, checkNotNull(host.ui.value.ear).marks)
+        host.playback(paused = true, positionMs = 200_100)
+        assertEquals(SubtitleTimingNotice.N_TAPS_APART, host.ui.value.notice?.entry)
+        assertEquals("the bar starts over", 0, checkNotNull(host.ui.value.ear).marks)
+        host.playback(paused = false, positionMs = 200_100)
+        host.earPress(SubtitleEarTool.Control.MARK, 300_000)
+        host.earPress(SubtitleEarTool.Control.MARK, 300_250)
+        assertTrue(checkNotNull(host.ui.value.ear).asking)
+        host.earAnswer(SubtitleEarTool.First.SUBTITLE)
+        assertEquals(listOf("delay -1.2", "save addon:a"), port.calls)
+    }
+
+    @Test fun aSubtitleChangeClosesBothToolsWithNoChange() = runBlocking {
+        val port = FakePort().apply { original = lines(598_000, 601_000) }
+        val (host, session) = mounted(port)
+        host.playback(paused = true, positionMs = 600_000)
+        host.openLine()
+        host.openEar(SubtitleEarTool.Form.TOUCH)
+        host.earPress(SubtitleEarTool.Control.HEAR, 100_000)
+        host.mount("addon:b", SubtitleKind.ADDON, eligible = false, record = null, request = null) { }
+        assertNull(host.ui.value.line)
+        assertNull(host.ui.value.ear)
+        assertFalse(host.pickLine(1))
+        host.earPress(SubtitleEarTool.Control.SEE, 100_300)
+        assertFalse(port.calls.any { it.startsWith("delay") })
+        assertFalse(session.timingState is SubtitleTimingState.Hand)
+    }
+}

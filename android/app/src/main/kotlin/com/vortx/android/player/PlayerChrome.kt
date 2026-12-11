@@ -27,6 +27,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectable
@@ -103,6 +106,10 @@ import com.vortx.android.player.extras.SeekBarStyle
 import com.vortx.android.player.extras.SkipBand
 import com.vortx.android.player.extras.StyledScrubber
 import com.vortx.android.player.subtitles.SubtitlePoolClient
+import com.vortx.android.player.subtitles.SubtitleTimingMemory
+import com.vortx.android.player.subtitles.SubtitleFrameRatio
+import com.vortx.android.player.subtitles.SubtitleTimingRow
+import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.model.Episode
 import com.vortx.android.model.LanguagePriority
 import com.vortx.android.model.Playable
@@ -154,9 +161,12 @@ internal fun PlayerChrome(
     /// scrubber (the host maps its [com.vortx.android.skip.SkipSegment] list to a colour per kind). Empty
     /// leaves the scrubber unbanded. See [StyledScrubber].
     skipBands: List<SkipBand> = emptyList(),
-    subtitleDelayAvailable: Boolean,
-    subtitleDelaySeconds: Double,
-    onAdjustSubtitleDelay: (Double) -> Unit,
+    /// The subtitle timing surface (design S1): the Timing page status and rows, the active subtitle, the
+    /// "Fits this video" marks and the one notice, all published by the host's timing machine.
+    subtitleTiming: SubtitleTimingUi = SubtitleTimingUi(),
+    onTimingRow: (SubtitleTimingRow) -> Unit = {},
+    /// The hand tools' own surfaces (design S2, S3): the frame rate list, the line picker and the ear bar.
+    subtitleTimingTools: SubtitleTimingToolActions = SubtitleTimingToolActions(),
     subtitleStyle: SubtitleStyle,
     onChangeSubtitleStyle: (SubtitleStyle) -> Unit,
     audioDelayAvailable: Boolean,
@@ -210,6 +220,12 @@ internal fun PlayerChrome(
     /// [onSelectAddonSubtitle]. Empty (the default) leaves the sheet exactly as before.
     addonSubtitles: List<AddonSubtitle> = emptyList(),
     onSelectAddonSubtitle: (AddonSubtitle) -> Unit = {},
+    /// The viewer's own subtitle files of this title (design S6), listed after the community rows and never
+    /// hidden by the language filter. [onAddSubtitleFile] opens the document picker; null when no picker can
+    /// answer on this device, where a TV shows the information row instead and a phone shows nothing.
+    ownSubtitleFiles: List<ViewerSubtitleFile.Result.Loaded> = emptyList(),
+    onSelectOwnSubtitleFile: (ViewerSubtitleFile.Result.Loaded) -> Unit = {},
+    onAddSubtitleFile: (() -> Unit)? = null,
     /// Pool IO/timing belongs to the player host's source/account/profile lifetime, not a sheet.
     pooledSubtitles: List<SubtitlePoolClient.PooledSubtitle> = emptyList(),
     poolLoadingId: Int? = null,
@@ -340,14 +356,9 @@ internal fun PlayerChrome(
     val chaptersTitle = stringResource(R.string.player_chapters)
     val chaptersDescription = stringResource(R.string.player_chapters_action_description)
     val subtitleSettingsTitle = stringResource(R.string.player_subtitle_settings)
+    val subtitleTimingStrings = rememberSubtitleTimingStrings()
     val subtitleSettingsCopy = SubtitleSettingsCopy(
-        unavailable = stringResource(R.string.player_subtitle_sync_unavailable),
-        sync = stringResource(R.string.player_subtitle_sync),
-        earlierHalf = stringResource(R.string.player_subtitle_earlier_half),
-        laterHalf = stringResource(R.string.player_subtitle_later_half),
-        earlierFine = stringResource(R.string.player_subtitle_earlier_fine),
-        laterFine = stringResource(R.string.player_subtitle_later_fine),
-        reset = stringResource(R.string.player_subtitle_reset_sync),
+        timing = stringResource(R.string.subtitle_timing_h_timing),
         style = stringResource(R.string.player_subtitle_style),
         size = stringResource(R.string.player_subtitle_size),
         smaller = stringResource(R.string.player_subtitle_smaller),
@@ -565,6 +576,40 @@ internal fun PlayerChrome(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter),
+        )
+
+        // The subtitle timing notice: drawn whether or not the controls are showing, above the subtitles'
+        // usual place and never over the sheets' focus (design 5.10, S1).
+        SubtitleTimingNoticePill(
+            notice = subtitleTiming.notice,
+            serial = subtitleTiming.noticeSerial,
+            strings = subtitleTimingStrings,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = 72.dp, start = 24.dp, end = 24.dp),
+        )
+
+        // The line picker follows the host: it opens once the host has opened the tool and closes with it (a
+        // pick, a subtitle change, or the ear tool taking over).
+        val linePickerOpen = subtitleTiming.line != null
+        LaunchedEffect(linePickerOpen) {
+            if (linePickerOpen) openSheet = ControlSheet.SUBTITLE_LINE
+            else if (openSheet == ControlSheet.SUBTITLE_LINE) openSheet = ControlSheet.NONE
+        }
+
+        // "Time it by ear" (design S3): its own bar at the top of the picture, away from the subtitle area and
+        // outside the selection sheets, so the picture and the subtitle stay fully visible.
+        SubtitleEarTimingBar(
+            bar = subtitleTiming.ear,
+            emberAccent = emberAccent,
+            onPress = subtitleTimingTools.onEarPress,
+            onAnswer = subtitleTimingTools.onEarAnswer,
+            onClose = subtitleTimingTools.onEarClose,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = 16.dp, start = 24.dp, end = 24.dp),
         )
 
         // Selection sheets (audio / subtitle / speed) as a bottom overlay panel.
@@ -817,26 +862,49 @@ internal fun PlayerChrome(
                     // Add-on subtitles, after the embedded tracks (Apple lists them the same way):
                     // picking one mounts it on the live engine, after which it also appears above as
                     // a regular (selected) track.
+                    // Their rows carry the timing state: selected while the subtitle is on screen and the
+                    // "Fits this video" mark once its own check accepted it in this load (design S1, S4).
                     addonSubtitles.forEach { sub ->
+                        val key = SubtitleTimingMemory.addonSubtitleKey(sub.url)
                         add(
                             SheetOption(
                                 label = "${sub.lang} · ${sub.displayTitle}",
-                                selected = false,
+                                selected = subtitleTiming.isActive(key),
+                                detail = subtitleTiming.fitsBadge(key, subtitleTimingStrings.fitsBadge),
                                 isChoice = true,
                                 onPick = { onSelectAddonSubtitle(sub) },
                             ),
                         )
                     }
                     pooledSubtitles.forEach { sub ->
+                        val key = SubtitleTimingMemory.poolSubtitleKey(sub.id.toString())
                         add(
                             SheetOption(
                                 label = "${sub.lang} · Community",
-                                selected = false,
+                                selected = subtitleTiming.isActive(key),
+                                detail = subtitleTiming.fitsBadge(key, subtitleTimingStrings.fitsBadge),
                                 enabled = poolLoadingId == null,
                                 isChoice = true,
                                 onPick = { onSelectPooledSubtitle(sub) },
                             ),
                         )
+                    }
+                    // The viewer's own files, then the row that adds one at the end of the list (design S6).
+                    ownSubtitleFiles.forEach { file ->
+                        add(
+                            SheetOption(
+                                label = file.title,
+                                selected = subtitleTiming.isActive(file.subtitleKey),
+                                detail = subtitleTiming.fitsBadge(file.subtitleKey, subtitleTimingStrings.fitsBadge),
+                                isChoice = true,
+                                onPick = { onSelectOwnSubtitleFile(file) },
+                            ),
+                        )
+                    }
+                    if (onAddSubtitleFile != null) {
+                        add(SheetOption(subtitleTimingStrings.addFile, false, onPick = onAddSubtitleFile))
+                    } else if (isTvPlayer) {
+                        add(SheetOption(subtitleTimingStrings.ownFilesTv, false, enabled = false, isStatus = true))
                     }
                     // Second subtitle (dual tracks for language study): mpv-only, and only when there are at
                     // least two tracks to pick a second from. Hidden on the Dolby Vision engine, where
@@ -908,9 +976,20 @@ internal fun PlayerChrome(
             ControlSheet.SUBTITLE_SETTINGS -> ControlSelectionSheet(
                 title = subtitleSettingsTitle,
                 options = subtitleSettingsOptions(
-                    available = subtitleDelayAvailable,
-                    delaySeconds = subtitleDelaySeconds,
-                    onAdjust = onAdjustSubtitleDelay,
+                    timing = subtitleTiming,
+                    strings = subtitleTimingStrings,
+                    onTimingRow = { row ->
+                        when (row) {
+                            // The frame rate list is this sheet's own page; the line picker replaces it once the
+                            // host has opened the tool; the ear bar is its own surface and the sheet closes.
+                            SubtitleTimingRow.R_RATIO -> openSheet = ControlSheet.SUBTITLE_RATIO
+                            SubtitleTimingRow.R_TAP -> {
+                                openSheet = ControlSheet.NONE
+                                onTimingRow(row)
+                            }
+                            else -> onTimingRow(row)
+                        }
+                    },
                     style = subtitleStyle,
                     onChangeStyle = onChangeSubtitleStyle,
                     copy = subtitleSettingsCopy,
@@ -918,6 +997,28 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.SUBTITLE_RATIO -> ControlSelectionSheet(
+                title = subtitleTimingStrings.label(SubtitleTimingRow.R_RATIO),
+                options = subtitleRatioOptions(subtitleTiming.ratio, subtitleTimingStrings.ratioOff) { ratio ->
+                    subtitleTimingTools.onChooseRatio(ratio)
+                    openSheet = ControlSheet.SUBTITLE_SETTINGS
+                },
+                emberAccent = emberAccent,
+                onDismiss = { openSheet = ControlSheet.SUBTITLE_SETTINGS },
+            )
+            ControlSheet.SUBTITLE_LINE -> subtitleTiming.line?.let { picker ->
+                SubtitleLinePickerSheet(
+                picker = picker,
+                strings = subtitleTimingStrings,
+                emberAccent = emberAccent,
+                onPause = subtitleTimingTools.onLinePause,
+                onPick = subtitleTimingTools.onLinePick,
+                onDismiss = {
+                    openSheet = ControlSheet.NONE
+                    subtitleTimingTools.onLineClose()
+                },
+                )
+            }
             ControlSheet.AUDIO_SETTINGS -> ControlSelectionSheet(
                 title = "Audio Settings",
                 options = audioSyncOptions(
@@ -1417,6 +1518,10 @@ internal enum class ControlSheet {
     SUBTITLE,
     SECOND_SUBTITLE,
     SUBTITLE_SETTINGS,
+    /** The Timing page's frame rate list (design S2). */
+    SUBTITLE_RATIO,
+    /** The line picker of "Match a line I heard" (design S3). */
+    SUBTITLE_LINE,
     AUDIO_SETTINGS,
     SPEED,
     CHAPTERS,
@@ -1642,13 +1747,7 @@ private fun playbackInfoOptions(
 }
 
 private data class SubtitleSettingsCopy(
-    val unavailable: String,
-    val sync: String,
-    val earlierHalf: String,
-    val laterHalf: String,
-    val earlierFine: String,
-    val laterFine: String,
-    val reset: String,
+    val timing: String,
     val style: String,
     val size: String,
     val smaller: String,
@@ -1658,33 +1757,23 @@ private data class SubtitleSettingsCopy(
     val background: String,
 )
 
+/// The Timing page (design S1): the status line always says which timing is in effect, then the rows the
+/// timing machine offers for this subtitle. A track the player cannot move shows why and offers no rows.
 private fun subtitleSettingsOptions(
-    available: Boolean,
-    delaySeconds: Double,
-    onAdjust: (Double) -> Unit,
+    timing: SubtitleTimingUi,
+    strings: SubtitleTimingStrings,
+    onTimingRow: (SubtitleTimingRow) -> Unit,
     style: SubtitleStyle,
     onChangeStyle: (SubtitleStyle) -> Unit,
     copy: SubtitleSettingsCopy,
 ): List<SheetOption> = buildList {
-    if (available) {
-        val now = formatDelay(delaySeconds)
-        add(SheetOption(copy.sync, false, enabled = false, isHeader = true))
-        add(SheetOption(copy.earlierHalf, false, detail = now, dismissOnPick = false) { onAdjust(-0.5) })
-        add(SheetOption(copy.laterHalf, false, detail = now, dismissOnPick = false) { onAdjust(0.5) })
-        add(SheetOption(copy.earlierFine, false, detail = now, dismissOnPick = false) { onAdjust(-0.1) })
-        add(SheetOption(copy.laterFine, false, detail = now, dismissOnPick = false) { onAdjust(0.1) })
-        if (delaySeconds != 0.0) {
-            add(SheetOption(copy.reset, false, dismissOnPick = false) { onAdjust(-delaySeconds) })
-        }
-    } else {
-        add(
-            SheetOption(
-                label = copy.unavailable,
-                selected = false,
-                enabled = false,
-                isHeader = true,
-            ),
-        )
+    add(SheetOption(copy.timing, false, enabled = false, isHeader = true))
+    timing.statusRows.forEach { status ->
+        add(SheetOption(strings.text(status), false, enabled = false, isStatus = true))
+    }
+    timing.rows.forEach { row ->
+        val detail = if (row.isStep) formatDelay(timing.handSeconds) else strings.detail(row).orEmpty()
+        add(SheetOption(strings.label(row), false, detail = detail, dismissOnPick = false) { onTimingRow(row) })
     }
 
     add(SheetOption(copy.style, false, enabled = false, isHeader = true))
@@ -1860,6 +1949,112 @@ internal fun visibleAudioOutputModes(available: Boolean): List<AudioOutputMode> 
     if (available) AudioOutputMode.entries else emptyList()
 
 private fun formatDelay(seconds: Double): String = "%+.1fs".format(java.util.Locale.ROOT, seconds)
+
+/** The frame rate list: "Off", then every table ratio, the one in effect marked. */
+private fun subtitleRatioOptions(current: SubtitleFrameRatio?, off: String, onChoose: (SubtitleFrameRatio?) -> Unit): List<SheetOption> =
+    listOf<SubtitleFrameRatio?>(null).plus(SubtitleFrameRatio.entries).map { ratio ->
+        SheetOption(
+            label = ratio?.label ?: off,
+            selected = ratio == current,
+            isChoice = true,
+            dismissOnPick = false,
+            onPick = { onChoose(ratio) },
+        )
+    }
+
+/** A line's start in the picker: m:ss, or h:mm:ss from an hour. */
+private fun lineClock(ms: Long): String {
+    val total = (ms / 1000L).coerceAtLeast(0L)
+    val hours = total / 3600
+    val minutes = total / 60 % 60
+    val seconds = total % 60
+    return if (hours > 0) "%d:%02d:%02d".format(java.util.Locale.ROOT, hours, minutes, seconds)
+    else "%d:%02d".format(java.util.Locale.ROOT, minutes, seconds)
+}
+
+/**
+ * "Match a line I heard" (design S3): the active subtitle's lines around the paused position, the nearest
+ * focused, in a lazy list. Opened while playing it shows the prompt and one focused Pause control and no list,
+ * and nothing covers the picture until the viewer pauses.
+ */
+@Composable
+private fun SubtitleLinePickerSheet(
+    picker: SubtitleLinePickerUi,
+    strings: SubtitleTimingStrings,
+    emberAccent: Color,
+    onPause: () -> Unit,
+    onPick: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val isTvPlayer = LocalPlayerChromeIsTv.current
+    BackHandler { onDismiss() }
+    val waiting = picker.waiting
+    val lines = picker.lines
+    val focusPosition = lines.indexOfFirst { it.index == picker.focusIndex }.coerceAtLeast(0)
+    val focus = remember { FocusRequester() }
+    val listState = rememberLazyListState()
+    LaunchedEffect(waiting, lines.size, picker.focusIndex) {
+        if (!waiting && lines.isNotEmpty()) listState.scrollToItem(focusPosition)
+        withFrameNanos { }
+        runCatching { focus.requestFocus() }
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = if (waiting) 0f else 0.4f))
+            .clickable(onClick = onDismiss),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .heightIn(max = 560.dp)
+                .vortxGlassPanel(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp))
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .then(tvOverlayFocusTrapModifier(isTvPlayer)),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(text = strings.lineTitle, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp,
+                modifier = Modifier.padding(bottom = 4.dp))
+            if (waiting) {
+                Text(text = strings.linePrompt, color = Color.White.copy(alpha = 0.75f), fontSize = 14.sp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .focusRequester(focus)
+                        .clickable(role = Role.Button, onClick = onPause)
+                        .heightIn(min = 48.dp)
+                        .padding(vertical = 10.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(text = strings.linePause, color = emberAccent, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                }
+            } else {
+                LazyColumn(state = listState, modifier = Modifier.fillMaxWidth()) {
+                    itemsIndexed(lines, key = { _, line -> line.index }) { position, line ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .then(if (position == focusPosition) Modifier.focusRequester(focus) else Modifier)
+                                .clickable(role = Role.Button) { onPick(line.index) }
+                                .heightIn(min = 48.dp)
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(text = lineClock(line.shownStartMs), color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp,
+                                modifier = Modifier.width(72.dp))
+                            Text(text = line.text.replace('\n', ' '), color = Color.White, fontSize = 15.sp, maxLines = 2,
+                                modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// A bottom selection panel (scrim + card of rows). Deliberately a lightweight custom overlay rather than
 /// a ModalBottomSheet: it renders over full-screen video, needs no experimental sheet-state plumbing, and

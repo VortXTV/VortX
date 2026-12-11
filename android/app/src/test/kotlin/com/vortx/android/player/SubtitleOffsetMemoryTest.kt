@@ -243,8 +243,9 @@ class SubtitleOffsetMemoryTest {
             "sourceSwitchCoordinator.replaceOuterSession()",
             "sourceSwitchCoordinator.invalidateIfCurrent(outerPlaybackSessionId)",
             "val subtitleContentKey = remember(playbackSessionKey)",
-            "SubtitleOffsetMemory.savedOffset(context, subtitleContentKey)",
-            "SubtitleOffsetMemory.save(context, subtitleDelaySeconds, subtitleContentKey)",
+            "SubtitleTimingMemory.timingKey(subtitleContentKey, key)",
+            "subtitleTimingMemory.adoptLegacy(contentKey, timingKey)",
+            "subtitleTimingMemory.save(timingKey, record)",
             "SubtitleStyle.save(context, next)",
             "engine.applySubtitleStyle()",
             "LaunchedEffect(pendingSourceSwitch?.authority)",
@@ -261,6 +262,9 @@ class SubtitleOffsetMemoryTest {
         )
 
         assertTrue(subtitlePlayerIntegrationIsComplete(screen, chrome, switching))
+        // Hand timings live per subtitle file now (task K6); the pre-wave per-title store is only ever read.
+        assertFalse(screen.contains("SubtitleOffsetMemory.save("))
+        assertFalse(screen.contains("SubtitleOffsetMemory.savedOffset("))
         screenRequirements.forEach { requirement ->
             assertFalse(
                 "screen contract must reject removal of $requirement",
@@ -301,8 +305,9 @@ class SubtitleOffsetMemoryTest {
             "sourceSwitchCoordinator.replaceOuterSession()",
             "sourceSwitchCoordinator.invalidateIfCurrent(outerPlaybackSessionId)",
             "val subtitleContentKey = remember(playbackSessionKey)",
-            "SubtitleOffsetMemory.savedOffset(context, subtitleContentKey)",
-            "SubtitleOffsetMemory.save(context, subtitleDelaySeconds, subtitleContentKey)",
+            "SubtitleTimingMemory.timingKey(subtitleContentKey, key)",
+            "subtitleTimingMemory.adoptLegacy(contentKey, timingKey)",
+            "subtitleTimingMemory.save(timingKey, record)",
             "SubtitleStyle.save(context, next)",
             "engine.applySubtitleStyle()",
             "LaunchedEffect(pendingSourceSwitch?.authority)",

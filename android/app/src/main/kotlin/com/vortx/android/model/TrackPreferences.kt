@@ -3,6 +3,7 @@ package com.vortx.android.model
 import android.content.Context
 import android.content.res.Resources
 import com.vortx.android.BuildConfig
+import com.vortx.android.player.subtitles.SubtitleTimingContract
 
 /**
  * Player audio/subtitle auto-selection preferences plus the video upscaling preset. The Android port of
@@ -186,6 +187,16 @@ class TrackPreferencesStore(
         set(value) { prefs.edit().putBoolean(KEY_PREFER_ADDON_SUBTITLES, value).apply() }
 
     /**
+     * Automatic subtitle timing (subtitle timing design S1 and 5.9). Off means VortX never changes subtitle
+     * timing by itself: no reference attempt, no community shift, no candidate check; a saved hand timing is
+     * still restored. The community shift also needs the remote `subtitleSync` gate. One account-wide bool on
+     * Apple's key that rides the settings blob. Default on.
+     */
+    var autoSubtitleTiming: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_SUBTITLE_TIMING, SubtitleTimingContract.AUTO_TIMING_DEFAULT)
+        set(value) { prefs.edit().putBoolean(KEY_AUTO_SUBTITLE_TIMING, value).apply() }
+
+    /**
      * When ON, the auto-picked AUDIO track follows the preferred SUBTITLE language chain, so a viewer who
      * sets a subtitle language also gets audio in that language without maintaining two lists. Mirrors Apple
      * `matchAudioSub` (iOSSettingsView.swift:101, :351): stored as the exact "1"/"0" string Apple writes, so
@@ -257,6 +268,7 @@ class TrackPreferencesStore(
         const val KEY_REJECT = "stremiox.tracks.reject"
         const val KEY_SUB_ONLY_PREFERRED = "stremiox.tracks.subOnlyPreferred"
         const val KEY_PREFER_ADDON_SUBTITLES = "stremiox.tracks.preferAddonSubtitles"
+        const val KEY_AUTO_SUBTITLE_TIMING = "stremiox.tracks.autoSubtitleTiming"
         const val KEY_MATCH_AUDIO_SUB = "stremiox.matchAudioSub"
         const val KEY_AUTOPLAY_TRAILERS = "stremiox.autoplayTrailers"
         const val KEY_UPSCALING = "stremiox.videoUpscaling"

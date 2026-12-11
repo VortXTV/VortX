@@ -39,11 +39,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.vortx.android.R
 import com.vortx.android.model.LanguagePriority
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
@@ -115,6 +117,7 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     var trackPrefs by remember { mutableStateOf(trackStore.current) }
     var subtitlesOnlyPreferred by remember { mutableStateOf(trackStore.subtitlesOnlyPreferred) }
     var preferAddonSubtitles by remember { mutableStateOf(trackStore.prefersAddonSubtitles) }
+    var autoSubtitleTiming by remember { mutableStateOf(trackStore.autoSubtitleTiming) }
     var matchAudioSub by remember { mutableStateOf(trackStore.matchAudioSub) }
     var videoUpscaling by remember { mutableStateOf(trackStore.videoUpscaling) }
     var autoplayTrailers by remember { mutableStateOf(trackStore.autoplayTrailers) }
@@ -392,6 +395,12 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     detail = "Use a matching add-on track when available; keep the built-in track if loading fails.",
                     checked = preferAddonSubtitles,
                     onCheckedChange = { preferAddonSubtitles = it; trackStore.prefersAddonSubtitles = it },
+                )
+                ToggleRow(
+                    label = stringResource(R.string.subtitle_timing_s_name),
+                    detail = stringResource(R.string.subtitle_timing_s_description),
+                    checked = autoSubtitleTiming,
+                    onCheckedChange = { autoSubtitleTiming = it; trackStore.autoSubtitleTiming = it },
                 )
             }
 

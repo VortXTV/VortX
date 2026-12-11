@@ -173,6 +173,7 @@ fun TvSettingsScreen(
     var subtitleStyle by remember { mutableStateOf(SubtitleStyle.current(appContext)) }
     var subtitlesOnlyPreferred by remember { mutableStateOf(trackStore.subtitlesOnlyPreferred) }
     var preferAddonSubtitles by remember { mutableStateOf(trackStore.prefersAddonSubtitles) }
+    var autoSubtitleTiming by remember { mutableStateOf(trackStore.autoSubtitleTiming) }
     var videoUpscaling by remember { mutableStateOf(trackStore.videoUpscaling) }
     var autoSkip by remember { mutableStateOf(PlaybackBehaviorSettings.autoSkip(appContext)) }
     var directLinksOnly by remember {
@@ -756,7 +757,7 @@ fun TvSettingsScreen(
                 }
             }
 
-            if (show("subtitle", "subtitles", "external subtitles", "preferred")) item {
+            if (show("subtitle", "subtitles", "external subtitles", "preferred", "automatic subtitle timing")) item {
                 TvSettingsSection("External subtitles") {
                     TvToggleRow(
                         label = "Prefer add-on subtitles",
@@ -765,6 +766,15 @@ fun TvSettingsScreen(
                         onToggle = {
                             preferAddonSubtitles = !preferAddonSubtitles
                             trackStore.prefersAddonSubtitles = preferAddonSubtitles
+                        },
+                    )
+                    TvToggleRow(
+                        label = stringResource(R.string.subtitle_timing_s_name),
+                        detail = stringResource(R.string.subtitle_timing_s_description),
+                        checked = autoSubtitleTiming,
+                        onToggle = {
+                            autoSubtitleTiming = !autoSubtitleTiming
+                            trackStore.autoSubtitleTiming = autoSubtitleTiming
                         },
                     )
                     TvToggleRow(

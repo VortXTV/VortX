@@ -52,6 +52,17 @@ class SubtitleTimingSessionTest {
         assertTrue(session.applyCommunity(900, true, admit, applied::add))
     }
 
+    // Design K5: the Media3 overlay now has a delay, so a community shift applies once an overlay is mounted.
+    @Test fun communityShiftAppliesWhenTheMedia3OverlayReportsDelaySupport() {
+        assertTrue(source("ExoPlayerEngine.kt")
+            .contains("override val subtitleDelayAvailable: Boolean get() = ownedSubtitle != null"))
+        val applied = mutableListOf<Double>()
+        assertFalse(SubtitleTimingSession(null).applyCommunity(900, false, admit, applied::add))
+        assertTrue(applied.isEmpty())
+        assertTrue(SubtitleTimingSession(null).applyCommunity(900, true, admit, applied::add))
+        assertEquals(listOf(0.9), applied)
+    }
+
     @Test fun sourceRetirementAndOwnerGenerationDenialsRejectLatePoolWithoutConsumingNewScope() {
         val applied = mutableListOf<Double>()
         var accountEpoch = 4L
@@ -100,7 +111,8 @@ class SubtitleTimingSessionTest {
         val screen = source("PlayerScreen.kt")
         val chrome = source("PlayerChrome.kt")
         val required = listOf(
-            "SubtitleTimingSession(savedSubtitleDelay)",
+            "SubtitleTimingSession(savedManualSeconds = null)",
+            "PlayerSubtitleTimingHost(subtitleTiming, subtitleTimingPorts, candidateScope = subtitleCandidateScope)",
             "onDispose { subtitleTiming.retire() }",
             "captureLocalLibraryMutationAdmission()",
             "ContinueWatchingOwnerGate.serialized",
@@ -113,8 +125,10 @@ class SubtitleTimingSessionTest {
             "contentKey = query.contentKey",
             "fingerprint = query.fingerprint",
             "currentCoroutineContext().ensureActive()",
-            "subtitleTiming.applyCommunityAccepted(result.offsetMs, engine.subtitleDelayAvailable",
-            "subtitleTiming.applyManualAccepted(adjustedPlayerDelay(subtitleDelaySeconds, delta)",
+            "subtitleTimingHost.communityShift(offset.toLong())",
+            "subtitleTimingHost.pick(row)",
+            "subtitleTimingHost.onPlayerEvent(event)",
+            "engine.subtitleTimingEvents.collect { event ->",
             "onSelectPooledSubtitle = ::selectPooledSubtitle",
             "admitCurrentSubtitleEngine {",
             "showControls()\n        trackSelectionPhases = trackSelectionPhases.holdSubtitle()\n        poolLoadingId = sub.id",
@@ -129,6 +143,14 @@ class SubtitleTimingSessionTest {
         assertFalse(chrome.contains("SubtitlePoolClient.download"))
         assertTrue(chrome.contains("onPick = { onSelectPooledSubtitle(sub) }"))
         assertTrue(source("PlayerEngine.kt").contains("val subtitleDelayAvailable: Boolean get() = false"))
+        // The machine owns every timing write now (task K6): no one-offset call and no retry after a mount.
+        for (legacy in listOf("subtitleTiming.applyCommunityAccepted(", "subtitleTiming.applyManualAccepted(",
+                "subtitleTiming.beginAlignment()", "subtitleTiming.finishAlignment(", "subtitlePoolRetry")) {
+            assertFalse(legacy, screen.contains(legacy))
+        }
+        val mount = screen.substringAfter("fun mountAddonSubtitle(").substringBefore("LaunchedEffect(")
+        assertTrue(mount.contains("subtitleTimingHost.mount(key,"))
+        assertFalse(mount.contains("PlayerExternalSubtitleSelectionResult.ALIGNED"))
     }
 
     private fun source(name: String): String {

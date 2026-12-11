@@ -130,6 +130,8 @@ object SettingsBackup {
         "kcinvalidated.",
         // Per-profile, per-series subtitle On/Off memory (SeriesSubtitleMemory); device-local like Apple's.
         "stremiox.seriesSubtitleMemory.",
+        // Per-profile hand subtitle timing (SubtitleTimingMemory), device-local on every app.
+        "vortx.subtitleTiming.v3.",
     )
 
     /** Old Keychain fallback slots contain credentials and must be scrubbed from pulled blobs. */
@@ -389,6 +391,8 @@ object SettingsBackup {
         "stremiox.communityTrickplay" to SettingType.BOOL,
         "stremiox.tracks.preferAddonSubtitles" to SettingType.BOOL,
         "stremiox.tracks.subOnlyPreferred" to SettingType.BOOL,
+        // Account-wide, unlike the per-profile track languages (subtitle timing design 5.9).
+        "stremiox.tracks.autoSubtitleTiming" to SettingType.BOOL,
         "stremiox.forceSDRTonemap" to SettingType.BOOL,
         "vortx.player.badSourceAutoRetry" to SettingType.BOOL,
         "vortx.player.bufferTuning" to SettingType.BOOL,
