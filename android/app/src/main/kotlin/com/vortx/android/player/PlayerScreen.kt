@@ -906,13 +906,12 @@ fun PlayerScreen(
     // What subtitle timing may do with this engine now. Media3 shifts only the overlay it draws external
     // subtitles on, never a track of the file, and cannot check timing (design S1): it shows original timing.
     fun subtitleTimingCapabilities(): SubtitleTimingCapabilities {
-        val delayAvailable = engine.subtitleDelayAvailable
         return SubtitleTimingCapabilities(
             settingOn = TrackPreferencesStore(context).autoSubtitleTiming,
             communityGate = com.vortx.android.config.RemoteConfig.isFeatureOn(SubtitleTimingContract.REMOTE_GATE,
                 com.vortx.android.config.RemoteConfigDefaults.FEATURE_SUBTITLE_SYNC),
             playerCanCheck = engine.canCheckSubtitleTiming,
-            embeddedDelay = delayAvailable,
+            embeddedDelay = engine.embeddedSubtitleDelayAvailable,
             externalDelay = engine.externalSubtitleDelayAvailable,
         )
     }
@@ -1802,8 +1801,9 @@ fun PlayerScreen(
         return subtitleTimingMemory.record(timingKey) ?: subtitleTimingMemory.adoptLegacy(contentKey, timingKey)
     }
     // A track the player already shows: one of the file's own, or a subtitle file the app mounted earlier in this
-    // load (picked again from its row). Null means subtitles are off.
-    fun mountShownSubtitleTiming(track: PlayerTrack?) {
+    // load (picked again from its row). Null means subtitles are off. [select] is the viewer's pick: the timing
+    // host runs it after the delay of the subtitle before it is reset (H6), never ahead of the mount.
+    fun mountShownSubtitleTiming(track: PlayerTrack?, select: () -> Unit = {}) {
         if (track == null) {
             subtitleTimingHost.subtitleOff()
             return
@@ -1820,7 +1820,7 @@ fun PlayerScreen(
             if (!withCurrentSubtitleOwner { latestSubtitleEngine === engine }) return@launch
             subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
             subtitleTimingHost.mount(key, kind, eligible = mountedKey != null, record = savedSubtitleTiming(key),
-                request = null) {}
+                request = null) { select() }
         }
     }
     fun selectPrimarySubtitle(id: Int?) {
@@ -1831,8 +1831,12 @@ fun PlayerScreen(
         val track = id?.takeIf { it >= 0 }?.let { picked -> playerState.subtitleTracks.firstOrNull { it.id == picked } }
         rememberSeriesSubtitle(track?.lang, if (id == null || id < 0) null else com.vortx.android.sources.SeriesSubtitleChoice.Kind.EMBEDDED,
             forced = track?.let { it.forced || it.title.lowercase().contains("forced") } ?: false)
-        engine.selectSubtitleTrack(id)
-        mountShownSubtitleTiming(track)
+        if (track == null) {
+            engine.selectSubtitleTrack(id)
+            mountShownSubtitleTiming(null)
+            return
+        }
+        mountShownSubtitleTiming(track) { engine.selectSubtitleTrack(id) }
     }
     DisposableEffect(playbackSessionKey, engine, currentPoolEpoch) {
         val observedEpoch = currentPoolEpoch

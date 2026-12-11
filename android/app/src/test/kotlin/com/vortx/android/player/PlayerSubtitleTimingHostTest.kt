@@ -181,6 +181,34 @@ class PlayerSubtitleTimingHostTest {
         assertFalse(ui.externalActive)
     }
 
+    // H6: the viewer's pick of an embedded track is drawn only after the delay of the subtitle before it is gone,
+    // exactly where an external subtitle's raw mount goes; a restored hand value is written after the pick.
+    @Test fun anEmbeddedPickIsSelectedOnlyAfterTheDelayIsReset() = runBlocking {
+        val port = FakePort()
+        val (host, session) = host(port)
+        host.mount("embedded:eng:1", SubtitleKind.EMBEDDED, eligible = false, record = null, request = null) {
+            port.calls += "select"
+        }
+        assertEquals(listOf("reset", "select"), port.calls)
+        assertEquals(SubtitleTimingState.Original(com.vortx.android.player.subtitles.SubtitleTimingOriginalReason.NOT_ELIGIBLE),
+            session.timingState)
+
+        port.calls.clear()
+        val record = SubtitleTimingRecord(12, SubtitleTimingBaseKind.NONE, null, 0, folded = false)
+        host.mount("embedded:eng:2", SubtitleKind.EMBEDDED, eligible = false, record = record, request = null) {
+            port.calls += "select"
+        }
+        assertEquals(listOf("select", "delay 1.2"), port.calls)
+
+        // An unconfirmed zero write still shows the viewer's pick, once, after the reset was tried.
+        port.calls.clear()
+        port.resetConfirms = false
+        host.mount("embedded:eng:3", SubtitleKind.EMBEDDED, eligible = false, record = null, request = null) {
+            port.calls += "select"
+        }
+        assertEquals(listOf("reset", "select"), port.calls)
+    }
+
     @Test fun theToolRowsAreOfferedForAnExternalSubtitleAndOffClearsTheSubtitle() = runBlocking {
         val port = FakePort()
         val (host, _) = host(port)

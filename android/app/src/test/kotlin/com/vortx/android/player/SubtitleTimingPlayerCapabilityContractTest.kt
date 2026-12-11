@@ -33,6 +33,30 @@ class SubtitleTimingPlayerCapabilityContractTest {
             .contains("canCheckSubtitleTiming"))
     }
 
+    // H6: the viewer's pick runs inside the timing host's mount, after the delay of the subtitle before it is
+    // reset, never straight from the list. Turning subtitles off has no delay to protect and stays direct.
+    @Test fun aPickedTrackIsSelectedInsideTheTimingMountAfterTheReset() {
+        val screen = source("src/main/kotlin/com/vortx/android/player/PlayerScreen.kt")
+        val pick = screen.substringAfter("fun selectPrimarySubtitle(id: Int?) {").substringBefore("\n    }\n")
+        assertFalse(pick, pick.contains("        engine.selectSubtitleTrack(id)\n        mountShownSubtitleTiming(track)"))
+        assertTrue(pick, pick.contains("mountShownSubtitleTiming(track) { engine.selectSubtitleTrack(id) }"))
+        assertTrue(pick, pick.contains("if (track == null) {\n            engine.selectSubtitleTrack(id)"))
+        val mount = screen.substringAfter("fun mountShownSubtitleTiming(track: PlayerTrack?, select: () -> Unit = {}) {")
+            .substringBefore("\n    }\n")
+        assertTrue(mount, mount.contains("request = null) { select() }"))
+        assertFalse("the pick never runs before the host mount", mount.substringBefore("subtitleTimingHost.mount(")
+            .contains("select()"))
+        // The embedded delay is the engine's own answer for the video's tracks, so it does not depend on whether an
+        // overlay from the subtitle before is still on screen when the capabilities are read.
+        val capabilities = screen.substringAfter("fun subtitleTimingCapabilities(): SubtitleTimingCapabilities {")
+            .substringBefore("\n    }\n")
+        assertTrue(capabilities, capabilities.contains("embeddedDelay = engine.embeddedSubtitleDelayAvailable,"))
+        assertTrue(source("src/main/kotlin/com/vortx/android/player/PlayerEngine.kt")
+            .contains("val embeddedSubtitleDelayAvailable: Boolean get() = subtitleDelayAvailable"))
+        assertTrue(source("src/main/kotlin/com/vortx/android/player/ExoPlayerEngine.kt")
+            .contains("override val embeddedSubtitleDelayAvailable: Boolean get() = false"))
+    }
+
     @Test fun onMedia3AnAddonSubtitleIsLeftAsDeliveredAndTheStatusSaysThisPlayerCannotCheck() = runBlocking {
         val session = SubtitleTimingSession(null)
         val calls = mutableListOf<String>()

@@ -254,7 +254,9 @@ internal class PlayerSubtitleTimingHost(
     /**
      * A subtitle was picked or chosen automatically. [raw] mounts its original file with [request]; the machine
      * decides whether it runs, what is reset first and whether an attempt follows. A null [request] means the
-     * track is already on screen ([raw] does nothing): an attempt then mounts the file again to run.
+     * track is already on screen ([raw] does nothing): an attempt then mounts the file again to run. For a track
+     * of the video itself [raw] is the viewer's pick: it runs where an external subtitle's raw mount would, after
+     * the zero write (H6), so the track is never drawn with the delay of the subtitle before it.
      */
     suspend fun mount(
         key: String,
@@ -278,7 +280,7 @@ internal class PlayerSubtitleTimingHost(
         // Bound before the raw mount runs: the player may report on the request before the mount returns.
         attempt = effects.filterIsInstance<SubtitleTimingEffect.StartAttempt>().lastOrNull()
             ?.let { start -> request?.let { start.attempt to it } }
-        perform(effects, raw, token, bound = attempt != null)
+        if (kind.isExternal) perform(effects, raw, token, bound = attempt != null) else perform(effects, token = token, pick = raw)
     }
 
     /**
@@ -591,23 +593,28 @@ internal class PlayerSubtitleTimingHost(
 
     /**
      * Runs [effects] in order. [raw] is the mount's own raw file, [token] stops an older mount that a newer one
-     * replaced while it waited, and [bound] says the mount's request already carries the attempt.
+     * replaced while it waited, and [bound] says the mount's request already carries the attempt. [pick] selects
+     * a track of the video itself: once, right after the zero write was tried, or right after the cancel when the
+     * mount restores a hand value and resets nothing (the same place as an external subtitle's raw mount).
      */
     private suspend fun perform(
         effects: List<SubtitleTimingEffect>,
         raw: (suspend () -> Unit)? = null,
         token: Any? = null,
         bound: Boolean = false,
+        pick: (suspend () -> Unit)? = null,
     ) {
         var pending = effects
         var rawDone = false
+        var pickLeft = pick
+        val pickAfter = if (SubtitleTimingEffect.ResetDelay in effects) SubtitleTimingEffect.ResetDelay else SubtitleTimingEffect.CancelAttempt
         while (pending.isNotEmpty()) {
             if (token != null && mountToken !== token) break
             val effect = pending.first()
             pending = pending.drop(1)
             when (effect) {
                 // In a mount the attempt bound above is the new one; elsewhere the live attempt is dropped.
-                SubtitleTimingEffect.CancelAttempt -> if (raw == null) attempt = null
+                SubtitleTimingEffect.CancelAttempt -> if (token == null) attempt = null
                 SubtitleTimingEffect.ResetDelay -> if (!port.resetDelay()) {
                     // The attempt never runs; the machine says what is mounted instead (rule 1b).
                     val instead = session.timing(SubtitleTimingEvent.DelayResetFailed) { port.admits() }
@@ -629,6 +636,13 @@ internal class PlayerSubtitleTimingHost(
                 is SubtitleTimingEffect.Forget -> port.save(effect.subtitleKey, null)
                 // Android never posts a hand delay to the community pool (its context never asks).
                 is SubtitleTimingEffect.PostCommunity -> Unit
+            }
+            val picking = pickLeft
+            if (picking != null && effect == pickAfter) {
+                // A newer mount that replaced this one while the zero write waited owns the selection now.
+                if (token != null && mountToken !== token) break
+                pickLeft = null
+                picking()
             }
         }
         publish()

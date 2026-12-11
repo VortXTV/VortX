@@ -1024,6 +1024,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     override val subtitleDelayAvailable: Boolean get() = ownedSubtitle != null
     // Every external subtitle is drawn on the overlay, so its delay exists as soon as it is mounted.
     override val externalSubtitleDelayAvailable: Boolean get() = true
+    // The video's own tracks are drawn by Media3's text renderer, which has no delay, whatever overlay is up.
+    override val embeddedSubtitleDelayAvailable: Boolean get() = false
     override fun subtitleDelayReceipt(): PlayerSubtitleSelection? = captureSubtitleSelection()
     override fun setSubtitleDelay(seconds: Double, request: PlayerSubtitleSelection): Boolean {
         if (!isSubtitleSelectionCurrent(request)) return false

@@ -41,6 +41,12 @@ interface PlayerEngine {
     val externalSubtitleDelayAvailable: Boolean get() = subtitleDelayAvailable
 
     /**
+     * True when a subtitle track of the video itself can be shifted. Read before a pick is selected, so it must
+     * not depend on what the subtitle before it left on screen.
+     */
+    val embeddedSubtitleDelayAvailable: Boolean get() = subtitleDelayAvailable
+
+    /**
      * True only when this engine can run the automatic timing attempt against the video's own subtitle track
      * (design S1). An engine that cannot leaves subtitles as delivered and the status line says so.
      */
