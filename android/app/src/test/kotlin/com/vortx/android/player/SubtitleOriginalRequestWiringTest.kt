@@ -17,7 +17,7 @@ class SubtitleOriginalRequestWiringTest {
         assertTrue(pool.contains("engine.isSubtitleSelectionCurrent(original)"))
         assertTrue(pool.contains("sub.lang, \"Community\"), original,"))
         assertTrue(pool.contains("if (poolLoadingSelection === original)"))
-        assertTrue(screen.contains("engine.selectExternalSubtitleAutomatically(sub.url, sub.lang, original)"))
+        assertTrue(screen.contains("engine.selectExternalSubtitleAutomatically(sub.url, sub.lang, original, key)"))
         assertFalse(screen.contains("engine.addExternalSubtitle(sub.url)"))
         assertFalse(screen.contains("pendingSubSelectAbove"))
         assertFalse(screen.contains("mountedAddonSubs"))
@@ -124,22 +124,23 @@ class SubtitleOriginalRequestWiringTest {
         assertTrue(automatic.contains("engine.captureSubtitleSelection()"))
         assertTrue(automatic.contains("engine.applySubtitleDecision(decision.track.takeIf { it >= 0 }, decision.visible, original)"))
         assertFalse(automatic.contains("beginSubtitleSelection"))
-        val manual = screen.substringAfter("onAdjustSubtitleDelay = { delta ->")
-            .substringBefore("subtitleStyle = subtitleStyle")
+        val delay = screen.substringAfter("override fun applyDelay(seconds: Double): Boolean")
+            .substringBefore("override suspend fun mountPrepared(")
         // The engine names the receipt a delay is written with: libmpv begins a choice, the Media3 overlay
         // captures the current one because beginning a choice would retire the overlay it delays.
-        assertTrue(manual.indexOf("val original = engine.subtitleDelayReceipt()") in 0 until
-            manual.indexOf("engine.setSubtitleDelay(seconds, original)"))
-        assertTrue(manual.indexOf("engine.setSubtitleDelay(seconds, original)") <
-            manual.indexOf("SubtitleOffsetMemory.save("))
+        assertTrue(delay.indexOf("val receipt = engine.subtitleDelayReceipt()") in 0 until
+            delay.indexOf("engine.setSubtitleDelay(seconds, receipt)"))
+        assertFalse(screen.contains("SubtitleOffsetMemory.save("))
+        // The community shift is held by the timing machine for the load; no retry key re-runs the lookup.
         val poolEffect = "LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, poolThin, needsAutomaticPool,\n" +
-            "        poolSignedIn, poolConsent, currentPoolEpoch, subtitlePoolRetry)"
+            "        poolSignedIn, poolConsent, currentPoolEpoch, subtitleTimingUi.externalActive)"
         assertTrue(screen.contains(poolEffect))
         val community = screen.substringAfter(poolEffect)
             .substringBefore("fun selectPooledSubtitle(")
-        assertTrue(community.indexOf("val original = engine.captureSubtitleSelection()") <
+        assertTrue(community.indexOf("engine.captureSubtitleSelection()") <
             community.indexOf("SubtitlePoolClient.fetchPooled("))
-        assertTrue(community.contains("engine.setSubtitleDelay(seconds, original)"))
+        assertTrue(community.contains("subtitleTimingHost.communityShift(offset.toLong())"))
+        assertFalse(community.contains("engine.setSubtitleDelay("))
     }
 
     private fun source(flavor: String, name: String): String {

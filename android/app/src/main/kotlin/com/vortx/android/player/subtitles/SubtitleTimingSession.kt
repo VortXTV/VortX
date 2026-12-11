@@ -54,6 +54,17 @@ internal class SubtitleTimingSession(
     @Synchronized fun timingStatusText(template: (SubtitleTimingCopy) -> String = { it.template }): String =
         machine.statusText(template)
 
+    /** The subtitle the timing state belongs to, or null when none is selected. */
+    val timingSubtitleKey: String? @Synchronized get() = machine.subtitleKey
+
+    /** The status rows of the Timing page (ST_FIXED and its hint for a track that cannot be delayed). */
+    @Synchronized fun timingStatusRows(delayAvailable: Boolean, externalActive: Boolean): List<SubtitleTimingText> =
+        machine.statusRows(delayAvailable, externalActive)
+
+    /** The Timing page rows after the status line, in order. */
+    @Synchronized fun timingRows(settingOn: Boolean, delayAvailable: Boolean, externalActive: Boolean): List<SubtitleTimingRow> =
+        machine.rows(settingOn, delayAvailable, externalActive)
+
     /** True only for the attempt whose verdict may still change the state; a retired session has none. */
     @Synchronized fun isLiveTimingAttempt(attempt: Int): Boolean = !retired && machine.liveAttempt == attempt
 

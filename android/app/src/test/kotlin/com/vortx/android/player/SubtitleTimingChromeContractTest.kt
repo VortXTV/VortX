@@ -1,0 +1,125 @@
+package com.vortx.android.player
+
+import com.vortx.android.player.subtitles.SubtitleTimingFixtures
+import com.vortx.android.player.subtitles.SubtitleTimingFixtures.keyNames
+import com.vortx.android.player.subtitles.SubtitleTimingNotice
+import com.vortx.android.player.subtitles.SubtitleTimingRow
+import com.vortx.android.player.subtitles.SubtitleTimingStatus
+import java.io.File
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The S1 surface on Android (design 5.10, task K6), read from the maintained sources: the contract copy in the
+ * string resources, the chrome's use of it, the list rows and the notice. No Compose or player runs here.
+ */
+class SubtitleTimingChromeContractTest {
+    private val contract = JSONObject(SubtitleTimingFixtures.file("subtitle-timing-contract.json").readText())
+    private val copy = contract.getJSONObject("copy")
+    private val strings = source("src/main/res/values/strings.xml")
+    private val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
+    private val timingChrome = source("src/main/kotlin/com/vortx/android/player/SubtitleTimingChrome.kt")
+
+    /** The roles the S1 surface draws; tools, the setting, the own-file row and the TV info row come later. */
+    private val surfaceRoles = setOf("notice", "status", "stepLabel", "badge", "header")
+
+    @Test fun everyContractStringHasItsExactTextInTheStringResources() {
+        val resources = Regex("""<string name="(subtitle_timing_[a-z0-9_]+)"[^>]*>(.*?)</string>""")
+            .findAll(strings).associate { it.groupValues[1] to unescape(it.groupValues[2]) }
+        for (id in copy.keyNames()) {
+            val entry = copy.getJSONObject(id)
+            assertEquals(id, entry.getString("text"), resources[resourceName(id)])
+            if (entry.has("detail")) assertEquals("$id detail", entry.getString("detail"), resources[resourceName("${id}_DETAIL")])
+        }
+    }
+
+    @Test fun everySurfaceStringIdIsReferencedByTheChrome() {
+        val surface = chrome + timingChrome
+        val ids = copy.keyNames().filter { id ->
+            copy.getJSONObject(id).getString("role") in surfaceRoles || SubtitleTimingRow.entries.any { it.name == id }
+        }
+        assertTrue(ids.size >= SubtitleTimingNotice.entries.size + SubtitleTimingStatus.entries.size + SubtitleTimingRow.entries.size + 2)
+        for (id in ids) {
+            assertTrue("$id is not drawn from its resource", surface.contains("R.string.${resourceName(id)}"))
+            if (copy.getJSONObject(id).has("detail")) {
+                assertTrue("$id detail is not drawn from its resource", surface.contains("R.string.${resourceName("${id}_DETAIL")}"))
+            }
+        }
+        // Every machine copy value maps to its own resource, so a new id cannot fall back to the contract text.
+        for (value in SubtitleTimingNotice.entries + SubtitleTimingStatus.entries + SubtitleTimingRow.entries) {
+            val name = (value as Enum<*>).name
+            assertTrue("$name has no mapping", timingChrome.contains("$name -> R.string.${resourceName(name)}"))
+        }
+    }
+
+    @Test fun theOldSubtitleSyncLinesAreGoneAndTheAudioSyncRowsStay() {
+        val removed = "Sync unavailable. External subtitles only."
+        assertFalse(strings.contains(removed))
+        assertFalse(chrome.contains(removed))
+        for (name in listOf("player_subtitle_sync_unavailable", "player_subtitle_sync\"", "player_subtitle_reset_sync",
+            "player_subtitle_earlier_half", "player_subtitle_later_half", "player_subtitle_earlier_fine", "player_subtitle_later_fine")) {
+            assertFalse("$name must be replaced by the contract copy", strings.contains("name=\"$name"))
+        }
+        assertFalse(chrome.contains("copy.unavailable"))
+        // The audio delay section keeps its own header and reset row.
+        val audio = chrome.substringAfter("private fun audioSyncOptions(")
+        assertTrue(audio.contains("SheetOption(\"Sync\", false, enabled = false, isHeader = true)"))
+        assertTrue(audio.contains("SheetOption(\"Reset sync\", false, dismissOnPick = false)"))
+        // Never built in this wave: no negative mark, message or switch.
+        for (text in listOf("May not fit", "may not fit", "Switched to a subtitle")) {
+            assertFalse(text, strings.contains(text) || chrome.contains(text) || timingChrome.contains(text))
+        }
+    }
+
+    @Test fun theTimingPageIsAStatusRowUnderTheTimingHeaderThenTheRowsFromTheMachine() {
+        val page = chrome.substringAfter("private fun subtitleSettingsOptions(").substringBefore("SubtitleStyle.fonts.forEach")
+        assertTrue(page.contains("SheetOption(copy.timing, false, enabled = false, isHeader = true)"))
+        assertTrue(page.contains("timing.statusRows.forEach"))
+        assertTrue(page.contains("enabled = false, isStatus = true"))
+        assertTrue(page.contains("timing.rows.forEach"))
+        assertTrue(page.contains("onTimingRow(row)"))
+        assertFalse(page.contains("onAdjust("))
+        // The step rows show the viewer's own value, not the player delay.
+        assertTrue(page.contains("formatDelay(timing.handSeconds)"))
+    }
+
+    @Test fun addOnAndCommunityRowsCanShowSelectedAndOnlyTheFitsBadge() {
+        val list = chrome.substringAfter("addonSubtitles.forEach { sub ->").substringBefore("if (secondarySubtitleAvailable")
+        assertFalse(list.contains("selected = false"))
+        assertEquals(2, Regex("""selected = subtitleTiming\.isActive\(""").findAll(list).count())
+        assertEquals(2, Regex("""detail = subtitleTiming\.fitsBadge\(""").findAll(list).count())
+        assertTrue(list.contains("SubtitleTimingMemory.addonSubtitleKey(sub.url)"))
+        assertTrue(list.contains("SubtitleTimingMemory.poolSubtitleKey(sub.id.toString())"))
+        assertTrue(timingChrome.contains("R.string.subtitle_timing_b_fits"))
+    }
+
+    @Test fun theNoticeIsOnePillOverThePictureAndNeverADialog() {
+        val pill = timingChrome.substringAfter("internal fun SubtitleTimingNoticePill(")
+        // A system toast is named by its API; the shared toast-style glass is an ordinary modifier.
+        for (modal in listOf("Dialog(", "AlertDialog", "Popup(", "Toast.makeText", "android.widget.Toast", "Snackbar",
+            "ModalBottomSheet")) {
+            assertFalse(modal, pill.contains(modal))
+        }
+        assertTrue(pill.contains("liveRegion = LiveRegionMode.Polite"))
+        assertTrue(pill.contains("SubtitleTimingContract.NOTICE_SECONDS"))
+        // Drawn once, outside the controls that auto-hide.
+        assertEquals(1, Regex("""SubtitleTimingNoticePill\(""").findAll(chrome).count())
+        val beforePill = chrome.substringBefore("SubtitleTimingNoticePill(")
+        assertTrue(beforePill.substringAfterLast("if (controlsVisible)").contains("TransportBar("))
+    }
+
+    private fun resourceName(id: String) = "subtitle_timing_${id.lowercase()}"
+
+    /** The Android resource text the viewer sees: outer quotes removed and escapes resolved. */
+    private fun unescape(raw: String): String {
+        val unquoted = if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) raw.substring(1, raw.length - 1) else raw
+        return unquoted.replace("\\'", "'").replace("\\\"", "\"").replace("&amp;", "&").replace("&lt;", "<")
+    }
+
+    private fun source(relative: String): String =
+        listOf(File(relative), File("app/$relative"), File("android/app/$relative"))
+            .firstOrNull(File::isFile)?.readText() ?: error("Could not find actual $relative")
+}

@@ -66,8 +66,8 @@ class ExoPlayerEngineSubtitleContractTest {
         val engine = playerSource("PlayerEngine.kt")
         assertTrue(engine.contains("fun subtitleDelayReceipt(): PlayerSubtitleSelection? = beginSubtitleSelection()"))
         val manual = playerSource("PlayerScreen.kt")
-            .between("onAdjustSubtitleDelay = { delta ->", "subtitleStyle = subtitleStyle")
-        assertTrue(manual.contains("val original = engine.subtitleDelayReceipt() ?: return@manualDelay false"))
+            .between("override fun applyDelay(seconds: Double): Boolean", "override suspend fun mountPrepared(")
+        assertTrue(manual.contains("val receipt = engine.subtitleDelayReceipt() ?: return@admitCurrentSubtitleEngine false"))
         assertFalse(manual.contains("engine.beginSubtitleSelection()"))
     }
 
@@ -187,19 +187,25 @@ class ExoPlayerEngineSubtitleContractTest {
             .contains("timingGate.reset()"))
     }
 
-    // A correction found after the mount replaces what is drawn only while the timing is untimed or automatic:
-    // never in hand (H1) and never once a delay was written for this mount (a hand step or a community shift).
+    // A correction found after the mount replaces what is drawn only while the timing machine is checking this
+    // mount (K6): never in hand (H1), never with the setting off or the original chosen, never after a verdict,
+    // and never once a delay was written for this mount (a hand step or a community shift).
     @Test
-    fun `a late correction replaces the overlay only while the timing is untimed or automatic`() {
+    fun `a late correction replaces the overlay only while the timing machine is checking`() {
         val untimed = SubtitleTimingState.Original(SubtitleTimingOriginalReason.PLAYER_CANNOT)
+        val off = SubtitleTimingState.Original(SubtitleTimingOriginalReason.SETTING_OFF)
+        val chosen = SubtitleTimingState.Original(SubtitleTimingOriginalReason.NONE)
         val hand = SubtitleTimingState.Hand(20L, SubtitleTimingBaseKind.NONE, null, 0L, folded = false)
         val handZero = SubtitleTimingState.Hand(0L, SubtitleTimingBaseKind.NONE, null, 0L, folded = false)
         assertTrue(permitsLateSubtitleSwap(null, delayWrittenSinceMount = false))
-        assertTrue(permitsLateSubtitleSwap(untimed, delayWrittenSinceMount = false))
         assertTrue(permitsLateSubtitleSwap(SubtitleTimingState.Checking, delayWrittenSinceMount = false))
-        assertTrue(permitsLateSubtitleSwap(
+        assertFalse(permitsLateSubtitleSwap(untimed, delayWrittenSinceMount = false))
+        assertFalse(permitsLateSubtitleSwap(off, delayWrittenSinceMount = false))
+        assertFalse(permitsLateSubtitleSwap(chosen, delayWrittenSinceMount = false))
+        assertFalse(permitsLateSubtitleSwap(
             SubtitleTimingState.Corrected(SubtitleTimingSource.REFERENCE, 1_500L, true), delayWrittenSinceMount = false))
-        assertTrue(permitsLateSubtitleSwap(SubtitleTimingState.CorrectedRate(0L), delayWrittenSinceMount = false))
+        assertFalse(permitsLateSubtitleSwap(SubtitleTimingState.CorrectedRate(0L), delayWrittenSinceMount = false))
+        assertFalse(permitsLateSubtitleSwap(SubtitleTimingState.Checking, delayWrittenSinceMount = true))
         assertFalse(permitsLateSubtitleSwap(hand, delayWrittenSinceMount = false))
         assertFalse(permitsLateSubtitleSwap(handZero, delayWrittenSinceMount = false))
         assertFalse(permitsLateSubtitleSwap(SubtitleTimingState.NoFit, delayWrittenSinceMount = false))

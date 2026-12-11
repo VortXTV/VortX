@@ -28,6 +28,23 @@ class PlayerSubtitleTimingSeamTest {
     private val request = PlayerSubtitleSelection(Any(), Any(), null)
     private val newer = PlayerSubtitleSelection(Any(), Any(), null)
 
+    // The machine owns whether a mount is checked (K6): a player attempts only while it reads Checking, or when
+    // no machine reads in at all.
+    @Test
+    fun anAutomaticAttemptRunsOnlyWhileTheMachineIsChecking() {
+        assertTrue(permitsAutomaticAttempt(null))
+        assertTrue(permitsAutomaticAttempt(com.vortx.android.player.subtitles.SubtitleTimingState.Checking))
+        for (state in listOf(
+            com.vortx.android.player.subtitles.SubtitleTimingState.Original(
+                com.vortx.android.player.subtitles.SubtitleTimingOriginalReason.SETTING_OFF),
+            com.vortx.android.player.subtitles.SubtitleTimingState.Original(
+                com.vortx.android.player.subtitles.SubtitleTimingOriginalReason.NONE),
+            com.vortx.android.player.subtitles.SubtitleTimingState.Hand(
+                5L, com.vortx.android.player.subtitles.SubtitleTimingBaseKind.NONE, null, 0L, folded = false),
+            com.vortx.android.player.subtitles.SubtitleTimingState.NoFit,
+        )) assertFalse(state.toString(), permitsAutomaticAttempt(state))
+    }
+
     @Test fun everyAdapterOutcomeHasOneVerdictMeasuredFromTheCuesTheAppSent() {
         val corrected = SubtitleTimingVerdict.of(aligned(returned(2000, 5000, 9000)), sent(1000, 4000, 8000))
         assertTrue(corrected is SubtitleTimingVerdict.Corrected)

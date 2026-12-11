@@ -103,6 +103,8 @@ import com.vortx.android.player.extras.SeekBarStyle
 import com.vortx.android.player.extras.SkipBand
 import com.vortx.android.player.extras.StyledScrubber
 import com.vortx.android.player.subtitles.SubtitlePoolClient
+import com.vortx.android.player.subtitles.SubtitleTimingMemory
+import com.vortx.android.player.subtitles.SubtitleTimingRow
 import com.vortx.android.model.Episode
 import com.vortx.android.model.LanguagePriority
 import com.vortx.android.model.Playable
@@ -154,9 +156,10 @@ internal fun PlayerChrome(
     /// scrubber (the host maps its [com.vortx.android.skip.SkipSegment] list to a colour per kind). Empty
     /// leaves the scrubber unbanded. See [StyledScrubber].
     skipBands: List<SkipBand> = emptyList(),
-    subtitleDelayAvailable: Boolean,
-    subtitleDelaySeconds: Double,
-    onAdjustSubtitleDelay: (Double) -> Unit,
+    /// The subtitle timing surface (design S1): the Timing page status and rows, the active subtitle, the
+    /// "Fits this video" marks and the one notice, all published by the host's timing machine.
+    subtitleTiming: SubtitleTimingUi = SubtitleTimingUi(),
+    onTimingRow: (SubtitleTimingRow) -> Unit = {},
     subtitleStyle: SubtitleStyle,
     onChangeSubtitleStyle: (SubtitleStyle) -> Unit,
     audioDelayAvailable: Boolean,
@@ -340,14 +343,9 @@ internal fun PlayerChrome(
     val chaptersTitle = stringResource(R.string.player_chapters)
     val chaptersDescription = stringResource(R.string.player_chapters_action_description)
     val subtitleSettingsTitle = stringResource(R.string.player_subtitle_settings)
+    val subtitleTimingStrings = rememberSubtitleTimingStrings()
     val subtitleSettingsCopy = SubtitleSettingsCopy(
-        unavailable = stringResource(R.string.player_subtitle_sync_unavailable),
-        sync = stringResource(R.string.player_subtitle_sync),
-        earlierHalf = stringResource(R.string.player_subtitle_earlier_half),
-        laterHalf = stringResource(R.string.player_subtitle_later_half),
-        earlierFine = stringResource(R.string.player_subtitle_earlier_fine),
-        laterFine = stringResource(R.string.player_subtitle_later_fine),
-        reset = stringResource(R.string.player_subtitle_reset_sync),
+        timing = stringResource(R.string.subtitle_timing_h_timing),
         style = stringResource(R.string.player_subtitle_style),
         size = stringResource(R.string.player_subtitle_size),
         smaller = stringResource(R.string.player_subtitle_smaller),
@@ -565,6 +563,18 @@ internal fun PlayerChrome(
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter),
+        )
+
+        // The subtitle timing notice: drawn whether or not the controls are showing, above the subtitles'
+        // usual place and never over the sheets' focus (design 5.10, S1).
+        SubtitleTimingNoticePill(
+            notice = subtitleTiming.notice,
+            serial = subtitleTiming.noticeSerial,
+            strings = subtitleTimingStrings,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = 72.dp, start = 24.dp, end = 24.dp),
         )
 
         // Selection sheets (audio / subtitle / speed) as a bottom overlay panel.
@@ -817,21 +827,27 @@ internal fun PlayerChrome(
                     // Add-on subtitles, after the embedded tracks (Apple lists them the same way):
                     // picking one mounts it on the live engine, after which it also appears above as
                     // a regular (selected) track.
+                    // Their rows carry the timing state: selected while the subtitle is on screen and the
+                    // "Fits this video" mark once its own check accepted it in this load (design S1, S4).
                     addonSubtitles.forEach { sub ->
+                        val key = SubtitleTimingMemory.addonSubtitleKey(sub.url)
                         add(
                             SheetOption(
                                 label = "${sub.lang} · ${sub.displayTitle}",
-                                selected = false,
+                                selected = subtitleTiming.isActive(key),
+                                detail = subtitleTiming.fitsBadge(key, subtitleTimingStrings.fitsBadge),
                                 isChoice = true,
                                 onPick = { onSelectAddonSubtitle(sub) },
                             ),
                         )
                     }
                     pooledSubtitles.forEach { sub ->
+                        val key = SubtitleTimingMemory.poolSubtitleKey(sub.id.toString())
                         add(
                             SheetOption(
                                 label = "${sub.lang} · Community",
-                                selected = false,
+                                selected = subtitleTiming.isActive(key),
+                                detail = subtitleTiming.fitsBadge(key, subtitleTimingStrings.fitsBadge),
                                 enabled = poolLoadingId == null,
                                 isChoice = true,
                                 onPick = { onSelectPooledSubtitle(sub) },
@@ -908,9 +924,9 @@ internal fun PlayerChrome(
             ControlSheet.SUBTITLE_SETTINGS -> ControlSelectionSheet(
                 title = subtitleSettingsTitle,
                 options = subtitleSettingsOptions(
-                    available = subtitleDelayAvailable,
-                    delaySeconds = subtitleDelaySeconds,
-                    onAdjust = onAdjustSubtitleDelay,
+                    timing = subtitleTiming,
+                    strings = subtitleTimingStrings,
+                    onTimingRow = onTimingRow,
                     style = subtitleStyle,
                     onChangeStyle = onChangeSubtitleStyle,
                     copy = subtitleSettingsCopy,
@@ -1642,13 +1658,7 @@ private fun playbackInfoOptions(
 }
 
 private data class SubtitleSettingsCopy(
-    val unavailable: String,
-    val sync: String,
-    val earlierHalf: String,
-    val laterHalf: String,
-    val earlierFine: String,
-    val laterFine: String,
-    val reset: String,
+    val timing: String,
     val style: String,
     val size: String,
     val smaller: String,
@@ -1658,33 +1668,23 @@ private data class SubtitleSettingsCopy(
     val background: String,
 )
 
+/// The Timing page (design S1): the status line always says which timing is in effect, then the rows the
+/// timing machine offers for this subtitle. A track the player cannot move shows why and offers no rows.
 private fun subtitleSettingsOptions(
-    available: Boolean,
-    delaySeconds: Double,
-    onAdjust: (Double) -> Unit,
+    timing: SubtitleTimingUi,
+    strings: SubtitleTimingStrings,
+    onTimingRow: (SubtitleTimingRow) -> Unit,
     style: SubtitleStyle,
     onChangeStyle: (SubtitleStyle) -> Unit,
     copy: SubtitleSettingsCopy,
 ): List<SheetOption> = buildList {
-    if (available) {
-        val now = formatDelay(delaySeconds)
-        add(SheetOption(copy.sync, false, enabled = false, isHeader = true))
-        add(SheetOption(copy.earlierHalf, false, detail = now, dismissOnPick = false) { onAdjust(-0.5) })
-        add(SheetOption(copy.laterHalf, false, detail = now, dismissOnPick = false) { onAdjust(0.5) })
-        add(SheetOption(copy.earlierFine, false, detail = now, dismissOnPick = false) { onAdjust(-0.1) })
-        add(SheetOption(copy.laterFine, false, detail = now, dismissOnPick = false) { onAdjust(0.1) })
-        if (delaySeconds != 0.0) {
-            add(SheetOption(copy.reset, false, dismissOnPick = false) { onAdjust(-delaySeconds) })
-        }
-    } else {
-        add(
-            SheetOption(
-                label = copy.unavailable,
-                selected = false,
-                enabled = false,
-                isHeader = true,
-            ),
-        )
+    add(SheetOption(copy.timing, false, enabled = false, isHeader = true))
+    timing.statusRows.forEach { status ->
+        add(SheetOption(strings.text(status), false, enabled = false, isStatus = true))
+    }
+    timing.rows.forEach { row ->
+        val detail = if (row.isStep) formatDelay(timing.handSeconds) else strings.detail(row).orEmpty()
+        add(SheetOption(strings.label(row), false, detail = detail, dismissOnPick = false) { onTimingRow(row) })
     }
 
     add(SheetOption(copy.style, false, enabled = false, isHeader = true))

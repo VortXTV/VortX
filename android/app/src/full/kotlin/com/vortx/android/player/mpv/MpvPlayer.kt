@@ -46,6 +46,7 @@ import com.vortx.android.player.PlayerSubtitleTimingEvent
 import com.vortx.android.player.SubtitleReferenceRetention
 import com.vortx.android.player.SubtitleReferenceSnapshot
 import com.vortx.android.player.SubtitleTimingEventGate
+import com.vortx.android.player.permitsAutomaticAttempt
 import com.vortx.android.player.SubtitleTimingVerdict
 import com.vortx.android.player.subtitles.SubtitleAlignmentFile
 import com.vortx.android.player.subtitles.SubtitleMountBase
@@ -862,6 +863,11 @@ class MpvPlayer private constructor(
                 return result
             }
             val originalBytes = ownedBytes ?: return PlayerExternalSubtitleSelectionResult.FAILED
+            // The timing machine asked for no check of this mount: the file stays as delivered (design S1).
+            if (!permitsAutomaticAttempt(subtitleTimingStateReader?.invoke())) {
+                result = PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+                return result
+            }
             result = withContext(Dispatchers.IO) {
                 automaticSubtitleAlignment.alignMounted(attempt, originalBytes, language, selectedId,
                     cleanupScope = subtitleLoadScope,
@@ -985,6 +991,11 @@ class MpvPlayer private constructor(
                 result = PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
                 return result
             }
+            // The timing machine asked for no check of this mount: the file stays as delivered (design S1).
+            if (!permitsAutomaticAttempt(subtitleTimingStateReader?.invoke())) {
+                result = PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+                return result
+            }
             result = withContext(Dispatchers.IO) {
                 automaticSubtitleAlignment.alignMounted(attempt, originalSrt, language, selectedId,
                     cleanupScope = subtitleLoadScope,
@@ -1064,6 +1075,9 @@ class MpvPlayer private constructor(
         synchronized(subtitleGenerationGate) {
             isSubtitleSelectionCurrentLocked(request) && subtitleMounts.reselect(subtitlePort, subtitleKey, base) != null
         }
+
+    override fun mountedSubtitleKey(trackId: Int): String? =
+        synchronized(subtitleGenerationGate) { subtitleMounts.ledger.trackKeys()[trackId]?.subtitleKey }
 
     /** Call only under subtitleGenerationGate. Pure metadata accounting; performs no filesystem work. */
     private fun retainAlignmentFileLocked(file: File, byteCount: Long): Boolean {

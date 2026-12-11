@@ -984,6 +984,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     // The overlay delay. A delay never begins a selection: beginning one retires the overlay it moves, so every
     // write uses a captured receipt. Media3's own text renderer has no delay; only the overlay is moved.
     override val subtitleDelayAvailable: Boolean get() = ownedSubtitle != null
+    // Every external subtitle is drawn on the overlay, so its delay exists as soon as it is mounted.
+    override val externalSubtitleDelayAvailable: Boolean get() = true
     override fun subtitleDelayReceipt(): PlayerSubtitleSelection? = captureSubtitleSelection()
     override fun setSubtitleDelay(seconds: Double, request: PlayerSubtitleSelection): Boolean {
         if (!isSubtitleSelectionCurrent(request)) return false

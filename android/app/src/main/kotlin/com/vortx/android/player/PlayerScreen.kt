@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -98,6 +99,11 @@ import com.vortx.android.moat.MoatConsent
 import com.vortx.android.player.audio.AudioRouteMonitor
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
 import com.vortx.android.player.subtitles.SubtitlePoolClient
+import com.vortx.android.player.subtitles.SubtitleKind
+import com.vortx.android.player.subtitles.SubtitleMountBase
+import com.vortx.android.player.subtitles.SubtitleTimingContract
+import com.vortx.android.player.subtitles.SubtitleTimingMemory
+import com.vortx.android.player.subtitles.SubtitleTimingRecord
 import com.vortx.android.player.subtitles.SubtitleTimingSession
 import com.vortx.android.player.subtitles.runAutomaticPooledSubtitleSelection
 import com.vortx.android.player.subtitles.subtitlePoolPlaybackQuery
@@ -402,12 +408,20 @@ fun PlayerScreen(
     val controlSheet = remember(playbackSessionKey) { mutableStateOf(ControlSheet.NONE) }
     // Whether the "contribute a skip time" editor overlay is open. Reset per playback session.
     var showSkipEditor by remember(playbackSessionKey) { mutableStateOf(false) }
-    val savedSubtitleDelay = remember(playbackSessionKey) {
-        SubtitleOffsetMemory.savedOffset(context, subtitleContentKey)
+    // Subtitle timing (design S1): one machine per playback, driven by the player's timing events through the
+    // host. The viewer's own timing is saved per subtitle file and profile; the per-title value of earlier
+    // versions is only read, once, when its title's first subtitle is mounted.
+    val subtitleTiming = remember(playbackSessionKey) { SubtitleTimingSession(savedManualSeconds = null) }
+    val subtitleTimingPorts = remember(playbackSessionKey) { SubtitleTimingPortHolder() }
+    val subtitleTimingHost = remember(playbackSessionKey) { PlayerSubtitleTimingHost(subtitleTiming, subtitleTimingPorts) }
+    val subtitleTimingUi by subtitleTimingHost.ui.collectAsStateWithLifecycle()
+    val subtitleTimingMemory = remember(playbackSessionKey) {
+        SubtitleTimingMemory(
+            context.getSharedPreferences(TrackPreferencesStore.PREFS_FILE, Context.MODE_PRIVATE),
+            com.vortx.android.profile.ProfileStore.sharedOrNull()?.activeProfileId
+                ?: com.vortx.android.profile.UserProfile.OWNER_ID,
+        )
     }
-    var subtitleDelaySeconds by remember(playbackSessionKey) { mutableStateOf(savedSubtitleDelay ?: 0.0) }
-    val subtitleTiming = remember(playbackSessionKey) { SubtitleTimingSession(savedSubtitleDelay) }
-    var subtitlePoolRetry by remember(playbackSessionKey) { mutableStateOf(0L) }
     DisposableEffect(subtitleTiming) { onDispose { subtitleTiming.retire() } }
     // Capture BEFORE the original manager/UI/account/profile proof; never adopt a successor epoch.
     val originalOwnerCandidate = remember {
@@ -859,6 +873,21 @@ fun PlayerScreen(
         return
     }
 
+    // What subtitle timing may do with this engine now. Media3 shifts only the overlay it draws external
+    // subtitles on, never a track of the file. Both players check external subtitles.
+    fun subtitleTimingCapabilities(): SubtitleTimingCapabilities {
+        val delayAvailable = engine.subtitleDelayAvailable
+        return SubtitleTimingCapabilities(
+            settingOn = context.getSharedPreferences(TrackPreferencesStore.PREFS_FILE, Context.MODE_PRIVATE)
+                .getBoolean(SubtitleTimingContract.SETTING_KEY, SubtitleTimingContract.AUTO_TIMING_DEFAULT),
+            communityGate = com.vortx.android.config.RemoteConfig.isFeatureOn(SubtitleTimingContract.REMOTE_GATE,
+                com.vortx.android.config.RemoteConfigDefaults.FEATURE_SUBTITLE_SYNC),
+            playerCanCheck = true,
+            embeddedDelay = delayAvailable,
+            externalDelay = engine.externalSubtitleDelayAvailable,
+        )
+    }
+
     // Drive the engine against the host lifecycle: drop decode / pause when backgrounded, resume when it
     // returns, release on destroy. Matches the Apple player's enterBackground/enterForeground.
     DisposableEffect(lifecycleOwner, engine) {
@@ -1188,12 +1217,9 @@ fun PlayerScreen(
     // Re-apply player-local controls when the live engine instance changes during a fail-soft demotion.
     // The new engine advertises its capabilities, so unsupported offsets remain honest no-ops.
     LaunchedEffect(engine) {
-        if (engine.subtitleDelayAvailable) {
-            withCurrentSubtitleOwner {
-                engine.setSubtitleDelay(subtitleDelaySeconds)
-                true
-            }
-        }
+        // A replacement engine is a new load for subtitle timing: it draws no delay, attempt or correction of
+        // the old one, and the viewer's saved timing comes back with the next mount (design 5.3, rule 6).
+        subtitleTimingHost.load(subtitleTimingCapabilities())
         if (engine.audioDelayAvailable && audioDelaySeconds != 0.0) {
             engine.setAudioDelay(audioDelaySeconds)
         }
@@ -1729,6 +1755,34 @@ fun PlayerScreen(
         automaticPoolRequest?.cancel()
         poolLookupRequest?.cancel()
     }
+    // The viewer's saved timing of one subtitle of this title, adopting the per-title value of earlier versions
+    // the first time this title mounts a subtitle.
+    fun savedSubtitleTiming(key: String): SubtitleTimingRecord? {
+        val contentKey = subtitleContentKey ?: return null
+        val timingKey = SubtitleTimingMemory.timingKey(subtitleContentKey, key) ?: return null
+        return subtitleTimingMemory.record(timingKey) ?: subtitleTimingMemory.adoptLegacy(contentKey, timingKey)
+    }
+    // A track the player already shows: one of the file's own, or a subtitle file the app mounted earlier in this
+    // load (picked again from its row). Null means subtitles are off.
+    fun mountShownSubtitleTiming(track: PlayerTrack?) {
+        if (track == null) {
+            subtitleTimingHost.subtitleOff()
+            return
+        }
+        val mountedKey = engine.mountedSubtitleKey(track.id)
+        val key = mountedKey ?: SubtitleTimingMemory.embeddedSubtitleKey(track.lang, track.title)
+        val kind = when {
+            mountedKey == null -> SubtitleKind.EMBEDDED
+            mountedKey.startsWith(SubtitleTimingContract.SUBTITLE_KEY_POOL) -> SubtitleKind.POOL
+            else -> SubtitleKind.ADDON
+        }
+        subtitlePoolScope.launch {
+            if (!withCurrentSubtitleOwner { latestSubtitleEngine === engine }) return@launch
+            subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+            subtitleTimingHost.mount(key, kind, eligible = mountedKey != null, record = savedSubtitleTiming(key),
+                request = null) {}
+        }
+    }
     fun selectPrimarySubtitle(id: Int?) {
         cancelAutomaticPoolSelection()
         cancelAddonSubtitlePreparation()
@@ -1738,6 +1792,7 @@ fun PlayerScreen(
         rememberSeriesSubtitle(track?.lang, if (id == null || id < 0) null else com.vortx.android.sources.SeriesSubtitleChoice.Kind.EMBEDDED,
             forced = track?.let { it.forced || it.title.lowercase().contains("forced") } ?: false)
         engine.selectSubtitleTrack(id)
+        mountShownSubtitleTiming(track)
     }
     DisposableEffect(playbackSessionKey, engine, currentPoolEpoch) {
         val observedEpoch = currentPoolEpoch
@@ -1780,72 +1835,68 @@ fun PlayerScreen(
         try { mount.join() }
         finally { if (!currentCoroutineContext().isActive) mount.cancel() }
     }
+    // The external subtitle files of this load by timing key, so the timing host can mount one again.
+    val subtitleTimingFiles = remember(playbackSessionKey, engine) { mutableMapOf<String, SubtitleTimingFile>() }
+    // Puts the original file of [sub] on screen for [original]: an installed add-on file through its guarded
+    // client (never its raw URL), a community file from its local copy. Null when the player was never asked.
+    suspend fun mountAddonSubtitleRaw(sub: AddonSubtitle, key: String, original: PlayerSubtitleSelection,
+        permitsUse: () -> Boolean, preparationCancelled: AtomicBoolean): PlayerExternalSubtitleSelectionResult? {
+        if (!permitsUse() || !engine.isSubtitleSelectionCurrent(original)) return null
+        if (sub.originalInstalledBase == null) {
+            return engine.selectExternalSubtitleAutomatically(sub.url, sub.lang, original, key)
+        }
+        val originalOwner = originalPlaybackOwner ?: return null
+        val preparationPermitsUse: () -> Boolean = {
+            originalOwner.isActive && engine.isSubtitlePreparationCurrent(original)
+        }
+        if (!preparationPermitsUse()) return null
+        val source = AddonSubtitleFileClient.fetch(
+            sub,
+            permitsUse = preparationPermitsUse,
+            isCancelled = { preparationCancelled.get() },
+        ) ?: return null
+        currentCoroutineContext().ensureActive()
+        if (preparationCancelled.get() || !preparationPermitsUse() ||
+            !withCurrentSubtitleOwner {
+                latestSubtitleEngine === engine && engine.isSubtitleSelectionCurrent(original)
+            }) return null
+        return engine.selectAddonSubtitle(source, sub.lang, original, key)
+    }
+    // Every external subtitle mount goes through the timing machine (design S1): it resets the delay or
+    // restores the viewer's timing, mounts the raw file, and the attempt's verdict arrives on the player's
+    // event flow for this request. Nothing here reads the selection's result for timing.
     fun mountAddonSubtitle(sub: AddonSubtitle, original: PlayerSubtitleSelection,
         permitsUse: () -> Boolean = { true }): Job? {
         if (!permitsUse() || !withCurrentSubtitleOwner { engine.isSubtitleSelectionCurrent(original) }) return null
-        val timingAttempt = subtitleTiming.beginAlignment() ?: return null
         cancelAddonSubtitlePreparation()
         val installedAddon = sub.originalInstalledBase != null
-        val syntheticPoolLocal = sub.originalInstalledBase == null && sub.id.startsWith("pool:")
-        if (!installedAddon && !syntheticPoolLocal) {
-            subtitleTiming.finishAlignment(timingAttempt, aligned = false)
-            return null
-        }
-        val originalOwner = if (installedAddon) originalPlaybackOwner ?: run {
-            subtitleTiming.finishAlignment(timingAttempt, aligned = false)
-            return null
-        } else null
+        val syntheticPoolLocal = !installedAddon && sub.id.startsWith("pool:")
+        if (!installedAddon && !syntheticPoolLocal) return null
+        if (installedAddon && originalPlaybackOwner == null) return null
+        val kind = if (syntheticPoolLocal) SubtitleKind.POOL else SubtitleKind.ADDON
+        val key = if (syntheticPoolLocal) SubtitleTimingMemory.poolSubtitleKey(sub.id.removePrefix("pool:"))
+        else SubtitleTimingMemory.addonSubtitleKey(sub.url)
+        key ?: return null
+        subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse)
         val preparationCancelled = AtomicBoolean(false)
-        val preparationPermitsUse: () -> Boolean = if (installedAddon) {
-            { originalOwner!!.isActive && engine.isSubtitlePreparationCurrent(original) }
-        } else {
-            permitsUse
-        }
         val preparation = subtitlePoolScope.launch(start = CoroutineStart.LAZY) {
-            var aligned = false
             try {
-                val admitMount: ((() -> Boolean) -> Boolean) = { action ->
-                    permitsUse() && admitCurrentSubtitleEngine(action)
+                val admitMount: () -> Boolean = {
+                    permitsUse() && admitCurrentSubtitleEngine { engine.isSubtitleSelectionCurrent(original) }
                 }
-                if (!subtitleTiming.prepareAlignment(timingAttempt, admitMount) {
-                        if (!engine.setSubtitleDelay(0.0, original)) false else {
-                            subtitleDelaySeconds = 0.0
-                            true
-                        }
-                    }) return@launch
-                if (!permitsUse() || !engine.isSubtitleSelectionCurrent(original)) return@launch
-                val result = if (installedAddon) {
-                    if (!preparationPermitsUse()) return@launch
-                    val source = AddonSubtitleFileClient.fetch(
-                        sub,
-                        permitsUse = preparationPermitsUse,
-                        isCancelled = { preparationCancelled.get() },
-                    ) ?: return@launch
-                    currentCoroutineContext().ensureActive()
-                    if (preparationCancelled.get() || !preparationPermitsUse() ||
-                        !withCurrentSubtitleOwner {
-                            latestSubtitleEngine === engine && engine.isSubtitleSelectionCurrent(original)
-                        }) return@launch
-                    engine.selectAddonSubtitle(source, sub.lang, original)
-                } else {
-                    engine.selectExternalSubtitleAutomatically(sub.url, sub.lang, original)
+                if (!admitMount()) return@launch
+                subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+                subtitleTimingHost.mount(key, kind, eligible = true, record = savedSubtitleTiming(key),
+                    request = original, admit = admitMount) {
+                    val result = mountAddonSubtitleRaw(sub, key, original, permitsUse, preparationCancelled)
+                    subtitleTimingHost.mountEnded(original, result)
                 }
-                currentCoroutineContext().ensureActive()
-                aligned = result == PlayerExternalSubtitleSelectionResult.ALIGNED &&
-                    !preparationCancelled.get() && preparationPermitsUse() &&
-                    withCurrentSubtitleOwner { latestSubtitleEngine === engine && engine.isSubtitleSelectionCurrent(original) }
             } catch (cancelled: CancellationException) {
                 preparationCancelled.set(true)
                 throw cancelled
             } catch (_: Exception) {
                 // Keep errors silent; a guarded installed-add-on fetch never falls back to its raw URL.
             } finally {
-                // Retrying only releases the exact older hold. A newer selection keeps its own hold.
-                if (subtitleTiming.finishAlignment(timingAttempt, aligned) && !aligned &&
-                    !preparationCancelled.get() && preparationPermitsUse() &&
-                    withCurrentSubtitleOwner { true }) {
-                    subtitlePoolRetry += 1L
-                }
                 if (addonSubtitlePreparationCancelled === preparationCancelled) {
                     addonSubtitlePreparationCancelled = null
                     addonSubtitlePreparationJob = null
@@ -1860,15 +1911,17 @@ fun PlayerScreen(
         preparation.start()
         return preparation
     }
+    // The community shift is for an external subtitle only. The timing machine holds it for this load until a
+    // state allows it (design 5.3, rule 3), so the lookup runs again only when an external subtitle appears.
     LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, poolThin, needsAutomaticPool,
-        poolSignedIn, poolConsent, currentPoolEpoch, subtitlePoolRetry) {
+        poolSignedIn, poolConsent, currentPoolEpoch, subtitleTimingUi.externalActive) {
         val query = subtitlePoolQuery ?: return@LaunchedEffect
         val readEpoch = currentPoolEpoch
-        val original = engine.captureSubtitleSelection() ?: return@LaunchedEffect
+        engine.captureSubtitleSelection() ?: return@LaunchedEffect
         val syncEnabled = com.vortx.android.config.RemoteConfig.isFeatureOn("subtitleSync",
             com.vortx.android.config.RemoteConfigDefaults.FEATURE_SUBTITLE_SYNC)
         if (!poolSignedIn || !poolConsent ||
-            (!poolThin && !needsAutomaticPool && !(engine.subtitleDelayAvailable && syncEnabled)) ||
+            (!poolThin && !needsAutomaticPool && !(subtitleTimingUi.externalActive && syncEnabled)) ||
             !admitCurrentPoolEngine(readEpoch) { true }) return@LaunchedEffect
         val lookup = currentCoroutineContext()[Job] ?: return@LaunchedEffect
         poolLookupRequest = lookup
@@ -1886,11 +1939,10 @@ fun PlayerScreen(
                 true
             }
             // Offset and subtitle choices came from THIS captured query, not a mutable title lookup.
-            if (syncEnabled && engine.isSubtitleSelectionCurrent(original)) subtitleTiming.applyCommunityAccepted(result.offsetMs, engine.subtitleDelayAvailable,
-                { action -> admitCurrentPoolEngine(readEpoch, action) }) { seconds ->
-                if (!engine.setSubtitleDelay(seconds, original)) return@applyCommunityAccepted false
-                subtitleDelaySeconds = seconds
-                true
+            val offset = result.offsetMs?.takeIf { it != 0 }
+            if (syncEnabled && offset != null && admitCurrentPoolEngine(readEpoch) { true }) {
+                subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+                subtitleTimingHost.communityShift(offset.toLong())
             }
         } finally {
             if (poolLookupRequest === lookup) poolLookupRequest = null
@@ -1975,6 +2027,73 @@ fun PlayerScreen(
         automaticPoolRequest = request
         request.start()
     }
+    // The timing host's player and storage calls. Native work is admitted for this playback's owner and live
+    // engine and runs outside the owner monitors; only the local record write runs under them.
+    val subtitleTimingPort = remember(engine, subtitleTimingHost) {
+        object : PlayerSubtitleTimingPort {
+            override fun admits(): Boolean = admitCurrentSubtitleEngine { true }
+
+            override suspend fun resetDelay(): Boolean = admits() && engine.resetSubtitleDelay()
+
+            override fun applyDelay(seconds: Double): Boolean = admitCurrentSubtitleEngine {
+                // The engine names the receipt a delay is written with: an app-drawn overlay would be retired
+                // by a new choice, so Media3 captures the current one.
+                val receipt = engine.subtitleDelayReceipt() ?: return@admitCurrentSubtitleEngine false
+                engine.setSubtitleDelay(seconds, receipt)
+            }
+
+            override suspend fun mountPrepared(key: String, base: SubtitleMountBase, srt: ByteArray?): PlayerSubtitleMountResult {
+                val bytes = srt ?: return PlayerSubtitleMountResult.FAILED
+                val file = subtitleTimingFiles[key] ?: return PlayerSubtitleMountResult.FAILED
+                if (!admits()) return PlayerSubtitleMountResult.SUPERSEDED
+                val request = engine.beginSubtitleSelection() ?: return PlayerSubtitleMountResult.SUPERSEDED
+                return engine.mountPreparedSubtitle(bytes, file.sub.lang, request, key, base)
+            }
+
+            override fun reselect(key: String, base: SubtitleMountBase): Boolean {
+                if (!admits()) return false
+                val request = engine.beginSubtitleSelection() ?: return false
+                return engine.reselectMountedSubtitle(key, base, request)
+            }
+
+            override suspend fun remountRaw(key: String, bind: (PlayerSubtitleSelection) -> Unit): Boolean {
+                val file = subtitleTimingFiles[key] ?: return false
+                if (!admits() || !file.permitsUse()) return false
+                val request = engine.beginSubtitleSelection() ?: return false
+                bind(request)
+                val result = mountAddonSubtitleRaw(file.sub, key, request, file.permitsUse, AtomicBoolean(false))
+                return result?.selected == true
+            }
+
+            override fun save(key: String, record: SubtitleTimingRecord?) {
+                val timingKey = SubtitleTimingMemory.timingKey(subtitleContentKey, key) ?: return
+                withCurrentSubtitleOwnerState { subtitleTimingMemory.save(timingKey, record) }
+            }
+        }
+    }
+    SideEffect { subtitleTimingPorts.current = subtitleTimingPort }
+    // The player's timing events drive the machine (design S1). A picked community row stops showing
+    // "Loading..." once its file is on screen; from then on the status line owns "Checking timing...".
+    LaunchedEffect(engine, subtitleTimingHost) {
+        engine.subtitleTimingEvents.collect { event ->
+            if (!admitCurrentSubtitleEngine { true }) return@collect
+            if (event is PlayerSubtitleTimingEvent.Mounted && poolLoadingSelection === event.request) {
+                poolLoadingId = null
+                poolLoadingSelection = null
+            }
+            subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+            subtitleTimingHost.onPlayerEvent(event)
+        }
+    }
+    // Opening the Timing page reads what the player can do now, and gives a track the player already shows a
+    // timing state when nothing has mounted one yet (a file's own default track, for example).
+    LaunchedEffect(engine, subtitleTimingHost, controlSheet.value == ControlSheet.SUBTITLE_SETTINGS) {
+        if (controlSheet.value != ControlSheet.SUBTITLE_SETTINGS || !admitCurrentSubtitleEngine { true }) return@LaunchedEffect
+        subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+        if (subtitleTimingHost.ui.value.activeKey == null) {
+            latestState.subtitleTracks.firstOrNull { it.selected }?.let(::mountShownSubtitleTiming)
+        }
+    }
     LaunchedEffect(playbackSessionKey, engine) {
         fun admitLookup(action: () -> Boolean): Boolean = withCurrentSubtitleOwnerState {
             latestSubtitleEngine === engine && action()
@@ -2053,6 +2172,11 @@ fun PlayerScreen(
             val decision = subtitleLoadDecision(audioTracks, subtitleTracks)
             engine.captureSubtitleSelection()?.let { original ->
                 engine.applySubtitleDecision(decision.track.takeIf { it >= 0 }, decision.visible, original)
+            }
+            // An external subtitle already mounted keeps its own timing state.
+            if (!subtitleTimingHost.ui.value.externalActive) {
+                mountShownSubtitleTiming(decision.track.takeIf { it >= 0 && decision.visible }
+                    ?.let { id -> subtitleTracks.firstOrNull { it.id == id } })
             }
             DiagnosticsLog.log("subs", "load decision source=${decision.source.label} track=${decision.track} " +
                 "visible=${decision.visible} external=${decision.external}")
@@ -2862,25 +2986,16 @@ fun PlayerScreen(
             skipBands = skipSegments.map { seg ->
                 com.vortx.android.player.extras.SkipBand(seg.start, seg.end, skipBandColor(seg.kind))
             },
-            subtitleDelayAvailable = engine.subtitleDelayAvailable,
-            subtitleDelaySeconds = subtitleDelaySeconds,
-            onAdjustSubtitleDelay = { delta ->
+            subtitleTiming = subtitleTimingUi,
+            onTimingRow = { row ->
+                // A timing row is the viewer's own decision: an automatic community pick still downloading must
+                // not replace the subtitle it times. The file being mounted for it keeps mounting.
                 cancelAutomaticPoolSelection()
-                cancelAddonSubtitlePreparation()
                 showControls()
-                subtitleTiming.applyManualAccepted(adjustedPlayerDelay(subtitleDelaySeconds, delta),
-                    engine.subtitleDelayAvailable, ::admitCurrentSubtitleEngine) manualDelay@{ seconds ->
-                    // Manual timing is another explicit decision. Community/saved offset applications
-                    // do not create a new choice or silently revoke a selected external file. The engine
-                    // names the receipt: an app-drawn overlay would be retired by a new choice.
-                    val original = engine.subtitleDelayReceipt() ?: return@manualDelay false
-                    if (!engine.setSubtitleDelay(seconds, original)) return@manualDelay false
-                    // Only local state/cache work is admitted under owner monitors; never native work.
-                    withCurrentSubtitleOwnerState {
-                        subtitleDelaySeconds = seconds
-                        SubtitleOffsetMemory.save(context, subtitleDelaySeconds, subtitleContentKey)
-                        true
-                    }
+                subtitlePoolScope.launch {
+                    if (!admitCurrentSubtitleEngine { true }) return@launch
+                    subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+                    subtitleTimingHost.pick(row)
                 }
             },
             subtitleStyle = subtitleStyle,
@@ -3434,6 +3549,9 @@ internal fun autoSkipMediaIdentity(playable: Playable): String {
 }
 
 /** Apple-compatible one-decimal delay grid, also canonicalizing negative zero after Reset. */
+/** An external subtitle file of this load and the gate its use was admitted under (a community file's consent). */
+internal class SubtitleTimingFile(val sub: AddonSubtitle, val permitsUse: () -> Boolean)
+
 internal fun adjustedPlayerDelay(current: Double, delta: Double): Double {
     val adjusted = ((current + delta) * 10.0).roundToInt() / 10.0
     return if (adjusted == -0.0) 0.0 else adjusted

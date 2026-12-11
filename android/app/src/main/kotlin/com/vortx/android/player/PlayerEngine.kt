@@ -37,6 +37,9 @@ interface PlayerEngine {
     /** True only when this engine can shift subtitle presentation time while playback is live. */
     val subtitleDelayAvailable: Boolean get() = false
 
+    /** True when an external subtitle this engine mounts can be shifted once it is on screen. */
+    val externalSubtitleDelayAvailable: Boolean get() = subtitleDelayAvailable
+
     /** True only when this engine can shift audio presentation time while playback is live. */
     val audioDelayAvailable: Boolean get() = false
 
@@ -195,6 +198,9 @@ interface PlayerEngine {
 
     /** Select again a variant this load already mounted. Writes only a track the app itself mounted. */
     fun reselectMountedSubtitle(subtitleKey: String, base: SubtitleMountBase, request: PlayerSubtitleSelection): Boolean = false
+
+    /** The timing key of a subtitle track the app mounted in this load, or null for a track of the file itself. */
+    fun mountedSubtitleKey(trackId: Int): String? = null
 
     /// Mount and select the exact additional external subtitle file. Re-selecting a mounted file
     /// must not depend on inventory growth or its order. Subtitle timing is a separate command.
