@@ -84,7 +84,7 @@ git -C "$tmp/engine" add vortx-core/Cargo.toml
 git -C "$tmp/engine" commit --quiet -m "engine snapshot"
 out="$(git -C "$tmp/engine" push origin main 2>&1)"
 rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'PUSH BLOCKED'; then
+if [ "$rc" -ne 0 ] && grep -q 'PUSH BLOCKED' <<<"$out"; then
     ok "fires: engine push refused (exit $rc, PUSH BLOCKED)"
 else
     bad "fires: engine push was NOT refused (exit $rc)"
@@ -101,7 +101,7 @@ git -C "$tmp/app" add README.md app/RootView.swift
 git -C "$tmp/app" commit --quiet -m "app code"
 out="$(git -C "$tmp/app" push origin main 2>&1)"
 rc=$?
-if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qE 'PUSH BLOCKED|engine leak guard'; then
+if [ "$rc" -eq 0 ] && ! grep -qE 'PUSH BLOCKED|engine leak guard' <<<"$out"; then
     ok "stays silent: ordinary app push succeeded with no guard output"
 else
     bad "stays silent: ordinary app push did not pass cleanly (exit $rc)"
@@ -153,7 +153,7 @@ path_rc=$?
 manifest_out="$(cd "$tmp/partial" && "$scanner" markers HEAD 2>&1)"
 manifest_rc=$?
 if [ "$path_rc" -eq 0 ] && [ "$manifest_rc" -eq 1 ] \
-   && printf '%s' "$manifest_out" | grep -q 'crates/ranking/Cargo.toml'; then
+   && grep -q 'crates/ranking/Cargo.toml' <<<"$manifest_out"; then
     ok "partial copy: path probe silent (as designed), manifest probe caught it"
 else
     bad "partial copy: path rc=$path_rc manifest rc=$manifest_rc"
@@ -176,7 +176,7 @@ push_expect_artifact() { # <repo> <label> <override value, empty for none> [git 
     out="$(cd "$tmp/$name" \
         && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC="$override" git push "$@" 2>&1)"
     rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT'; then
+    if [ "$rc" -ne 0 ] && grep -q 'ARTIFACT' <<<"$out"; then
         ok "artifacts: $label (exit $rc, ARTIFACT)"
     else
         bad "artifacts: $label: the push was not refused by the artifacts probe (exit $rc)"
@@ -199,12 +199,12 @@ push_expect_artifact artso "force-added .so is refused" ""
 # it past the probe.
 out="$(cd "$tmp/artso" && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin main 2>&1)"
 rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT' \
-   && printf '%s' "$out" | grep -qF '.github/engine-leak-artifact-baseline.txt' \
-   && printf '%s' "$out" | grep -qF 'reviewed commit' \
-   && printf '%s' "$out" | grep -qF 'lands on the default branch' \
-   && printf '%s' "$out" | grep -qF 'git fetch origin' \
-   && printf '%s' "$out" | grep -qF 'Do not rename or re-encode the file'; then
+if [ "$rc" -ne 0 ] && grep -q 'ARTIFACT' <<<"$out" \
+   && grep -qF '.github/engine-leak-artifact-baseline.txt' <<<"$out" \
+   && grep -qF 'reviewed commit' <<<"$out" \
+   && grep -qF 'lands on the default branch' <<<"$out" \
+   && grep -qF 'git fetch origin' <<<"$out" \
+   && grep -qF 'Do not rename or re-encode the file' <<<"$out"; then
     ok "artifacts: the refusal names the reviewed baseline route: default branch first, then fetch (exit $rc)"
 else
     bad "artifacts: the refusal does not name the reviewed baseline route (exit $rc)"
@@ -249,7 +249,7 @@ out="$(cd "$tmp/artignored" \
 rc=$?
 scan_out="$(cd "$tmp/artignored" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
 scan_rc=$?
-if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qE 'PUSH BLOCKED|ARTIFACT|engine leak guard' \
+if [ "$rc" -eq 0 ] && ! grep -qE 'PUSH BLOCKED|ARTIFACT|engine leak guard' <<<"$out" \
    && git -C "$tmp/artignored" check-ignore -q jniLibs/arm64-v8a/libvortx_ffi.so \
    && [ "$scan_rc" -eq 0 ] && [ -z "$scan_out" ]; then
     ok "artifacts: ignored staged binary stays silent (push exit 0, probe exit 0)"
@@ -287,7 +287,7 @@ git -C "$tmp/artmerge" add assets/blob.dat
 git -C "$tmp/artmerge" commit --quiet -m "merge side"
 merge_out="$(cd "$tmp/artmerge" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
 merge_rc=$?
-if [ "$merge_rc" -eq 1 ] && printf '%s' "$merge_out" | grep -q '^ARTIFACT .* assets/blob.dat [0-9a-f]* magic$'; then
+if [ "$merge_rc" -eq 1 ] && grep -q '^ARTIFACT .* assets/blob.dat [0-9a-f]* magic$' <<<"$merge_out"; then
     ok "artifacts: a binary only the merge commit adds is refused (probe exit 1, magic)"
 else
     bad "artifacts: merge-only binary: probe exit $merge_rc"
@@ -355,7 +355,7 @@ out="$(cd "$tmp/artforce" \
     && printf 'refs/heads/main %s refs/heads/main %s\n' "$force_sha" 1111111111111111111111111111111111111111 \
     | .git/hooks/pre-push origin "file://$tmp/artforce.git" 2>&1)"
 rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT'; then
+if [ "$rc" -ne 0 ] && grep -q 'ARTIFACT' <<<"$out"; then
     ok "artifacts: hook refuses when the old remote tip is not a local object (exit $rc, ARTIFACT)"
 else
     bad "artifacts: hook with an unknown old remote tip did not refuse (exit $rc)"
@@ -380,8 +380,8 @@ git -C "$tmp/artfork" add DOCS.md
 git -C "$tmp/artfork" commit --quiet -m "docs only"
 out="$(cd "$tmp/artfork" && git push fork feature 2>&1)"
 rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT' \
-   && printf '%s' "$out" | grep -q 'git fetch fork'; then
+if [ "$rc" -ne 0 ] && grep -q 'ARTIFACT' <<<"$out" \
+   && grep -q 'git fetch fork' <<<"$out"; then
     ok "artifacts: push to an unfetched remote is refused and names git fetch (exit $rc)"
 else
     bad "artifacts: push to an unfetched remote: exit $rc, or the refusal does not name git fetch fork"
@@ -390,7 +390,7 @@ fi
 git -C "$tmp/artfork" fetch --quiet fork
 out="$(cd "$tmp/artfork" && git push fork feature 2>&1)"
 rc=$?
-if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qE 'PUSH BLOCKED|ARTIFACT'; then
+if [ "$rc" -eq 0 ] && ! grep -qE 'PUSH BLOCKED|ARTIFACT' <<<"$out"; then
     ok "artifacts: after git fetch the same docs-only push goes through"
 else
     bad "artifacts: after git fetch the docs-only push was still refused (exit $rc)"
@@ -439,12 +439,13 @@ probe_silent() { # <repo> <label>: the probe on HEAD exits 0 and prints nothing
 }
 
 note_expect() { # <probe output> <dir> <file:reason>...: the archive note for each dir/file names its reason
-    local out="$1" dir="$2" pair file reason
+    local out="$1" dir="$2" pair file reason notes
     shift 2
     for pair in "$@"; do
         file="${pair%%:*}"
         reason="${pair#*:}"
-        if printf '%s\n' "$out" | grep -F "$dir/$file" | grep -v '^ARTIFACT ' | grep -qF "$reason"; then
+        notes="$(printf '%s\n' "$out" | grep -F "$dir/$file" | grep -v '^ARTIFACT ')"
+        if grep -qF "$reason" <<<"$notes"; then
             ok "artifacts: the archive note for $dir/$file names $reason"
         else
             bad "artifacts: no archive note for $dir/$file naming $reason"
@@ -979,6 +980,7 @@ for shape in $ZIP_SHAPES; do zip_paths="$zip_paths tools/$shape.sh"; done
 # shellcheck disable=SC2086
 probe_expect artzip archive $zip_paths
 zip_out="$(cd "$tmp/artzip" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+zip_rc=$?
 note_expect "$zip_out" tools "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
     "member-mz.sh:tools/run.bin" "corrupt.sh:cannot be listed" "encrypted.sh:encrypted" \
     "many.sh:more than 4096 members" "heavy.sh:read more than" "large.sh:larger than" \
@@ -1008,10 +1010,13 @@ note_expect "$zip_out" tools "native-name.sh:libvortx_ffi.so" "native-magic.sh:a
     'backslash-name.sh:member lib/libvortx_ffi.so\134 matches a name rule' \
     "descriptor.sh:local header differs from the central directory (CRC)" \
     "zip64-sizes.sh:local header differs from the central directory (compressed size)"
-if ! printf '%s\n' "$zip_out" | grep -qF 'tools/text.sh'; then
+# The probe ran and reported the shapes above (exit 1), so the text archive's absence means it read
+# that archive and found nothing.
+if [ "$zip_rc" -eq 1 ] && probe_has "$zip_out" tools/native-name.sh archive \
+   && ! grep -qF 'tools/text.sh' <<<"$zip_out"; then
     ok "artifacts: a zip of plain text behind a stub stays silent"
 else
-    bad "artifacts: a zip of plain text behind a stub was reported"
+    bad "artifacts: a zip of plain text behind a stub was reported, or the probe did not run (exit $zip_rc)"
     printf '%s\n' "$zip_out" | sed 's/^/      /' >&2
 fi
 push_expect_artifact artzip "zip data behind a stub is refused at push time" ""
@@ -1231,7 +1236,7 @@ baseline_filter "$tmp/artbase.baseline" "$base_hits"
 base_new="$filter_out"
 if [ "$filter_rc" -eq 1 ] && [ "$changed_oid" != "$base_oid" ] \
    && probe_has "$base_new" gradle/wrapper/gradle-wrapper.jar name \
-   && printf '%s' "$base_new" | grep -q " $changed_oid name\$"; then
+   && grep -q " $changed_oid name\$" <<<"$base_new"; then
     ok "artifact baseline: a changed blob at a baselined path is reported again (filter exit 1)"
 else
     bad "artifact baseline: a changed blob at a baselined path was not reported (filter exit $filter_rc)"
@@ -1245,7 +1250,7 @@ base_hits="$(cd "$tmp/artbase" && "$base_scanner" artifacts HEAD 2>&1)"
 baseline_filter "$tmp/artbase.baseline" "$base_hits"
 base_new="$filter_out"
 if [ "$filter_rc" -eq 1 ] && probe_has "$base_new" libs/wrapper.jar name \
-   && printf '%s' "$base_new" | grep -q " $base_oid name\$"; then
+   && grep -q " $base_oid name\$" <<<"$base_new"; then
     ok "artifact baseline: a baselined blob at another path is reported (filter exit 1)"
 else
     bad "artifact baseline: a baselined blob at another path was not reported (filter exit $filter_rc)"
@@ -1254,14 +1259,14 @@ fi
 
 # Both refusals must come from the filter itself, not from a usage error.
 baseline_filter "$tmp/artbase.baseline" "not a probe line"
-if [ "$filter_rc" -eq 2 ] && printf '%s' "$filter_out" | grep -q 'not an ARTIFACT line'; then
+if [ "$filter_rc" -eq 2 ] && grep -q 'not an ARTIFACT line' <<<"$filter_out"; then
     ok "artifact baseline: input that is not probe output is an error (filter exit 2)"
 else
     bad "artifact baseline: input that is not probe output gave filter exit $filter_rc"
     printf '%s\n' "$filter_out" | sed 's/^/      /' >&2
 fi
 baseline_filter "$tmp/no-such.baseline" ""
-if [ "$filter_rc" -eq 2 ] && printf '%s' "$filter_out" | grep -q 'artifact baseline not readable'; then
+if [ "$filter_rc" -eq 2 ] && grep -q 'artifact baseline not readable' <<<"$filter_out"; then
     ok "artifact baseline: a missing baseline file is an error (filter exit 2)"
 else
     bad "artifact baseline: a missing baseline file gave filter exit $filter_rc"
@@ -1274,7 +1279,7 @@ fi
 printf '# test baseline\n\n%s gradle/wrapper/gradle-wrapper.jar # the public wrapper\nnot an entry\n' \
     "$base_oid" > "$tmp/artbase-bad.baseline"
 baseline_filter "$tmp/artbase-bad.baseline" ""
-if [ "$filter_rc" -eq 2 ] && printf '%s' "$filter_out" | grep -q 'line 4 is not a comment or an entry'; then
+if [ "$filter_rc" -eq 2 ] && grep -q 'line 4 is not a comment or an entry' <<<"$filter_out"; then
     ok "artifact baseline: a line that is not a comment or an entry is an error (filter exit 2)"
 else
     bad "artifact baseline: a line that is not a comment or an entry gave filter exit $filter_rc"
@@ -1313,7 +1318,7 @@ ROUTE_BASELINE=".github/engine-leak-artifact-baseline.txt"
 push_passes() { # <repo> <branch> <label>: the push succeeds with no guard output and the remote holds the branch
     push_branch "$1" "$2"
     if [ "$push_rc" -eq 0 ] \
-       && ! printf '%s' "$push_out" | grep -qE 'PUSH BLOCKED|ARTIFACT|engine leak guard|scan-proprietary-engine' \
+       && ! grep -qE 'PUSH BLOCKED|ARTIFACT|engine leak guard|scan-proprietary-engine' <<<"$push_out" \
        && [ "$(git --git-dir="$tmp/$1.git" rev-parse -q --verify "refs/heads/$2")" \
             = "$(git -C "$tmp/$1" rev-parse "$2")" ]; then
         ok "$3 (push exit 0, no guard output)"
@@ -1325,9 +1330,9 @@ push_passes() { # <repo> <branch> <label>: the push succeeds with no guard outpu
 
 push_fails_on_baseline() { # <repo> <branch> <label> <reason>: the push is refused over the baseline itself, and the remote never gets the branch
     push_branch "$1" "$2"
-    if [ "$push_rc" -ne 0 ] && printf '%s' "$push_out" | grep -q 'PUSH BLOCKED' \
-       && printf '%s' "$push_out" | grep -qF "artifact baseline at refs/remotes/origin/main:$ROUTE_BASELINE" \
-       && printf '%s' "$push_out" | grep -qF "$4" \
+    if [ "$push_rc" -ne 0 ] && grep -q 'PUSH BLOCKED' <<<"$push_out" \
+       && grep -qF "artifact baseline at refs/remotes/origin/main:$ROUTE_BASELINE" <<<"$push_out" \
+       && grep -qF "$4" <<<"$push_out" \
        && ! git --git-dir="$tmp/$1.git" rev-parse -q --verify "refs/heads/$2" >/dev/null; then
         ok "$3 (push exit $push_rc, $4)"
     else
@@ -1341,7 +1346,7 @@ review_push() { # <label>: commits every change in the reviewer's clone and push
     git -C "$tmp/artroute-review" commit --quiet -am "$1"
     out="$(cd "$tmp/artroute-review" && git push origin main 2>&1)"
     rc=$?
-    if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qE 'PUSH BLOCKED|ARTIFACT'; then
+    if [ "$rc" -eq 0 ] && ! grep -qE 'PUSH BLOCKED|ARTIFACT' <<<"$out"; then
         ok "baseline route: $1: a baseline commit carries no binary and pushes (exit 0)"
     else
         bad "baseline route: $1: the baseline commit did not push (exit $rc)"
@@ -1371,7 +1376,7 @@ printf '%s\n' "$route_entry" >> "$tmp/artroute/$ROUTE_BASELINE"
 git -C "$tmp/artroute" add -A
 git -C "$tmp/artroute" commit --quiet -m "list the screenshot in the same push"
 push_refuses artroute shots "baseline route: the PNG listed in the commits being pushed" archive screens/shot.png
-if printf '%s' "$push_out" | grep -qF "refs/remotes/origin/main:$ROUTE_BASELINE"; then
+if grep -qF "refs/remotes/origin/main:$ROUTE_BASELINE" <<<"$push_out"; then
     ok "baseline route: the refusal names the baseline it read, refs/remotes/origin/main:$ROUTE_BASELINE"
 else
     bad "baseline route: the refusal does not name refs/remotes/origin/main:$ROUTE_BASELINE"
@@ -1412,7 +1417,7 @@ git -C "$tmp/artroute" add -A
 git -C "$tmp/artroute" commit --quiet -m "a different screenshot at the reviewed path"
 changed_png="$(git -C "$tmp/artroute" rev-parse HEAD:screens/shot.png)"
 push_refuses artroute shots "baseline route: a changed blob at the reviewed path" archive screens/shot.png
-if [ "$changed_png" != "$route_oid" ] && printf '%s' "$push_out" | grep -q " $changed_png archive\$"; then
+if [ "$changed_png" != "$route_oid" ] && grep -q " $changed_png archive\$" <<<"$push_out"; then
     ok "baseline route: the refusal names the changed blob $changed_png"
 else
     bad "baseline route: the refusal does not name the changed blob $changed_png"
@@ -1547,7 +1552,7 @@ self_baseline_repo() { # <repo>: origin has main with an empty baseline; topic a
 
 push_refuses_local_ref() { # <repo> <label> <baseline the refusal names>
     push_refuses "$1" topic "$2" name lib/x.so
-    if printf '%s' "$push_out" | grep -qF "Baseline    : $3"; then
+    if grep -qF "Baseline    : $3" <<<"$push_out"; then
         ok "$2: the refusal names the baseline it read, $3"
     else
         bad "$2: the refusal does not name the baseline $3"
@@ -1624,9 +1629,9 @@ ci_run() { # <commit> <label> <expected exit>: runs the pushed-ref step on that 
         DEFAULT_BRANCH=main bash -c "$ci_step" 2>&1)"
     rc=$?
     if [ "$3" -eq 1 ] && [ "$rc" -eq 1 ] && probe_has "$out" screens/shot.png archive \
-       && printf '%s' "$out" | grep -q '::error::'; then
+       && grep -q '::error::' <<<"$out"; then
         ok "ci: $2 (pushed-ref step exit 1, names screens/shot.png)"
-    elif [ "$3" -eq 0 ] && [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '^clean: '; then
+    elif [ "$3" -eq 0 ] && [ "$rc" -eq 0 ] && grep -q '^clean: ' <<<"$out"; then
         ok "ci: $2 (pushed-ref step exit 0, clean)"
     else
         bad "ci: $2: pushed-ref step exit $rc, expected $3"
@@ -1687,7 +1692,7 @@ marker_expect() { # <repo> <label> <file>...
     out="$(cd "$tmp/$name" && .git/scripts/scan-proprietary-engine.sh markers HEAD 2>&1)"
     rc=$?
     for path in "$@"; do
-        if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -qxF "MARKER   HEAD $path"; then
+        if [ "$rc" -eq 1 ] && grep -qxF "MARKER   HEAD $path" <<<"$out"; then
             ok "markers: $label: $path is listed"
         else
             bad "markers: $label: $path is not listed (probe exit $rc)"
@@ -1697,8 +1702,8 @@ marker_expect() { # <repo> <label> <file>...
     [ "$missed" -eq 0 ] || printf '%s\n' "$out" | sed 's/^/      /' >&2
     out="$(cd "$tmp/$name" && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin main 2>&1)"
     rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'PUSH BLOCKED' \
-       && printf '%s' "$out" | grep -q 'MARKER'; then
+    if [ "$rc" -ne 0 ] && grep -q 'PUSH BLOCKED' <<<"$out" \
+       && grep -q 'MARKER' <<<"$out"; then
         ok "markers: $label: the push is refused (exit $rc, MARKER)"
     else
         bad "markers: $label: the push was not refused by the marker sweep (exit $rc)"
