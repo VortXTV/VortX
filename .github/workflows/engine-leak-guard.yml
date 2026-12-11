@@ -59,6 +59,9 @@ jobs:
       - name: Assert an engine push is actually refused
         run: scripts/verify-engine-leak-guard.sh
 
+      - name: Assert the tooling guard checks maintainer commits and every tree
+        run: bash scripts/test-tooling-reference-guard.sh
+
   pushed-ref:
     name: Pushed ref
     if: github.event_name == 'push'
