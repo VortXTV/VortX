@@ -9,8 +9,9 @@ import type { Stream } from "./types";
 // only noted (for a day, never shown) and a second one while that note lasts marks the link dead. A network
 // error or an offline browser never counts (see countsAgainstLink), and the settings can forget it all.
 //
-// Per profile and per browser, never synced. Only digests are saved: a link can carry an indexer or add-on
-// key, so neither the link nor its host is ever written.
+// Per account, per profile and per browser, never synced (releaseScope), and forgotten for every account when
+// one signs out (forgetEveryReleaseScope). Only digests are saved: a link can carry an indexer or add-on key,
+// so neither the link nor its host nor the account id is ever written.
 
 export type UsenetVerdict = "dead" | "played";
 
@@ -206,10 +207,52 @@ export function createReleaseMemory(
 }
 
 let scopeOf: () => string = () => "";
+let accountOf: string | null = null;
 
 /** The app shell supplies the active profile's storage scope. */
 export function setReleaseScope(scope: () => string): void {
   scopeOf = scope;
+}
+
+/**
+ * The app shell reports the signed-in account (null: signed out). The memory is kept per account
+ * (releaseScope), and leaving an account forgets what this browser remembers for every account and profile.
+ */
+export function setReleaseAccount(accountId: string | null): void {
+  if (accountOf && accountOf !== accountId) forgetEveryReleaseScope();
+  accountOf = accountId;
+}
+
+/**
+ * The storage scope of one account's profile, so two accounts' owner profiles (both "") never share what this
+ * browser remembers. The account id is digested, never written. The signed-out owner keeps the original key.
+ */
+export function releaseScope(accountId: string | null | undefined, profileScope: string): string {
+  if (!accountId) return profileScope;
+  const account = `a${linkKey(accountId)}`;
+  return profileScope ? `${account}.${profileScope}` : account;
+}
+
+/** The part of Web Storage that lists its keys. */
+export interface ListedStorage {
+  readonly length: number;
+  key(index: number): string | null;
+  removeItem(key: string): void;
+}
+
+/** Signing out: what this browser remembers about usenet releases goes for every account and profile. */
+export function forgetEveryReleaseScope(storage: ListedStorage | null = browserStorage() as ListedStorage | null): void {
+  try {
+    if (!storage) return;
+    const keys: string[] = [];
+    for (let index = 0; index < storage.length; index++) {
+      const key = storage.key(index);
+      if (key === RELEASE_STORE_KEY || key?.startsWith(`${RELEASE_STORE_KEY}.`)) keys.push(key);
+    }
+    for (const key of keys) storage.removeItem(key);
+  } catch {
+    // Private browsing: nothing was kept.
+  }
 }
 
 function browserStorage(): ReleaseStorage | null {
@@ -220,5 +263,6 @@ function browserStorage(): ReleaseStorage | null {
   }
 }
 
-/** This browser's memory for the active profile. */
-export const webReleaseMemory: ReleaseMemory = createReleaseMemory(browserStorage, () => scopeOf(), () => Date.now());
+/** This browser's memory for the active account and profile. */
+export const webReleaseMemory: ReleaseMemory = createReleaseMemory(browserStorage, () => releaseScope(accountOf, scopeOf()),
+  () => Date.now());

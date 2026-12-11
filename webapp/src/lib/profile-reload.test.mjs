@@ -30,7 +30,7 @@ function environment() {
   let profile = "A", playerOpen = false, parseCalls = 0, application, accountChanged;
   let route = "home", closedPlayer = 0, clearedDetail = 0;
   let owner = { revision: 0, session: null, mode: "guest" };
-  const requests = [], renders = [], listeners = new Map();
+  const requests = [], renders = [], listeners = new Map(), releaseAccounts = [];
   const window = { addEventListener(type, listener) {
     assert.equal(listeners.has(type), false, `duplicate receiver: ${type}`);
     listeners.set(type, listener);
@@ -46,6 +46,7 @@ function environment() {
     isPlayerOpen: () => playerOpen,
     parseRoute: () => { parseCalls++; return { name: route }; },
     sessionOwner: () => owner,
+    setReleaseAccount: (id) => releaseAccounts.push(id),
     subscribe: (listener) => { accountChanged = listener; listener(owner.session); },
     closePlayer: () => { closedPlayer++; playerOpen = false; },
     setDetailVisible: (visible) => { assert.equal(visible, false); clearedDetail++; },
@@ -62,7 +63,7 @@ function environment() {
     listener(event);
   }
   return {
-    requests, renders, application,
+    requests, renders, application, releaseAccounts,
     setProfile: (value) => { profile = value; },
     setPlayerOpen: (value) => { playerOpen = value; },
     setRoute: (value) => { route = value; },
@@ -183,6 +184,7 @@ test("retiring an account clears displayed add-ons and fences its outstanding lo
   assert.deepEqual(env.application.readAddons(), []);
   await env.finishLoad(2, b);
   assert.equal(env.application.readAddons(), b);
+  assert.deepEqual(env.releaseAccounts, ["a", "b"], "the release memory follows every account change");
 });
 
 test("sync notifications cannot recreate a pending sign-in or approval surface", async () => {

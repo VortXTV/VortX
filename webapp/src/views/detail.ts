@@ -165,13 +165,22 @@ function filteredGroups(): StreamGroup[] {
 
 /** The filtered groups, ranked - honoring the "Use add-on ranking order" setting. Every stream list,
  *  the auto-pick, and the quality picker route through this so settings apply everywhere consistently. */
-function rankedFiltered(): RankedGroup[] {
-  return rankedGroups(filteredGroups(), getSettings().useAddonOrder, releases());
+function rankedFiltered(snapshot: ReleaseSnapshot = releases()): RankedGroup[] {
+  return rankedGroups(filteredGroups(), getSettings().useAddonOrder, snapshot);
 }
 
 /** What this browser remembers about the active profile's usenet links (dead ones rank last). */
 function releases(): ReleaseSnapshot {
   return webReleaseMemory.snapshot();
+}
+
+/** The release memory the visible rows were ranked with (the last render). A verdict learned since (a load
+ *  failure while the player was open) moves a row only at the next render, so a row or variant click resolves
+ *  against this one and plays the row the viewer saw. */
+let renderedReleases: ReleaseSnapshot | null = null;
+
+function shownReleases(): ReleaseSnapshot {
+  return renderedReleases ?? releases();
 }
 
 /** Remember how a usenet link turned out: played, or could not be loaded (twice marks it dead). A network
@@ -291,6 +300,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
 
 function render(): void {
   if (!hostEl || !state?.meta) return;
+  renderedReleases = releases();
   document.title = `${state.meta.name} · VortX`;
   if (isSeries(state.type, state.meta)) {
     renderSeries(hostEl, state.meta);
@@ -301,7 +311,7 @@ function render(): void {
 
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
   if (!state) return;
-  const groups = rankedFiltered();
+  const groups = rankedFiltered(shownReleases());
   const bg = httpUrl(meta.background) || httpUrl(meta.poster);
   const logo = httpUrl(meta.logo);
   const extra = `${hasTrailer(meta) ? trailerButton() : ""}${libraryButton(meta)}${shareButton()}`;
@@ -330,7 +340,7 @@ function renderSeries(host: HTMLElement, meta: MetaItem): void {
 
   if (open) {
     const bg = httpUrl(open.thumbnail) || httpUrl(meta.background) || httpUrl(meta.poster);
-    const groups = rankedFiltered();
+    const groups = rankedFiltered(shownReleases());
     const overview = open.overview || open.description;
     host.innerHTML = detailShell(
       bg,
@@ -434,7 +444,7 @@ function episodeMetaRow(episode: Video, meta: MetaItem): string {
 function heroActions(groups: RankedGroup[], extraActions: string): string {
   if (!state) return "";
   const streamCount = groups.reduce((n, g) => n + g.streams.length, 0);
-  const top = best(groups, releases());
+  const top = best(groups, shownReleases());
 
   if (!top && !state.streamsLoading) {
     return `<div class="hero-actions">
@@ -466,7 +476,7 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
-  const top = best(groups, releases());
+  const top = best(groups, shownReleases());
   if (!top && !state.streamsLoading) {
     const onlyTorrents = hasOnlyUnplayable(filteredGroups());
     const explain = onlyTorrents
@@ -493,7 +503,7 @@ function streamPanel(groups: RankedGroup[]): string {
 function qualityPicker(groups: RankedGroup[]): string {
   if (!state?.pickerOpen) return "";
   if (state.pickerTier) {
-    const variants = variantOptions(groups, state.pickerTier, releases());
+    const variants = variantOptions(groups, state.pickerTier, shownReleases());
     const back = `<button class="chip" data-action="picker-back">${icon("back")}<span>${escapeHtml(state.pickerTier)}</span></button>`;
     const opts = variants
       .map(
@@ -553,7 +563,7 @@ function qtagKind(tag: string): string {
 function streamRow(group: RankedGroup, stream: Stream, index: number): string {
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
-  const tags = sourceTagList(stream, releases())
+  const tags = sourceTagList(stream, shownReleases())
     .map((tag) => `<span class="qtag qtag-${qtagKind(tag)}">${escapeHtml(tag)}</span>`)
     .join("");
   const label = stream.name || stream.title;
@@ -938,7 +948,8 @@ async function playVariant(node: HTMLElement): Promise<boolean> {
   const tier = node.dataset.tier;
   const index = Number(node.dataset.index);
   if (!tier || Number.isNaN(index)) return true;
-  const variants = variantOptions(rankedFiltered(), tier, releases());
+  const shown = shownReleases();
+  const variants = variantOptions(rankedFiltered(shown), tier, shown);
   const stream = variants[index]?.stream;
   if (stream) await playStream(stream);
   return true;
@@ -949,7 +960,7 @@ async function playStreamRow(node: HTMLElement): Promise<boolean> {
   const base = node.dataset.base;
   const index = Number(node.dataset.index);
   if (Number.isNaN(index)) return true;
-  const groups = rankedFiltered();
+  const groups = rankedFiltered(shownReleases());
   const group = groups.find((g) => g.base === base);
   const stream = group?.streams[index];
   if (stream) await playStream(stream);

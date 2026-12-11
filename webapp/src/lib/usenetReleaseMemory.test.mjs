@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // The ranker imports sibling modules without an extension, as the Vite build does.
@@ -193,4 +193,63 @@ test("known-dead rows sort last, are labelled, and are never hidden", () => {
   assert.equal(ranking.sourceTagList(dead, releases)[0], "Unavailable");
   assert.equal(ranking.sourceTagList(fine, releases)[0], "Played fine");
   assert.deepEqual(ranking.sourceTagList(other, releases), ranking.sourceTagList(other, EMPTY_RELEASES));
+});
+
+test("two accounts' owner profiles never share verdicts, and leaving an account forgets every scope", () => {
+  const { releaseScope, forgetEveryReleaseScope, RELEASE_STORE_KEY } = memoryModule;
+  const storage = fakeStorage();
+  let account = "account-a";
+  let profile = "";
+  const memory = createReleaseMemory(() => storage, () => releaseScope(account, profile), () => start);
+  memory.recordPlayed(fine);
+  memory.recordDead(dead);
+  assert.equal(memory.snapshot().verdict(fine), "played");
+
+  account = "account-b";
+  assert.equal(memory.snapshot().verdict(fine), null, "another account's owner profile reads nothing");
+  assert.equal(memory.snapshot().verdict(dead), null);
+  assert.equal(memory.rememberedCount(), 0);
+  account = null;
+  assert.equal(memory.snapshot().verdict(fine), null, "the signed-out browser reads nothing either");
+  account = "account-a";
+  assert.equal(memory.snapshot().verdict(fine), "played", "the account reads its own again");
+  assert.notEqual(releaseScope("account-a", "kids"), releaseScope("account-b", "kids"), "every profile is per account");
+  assert.equal(releaseScope(null, ""), "", "the signed-out owner keeps the browser's original key");
+  assert.ok([...storage.values.keys()].every((key) => !key.includes("account-a")), "the account id is never written");
+
+  storage.setItem("vortx.web.settings", "{}");
+  profile = "kids";
+  memory.recordPlayed(other);
+  const keys = () => [...storage.values.keys()];
+  const listed = { get length() { return storage.values.size; }, key: (i) => keys()[i] ?? null,
+    removeItem: (key) => storage.values.delete(key) };
+  forgetEveryReleaseScope(listed);
+  assert.deepEqual(keys(), ["vortx.web.settings"], "sign-out forgets the remembered releases of every scope, nothing else");
+  assert.ok(RELEASE_STORE_KEY.startsWith("vortx.web.usenetReleases"));
+
+});
+
+test("the browser's memory follows the signed-in account, and leaving one forgets every scope", () => {
+  const { setReleaseAccount, setReleaseScope, webReleaseMemory, RELEASE_STORE_KEY } = memoryModule;
+  const saved = new Map();
+  globalThis.localStorage = { get length() { return saved.size; }, key: (i) => [...saved.keys()][i] ?? null,
+    getItem: (key) => (saved.has(key) ? saved.get(key) : null), setItem: (key, value) => saved.set(key, String(value)),
+    removeItem: (key) => saved.delete(key) };
+  try {
+    setReleaseScope(() => "");
+    setReleaseAccount("account-a");
+    webReleaseMemory.recordPlayed(fine);
+    assert.equal(webReleaseMemory.snapshot().verdict(fine), "played");
+    setReleaseAccount("account-a");
+    assert.equal(webReleaseMemory.snapshot().verdict(fine), "played", "the same account keeps what it remembers");
+    saved.set("vortx.web.settings", "{}");
+    setReleaseAccount("account-b");
+    assert.equal(webReleaseMemory.snapshot().verdict(fine), null, "another account reads nothing");
+    assert.deepEqual([...saved.keys()].filter((key) => key.startsWith(RELEASE_STORE_KEY)), [],
+      "leaving an account forgets what this browser remembers");
+    assert.ok(saved.has("vortx.web.settings"));
+  } finally {
+    setReleaseAccount(null);
+    delete globalThis.localStorage;
+  }
 });

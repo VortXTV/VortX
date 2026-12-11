@@ -182,3 +182,30 @@ test("a network error or an offline browser never marks a usenet link unavailabl
     delete globalThis.localStorage;
   }
 });
+
+test("a row click plays the row the viewer saw, even after a verdict learned since the last render", async () => {
+  const saved = new Map();
+  globalThis.localStorage = { getItem: key => saved.has(key) ? saved.get(key) : null,
+    setItem: (key, value) => saved.set(key, String(value)), removeItem: key => saved.delete(key) };
+  try {
+    const missing = "https://media.invalid/nzb/missing?apikey=KEY", works = "https://media.invalid/nzb/works?apikey=KEY";
+    const f = fixture(movie, async () => [{ transportUrl: "nzb", addonName: "nzb", streams: [
+      { url: missing, name: "Usenet 2160p", title: "Missing 2160p WEB-DL" },
+      { url: works, name: "Usenet 1080p", title: "Works 1080p WEB-DL" }] }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "ttRow"); await flush();
+    await action("toggle-sources");
+    const rows = host.innerHTML.slice(host.innerHTML.indexOf('class="streams"'));
+    assert.ok(rows.indexOf("Usenet 2160p") < rows.indexOf("Usenet 1080p"), "the rows as the viewer sees them");
+    await action("play-stream", { base: "nzb", index: "0" });
+    assert.equal(f.played[0].url, missing);
+    // Two load failures while the player is open: the link is dead now, but the page has not rendered since.
+    f.played[0].options.onSourceOutcome(missing, { kind: "failed", code: 4 });
+    f.played[0].options.onSourceOutcome(missing, { kind: "failed", code: 4 });
+    await action("play-stream", { base: "nzb", index: "0" });
+    assert.equal(f.played[1].url, missing, "the first row the viewer saw is the one that plays");
+    closeDetail();
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
