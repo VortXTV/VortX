@@ -212,6 +212,7 @@ jobs:
           --tests com.vortx.android.player.SubtitleOffsetMemoryTest
           --tests com.vortx.android.usenet.UsenetVerdictMemoryTest
           --tests com.vortx.android.usenet.UsenetPlayedOnProgressTest
+          --tests com.vortx.android.usenet.UsenetVerdictAccountScopeTest
           --tests com.vortx.android.usenet.NativeNzbTransportTest
           --tests com.vortx.android.engine.StreamRankingUsenetVerdictTest
           --tests com.vortx.android.engine.SourceListVerdictLabelsTest

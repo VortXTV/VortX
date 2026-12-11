@@ -20,9 +20,18 @@ import java.security.MessageDigest
  * link nor its host is ever written. Dead verdicts are cleared when a usenet provider is added or changed (a
  * new provider may carry what the old ones lost). Thread-safe; reads never touch storage. Mirrors the Apple
  * `UsenetReleaseMemory`.
+ *
+ * The memory belongs to one owner: the signed-in account, or the signed-out device ([activateAccount]). Only
+ * that owner reads it. Another account on the device sees an empty memory, because a played mark is viewing
+ * history and a dead verdict was found on providers the next account may not share, and its first outcome
+ * replaces the previous owner's memory. This is the Android form of the Apple purge at every account boundary,
+ * shaped like the last played source ([com.vortx.android.profile.LastStreamStore]): nothing is erased by the
+ * boundary itself, so an account that signs back in before anyone else remembered anything finds its own again.
  */
 class UsenetReleaseMemory(
     private val storage: Storage,
+    /** Who reads and writes the memory, as [ownerOf] names it. The session manager sets it in the app. */
+    private val owner: () -> String = { activeOwner() },
     private val now: () -> Long = System::currentTimeMillis,
 ) {
     enum class Verdict(val wire: String) { DEAD("dead"), PLAYED("played") }
@@ -43,11 +52,17 @@ class UsenetReleaseMemory(
 
     internal data class Record(val verdict: Verdict, val at: Long)
     private data class Link(val post: String, val at: Long)
-    private data class State(val links: Map<String, Link> = emptyMap(), val releases: Map<String, Record> = emptyMap())
+    /** [owner] is the digest of the owner that saved the memory ([ownerKey]); null when nothing names one. */
+    private data class State(
+        val links: Map<String, Link> = emptyMap(),
+        val releases: Map<String, Record> = emptyMap(),
+        val owner: String? = null,
+    )
 
     /** A captured, immutable view for ranking work off the main thread. */
     class Snapshot internal constructor(
         val revision: Long,
+        internal val owner: String?,
         private val links: Map<String, String>,
         private val releases: Map<String, Record>,
         private val clock: () -> Long,
@@ -58,7 +73,7 @@ class UsenetReleaseMemory(
             if (releases.isEmpty()) null else verdict(links, releases, urls.map(::linkKey), clock())
 
         companion object {
-            val EMPTY = Snapshot(0, emptyMap(), emptyMap()) { 0L }
+            val EMPTY = Snapshot(0, null, emptyMap(), emptyMap()) { 0L }
         }
     }
 
@@ -84,10 +99,31 @@ class UsenetReleaseMemory(
     /** Advances after every change, for a source list to rebuild its ranking. */
     val changesFlow: StateFlow<Long> = revisions.asStateFlow()
     val revision: Long get() = synchronized(lock) { changes }
-    val recordCount: Int get() = synchronized(lock) { state.releases.size }
+    val recordCount: Int get() = synchronized(lock) { visible().releases.size }
 
     fun snapshot(): Snapshot = synchronized(lock) {
-        captured ?: Snapshot(changes, state.links.mapValues { it.value.post }, state.releases, now).also { captured = it }
+        val current = visible()
+        captured?.takeIf { it.owner == current.owner }
+            ?: Snapshot(changes, current.owner, current.links.mapValues { it.value.post }, current.releases, now)
+                .also { captured = it }
+    }
+
+    /**
+     * The owner changed (the session manager calls this through [activateAccount]). Open source lists rebuild
+     * with what the new owner remembers, and a list state ranked with the old owner's memory is no longer equal.
+     */
+    internal fun ownerChanged() {
+        synchronized(lock) {
+            changes += 1
+            captured = null
+        }
+        revisions.value = revision
+    }
+
+    /** The memory as the current owner sees it: its own, or an empty one when another owner saved it. Under [lock]. */
+    private fun visible(): State {
+        val current = ownerKey(owner())
+        return if (state.owner == current) state else State(owner = current)
     }
 
     fun verdict(urls: List<String>): Verdict? = snapshot().verdict(urls)
@@ -115,7 +151,7 @@ class UsenetReleaseMemory(
     }
 
     /** The viewer's "Forget remembered releases". */
-    fun forgetAll() = mutate { _, _ -> State() }
+    fun forgetAll() = mutate { current, _ -> State(owner = current.owner) }
 
     /**
      * What one routed resolve teaches: an open ties the links to the post and clears a dead verdict (and keeps
@@ -141,11 +177,16 @@ class UsenetReleaseMemory(
         next.copy(releases = next.releases + keys.associateWith { Record(verdict, at) })
     }
 
+    /**
+     * Applies [change] to the current owner's memory. A change that changes nothing for that owner writes nothing,
+     * so it never drops another owner's memory; any other change replaces it.
+     */
     private fun mutate(change: (State, Long) -> State) {
         val changed = synchronized(lock) {
             val at = now()
-            val next = pruned(change(state, at), at)
-            if (next == state) return@synchronized false
+            val current = visible()
+            val next = pruned(change(current, at), at)
+            if (next == current) return@synchronized false
             state = next
             changes += 1
             captured = null
@@ -169,7 +210,37 @@ class UsenetReleaseMemory(
 
         /** The process memory, installed once by the application. Null in plain unit tests. */
         fun installed(): UsenetReleaseMemory? = installed
-        fun install(memory: UsenetReleaseMemory) { installed = memory }
+        /** Installs the process memory; null removes it (unit tests). */
+        fun install(memory: UsenetReleaseMemory?) { installed = memory }
+
+        private const val SIGNED_OUT_OWNER = "signed-out"
+        private val ownerLock = Any()
+        @Volatile private var activeAccountScope: String? = null
+
+        /**
+         * The account boundary. VortXSyncManager is the sole source of account ownership and calls this wherever it
+         * binds the other account stores; null (or blank) means no account is signed in. A change re-ranks open
+         * source lists with the new owner's memory.
+         */
+        fun activateAccount(accountId: String?) {
+            val next = accountId?.takeIf { it.isNotBlank() }
+            synchronized(ownerLock) {
+                if (next == activeAccountScope) return
+                activeAccountScope = next
+            }
+            installed?.ownerChanged()
+        }
+
+        private fun activeOwner(): String = ownerOf(activeAccountScope)
+
+        /** The owner name for an account id, or for the signed-out device. The two can never collide. */
+        internal fun ownerOf(accountId: String?): String = accountId?.let { "account:$it" } ?: SIGNED_OUT_OWNER
+
+        /** The saved form of an owner: a digest, so the account id is never written in the clear. */
+        private fun ownerKey(owner: String): String = "o" + digest(owner)
+
+        private fun digest(value: String): String =
+            MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).take(16).joinToString("") { "%02x".format(it) }
 
         /** One enabled provider as the memory compares it: host (trimmed, case-insensitive), port, user, TLS. */
         fun providerIdentity(host: String, port: Int, username: String, useSSL: Boolean): String =
@@ -190,8 +261,7 @@ class UsenetReleaseMemory(
         /** The saved form of an NZB link: a digest, never the link. Recent digests are cached, never saved. */
         internal fun linkKey(url: String): String {
             synchronized(digests) { digests[url] }?.let { return it }
-            val digest = MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
-            val key = digest.take(16).joinToString("") { "%02x".format(it) }
+            val key = digest(url)
             synchronized(digests) { digests[url] = key }
             return key
         }
@@ -224,7 +294,7 @@ class UsenetReleaseMemory(
                     keys += nextLinks[link]?.post ?: "l$link"
                 }
             }
-            return State(nextLinks, nextReleases) to keys
+            return state.copy(links = nextLinks, releases = nextReleases) to keys
         }
 
         private fun verdict(links: Map<String, String>, releases: Map<String, Record>, keys: List<String>, at: Long): Verdict? {
@@ -252,7 +322,7 @@ class UsenetReleaseMemory(
             if (links.size > CAPACITY) {
                 links = links.entries.sortedByDescending { it.value.at }.take(CAPACITY).associate { it.key to it.value }
             }
-            return State(links, releases)
+            return state.copy(links = links, releases = releases)
         }
 
         private fun encode(state: State): String? {
@@ -263,7 +333,7 @@ class UsenetReleaseMemory(
             state.releases.forEach { (key, record) ->
                 releases.put(key, JSONObject().put("verdict", record.verdict.wire).put("at", record.at))
             }
-            return JSONObject().put("links", links).put("releases", releases).toString()
+            return JSONObject().put("owner", state.owner).put("links", links).put("releases", releases).toString()
         }
 
         private fun decode(raw: String): State {
@@ -284,7 +354,8 @@ class UsenetReleaseMemory(
                     if (record.has("at")) releases[key] = Record(verdict, record.optLong("at"))
                 }
             }
-            return State(links, releases)
+            val owner = value.optString("owner").takeIf { it.startsWith("o") }
+            return State(links, releases, owner)
         }
     }
 }

@@ -24,7 +24,7 @@ class UsenetVerdictMemoryTest {
         override fun write(value: String?) { this.value = value }
     }
 
-    private fun memory(saved: Saved = Saved(), now: () -> Long = { start }) = UsenetReleaseMemory(saved, now)
+    private fun memory(saved: Saved = Saved(), now: () -> Long = { start }) = UsenetReleaseMemory(saved, now = now)
 
     @Test
     fun missingEverywhereIsItsOwnFixedFailure() {
