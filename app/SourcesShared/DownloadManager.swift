@@ -494,18 +494,19 @@ final class DownloadManager: NSObject, ObservableObject {
         // The owner this boundary names replaces whatever the saved session named at launch, and from here
         // on decides which transfer may start or resume.
         launchBoundarySettled = true
-        let firstOwner = DownloadAccountBoundary.isFirstOwner(
-            owner, previous: boundaryOwner, launchOwner: VortXSyncManager.shared.launchDownloadOwner)
+        let plan = boundaryPlan(for: owner)
         // A new owner may run what the last one could not: an account's transfer that waited because the
         // launch could not read the saved session. That alone asks for the free slots to be filled.
         let ownerChanged = boundaryOwner != owner
         boundaryOwner = owner
-        let items = store.records.map { boundaryItem($0) }
-        let plan = DownloadAccountBoundary.plan(for: owner, items: items, firstOwner: firstOwner)
         guard !plan.isEmpty else {
             if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }
             return
         }
+        // The process can stop after any write below. What a build that recorded no owners left and this
+        // boundary ends is recorded as owned by nobody known, with no address, before anything else, so a
+        // later launch ends it too instead of giving it to the account it reads.
+        disown(plan.disown)
         // Each removal, pause and restart below asks for a free slot to be filled. None is filled while the
         // boundary applies: a transfer the system kept running from before a relaunch is not counted until
         // the reconnection pass adopts it, so filling here could start more than the cap allows.
@@ -545,6 +546,33 @@ final class DownloadManager: NSObject, ObservableObject {
         let admissionAsked = boundaryDeferredAdmission || ownerChanged
         boundaryDeferredAdmission = false
         admitAfterBoundary(leavesSystemTask: leavesSystemTask, admissionAsked: admissionAsked)
+    }
+
+    /// The step ahead of the durable save of an account adopting the device. The boundary for that account
+    /// applies only after the save, and the process can stop in between, when the next launch reads the
+    /// adopting account. So what that boundary will end of what a build that recorded no owners left is
+    /// recorded as owned by nobody known first, with no address, and that launch ends it too. Everything else
+    /// waits for the boundary.
+    func prepareAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {
+        disown(boundaryPlan(for: owner).disown)
+    }
+
+    /// What a boundary naming `owner` does to the downloads now. Only the first owner this process learns,
+    /// the one the launch read from the saved session, settles what a build that recorded no owners left.
+    private func boundaryPlan(for owner: DownloadAccountBoundary.Owner) -> DownloadAccountBoundary.Plan {
+        let firstOwner = DownloadAccountBoundary.isFirstOwner(
+            owner, previous: boundaryOwner, launchOwner: VortXSyncManager.shared.launchDownloadOwner)
+        return DownloadAccountBoundary.plan(for: owner, items: store.records.map { boundaryItem($0) }, firstOwner: firstOwner)
+    }
+
+    /// Records unfinished transfers a build that recorded no owners left as owned by nobody known, in one
+    /// write, and forgets their address and headers: no boundary or launch after this gives one to an account.
+    private func disown(_ ids: [UUID]) {
+        store.update(ids: ids) {
+            $0.ownerUnknown = true
+            $0.headers = nil
+            if $0.remoteURL != Self.nativeSourceMarker { $0.remoteURL = "" }
+        }
     }
 
     /// The one admission after a boundary. It waits for the transfers the system kept running to be adopted

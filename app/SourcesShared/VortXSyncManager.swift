@@ -3672,6 +3672,10 @@ final class VortXSyncManager: ObservableObject {
                 // later guard, crash or quit may leave it next to the previous owner's memory. The account
                 // the memory already belongs to keeps it.
                 DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: candidateAccount.id)
+                // The same holds for the downloads from before the update that the boundary for this account
+                // will end: they are recorded as owned by nobody known first, so the next launch, which reads
+                // this account once it is saved, ends them too if the process stops before that boundary.
+                DownloadManager.shared.prepareAccountBoundary(.account(candidateAccount.id))
                 let saved = self.persist(token: token, account: candidateAccount, dataKey: dataKey)
                 if saved == .success { DevicePlaybackMemory.claim(accountID: candidateAccount.id) }
                 return saved
@@ -3679,8 +3683,10 @@ final class VortXSyncManager: ObservableObject {
         ) else { return false }
         // The new session is saved and the device's credentials belong to this account, so the downloads
         // do too, before any guard below can return: an unfinished transfer another account queued ends
-        // here, and this account keeps its own and starts again what its sign-out held. Only a crash before
-        // this line is left to the launch reconcile, which reads the same saved owner on each record.
+        // here, and this account keeps its own and starts again what its sign-out held. A crash before this
+        // line is left to the launch reconcile, which reads this saved owner: it ends another account's
+        // transfers, and those from before the update, which the step before the save recorded as owned by
+        // nobody known.
         DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))
         guard operation.generation == authOperationGeneration,
               isCurrent(adoptedCapture) else { return false }

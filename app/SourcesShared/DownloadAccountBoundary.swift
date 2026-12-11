@@ -21,7 +21,10 @@ import Foundation
 /// account boundary ends it. A launch that could not read the saved session settles nothing and proves nothing
 /// about who queued it, so an account signing in after it takes none, the same account included: like one
 /// owned by nobody known, it ends at that boundary, and a finished one only forgets its address. Any later
-/// boundary that finds a record with neither mark ends it while it is unfinished.
+/// boundary that finds a record with neither mark ends it while it is unfinished. Before it ends any, it records
+/// each as owned by nobody known with no address, in one write, and so does the step before an adopting
+/// account's session is saved: a process that stops part way, or between that save and the boundary, leaves
+/// the next launch nothing it could give the account it reads.
 enum DownloadAccountBoundary {
     /// Who owns the device at the boundary.
     enum Owner: Equatable {
@@ -81,10 +84,14 @@ enum DownloadAccountBoundary {
         /// For a first owner that is a launch with no saved session, unfinished transfers a build that
         /// recorded no owners left: they are kept as owned by nobody known.
         var keepUnknown: [UUID] = []
+        /// Of `retire`, the unfinished transfers a build that recorded no owners left. Before anything else they
+        /// are recorded as owned by nobody known and forget their address and headers, so a boundary that stops
+        /// part way leaves nothing a later launch could give an account: it ends them instead.
+        var disown: [UUID] = []
 
         var isEmpty: Bool {
             retire.isEmpty && hold.isEmpty && resumeHeld.isEmpty && forgetAddress.isEmpty
-                && claim.isEmpty && keepUnknown.isEmpty
+                && claim.isEmpty && keepUnknown.isEmpty && disown.isEmpty
         }
     }
 
@@ -112,7 +119,9 @@ enum DownloadAccountBoundary {
                 switch owner {
                 case .account where firstOwner: plan.claim.append(item.id)
                 case .noAccount where firstOwner: plan.keepUnknown.append(item.id)
-                case .signedOut, .noAccount, .account: plan.retire.append(item.id)
+                case .signedOut, .noAccount, .account:
+                    plan.disown.append(item.id)
+                    plan.retire.append(item.id)
                 }
                 continue
             }

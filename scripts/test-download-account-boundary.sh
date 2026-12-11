@@ -129,11 +129,9 @@ check(count(manager, 'store.upsert(') === 1,
 const apply = slice(manager, '    func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {', '\n    }\n');
 check(ordered(apply, [
   'launchBoundarySettled = true',
-  'let firstOwner = DownloadAccountBoundary.isFirstOwner(',
-  'owner, previous: boundaryOwner, launchOwner: VortXSyncManager.shared.launchDownloadOwner)',
+  'let plan = boundaryPlan(for: owner)',
   'boundaryOwner = owner',
-  'let items = store.records.map { boundaryItem($0) }',
-  'DownloadAccountBoundary.plan(for: owner, items: items, firstOwner: firstOwner)',
+  'disown(plan.disown)',
   'store.update(ids: (plan.retire + plan.hold).filter { store.record(id: $0)?.state == .queued }) {',
   '$0.state = .paused',
   'store.update(ids: plan.hold) { $0.heldForOwner = true }',
@@ -148,6 +146,27 @@ check(ordered(apply, [
   'for id in plan.resumeHeld where store.record(id: id)?.state == .paused { resume(id: id) }',
 ]) && count(apply, 'store.update(id:') === 1,
   'the download manager names the new owner first, takes every ending or held transfer out of the queue, then holds, retires, forgets, claims and restarts exactly what the policy planned, writing the index once for each kind of change');
+// The process can stop after any write. What a boundary ends of the records nobody named is recorded as owned
+// by nobody known, with no address, in its first write, and the step before an adopting account's save does
+// the same, so a later launch ends those records instead of giving them to the account it reads.
+const boundaryPlan = slice(manager, '    private func boundaryPlan(for owner: DownloadAccountBoundary.Owner) -> DownloadAccountBoundary.Plan {', '\n    }\n');
+check(ordered(boundaryPlan, [
+  'let firstOwner = DownloadAccountBoundary.isFirstOwner(',
+  'owner, previous: boundaryOwner, launchOwner: VortXSyncManager.shared.launchDownloadOwner)',
+  'return DownloadAccountBoundary.plan(for: owner, items: store.records.map { boundaryItem($0) }, firstOwner: firstOwner)',
+]), 'a boundary plans for every record, the first owner decided from the launch owner and the last boundary');
+const disown = slice(manager, '    private func disown(_ ids: [UUID]) {', '\n    }\n');
+check(ordered(disown, ['store.update(ids: ids) {', '$0.ownerUnknown = true', '$0.headers = nil', 'if $0.remoteURL != Self.nativeSourceMarker { $0.remoteURL = "" }'])
+  && count(disown, 'store.') === 1,
+  'disowning records a transfer as owned by nobody known and forgets its address and headers in one write');
+const firstWrite = apply.indexOf('disown(plan.disown)');
+check(firstWrite >= 0 && ['store.update(', 'pause(id: id)', 'cancel(id: id)', 'forgetAddress(', 'resume(id: id)']
+    .every(later => apply.indexOf(later) > firstWrite),
+  'a boundary disowns what it ends of the records nobody named before any other write, pause, removal or restart');
+const prepare = slice(manager, '    func prepareAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {', '\n    }\n');
+check(prepare.includes('disown(boundaryPlan(for: owner).disown)')
+  && prepare.split('\n').filter(line => line.trim() && !line.trim().startsWith('//')).length === 2,
+  "the step before an adopting account's save only disowns what its boundary will end, and names no owner");
 const batched = slice(read('app/SourcesShared/DownloadStore.swift'), '    func update(ids: [UUID], _ mutate: (inout DownloadRecord) -> Void) {', '\n    }\n');
 check(ordered(batched, ['var next = records', 'for id in ids {', 'mutate(&copy)', 'guard changed else { return }', 'records = next', 'persist()'])
   && count(batched, 'persist()') === 1,
@@ -314,6 +333,15 @@ const savedToBoundary = slice(adopt, acquired, 'DownloadManager.shared.applyAcco
 check(savedToBoundary !== '' && !savedToBoundary.includes('return') && !savedToBoundary.includes('guard')
   && count(adopt, 'applyAccountBoundary(') === 1,
   'the adoption names its account as the owner of the downloads in the step after its session is saved, before any guard can return');
+check(ordered(adopt, [
+  'certifying: {',
+  'DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: candidateAccount.id)',
+  'DownloadManager.shared.prepareAccountBoundary(.account(candidateAccount.id))',
+  'let saved = self.persist(token: token, account: candidateAccount, dataKey: dataKey)',
+  '        ) else { return false }',
+  'DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))',
+]) && count(sync, 'prepareAccountBoundary(') === 1,
+  'ahead of its save, the adoption disowns what the boundary for its account will end of the downloads from before the update');
 const restore = slice(sync, '    private func restore() {', '\n    }\n');
 check(ordered(slice(restore, 'case .failure:', 'case .missing:'), ['return'])
   && !slice(restore, 'case .failure:', 'case .missing:').includes('Download'),

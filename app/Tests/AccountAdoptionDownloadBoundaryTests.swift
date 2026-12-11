@@ -10,7 +10,10 @@
 //      early (a newer sign-in operation, or an owner that cannot be established) never leaves the previous
 //      account's transfers starting or running in this process;
 //   2. an adoption that completes names the adopting account once, before it publishes the signed-in state;
-//   3. an adoption whose session was not saved leaves the previous account's downloads as they are.
+//   3. an adoption whose session was not saved leaves the previous account's downloads as they are;
+//   4. ahead of the save, as with the playback memory, the downloads from before the update that the boundary
+//      for the adopting account will end are recorded as owned by nobody known, so a process that stops after
+//      the save and before that boundary leaves the next launch, which reads the adopting account, none of them.
 
 import Foundation
 
@@ -65,6 +68,12 @@ enum AccountRestoreState: Equatable { case idle, restoring }
 @MainActor final class DownloadManager {
     static let shared = DownloadManager()
     var boundaryOwner: DownloadAccountBoundary.Owner?
+    /// The owner whose boundary the step before the save prepared.
+    var preparedOwner: DownloadAccountBoundary.Owner?
+    func prepareAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {
+        preparedOwner = owner
+        Ledger.events.append("download prepare")
+    }
     func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {
         boundaryOwner = owner
         Ledger.events.append("download boundary")
@@ -186,6 +195,7 @@ enum AccountAdoptionDownloadBoundaryTests {
         func adoptB(_ configure: @MainActor (AdoptionFixture) -> Void) async -> (adopted: Bool, fixture: AdoptionFixture) {
             Ledger.events = []
             DownloadManager.shared.boundaryOwner = .account(accountA.id)
+            DownloadManager.shared.preparedOwner = nil
             let fixture = AdoptionFixture(signedIn: accountA)
             configure(fixture)
             let adopted = await fixture.adopt(token: "token-b", account: incoming, dataKey: Data([2]))
@@ -216,6 +226,8 @@ enum AccountAdoptionDownloadBoundaryTests {
                    "\(name): A's transfer may no longer start, resume or run in this process")
             expect(order("owner bound", before: "download boundary") && !Ledger.events.contains("signed in published"),
                    "\(name): the download owner follows the save and nothing is published")
+            expect(DownloadManager.shared.preparedOwner == .account(accountB) && order("download prepare", before: "session saved"),
+                   "\(name): the downloads were prepared for B ahead of the save")
         }
 
         // 2. The adoption completes.
@@ -227,6 +239,9 @@ enum AccountAdoptionDownloadBoundaryTests {
                 && order("session saved", before: "download boundary")
                 && order("download boundary", before: "signed in published"),
                "it names B once, after the save and before it publishes the signed-in state")
+        expect(Ledger.events.filter { $0 == "download prepare" }.count == 1 && DownloadManager.shared.preparedOwner == .account(accountB)
+                && order("memory purge", before: "download prepare") && order("download prepare", before: "session saved"),
+               "it prepares the downloads for B once, with the playback memory, ahead of the save")
 
         // 3. The session was not saved: nothing changed owner.
         let saveFails: @MainActor (AdoptionFixture) -> Void = { fixture in fixture.saveResult = .failure }
@@ -237,6 +252,10 @@ enum AccountAdoptionDownloadBoundaryTests {
         expect(DownloadManager.shared.boundaryOwner == .account(accountA.id) && mayRunTransferOfA()
                 && !Ledger.events.contains("download boundary"),
                "and leaves A's downloads as they are")
+        // The step before the save cannot know the save will fail. Like the playback memory, the downloads
+        // from before the update it recorded as owned by nobody known stay so: privacy over keeping them.
+        expect(DownloadManager.shared.preparedOwner == .account(accountB) && Ledger.events.contains("download prepare"),
+               "the downloads were prepared for B before the save was tried")
 
         print("")
         print(failed == 0 ? "ALL PASS (\(passed) checks)" : "FAILURES: \(failed) of \(passed + failed) checks")

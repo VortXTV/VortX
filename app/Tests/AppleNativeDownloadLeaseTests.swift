@@ -106,7 +106,8 @@ enum AppleNativeDownloadLeaseTests {
             for marker in ["private func releaseNativeSource(", "private func nativeSourceDidClose(", "private func failNativeSource(",
                            "nonisolated static func nativeDownloadFailureDetail(", "private func startMacExternalTask(",
                            "private func parkMacDownload(", "private func finishMacExternalTask(",
-                           "func settleLaunchBoundary(", "func applyAccountBoundary(", "private func forgetAddress(",
+                           "func settleLaunchBoundary(", "func applyAccountBoundary(", "func prepareAccountBoundary(",
+                           "private func boundaryPlan(", "private func disown(", "private func forgetAddress(",
                            "private func boundaryItem(", "private func mayTransfer(", "private func awaitsReconnection(", "private func admitAfterBoundary(",
                            "private var credentialOwnerAccountID:", "private func credentialOwnerDidChange(",
                            "private func discardUnrecordedFile(",
@@ -307,21 +308,24 @@ let NSURLSessionDownloadTaskResumeData = "synthetic-resume-data"
     func refreshSeasonBoundaries(libraryID: String, type: String, owner: PlaybackMutationTarget, afterEnqueuing: DownloadRecord) {}
     /// How often the whole index was written, as the production store writes it on each change.
     var indexWrites = 0
-    func upsert(_ record: DownloadRecord) { records.removeAll { $0.id == record.id }; records.append(record); indexWrites += 1 }
+    /// The index as each write left it, in order: what the next launch reads when the process stops right after.
+    var written: [[DownloadRecord]] = []
+    private func wrote() { indexWrites += 1; written.append(records) }
+    func upsert(_ record: DownloadRecord) { records.removeAll { $0.id == record.id }; records.append(record); wrote() }
     func update(id: UUID, persistIndex: Bool = true, _ mutation: (inout DownloadRecord) -> Void) {
         guard let index = records.firstIndex(where: { $0.id == id }) else { return }
-        mutation(&records[index]); if persistIndex { indexWrites += 1 }
+        mutation(&records[index]); if persistIndex { wrote() }
     }
     #if !BASELINE
     func update(ids: [UUID], _ mutation: (inout DownloadRecord) -> Void) {
         var changed = false
         for id in ids { if let index = records.firstIndex(where: { $0.id == id }) { mutation(&records[index]); changed = true } }
-        if changed { indexWrites += 1 }
+        if changed { wrote() }
     }
     #endif
     func remove(id: UUID) {
         if let record = record(id: id) { try? FileManager.default.removeItem(at: fileURL(for: record)) }
-        records.removeAll { $0.id == id }; indexWrites += 1
+        records.removeAll { $0.id == id }; wrote()
     }
 }
 @MainActor final class MacDownloadLocations {
@@ -1015,6 +1019,76 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
                 && !FileManager.default.fileExists(atPath: replaced.store.fileURL(for: replacedSaved.partial).path))
         check("and the finished one stays and forgets only its address",
               replaced.store.record(id: replacedSaved.done.id)?.state == .completed && replaced.store.record(id: replacedSaved.done.id)?.remoteURL == "")
+        VortXSyncManager.shared.launchDownloadOwner = nil
+        // A boundary writes the index many times, and the process can stop after any write: a quit, a kill on
+        // backgrounding, or the system reclaiming memory. After a launch that could not read the saved session,
+        // the account that signs in is saved before its boundary applies, so the next launch reads that account.
+        // Whatever index the boundary left behind, that launch gives it none of the downloads from before the update.
+        func nothingFromBeforeTheUpdate(for account: UUID, in index: [DownloadRecord], unfinished: [DownloadRecord]) async -> (claimed: Int, requested: [String], holdingAddress: Int) {
+            VortXSyncManager.shared.launchDownloadOwner = .account(accountID(account))
+            let next = reset(); next.maxConcurrentDownloads = 6; next.store.records = index
+            next.settleLaunchBoundary()
+            for record in unfinished where next.store.record(id: record.id) != nil { next.resume(id: record.id) }
+            await flush()
+            VortXSyncManager.shared.launchDownloadOwner = nil
+            let kept = unfinished.compactMap { next.store.record(id: $0.id) }
+            return (kept.filter { $0.ownerAccountID == accountID(account) }.count, requested(next),
+                    kept.filter { !$0.remoteURL.isEmpty || $0.headers != nil }.count)
+        }
+        let stopSaved = try await legacyIndex(signedIn: accountA)
+        let stopUnfinished = [stopSaved.queued, stopSaved.partial, stopSaved.running, stopSaved.failed]
+        VortXSyncManager.shared.launchDownloadOwner = nil
+        VortXSyncManager.shared.sign(in: nil)
+        let stopping = reset(); stopping.maxConcurrentDownloads = 0; stopping.store.records = stopSaved.records
+        stopping.settleLaunchBoundary()
+        VortXSyncManager.shared.sign(in: accountB)
+        let writtenBefore = stopping.store.written.count
+        stopping.applyAccountBoundary(.account(accountID(accountB)))
+        let leftBehind = Array(stopping.store.written.dropFirst(writtenBefore))
+        var stoppedClaims = 0, stoppedRequests: [String] = [], stoppedAddresses = 0
+        for index in leftBehind {
+            let next = await nothingFromBeforeTheUpdate(for: accountB, in: index, unfinished: stopUnfinished)
+            stoppedClaims += next.claimed; stoppedRequests += next.requested; stoppedAddresses += next.holdingAddress
+        }
+        print("INFO  after a boundary stopped part way: claimed \(stoppedClaims), requested \(stoppedRequests), still holding an address \(stoppedAddresses)")
+        check("a boundary that stops after any of its \(leftBehind.count) writes leaves the account the next launch reads none of the unfinished downloads from before the update",
+              leftBehind.count > 1 && stoppedClaims == 0)
+        check("and none of their addresses: the next launch requests nothing from before the update",
+              stoppedRequests.isEmpty && stoppedAddresses == 0)
+        // The adoption saves the account's session before its boundary applies. The step ahead of that save records
+        // what the boundary will end as owned by nobody known, so a stop between the save and the boundary leaves
+        // the next launch, which reads the adopting account, none of the downloads from before the update either.
+        let earlySaved = try await legacyIndex(signedIn: accountA)
+        let earlyUnfinished = [earlySaved.queued, earlySaved.partial, earlySaved.running, earlySaved.failed]
+        VortXSyncManager.shared.launchDownloadOwner = nil
+        VortXSyncManager.shared.sign(in: nil)
+        let early = reset(); early.maxConcurrentDownloads = 0; early.store.records = earlySaved.records
+        early.settleLaunchBoundary()
+        early.prepareAccountBoundary(.account(accountID(accountB)))
+        VortXSyncManager.shared.sign(in: accountB)
+        let savedThenStopped = early.store.records
+        check("the step before an adopting account's save records each unfinished download from before the update as owned by nobody known, with no address",
+              try earlyUnfinished.allSatisfy { record in
+                  guard let after = savedThenStopped.first(where: { $0.id == record.id }) else { return false }
+                  return try encoded(after)["ownerUnknown"] as? Bool == true && after.ownerAccountID == nil
+                      && after.remoteURL.isEmpty && after.headers == nil
+              })
+        check("and leaves the finished one, and every partial byte, to the boundary",
+              savedThenStopped.first(where: { $0.id == earlySaved.done.id })?.state == .completed
+                && FileManager.default.fileExists(atPath: early.store.fileURL(for: earlySaved.partial).path))
+        let afterEarlyStop = await nothingFromBeforeTheUpdate(for: accountB, in: savedThenStopped, unfinished: earlyUnfinished)
+        check("an adoption that stops after its save and before its boundary leaves the next launch none of the unfinished downloads from before the update, and requests none",
+              afterEarlyStop.claimed == 0 && afterEarlyStop.requested.isEmpty && afterEarlyStop.holdingAddress == 0)
+        // The account the launch read keeps them: for it the step before the save changes nothing.
+        let sameSaved = try await legacyIndex(signedIn: accountA)
+        VortXSyncManager.shared.launchDownloadOwner = .account(accountID(accountA))
+        let same = reset(); same.maxConcurrentDownloads = 0; same.store.records = sameSaved.records
+        same.prepareAccountBoundary(.account(accountID(accountA)))
+        check("the step before the save changes nothing for the account the launch read, which keeps them",
+              same.store.written.isEmpty && sameSaved.records.allSatisfy { record in
+                  let after = same.store.record(id: record.id)
+                  return after?.ownerUnknown == nil && after?.remoteURL == record.remoteURL
+              })
         VortXSyncManager.shared.launchDownloadOwner = nil
         // A launch that ends another account's transfer frees a slot. Nothing starts in it before the transfers
         // the system kept running from before the relaunch are adopted and counted against the cap.
