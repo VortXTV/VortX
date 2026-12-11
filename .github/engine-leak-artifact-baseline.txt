@@ -1,13 +1,21 @@
-# Native-binary blobs that the push and scheduled sweeps in .github/workflows/engine-leak-guard.yml
-# treat as already public. Each entry is "<blob-oid> <path> # <reason>", the blob and path of one
-# ARTIFACT line from `scripts/scan-proprietary-engine.sh artifacts`; both sweeps report only hits
-# whose blob and path are not listed here. The pre-push hook ignores this file and refuses every
-# native binary in the commits it pushes.
+# Native-binary and archive blobs that the push and scheduled sweeps in
+# .github/workflows/engine-leak-guard.yml treat as already public. Each entry is
+# "<blob-oid> <path> # <reason>", the blob and path of one ARTIFACT line from
+# `scripts/scan-proprietary-engine.sh artifacts`. Both sweeps filter through
+# `scripts/scan-proprietary-engine.sh artifact-baseline` and report every hit whose exact blob at
+# that exact path is not listed here, so a changed blob at a listed path is reported again. The
+# pre-push hook ignores this file and refuses every native binary or archive in the commits it
+# pushes.
 #
-# Every entry below comes from one commit, IR-03 ce1fc10968e230ca17487867403b003d45cf850f
-# (2026-07-27), which committed Rust build output under core/target/ and reached main. It is
-# public and is not rewritten. Built on 2026-12-11 by probing the commits reachable from the
-# public branches and tags of VortXTV/VortX; no other commit had a hit.
+# The entries come from two commits, both public and neither rewritten:
+#   - 7186d524246232cd75d33cb092e583637d439fbf (2026-07-12) added the Gradle wrapper jar that the
+#     archive name rule flags. A wrapper upgrade changes that blob; the new blob is reported until
+#     it is reviewed and listed here.
+#   - IR-03 ce1fc10968e230ca17487867403b003d45cf850f (2026-07-27) committed Rust build output under
+#     core/target/ and reached main: every core/target/ entry.
+# Rebuilt on 2026-12-11, after the probe gained the archive, header-byte and zip member rules, by
+# probing the 5596 commits reachable from the 679 public branches and tags of VortXTV/VortX; no
+# other commit had a hit.
 #
 # This list should only shrink. A new entry needs the same review as the change that made it
 # necessary.
@@ -18,7 +26,10 @@
 #     | scripts/scan-proprietary-engine.sh artifacts - \
 #     | awk '{ p = $0; sub(/^ARTIFACT [^ ]+ /, "", p); sub(/ [^ ]+ [^ ]+$/, "", p);
 #              print $(NF-1), p }' | sort -u
+# Only those not listed here yet: replace the awk step with
+#     | scripts/scan-proprietary-engine.sh artifact-baseline .github/engine-leak-artifact-baseline.txt
 
+1b33c55baabb587c669f562ae36f953de2481846 android/gradle/wrapper/gradle-wrapper.jar # Gradle wrapper since 7186d524246b, rule name
 3c8b4ae393b14b4a400addd01ce503d8fe2f218c core/target/aarch64-linux-android/release/deps/libadler2-a410bd7c2fa5b6aa.rlib # IR-03 ce1fc10968e2 build output, rule magic
 8fcb87451b28fd1578cf907d42b92b1b531807aa core/target/aarch64-linux-android/release/deps/libaho_corasick-11927e2e48398cdc.rlib # IR-03 ce1fc10968e2 build output, rule magic
 759488e520e8eb4e79ca419c5628eaf25a3f8ef7 core/target/aarch64-linux-android/release/deps/libandroid_log_sys-98cf8f677ff159f8.rlib # IR-03 ce1fc10968e2 build output, rule magic
