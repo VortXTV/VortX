@@ -696,8 +696,10 @@ require_grep "validation checks for unresolved engine symbols" \
 # Compare the minimal hand-written stub declarations to the actual tracked public Swift calls, and
 # both to the tracked export list engine-bundle/exports.txt, read through its own parser: [ios-tvos]
 # is every call site, [macos] every call site outside VortxNativeServer.swift. Changing the engine
-# surface therefore means editing that list. This detects source/stub/list drift; it is not private
-# ABI or runtime proof.
+# surface therefore means editing that list. The call regex only sees `vortx_name(`, so every
+# vortx_ identifier spelled anywhere in the header and the Swift files (a backtick Swift name, a
+# parenthesized C declarator, a function reference, a comment) must also be a listed name. This
+# detects source/stub/list drift; it is not private ABI or runtime proof.
 node --input-type=module - "$REPO_ROOT" <<'NODE'
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
@@ -708,13 +710,18 @@ const stub = readFileSync(join(root, 'scripts/build-stub-engine-xcframeworks.sh'
 const header = stub.split('cat > "$ENGINE_STUB_SRC/vortx/vortx_ffi.h" <<\'EOF\'\n')[1]?.split('\nEOF')[0];
 assert.ok(header, 'actual CI header heredoc missing');
 const calls = text => new Set([...text.matchAll(/\bvortx_[A-Za-z0-9_]+\s*\(/g)].map(m => m[0].replace(/\s*\($/, '')));
+// The whole identifier, so a listed prefix cannot hide an unlisted name (Unicode letters and `$`
+// continue a C or Swift identifier).
+const identifiers = text => new Set([...text.matchAll(/(?<![\p{ID_Continue}$])vortx_[\p{ID_Continue}$]+/gu)]
+  .map(m => m[0]));
 const serverSwift = 'VortxNativeServer.swift';
 const publicSwiftFiles = ['VortxNativeRuntime.swift', 'VortxResourceBridge.swift',
   'OwnerHistorySessionRuntime.swift', serverSwift];
-const swiftCalls = names => calls(names.map(name =>
-  readFileSync(join(root, 'app/SourcesShared', name), 'utf8')).join('\n'));
-const publicCalls = swiftCalls(publicSwiftFiles);
-const macosCalls = swiftCalls(publicSwiftFiles.filter(name => name !== serverSwift));
+const macosSwiftFiles = publicSwiftFiles.filter(name => name !== serverSwift);
+const swiftText = names => names.map(name =>
+  readFileSync(join(root, 'app/SourcesShared', name), 'utf8')).join('\n');
+const publicCalls = calls(swiftText(publicSwiftFiles));
+const macosCalls = calls(swiftText(macosSwiftFiles));
 const exportsSection = section => execFileSync('python3', ['-I', join(root, 'scripts/engine_bundle.py'),
   'exports', join(root, 'engine-bundle/exports.txt'), '--section', section], {encoding: 'utf8'})
   .split('\n').filter(line => line !== '');
@@ -729,6 +736,12 @@ assert.deepEqual(sorted(macosCalls), sorted(lists.macos),
 assert.deepEqual(sorted(calls(header)), sorted(lists['ios-tvos']),
   'CI declarations must cover exactly the engine-bundle/exports.txt [ios-tvos] list');
 assert.equal(calls(header).size, lists['ios-tvos'].length, 'review changed native stub surface explicitly');
+assert.deepEqual(sorted(identifiers(header)), sorted(lists['ios-tvos']),
+  'every vortx_ identifier in the CI declarations must be in the engine-bundle/exports.txt [ios-tvos] list');
+assert.deepEqual(sorted(identifiers(swiftText(publicSwiftFiles))), sorted(lists['ios-tvos']),
+  'every vortx_ identifier in the public Swift engine callers must be in the engine-bundle/exports.txt [ios-tvos] list');
+assert.deepEqual(sorted(identifiers(swiftText(macosSwiftFiles))), sorted(lists.macos),
+  `every vortx_ identifier in the public Swift engine callers outside ${serverSwift} must be in the engine-bundle/exports.txt [macos] list`);
 assert(!/CORE_STUB_SRC|generate_stub_framework "StremioXCore"/.test(stub),
   'removed legacy stub generation returned');
 assert(stub.includes('int main(void) { return 78; }'), 'CI-only Mac executable must always fail closed');
