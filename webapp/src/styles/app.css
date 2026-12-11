@@ -2412,6 +2412,80 @@ video::cue {
 .pl-menu-item.is-active { color: var(--accent-bright, #f59e0b); font-weight: 600; }
 .pl-menu-item.is-active::after { content: "✓"; }
 .pl-menu-empty { padding: 0.5rem 0.7rem; opacity: 0.6; font-size: 0.85rem; }
+.pl-menu-item:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: -2px; }
+
+/* Subtitle Timing group, frame rate list and line picker (inside the Subtitles menu) */
+.pl-menu-status { padding: 0.15rem 0.7rem 0.45rem; font-size: 0.82rem; line-height: 1.35; opacity: 0.85; max-width: 18rem; }
+.pl-menu-item.pl-menu-two { flex-direction: column; align-items: flex-start; gap: 0.1rem; }
+.pl-menu-detail { font-size: 0.74rem; font-weight: 400; opacity: 0.6; }
+.pl-menu-item.pl-line { justify-content: flex-start; align-items: baseline; gap: 0.65rem; max-width: 22rem; }
+.pl-line-time { flex: none; min-width: 3.2rem; font-size: 0.76rem; font-variant-numeric: tabular-nums; opacity: 0.55; }
+.pl-line-text { white-space: pre-line; overflow-wrap: anywhere; }
+
+/* "Time it by ear": its own bar at the top of the picture, no scrim, clear of the subtitle area, and kept
+   visible while the rest of the chrome auto-hides. */
+.pl-earbar {
+  position: absolute;
+  top: 4.4rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem 0.85rem;
+  max-width: calc(100% - 2rem);
+  padding: 0.45rem 0.5rem 0.45rem 1rem;
+  border-radius: 999px;
+  background: rgba(20, 18, 16, 0.88);
+  border: 1px solid rgba(255,255,255,0.14);
+  box-shadow: 0 10px 32px rgba(0,0,0,0.45);
+  backdrop-filter: blur(10px);
+  cursor: default;
+}
+.pl-earbar[hidden] { display: none; }
+.pl-earbar-prompt { margin: 0; font-size: 0.85rem; opacity: 0.85; }
+.pl-earbar-actions { display: flex; gap: 0.4rem; }
+.pl-earbar-btn {
+  padding: 0.45rem 1rem;
+  border-radius: 999px;
+  border: 1px solid rgba(255,255,255,0.24);
+  background: rgba(255,255,255,0.08);
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--duration-fast, 150ms) ease, transform var(--duration-fast, 150ms) ease;
+}
+.pl-earbar-btn:hover { background: rgba(255,255,255,0.16); }
+.pl-earbar-btn:active { transform: scale(0.96); }
+.pl-earbar-btn:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
+.pl-earbar-btn[aria-pressed="true"] { background: var(--accent, #f59e0b); border-color: transparent; color: var(--on-accent, #0f0d0a); }
+
+/* Subtitle timing notice (design 5.10): one quiet slot at the top of the picture, clear of the subtitle area,
+   so the viewer sees the line it talks about. A newer notice replaces the text in place. It drops below the
+   ear bar while that is open, and stays visible while the rest of the chrome auto-hides. */
+.pl-timing-notice {
+  position: absolute;
+  top: 4.4rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  max-width: min(26rem, calc(100% - 2rem));
+  padding: 0.5rem 1rem;
+  border-radius: 999px;
+  background: rgba(20, 18, 16, 0.9);
+  border: 1px solid rgba(255,255,255,0.14);
+  color: #fff;
+  font-size: 0.85rem;
+  line-height: 1.35;
+  text-align: center;
+  box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+  pointer-events: none;
+}
+.pl-timing-notice[hidden] { display: none; }
+.pl-earbar:not([hidden]) ~ .pl-timing-notice { top: 8.2rem; }
 
 /* Spinner */
 .pl-spinner {
@@ -2434,7 +2508,7 @@ video::cue {
 
 @media (prefers-reduced-motion: reduce) {
   .pl-spinner { animation-duration: 1.6s; }
-  .pl-top, .pl-center, .pl-bottom, .pl-toptint, .pl-bottomtint { transition: none; }
+  .pl-top, .pl-center, .pl-bottom, .pl-toptint, .pl-bottomtint, .pl-earbar-btn { transition: none; }
 }
 
 /* Player frame-grab toast */

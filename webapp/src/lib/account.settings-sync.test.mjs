@@ -829,3 +829,30 @@ test("token refresh preserves pending settings writes and armed sync state", asy
   owner = written.profileEdits.roster.find((row) => row.id === "remote-owner");
   assert.equal(owner.settings.oled, true, "the refreshed session must remain armed for later edits");
 });
+
+test("the automatic subtitle timing switch stays on this device: no account write, never inside another write, kept across accounts", async () => {
+  const accountSession = makeAccountSession("acct-subtitle-timing-local");
+  const other = makeAccountSession("acct-subtitle-timing-other");
+  const remote = settingsDoc();
+
+  await adoptSession(accountSession);
+  applySyncDoc(remote);
+  const server = await installSyncServer(accountSession, remote);
+
+  const schedules = settingsTimerSchedules;
+  updateSettings({ subtitleAutoTiming: false });
+  assert.equal(getSettings().subtitleAutoTiming, false);
+  await waitForSettingsPush();
+  assert.equal(settingsTimerSchedules, schedules, "turning it off schedules no account write");
+  assert.equal(server.puts.length, 0, "and sends nothing");
+
+  updateSettings({ accentID: "forest" });
+  await waitUntil(() => server.puts.length === 1, "the account-scoped edit is written");
+  const written = await server.readDoc();
+  assert.equal(written.profileEdits.roster.find((row) => row.id === "remote-owner").settings.accent, "forest");
+  assert.doesNotMatch(JSON.stringify(written), /subtitleAutoTiming|autoSubtitleTiming/, "it never rides along another write");
+
+  await adoptSession(other);
+  assert.equal(getSettings().subtitleAutoTiming, false, "an account change keeps this device's choice");
+  updateSettings({ subtitleAutoTiming: true });
+});

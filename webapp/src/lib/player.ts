@@ -5,8 +5,30 @@ import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
 import { getSettings, type SubtitlesMode } from "./settings";
 import type { SubtitleTrack } from "./addon";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
+import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
 import { releaseNative } from "./nativePlayer";
+import { decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtitleTextToVtt, type Cue } from "./subtitleCues";
+import {
+  AUTO_TIMING_DEFAULT,
+  SUBTITLE_KEY_PREFIXES,
+  TIMING_COPY,
+  VIEWER_FILE_MAX_BYTES,
+  frameRatioById,
+  type FrameRatio,
+  type FrameRatioId,
+} from "./subtitleTimingContract";
+import {
+  initialTiming,
+  reduceTiming,
+  statusText,
+  type TimingContext,
+  type TimingEffect,
+  type TimingEvent,
+  type TimingState,
+} from "./subtitleTiming";
+import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
+import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput } from "./subtitleFile";
 
 /** The slim title context the player needs to record Continue Watching progress. */
 interface CWItem {
@@ -103,6 +125,12 @@ function teardownMedia(host: HTMLElement | null): void {
   subAbort = null;
   for (const u of subtitleBlobs) URL.revokeObjectURL(u);
   subtitleBlobs = [];
+  // The source's own subtitle tracks and a pending cue rewrite go with it. The play session's timing goes
+  // only when the session itself has ended (play() or close() moved playToken on); a source fallback keeps it.
+  cancelSubtitleRewrite();
+  sourceAppSubtitles = [];
+  sourceOwnFileSink = null;
+  if (subtitleTiming && subtitleTiming.token !== playToken) subtitleTiming = null;
   if (hls) {
     hls.destroy();
     hls = null;
@@ -143,6 +171,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   const myToken = ++playToken;
   teardownMedia(host);
   subAbort = new AbortController();
+  subtitleTiming = newSubtitleTimingSession(myToken, opts.item);
   host.classList.remove("hidden");
   host.setAttribute("aria-hidden", "false");
   host.innerHTML = "";
@@ -197,12 +226,19 @@ async function mountAndLoad(
   const myGen = ++sourceGen;
   const isCurrentSource = () => myToken === playToken && myGen === sourceGen;
   let subtitleSelectionMade = false;
-  const selectSubtitle = (selected: TextTrack | null) => {
-    if (!isCurrentSource()) return;
-    subtitleSelectionMade = true;
+  // What the play session showed on the source before this one (a fallback): that file is shown again here
+  // instead of the language policy's pick, and the session's timing is applied to it.
+  const restoreChoice = subtitleTiming?.choice ?? null;
+  const showOnly = (selected: TextTrack | null) => {
     for (const track of selectableSubtitleTracks(vid)) {
       track.mode = track === selected ? "showing" : "disabled";
     }
+  };
+  const selectSubtitle = (selected: TextTrack | null) => {
+    if (!isCurrentSource()) return;
+    subtitleSelectionMade = true;
+    showOnly(selected);
+    syncSubtitleTiming(vid, "viewer");
     controller?.refreshSubtitles();
   };
   const hasNext = sessionIndex < sessionFallbacks.length - 1;
@@ -214,6 +250,14 @@ async function mountAndLoad(
     onNextEpisode: opts.onNextEpisode,
     onTryNextSource: hasNext ? () => advanceSource(host, "manual") : undefined,
     onSelectSubtitle: selectSubtitle,
+    // A file picked or dropped on this source is read for the play session; it joins whichever source is
+    // current when the read ends, and is dropped if the title ended meanwhile.
+    onSubtitleFile: (file) => {
+      if (isCurrentSource()) void addOwnSubtitleFile(file);
+    },
+    // The Timing group reads and changes the play session's timing only while this source is current.
+    timing: () => (isCurrentSource() ? subtitleTimingSnapshot() : null),
+    onTimingAction: (action) => isCurrentSource() && subtitleTimingAction(action),
   });
 
   if (opts.item) wireProgress(vid, opts.item);
@@ -228,13 +272,52 @@ async function mountAndLoad(
     if (!advanceSource(host, "decode"))
       showError(host, "This source could not be played. It may be offline or an unsupported format. Try another source.");
   });
-  // Add-on tracks must attach to this source and respect an explicit CC or keyboard selection.
+  // App tracks (add-on files and the viewer's own files) attach to this source and respect an explicit CC or
+  // keyboard selection. Each add-on track attaches (and refreshes the subtitle menu) as soon as its file is
+  // ready. After a fallback the file the session showed before is shown again as it arrives; the language
+  // policy runs only when there is none.
+  const refreshSubtitles = () => {
+    if (!isCurrentSource()) return;
+    syncSubtitleTiming(vid, "policy");
+    controller?.refreshSubtitles();
+  };
+  let restoredAttached = false;
+  const onAttached = (sub: AppSubtitle, element: HTMLTrackElement) => {
+    sourceAppSubtitles = [...sourceAppSubtitles, sub];
+    // Cues load after the track is attached (and only once it is not disabled): time them as they arrive.
+    element.addEventListener("load", () => {
+      if (isCurrentSource()) rewriteAppSubtitles();
+    });
+    if (restoreChoice?.kind !== "app" || restoreChoice.key !== sub.key) return;
+    restoredAttached = true;
+    if (!subtitleSelectionMade) showOnly(sub.track);
+  };
+  const attachOwnFile = (own: OwnSubtitleFile): AppSubtitle => {
+    const { sub, element } = attachOwnSubtitleTrack(vid, own);
+    onAttached(sub, element);
+    return sub;
+  };
+  // The viewer's own files belong to the play session: they attach to every source from memory, after the
+  // add-on files, and the one the session showed is shown again at once. A file read while this source is
+  // current attaches here (once; the same file again shows its track) and is shown.
+  const ownFiles = liveSubtitleTiming()?.ownFiles ?? [];
+  for (const own of ownFiles) attachOwnFile(own);
+  if (ownFiles.length) refreshSubtitles();
+  sourceOwnFileSink = (own) => {
+    if (!isCurrentSource()) return;
+    const sub = sourceAppSubtitles.find((attached) => attached.key === own.key) ?? attachOwnFile(own);
+    selectSubtitle(sub.track);
+  };
   if (opts.subtitles) {
+    // The language policy waits while the session's file may still arrive; if every file has settled without
+    // it (it failed on this source), the policy picks as on a first source. Subtitles turned off stay off.
+    const policyApplies = (allSettled: boolean) =>
+      !subtitleSelectionMade &&
+      (restoreChoice === null || (restoreChoice.kind === "app" && allSettled && !restoredAttached));
     void opts.subtitles
       .then(async (subs) => {
         if (!isCurrentSource()) return;
-        await addSubtitleTracks(vid, subs, isCurrentSource, () => !subtitleSelectionMade);
-        if (isCurrentSource()) controller?.refreshSubtitles();
+        await addSubtitleTracks(vid, subs, isCurrentSource, policyApplies, refreshSubtitles, onAttached);
       })
       .catch(() => undefined);
   }
@@ -476,8 +559,9 @@ function keyboardShortcutKey(e: KeyboardEvent): string {
   return e.code;
 }
 
+/** A player menu or the subtitle ear bar is open: playback shortcuts wait until it closes. */
 function playerPopupOpen(host: HTMLElement): boolean {
-  return !!host.querySelector<HTMLElement>(".pl-menu:not([hidden])");
+  return !!host.querySelector<HTMLElement>(".pl-menu:not([hidden])") || !!host.querySelector<HTMLElement>(".pl-earbar:not([hidden])");
 }
 
 /** Global keyboard shortcuts while the player overlay is open (the native <video> controls only respond
@@ -486,7 +570,7 @@ function playerPopupOpen(host: HTMLElement): boolean {
  *  C toggle preferred subtitles, T subtitles menu, S skip the active segment, I playback settings, and N
  *  next episode when the current session supplies one. Escape is reserved for the control chrome's menu
  *  dismissal and the app-level player close handler. Playback shortcuts are suspended while a player menu
- *  is open. Removed on close so keys don't leak to surfaces below. */
+ *  or the subtitle ear bar is open. Removed on close so keys don't leak to surfaces below. */
 function wireKeyboard(
   host: HTMLElement,
   video: HTMLVideoElement,
@@ -652,54 +736,110 @@ function togglePreferredSubtitle(video: HTMLVideoElement, selectSubtitle: (track
   return true;
 }
 
-/** Apply the persisted subtitle policy after tracks have been attached to the video. */
+/** Apply the persisted subtitle policy to the tracks attached so far. `allowFallback` is false while
+ *  earlier listed files may still arrive, so the first listed track is chosen only once all have settled. */
 function applySubtitlePreference(
   tracks: ArrayLike<SelectableSubtitleTrack>,
   mode: SubtitlesMode,
   preferredLanguage: string,
+  allowFallback = true,
 ): void {
   const available = Array.from(tracks);
-  for (const track of available) track.mode = "disabled";
-  if (mode !== "always") return;
-
-  const selected = preferredSubtitleTrack(available, preferredLanguage) ?? available[0];
-  if (selected) selected.mode = "showing";
+  const selected = mode === "always"
+    ? preferredSubtitleTrack(available, preferredLanguage) ?? (allowFallback ? available[0] : undefined)
+    : undefined;
+  for (const track of available) track.mode = track === selected ? "showing" : "disabled";
 }
 
-/** Add subtitle <track>s to the video; the player's CC menu then exposes them to pick one. */
+interface AttachedSubtitle {
+  index: number;
+  element: HTMLTrackElement;
+}
+
+/** A subtitle file the player attached to the current source: its key (a kind prefix and a hash of its
+ *  address, never the address), language, label, the cues parsed from its text (plain text, for the timing
+ *  tools), and the TextTrack the browser made from it. Timing rewrites this track's cues in place. */
+export interface AppSubtitle {
+  readonly key: string;
+  readonly lang: string;
+  readonly label: string;
+  readonly cues: readonly Cue[];
+  readonly track: TextTrack;
+}
+
+/** A fetched file ready to attach: a blob: URL of its WebVTT, its parsed cues, and its subtitle key. */
+interface LoadedSubtitleFile {
+  readonly url: string;
+  readonly cues: readonly Cue[];
+  readonly key: string;
+}
+
+/** Add subtitle <track>s to the video; the player's CC menu then exposes them to pick one. Files are
+ *  fetched in parallel and each track attaches as soon as its file is ready, in list order, so one slow
+ *  add-on never holds up the rest. A file that is not a subtitle adds nothing. */
 async function addSubtitleTracks(
   video: HTMLVideoElement,
   subs: SubtitleTrack[],
   isCurrentSource: () => boolean = () => true,
-  shouldApplyPreference: () => boolean = () => true,
+  shouldApplyPreference: (allSettled: boolean) => boolean = () => true,
+  onTracksChanged: () => void = () => undefined,
+  onAttached: (sub: AppSubtitle, element: HTMLTrackElement) => void = () => undefined,
 ): Promise<void> {
-  // Convert all in parallel so one slow source does not hold up the rest (sequential awaits could take
-  // up to ~12s x N before the user's language appears). Promise.all preserves the original order.
-  const resolved = await Promise.all(subs.map(async (sub) => ({ sub, url: await toVttUrl(sub) })));
-  if (!isCurrentSource()) return;
-  const appended: TextTrack[] = [];
-  for (const { sub, url } of resolved) {
-    if (!url) continue;
-    const track = document.createElement("track");
-    track.kind = "subtitles";
-    track.srclang = sub.lang;
-    track.label = sub.lang.toUpperCase();
-    track.src = url;
-    video.appendChild(track);
-    appended.push(track.track);
-  }
-  if (shouldApplyPreference()) {
-    const settings = getSettings();
-    applySubtitlePreference(appended, settings.subtitlesMode, settings.subtitleLang);
-  } else {
-    for (const track of appended) track.mode = "disabled";
-  }
+  let attached: AttachedSubtitle[] = [];
+  let pending = subs.length;
+  const settle = (index: number, file: LoadedSubtitleFile | null) => {
+    pending -= 1;
+    if (!isCurrentSource()) return;
+    if (file) {
+      attached = attachSubtitleTrack(video, attached, index, subs[index], file.url);
+      const element = attached.find((entry) => entry.index === index)?.element;
+      if (element) onAttached(appSubtitle(subs[index], file, element), element);
+    }
+    const applyPreference = shouldApplyPreference(pending === 0);
+    if (applyPreference) {
+      const settings = getSettings();
+      const tracks = attached.map(({ element }) => element.track);
+      applySubtitlePreference(tracks, settings.subtitlesMode, settings.subtitleLang, pending === 0);
+    }
+    if (file || applyPreference) onTracksChanged();
+  };
+  await Promise.all(subs.map(async (sub, index) => settle(index, await loadSubtitleFile(sub, index))));
 }
 
-export const __playerTestHooks = { addSubtitleTracks, applySubtitlePreference, wireProgress };
+/** Attach one track before any later listed track already attached, and before the viewer's own files,
+ *  starting disabled (a browser may pick a default on its own; the caller decides). Returns the attached list
+ *  in list order. The track's source is written here once and never again: timing changes its cues in place. */
+function attachSubtitleTrack(
+  video: HTMLVideoElement,
+  attached: AttachedSubtitle[],
+  index: number,
+  sub: SubtitleTrack,
+  url: string,
+): AttachedSubtitle[] {
+  const element = document.createElement("track");
+  element.kind = "subtitles";
+  element.srclang = sub.lang;
+  element.label = sub.label || sub.lang.toUpperCase();
+  element.src = url;
+  const at = attached.findIndex((entry) => entry.index > index);
+  // Before a later listed add-on track, else before the viewer's own files, which always end the list.
+  const before = at >= 0 ? attached[at].element : ownTrackElements.get(video)?.[0];
+  if (before) video.insertBefore(element, before);
+  else video.appendChild(element);
+  element.track.mode = "disabled";
+  const position = at >= 0 ? at : attached.length;
+  return [...attached.slice(0, position), { index, element }, ...attached.slice(position)];
+}
 
-/** Fetch a subtitle file, convert SRT to WebVTT if needed, and return a blob: URL for a <track>. */
-async function toVttUrl(sub: SubtitleTrack): Promise<string | null> {
+function appSubtitle(sub: SubtitleTrack, file: LoadedSubtitleFile, element: HTMLTrackElement): AppSubtitle {
+  return Object.freeze({ key: file.key, lang: sub.lang, label: element.label, cues: file.cues, track: element.track });
+}
+
+/** Fetch a subtitle file, convert it to WebVTT, and return a blob: URL for a <track> with the file's cues
+ *  and key. Null for a failed fetch, a file over VIEWER_FILE_MAX_BYTES (refused before it is parsed), bytes
+ *  that do not decode as text, text that is not SRT, WebVTT or ASS (decided from the content, not the URL),
+ *  or a play session that ended meanwhile. */
+async function loadSubtitleFile(sub: SubtitleTrack, index: number): Promise<LoadedSubtitleFile | null> {
   const abortCtrl = new AbortController();
   const timer = setTimeout(() => abortCtrl.abort(), 12_000);
   // Also abort if the player session ends while this fetch is in flight, so it can't push a stale blob URL.
@@ -709,12 +849,16 @@ async function toVttUrl(sub: SubtitleTrack): Promise<string | null> {
   try {
     const res = await fetch(sub.url, { signal: abortCtrl.signal });
     if (!res.ok) return null;
-    const text = await res.text();
+    const bytes = await readCappedBytes(res, VIEWER_FILE_MAX_BYTES);
+    if (!bytes || abortCtrl.signal.aborted) return null;
+    const text = decodeSubtitleBytes(bytes);
+    const vtt = text === null ? null : subtitleTextToVtt(text);
+    if (text === null || vtt === null) return null;
+    const key = await addonSubtitleKey(sub.url, index);
     if (abortCtrl.signal.aborted) return null;
-    const isVtt = /\.vtt(\?|$)/i.test(sub.url) || /^﻿?\s*WEBVTT/.test(text);
-    const blobUrl = URL.createObjectURL(new Blob([isVtt ? text : srtToVtt(text)], { type: "text/vtt" }));
+    const blobUrl = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
     subtitleBlobs.push(blobUrl);
-    return blobUrl;
+    return { url: blobUrl, cues: parseSubtitle(text)?.cues ?? [], key };
   } catch {
     return null;
   } finally {
@@ -723,14 +867,331 @@ async function toVttUrl(sub: SubtitleTrack): Promise<string | null> {
   }
 }
 
-/** Minimal SRT to WebVTT: prepend the WEBVTT header and switch cue-time commas to dots. */
-function srtToVtt(srt: string): string {
-  const body = srt
-    .replace(/\r+/g, "")
-    .replace(/^﻿/, "")
-    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
-  return "WEBVTT\n\n" + body;
+/** An add-on file's subtitle key: the add-on prefix and the SHA-256 of its address, so the address itself is
+ *  never kept or saved. Where the browser has no Web Crypto (an insecure page), the key is the file's place
+ *  in this session's list, which the timing store refuses: timing then works for this play session only. */
+async function addonSubtitleKey(url: string, index: number): Promise<string> {
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    try {
+      const digest = new Uint8Array(await subtle.digest("SHA-256", new TextEncoder().encode(url)));
+      return SUBTITLE_KEY_PREFIXES.addon + Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    } catch {
+      // Fall through to a key for this session only.
+    }
+  }
+  return `${SUBTITLE_KEY_PREFIXES.addon}#${index}`;
 }
+
+// ---- Own subtitle files (design S6) ---------------------------------------------------------------------
+//
+// A file the viewer picks in the Subtitles menu or drops on the player is read in memory (subtitleFile.ts),
+// kept in the play session so it survives a source fallback, and dropped with the session when the title
+// ends. Its track is built from the WebVTT of its plain cues and named by its file name, as text. Nothing
+// about it is sent or saved except its hand timing, under "file:" and the hash of its bytes.
+
+/** Own files kept for one title; one more is refused with N_SUB_LIMIT. */
+const OWN_FILES_PER_TITLE_MAX = 8;
+
+/** Each source's own-file track elements, in the order added: add-on tracks are attached before them. */
+const ownTrackElements = new WeakMap<HTMLVideoElement, readonly HTMLTrackElement[]>();
+/** The current source's way to attach (once) and show an own file; set per source, cleared in teardownMedia. */
+let sourceOwnFileSink: ((own: OwnSubtitleFile) => void) | null = null;
+
+/** Read a picked or dropped file for the current play session, then attach it to the current source and show
+ *  it. A refused file adds nothing and says why; the same file again shows its track; a read that ends after
+ *  the title ended is dropped without a word. */
+async function addOwnSubtitleFile(file: SubtitleFileInput): Promise<void> {
+  const token = playToken;
+  const result = await readSubtitleFile(file);
+  const session = liveSubtitleTiming();
+  if (token !== playToken || !session) return;
+  if (!result.ok) {
+    controller?.timingNotice(result.reason === "tooBig" ? TIMING_COPY.N_FILE_TOO_BIG : TIMING_COPY.N_FILE_UNREADABLE);
+    return;
+  }
+  const own = session.ownFiles.find((kept) => kept.key === result.sub.key);
+  if (!own && session.ownFiles.length >= OWN_FILES_PER_TITLE_MAX) {
+    controller?.timingNotice(TIMING_COPY.N_SUB_LIMIT);
+    return;
+  }
+  if (!own) subtitleTiming = { ...session, ownFiles: [...session.ownFiles, result.sub] };
+  sourceOwnFileSink?.(own ?? result.sub);
+  controller?.timingNotice(TIMING_COPY.N_FILE_ADDED);
+}
+
+/** Attach an own file's track to a source's video, after every add-on track, starting disabled. Its source is
+ *  a blob: URL of the file's WebVTT, released with the source, and written once. */
+function attachOwnSubtitleTrack(
+  video: HTMLVideoElement,
+  own: OwnSubtitleFile,
+): { sub: AppSubtitle; element: HTMLTrackElement } {
+  const url = URL.createObjectURL(new Blob([own.vtt], { type: "text/vtt" }));
+  subtitleBlobs.push(url);
+  const element = document.createElement("track");
+  element.kind = "subtitles";
+  element.label = own.label;
+  element.src = url;
+  video.appendChild(element);
+  element.track.mode = "disabled";
+  ownTrackElements.set(video, [...(ownTrackElements.get(video) ?? []), element]);
+  const { key, lang, label, cues } = own;
+  const sub: AppSubtitle = Object.freeze({ key, lang, label, cues, track: element.track });
+  return { sub, element };
+}
+
+// ---- Subtitle timing (design S5) ------------------------------------------------------------------------
+//
+// The timing machine (subtitleTiming.ts) runs for the whole play session, so the hand timing and the chosen
+// file survive a source fallback. Its "player delay" and "mounted file" are modelled here: the delay and the
+// mounted file's base (its own times or a frame rate ratio) are applied by rewriting the cue times of that
+// file's track in place on the current source. The web player cannot check timing against the video and has
+// no community pool, so attempts and posting never happen. Tracks the browser or hls.js own are never changed.
+
+/** The context the timing machine runs in on the web player, apart from the setting. */
+const WEB_TIMING_CONTEXT = Object.freeze({
+  communityGate: false,
+  playerCanCheck: false,
+  delayAvailable: true,
+  postsCommunity: false,
+});
+
+/** The context for a new play session. "Automatic subtitle timing" is read when a title starts. This player
+ *  never checks timing itself, so the setting only changes what the Timing group says: that automatic timing
+ *  is off, and "Remove my timing" in place of "Back to automatic timing". A settings object without the field
+ *  reads as the default, as the canonical settings form does. */
+function webTimingContext(): TimingContext {
+  return { ...WEB_TIMING_CONTEXT, settingOn: getSettings().subtitleAutoTiming ?? AUTO_TIMING_DEFAULT };
+}
+
+/** A burst of timing steps waits this long after the last one, then lands as one cue rewrite. */
+const TIMING_REWRITE_DEBOUNCE_MS = 120;
+
+/** The subtitle to show again on the next source: an app file by key, or none (the viewer turned them off). */
+type SubtitleChoice = { readonly kind: "app"; readonly key: string } | { readonly kind: "off" };
+
+interface SubtitleTimingSession {
+  /** The play session (playToken) this timing belongs to. */
+  readonly token: number;
+  /** The played id saved timings are keyed by, or "" when unknown (nothing is then saved). */
+  readonly resumeId: string;
+  readonly machine: TimingState;
+  readonly choice: SubtitleChoice | null;
+  /** The machine's player delay, in seconds on the 0.1 s grid. */
+  readonly delaySeconds: number;
+  /** The machine's mounted file and its base: the file's own times (ratioId null) or a frame rate ratio. */
+  readonly mount: { readonly key: string; readonly ratioId: FrameRatioId | null } | null;
+  /** The viewer's own files for this title, in the order added; attached to every source. */
+  readonly ownFiles: readonly OwnSubtitleFile[];
+}
+
+/** The timing changes a viewer makes from the Timing menu (defined with the menu, in playerTiming.ts). */
+export type { TimingAction };
+
+/** The times and the hand value applied to one track's cues. */
+export interface AppliedTiming {
+  readonly ratio: FrameRatio | null;
+  readonly handSeconds: number;
+}
+
+let subtitleTiming: SubtitleTimingSession | null = null;
+/** The current source's app-attached subtitles; emptied with the source in teardownMedia. */
+let sourceAppSubtitles: AppSubtitle[] = [];
+let subtitleRewriteTimer: ReturnType<typeof setTimeout> | null = null;
+/** The times each cue had when the browser loaded it from the file, recorded before its first rewrite. */
+const loadedCueTimes = new WeakMap<TextTrackCue, Cue>();
+
+function newSubtitleTimingSession(token: number, item: CWItem | undefined): SubtitleTimingSession {
+  return {
+    token,
+    resumeId: item?.resumeId ?? item?.id ?? "",
+    machine: initialTiming(webTimingContext()),
+    choice: null,
+    delaySeconds: 0,
+    mount: null,
+    ownFiles: [],
+  };
+}
+
+/** The live session's timing, or null once the play session that made it has ended. */
+function liveSubtitleTiming(): SubtitleTimingSession | null {
+  return subtitleTiming && subtitleTiming.token === playToken ? subtitleTiming : null;
+}
+
+/** The app file the timing machine has mounted, as attached to the current source, or null. */
+function mountedAppSubtitle(session: SubtitleTimingSession): AppSubtitle | null {
+  const key = session.machine.subtitle?.key;
+  return key === undefined ? null : sourceAppSubtitles.find((sub) => sub.key === key) ?? null;
+}
+
+/** Follow what the current source shows. An app file the machine has not mounted is mounted (restoring its
+ *  saved timing); the file it has mounted is only re-timed. A viewer turning subtitles off, or picking a
+ *  track the browser owns, unmounts it. While a fallback waits for the session's file, nothing changes. */
+function syncSubtitleTiming(video: HTMLVideoElement, origin: "viewer" | "policy"): void {
+  const session = liveSubtitleTiming();
+  if (!session) return;
+  const showing = selectableSubtitleTracks(video).find((track) => track.mode === "showing") ?? null;
+  const app = showing ? sourceAppSubtitles.find((sub) => sub.track === showing) ?? null : null;
+  if (app) {
+    subtitleTiming = { ...session, choice: { kind: "app", key: app.key } };
+    if (session.machine.subtitle?.key === app.key) {
+      rewriteAppSubtitles();
+      return;
+    }
+    const record = loadTiming(timingKey(session.resumeId, app.key));
+    const kind = app.key.startsWith(SUBTITLE_KEY_PREFIXES.file) ? "file" : "addon";
+    dispatchTiming({ type: "mount", subtitleKey: app.key, kind, eligible: true, record });
+    rewriteAppSubtitles();
+    return;
+  }
+  if (origin !== "viewer") return;
+  subtitleTiming = { ...session, choice: showing ? null : { kind: "off" } };
+  if (session.machine.subtitle) dispatchTiming({ type: "subtitleOff" });
+}
+
+/** Run one timing event through the machine and its effects, in order. */
+function dispatchTiming(event: TimingEvent): void {
+  const session = liveSubtitleTiming();
+  if (!session) return;
+  const { state, effects } = reduceTiming(session.machine, event);
+  let next: SubtitleTimingSession = { ...session, machine: state };
+  for (const effect of effects) next = runTimingEffect(next, effect);
+  subtitleTiming = state.subtitle === null ? { ...next, mount: null } : next;
+  controller?.setTimingStatus(statusText(state));
+}
+
+/** One effect on the web player: delay and mount change what the rewrite applies; save and forget go to
+ *  the profile's timing store; a notice goes to the timing notice slot. Attempts and community posting cannot occur here. */
+function runTimingEffect(session: SubtitleTimingSession, effect: TimingEffect): SubtitleTimingSession {
+  switch (effect.effect) {
+    case "resetDelay":
+      return { ...session, delaySeconds: 0 };
+    case "applyDelay":
+      return { ...session, delaySeconds: effect.seconds };
+    case "mountRaw":
+    case "reselect":
+      return { ...session, mount: { key: effect.subtitleKey, ratioId: null } };
+    case "mountPrepared": {
+      const ratio = effect.base.startsWith("ratio:") ? frameRatioById(effect.base.slice("ratio:".length)) : null;
+      return ratio ? { ...session, mount: { key: effect.subtitleKey, ratioId: ratio.id } } : session;
+    }
+    case "showNotice":
+      controller?.timingNotice(effect.text);
+      return session;
+    case "save":
+      saveTiming(timingKey(session.resumeId, effect.subtitleKey), effect.record);
+      return session;
+    case "forget":
+      saveTiming(timingKey(session.resumeId, effect.subtitleKey), null);
+      return session;
+    default:
+      return session;
+  }
+}
+
+/** A viewer's timing change for the app file showing on the current source. False (nothing changes) when
+ *  no app file is mounted here, the player session has ended, or a frame rate fix would push a cue past the
+ *  cue timeline. The status changes at once; the cue rewrite waits for the end of a burst of changes. */
+function subtitleTimingAction(action: TimingAction): boolean {
+  const session = liveSubtitleTiming();
+  const active = session ? mountedAppSubtitle(session) : null;
+  if (!session || !active) return false;
+  if (action.type === "chooseRatio" && action.ratioId !== null) {
+    const ratio = frameRatioById(action.ratioId);
+    if (!ratio || retimeCues(active.cues, ratio, session.delaySeconds) === null) return false;
+  }
+  dispatchTiming(action);
+  scheduleSubtitleRewrite();
+  controller?.refreshSubtitles();
+  return true;
+}
+
+/** What the Timing menu shows: the machine state, its status line, and the app file it times here. */
+function subtitleTimingSnapshot(): { state: TimingState; status: string; active: AppSubtitle | null } | null {
+  const session = liveSubtitleTiming();
+  return session ? { state: session.machine, status: statusText(session.machine), active: mountedAppSubtitle(session) } : null;
+}
+
+function scheduleSubtitleRewrite(): void {
+  cancelSubtitleRewrite();
+  subtitleRewriteTimer = setTimeout(rewriteAppSubtitles, TIMING_REWRITE_DEBOUNCE_MS);
+}
+
+function cancelSubtitleRewrite(): void {
+  if (subtitleRewriteTimer !== null) clearTimeout(subtitleRewriteTimer);
+  subtitleRewriteTimer = null;
+}
+
+/** Run a pending cue rewrite now. */
+function flushSubtitleTiming(): void {
+  if (subtitleRewriteTimer !== null) rewriteAppSubtitles();
+}
+
+/** Apply the session's timing to the mounted file's track on the current source, now. */
+function rewriteAppSubtitles(): void {
+  cancelSubtitleRewrite();
+  const session = liveSubtitleTiming();
+  const mount = session?.mount;
+  if (!session || !mount) return;
+  const timing: AppliedTiming = {
+    ratio: mount.ratioId === null ? null : frameRatioById(mount.ratioId),
+    handSeconds: session.delaySeconds,
+  };
+  for (const sub of sourceAppSubtitles) {
+    if (sub.key === mount.key) applyAppSubtitleTiming(sub, timing);
+  }
+}
+
+/** Set every cue of an app-attached track to its loaded times under `timing` (ratio first, then the hand
+ *  value on the 0.1 s grid), in place on the same TextTrack: the track element's source is never written, so
+ *  nothing reloads. A cue moved before zero is clamped there and simply does not show. False, and nothing
+ *  changes, when a cue would end past the cue timeline. Cues not loaded yet are timed by the track's load. */
+function applyAppSubtitleTiming(sub: AppSubtitle, timing: AppliedTiming): boolean {
+  const list = sub.track.cues;
+  if (!list) return true;
+  const cues: TextTrackCue[] = [];
+  const loaded: Cue[] = [];
+  for (let index = 0; index < list.length; index += 1) {
+    const cue = list[index];
+    const times = cue ? loadedTimes(cue) : null;
+    if (cue && times) {
+      cues.push(cue);
+      loaded.push(times);
+    }
+  }
+  const retimed = retimeCues(loaded, timing.ratio, timing.handSeconds);
+  if (!retimed) return false;
+  cues.forEach((cue, index) => {
+    const startTime = Math.max(0, retimed[index].startMs) / 1000;
+    const endTime = Math.max(0, retimed[index].endMs) / 1000;
+    if (cue.startTime !== startTime) cue.startTime = startTime;
+    if (cue.endTime !== endTime) cue.endTime = endTime;
+  });
+  return true;
+}
+
+/** A cue's times as loaded from the file, in whole milliseconds, or null for a cue that does not start at or
+ *  after zero and end after it starts (it is left as the browser made it). */
+function loadedTimes(cue: TextTrackCue): Cue | null {
+  const known = loadedCueTimes.get(cue);
+  if (known) return known;
+  const startMs = Math.round(cue.startTime * 1000);
+  const endMs = Math.round(cue.endTime * 1000);
+  if (!(startMs >= 0) || !(endMs > startMs)) return null;
+  const times: Cue = { startMs, endMs, text: "" };
+  loadedCueTimes.set(cue, times);
+  return times;
+}
+
+export const __playerTestHooks = {
+  addSubtitleTracks,
+  applySubtitlePreference,
+  wireProgress,
+  applyAppSubtitleTiming,
+  subtitleTimingAction,
+  subtitleTimingSnapshot,
+  flushSubtitleTiming,
+};
 
 /** Render an inline error inside the player overlay (keeps the Back button reachable). */
 function showError(host: HTMLElement, message: string): void {
@@ -766,6 +1227,13 @@ export function close(): void {
 /** Whether the player overlay is currently open. */
 export function isPlayerOpen(): boolean {
   return el(PLAYER_HOST_ID)?.classList.contains("hidden") === false;
+}
+
+/** Close the innermost open surface of the live player (the subtitle ear bar, a Timing view, a menu), as Escape
+ *  does inside the player. False when none was open or no web player is live. For a key that is not Escape,
+ *  such as a TV remote's BACK, so it closes the whole player only when nothing smaller is open. */
+export function dismissPlayerSurface(): boolean {
+  return controller?.dismissSurface() ?? false;
 }
 
 /** The token identifying the session play() most recently started. The Detail surface reads this right after
