@@ -127,7 +127,7 @@ packages:
   # FFmpeg in the same link would answer the engine's av* calls (AetherEngine docs/api.md, "One FFmpeg").
   AetherEngine:
     url: https://github.com/superuser404notfound/AetherEngine
-    exactVersion: "7.53.0"
+    exactVersion: "7.81.0"
   GoogleCast:
     url: https://github.com/googlecast/google-cast-ios-sdk
     exactVersion: "4.8.6"
@@ -246,7 +246,7 @@ targets:
         optional: true
         type: folder
         buildPhase: resources
-      # License texts for AetherEngine and its FFmpeg (AetherLib*), LibDovi and SMBClient, which ship inside
+      # License texts for AetherEngine and its FFmpeg (AetherLib*), LibDovi, SMBClient and Anime4K, which ship inside
       # this app. Their licenses require distributing these texts with the binaries; folder reference so
       # they land under `licenses/aether-engine/` in the bundle.
       - path: Resources/licenses
@@ -399,7 +399,7 @@ targets:
         optional: true
         type: folder
         buildPhase: resources
-      # License texts for AetherEngine and its FFmpeg (AetherLib*), LibDovi and SMBClient, which ship inside
+      # License texts for AetherEngine and its FFmpeg (AetherLib*), LibDovi, SMBClient and Anime4K, which ship inside
       # this app. Their licenses require distributing these texts with the binaries; folder reference so
       # they land under `licenses/aether-engine/` in the bundle.
       - path: Resources/licenses
@@ -544,7 +544,7 @@ targets:
         optional: true
         type: folder
         buildPhase: resources
-      # License texts for AetherEngine and its FFmpeg (AetherLib*), LibDovi and SMBClient, which ship inside
+      # License texts for AetherEngine and its FFmpeg (AetherLib*), LibDovi, SMBClient and Anime4K, which ship inside
       # this app. Their licenses require distributing these texts with the binaries; folder reference so
       # they land under `licenses/aether-engine/` in the bundle.
       - path: Resources/licenses
@@ -754,7 +754,7 @@ targets:
         optional: true
         type: folder
         buildPhase: resources
-      # License texts for AetherEngine and its FFmpeg (AetherLib*), LibDovi and SMBClient, which ship inside
+      # License texts for AetherEngine and its FFmpeg (AetherLib*), LibDovi, SMBClient and Anime4K, which ship inside
       # this app. Their licenses require distributing these texts with the binaries; folder reference so
       # they land under `licenses/aether-engine/` in the bundle.
       - path: Resources/licenses

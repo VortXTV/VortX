@@ -30,6 +30,16 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
     static func main() async throws {
         let player = try VortXAetherPlayer(); let engine = AetherEngine.latest!
         do {
+            // The app decides whether playback continues in the background; the wrapper hands that choice
+            // to the engine unchanged and leaves the engine default alone until told.
+            check(engine.backgroundPlaybackEnabled && player.keepsPlayingInBackground,
+                  "wrapper starts from the engine's own background default")
+            player.keepsPlayingInBackground = false
+            check(!engine.backgroundPlaybackEnabled, "an off background choice reaches the engine")
+            player.keepsPlayingInBackground = true
+            check(engine.backgroundPlaybackEnabled, "an on background choice reaches the engine")
+        }
+        do {
             let read = watching(player)
             engine.state = .playing; engine.hasFirstFrameReadyForDisplay = true; engine.clock.currentTime = 12
             let sample = await read.value()
@@ -105,7 +115,7 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             let read = watching(player)
             send(engine, 5, .began, origin: .deferred); engine.clock.currentTime = 700
             send(engine, 5, .superseded, origin: .deferred)
-            engine.clock.currentTime = 501 // 7.53.0 restores nativeHost.currentTime/sourceTime here.
+            engine.clock.currentTime = 501 // 7.53.0 and later restore nativeHost.currentTime/sourceTime here.
             send(engine, 102, .rejected(.sourceNotSeekable))
             let sample = await read.value()
             check(sample.time == 501 && sample.settled, "forward-only deferred refusal accepts only its explicitly restored physical clock")

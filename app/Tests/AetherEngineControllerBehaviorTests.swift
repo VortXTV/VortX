@@ -34,6 +34,9 @@ enum MPVProperty {
     var values: [String: String] = [:]
     func set(_ value: String, forKey key: String) { values[key] = value }
 }
+// The viewer turned "Keep playing in background" off on an iPhone; the choice syncs to every device. Only iOS
+// follows it, so this macOS build must not read it: the engine default stays on here.
+enum PlaybackSettings { static let keepPlayingInBackground = false }
 @MainActor final class SubtitleOverlayView: NSView {
     var text: String?
     func setText(_ text: String?) { self.text = text }
@@ -55,7 +58,7 @@ enum SubtitleFileFetcher {
     static func makePlayer() throws -> any VortXAetherBridging { next }
 }
 @MainActor final class FakeAetherBridge: NSObject, VortXAetherBridging {
-    struct Load { let start: Double?; let autoplay: Bool; let live: Bool }
+    struct Load { let start: Double?; let autoplay: Bool; let live: Bool; let keepsPlayingInBackground: Bool }
     var loads: [Load] = []
     var sidecars: [URL] = []
     var selections: [Int] = []
@@ -70,13 +73,21 @@ enum SubtitleFileFetcher {
     var onTracksChanged: (() -> Void)?
     var onFirstFrame: (() -> Void)?
     var onSubtitleText: ((String?) -> Void)?
+    // Transport as AetherEngine 7.79.0 and later define it: a load with autoplay false mounts paused,
+    // and a rate set while paused is stored for the next play() instead of starting playback.
+    var isPaused = false
+    var plays = 0
+    var rates: [Double] = []
     func load(url: URL, headers: [String: String]?, live: Bool, startPosition: NSNumber?, autoplay: Bool,
               completion: @escaping (NSError?) -> Void) {
-        loads.append(Load(start: startPosition?.doubleValue, autoplay: autoplay, live: live)); completion(nil)
+        loads.append(Load(start: startPosition?.doubleValue, autoplay: autoplay, live: live,
+                          keepsPlayingInBackground: keepsPlayingInBackground))
+        isPaused = !autoplay
+        completion(nil)
     }
     func cancelLoad() {}
-    func play() {}
-    func pause() {}
+    func play() { plays += 1; isPaused = false }
+    func pause() { isPaused = true }
     func stop() {
         if publishDuringStop { onTime?(999); onSubtitleText?("retiring cue") }
     }
@@ -85,7 +96,7 @@ enum SubtitleFileFetcher {
     func seek(to seconds: Double, completion: (() -> Void)?) {
         if holdsSeek, let completion { seekCompletions.append(completion) } else { completion?() }
     }
-    func setRate(_ rate: Double) {}
+    func setRate(_ rate: Double) { rates.append(rate) }
     var sizeModes: [String] = []
     func setVideoSize(_ mode: String) { sizeModes.append(mode) }
     func setAudioDelay(_ seconds: Double) {}
@@ -130,6 +141,7 @@ enum SubtitleFileFetcher {
     var videoDynamicRange = "unknown"
     var mediaChapters: [[String: Any]] = []
     var videoFormat = "sdr", sourceVideoFormat = "sdr", audioDelivery = "pcm", videoRoute = "synthetic"
+    var keepsPlayingInBackground = true
     var sourceDolbyVisionProfile: NSNumber?
     var videoDecoder: String?, audioDecoder: String?
     var isDolbyVisionPresented = false
@@ -173,6 +185,15 @@ enum SubtitleFileFetcher {
     }
     static func main() async {
         do {
+            // The background choice is set before every load, so nothing an earlier session left behind
+            // decides it. Off iOS it is the engine default even with the synced iOS choice off.
+            let (controller, fake) = fresh()
+            fake.keepsPlayingInBackground = false
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(fake.loads.last?.keepsPlayingInBackground == true,
+                  "each load applies the platform background choice before it opens the source")
+        }
+        do {
             let (controller, fake) = fresh()
             controller.configureResumeOrigin(seconds: 312)
             controller.holdsNextLoadPaused = true
@@ -184,6 +205,25 @@ enum SubtitleFileFetcher {
                   "unrelated load retires old resume ownership")
             check(fake.loads[1].start == 312 && !fake.loads[1].autoplay, "configured load receives resume and paused intent")
             check(fake.loads[2].start == nil && fake.loads[2].autoplay, "next unrelated load consumes neither old intent")
+        }
+        do {
+            // Up Next and resume mount paused. The load completion re-applies the chosen speed, and nothing
+            // in the controller may start the held mount: no play(), and the speed goes through setRate only.
+            let (controller, fake) = fresh()
+            controller.setSpeed(1.5)
+            let ratesBefore = fake.rates.count
+            controller.holdsNextLoadPaused = true
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(fake.loads.last?.autoplay == false && fake.isPaused, "held load mounts paused")
+            check(Array(fake.rates.dropFirst(ratesBefore)) == [1.5], "paused mount re-applies the chosen speed once")
+            check(fake.plays == 0 && fake.isPaused, "a holdsNextLoadPaused mount stays paused after load plus setRate(speed)")
+            controller.setSpeed(2)
+            check(fake.plays == 0 && fake.isPaused && fake.rates.last == 2, "a speed change while held paused never starts playback")
+            controller.play()
+            check(fake.plays == 1 && !fake.isPaused, "only an explicit play starts the held mount")
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+            check(fake.loads.last?.autoplay == true && !fake.isPaused && fake.rates.last == 2,
+                  "the hold is one-shot and the next load keeps the chosen speed")
         }
         do {
             let (controller, fake) = fresh()
