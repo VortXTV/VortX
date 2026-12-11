@@ -1457,11 +1457,20 @@ enum StreamRanking {
         if isMediaServer { facts.append("Direct") }
         if let size = sizeText(s) { facts.append(size) }
         if s.isTorrent, let seeders = displaySeeders(s) { facts.append(seedersText(seeders)) }
-        let codes = viewerFirst(languageCodesAdvertised(in: qualityText(s)))
+        let codes = viewerFirst(audioLanguageCodes(s))
         if !codes.isEmpty { facts.append(codes.map { $0.uppercased() }.joined(separator: " ")) }
         return SourceRowFacts(quality: label == "Other" ? nil : label, pills: pills, facts: facts,
                               showsCached: !isMediaServer && (debridCached || tags.contains("Cached")),
                               languageCodes: codes)
+    }
+
+    /// The audio language codes a row shows, read the way the ranker reads audio (`languageScore`): only in
+    /// the technical tags after the year or resolution, so a title word ("The English Patient") is not a
+    /// language, and without the subtitle tags (VOSTFR, legendado, korsub), which name subtitles, not audio.
+    /// Always a subset of `languageCodesAdvertised`, which the language index keeps using.
+    private static func audioLanguageCodes(_ s: CoreStream) -> [String] {
+        let tags = technicalTags(qualityText(s))
+        return langTokens.keys.filter { claimsAudioLanguage(tags, $0) }.sorted()
     }
 
     /// The viewer's own audio languages first, then the rest, each part sorted.

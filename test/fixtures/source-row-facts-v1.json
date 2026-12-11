@@ -3086,6 +3086,294 @@
           }
         }
       }
+    },
+    {
+      "id": "lang-vostfr-is-subtitles",
+      "addon": "Fixture",
+      "platforms": [
+        "apple"
+      ],
+      "note": "VOSTFR names French subtitles, not French audio",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a1",
+        "name": "Saltwater.Meridian.2026.1080p.BluRay.x264.VOSTFR"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "BluRay",
+          "H.264"
+        ],
+        "factsLine": "BluRay · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "BluRay",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · BluRay · H.264"
+        },
+        "watchLabel": "1080p · BluRay",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-legendado-is-subtitles",
+      "addon": "Fixture",
+      "platforms": [
+        "apple"
+      ],
+      "note": "legendado names Portuguese subtitles, not Portuguese audio",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a2",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.Legendado"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-korsub-is-subtitles",
+      "addon": "Fixture",
+      "platforms": [
+        "apple"
+      ],
+      "note": "KORSUB names Korean subtitles, not Korean audio",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a3",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.KORSUB"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-title-word-is-not-audio",
+      "addon": "Fixture",
+      "platforms": [
+        "apple"
+      ],
+      "note": "a language word in the title, before the year, is not an audio claim",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a4",
+        "name": "The.English.Harbor.2026.1080p.WEB-DL.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-title-word-then-audio-tag",
+      "addon": "Fixture",
+      "platforms": [
+        "apple"
+      ],
+      "note": "the title word is skipped; the audio tag after the year still counts",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a5",
+        "name": "The.Italian.Harbor.2026.1080p.BluRay.x264.Latino"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "BluRay",
+          "H.264",
+          "ES"
+        ],
+        "factsLine": "BluRay · H.264 · ES",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [
+          "es"
+        ],
+        "flavorTags": [
+          "BluRay",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · BluRay · H.264"
+        },
+        "watchLabel": "1080p · BluRay",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
     }
   ],
   "displayDolbyVision": [
