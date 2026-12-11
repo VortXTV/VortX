@@ -1,0 +1,3628 @@
+{
+  "schemaVersion": 1,
+  "about": "Shared source row facts corpus for the source results evolve change. Each case is one add-on stream; expect holds what every platform's parser and row facts must produce. Data only.",
+  "conventions": {
+    "viewerAudioLanguages": [
+      "en"
+    ],
+    "numberGrouping": "en-US: 1,402",
+    "factsSeparator": " · ",
+    "pillText": "pills are given exactly as drawn (upper case where the row draws upper case)",
+    "streamMapping": {
+      "apple": "decode stream as CoreStream",
+      "android": "StreamSource(id = case id, addon = addon, title = name or empty, description, url, infoHash, nzbUrl, filename = behaviorHints.filename, vortxProvider, isTorrent = url == null && infoHash != null && nzbUrl == null, isMediaServer = vortxProvider != null)",
+      "web": "Stream { name, description, url, infoHash, behaviorHints }; nzbUrl and vortxProvider unused"
+    },
+    "fields": {
+      "qualityLabel": "StreamRanking.qualityLabel, Other when unknown",
+      "qualityPill": "the quality pill text, null when the label is Other (no pill)",
+      "rangePills": "up to two range pills in order: DV, then HDR10+ or HDR10 or HDR",
+      "audioPill": "format plus channels, null when none or when a junk word takes its place",
+      "junkWord": "plain word for a low-quality release, drawn in the audio pill's place",
+      "trailingPills": "the new pills after CACHED: rangePills then junkWord or audioPill",
+      "showsCached": "the row draws the CACHED pill from text markers (no media server)",
+      "facts": "facts line pieces: source class, codec, Direct, size, seeders (torrents only), language codes",
+      "displaySeeders": "display-only seeder reading (seederCount first, then seeds N or seeders N before peers or leech)",
+      "rankingSeeders": "seederCount, unchanged; ranking, Sort by Seeders, the hide-dead filter and the upload use it",
+      "languageCodes": "advertised audio language codes, viewer's language first, then sorted",
+      "flavorTags": "StreamRanking.flavorTags after the parser fixes",
+      "sourceDetail": "StreamRanking.sourceDetail: tags joined with the separator, and the size",
+      "watchLabel": "StreamRanking.watchLabel after the display Dolby Vision test",
+      "cacheReason": "the cache part of pickReason, null when the source is not instant",
+      "filters": "quick filter facets: apple from flavorTags (SourceQuickFilterPolicy Range and Codec raw values), android from SourceQuickFilters.kt facet names with HDR10P read as HDR10+"
+    }
+  },
+  "cases": [
+    {
+      "id": "sample-01-lantern-4k-remux",
+      "addon": "Lantern",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "url": "https://media.invalid/fixture/1",
+        "name": "[RD+] Lantern 4K DV",
+        "description": "Saltwater.Meridian.2026.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.Atmos.7.1-KESTREL.mkv\n61.7 GB | DV P7 FEL | Multi audio EN FR DE\nSubs: EN FR DE ES IT (+14)"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "DV",
+          "HDR10"
+        ],
+        "audioPill": "ATMOS 7.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DV",
+          "HDR10",
+          "ATMOS 7.1"
+        ],
+        "showsCached": true,
+        "facts": [
+          "Remux",
+          "HEVC",
+          "61.7 GB"
+        ],
+        "factsLine": "Remux · HEVC · 61.7 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "Remux",
+          "DV",
+          "HDR10",
+          "Atmos",
+          "7.1",
+          "HEVC",
+          "Cached"
+        ],
+        "sourceDetail": {
+          "tags": "4K · Remux · DV · HDR10 · Atmos · 7.1 · HEVC · Cached",
+          "size": "61.7 GB"
+        },
+        "watchLabel": "4K · DV · Remux",
+        "cacheReason": "instant from cache",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "DV",
+              "HDR10"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "DOLBY_VISION",
+              "HDR10"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-02-lantern-4k-web-hdr10plus",
+      "addon": "Lantern",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "url": "https://media.invalid/fixture/2",
+        "name": "[RD+] Lantern 4K DV",
+        "description": "Saltwater.Meridian.2026.2160p.WEB-DL.DV.HDR10P.DDP5.1.Atmos.H265-NIMBUS.mkv\n18.4 GB | DV P8 HDR10+ | EN"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "DV",
+          "HDR10+"
+        ],
+        "audioPill": "ATMOS 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DV",
+          "HDR10+",
+          "ATMOS 5.1"
+        ],
+        "showsCached": true,
+        "facts": [
+          "WEB",
+          "HEVC",
+          "18.4 GB"
+        ],
+        "factsLine": "WEB · HEVC · 18.4 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "DV",
+          "HDR10+",
+          "Atmos",
+          "5.1",
+          "HEVC",
+          "Cached"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · DV · HDR10+ · Atmos · 5.1 · HEVC · Cached",
+          "size": "18.4 GB"
+        },
+        "watchLabel": "4K · DV · WEB",
+        "cacheReason": "instant from cache",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "DV",
+              "HDR10+"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "DOLBY_VISION",
+              "HDR10_PLUS"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-03-lantern-4k-dovi-p5",
+      "addon": "Lantern",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "url": "https://media.invalid/fixture/3",
+        "name": "[RD+] Lantern 4K DV",
+        "description": "Saltwater.Meridian.2026.2160p.WEB-DL.DV.DDP5.1.H265-ORCHID\n15.1 GB | DoVi P5"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "DV"
+        ],
+        "audioPill": "DD+ 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DV",
+          "DD+ 5.1"
+        ],
+        "showsCached": true,
+        "facts": [
+          "WEB",
+          "HEVC",
+          "15.1 GB"
+        ],
+        "factsLine": "WEB · HEVC · 15.1 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "DV",
+          "DD+",
+          "5.1",
+          "HEVC",
+          "Cached"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · DV · DD+ · 5.1 · HEVC · Cached",
+          "size": "15.1 GB"
+        },
+        "watchLabel": "4K · DV · WEB",
+        "cacheReason": "instant from cache",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "DV"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "DOLBY_VISION"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-04-lantern-1080p-remux-avc",
+      "addon": "Lantern",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "F3 DTS-HD MA and F6 AVC; this row is the one marked PLAYED in the mockups (row state, not parser)",
+      "stream": {
+        "url": "https://media.invalid/fixture/4",
+        "name": "[RD+] Lantern 1080p",
+        "description": "Saltwater.Meridian.2026.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-KESTREL\n29.4 GB | EN FR"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": "DTS-HD MA 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DTS-HD MA 5.1"
+        ],
+        "showsCached": true,
+        "facts": [
+          "Remux",
+          "H.264",
+          "29.4 GB"
+        ],
+        "factsLine": "Remux · H.264 · 29.4 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "Remux",
+          "DTS-HD MA",
+          "5.1",
+          "H.264",
+          "Cached"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · Remux · DTS-HD MA · 5.1 · H.264 · Cached",
+          "size": "29.4 GB"
+        },
+        "watchLabel": "1080p · Remux",
+        "cacheReason": "instant from cache",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-05-quarry-4k",
+      "addon": "Quarry",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "url": "https://media.invalid/fixture/5",
+        "name": "Quarry | TB | 2160p",
+        "description": "Saltwater.Meridian.2026.2160p.WEB-DL.DV.HDR10P.DDP5.1.Atmos.H265-NIMBUS\nSize 18.4 GB | Cached | DV P8 + HDR10+"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "DV",
+          "HDR10+"
+        ],
+        "audioPill": "ATMOS 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DV",
+          "HDR10+",
+          "ATMOS 5.1"
+        ],
+        "showsCached": true,
+        "facts": [
+          "WEB",
+          "HEVC",
+          "18.4 GB"
+        ],
+        "factsLine": "WEB · HEVC · 18.4 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "DV",
+          "HDR10+",
+          "Atmos",
+          "5.1",
+          "HEVC",
+          "Cached"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · DV · HDR10+ · Atmos · 5.1 · HEVC · Cached",
+          "size": "18.4 GB"
+        },
+        "watchLabel": "4K · DV · WEB",
+        "cacheReason": "instant from cache",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "DV",
+              "HDR10+"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "DOLBY_VISION",
+              "HDR10_PLUS"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-06-quarry-1080p",
+      "addon": "Quarry",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "url": "https://media.invalid/fixture/6",
+        "name": "Quarry | TB | 1080p",
+        "description": "Saltwater.Meridian.2026.1080p.WEB-DL.DDP5.1.Atmos.H.264-NIMBUS\nSize 7.9 GB | Cached"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": "ATMOS 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "ATMOS 5.1"
+        ],
+        "showsCached": true,
+        "facts": [
+          "WEB",
+          "H.264",
+          "7.9 GB"
+        ],
+        "factsLine": "WEB · H.264 · 7.9 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "Atmos",
+          "5.1",
+          "H.264",
+          "Cached"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · Atmos · 5.1 · H.264 · Cached",
+          "size": "7.9 GB"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": "instant from cache",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-07-quarry-720p-dd51",
+      "addon": "Quarry",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "F4 DD5.1",
+      "stream": {
+        "url": "https://media.invalid/fixture/7",
+        "name": "Quarry | RD | 720p",
+        "description": "Saltwater.Meridian.2026.720p.WEB-DL.DD5.1.H.264-PEBBLE\nSize 3.1 GB | Cached"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": "DD 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DD 5.1"
+        ],
+        "showsCached": true,
+        "facts": [
+          "WEB",
+          "H.264",
+          "3.1 GB"
+        ],
+        "factsLine": "WEB · H.264 · 3.1 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "DD",
+          "5.1",
+          "H.264",
+          "Cached"
+        ],
+        "sourceDetail": {
+          "tags": "720p · WEB · DD · 5.1 · H.264 · Cached",
+          "size": "3.1 GB"
+        },
+        "watchLabel": "720p · WEB",
+        "cacheReason": "instant from cache",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-08-quarry-720p-telesync",
+      "addon": "Quarry",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a known quality pill still shows before the junk word",
+      "stream": {
+        "url": "https://media.invalid/fixture/8",
+        "name": "Quarry | TB | 720p",
+        "description": "Saltwater Meridian 2026 TELESYNC 720p\nSize 1.9 GB | Cached"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "TELESYNC",
+        "trailingPills": [
+          "TELESYNC"
+        ],
+        "showsCached": true,
+        "facts": [
+          "1.9 GB"
+        ],
+        "factsLine": "1.9 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "Cached",
+          "TS"
+        ],
+        "sourceDetail": {
+          "tags": "720p · Cached · TS",
+          "size": "1.9 GB"
+        },
+        "watchLabel": "720p",
+        "cacheReason": "instant from cache",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "Unknown"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "UNKNOWN"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-09-harborline-4k-seeds",
+      "addon": "Harborline",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "F2 HDR10P and F8 Seeds N Peers N",
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000009",
+        "name": "Harborline",
+        "description": "Saltwater.Meridian.2026.2160p.WEB-DL.DV.HDR10P.DDP5.1.Atmos.H265-NIMBUS\n18.4 GB  Seeds 212  Peers 19  Audio: English, Spanish"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "DV",
+          "HDR10+"
+        ],
+        "audioPill": "ATMOS 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DV",
+          "HDR10+",
+          "ATMOS 5.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "HEVC",
+          "18.4 GB",
+          "212 seeders",
+          "EN ES"
+        ],
+        "factsLine": "WEB · HEVC · 18.4 GB · 212 seeders · EN ES",
+        "displaySeeders": 212,
+        "rankingSeeders": null,
+        "languageCodes": [
+          "en",
+          "es"
+        ],
+        "flavorTags": [
+          "WEB",
+          "DV",
+          "HDR10+",
+          "Atmos",
+          "5.1",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · DV · HDR10+ · Atmos · 5.1 · HEVC",
+          "size": "18.4 GB"
+        },
+        "watchLabel": "4K · DV · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "DV",
+              "HDR10+"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "DOLBY_VISION",
+              "HDR10_PLUS"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-10-harborline-1080p-seeds",
+      "addon": "Harborline",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000000a",
+        "name": "Harborline",
+        "description": "Saltwater.Meridian.2026.1080p.BluRay.x264.Hindi.English.DTS.5.1-ORCHID\n12.2 GB  Seeds 1402  Peers 230"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": "DTS 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DTS 5.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "BluRay",
+          "H.264",
+          "12.2 GB",
+          "1,402 seeders",
+          "EN HI"
+        ],
+        "factsLine": "BluRay · H.264 · 12.2 GB · 1,402 seeders · EN HI",
+        "displaySeeders": 1402,
+        "rankingSeeders": null,
+        "languageCodes": [
+          "en",
+          "hi"
+        ],
+        "flavorTags": [
+          "BluRay",
+          "DTS",
+          "5.1",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · BluRay · DTS · 5.1 · H.264",
+          "size": "12.2 GB"
+        },
+        "watchLabel": "1080p · BluRay",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-11-harborline-4k-dts-hd-ma",
+      "addon": "Harborline",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000000b",
+        "name": "Harborline",
+        "description": "Saltwater.Meridian.2026.2160p.UHD.BluRay.x265.10bit.HDR10.DTS-HD.MA.7.1.LATINO-GRAYLING\n31.9 GB  Seeds 87  Peers 12"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "HDR10"
+        ],
+        "audioPill": "DTS-HD MA 7.1",
+        "junkWord": null,
+        "trailingPills": [
+          "HDR10",
+          "DTS-HD MA 7.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "BluRay",
+          "HEVC",
+          "31.9 GB",
+          "87 seeders",
+          "ES"
+        ],
+        "factsLine": "BluRay · HEVC · 31.9 GB · 87 seeders · ES",
+        "displaySeeders": 87,
+        "rankingSeeders": null,
+        "languageCodes": [
+          "es"
+        ],
+        "flavorTags": [
+          "BluRay",
+          "HDR10",
+          "DTS-HD MA",
+          "7.1",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "4K · BluRay · HDR10 · DTS-HD MA · 7.1 · HEVC",
+          "size": "31.9 GB"
+        },
+        "watchLabel": "4K · HDR · BluRay",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "HDR10"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "HDR10"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-12-harborline-720p-webrip",
+      "addon": "Harborline",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000000c",
+        "name": "Harborline",
+        "description": "Saltwater.Meridian.2026.720p.WEBRip.x264.FRENCH.AAC-SKIFF\n1.1 GB  Seeds 640  Peers 51"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": "AAC",
+        "junkWord": null,
+        "trailingPills": [
+          "AAC"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "1.1 GB",
+          "640 seeders",
+          "FR"
+        ],
+        "factsLine": "WEB · H.264 · 1.1 GB · 640 seeders · FR",
+        "displaySeeders": 640,
+        "rankingSeeders": null,
+        "languageCodes": [
+          "fr"
+        ],
+        "flavorTags": [
+          "WEB",
+          "AAC",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "720p · WEB · AAC · H.264",
+          "size": "1.1 GB"
+        },
+        "watchLabel": "720p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-13-harborline-hdcam",
+      "addon": "Harborline",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "unknown quality: no quality pill (W2 on web: Other, not Best)",
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000000d",
+        "name": "Harborline",
+        "description": "Saltwater.Meridian.2026.HDCAM.x264-QUICKIE\n1.4 GB  Seeds 320  Peers 40"
+      },
+      "expect": {
+        "qualityLabel": "Other",
+        "qualityPill": null,
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "CAM",
+        "trailingPills": [
+          "CAM"
+        ],
+        "showsCached": false,
+        "facts": [
+          "H.264",
+          "1.4 GB",
+          "320 seeders"
+        ],
+        "factsLine": "H.264 · 1.4 GB · 320 seeders",
+        "displaySeeders": 320,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "H.264",
+          "CAM"
+        ],
+        "sourceDetail": {
+          "tags": "Other · H.264 · CAM",
+          "size": "1.4 GB"
+        },
+        "watchLabel": "Other",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-14-northwind-usenet",
+      "addon": "Northwind",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "usenet: not a torrent, not cached",
+      "stream": {
+        "nzbUrl": "https://indexer.invalid/fixture/14.nzb",
+        "name": "Northwind (Usenet)",
+        "description": "Saltwater.Meridian.2026.2160p.WEB-DL.HDR10Plus.DDP5.1.H265-TIDEPOOL\n12.8 GB | Posted 3 days ago | Grabs 41"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "HDR10+"
+        ],
+        "audioPill": "DD+ 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "HDR10+",
+          "DD+ 5.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "HEVC",
+          "12.8 GB"
+        ],
+        "factsLine": "WEB · HEVC · 12.8 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "HDR10+",
+          "DD+",
+          "5.1",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · HDR10+ · DD+ · 5.1 · HEVC",
+          "size": "12.8 GB"
+        },
+        "watchLabel": "4K · HDR · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "HDR10+"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "HDR10_PLUS"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "sample-15-home-server-direct",
+      "addon": "Home server",
+      "platforms": [
+        "apple",
+        "android"
+      ],
+      "note": "C5: a media server shows Direct, no CACHED pill, reason instant from your server; ranking unchanged",
+      "stream": {
+        "url": "https://media-server.invalid/fixture/15",
+        "name": "Home server",
+        "vortxProvider": "fixture-media-server",
+        "description": "Direct Play · Saltwater Meridian (2026) - 1080p WEBRip HEVC 10-bit AAC 5.1.mkv · mkv · 1080p · 2.6 GB"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": "AAC 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "AAC 5.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "HEVC",
+          "Direct",
+          "2.6 GB"
+        ],
+        "factsLine": "WEB · HEVC · Direct · 2.6 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "AAC",
+          "5.1",
+          "HEVC",
+          "Direct"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · AAC · 5.1 · HEVC · Direct",
+          "size": "2.6 GB"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": "instant from your server",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f5-size-17-1-gb-not-channels",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000065",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.AAC2.0.H264 17.1 GB"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": "AAC",
+        "junkWord": null,
+        "trailingPills": [
+          "AAC"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "17.1 GB"
+        ],
+        "factsLine": "WEB · H.264 · 17.1 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "AAC",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · AAC · H.264",
+          "size": "17.1 GB"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f5-size-7-1-gb-not-channels",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000066",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.AAC.H264 7.1 GB"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": "AAC",
+        "junkWord": null,
+        "trailingPills": [
+          "AAC"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "7.1 GB"
+        ],
+        "factsLine": "WEB · H.264 · 7.1 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "AAC",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · AAC · H.264",
+          "size": "7.1 GB"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f5-f1-episode-p7-not-channels-not-dv",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "routing isDolbyVision stays true here; the display test is false",
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000067",
+        "name": "Saltwater.Meridian.S01E05.p7.1080p.WEB-DL.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f1-dvhdr",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000068",
+        "name": "Saltwater.Meridian.2026.2160p.WEB-DL.DVHDR.H265"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "DV",
+          "HDR"
+        ],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [
+          "DV",
+          "HDR"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "HEVC"
+        ],
+        "factsLine": "WEB · HEVC",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "DV",
+          "HDR",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · DV · HDR · HEVC",
+          "size": null
+        },
+        "watchLabel": "4K · DV · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "DV",
+              "HDR"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "DOLBY_VISION"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f1-bl-rpu",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000069",
+        "name": "Saltwater.Meridian.2026.2160p.BluRay.BL+RPU.HDR10.TrueHD.7.1.HEVC"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "DV",
+          "HDR10"
+        ],
+        "audioPill": "TRUEHD 7.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DV",
+          "HDR10",
+          "TRUEHD 7.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "BluRay",
+          "HEVC"
+        ],
+        "factsLine": "BluRay · HEVC",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "BluRay",
+          "DV",
+          "HDR10",
+          "TrueHD",
+          "7.1",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "4K · BluRay · DV · HDR10 · TrueHD · 7.1 · HEVC",
+          "size": null
+        },
+        "watchLabel": "4K · DV · BluRay",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "DV",
+              "HDR10"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "DOLBY_VISION",
+              "HDR10"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f1-dv-p7-fel",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000006a",
+        "name": "Saltwater Meridian 2026 2160p UHD BluRay HEVC DV P7 FEL TrueHD 7.1"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "DV"
+        ],
+        "audioPill": "TRUEHD 7.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DV",
+          "TRUEHD 7.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "BluRay",
+          "HEVC"
+        ],
+        "factsLine": "BluRay · HEVC",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "BluRay",
+          "DV",
+          "TrueHD",
+          "7.1",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "4K · BluRay · DV · TrueHD · 7.1 · HEVC",
+          "size": null
+        },
+        "watchLabel": "4K · DV · BluRay",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "DV"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "DOLBY_VISION"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f1-bare-p5-is-not-dv",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "K2: Android shows DV here today; the display test narrows it on purpose",
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000006b",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 p5"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f2-hdr10p",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000006c",
+        "name": "Saltwater.Meridian.2026.2160p.WEB-DL.DV.HDR10P.DDP5.1.H265"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "DV",
+          "HDR10+"
+        ],
+        "audioPill": "DD+ 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DV",
+          "HDR10+",
+          "DD+ 5.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "HEVC"
+        ],
+        "factsLine": "WEB · HEVC",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "DV",
+          "HDR10+",
+          "DD+",
+          "5.1",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · DV · HDR10+ · DD+ · 5.1 · HEVC",
+          "size": null
+        },
+        "watchLabel": "4K · DV · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "DV",
+              "HDR10+"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "DOLBY_VISION",
+              "HDR10_PLUS"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f2-hdr10p-without-dv",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "owner decision 5: Android quick filters read HDR10P as HDR10+",
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000006d",
+        "name": "Saltwater.Meridian.2026.2160p.WEB-DL.HDR10P.DDP5.1.H265"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [
+          "HDR10+"
+        ],
+        "audioPill": "DD+ 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "HDR10+",
+          "DD+ 5.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "HEVC"
+        ],
+        "factsLine": "WEB · HEVC",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "HDR10+",
+          "DD+",
+          "5.1",
+          "HEVC"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · HDR10+ · DD+ · 5.1 · HEVC",
+          "size": null
+        },
+        "watchLabel": "4K · HDR · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "HDR10+"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "HDR10_PLUS"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f4-dd51",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000006e",
+        "name": "Saltwater.Meridian.2026.720p.WEB-DL.DD5.1.H.264"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": "DD 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DD 5.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "DD",
+          "5.1",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "720p · WEB · DD · 5.1 · H.264",
+          "size": null
+        },
+        "watchLabel": "720p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f5-channels-without-format-no-audio-pill",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000071",
+        "name": "Saltwater.Meridian.2026.720p.WEB-DL.5.1.H.264"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "5.1",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "720p · WEB · 5.1 · H.264",
+          "size": null
+        },
+        "watchLabel": "720p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f3-f6-dts-hd-ma-avc",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000006f",
+        "name": "Saltwater.Meridian.2026.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": "DTS-HD MA 5.1",
+        "junkWord": null,
+        "trailingPills": [
+          "DTS-HD MA 5.1"
+        ],
+        "showsCached": false,
+        "facts": [
+          "Remux",
+          "H.264"
+        ],
+        "factsLine": "Remux · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "Remux",
+          "DTS-HD MA",
+          "5.1",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · Remux · DTS-HD MA · 5.1 · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · Remux",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "codec-av1",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000070",
+        "name": "Saltwater.Meridian.2026.2160p.WEB-DL.AV1.Opus 6.2 GB"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "AV1",
+          "6.2 GB"
+        ],
+        "factsLine": "WEB · AV1 · 6.2 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "AV1"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · AV1",
+          "size": "6.2 GB"
+        },
+        "watchLabel": "4K · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "AV1"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AV1"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-seeds-peers",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000078",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeds 212 Peers 19"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "212 seeders"
+        ],
+        "factsLine": "WEB · H.264 · 212 seeders",
+        "displaySeeders": 212,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-seeders-pipe-leechers",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000079",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeders 640 | Leechers 51"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "640 seeders"
+        ],
+        "factsLine": "WEB · H.264 · 640 seeders",
+        "displaySeeders": 640,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-seeds-leech",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000007a",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeds 9 Leech 3"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "9 seeders"
+        ],
+        "factsLine": "WEB · H.264 · 9 seeders",
+        "displaySeeders": 9,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-seeders-colon-feeds-ranking",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000007b",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeders: 212"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "212 seeders"
+        ],
+        "factsLine": "WEB · H.264 · 212 seeders",
+        "displaySeeders": 212,
+        "rankingSeeders": 212,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-emoji-count-feeds-ranking",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000007c",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 👤 47"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "47 seeders"
+        ],
+        "factsLine": "WEB · H.264 · 47 seeders",
+        "displaySeeders": 47,
+        "rankingSeeders": 47,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-one-seeder",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "singular wording",
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000007d",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeds 1 Peers 0"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "1 seeder"
+        ],
+        "factsLine": "WEB · H.264 · 1 seeder",
+        "displaySeeders": 1,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-display-cap",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "seven digits, capped at 1,000,000",
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000007e",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeds 1234567 Peers 8"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "1,000,000 seeders"
+        ],
+        "factsLine": "WEB · H.264 · 1,000,000 seeders",
+        "displaySeeders": 1000000,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-eight-digits-rejected",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "the display reading takes 1 to 7 digits",
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000007f",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeds 12345678 Peers 8"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-rejected-the-bad-seed-2018",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000080",
+        "name": "The Bad Seed 2018 1080p WEB-DL x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-rejected-the-seed-2-2014",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000081",
+        "name": "The Seed 2 2014"
+      },
+      "expect": {
+        "qualityLabel": "Other",
+        "qualityPill": null,
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [],
+        "factsLine": "",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [],
+        "sourceDetail": {
+          "tags": "Other",
+          "size": null
+        },
+        "watchLabel": "Other",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "Unknown"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "UNKNOWN"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-rejected-the-bad-seeds-2018-pipe",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000082",
+        "name": "The Bad Seeds 2018 | 1080p WEB-DL x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "f8-direct-link-shows-no-seeders",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "the reading exists but the facts line shows seeders for torrents only",
+      "stream": {
+        "url": "https://media.invalid/fixture/131",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeds 50 Peers 3"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": true,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": 50,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264",
+          "Cached"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264 · Cached",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": "instant from cache",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "junk-cam-drops-audio",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000008c",
+        "name": "Saltwater.Meridian.2026.HDCAM.AAC2.0.x264"
+      },
+      "expect": {
+        "qualityLabel": "Other",
+        "qualityPill": null,
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "CAM",
+        "trailingPills": [
+          "CAM"
+        ],
+        "showsCached": false,
+        "facts": [
+          "H.264"
+        ],
+        "factsLine": "H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "AAC",
+          "H.264",
+          "CAM"
+        ],
+        "sourceDetail": {
+          "tags": "Other · AAC · H.264 · CAM",
+          "size": null
+        },
+        "watchLabel": "Other",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "junk-telesync-after-range",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "range pills still show; the junk word replaces the audio pill",
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000008d",
+        "name": "Saltwater.Meridian.2026.TELESYNC.1080p.HDR.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [
+          "HDR"
+        ],
+        "audioPill": null,
+        "junkWord": "TELESYNC",
+        "trailingPills": [
+          "HDR",
+          "TELESYNC"
+        ],
+        "showsCached": false,
+        "facts": [
+          "H.264"
+        ],
+        "factsLine": "H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "HDR",
+          "H.264",
+          "TS"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · HDR · H.264 · TS",
+          "size": null
+        },
+        "watchLabel": "1080p · HDR",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "HDR"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "HDR"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "junk-telecine",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000008e",
+        "name": "Saltwater Meridian 2026 TELECINE 720p x264"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "TELECINE",
+        "trailingPills": [
+          "TELECINE"
+        ],
+        "showsCached": false,
+        "facts": [
+          "H.264"
+        ],
+        "factsLine": "H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "H.264",
+          "TC"
+        ],
+        "sourceDetail": {
+          "tags": "720p · H.264 · TC",
+          "size": null
+        },
+        "watchLabel": "720p",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "junk-screener",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "000000000000000000000000000000000000008f",
+        "name": "Saltwater.Meridian.2026.DVDSCR.x264"
+      },
+      "expect": {
+        "qualityLabel": "Other",
+        "qualityPill": null,
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "SCREENER",
+        "trailingPills": [
+          "SCREENER"
+        ],
+        "showsCached": false,
+        "facts": [
+          "H.264"
+        ],
+        "factsLine": "H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "H.264",
+          "SCR"
+        ],
+        "sourceDetail": {
+          "tags": "Other · H.264 · SCR",
+          "size": null
+        },
+        "watchLabel": "Other",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "junk-workprint",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000090",
+        "name": "Saltwater.Meridian.2026.WORKPRINT.1080p.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "WORKPRINT",
+        "trailingPills": [
+          "WORKPRINT"
+        ],
+        "showsCached": false,
+        "facts": [
+          "H.264"
+        ],
+        "factsLine": "H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "H.264",
+          "Workprint"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · H.264 · Workprint",
+          "size": null
+        },
+        "watchLabel": "1080p",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "junk-r5",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000091",
+        "name": "Saltwater.Meridian.2026.R5.720p.x264"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "R5",
+        "trailingPills": [
+          "R5"
+        ],
+        "showsCached": false,
+        "facts": [
+          "H.264"
+        ],
+        "factsLine": "H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "H.264",
+          "R5"
+        ],
+        "sourceDetail": {
+          "tags": "720p · H.264 · R5",
+          "size": null
+        },
+        "watchLabel": "720p",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "junk-upscaled",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000092",
+        "name": "Saltwater.Meridian.2026.2160p.Upscaled.WEB-DL.DDP5.1.H265 9.4 GB"
+      },
+      "expect": {
+        "qualityLabel": "4K",
+        "qualityPill": "4K",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "UPSCALED",
+        "trailingPills": [
+          "UPSCALED"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "HEVC",
+          "9.4 GB"
+        ],
+        "factsLine": "WEB · HEVC · 9.4 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "DD+",
+          "5.1",
+          "HEVC",
+          "Upscaled"
+        ],
+        "sourceDetail": {
+          "tags": "4K · WEB · DD+ · 5.1 · HEVC · Upscaled",
+          "size": "9.4 GB"
+        },
+        "watchLabel": "4K · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "HEVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "languages-viewer-first",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000096",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.German.English.AAC.x264 4.4 GB Seeders: 33"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": "AAC",
+        "junkWord": null,
+        "trailingPills": [
+          "AAC"
+        ],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264",
+          "4.4 GB",
+          "33 seeders",
+          "EN DE"
+        ],
+        "factsLine": "WEB · H.264 · 4.4 GB · 33 seeders · EN DE",
+        "displaySeeders": 33,
+        "rankingSeeders": 33,
+        "languageCodes": [
+          "en",
+          "de"
+        ],
+        "flavorTags": [
+          "WEB",
+          "AAC",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · AAC · H.264",
+          "size": "4.4 GB"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "cache-uncached-marker",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a debrid link marked not cached",
+      "stream": {
+        "url": "https://media.invalid/fixture/151",
+        "name": "[RD download] Saltwater.Meridian.2026.1080p.WEB-DL.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "1080p · WEB · H.264",
+          "size": null
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-vostfr-is-subtitles",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "VOSTFR names French subtitles, not French audio",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a1",
+        "name": "Saltwater.Meridian.2026.1080p.BluRay.x264.VOSTFR"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "BluRay",
+          "H.264"
+        ],
+        "factsLine": "BluRay · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "BluRay",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · BluRay · H.264"
+        },
+        "watchLabel": "1080p · BluRay",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-legendado-is-subtitles",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "legendado names Portuguese subtitles, not Portuguese audio",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a2",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.Legendado"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-korsub-is-subtitles",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "KORSUB names Korean subtitles, not Korean audio",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a3",
+        "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264.KORSUB"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-title-word-is-not-audio",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "a language word in the title, before the year, is not an audio claim",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a4",
+        "name": "The.English.Harbor.2026.1080p.WEB-DL.x264"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · WEB · H.264"
+        },
+        "watchLabel": "1080p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "lang-title-word-then-audio-tag",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "note": "the title word is skipped; the audio tag after the year still counts",
+      "stream": {
+        "infoHash": "00000000000000000000000000000000000000a5",
+        "name": "The.Italian.Harbor.2026.1080p.BluRay.x264.Latino"
+      },
+      "expect": {
+        "qualityLabel": "1080p",
+        "qualityPill": "1080p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "BluRay",
+          "H.264",
+          "ES"
+        ],
+        "factsLine": "BluRay · H.264 · ES",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [
+          "es"
+        ],
+        "flavorTags": [
+          "BluRay",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "size": null,
+          "tags": "1080p · BluRay · H.264"
+        },
+        "watchLabel": "1080p · BluRay",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "media-server-junk-word",
+      "addon": "Home server",
+      "platforms": [
+        "apple",
+        "android"
+      ],
+      "note": "C2 and C5: a media server file with a low-quality name shows Direct, no CACHED pill, and still the junk word. The word is display only: each platform ranks it as before.",
+      "stream": {
+        "url": "https://media-server.invalid/fixture/junk",
+        "name": "Home server",
+        "vortxProvider": "fixture-media-server",
+        "description": "Direct Play · Saltwater.Meridian.2026.HDCAM.720p.x264.mkv · 1.4 GB"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "CAM",
+        "trailingPills": [
+          "CAM"
+        ],
+        "showsCached": false,
+        "facts": [
+          "H.264",
+          "Direct",
+          "1.4 GB"
+        ],
+        "factsLine": "H.264 · Direct · 1.4 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "H.264",
+          "Direct",
+          "CAM"
+        ],
+        "sourceDetail": {
+          "tags": "720p · H.264 · Direct · CAM",
+          "size": "1.4 GB"
+        },
+        "watchLabel": "720p",
+        "cacheReason": "instant from your server",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "displayDolbyVision": [
+    {
+      "text": "x264 p5",
+      "display": false,
+      "routing": true,
+      "note": "bare profile token"
+    },
+    {
+      "text": "| p8",
+      "display": false,
+      "routing": true,
+      "note": "bare profile token"
+    },
+    {
+      "text": "s01e05.p7",
+      "display": false,
+      "routing": true,
+      "note": "episode then a bare p7"
+    },
+    {
+      "text": "profile 8.1",
+      "display": false,
+      "routing": true,
+      "note": "profile without DV"
+    },
+    {
+      "text": "hdr10 p8",
+      "display": false,
+      "routing": true,
+      "note": "profile without DV"
+    },
+    {
+      "text": "2160p",
+      "display": false,
+      "routing": false,
+      "note": "resolution is not profile 5"
+    },
+    {
+      "text": "dv p7 fel",
+      "display": true,
+      "routing": true,
+      "note": "dv word"
+    },
+    {
+      "text": "p7 fel",
+      "display": true,
+      "routing": true,
+      "note": "profile 7 with its FEL layer"
+    },
+    {
+      "text": "p7.mel",
+      "display": true,
+      "routing": true,
+      "note": "profile 7 with its MEL layer"
+    },
+    {
+      "text": "dovi p5",
+      "display": true,
+      "routing": true,
+      "note": "dovi word"
+    },
+    {
+      "text": "dvhdr",
+      "display": true,
+      "routing": true,
+      "note": "dvhdr word"
+    },
+    {
+      "text": "dovihdr",
+      "display": true,
+      "routing": true,
+      "note": "dovihdr word"
+    },
+    {
+      "text": "bl+rpu",
+      "display": true,
+      "routing": true,
+      "note": "base layer plus RPU"
+    },
+    {
+      "text": "blrpu",
+      "display": true,
+      "routing": true,
+      "note": "base layer plus RPU"
+    },
+    {
+      "text": "dv.p8",
+      "display": true,
+      "routing": true,
+      "note": "dv word"
+    },
+    {
+      "text": "dvp8.1",
+      "display": true,
+      "routing": true,
+      "note": "profile next to dv"
+    },
+    {
+      "text": "dolby.vision",
+      "display": true,
+      "routing": true,
+      "note": "spelled-out name"
+    },
+    {
+      "text": "dolbyvision",
+      "display": true,
+      "routing": true,
+      "note": "spelled-out name"
+    },
+    {
+      "text": "the dv8 crew",
+      "display": true,
+      "routing": true,
+      "note": "reads as DV under both tests (pre-existing)"
+    }
+  ]
+}

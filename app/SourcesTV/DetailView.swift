@@ -5054,32 +5054,17 @@ struct CoreStreamList: View {
 
     private func streamLabel(_ addon: String, _ stream: CoreStream, enabled: Bool, pinned: Bool = false,
                              debridCached: Bool = false, lastPlayed: Bool = false) -> some View {
-        // Cached when EITHER the native coordinator confirmed this raw torrent's hash OR the add-on's own
-        // text advertises it cached (⚡ / [RD+] / "cached" / …). Owner plays pre-resolved debrid-ADDON links,
-        // so the hash check finds nothing; the text-marker path is what lights the badge. `signature` is the
-        // public wrapper over the private `qualityText` `isCached` parses internally.
-        let cached = debridCached || StreamRanking.isCached(stream, StreamRanking.signature(stream))
+        // One parse per row: the quality, range and audio pills, the facts line and the CACHED pill. Cached
+        // when EITHER the native coordinator confirmed this raw torrent's hash OR the add-on's own text
+        // advertises it cached (⚡ / [RD+] / "cached" / …), and never for the viewer's own media server.
+        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 30))
                 .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    if pinned {
-                        Image(systemName: "pin.fill").font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(Theme.Palette.accent)
-                    }
-                    // #134: the exact source this title/episode last played, so returning to the page shows
-                    // which file the viewer chose instead of the list looking reset to source 0. Accent tint
-                    // (like CACHED) so it reads as a status, plus a checkmark glyph for a scan-at-a-glance mark.
-                    if lastPlayed { badge("✓ PLAYED", accent: true) }
-                    badge(addon.uppercased())
-                    if stream.isTorrent { badge("TORRENT") }
-                    // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent)
-                    // OR the add-on already advertises the source as cached. Accent tint sets it apart from
-                    // the neutral add-on/torrent badges; only shown when cached.
-                    if cached { badge("⚡ CACHED", accent: true) }
-                }
+                TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent, pinned: pinned,
+                                     lastPlayed: lastPlayed, compact: compactLabels)
                 if compactLabels {
                     // Compact rows (#117): one parsed line ("4K · Remux · DV · Atmos · 12.4 GB") from the
                     // SAME StreamRanking parse that powers the Watch affordances, instead of the add-on's
@@ -5112,21 +5097,6 @@ struct CoreStreamList: View {
             RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                 .strokeBorder(Theme.Palette.accent.opacity(0.55), lineWidth: lastPlayed ? 2 : 0)
         )
-    }
-
-    @ViewBuilder private func badge(_ text: String, accent: Bool = false) -> some View {
-        let label = Text(text).font(Theme.Typography.eyebrow).tracking(1)
-            .padding(.horizontal, 10).padding(.vertical, 4)
-            .foregroundStyle(accent ? Theme.Palette.accent : Theme.Palette.textSecondary)
-        if accent {
-            // The accent badge (CACHED) carries meaning through its ember tint, so it stays a SOLID accent
-            // pill rather than glass (mirrors the iOS iOSStreamLabel badge split).
-            label.background(Theme.Palette.accent.opacity(0.22), in: Capsule())
-        } else {
-            // Neutral badges (add-on name, TORRENT) become badge-alpha glass pills so they read as raised
-            // chrome; the flat shadow keeps them inline without floating.
-            label.vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat)
-        }
     }
 
     /// Torrents: ask the embedded server to start fetching peers before playback. No-op for url/debrid.

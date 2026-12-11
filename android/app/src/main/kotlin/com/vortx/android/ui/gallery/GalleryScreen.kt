@@ -218,12 +218,13 @@ private fun SourceRowStates() {
     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
         SourceRow(
             addon = "Torrentio", title = "Movie.Title.2024.2160p.UHD.BluRay.x265-GROUP",
-            quality = "4K", isTorrent = true, flavorTags = listOf("HDR10", "Atmos"), size = "18.2 GB",
+            quality = "4K", isTorrent = true, pills = listOf("HDR10", "ATMOS 7.1"),
+            facts = listOf("BluRay", "HEVC", "18.2 GB", "212 seeders"),
             onClick = {},
         )
         SourceRow(
             addon = "Real-Debrid", title = "Movie.Title.2024.1080p.WEB-DL.x264-GROUP",
-            quality = "1080p", flavorTags = listOf("DDP5.1"), size = "3.1 GB",
+            quality = "1080p", pills = listOf("DD+ 5.1"), facts = listOf("WEB", "H.264", "3.1 GB"), cached = true,
             onClick = {},
         )
         SourceRow(addon = "Resolving", title = "Disabled while a resolve is in flight", onClick = {}, enabled = false)

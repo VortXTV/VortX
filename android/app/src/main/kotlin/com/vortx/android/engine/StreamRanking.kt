@@ -376,35 +376,62 @@ object StreamRanking {
     }
 
     /// The flavour tags WITHOUT the resolution label (Remux · HDR · Atmos · HEVC · Cached, plus a junk
-    /// class when the source ranks at the bottom), for the source row's detail line. Mirrors Apple
+    /// class when the name reads as a low-quality release), for the source row's detail line. Mirrors Apple
     /// `flavorTags`.
     fun flavorTags(source: StreamSource): List<String> {
         val t = qualityText(source)
         val tags = mutableListOf<String>()
         if (t.contains("remux")) tags += "Remux"
         else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-        else if (boundedMatch(t, "web")) tags += "WEB"
-        if (isDolbyVisionText(t)) tags += "DV"
-        if (t.contains("hdr10+") || t.contains("hdr10plus")) tags += "HDR10+"
+        else if (boundedMatch(t, WEB_CLASS)) tags += "WEB"
+        // The display test, not the router's wide one: a bare "p5" or "p8" is not a Dolby Vision pill.
+        if (isDolbyVisionDisplayText(t)) tags += "DV"
+        if (t.contains("hdr10+") || t.contains("hdr10plus") || boundedMatch(t, "hdr10p")) tags += "HDR10+"
         else if (t.contains("hdr10")) tags += "HDR10"
         else if (t.contains("hdr")) tags += "HDR"
-        if (t.contains("atmos")) tags += "Atmos"
-        else if (t.contains("truehd") || t.contains("true-hd")) tags += "TrueHD"
-        else if (t.contains("dts-hd") || t.contains("dts hd") || t.contains("dtshd")) tags += "DTS-HD"
-        else if (t.contains("dts")) tags += "DTS"
-        else if (t.contains("eac3") || t.contains("e-ac3") || t.contains("ddp") || t.contains("dd+")) tags += "DD+"
-        if (t.contains("hevc") || t.contains("x265") || t.contains("h265") || t.contains("h.265")) tags += "HEVC"
-        else if (boundedMatch(t, "av1")) tags += "AV1"
-        else if (t.contains("x264") || t.contains("h264") || t.contains("h.264")) tags += "H.264"
+        audioFormatTag(t)?.let { tags += it }
+        channelTag(t)?.let { tags += it }
+        codecTag(t)?.let { tags += it }
         // A media-server copy is direct-play from your own box, not a debrid cache: label it honestly
-        // ("Direct") and never as "Cached", and skip the junk class (it is the user's own file).
-        if (source.isMediaServer) {
-            tags += "Direct"
-        } else {
-            if (isCached(source, t)) tags += "Cached"
-            junkClass(t)?.let { tags += it }
-        }
+        // ("Direct") and never as "Cached".
+        if (source.isMediaServer) tags += "Direct"
+        else if (isCached(source, t)) tags += "Cached"
+        // The junk class names the file, so it shows on a media server copy too, as on Apple. Display only:
+        // the score still skips the junk penalty for a media server.
+        junkClass(t)?.let { tags += it }
         return tags
+    }
+
+    /// The one audio format a row names, best first. "DTS-HD.MA" reads DTS-HD MA, and "DD5.1" reads DD
+    /// (a digit after DD defeats a plain word boundary). AAC needs no letter on either side, so "AAC2.0"
+    /// and "HE-AAC" read AAC while a name such as "Isaac" does not. Mirrors Apple `flavorTags`, which
+    /// still reads any "aac".
+    private fun audioFormatTag(t: String): String? = when {
+        t.contains("atmos") -> "Atmos"
+        t.contains("truehd") || t.contains("true-hd") -> "TrueHD"
+        matches(t, """dts[ .-]?hd[ .-]?ma""") -> "DTS-HD MA"
+        t.contains("dts-hd") || t.contains("dts hd") || t.contains("dtshd") -> "DTS-HD"
+        t.contains("dts") -> "DTS"
+        t.contains("eac3") || t.contains("e-ac3") || t.contains("ddp") || t.contains("dd+") -> "DD+"
+        t.contains("ac3") || matches(t, """(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))""") -> "DD"
+        matches(t, """(?<![a-z])aac(?![a-z])""") -> "AAC"
+        else -> null
+    }
+
+    /// The channel layout, never a size ("17.1 GB", "7.1 GB") or a profile run into a resolution
+    /// ("p7.1080p"). Mirrors Apple `flavorTags`.
+    private fun channelTag(t: String): String? = when {
+        matches(t, """(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))""") -> "7.1"
+        matches(t, """(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))""") -> "5.1"
+        else -> null
+    }
+
+    /// The video codec, best first; a bounded "AVC" reads H.264. Mirrors Apple `flavorTags`.
+    private fun codecTag(t: String): String? = when {
+        t.contains("hevc") || t.contains("x265") || t.contains("h265") || t.contains("h.265") -> "HEVC"
+        boundedMatch(t, "av1") -> "AV1"
+        t.contains("x264") || t.contains("h264") || t.contains("h.264") || boundedMatch(t, "avc") -> "H.264"
+        else -> null
     }
 
     /// The parsed file size ("12.4 GB" / "850 MB"), or null when the add-on didn't advertise one. Mirrors
@@ -429,11 +456,11 @@ object StreamRanking {
     fun watchLabel(source: StreamSource): String {
         val t = qualityText(source)
         val tags = mutableListOf(qualityLabel(source))
-        if (isDolbyVisionText(t)) tags += "DV"
+        if (isDolbyVisionDisplayText(t)) tags += "DV"
         else if (t.contains("hdr")) tags += "HDR"
         if (t.contains("remux")) tags += "Remux"
         else if (t.contains("bluray") || t.contains("blu-ray")) tags += "BluRay"
-        else if (boundedMatch(t, """web[ .\-_]?(dl|rip)?""")) tags += "WEB"
+        else if (boundedMatch(t, WEB_CLASS)) tags += "WEB"
         return tags.joinToString(" · ")
     }
 
@@ -444,7 +471,8 @@ object StreamRanking {
     fun pickReason(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): String? {
         val t = qualityText(source)
         val why = mutableListOf<String>()
-        if (isCached(source, t)) why += "instant from cache"
+        // The viewer's own media server is instant because it is theirs, not because a service cached it.
+        if (isCached(source, t)) why += if (source.isMediaServer) "instant from your server" else "instant from cache"
         if (prefs.typeOrder.firstOrNull() == sourceType(source, t)) why += "your preferred source type"
         prefs.preferTerms.firstOrNull { t.contains(it) }?.let { why += "preferred: $it" }
         if (prefs.avoidBehavior == "rank") {
@@ -456,6 +484,50 @@ object StreamRanking {
         }
         return if (why.isEmpty()) null else why.joinToString(" · ")
     }
+
+    /// The pills and the facts line one source row shows, read from a single [flavorTags] call. Seeders
+    /// come from the display-only [displaySeeders] reading and show for torrents only; the viewer's first
+    /// audio language leads the advertised language codes. Display only: ranking never reads it.
+    fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
+        SourceRowFacts.from(
+            tags = flavorTags(source),
+            qualityLabel = qualityLabel(source),
+            size = sizeText(source),
+            seeders = if (source.isTorrent) displaySeeders(source) else null,
+            languageCodes = audioLanguageCodes(qualityText(source)),
+            viewerLanguage = prefs.audioLanguages.firstOrNull(),
+        )
+
+    /// The audio language codes a row shows, read the way [languageScore] reads audio: only in the technical
+    /// tags after the year or resolution, so a title word ("The English Patient") is not a language, and
+    /// without the subtitle tags (VOSTFR, legendado, korsub). [languageCodesAdvertised] stays as it is for
+    /// the language index. Mirrors Apple `audioLanguageCodes`.
+    private fun audioLanguageCodes(text: String): List<String> {
+        val tags = technicalTags(text)
+        return langTokens.keys.filter { claimsAudioLanguage(tags, it) }.sorted()
+    }
+
+    /// "1 seeder", "1,402 seeders": en-US grouping on every device so all platforms print the same text.
+    fun seedersText(count: Int): String = SourceRowFacts.seedersText(count)
+
+    /// The row's facts with formats spelled out for a screen reader ("Dolby Vision, HDR10 plus, ...").
+    fun spokenRowFacts(facts: SourceRowFacts): String = SourceRowFacts.spoken(facts)
+
+    /// Display-only seeder reading for the facts line: [seederCount] first, then the colon-less plural forms
+    /// "seeds N" or "seeders N", only when a peers or leech token follows, so "The Bad Seed 2018" never
+    /// reads as seeders. Capped at 1,000,000. Ranking, Sort by Seeders, the hide-dead filter and the
+    /// source-index upload keep [seederCount] and its colon rule.
+    fun displaySeeders(source: StreamSource): Int? {
+        val text = qualityText(source)
+        seederCount(text)?.let { return it }
+        val digits = re(DISPLAY_SEEDERS).find(text)?.groupValues?.getOrNull(1) ?: return null
+        return digits.toLongOrNull()?.let { minOf(it, 1_000_000L).toInt() }
+    }
+
+    /// True when [text] names Dolby Vision for a row's DV pill: the router's wide test without its bare
+    /// profile branch, so "x264 p5" or "s01e05.p7" is not DV, while "dv p7 fel", "p7 fel", "dvhdr" and
+    /// "bl+rpu" are. Routing and the ranking bonus keep the wide [isDolbyVision].
+    fun isDolbyVisionDisplay(text: String): Boolean = isDolbyVisionDisplayText(text.lowercase())
 
     /// True when a source advertises Dolby Vision (the only pre-play DV signal, a text parse). Mirrors
     /// Apple `isDolbyVision`.
@@ -1103,6 +1175,19 @@ object StreamRanking {
     /// Mirrors Apple `isDolbyVision`.
     private fun isDolbyVisionText(text: String): Boolean =
         matches(text, """(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bp(?:rofile[ ._-]?)?[578](?:\.[0-9])?\b|\bdv[ ._-]?p?[578]\b)""")
+
+    /// The display Dolby Vision test on lowercase text (see [isDolbyVisionDisplay]).
+    private fun isDolbyVisionDisplayText(text: String): Boolean = matches(text, DISPLAY_DOLBY_VISION)
+
+    /// Bounded release-class "WEB" token (WEB, WEB-DL, WEBRip, WEBHD, WEBCap), the same form [watchLabel]
+    /// reads. Bounded, so a title word such as "Webster" is not the WEB class (Apple still reads any "web").
+    private const val WEB_CLASS = """web[ .\-_]?(dl|rip|hd|cap)?"""
+
+    private const val DISPLAY_DOLBY_VISION =
+        """(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)"""
+
+    private const val DISPLAY_SEEDERS =
+        """(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))"""
 
     /// File size in GB, folding "GiB"/"GB"; 0 when absent or only MB-sized. Clamped so adversarial text
     /// can't overflow. Mirrors Apple `sizeGB`.
