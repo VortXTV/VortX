@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Subtitle timing core: the Apple mirror of the shared timing contract, the pure timing math, the state
-# machine and the saved hand timings, replayed against the shared vectors file. Whole production files; no
+# machine, the saved hand timings and the two hand tools, replayed against the shared vectors file. Whole production files; no
 # app build, network, player or engine. The saved timing checks run on a private defaults file inside this
 # runner's temporary build folder; the app's own saved data and the preferences folder are never touched.
 # Usage: scripts/test-subtitle-timing-core.sh [path/to/subtitle-timing-vectors.json]
@@ -33,7 +33,9 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/Sources/Player/SubtitleTimingScope.swift \
   app/Sources/Player/SubtitleOffsetMemory.swift \
   app/SourcesShared/SubtitleTimingMemory.swift \
+  app/SourcesShared/SubtitleTimingTools.swift \
   app/Tests/SubtitleTimingMathTests.swift \
   app/Tests/SubtitleTimingStateTests.swift \
-  app/Tests/SubtitleTimingMemoryTests.swift -o "$core_dir/core"
+  app/Tests/SubtitleTimingMemoryTests.swift \
+  app/Tests/SubtitleTimingToolsTests.swift -o "$core_dir/core"
 SUBTITLE_TIMING_MEMORY_DEFAULTS="$PWD/$core_dir/memory-defaults" "$core_dir/core" "$vectors"

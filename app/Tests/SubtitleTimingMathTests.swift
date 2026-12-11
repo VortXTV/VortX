@@ -147,10 +147,9 @@ private func nearly(_ actual: Double?, _ expected: Double) -> Bool {
 private let handledGroups: Set<String> = [
     "formatDelay", "lineAnchorHand", "earHand", "ratio", "retime", "srt", "observedCorrection",
     "mountLedger", "timingPage", "transitions", // replayed by SubtitleTimingStateTests (A2)
+    "lineTool", "earTool", "lineWindow", // replayed by SubtitleTimingToolsTests (A7)
 ]
-private let laterGroups: Set<String> = [
-    "lineTool", "earTool", "lineWindow", // line and ear tools (A7)
-]
+private let laterGroups: Set<String> = []
 
 @main enum SubtitleTimingMathTests {
     @MainActor static func main() throws {
@@ -294,6 +293,10 @@ private let laterGroups: Set<String> = [
         let state = try SubtitleTimingStateTests.run(vectorsData: vectorsData, contractData: Data(contentsOf: contractURL))
         checks += state.checks
         failures += state.failures
+
+        let tools = try SubtitleTimingToolsTests.run(vectorsData: vectorsData)
+        checks += tools.checks
+        failures += tools.failures
 
         // The runner works from the repository root, which the saved timing tests read sources from.
         let memory = try SubtitleTimingMemoryTests.run(contractData: Data(contentsOf: contractURL),
