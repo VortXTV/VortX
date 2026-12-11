@@ -206,6 +206,8 @@ struct RootView: View {
 
     /// How long a parked link may wait for a Kids profile's Continue Watching before it is dropped.
     private static let linkHoldLimit: TimeInterval = 10
+    /// How often a held link is looked at again while it waits.
+    private static let linkHoldPoll: TimeInterval = 1
 
     private enum ShellDismissalReason {
         case user
@@ -503,12 +505,26 @@ struct RootView: View {
     private func holdLink(_ target: DeepLinkDetailTarget) {
         guard let hold = linkHold, hold.target == target else {
             linkHold = LinkHold(target: target, since: Date())
-            // One more look once the limit has passed, so a selection that never loads still ends the wait.
-            DispatchQueue.main.asyncAfter(deadline: .now() + Self.linkHoldLimit + 0.5) { syncShellCover() }
+            lookAgainWhileHeld(target)
             return
         }
         guard Date().timeIntervalSince(hold.since) > Self.linkHoldLimit else { return }
         dropLink(target)
+    }
+
+    /// Looks at a held link again every second while it waits, and once more just after the limit. The engine's
+    /// Continue Watching announces itself, but a selection from Trakt or SIMKL does not, so without these looks a
+    /// Kids profile on either would wait the whole limit for a link it may open; and a selection that never loads
+    /// still ends the wait. A look does nothing once the link is presented, dropped or replaced.
+    private func lookAgainWhileHeld(_ target: DeepLinkDetailTarget) {
+        let delays: [TimeInterval] = Array(stride(from: Self.linkHoldPoll, to: Self.linkHoldLimit, by: Self.linkHoldPoll))
+            + [Self.linkHoldLimit + 0.5]
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard linkHold?.target == target else { return }
+                syncShellCover()
+            }
+        }
     }
 
     /// Forgets `target` without presenting anything. Only the exact link decided is cleared; a newer one stays parked.

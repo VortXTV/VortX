@@ -3188,8 +3188,14 @@ LINK_DECISION_ARMS = ("case .present(let action): linkHold = nil next = .deepLin
 PRESENTED_LINK = ("case .deepLink(let target, _): guard shellVisible, router.detailTarget == target else { "
                   "beginHostDismissal(); return }")
 HOLD_BODY = ("guard let hold = linkHold, hold.target == target else { linkHold = LinkHold(target: target, since: Date()) "
-             "DispatchQueue.main.asyncAfter(deadline: .now() + Self.linkHoldLimit + 0.5) { syncShellCover() } return } "
+             "lookAgainWhileHeld(target) return } "
              "guard Date().timeIntervalSince(hold.since) > Self.linkHoldLimit else { return } dropLink(target)")
+LOOK_AGAIN = "private func lookAgainWhileHeld(_ target: DeepLinkDetailTarget)"
+LOOK_AGAIN_BODY = ("let delays: [TimeInterval] = Array(stride(from: Self.linkHoldPoll, to: Self.linkHoldLimit, "
+                   "by: Self.linkHoldPoll)) + [Self.linkHoldLimit + 0.5] for delay in delays { "
+                   "DispatchQueue.main.asyncAfter(deadline: .now() + delay) { guard linkHold?.target == target else "
+                   "{ return } syncShellCover() } }")
+HOLD_POLL = "private static let linkHoldPoll: TimeInterval = 1"
 DROP_BODY = ('linkHold = nil DiagnosticsLog.log("deeplink", "dropped for a Kids profile") '
              "guard router.detailTarget == target else { return } router.detailTarget = nil")
 HOLD_LIMIT = "private static let linkHoldLimit: TimeInterval = 10"
@@ -3257,7 +3263,9 @@ def link_decision_contract(root: str, router: str, sources: Dict[str, str]) -> N
     the action it asked for. `syncShellCover` decides once the profile picker and a PIN have run: a trailer only for
     a title this app itself published as recommended while trailers are on, nothing for a Kids profile outside its
     own Continue Watching, and a wait while that profile's selection loads. A held link is looked at again when
-    Continue Watching changes and is dropped once it has waited longer than ten seconds.
+    Continue Watching changes and every second while it waits, so a selection from Trakt or SIMKL, which the
+    engine's publisher does not announce, presents it within a second; it is dropped once it has waited longer
+    than ten seconds.
     """
     if app_calls(sources, "linkDecision") != [("app/SourcesTV/RootTabView.swift", "syncShellCover")]:
         raise ValueError("the link decision is not taken in syncShellCover alone")
@@ -3274,6 +3282,8 @@ def link_decision_contract(root: str, router: str, sources: Dict[str, str]) -> N
         raise ValueError("a link is presented other than as decided")
     if squeeze(block(code, HOLD_LINK)) != HOLD_BODY or HOLD_LIMIT not in squeeze(code):
         raise ValueError("a held link is not dropped once it has waited longer than ten seconds")
+    if squeeze(block(code, LOOK_AGAIN)) != LOOK_AGAIN_BODY or HOLD_POLL not in squeeze(code):
+        raise ValueError("a held link is not looked at again every second while it waits")
     if squeeze(block(text, DROP_LINK)) != DROP_BODY:
         raise ValueError("a dropped link is not forgotten, or a newer parked link is cleared with it")
     if squeeze(block(code, KIDS_CONTINUE_WATCHING)) != KIDS_BODY:
@@ -3384,6 +3394,9 @@ def _() -> None:
                                             "            case .hold:\n                linkHold = nil\n"), router, sources)
     rejects(link_decision_contract, changed(root, HOLD_LIMIT + "\n",
                                             HOLD_LIMIT.replace("= 10", "= 60") + "\n"), router, sources)
+    rejects(link_decision_contract, changed(root, HOLD_POLL + "\n", HOLD_POLL.replace("= 1", "= 5") + "\n"),
+            router, sources)
+    rejects(link_decision_contract, changed(root, " + [Self.linkHoldLimit + 0.5]", ""), router, sources)
     rejects(link_decision_contract, changed(root, "!snapshot.selection.items.isEmpty", "true"), router, sources)
     rejects(link_decision_contract, changed(root, "            guard linkHold != nil else { return }\n", ""), router, sources)
     rejects(link_decision_contract, changed(root, "        guard router.detailTarget == target else { return }\n"
