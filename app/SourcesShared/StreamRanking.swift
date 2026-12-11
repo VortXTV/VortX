@@ -340,12 +340,14 @@ enum StreamRanking {
                      preserveChosenRelease: Bool = false,
                      desiredAudioLanguage: String? = nil,
                      qualityFloor: Int? = nil,
+                     keepInstantSource: Bool = false,
                      providerPenalty: ((String) -> Bool)? = nil,
                      debridCachedHashes: Set<String> = []) -> CoreStream? {
         if preserveChosenRelease {
             return rankedCandidates(groups, continuity: hint, binge: binge, pin: pin, sticky: sticky,
                                     stickyAuthoritative: stickyAuthoritative, preserveChosenRelease: true,
                                     desiredAudioLanguage: desiredAudioLanguage, qualityFloor: qualityFloor,
+                                    keepInstantSource: keepInstantSource,
                                     providerPenalty: providerPenalty, debridCachedHashes: debridCachedHashes).first
         }
         let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes)
@@ -393,6 +395,7 @@ enum StreamRanking {
                                  preserveChosenRelease: Bool = false,
                                  desiredAudioLanguage: String? = nil,
                                  qualityFloor: Int? = nil,
+                                 keepInstantSource: Bool = false,
                                  providerPenalty: ((String) -> Bool)? = nil,
                                  debridCachedHashes: Set<String> = []) -> [CoreStream] {
         // The actual selected audio owns binge ranking, including the optional preferred-audio filter.
@@ -403,6 +406,7 @@ enum StreamRanking {
                 rankedCandidates(groups, continuity: hint, binge: binge, pin: pin, sticky: sticky,
                                  stickyAuthoritative: stickyAuthoritative, preserveChosenRelease: true,
                                  desiredAudioLanguage: desiredAudioLanguage, qualityFloor: qualityFloor,
+                                 keepInstantSource: keepInstantSource,
                                  providerPenalty: providerPenalty, debridCachedHashes: debridCachedHashes)
             }
         }
@@ -434,8 +438,10 @@ enum StreamRanking {
         // Only binge/preload and batch callers opt in. Source-list presentation and fresh auto-picks
         // retain their normal ordering. This is a preference partition, never a filter: unavailable
         // matching releases leave the generic candidates available for the existing failure ladder.
+        // `keepInstantSource` is the owner's source-class rule for automatic binge picks: the episode being
+        // watched played from a non-P2P source, so raw P2P torrents follow every non-P2P row.
         let releaseOrdered: [CoreStream]
-        if preserveChosenRelease, sticky != nil || desiredAudioLanguage != nil {
+        if preserveChosenRelease, sticky != nil || desiredAudioLanguage != nil || keepInstantSource {
             // Keep the group beside its stream: identical URLs/stream IDs from two add-ons do not
             // identify which add-on supplied the row. Avoid an O(n²) reverse lookup as well.
             releaseOrdered = pairs.enumerated().map { entry in
@@ -455,14 +461,16 @@ enum StreamRanking {
                     + healthPenalty(addon: addon, isUnhealthy: providerPenalty)
                 let compatible = !continuityLanguageMismatch(stream, desired: desiredAudioLanguage)
                 let meetsFloor = ChosenReleaseContinuityPolicy.meetsFloor(resolution: resolutionRank(stream), floor: qualityFloor)
+                let instant = !keepInstantSource || !isPeerToPeer(stream, debridCachedHashes: debridCachedHashes)
                 return (stream: stream, offset: entry.offset, pinned: pinned, priority: priority, rank: rank,
-                        compatible: compatible, meetsFloor: meetsFloor)
+                        compatible: compatible, meetsFloor: meetsFloor, instant: instant)
             }.sorted {
                 ChosenReleaseContinuityPolicy.precedes(
                     pinned: $0.pinned, priority: $0.priority, rank: $0.rank, offset: $0.offset, meetsFloor: $0.meetsFloor,
                     otherPinned: $1.pinned, otherPriority: $1.priority, otherRank: $1.rank, otherOffset: $1.offset,
                     otherMeetsFloor: $1.meetsFloor,
-                    languageCompatible: $0.compatible, otherLanguageCompatible: $1.compatible
+                    languageCompatible: $0.compatible, otherLanguageCompatible: $1.compatible,
+                    instant: $0.instant, otherInstant: $1.instant
                 )
             }.map { $0.stream }
         } else {
@@ -1306,6 +1314,13 @@ enum StreamRanking {
         isCached(s, qualityText(s), debridCachedHashes: debridCachedHashes)
     }
 
+    /// A raw torrent that would play peer to peer: no add-on link, and not held cached by the viewer's debrid
+    /// service (a confirmed-cached hash resolves through debrid at play time). Cached and uncached debrid
+    /// links, usenet, media servers and direct HTTP are never peer to peer. The binge source-class rule keys on it.
+    static func isPeerToPeer(_ s: CoreStream, debridCachedHashes: Set<String> = []) -> Bool {
+        s.isTorrent && !isCached(s, qualityText(s), debridCachedHashes: debridCachedHashes)
+    }
+
     /// The resolution tier of the best CACHED (instant) playable source across the loaded groups, or 0
     /// when nothing cached is loaded yet. The auto-failover uses this as the ceiling reference so it
     /// never hops down more than one tier below a genuinely-cached higher-quality option that exists.
@@ -1875,16 +1890,22 @@ struct SourceRowFacts: Equatable, Sendable {
 /// Opaque add-on binge groups are compared for equality only, and scoped to their add-on when known.
 /// No previous episode URL or provider-specific parsing participates in next-episode selection.
 enum ChosenReleaseContinuityPolicy {
-    /// The chosen add-on leads; within it the chosen resolution or better leads, so one fallback episode can
-    /// never become the next episode's baseline; then the exact release, then the generic rank.
+    /// After the chosen audio language, the source class: when the watched episode played from a non-P2P source
+    /// the caller marks raw P2P torrents `instant: false`, and they follow every non-P2P row, pinned, chosen or
+    /// not. Then the pin and the chosen add-on lead. Within the chosen add-on the chosen resolution or better
+    /// leads, so one fallback episode can never become the next episode's baseline; outside it the label floor
+    /// does not reorder rows, the source-type tier and cache order (the generic rank) decide. Then the exact
+    /// release, then the generic rank.
     static func precedes(pinned: Bool, priority: Int, rank: Int, offset: Int, meetsFloor: Bool = true,
                          otherPinned: Bool, otherPriority: Int, otherRank: Int, otherOffset: Int, otherMeetsFloor: Bool = true,
-                         languageCompatible: Bool = true, otherLanguageCompatible: Bool = true) -> Bool {
+                         languageCompatible: Bool = true, otherLanguageCompatible: Bool = true,
+                         instant: Bool = true, otherInstant: Bool = true) -> Bool {
         if languageCompatible != otherLanguageCompatible { return languageCompatible }
+        if instant != otherInstant { return instant }
         if pinned != otherPinned { return pinned }
         let chosenAddon = priority >= 2, otherChosenAddon = otherPriority >= 2
         if chosenAddon != otherChosenAddon { return chosenAddon }
-        if meetsFloor != otherMeetsFloor { return meetsFloor }
+        if chosenAddon, meetsFloor != otherMeetsFloor { return meetsFloor }
         if priority != otherPriority { return priority > otherPriority }
         if rank != otherRank { return rank > otherRank }
         return offset < otherOffset

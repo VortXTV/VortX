@@ -34,6 +34,16 @@ enum SeriesSourceSticky {
         var audioLanguage: String? = nil
         /// The chosen release's resolution, a floor for later episodes so one fallback cannot lower the binge.
         var resolution: Int? = nil
+        /// The source class of the episode being watched, observed at its accepted first frame.
+        var watchedClass: WatchedClass? = nil
+    }
+
+    /// The owner's source-class rule: after an episode played from a non-P2P source (cached debrid, usenet, a
+    /// media server, direct HTTP), an automatic binge pick never takes a raw P2P torrent while any non-P2P
+    /// row exists for the next episode. Only a raw torrent served peer to peer is `peerToPeer`.
+    enum WatchedClass: String, Codable, Sendable {
+        case instant
+        case peerToPeer
     }
 
     struct Snapshot: Equatable, Sendable {
@@ -43,7 +53,24 @@ enum SeriesSourceSticky {
         let bingeGroup: String?
         let audioLanguage: String?
         let resolution: Int?
+        var watchedClass: WatchedClass? = nil
         var source: (addon: String?, bingeGroup: String?) { (addon, bingeGroup) }
+        /// Automatic binge ranking keeps raw P2P torrents behind every non-P2P row.
+        var keepsInstantSource: Bool { watchedClass == .instant }
+    }
+
+    /// The class of the file that just rendered. A raw torrent row the debrid service resolved plays as a
+    /// debrid link; the local torrent engine serving the file is peer to peer whatever the row looked like.
+    static func watchedClass(isTorrent: Bool, debridResolved: Bool, servedByTorrentEngine: Bool) -> WatchedClass {
+        servedByTorrentEngine || (isTorrent && !debridResolved) ? .peerToPeer : .instant
+    }
+
+    /// An automatic pick never moves an instant series to P2P: one forced torrent episode (nothing else
+    /// answered) must not teach the binge to leave instant sources. The viewer's own pick, a series with no
+    /// class yet, or an automatic instant episode records its class.
+    static func shouldRecordWatchedClass(_ observed: WatchedClass, existing: WatchedClass?, explicit: Bool) -> Bool {
+        guard existing != observed else { return false }
+        return explicit || existing == nil || observed == .instant
     }
 
     /// One immutable selection context follows the asynchronous prepare/resolve transaction.
@@ -65,7 +92,7 @@ enum SeriesSourceSticky {
         let choice = choices[seriesKey]
         return Snapshot(seriesKey: seriesKey, profile: profile, addon: choice?.addon,
                         bingeGroup: choice?.bingeGroup, audioLanguage: choice?.audioLanguage,
-                        resolution: choice?.resolution)
+                        resolution: choice?.resolution, watchedClass: choice?.watchedClass)
     }
 
     @MainActor
@@ -152,8 +179,16 @@ enum SeriesSourceSticky {
         let (profile, existing) = loaded()
         var dict = existing
         dict[seriesKey] = Choice(addon: addon, bingeGroup: bingeGroup, ts: Date(),
-                                 audioLanguage: existing[seriesKey]?.audioLanguage, resolution: resolution)
-        if dict.count > maxSeries {   // cap per profile, least recently chosen out
+                                 audioLanguage: existing[seriesKey]?.audioLanguage, resolution: resolution,
+                                 watchedClass: existing[seriesKey]?.watchedClass)
+        store(dict, profile: profile)
+    }
+
+    /// Cap per profile (least recently chosen out), then cache and persist in this owner turn.
+    @MainActor
+    private static func store(_ choices: [String: Choice], profile: String) {
+        var dict = choices
+        if dict.count > maxSeries {
             dict = Dictionary(uniqueKeysWithValues:
                 dict.sorted { $0.value.ts > $1.value.ts }.prefix(keepSeries).map { ($0.key, $0.value) })
         }
@@ -175,15 +210,24 @@ enum SeriesSourceSticky {
         choice.audioLanguage = language
         choice.ts = Date()
         dict[seriesKey] = choice
-        if dict.count > maxSeries {
-            dict = Dictionary(uniqueKeysWithValues:
-                dict.sorted { $0.value.ts > $1.value.ts }.prefix(keepSeries).map { ($0.key, $0.value) })
-        }
-        cachedProfile = profile
-        cache = dict
-        if let data = try? JSONEncoder().encode(dict) {
-            UserDefaults.standard.set(data, forKey: key(profile))
-        }
+        store(dict, profile: profile)
+    }
+
+    /// Record the class of the episode that just rendered, under `shouldRecordWatchedClass`. Writes only on a
+    /// change, so a steady binge never retires its prepared pick. Returns whether the record changed.
+    @MainActor @discardableResult
+    static func recordWatchedClass(seriesKey: String, watchedClass: WatchedClass, explicit: Bool) -> Bool {
+        guard !seriesKey.isEmpty else { return false }
+        let (profile, existing) = loaded()
+        guard shouldRecordWatchedClass(watchedClass, existing: existing[seriesKey]?.watchedClass,
+                                       explicit: explicit) else { return false }
+        var dict = existing
+        var choice = dict[seriesKey] ?? Choice(addon: nil, bingeGroup: nil, ts: Date())
+        choice.watchedClass = watchedClass
+        choice.ts = Date()
+        dict[seriesKey] = choice
+        store(dict, profile: profile)
+        return true
     }
 
     /// The remembered pick for `seriesKey`, in the shape `StreamRanking.best` / `rankedCandidates` take.

@@ -7741,6 +7741,7 @@ struct PlayerScreen: View {
             manualSourceToRemember = nil
             invalidatePreparedEpisode(reason: "accepted manual source")
         }
+        rememberWatchedSourceClass(seriesKey: key)
         refreshTracks()
         if !appliedAutoTracks, !audioTracks.isEmpty {
             appliedAutoTracks = true
@@ -7754,6 +7755,20 @@ struct PlayerScreen: View {
            pendingAutomaticAudioLanguage == nil || TrackSelector.matches(selected.lang, pendingAutomaticAudioLanguage ?? "") {
             rememberSeriesAudio(selected.lang, explicit: false)
         }
+    }
+
+    /// The owner's source-class rule: remember whether the episode that just rendered plays peer to peer, so the
+    /// next automatic binge pick keeps a non-P2P series off raw torrents. A downloaded file says nothing about it.
+    private func rememberWatchedSourceClass(seriesKey key: String) {
+        guard downloadedPlayback == nil else { return }
+        let observed = SeriesSourceSticky.watchedClass(
+            isTorrent: currentStream?.isTorrent == true, debridResolved: curDebridRef != nil,
+            servedByTorrentEngine: currentTorrentHash != nil
+        )
+        guard SeriesSourceSticky.recordWatchedClass(seriesKey: key, watchedClass: observed,
+                                                    explicit: currentPickWasExplicit) else { return }
+        invalidatePreparedEpisode(reason: "watched source class changed")
+        DiagnosticsLog.log("binge", "accepted continuity class=\(observed.rawValue) manualSource=\(currentPickWasExplicit)")
     }
 
     private func rememberSeriesAudio(_ language: String, explicit: Bool) {

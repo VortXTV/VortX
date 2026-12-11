@@ -343,6 +343,7 @@ struct TVPlayerView: View {
             manualSourceToRemember = nil
             invalidateNextEpisodePreparation(reason: "accepted manual source")
         }
+        rememberWatchedSourceClass(seriesKey: key)
         refreshTracks()
         if !appliedAutoTracks, !audioTracks.isEmpty {
             appliedAutoTracks = true
@@ -352,6 +353,20 @@ struct TVPlayerView: View {
            pendingAutomaticAudioLanguage == nil || TrackSelector.matches(selected.lang, pendingAutomaticAudioLanguage ?? "") {
             rememberSeriesAudio(selected.lang, explicit: false)
         }
+    }
+
+    /// The owner's source-class rule: remember whether the episode that just rendered plays peer to peer, so the
+    /// next automatic binge pick keeps a non-P2P series off raw torrents. A downloaded file says nothing about it.
+    private func rememberWatchedSourceClass(seriesKey key: String) {
+        guard downloadedPlayback == nil else { return }
+        let observed = SeriesSourceSticky.watchedClass(
+            isTorrent: currentStream?.isTorrent == true, debridResolved: curDebridRef != nil,
+            servedByTorrentEngine: currentTorrentHash != nil
+        )
+        guard SeriesSourceSticky.recordWatchedClass(seriesKey: key, watchedClass: observed,
+                                                    explicit: currentPickWasExplicit) else { return }
+        invalidateNextEpisodePreparation(reason: "watched source class changed")
+        DiagnosticsLog.log("binge", "accepted continuity class=\(observed.rawValue) manualSource=\(currentPickWasExplicit)")
     }
 
     private func admitIncomingEpisodeAudio(loadToken: PlayerLoadToken) -> Bool {
@@ -11370,6 +11385,7 @@ struct TVPlayerView: View {
                         preserveChosenRelease: true,
                         desiredAudioLanguage: choice?.audioLanguage,
                         qualityFloor: choice?.resolution,
+                        keepInstantSource: choice?.keepsInstantSource == true,
                         providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                         debridCachedHashes: debridCachedHashes
                     ).filter { !rejectedStreams.contains($0.id) }
@@ -11746,6 +11762,7 @@ struct TVPlayerView: View {
                 sticky: sticky,
                 desiredAudioLanguage: choice?.audioLanguage,
                 qualityFloor: choice?.resolution,
+                keepInstantSource: choice?.keepsInstantSource == true,
                 debridCachedHashes: debridCachedHashes,
                 attemptDeadline: attempt.deadline,
                 diagnosticTarget: episodeToken,
@@ -11880,6 +11897,7 @@ struct TVPlayerView: View {
         sticky: (addon: String?, bingeGroup: String?)?,
         desiredAudioLanguage: String?,
         qualityFloor: Int?,
+        keepInstantSource: Bool,
         debridCachedHashes: Set<String>,
         attemptDeadline: TimeInterval,
         diagnosticTarget: String,
@@ -11941,6 +11959,7 @@ struct TVPlayerView: View {
             preserveChosenRelease: true,
             desiredAudioLanguage: desiredAudioLanguage,
             qualityFloor: qualityFloor,
+            keepInstantSource: keepInstantSource,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
             debridCachedHashes: effectiveCachedHashes
         )

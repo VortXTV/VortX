@@ -200,6 +200,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                                         preserveChosenRelease: preserveChosenRelease,
                                         desiredAudioLanguage: SeriesSourceSticky.resolvingChoice?.audioLanguage,
                                         qualityFloor: choice.resolution,
+                                        keepInstantSource: preserveChosenRelease && choice.keepsInstantSource,
                                         providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                         debridCachedHashes: cachedHashes)
         .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
@@ -6982,6 +6983,7 @@ struct iOSEpisodeStreams: View {
                                             preserveChosenRelease: true,
                                             desiredAudioLanguage: choice.audioLanguage,
                                             qualityFloor: choice.resolution,
+                                            keepInstantSource: choice.keepsInstantSource,
                                             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                             debridCachedHashes: debridCache.cachedHashes)
             .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
