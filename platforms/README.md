@@ -50,7 +50,7 @@ For desktop testing without a TV: run the webapp and open it with `?tv=1` (e.g.
 ## Build & package
 
 Prereq: the Node/npm versions declared by `../webapp/package.json` (currently Node
-22.23.3+ and npm 12.2.0) and a pinned `npm ci` in `../webapp` (done once). The builder
+22.24.0+ and npm 12.2.3) and a pinned `npm ci` in `../webapp` (done once). The builder
 checks those declared engine requirements before building or replacing a stage.
 
 ```bash
