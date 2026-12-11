@@ -32,7 +32,7 @@ strip="${STRIP:-}"
 # Normal source must prove its added owner-history JNI ABI. Explicit beta2 interpretation
 # retains its real old surface; an arbitrary 40-character string is not an admitted mode.
 case "$source_sha" in
-    92acb3e9732a0b1be523042633934fdae41d5e1c) abi_mode=owner-history ;;
+    4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac) abi_mode=owner-history ;;
     2ea2e0f27dd2e53b7b28228435ca35a70f92831f) abi_mode=owner-history ;;
     d2ca37b89556c732da6edc1e5ca1f5908cf5d508) abi_mode=owner-history ;;
     0c30f4782aee544a2b7e33169ad60d03630d4097) abi_mode=owner-history ;;

@@ -47,7 +47,7 @@ NATIVE_BETA14_TAG = "v0.5.6-beta.14"
 NATIVE_BETA15_TAG = "v0.5.6-beta.15"
 # 0.5.8 Beta 1 is the first hosted beta on a newer engine pin. Every earlier tag keeps NATIVE_BETA7_ENGINE.
 NATIVE_058_BETA1_TAG = "v0.5.8-beta.1"
-NATIVE_058_ENGINE = "92acb3e9732a0b1be523042633934fdae41d5e1c"
+NATIVE_058_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
 # Final tag -> exact build tag, cross-platform build, local preflight receipt mode.
 PROTECTED_RELEASES = {
     NATIVE_BETA12_TAG: ("v0.5.6-beta.12-candidate.3", "283", "beta12-candidate-preflight"),

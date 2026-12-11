@@ -45,7 +45,7 @@ allprojects {
                     throw new GradleException("Actual host JNI SHA is required")
                 def receipt = new groovy.json.JsonSlurper().parse(new File(receiptPath))
                 if (receipt.schema != 1 ||
-                    receipt.engineSource != "92acb3e9732a0b1be523042633934fdae41d5e1c" ||
+                    receipt.engineSource != "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac" ||
                     receipt.engineSource != System.getenv("VORTX_ENGINE_SOURCE_SHA") ||
                     receipt.appSource != System.getenv("GITHUB_SHA") ||
                     receipt.features != "jni,server,resource-host" ||

@@ -10,7 +10,7 @@ check below must pass before a release is published.
 
 The checkout and post-checkout equality checks in `release-tvos.yml`, `android.yml` and
 `android-release.yml` select the same engine source revision,
-`92acb3e9732a0b1be523042633934fdae41d5e1c`, for Apple and Android builds. Changing this pin does not
+`4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac`, for Apple and Android builds. Changing this pin does not
 by itself prove a fresh engine build, app, signing or release; those checks must pass again against
 the final combined source before shipping.
 

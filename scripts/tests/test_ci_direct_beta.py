@@ -734,7 +734,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
     candidate = "v0.5.8-beta.1-candidate.1"
     build = "303"
     version = "0.5.8"
-    engine = "92acb3e9732a0b1be523042633934fdae41d5e1c"
+    engine = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
     preflight_mode = "beta058-1-candidate-preflight"
     rejected_candidates = ("2", "9")
 
