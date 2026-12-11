@@ -6,16 +6,22 @@
       engine-bundle/about.toml), one FILE per engine dependency graph.
   generate-engine-notices.py --merge-rendered FILE... --out FILE
       Merge notices files this tool rendered earlier (the Apple and Android bundles each carry one).
-      The result equals rendering every graph behind them at once.
+      The result equals rendering every graph behind them at once. Pass only files taken from bundle
+      archives whose sha256 matches the manifest: the parser checks the format, not the provenance.
 
 Rules, all fail closed (exit 1 and nothing written):
   * no crate may name a GPL, LGPL or AGPL license anywhere in its expression, and no license text
-    may be one: the engine contains no GPL code;
-  * the engine's own crates (path packages marked publish = false) are never listed;
+    may be one: the engine contains no GPL code. Imprecise spellings that cargo-about accepts
+    (GPLv3, gpl3, AGPLv3, "gnu gpl v3") count too;
+  * the engine's own crates (path packages marked publish = false) are never listed, and one of
+    them that names a GPL family license is refused rather than skipped, since a GPL crate vendored
+    with publish = false would look exactly like that;
   * every MPL crate gets a source pointer to its exact crates.io release, so one that is not from
     crates.io stops the run;
   * every listed crate needs a license expression and at least one license text;
-  * the output never carries a leak guard content marker or a file path of the build machine.
+  * the output never carries a leak guard content marker or a build machine path (one starting
+    /Users/, /home/, /private/, /tmp/ or /var/folders/ after a space, quote or bracket, or any
+    file:/ address).
 Crates are deduplicated across graphs and sorted by name, then version; identical license texts
 appear once. Exit 0 written, 1 refused, 2 usage error. Python standard library only.
 """
@@ -31,6 +37,11 @@ import re
 import sys
 import tempfile
 
+# Format 1. --merge-rendered reads these lines byte for byte, and the notices file in every
+# published engine bundle carries them, so the intro prose is part of the format, not free wording.
+# Any change to TITLE, FORMAT_LINE, INTRO, FOOTER or the crate and license text layout needs a new
+# Format number, and the parser must keep accepting format 1 files. test_format_1_is_frozen in
+# scripts/tests/test_generate_engine_notices.py pins the format 1 text.
 TITLE = "VortX engine third-party notices"
 FORMAT_LINE = "Format: vortx-engine-notices 1"
 INTRO = (
@@ -53,7 +64,14 @@ LEAK_GUARD_MARKERS = ("LicenseRef-VortX" "-Proprietary", "VortX-Proprietary:" " 
 NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 VERSION_RE = re.compile(r"[0-9A-Za-z.+-]+")
 URL_RE = re.compile(r"https?://\S+")
-GPL_FAMILY_RE = re.compile(r"(?:A|L)?GPL(?:-|\+|$)", re.IGNORECASE)
+# cargo-about parses crate licenses with spdx's imprecise names on: a case-insensitive prefix match
+# (gplv3, gpl3, agplv3, "gnu gpl v3", lgpl) whose original spelling stays in the JSON license field.
+# So any id that starts with GPL, LGPL or AGPL counts, except LGPLLR, a separate license for
+# linguistic resources.
+GPL_FAMILY_RE = re.compile(r"(?:A|L)?GPL(?!LR$)", re.IGNORECASE)
+# Where the build machine's files live on the macOS and Linux runners, as a path that starts a word.
+BUILD_PATH_RE = re.compile(r"(?:^|[\s(\"'])(?:/Users/|/home/|/private/|/tmp/|/var/folders/)|file:/",
+                           re.MULTILINE)
 MPL_FAMILY_RE = re.compile(r"MPL-", re.IGNORECASE)
 LICENSE_TOKEN_RE = re.compile(r"[A-Za-z0-9.+:-]+")
 OPERATORS = frozenset({"AND", "OR", "WITH"})
@@ -167,11 +185,21 @@ def _add_crate(crates: dict[CrateKey, Crate], crate: Crate, where: str) -> None:
     crates[crate.key] = crate
 
 
+def _first_party_gpl(where: str, package: dict, named: str) -> NoticesError:
+    return NoticesError(f"{where}: crate {package.get('name')} {package.get('version')} looks like an engine "
+                        f"crate (a path package with publish = false) but names {named}, a GPL family "
+                        f"license; the engine must contain no GPL, LGPL or AGPL code, and a vendored "
+                        f"third-party crate must not be marked publish = false")
+
+
 def _graph_crate(entry: object, where: str) -> Crate | None:
     if not isinstance(entry, dict):
         raise NoticesError(f"{where}: a crates entry is not an object")
     package = entry.get("package")
     if isinstance(package, dict) and _is_first_party(package):
+        expression = entry.get("license")
+        if isinstance(expression, str) and any(map(is_gpl_family, license_ids(expression))):
+            raise _first_party_gpl(where, package, one_line(expression))
         return None
     name, version = _package_key(package, where)
     expression = entry.get("license")
@@ -200,6 +228,8 @@ def _graph_text(block: object, where: str) -> tuple[TextKey, set[CrateKey]] | No
     for use in used_by:
         package = use.get("crate") if isinstance(use, dict) else None
         if isinstance(package, dict) and _is_first_party(package):
+            if is_gpl_family(license_id):
+                raise _first_party_gpl(where, package, one_line(license_id))
             continue
         users.add(_package_key(package, where))
     if not users:
@@ -276,6 +306,11 @@ def _render(crates: dict[CrateKey, Crate], texts: dict[TextKey, set[CrateKey]]) 
     if any(marker in output for marker in LEAK_GUARD_MARKERS):
         raise NoticesError("the notices would carry a leak guard content marker, so an engine crate reached "
                            "the list; every engine crate must be a path package with publish = false")
+    leaked = BUILD_PATH_RE.search(output)
+    if leaked is not None:
+        line = output.count("\n", 0, leaked.start()) + 1
+        raise NoticesError(f"the notices would carry a build machine path ({leaked.group(0).strip()!r} on "
+                           f"output line {line}); a license text or expression names a local file")
     return output
 
 
@@ -404,7 +439,12 @@ def _parse_rendered(text: str, where: str, crates: dict[CrateKey, Crate],
 
 
 def merge_rendered(texts: Sequence[str], labels: Sequence[str] | None = None) -> str:
-    """Merge notices texts this tool rendered; equals rendering all of their graphs at once."""
+    """Merge notices texts this tool rendered; equals rendering all of their graphs at once.
+
+    The parser checks the format and the license rules, not where a file came from: a hand-edited
+    file in canonical form merges. So the inputs must be the notices files taken from engine bundle
+    archives whose sha256 matches the bundle manifest, never a loose copy.
+    """
     crates: dict[CrateKey, Crate] = {}
     merged: dict[TextKey, set[CrateKey]] = {}
     for index, text in enumerate(texts):
@@ -463,7 +503,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     mode.add_argument("--about-json", nargs="+", type=Path, metavar="FILE",
                       help="cargo-about JSON, one file per engine dependency graph")
     mode.add_argument("--merge-rendered", nargs="+", type=Path, metavar="FILE",
-                      help="notices files this tool rendered earlier")
+                      help="notices files this tool rendered earlier, from bundle archives the manifest verifies")
     parser.add_argument("--out", required=True, type=Path, metavar="FILE", help="the notices file to write")
     args = parser.parse_args(None if argv is None else list(argv))
     try:

@@ -116,6 +116,52 @@ def ring():
             "Apache-2.0 AND ISC", [("Apache-2.0", APACHE_TEXT), ("ISC", ISC_TEXT)])
 
 
+# Format 1, verbatim: the rendering of graph(serde(), option_ext()). Every published engine bundle
+# carries a notices file in this format and --merge-rendered must keep reading it, so this text is
+# never edited to follow a generator change; a change to the format needs a new Format number.
+FORMAT_1_GOLDEN = """\
+VortX engine third-party notices
+Format: vortx-engine-notices 1
+
+The VortX engine is proprietary and is not under the GPL. It is built with the third-party
+Rust crates listed below. Each crate keeps its own license; the license texts follow the list.
+The engine's own crates are not listed. scripts/generate-engine-notices.py in the VortX
+repository writes this file from cargo-about data for each engine dependency graph.
+
+Crates (2)
+
+option-ext 0.2.0
+  License: MPL-2.0
+  Repository: https://github.com/soc/option-ext.git
+  Source: https://crates.io/crates/option-ext/0.2.0
+
+serde 1.0.228
+  License: MIT OR Apache-2.0
+  Repository: https://github.com/serde-rs/serde
+
+License texts (2)
+
+License 1 of 2: MIT
+Used by:
+  serde 1.0.228
+| MIT License
+|
+| Copyright (c) The serde authors
+|
+| Permission is hereby granted, free of charge.
+
+License 2 of 2: MPL-2.0
+Used by:
+  option-ext 0.2.0
+| Mozilla Public License Version 2.0
+| ==================================
+|
+| 1. Definitions
+
+End of VortX engine third-party notices
+"""
+
+
 def crate_headers(text):
     """The crate header lines of the rendered crate list, in order."""
     section = text.split("\nLicense texts", 1)[0].split("\nCrates (", 1)[1].split("\n", 1)[1]
@@ -196,10 +242,30 @@ class GenerateEngineNoticesTests(unittest.TestCase):
         with self.subTest("the GPL crate in the second graph"):
             bad = (package("copyleft-h", "1.0.0"), "GPL-3.0-only", [("MIT", MIT_TEXT)])
             self.assert_fails([graph(serde()), graph(bad)], "copyleft-h")
+        # cargo-about parses crate licenses with spdx's imprecise names on, which match a
+        # case-insensitive prefix (gplv3, gpl3, agplv3, "gnu gpl v3") and keep the crate's own
+        # spelling in the JSON license field, so those spellings must be refused as well.
+        imprecise = {
+            "MIT OR GPLv3": "copyleft-i",
+            "GPL3": "copyleft-j",
+            "AGPLv3": "copyleft-k",
+            "LGPLv2.1 OR MIT": "copyleft-l",
+            "gnu gpl v3": "copyleft-m",
+            "MIT OR gplv2+": "copyleft-n",
+        }
+        for expression, name in imprecise.items():
+            with self.subTest(imprecise=expression):
+                bad = (package(name, "1.0.0"), expression, [("MIT", MIT_TEXT)])
+                self.assert_fails([graph(serde(), bad)], name, "GPL")
+        with self.subTest("an imprecise GPL license text id"):
+            bad = (package("copyleft-o", "1.0.0"), "MIT", [("GPLv3", "GNU GENERAL PUBLIC LICENSE\n")])
+            self.assert_fails([graph(bad)], "GPLv3")
         # A permissive expression that merely mentions an exception keyword is not GPL.
         fine = (package("rustix", "1.1.2"), "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
                 [("MIT", MIT_TEXT_OTHER)])
         self.assertIn("rustix 1.1.2", self.render(graph(fine)))
+        # LGPLLR is a separate license for linguistic resources, not a GNU license.
+        self.assertFalse(self.gen.is_gpl_family("LGPLLR"))
 
     def test_mpl_source_pointer_for_option_ext(self):
         text = self.render(graph(serde(), option_ext()))
@@ -240,6 +306,17 @@ class GenerateEngineNoticesTests(unittest.TestCase):
             leaked = copy.deepcopy(engine)
             leaked[0]["publish"] = None
             self.assert_fails([graph(leaked, serde())], "leak guard")
+        # A GPL crate vendored with publish = false looks like an engine crate. It is refused,
+        # never silently dropped.
+        vendored_dir = f"{WORKSPACE_DIR}/vendor/copyleft-vendored"
+        with self.subTest("a crate shaped like an engine crate under a GPL expression"):
+            gpl_private = (package("copyleft-vendored", "2.0.0", source=None, publish=[], directory=vendored_dir),
+                           "GPL-3.0-only", [("MIT", MIT_TEXT)])
+            self.assert_fails([graph(gpl_private, serde())], "copyleft-vendored", "GPL")
+        with self.subTest("a crate shaped like an engine crate with a GPL license text"):
+            gpl_text = (package("copyleft-vendored", "2.0.0", source=None, publish=[], directory=vendored_dir),
+                        "MIT", [("GPL-3.0-only", "GNU GENERAL PUBLIC LICENSE\n")])
+            self.assert_fails([graph(gpl_text, serde())], "copyleft-vendored", "GPL-3.0-only")
 
     def test_license_texts_included_once(self):
         crlf = APACHE_TEXT.replace("\n", "\r\n")
@@ -267,6 +344,22 @@ class GenerateEngineNoticesTests(unittest.TestCase):
         for fragment in (REGISTRY_DIR, WORKSPACE_DIR, "/Users/", "/home/", "file:", ".cargo", "Cargo.toml"):
             self.assertNotIn(fragment, text)
         self.assertIsNone(re.search(r"(?m)(^|[\s(\"'])/[A-Za-z]", text), "no absolute path anywhere")
+        # A path inside a license text is not dropped like a path field, so the output is checked.
+        leaks = {
+            "runner workspace": "Built from /home/runner/work/engine/LICENSE\n",
+            "mac home": "See (/Users/builder/.cargo/registry/src/x/LICENSE)\n",
+            "mac temp": "Copied from '/private/var/folders/ab/T/notices'\n",
+            "temp": "/tmp/engine/LICENSE\n",
+            "mac per-user temp": "Copied from /var/folders/ab/T/notices\n",
+            "file url": "Read path+file:///home/runner/work/engine/vendor/x\n",
+        }
+        for name, leak in leaks.items():
+            with self.subTest(name):
+                bad = (package("pathy", "1.0.0"), "MIT", [("MIT", "MIT License\n\n" + leak)])
+                self.assert_fails([graph(serde(), bad)], "build machine path")
+        fine = (package("webby", "1.0.0"), "ISC",
+                [("ISC", "ISC License\n\nSee https://example.org/home/tmp/license for the file: text.\n")])
+        self.assertIn("webby 1.0.0", self.render(graph(fine)), "a web address is not a build machine path")
 
     def test_merge_rendered_equals_rendering_both_graphs(self):
         first = graph(serde(), anyhow(), option_ext())
@@ -294,6 +387,8 @@ class GenerateEngineNoticesTests(unittest.TestCase):
             "renumbered": rendered.replace("License 2 of 3:", "License 3 of 3:", 1),
             "unknown crate field": rendered.replace("  License: MPL-2.0\n", "  License: MPL-2.0\n  Note: x\n", 1),
             "gpl crate": rendered.replace("  License: MIT OR Apache-2.0\n", "  License: GPL-3.0-only\n", 1),
+            "imprecise gpl crate": rendered.replace("  License: MIT OR Apache-2.0\n", "  License: MIT OR GPLv3\n", 1),
+            "build machine path": rendered.replace("| 1. Definitions\n", "| 1. Definitions /home/runner/x\n", 1),
         }
         for name, text in foreign.items():
             with self.subTest(name):
@@ -302,6 +397,23 @@ class GenerateEngineNoticesTests(unittest.TestCase):
                     self.gen.merge_rendered([text])
                 with self.assertRaises(self.gen.NoticesError):
                     self.gen.merge_rendered([rendered, text])
+
+    def test_format_1_is_frozen(self):
+        """The header, the intro prose and the footer are part of format 1, not free wording.
+
+        --merge-rendered reads every header line byte for byte, so a wording edit made after a
+        bundle is published would stop that bundle's notices from merging. Such an edit needs a new
+        Format number and a parser that still reads format 1.
+        """
+        golden_lines = FORMAT_1_GOLDEN.split("\n")
+        self.assertEqual(self.gen.HEADER, tuple(golden_lines[:len(self.gen.HEADER)]))
+        self.assertEqual(golden_lines[len(self.gen.HEADER)], "Crates (2)", "the header ends where the crates begin")
+        self.assertEqual(self.gen.FOOTER, golden_lines[-2])
+        self.assertEqual(golden_lines[-1], "")
+        self.assertEqual(self.render(graph(serde(), option_ext())), FORMAT_1_GOLDEN)
+        self.assertEqual(self.gen.merge_rendered([FORMAT_1_GOLDEN]), FORMAT_1_GOLDEN)
+        self.assertEqual(self.gen.merge_rendered([FORMAT_1_GOLDEN, self.render(graph(libc()))]),
+                         self.render(graph(serde(), option_ext(), libc())))
 
     def test_crate_without_license_text_or_expression_fails(self):
         for expression in ("Unknown", "", "NOASSERTION"):
