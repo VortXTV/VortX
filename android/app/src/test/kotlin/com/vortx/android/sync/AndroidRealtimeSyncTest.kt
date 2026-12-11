@@ -921,6 +921,28 @@ class AndroidRealtimeSyncTest {
         } finally { model.viewModelScope.cancel(); f.close() }
     }
 
+    @Test fun `sync now reports waiting when the edits it waited for still have an unconfirmed marker`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowBehindHeldUpload(f, model)
+            // An edit lands while its pending marker cannot be written, so its worker keeps it unconfirmed.
+            f.context.rejectCommitKey = "vortx_sync_state:pendingPush."
+            f.edit("during-upload"); runCurrent()
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertFalse(model.syncing.value)
+            assertEquals(syncWaitingNotice, model.syncNotice.value)
+            assertEquals(1, f.puts)
+
+            // That worker sends the edit once the marker can be written, which retires the note.
+            f.context.rejectCommitKey = null
+            advanceTimeBy(70_000); runCurrent()
+            assertFalse(f.dirty()); assertEquals(2, f.puts)
+            assertTrue(f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("during-upload"))
+            assertNull(model.syncNotice.value)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
     @Test fun `sync now sends a queued upload at once when its worker only sleeps and the worker does not repeat it`() = test {
         // Each setup leaves this account's upload worker asleep, not sending: the edit debounce, a playback
         // progress window, the backoff after a failed upload, and an upload Sync now's own pull armed.

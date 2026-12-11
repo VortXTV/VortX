@@ -5057,9 +5057,10 @@ class VortXSyncManager internal constructor(
      * that is only sleeping (debounce, playback window, failure backoff) is not, because Sync now sends those
      * edits at once and acknowledges them so the worker does not send them again. The wait is bounded at
      * [TIMEOUT_MS] from the tap (the account choices use the same limit, and Apple's Sync now uses 20 seconds
-     * too). At the limit the upload stays with its worker and the outcome is PENDING, never FAILED. A failed
-     * upload of those edits, a failed pull or upload of our own, or a session change is FAILED. Each call
-     * writes one reason-only "manual result" line: no account, token or data.
+     * too). At the limit the upload stays with its worker and the outcome is PENDING, never FAILED; so do edits
+     * whose worker cannot confirm their marker yet. A failed upload of those edits, a failed pull or upload of
+     * our own, or a session change is FAILED. Each call writes one reason-only "manual result" line: no
+     * account, token or data.
      */
     suspend fun mergeBothForSyncNow(): ManualSyncOutcome {
         val clock = uploadClockMs
@@ -5083,7 +5084,7 @@ class VortXSyncManager internal constructor(
                 pulled = pulled || step == MergeBothStep.QUEUED_AFTER_PULL
                 when (deliverQueuedUpload(lease, deadline) { waitedMs += it }) {
                     QueuedUploadDelivery.FAILED -> break
-                    QueuedUploadDelivery.TIMED_OUT -> { outcome = ManualSyncOutcome.PENDING; break }
+                    QueuedUploadDelivery.LEFT_WITH_WORKER -> { outcome = ManualSyncOutcome.PENDING; break }
                     // Out of rounds: complete when this delivery finished the sync, else its worker owns the rest.
                     QueuedUploadDelivery.DELIVERED -> if (round == MANUAL_SYNC_ROUNDS) {
                         outcome = if (pulled && !retryPendingPushBeforePull(lease)) ManualSyncOutcome.COMPLETED
@@ -5099,15 +5100,16 @@ class VortXSyncManager internal constructor(
         }
     }
 
-    private enum class QueuedUploadDelivery { DELIVERED, TIMED_OUT, FAILED }
+    private enum class QueuedUploadDelivery { DELIVERED, LEFT_WITH_WORKER, FAILED }
 
     /**
      * Deliver [lease]'s pending upload for Sync now. While its worker is sending it, wait for that upload until
      * [deadline] (reporting the time waited to [waited]); at the limit only this waiter stops and the worker
      * keeps running. Then, or at once when the worker is only scheduled or sleeping, send whatever is still
      * pending as that worker, which acknowledges it so the worker does not repeat it. DELIVERED once those
-     * edits were accepted; FAILED when the awaited upload or ours fails, when no worker owns the upload, or
-     * when the session changed.
+     * edits were accepted; LEFT_WITH_WORKER when the wait ran out, or when their worker still holds them
+     * because their marker cannot be confirmed yet and it retries them later; FAILED when the awaited upload
+     * or ours fails, when no worker owns the upload, or when the session changed.
      */
     private suspend fun deliverQueuedUpload(
         lease: SyncSessionLease,
@@ -5124,17 +5126,21 @@ class VortXSyncManager internal constructor(
             var locked = false
             if (deadline > waitStarted) withTimeoutOrNull(deadline - waitStarted) { slot.lock(); locked = true }
             waited(uploadClockMs() - waitStarted)
-            if (!locked) return QueuedUploadDelivery.TIMED_OUT
+            if (!locked) return QueuedUploadDelivery.LEFT_WITH_WORKER
         }
         try {
             if (!isSyncLeaseCurrent(lease) || attempt.failedUploads.value > failuresBefore) return QueuedUploadDelivery.FAILED
             return when (uploadPendingEdits(lease, attempt, worker)) {
                 PendingUpload.ACCEPTED, PendingUpload.COMPLETED -> QueuedUploadDelivery.DELIVERED
                 PendingUpload.FAILED -> QueuedUploadDelivery.FAILED
-                // The upload we waited for delivered these edits, unless their marker could not be confirmed.
-                PendingUpload.NOT_OWNED ->
-                    if (pendingState.owns(attempt, worker) || !isSyncLeaseCurrent(lease)) QueuedUploadDelivery.FAILED
-                    else QueuedUploadDelivery.DELIVERED
+                // The upload we waited for delivered these edits. If their worker still owns them, their marker
+                // could not be confirmed (it could not be written, or a file restore holds the writers); that
+                // worker keeps them and tries again.
+                PendingUpload.NOT_OWNED -> when {
+                    !isSyncLeaseCurrent(lease) -> QueuedUploadDelivery.FAILED
+                    pendingState.owns(attempt, worker) -> QueuedUploadDelivery.LEFT_WITH_WORKER
+                    else -> QueuedUploadDelivery.DELIVERED
+                }
             }
         } finally { slot.unlock() }
     }
