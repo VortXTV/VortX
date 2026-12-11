@@ -13,7 +13,7 @@ trap 'rm -rf "$fixture_dir"' EXIT
 method_file="$fixture_dir/SyncNowMethod.swift"
 sed -n '/^[[:space:]]*private func syncNow()/,/^[[:space:]]*private func submit()/p' "$source_file" \
     | sed '$d; s/private func syncNow()/func syncNow()/' > "$method_file"
-test "$(rg -c 'func syncNow\(\)' "$method_file")" -eq 1
+test "$(grep -c 'func syncNow()' "$method_file")" -eq 1
 
 harness_file="$fixture_dir/SyncNowHarness.swift"
 {
@@ -21,6 +21,7 @@ harness_file="$fixture_dir/SyncNowHarness.swift"
     printf '%s\n' '@MainActor'
     printf '%s\n' 'final class SyncSettingsViewStatusHarness {'
     printf '%s\n' '    var sync = VortXSyncManager()'
+    printf '%s\n' '    let authentication = AccountAuthenticationPresentation()'
     printf '%s\n' '    var syncing = false'
     printf '%s\n' '    var syncNote: String?'
     printf '%s\n' '    var showConflict = false'
@@ -37,6 +38,7 @@ shasum -a 256 app/Tests/MoveSeedingStatusTests.swift | awk '{print $1}'
 
 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors \
     app/SourcesShared/MoveSeeding.swift \
+    app/SourcesShared/AccountAuthenticationPresentation.swift \
     app/Tests/MoveSeedingStatusTests.swift \
     "$harness_file" \
     -o "$fixture_dir/move-seeding-status-tests"

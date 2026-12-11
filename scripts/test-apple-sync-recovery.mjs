@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 
 process.chdir(resolve(import.meta.dirname, '..'));
 const manager = readFileSync('app/SourcesShared/VortXSyncManager.swift', 'utf8');
+const policy = readFileSync('app/SourcesShared/NativeForegroundSyncPolicy.swift', 'utf8');
 const tvBackup = readFileSync('app/SourcesTV/BackupExportView.swift', 'utf8');
 function method(source, marker) {
   const start = source.indexOf(`\n    ${marker}`);
@@ -13,23 +14,41 @@ function method(source, marker) {
   assert(start >= 0 && start === source.lastIndexOf(`\n    ${marker}`) && end > start, marker);
   return source.slice(start, end + 6);
 }
-const methods = [
+// Settings > Sync now and the slot bookkeeping it shares with the upload worker.
+const manualMarkers = [
+  'func pushThisDeviceForSyncNow(', 'private func activeSyncOperation(',
+  'private func awaitSyncCompletion(_ operationID: UUID, upTo ',
+];
+const slotMarkers = [
   'private func finishSyncUp(', 'private func finishSyncDown(', 'private func finishSyncWaiters(',
-  'private func awaitSyncCompletion(', 'private func recoverInitialBackupWinner(',
+  'private func awaitSyncCompletion(_ operationID: UUID) async {',
+];
+const methods = [
+  ...slotMarkers, 'private func recoverInitialBackupWinner(',
   'func reconcileAfterSignIn(', '@discardableResult func useAccountData(',
-  'private func syncConflictPull(', '@discardableResult func mergeBoth(',
+  'private func syncConflictPull(', '@discardableResult func mergeBoth(', ...manualMarkers,
 ].map(marker => method(manager, marker));
 for (const marker of ['enum ConflictResolutionOutcome:', 'enum SignInReconcile:', 'enum AccountDataProbe:']) {
   const declaration = manager.split('\n').find(line => line.startsWith(`    ${marker}`));
   assert(declaration, marker);
   methods.push(declaration);
 }
+// The real upload worker; only its clock is replaced so the checks decide when it wakes.
+const worker = method(manager, 'func requestSyncSoon(progressOnly: Bool = false) {')
+  .replaceAll('Task.sleep(nanoseconds:', 'FixtureSleep.sleep(nanoseconds:');
+assert.equal(worker.split('FixtureSleep.sleep(nanoseconds:').length, 2, 'the worker has one clock dependency');
+const workerMethods = [
+  ...slotMarkers, ...manualMarkers,
+  'func nativeMutationDidCommit(credentialCapture capture: CredentialScopeRegistry.Capture, progressOnly: Bool = false) {',
+].map(marker => method(manager, marker)).concat(worker);
+const pushQueue = method(policy, 'struct PushQueue: Equatable {');
 const receiveStart = manager.indexOf('        guard activeSyncDown?.capture != capture, activeSyncUp?.capture != capture else {');
 const receiveEnd = manager.indexOf('        // PENDING-EDIT GUARD.', receiveStart);
 assert(receiveStart > 0 && receiveEnd > receiveStart);
 const uploadStart = manager.indexOf('        if activeSyncUp?.capture == capture || activeSyncDown?.capture == capture {');
 const uploadEnd = manager.indexOf('        let operationID = UUID()', uploadStart);
 assert(uploadStart > 0 && uploadEnd > uploadStart);
+const uploadQueue = manager.slice(uploadStart, uploadEnd);
 assert(manager.includes('await recoverInitialBackupWinner(operationID: operationID, capture: capture)'));
 const tvMethods = ['private func isCurrent(', 'private func finishPairing(', 'private func retry()', 'private func resolve(']
   .map(marker => method(tvBackup, marker));
@@ -39,10 +58,13 @@ for (const marker of ['private enum Status:', 'private enum BackupDecision']) {
   tvMethods.push(declaration.replace('private enum', 'enum'));
 }
 const fixture = readFileSync('app/Tests/AppleSyncRecoveryTests.swift', 'utf8')
+  .replace('    /* PRODUCTION_PUSH_QUEUE */', pushQueue)
   .replace('    /* PRODUCTION_METHODS */', methods.join('\n'))
+  .replace('    /* PRODUCTION_WORKER_METHODS */', workerMethods.join('\n'))
   .replace('    /* PRODUCTION_TV_METHODS */', tvMethods.join('\n'))
   .replace('        /* PRODUCTION_RECEIVE_SLOT */', manager.slice(receiveStart, receiveEnd))
-  .replace('        /* PRODUCTION_UPLOAD_QUEUE */', manager.slice(uploadStart, uploadEnd));
+  .replaceAll('        /* PRODUCTION_UPLOAD_QUEUE */', uploadQueue);
+assert(!fixture.includes('/* PRODUCTION_'), 'every production marker is filled');
 mkdirSync('app/build', { recursive: true });
 const directory = mkdtempSync('app/build/apple-sync-recovery.');
 const source = join(directory, 'Combined.swift');
@@ -51,3 +73,23 @@ writeFileSync(source, fixture);
 execFileSync('/usr/bin/nice', ['-n', '15', 'xcrun', 'swiftc', '-j', '1', '-num-threads', '1', '-parse-as-library',
   '-swift-version', '6', '-strict-concurrency=complete', '-warnings-as-errors', source, '-o', binary], { stdio: 'inherit' });
 execFileSync(binary, [], { stdio: 'inherit' });
+
+// Source contracts for callers and log lines the executable checks cannot reach.
+assert(manager.includes('    @discardableResult func pushThisDevice() async -> Bool { await syncUp() }'),
+  'automatic callers keep the Bool push');
+assert(uploadQueue.includes('} else { requestSyncSoon() }'), 'an automatic in-flight refusal still queues its own upload');
+const settings = readFileSync('app/SourcesShared/SyncSettingsView.swift', 'utf8');
+assert(settings.includes('let outcome = await sync.pushThisDeviceForSyncNow()') && !settings.includes('pushThisDevice()'),
+  'Settings Sync now reports the manual outcome, not the automatic Bool');
+const nag = readFileSync('app/SourcesiOS/MoveSeedingNagView.swift', 'utf8');
+assert(nag.includes('setupFailed = await sync.pushThisDeviceForSyncNow() == .failed') && !nag.includes('pushThisDevice()'),
+  'the move backup prompt treats only a failed manual push as a failure');
+const syncUp = method(manager, 'func syncUp(');
+assert(!syncUp.includes('NSLog('), 'upload refusals go to the diagnostics log');
+for (const reason of ['restore_busy', 'provider_journal', 'pending_apply', 'restore_gate', 'checkpoint_unavailable',
+  'export_policy', 'merge_unavailable', 'seed_refused']) {
+  assert(syncUp.includes(`reason=${reason}")`), `syncUp logs reason=${reason}`);
+}
+assert(method(manager, 'private func pushSyncDocAt(').includes('"upload result=skipped reason=stale_after_response")'),
+  'a response for a replaced credential logs its reason');
+console.log('Apple account recovery: Sync now callers and upload reason lines checked');

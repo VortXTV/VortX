@@ -25,7 +25,10 @@ import Foundation
     var hydrateWaiter: CheckedContinuation<Void, Never>?
     var hydrateGenerations: [Int] = []
     var restored = true
-    var pushed = true
+    var pushOutcome = ConflictResolutionOutcome.completed
+    var pauseManualPush = false
+    var manualPushWaiter: CheckedContinuation<Void, Never>?
+    var automaticPushes = 0
     var backupUploadFailure: String?
     var accountSignInAgainRequired = false
     var result = AuthResult.ok
@@ -86,7 +89,16 @@ import Foundation
     }
     func retryAccountRestore() async -> Bool { restored }
     func rosterConflictWithAccount() async -> RosterConflict { rosterConflict }
-    func pushThisDevice() async -> Bool { pushed }
+    func pushThisDeviceForSyncNow() async -> ConflictResolutionOutcome {
+        if pauseManualPush {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) -> Void in
+                manualPushWaiter = continuation
+            }
+        }
+        return pushOutcome
+    }
+    /// The automatic Bool push. Settings Sync now must not use it.
+    func pushThisDevice() async -> Bool { automaticPushes += 1; return pushOutcome == .completed }
 }
 
 @MainActor final class AuthViewHarness {
@@ -466,6 +478,22 @@ struct Binding<Value> {
         await settle { !freshDecision.authentication.blocksDismissal }
         check(freshDecision.syncNote?.contains("still waiting") == true,
               "current pending resolution releases hold with truthful retry status")
+
+        // Sync now behind an upload already in flight: the screen stays held while the manager waits.
+        let queued = AuthViewHarness(); queued.sync.account = .init(id: "synthetic-account-A")
+        queued.sync.rosterConflict = .noConflict
+        queued.sync.pushOutcome = .pending
+        queued.sync.pauseManualPush = true
+        queued.beginSync()
+        await settle { queued.sync.manualPushWaiter != nil || !queued.syncing }
+        check(queued.sync.manualPushWaiter != nil && queued.syncing && queued.authentication.blocksDismissal,
+              "Sync now waiting behind an upload in flight keeps the dismissal hold")
+        parentsBlocked(queued)
+        queued.sync.manualPushWaiter?.resume(); queued.sync.manualPushWaiter = nil
+        await settle { !queued.authentication.blocksDismissal }
+        check(queued.syncNote == "Your changes are still waiting to sync. Try again shortly." && !queued.syncing,
+              "a pending Sync now releases the hold with the waiting status")
+        check(queued.sync.automaticPushes == 0, "Settings Sync now never uses the automatic Bool push")
         print("PASS actual auth lifecycle/parent/receipt extraction: \(count) checks, synthetic data only")
     }
     static func main() async { await run() }

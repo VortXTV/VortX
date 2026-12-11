@@ -1,7 +1,17 @@
 // RUN through scripts/test-move-seeding-status.sh. The script injects the real
-// SyncSettingsView.syncNow implementation into the MainActor harness before compiling.
+// SyncSettingsView.syncNow implementation into the MainActor harness before compiling,
+// together with the real AccountAuthenticationPresentation that owns its manual lease.
 
 import Foundation
+
+@MainActor
+final class CredentialScopeRegistry {
+    static let shared = CredentialScopeRegistry()
+    struct Capture: Equatable, Sendable { let generation: Int }
+    var generation = 1
+    func capture() -> Capture { Capture(generation: generation) }
+    func isCurrent(_ capture: Capture) -> Bool { generation == capture.generation }
+}
 
 @MainActor
 final class VortXSyncManager {
@@ -13,14 +23,21 @@ final class VortXSyncManager {
         case noConflict
     }
 
+    enum ConflictResolutionOutcome { case completed, pending, failed }
+    struct Account { let id: String }
+
+    var account: Account? = Account(id: "synthetic-account")
+    var isSignedIn = true
+    var backupUploadFailure: String?
     var hasCompletedFirstSync = false
     var pendingSettingsMessage: String?
     var synchronizationIsComplete = false
     var lastSyncAt: Date?
     var rosterResult: RosterResult = .noConflict
-    var pushResult = true
+    var pushResult = ConflictResolutionOutcome.completed
     var restoreResult = true
     private(set) var pushCalls = 0
+    private(set) var automaticPushCalls = 0
 
     func retryAccountRestore() async -> Bool {
         await Task.yield()
@@ -32,11 +49,18 @@ final class VortXSyncManager {
         return rosterResult
     }
 
-    @discardableResult
-    func pushThisDevice() async -> Bool {
+    func pushThisDeviceForSyncNow() async -> ConflictResolutionOutcome {
         await Task.yield()
         pushCalls += 1
         return pushResult
+    }
+
+    /// The automatic Bool push, false for a queued upload too. Sync now must not use it.
+    @discardableResult
+    func pushThisDevice() async -> Bool {
+        await Task.yield()
+        automaticPushCalls += 1
+        return pushResult == .completed
     }
 }
 
@@ -128,17 +152,31 @@ struct MoveSeedingStatusTests {
         check("failed restore is not labelled an internet problem",
               restoreFailure.syncNote == "Couldn't load your account data yet. Your saved data has not been replaced. Try again.")
         check("failed restore never pushes an unvalidated snapshot", restoreFailure.sync.pushCalls == 0)
+        let pushQueued = SyncSettingsViewStatusHarness()
+        pushQueued.sync.rosterResult = .noConflict
+        pushQueued.sync.pushResult = .pending
+        pushQueued.syncNote = "Previous sync problem"
+        pushQueued.syncNow()
+        await settle(pushQueued)
+        check(
+            "a queued push says it is still waiting, not that it failed",
+            pushQueued.syncNote == "Your changes are still waiting to sync. Try again shortly."
+        )
+        check("a queued push releases the manual lease", !pushQueued.authentication.blocksDismissal)
+
         let pushFailure = SyncSettingsViewStatusHarness()
         pushFailure.sync.rosterResult = .noConflict
-        pushFailure.sync.pushResult = false
+        pushFailure.sync.pushResult = .failed
         pushFailure.syncNote = "Previous sync problem"
         pushFailure.syncNow()
         await settle(pushFailure)
         check(
-            "a false push keeps a visible failure",
+            "a failed push keeps a visible failure",
             pushFailure.syncNote == "Couldn't sync your latest changes. They are still saved on this device. Try again."
         )
         check("a no-conflict push calls the manager once", pushFailure.sync.pushCalls == 1)
+        check("Sync now never uses the automatic Bool push",
+              pushFailure.sync.automaticPushCalls == 0 && pushQueued.sync.automaticPushCalls == 0)
 
         let networkFailure = SyncSettingsViewStatusHarness()
         networkFailure.sync.rosterResult = .unreachable
@@ -153,7 +191,7 @@ struct MoveSeedingStatusTests {
 
         let successfulPush = SyncSettingsViewStatusHarness()
         successfulPush.sync.rosterResult = .noConflict
-        successfulPush.sync.pushResult = true
+        successfulPush.sync.pushResult = .completed
         successfulPush.syncNote = "Previous sync problem"
         successfulPush.syncNow()
         await settle(successfulPush)
