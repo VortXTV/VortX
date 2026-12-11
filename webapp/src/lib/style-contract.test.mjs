@@ -63,7 +63,7 @@ test('disabled chips override selected, hover and press affordances together', (
 });
 
 function cssRule(selector) {
-  const escaped = selector.replace(/[.]/g, '\\.');
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const matches = [...css.matchAll(new RegExp(`(?:^|\\})\\s*${escaped}\\s*\\{([^}]+)\\}`, 'g'))];
   assert.equal(matches.length, 1, `Keep one ${selector} rule`);
   return matches[0][1];

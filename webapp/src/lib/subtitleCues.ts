@@ -170,7 +170,6 @@ function timestampMs(value: string): number | null {
 
 // A tag or block never spans another opener, so no start position scans past the next one: a long line of
 // unclosed openers in an untrusted file is read in linear time, never once per opener.
-const MARKUP_TAG = /<[^<>]*>/g;
 const OVERRIDE_BLOCK = /\{\\[^{}]*\}/g;
 const ASS_OVERRIDE = /\{[^{}]*\}/g;
 const ENTITY = /&(amp|lt|gt|quot|apos|#39|nbsp|lrm|rlm);/g;
@@ -183,9 +182,29 @@ const ENTITY_TEXT: Readonly<Record<string, string>> = {
  *  the literal text "<b>". Blank lines are dropped. */
 function plainCueText(lines: string[]): string {
   return lines
-    .map((line) => line.replace(MARKUP_TAG, "").replace(OVERRIDE_BLOCK, "").replace(ENTITY, (_, name: string) => ENTITY_TEXT[name]).trim())
+    .map((line) => withoutMarkupTags(line).replace(OVERRIDE_BLOCK, "").replace(ENTITY, (_, name: string) => ENTITY_TEXT[name]).trim())
     .filter((line) => line.length > 0)
     .join("\n");
+}
+
+/** SRT and WebVTT tags removed in one pass over the line: each ">" closes the nearest open "<" and drops it
+ *  with everything after it. A tag split by another ("<i<b>>") goes too, the same result as removing
+ *  "<...>" until nothing changes, without rescanning, so deep nesting in an untrusted file stays linear.
+ *  A "<" that never closes stays as text. */
+function withoutMarkupTags(line: string): string {
+  const kept: string[] = [];
+  const open: number[] = [];
+  for (const ch of line) {
+    if (ch === "<") {
+      open.push(kept.length);
+      kept.push(ch);
+      continue;
+    }
+    const start = ch === ">" ? open.pop() : undefined;
+    if (start === undefined) kept.push(ch);
+    else kept.length = start;
+  }
+  return kept.join("");
 }
 
 function validCue(startMs: number, endMs: number, text: string): Cue | null {
