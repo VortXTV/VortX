@@ -116,7 +116,7 @@ val releaseStoreFile: File? = if (releaseSigningReady) {
 
 android {
     namespace = "com.vortx.android"
-    // Core 1.19.1 and Lifecycle 2.11.0 require API 37 / AGP >= 9.1 in AAR metadata.
+    // Core 1.19.1 and Lifecycle 2.11 require API 37 / AGP >= 9.1 in AAR metadata.
     // Compile against stable API 37.0 without opting into Android 17 target behavior.
     // targetSdk remains 36 and minSdk remains 26 for phones and Android TV.
     compileSdk = 37
@@ -273,10 +273,11 @@ dependencies {
     // Tink, for `com.google.crypto.tink.subtle.X25519` ONLY -- the raw RFC 7748 X25519 scalar mult used by
     // the VortX E2E-account device-pairing crypto (com.vortx.android.sync.VortXPairingCrypto). Its shared
     // secret is byte-identical to the Apple app's CryptoKit Curve25519 and the webapp's WebCrypto X25519,
-    // which is what lets a pairing handoff cross platforms. Pinned (libs.versions.toml) to the SAME version
-    // security-crypto already pulls transitively, so this is an explicit re-declaration (self-documenting +
-    // stable), not a new artifact. All other account crypto (PBKDF2 / AES-GCM / HKDF) is hand-rolled over
-    // the JDK's javax.crypto in VortXCrypto, so Tink is the sole crypto dependency the account layer needs.
+    // which is what lets a pairing handoff cross platforms. security-crypto 1.1.0 also pulls Tink (it asks
+    // for 1.8.0); this explicit pin (libs.versions.toml) is newer, so Gradle resolves both to the pinned
+    // version and there is still one Tink artifact. All other account crypto (PBKDF2 / AES-GCM / HKDF) is
+    // hand-rolled over the JDK's javax.crypto in VortXCrypto, so Tink is the sole crypto dependency the
+    // account layer needs.
     implementation(libs.tink.android)
 
     // QR generation for VortX account device sign-in. Core is Apache-2.0 and contains no camera UI;

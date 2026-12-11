@@ -77,8 +77,9 @@ Every intentional difference between upstream tag v1.0.0 and this module is cate
    libs) with fail-closed configure-time existence checks, and the vendored-header include dir --
    versus upstream's buildscripts-prefix paths and its `player` target name.
 11. `build.gradle.kts` is VortX-native (AGP/Kotlin plugins from our version catalog, no maven
-   publishing): NDK pinned to the app-wide pin `27.2.12479018` (upstream builds with NDK 29),
-   CMake 3.22.1 (upstream pins 4.1.2), and `-DANDROID_STL=c++_static` instead of upstream's
+   publishing): NDK pinned to the app-wide pin `30.0.16248370` (upstream builds with NDK 29),
+   CMake 4.1.2 (the same version upstream pins; `CMakeLists.txt` still declares a 3.22.1
+   minimum), and `-DANDROID_STL=c++_static` instead of upstream's
    `c++_shared` -- this glue is self-contained C++ (JNI primitives + mpv's C API cross its
    boundary), so it adds no second `libc++_shared.so` copy to the APK.
 12. A minimal `src/main/AndroidManifest.xml` was added (upstream's published artifact generates one);
