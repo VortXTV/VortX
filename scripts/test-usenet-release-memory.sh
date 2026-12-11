@@ -13,7 +13,12 @@ cleanup() {
   rm -rf "$release_dir"
   rmdir app/build 2>/dev/null || true
   defaults delete usenet-release-memory-tests >/dev/null 2>&1 || true
-  rm -f "$HOME/Library/Preferences/usenet-release-memory-tests.plist"
+  # Each check may run on its own suite named after this one.
+  for plist in "$HOME"/Library/Preferences/usenet-release-memory-tests*.plist; do
+    [ -e "$plist" ] || continue
+    defaults delete "$(basename "$plist" .plist)" >/dev/null 2>&1 || true
+    rm -f "$plist"
+  done
 }
 trap cleanup EXIT
 host_arch="$(uname -m)"

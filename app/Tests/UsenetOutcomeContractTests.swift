@@ -97,11 +97,75 @@ private final class OutcomeEngine: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+/// The steps a boundary took, in order.
+private final class Steps: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+    func add(_ step: String) { lock.withLock { values.append(step) } }
+    var all: [String] { lock.withLock { values } }
+}
+
+/// Holds every waiter until it is released, then lets each through at once.
+private final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var open = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let now = lock.withLock { () -> Bool in
+                if open { return true }
+                waiting.append(continuation)
+                return false
+            }
+            if now { continuation.resume() }
+        }
+    }
+    func release() {
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            open = true
+            defer { waiting.removeAll() }
+            return waiting
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+}
+
 @main @MainActor
 private enum UsenetOutcomeContractTests {
     static var failures = 0
     static func check(_ condition: Bool, _ name: String) {
         if condition { print("PASS: \(name)") } else { failures += 1; print("FAIL: \(name)") }
+    }
+
+    /// Waits for the next signal on `stream` for at most `seconds`. Without one it records a named FAIL and moves
+    /// on, so a regression fails with a line instead of hanging the runner.
+    @discardableResult
+    static func signal(_ stream: AsyncStream<Void>, within seconds: UInt64 = 5, _ name: String) async -> Bool {
+        let arrived = await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+            group.addTask {
+                var signals = stream.makeAsyncIterator()
+                return await signals.next() != nil
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        if !arrived { check(false, "\(name) (no signal within \(seconds) s)") }
+        return arrived
+    }
+
+    /// True once `condition` holds, polled for at most `seconds`.
+    static func eventually(within seconds: TimeInterval = 5, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            guard Date() < deadline else { return false }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return true
     }
 
     static func main() async throws {
@@ -119,6 +183,8 @@ private enum UsenetOutcomeContractTests {
         await wire(fixture)
         await listLookups(fixture)
         await accountBoundary(fixture)
+        // Installs the process hooks, so it runs last.
+        await installedBoundary()
         if failures > 0 {
             print("\(failures) usenet outcome contract check(s) failed")
             exit(1)
@@ -618,35 +684,6 @@ private enum UsenetOutcomeContractTests {
 
         // The previous owner's creates and streams are closed before the forget is owed, and the engine is asked to
         // forget only once it took each of their cancels: nothing that owner started lands in the book after it.
-        final class Steps: @unchecked Sendable {
-            let lock = NSLock()
-            var values: [String] = []
-            func add(_ step: String) { lock.withLock { values.append(step) } }
-            var all: [String] { lock.withLock { values } }
-        }
-        final class Gate: @unchecked Sendable {
-            let lock = NSLock()
-            var open = false
-            var waiting: [CheckedContinuation<Void, Never>] = []
-            func wait() async {
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    let now = lock.withLock { () -> Bool in
-                        if open { return true }
-                        waiting.append(continuation)
-                        return false
-                    }
-                    if now { continuation.resume() }
-                }
-            }
-            func release() {
-                let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
-                    open = true
-                    defer { waiting.removeAll() }
-                    return waiting
-                }
-                for waiter in waiters { waiter.resume() }
-            }
-        }
         let steps = Steps()
         let cancelsTaken = Gate()
         let (settling, noteSettling) = AsyncStream<Void>.makeStream()
@@ -690,6 +727,53 @@ private enum UsenetOutcomeContractTests {
               "once the engine took every cancel it is asked to forget, and the debt is paid")
         noteSettling.finish()
         await relaunched.savesWritten()
+        await memory.savesWritten()
+    }
+
+    /// The production account boundary as `DevicePlaybackMemory` calls it (`forgetAtAccountBoundary()`), with the
+    /// operation retirement and engine forget the app installs at launch: every operation of the previous owner is
+    /// closed before the forget is owed, and the installed engine forget is asked only once the installed settle
+    /// returned, that is once the engine took every cancel. The hooks stay installed for the rest of the process.
+    static func installedBoundary() async {
+        let suite = "usenet-release-memory-tests.installed-boundary"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        let steps = Steps()
+        let cancelsTaken = Gate()
+        let (settling, noteSettling) = AsyncStream<Void>.makeStream()
+        let (forgetting, noteForgetting) = AsyncStream<Void>.makeStream()
+        let retire: @Sendable () -> Void = {
+            steps.add(memory.engineForgetOwed ? "retire after owing" : "retire")
+        }
+        let settle: @Sendable () async -> Void = {
+            steps.add("settle")
+            noteSettling.yield()
+            await cancelsTaken.wait()
+            steps.add("settled")
+        }
+        let forget: UsenetReleaseMemory.EngineForget = {
+            steps.add("forget")
+            noteForgetting.yield()
+            return true
+        }
+        UsenetReleaseMemory.installOperationRetirement(retire: retire, settle: settle)
+        UsenetReleaseMemory.installEngineForget(forget)
+
+        memory.forgetAtAccountBoundary()
+        check(steps.all.first == "retire" && memory.engineForgetOwed,
+              "the installed boundary closes every operation of the previous owner before it owes the forget")
+        let waited = await signal(settling, "the installed boundary waits for the cancels of the operations it closed")
+        check(waited && !steps.all.contains("forget") && memory.engineForgetOwed,
+              "the installed boundary asks nothing while a cancel of the previous owner is still on its way")
+        cancelsTaken.release()
+        let asked = await signal(forgetting, "the installed boundary asks the engine to forget")
+        let paid = await eventually { !memory.engineForgetOwed }
+        check(asked && paid && steps.all == ["retire", "settle", "settled", "forget"],
+              "once the engine took every cancel the installed boundary asks it to forget, and the debt is paid")
+        noteSettling.finish()
+        noteForgetting.finish()
         await memory.savesWritten()
     }
 }
