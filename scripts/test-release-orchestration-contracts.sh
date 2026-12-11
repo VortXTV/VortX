@@ -1228,6 +1228,22 @@ node --test "$REPO_ROOT/scripts/tests/android-feed-055-alias.test.mjs"
 # exact, and any unlisted release, beta or candidate build fails before resolving.
 python3 -B "$REPO_ROOT/scripts/tests/test_protected_apple_aether.py"
 
+# --- One reviewed Xcode for every Apple lane that builds the app ------------------------------------
+# Exactly Xcode 27.2 build 27B52 with the 27.2 SDKs, selected by its real path, with no newest-Xcode sort,
+# no xcode-select -p fallback and no glob that could admit a preview or the image default.
+readonly SELECT_XCODE="$REPO_ROOT/scripts/select-release-xcode.sh"
+bash -n "$SELECT_XCODE"
+require_grep "release Xcode pin names the exact app" '^readonly XCODE_APP=/Applications/Xcode_27\.2\.app$' "$SELECT_XCODE"
+require_grep "release Xcode pin names the exact version" '^readonly XCODE_VERSION=27\.2$' "$SELECT_XCODE"
+require_grep "release Xcode pin names the exact build" '^readonly XCODE_BUILD=27B52$' "$SELECT_XCODE"
+require_grep "release Xcode pin names the exact SDK version" '^readonly SDK_VERSION=27\.2$' "$SELECT_XCODE"
+require_grep "release Xcode pin checks all five platform SDKs" \
+    '^readonly SDKS=\(appletvos appletvsimulator iphoneos iphonesimulator macosx\)$' "$SELECT_XCODE"
+require_absent "release Xcode pin never sorts installed Xcodes" 'sort -V' "$SELECT_XCODE"
+require_absent "release Xcode pin has no xcode-select -p fallback" 'xcode-select -p' "$SELECT_XCODE"
+require_absent "release Xcode pin never globs installed Xcodes" 'Xcode_\*|Xcode_\[' "$SELECT_XCODE"
+python3 -B "$REPO_ROOT/scripts/tests/test_select_release_xcode.py"
+
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
     for wf in "$RELEASE_WF" "$VALIDATION_WF" "$ANDROID_CI_WF" "$APPLE_RELEASE_WF" "$RECOVERY_WF" "$ANDROID_AUGMENT_WF" "$CODEQL_WF"; do
         python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' "$wf" \
