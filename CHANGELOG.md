@@ -4,6 +4,59 @@ Notable VortX changes, newest first, for Apple TV, iPhone, iPad, Mac and Android
 
 What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or report a bug, start a [GitHub Discussion](https://github.com/VortXTV/VortX/discussions) or [open an issue](https://github.com/VortXTV/VortX/issues).
 
+## 0.5.8 beta 1 - Subtitle timing, usenet memory and a Top Shelf spotlight - 2026-12-11
+
+Build 303 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. This beta shows and fixes subtitle timing, remembers which usenet releases work, brings a spotlight to the Apple TV Top Shelf and gives source rows clearer quality, range and audio details. The web app gets the matching changes with its next update.
+
+### New
+
+- **Automatic subtitle timing you can see.** With VortX Player, add-on, community and your own subtitles are checked against the video's own subtitle track and lined up by themselves, and a short notice says what changed, such as "Subtitle timing corrected: +1.5 s". The **Sync** section of the subtitle menu is now **Timing**, with a status line such as "Corrected automatically: +1.5 s", "Checked: already in time" or "Original timing: cannot check this video". Turn it off with the new **Automatic subtitle timing** switch in Settings. Timing you set yourself is always kept. Automatic timing runs on Apple TV, iPhone, iPad, Mac and the Android mpv build; the Timing section and the switch are in every Apple and Android app, and other players show "Original timing: this player can't check".
+- **Subtitle timing tools.** Next to the Earlier and Later steps, **Match a line I heard** lets you pause as a line starts and pick it, **Time it by ear** lets you mark the sound and the subtitle, and **Frame rate fix** retimes subtitles that drift, for example from 25 to 23.976 fps. A timing you set is saved for that one subtitle, per profile, on this device. Earlier and Later now also work on the Android Media3 player. Apple TV, iPhone, iPad, Mac, Android and the web app; on Apple devices Frame rate fix needs VortX Player.
+- **Add your own subtitle file.** **Add subtitle file** at the end of the subtitle list opens the file picker for SRT, VTT and ASS files up to 8 MB. On Mac and the web you can also drop a file on the player. The file stays on your device. iPhone, iPad, Mac, Android phones and tablets, Android TV with a file picker, and the web app.
+- **Subtitles follow you through a series.** Turning subtitles on or off, or picking a track, carries over to the next episode of the same show for that profile. If the next file lacks your language, VortX looks for it in add-on and community subtitles. Movies keep your global subtitle settings. Apple TV, iPhone, iPad, Mac and Android.
+- **Subtitle timing in the web player.** The Subtitles menu gains a Timing group with the steps, the timing tools and **Add subtitle file**. It keeps up to 3 add-on subtitles per language and shows each one as soon as it is ready.
+- **Usenet releases remembered.** A usenet release missing on all your providers is marked **Unavailable** and listed last for 30 days, never hidden, and one that played is marked **Played fine** for 14 days. The Watch button and automatic picks skip unavailable releases while another source is left, adding or changing a usenet server clears the Unavailable marks, and **Forget remembered releases** in Usenet settings clears everything. A release missing on your providers can still play through TorBox if you use it. Apple TV, iPhone, iPad, Mac and Android; VortX Lite shows Played fine only. The web app marks add-on usenet links that failed to load twice as Unavailable and links that played as Played fine, with **Forget remembered releases** in Settings > Usenet.
+- **Top Shelf spotlight on Apple TV.** The Top Shelf can show one large title at a time with wide artwork: what you are watching first, then recommendations from your For You interests or the catalog, each with a label such as **Up Next** or **Continue Watching · 12 min left**. On a recommended title, the first button opens its page and plays its trailer when it has one. **Settings > Appearance** adds **TV Home screen style** (Spotlight or Rows) and **Recommended on the TV Home screen**. VortX on Apple TV.
+- **Clearer source rows.** Rows show an edged quality pill, up to two range pills (DV, HDR10+, HDR10, HDR) and an audio pill such as ATMOS 7.1 or DTS-HD MA. Apple TV, Mac, Android and the web app add a quiet line with codec, size, seeders and audio languages, yours first. Screen readers hear the formats spelled out, and a source with no known resolution no longer shows a made-up quality pill.
+- **The Mac pointer hides with the player controls** and comes back when you move the mouse. Thanks to Untimed4598.
+
+### Changed
+
+- **Player controls hide after 3 seconds** on every device ([#297](https://github.com/VortXTV/VortX/issues/297)). On Apple TV, Back (Menu on older remotes) first hides the controls and a second press leaves the player. On Android TV, Escape hides the controls. Thanks to Untimed4598 for the first-press hide on Apple TV and Android TV.
+- **Watch progress syncs when you pause, close or leave the player** instead of every few minutes during playback, which removes picture hitches. A pause of 30 seconds or more, closing the player or sending the app to the background uploads your position, and so does quitting the Mac app mid-play. Apple TV, iPhone, iPad and Mac.
+- **Sources arrive sooner.** Title and episode pages ask eight add-ons at once instead of four, and on Apple devices an add-on that just failed waits behind the healthy ones. Apple and Android.
+- **The next episode is ready sooner** on iPhone, iPad and Mac, Up Next on Home can start it directly, and a resumed video opens straight at your position.
+- **Subtitle delays stay on the device where you set them** instead of syncing between Apple devices. Delays saved by earlier versions are still read.
+- **TorBox Search is off for now** on Apple devices, because it slowed title pages.
+- **Glass on Apple devices.** On iOS 26, macOS 26 and tvOS 26, Liquid Glass stays on Play buttons and floating controls, and player overlays, panels, cards and rows return to the VortX frosted look. Apple TV 4K (1st generation) and Intel Macs use the frosted look everywhere, and Increase Contrast or Glass and blur set to Off give solid surfaces with no glows.
+- **AetherEngine 7.81.0.** Skip Intro, Skip Credits and chapter jumps land exactly on the mark instead of a few seconds off on AV1 titles, iPhone and iPad follow **Keep playing in background**, and the update brings the engine's own playback, subtitle and safety fixes. Apple TV, iPhone, iPad and Mac with AetherEngine.
+- **Several Settings notes say VortX Player** instead of naming the components behind it, and VortX Lite explains that it plays usenet through TorBox only.
+
+### Fixed
+
+- **Subtitles turn on and off without a stall.** With VortX Player on Apple devices and the Android mpv build, switching an embedded subtitle on or off no longer rebuffers for a few seconds. On Apple devices, hidden subtitles also stay hidden after the player recovers.
+- **Subtitles with lines that start together** keep every line when VortX lines them up.
+- **Clear reasons when a usenet release will not play.** You now see the cause, such as the indexer's download limit, an API key problem, a removed release, an incomplete NZB or a provider timeout. On iPhone, iPad, Mac and VortX on Apple TV, NZB rows that TorBox has cached play from TorBox and fall back to your own providers once, and an indexer that refused a download sorts lower for that title for the rest of the day.
+- **More usenet releases play.** The updated engine plays NZBs whose part numbers have gaps or repeats, up to the first missing part, ignores a broken extra file such as a sample, connects faster to providers whose first address does not answer and keeps its connection after a missing article.
+- **Episode sources no longer come up empty** after a background sync or a profile switch on Apple TV, iPhone, iPad and Mac.
+- **Stremio import works with an ordinary Stremio account** on Apple TV, iPhone, iPad and Mac ([#304](https://github.com/VortXTV/VortX/issues/304)). Add-ons without a public https address, such as Local Files, are skipped, and a device that is not signed in to VortX asks you to sign in first.
+- **Far seeks in Dolby Vision MKVs are faster** when AVPlayer plays them on Apple devices, and a slow server no longer drops the picture to HDR10 after a seek.
+- **Smoother Mac playback.** The player redraws less, Home stays still behind the player, and the High Quality preset uses lighter scaling on 4K.
+- **Top Shelf rows are back on more Apple TVs.** If your re-signed copy has shown only the static Top Shelf banner since 0.5.6 beta 14, your rows show again. The app icon on iPhone, iPad, Mac and Apple TV and the Top Shelf art show the whole X ([#303](https://github.com/VortXTV/VortX/issues/303)).
+- **Website-made account backups open on Android**, and the failed-sync notice appears only for real problems.
+- **The web app ranks sources by your saved source-type order** (Debrid, Usenet, Torrent and Direct), and Compact source rows now works on Android TV.
+- **Source details read more accurately.** Your own media server rows read Direct, never Cached, release names read HDR10+, DTS-HD MA, H.264 and channel counts correctly, and audio languages ignore title words and subtitle tags.
+- **Web player update.** In HLS streams, subtitles no longer stop loading for the rest of a session after one subtitle segment fails, some live-stream and seeking stalls are fixed, and Escape closes one open menu at a time before closing the player.
+
+### Privacy and security
+
+- **Signing out forgets this device's playback memory** on Apple devices: the source each title last played, prepared next-episode picks, your subtitle timings and per-series subtitle choices, and remembered usenet releases, which the VortX engine forgets too. On Android, signing out forgets your subtitle timings, and the last played source, per-series subtitle choices and remembered usenet releases belong to the account that saved them.
+- **Downloads belong to the account that started them** on Apple devices. Signing out pauses that account's unfinished downloads until it signs in again, and if a different account signs in they are cancelled. Finished downloads stay playable.
+- **Top Shelf and protected profiles.** A profile with a PIN stays off the TV Home screen unless you choose Show, Kids profiles get no recommendations, and signing out clears the shelf.
+- **Your own subtitle files never leave the device**, and Apple devices share a subtitle timing with the community only when it is a plain delay you set yourself.
+- **Exported diagnostics hide email addresses** on Apple TV, iPhone, iPad and Mac.
+- **Safer connections and replies.** Android refuses a set of compromised certificates, and the VortX engine rejects malformed add-on replies instead of crashing.
+
 ## 0.5.7 - Account Recovery, Offline Playback and Better Browsing - 2026-11-17
 
 Build 302 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. This release brings together the changes since 0.5.5, including profile recovery tools, AetherEngine on more Apple devices, saved playlists, better add-on and subtitle handling, and playback straight from your downloads.
