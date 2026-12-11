@@ -128,6 +128,10 @@ internal class SubtitleTimingStrings(resources: Resources) {
     val linePause: String = resources.getString(R.string.subtitle_timing_t_line_pause)
     val ratioOff: String = resources.getString(R.string.subtitle_timing_r_ratio_off)
 
+    /** The own-file rows (design S6): the row that opens the picker, and a TV's information row when none can. */
+    val addFile: String = resources.getString(R.string.subtitle_timing_r_add_file)
+    val ownFilesTv: String = resources.getString(R.string.subtitle_timing_i_own_files_tv)
+
     /** A status line or notice with its {d} and {label} filled. */
     fun text(text: SubtitleTimingText): String = text.render(templates[text.entry] ?: text.entry.template)
 

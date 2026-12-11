@@ -109,6 +109,7 @@ import com.vortx.android.player.subtitles.SubtitlePoolClient
 import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import com.vortx.android.player.subtitles.SubtitleFrameRatio
 import com.vortx.android.player.subtitles.SubtitleTimingRow
+import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.model.Episode
 import com.vortx.android.model.LanguagePriority
 import com.vortx.android.model.Playable
@@ -219,6 +220,12 @@ internal fun PlayerChrome(
     /// [onSelectAddonSubtitle]. Empty (the default) leaves the sheet exactly as before.
     addonSubtitles: List<AddonSubtitle> = emptyList(),
     onSelectAddonSubtitle: (AddonSubtitle) -> Unit = {},
+    /// The viewer's own subtitle files of this title (design S6), listed after the community rows and never
+    /// hidden by the language filter. [onAddSubtitleFile] opens the document picker; null when no picker can
+    /// answer on this device, where a TV shows the information row instead and a phone shows nothing.
+    ownSubtitleFiles: List<ViewerSubtitleFile.Result.Loaded> = emptyList(),
+    onSelectOwnSubtitleFile: (ViewerSubtitleFile.Result.Loaded) -> Unit = {},
+    onAddSubtitleFile: (() -> Unit)? = null,
     /// Pool IO/timing belongs to the player host's source/account/profile lifetime, not a sheet.
     pooledSubtitles: List<SubtitlePoolClient.PooledSubtitle> = emptyList(),
     poolLoadingId: Int? = null,
@@ -881,6 +888,23 @@ internal fun PlayerChrome(
                                 onPick = { onSelectPooledSubtitle(sub) },
                             ),
                         )
+                    }
+                    // The viewer's own files, then the row that adds one at the end of the list (design S6).
+                    ownSubtitleFiles.forEach { file ->
+                        add(
+                            SheetOption(
+                                label = file.title,
+                                selected = subtitleTiming.isActive(file.subtitleKey),
+                                detail = subtitleTiming.fitsBadge(file.subtitleKey, subtitleTimingStrings.fitsBadge),
+                                isChoice = true,
+                                onPick = { onSelectOwnSubtitleFile(file) },
+                            ),
+                        )
+                    }
+                    if (onAddSubtitleFile != null) {
+                        add(SheetOption(subtitleTimingStrings.addFile, false, onPick = onAddSubtitleFile))
+                    } else if (isTvPlayer) {
+                        add(SheetOption(subtitleTimingStrings.ownFilesTv, false, enabled = false, isStatus = true))
                     }
                     // Second subtitle (dual tracks for language study): mpv-only, and only when there are at
                     // least two tracks to pick a second from. Hidden on the Dolby Vision engine, where

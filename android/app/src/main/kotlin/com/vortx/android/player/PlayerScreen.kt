@@ -1,19 +1,26 @@
 package com.vortx.android.player
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ComponentCallbacks2
+import android.content.ContentResolver
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
@@ -104,10 +111,12 @@ import com.vortx.android.player.subtitles.SubtitleEarTool
 import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleTimingContract
 import com.vortx.android.player.subtitles.SubtitleTimingMemory
+import com.vortx.android.player.subtitles.SubtitleTimingNotice
 import com.vortx.android.player.subtitles.SubtitleTimingRecord
 import com.vortx.android.player.subtitles.SubtitleTimingRow
 import com.vortx.android.player.subtitles.SubtitleTimingSession
 import com.vortx.android.player.subtitles.TimedCue
+import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import com.vortx.android.player.subtitles.runAutomaticPooledSubtitleSelection
 import com.vortx.android.player.subtitles.subtitlePoolPlaybackQuery
 import com.vortx.android.profile.ContinueWatchingOwnerGate
@@ -1736,6 +1745,13 @@ fun PlayerScreen(
         else seriesSubtitleMemory.recordOn(series, language, kind, forced)
     }
     var addonSubtitles by remember(playbackSessionKey, engine) { mutableStateOf<List<AddonSubtitle>>(emptyList()) }
+    // The viewer's own subtitle files (design S6), in app memory only. They outlive an engine or source change of
+    // the same title and are gone when the title or episode changes or the player closes; nothing is stored.
+    var ownSubtitleFiles by remember(outerPlaybackSessionId, subtitleContentKey ?: playbackSessionKey) {
+        mutableStateOf<List<ViewerSubtitleFile.Result.Loaded>>(emptyList())
+    }
+    // The row that adds one is offered only when a document picker can answer (Android TV often has none).
+    var ownSubtitlePickerAvailable by remember(context) { mutableStateOf(canPickSubtitleDocument(context)) }
     var addonLookupSettled by remember(playbackSessionKey, engine) { mutableStateOf(false) }
     var trackSelectionPhases by remember(playbackSessionKey, engine) { mutableStateOf(TrackSelectionPhases()) }
     // Shared by phone and TV: pool IO is owned by the exact source/account/profile lifetime.
@@ -1790,6 +1806,7 @@ fun PlayerScreen(
         val kind = when {
             mountedKey == null -> SubtitleKind.EMBEDDED
             mountedKey.startsWith(SubtitleTimingContract.SUBTITLE_KEY_POOL) -> SubtitleKind.POOL
+            mountedKey.startsWith(SubtitleTimingContract.SUBTITLE_KEY_FILE) -> SubtitleKind.FILE
             else -> SubtitleKind.ADDON
         }
         subtitlePoolScope.launch {
@@ -1855,11 +1872,34 @@ fun PlayerScreen(
     val subtitleTimingFiles = remember(playbackSessionKey, engine) { ConcurrentHashMap<String, SubtitleTimingFile>() }
     // The original lines of the add-on file last fetched, kept in app memory for the hand timing tools.
     val subtitleTimingKeptLines = remember(playbackSessionKey, engine) { AtomicReference<Pair<String, List<TimedCue>>?>(null) }
+    // The viewer's own file (design S6): its plain SRT becomes a guarded source drawn like an add-on file, as plain
+    // SRT on libmpv and on the app overlay on Media3. FAILED when the player could not take it; null when the
+    // player was never asked. Nothing here reaches the network or the community pool.
+    suspend fun mountOwnSubtitleFileRaw(file: ViewerSubtitleFile.Result.Loaded, key: String,
+        original: PlayerSubtitleSelection, preparationCancelled: AtomicBoolean): PlayerExternalSubtitleSelectionResult? {
+        val originalOwner = originalPlaybackOwner ?: return null
+        val preparationPermitsUse: () -> Boolean = {
+            originalOwner.isActive && engine.isSubtitlePreparationCurrent(original)
+        }
+        if (!preparationPermitsUse()) return null
+        val source = AddonSubtitleFileClient.prepareViewerFile(file, preparationPermitsUse) { preparationCancelled.get() }
+        currentCoroutineContext().ensureActive()
+        if (preparationCancelled.get() || !preparationPermitsUse() ||
+            !withCurrentSubtitleOwner {
+                latestSubtitleEngine === engine && engine.isSubtitleSelectionCurrent(original)
+            }) return null
+        source ?: return PlayerExternalSubtitleSelectionResult.FAILED
+        source.snapshotIfCurrent()?.cues?.let { subtitleTimingKeptLines.set(key to it) }
+        return engine.selectAddonSubtitle(source, "", original, key)
+    }
     // Puts the original file of [sub] on screen for [original]: an installed add-on file through its guarded
-    // client (never its raw URL), a community file from its local copy. Null when the player was never asked.
+    // client (never its raw URL), a community file from its local copy, the viewer's own file from app memory.
+    // Null when the player was never asked.
     suspend fun mountAddonSubtitleRaw(sub: AddonSubtitle, key: String, original: PlayerSubtitleSelection,
-        permitsUse: () -> Boolean, preparationCancelled: AtomicBoolean): PlayerExternalSubtitleSelectionResult? {
+        permitsUse: () -> Boolean, preparationCancelled: AtomicBoolean,
+        ownFile: ViewerSubtitleFile.Result.Loaded? = null): PlayerExternalSubtitleSelectionResult? {
         if (!permitsUse() || !engine.isSubtitleSelectionCurrent(original)) return null
+        if (ownFile != null) return mountOwnSubtitleFileRaw(ownFile, key, original, preparationCancelled)
         if (sub.originalInstalledBase == null) {
             return engine.selectExternalSubtitleAutomatically(sub.url, sub.lang, original, key)
         }
@@ -1885,18 +1925,28 @@ fun PlayerScreen(
     // restores the viewer's timing, mounts the raw file, and the attempt's verdict arrives on the player's
     // event flow for this request. Nothing here reads the selection's result for timing.
     fun mountAddonSubtitle(sub: AddonSubtitle, original: PlayerSubtitleSelection,
-        permitsUse: () -> Boolean = { true }): Job? {
+        permitsUse: () -> Boolean = { true }, viewerFile: ViewerSubtitleFile.Result.Loaded? = null): Job? {
         if (!permitsUse() || !withCurrentSubtitleOwner { engine.isSubtitleSelectionCurrent(original) }) return null
         cancelAddonSubtitlePreparation()
-        val installedAddon = sub.originalInstalledBase != null
-        val syntheticPoolLocal = !installedAddon && sub.id.startsWith("pool:")
-        if (!installedAddon && !syntheticPoolLocal) return null
-        if (installedAddon && originalPlaybackOwner == null) return null
-        val kind = if (syntheticPoolLocal) SubtitleKind.POOL else SubtitleKind.ADDON
-        val key = if (syntheticPoolLocal) SubtitleTimingMemory.poolSubtitleKey(sub.id.removePrefix("pool:"))
-        else SubtitleTimingMemory.addonSubtitleKey(sub.url)
+        // Three admitted kinds: an installed add-on's file, a community file's local copy, and the viewer's own
+        // file (design S6), which is mounted from app memory under its own key and never reaches the pool.
+        val ownFile = viewerFile?.takeIf { sub.id == it.subtitleKey && sub.url == it.identityUrl }
+        val installedAddon = ownFile == null && sub.originalInstalledBase != null
+        val syntheticPoolLocal = ownFile == null && !installedAddon && sub.id.startsWith("pool:")
+        if (ownFile == null && !installedAddon && !syntheticPoolLocal) return null
+        if ((installedAddon || ownFile != null) && originalPlaybackOwner == null) return null
+        val kind = when {
+            ownFile != null -> SubtitleKind.FILE
+            syntheticPoolLocal -> SubtitleKind.POOL
+            else -> SubtitleKind.ADDON
+        }
+        val key = when {
+            ownFile != null -> ownFile.subtitleKey
+            syntheticPoolLocal -> SubtitleTimingMemory.poolSubtitleKey(sub.id.removePrefix("pool:"))
+            else -> SubtitleTimingMemory.addonSubtitleKey(sub.url)
+        }
         key ?: return null
-        subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse)
+        subtitleTimingFiles[key] = SubtitleTimingFile(sub, permitsUse, ownFile)
         val preparationCancelled = AtomicBoolean(false)
         val preparation = subtitlePoolScope.launch(start = CoroutineStart.LAZY) {
             try {
@@ -1907,7 +1957,7 @@ fun PlayerScreen(
                 subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
                 subtitleTimingHost.mount(key, kind, eligible = true, record = savedSubtitleTiming(key),
                     request = original, admit = admitMount) {
-                    val result = mountAddonSubtitleRaw(sub, key, original, permitsUse, preparationCancelled)
+                    val result = mountAddonSubtitleRaw(sub, key, original, permitsUse, preparationCancelled, ownFile)
                     subtitleTimingHost.mountEnded(original, result)
                 }
             } catch (cancelled: CancellationException) {
@@ -1929,6 +1979,52 @@ fun PlayerScreen(
         }
         preparation.start()
         return preparation
+    }
+    // An own file picked from its row (design S6): mounted like any external subtitle. Its language is unknown, so
+    // the series language memory is left alone.
+    fun selectOwnSubtitleFile(file: ViewerSubtitleFile.Result.Loaded): Job? {
+        cancelAutomaticPoolSelection()
+        cancelAddonSubtitlePreparation()
+        showControls()
+        trackSelectionPhases = trackSelectionPhases.holdSubtitle()
+        val original = engine.beginSubtitleSelection() ?: return null
+        return mountAddonSubtitle(file.asExternalSubtitle(), original, viewerFile = file)
+    }
+    // A document the picker returned (design S6): read once off the main thread within the bound, added to this
+    // title's list and turned on. A refused file says why; a mounted one says it was added, unless the timing has
+    // already said something about it. The bytes stay in app memory.
+    fun addOwnSubtitleFile(uri: Uri) {
+        val resolver = context.contentResolver
+        subtitlePoolScope.launch {
+            val result = withContext(Dispatchers.IO) { readOwnSubtitleFile(resolver, uri) }
+            if (!admitCurrentSubtitleEngine { true }) return@launch
+            val file = when (result) {
+                is ViewerSubtitleFile.Result.Refused -> {
+                    subtitleTimingHost.notify(result.failure.notice)
+                    return@launch
+                }
+                is ViewerSubtitleFile.Result.Loaded -> result
+            }
+            ownSubtitleFiles = ownSubtitleFiles.filterNot { it.subtitleKey == file.subtitleKey } + file
+            val serial = subtitleTimingHost.ui.value.noticeSerial
+            val mount = selectOwnSubtitleFile(file) ?: return@launch
+            awaitSubtitleMount(mount)
+            val ui = subtitleTimingHost.ui.value
+            if (mount.isCancelled || ui.noticeSerial != serial || !admitCurrentSubtitleEngine { true }) return@launch
+            subtitleTimingHost.notify(if (ui.activeKey == file.subtitleKey) SubtitleTimingNotice.N_FILE_ADDED
+                else SubtitleTimingNotice.N_FILE_UNREADABLE)
+        }
+    }
+    val ownSubtitleFilePicker = rememberLauncherForActivityResult(OpenableSubtitleDocument) { uri ->
+        // Picker cancelled: nothing changes.
+        if (uri != null) addOwnSubtitleFile(uri)
+    }
+    fun openOwnSubtitlePicker() {
+        try {
+            ownSubtitleFilePicker.launch(arrayOf("*/*"))
+        } catch (_: ActivityNotFoundException) {
+            ownSubtitlePickerAvailable = false
+        }
     }
     // The community shift is for an external subtitle only. The timing machine holds it for this load until a
     // state allows it (design 5.3, rule 3), so the lookup runs again only when an external subtitle appears.
@@ -2080,7 +2176,7 @@ fun PlayerScreen(
                 if (!admits() || !file.permitsUse()) return false
                 val request = engine.beginSubtitleSelection() ?: return false
                 bind(request)
-                val result = mountAddonSubtitleRaw(file.sub, key, request, file.permitsUse, AtomicBoolean(false))
+                val result = mountAddonSubtitleRaw(file.sub, key, request, file.permitsUse, AtomicBoolean(false), file.own)
                 return result?.selected == true
             }
 
@@ -2089,12 +2185,14 @@ fun PlayerScreen(
                 withCurrentSubtitleOwnerState { subtitleTimingMemory.save(timingKey, record) }
             }
 
-            // The original lines of the file mounted for [key]: those kept from its fetch, a community file's
-            // local copy, or the installed add-on's file fetched again from where it was first fetched.
+            // The original lines of the file mounted for [key]: those kept from its fetch, the viewer's own file
+            // from app memory, a community file's local copy, or the installed add-on's file fetched again from
+            // where it was first fetched.
             override suspend fun originalCues(key: String): List<TimedCue>? {
                 subtitleTimingKeptLines.get()?.takeIf { it.first == key }?.let { return it.second }
                 val file = subtitleTimingFiles[key] ?: return null
                 if (!file.permitsUse()) return null
+                file.own?.let { return it.cues }
                 if (file.sub.originalInstalledBase == null) {
                     return withContext(Dispatchers.IO) { SubtitleKeptLines.readLocal(file.sub.url) }
                 }
@@ -3212,6 +3310,10 @@ fun PlayerScreen(
                 rememberSeriesSubtitle(sub.lang, com.vortx.android.sources.SeriesSubtitleChoice.Kind.ADDON)
                 engine.beginSubtitleSelection()?.let { original -> mountAddonSubtitle(sub, original) }
             },
+            // The viewer's own files (design S6); the add row only when a document picker can answer.
+            ownSubtitleFiles = ownSubtitleFiles,
+            onSelectOwnSubtitleFile = { file -> selectOwnSubtitleFile(file) },
+            onAddSubtitleFile = if (ownSubtitlePickerAvailable) ({ openOwnSubtitlePicker() }) else null,
             // Secondary (dual) subtitles: mpv-only; the ids are re-read from the live engine on each
             // recomposition so the checkmarks reflect the current secondary-sid / sid after a pick.
             secondarySubtitleAvailable = engine.secondarySubtitleAvailable,
@@ -3623,10 +3725,61 @@ internal fun autoSkipMediaIdentity(playable: Playable): String {
     return "url:${playable.url}"
 }
 
-/** Apple-compatible one-decimal delay grid, also canonicalizing negative zero after Reset. */
-/** An external subtitle file of this load and the gate its use was admitted under (a community file's consent). */
-internal class SubtitleTimingFile(val sub: AddonSubtitle, val permitsUse: () -> Boolean)
+/**
+ * An external subtitle file of this load and the gate its use was admitted under (a community file's consent);
+ * [own] is the viewer's own file (design S6), mounted from app memory and never fetched.
+ */
+internal class SubtitleTimingFile(
+    val sub: AddonSubtitle,
+    val permitsUse: () -> Boolean,
+    val own: ViewerSubtitleFile.Result.Loaded? = null,
+)
 
+/** An own file in the player's external subtitle slot: its key and unfetchable identity, no language, no name. */
+private fun ViewerSubtitleFile.Result.Loaded.asExternalSubtitle() =
+    AddonSubtitle(id = subtitleKey, url = identityUrl, lang = "", addonName = "")
+
+/** The document picker an own subtitle file is chosen with: openable documents only, and opening it is not the
+ *  viewer leaving the player, so it never sends the player to picture-in-picture. */
+private object OpenableSubtitleDocument : ActivityResultContracts.OpenDocument() {
+    override fun createIntent(context: Context, input: Array<String>): Intent =
+        super.createIntent(context, input).addCategory(Intent.CATEGORY_OPENABLE)
+            .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
+}
+
+/** True when a document picker on this device can answer the own-file picker (often not on Android TV). */
+private fun canPickSubtitleDocument(context: Context): Boolean = runCatching {
+    OpenableSubtitleDocument.createIntent(context, arrayOf("*/*")).resolveActivity(context.packageManager) != null
+}.getOrDefault(false)
+
+/**
+ * Reads a picked document once (design S6): its declared size first, then at most one byte past the bound. Any
+ * read failure is an unreadable file. The display name only titles the row; it is never sent or stored.
+ */
+private fun readOwnSubtitleFile(resolver: ContentResolver, uri: Uri): ViewerSubtitleFile.Result {
+    val tooBig = ViewerSubtitleFile.Result.Refused(ViewerSubtitleFile.Failure.TOO_BIG)
+    val unreadable = ViewerSubtitleFile.Result.Refused(ViewerSubtitleFile.Failure.UNREADABLE)
+    return try {
+        var name = ""
+        var declaredSize = 0L
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { row ->
+            if (row.moveToFirst()) {
+                row.getColumnIndex(OpenableColumns.DISPLAY_NAME).takeIf { it >= 0 && !row.isNull(it) }
+                    ?.let { name = row.getString(it).orEmpty() }
+                row.getColumnIndex(OpenableColumns.SIZE).takeIf { it >= 0 && !row.isNull(it) }
+                    ?.let { declaredSize = row.getLong(it) }
+            }
+        }
+        if (declaredSize > SubtitleTimingContract.VIEWER_FILE_MAX_BYTES) return tooBig
+        resolver.openInputStream(uri)?.use { stream ->
+            ViewerSubtitleFile.readCapped(stream)?.let { bytes -> ViewerSubtitleFile.load(bytes, name) } ?: tooBig
+        } ?: unreadable
+    } catch (_: Exception) {
+        unreadable
+    }
+}
+
+/** Apple-compatible one-decimal delay grid, also canonicalizing negative zero after Reset. */
 internal fun adjustedPlayerDelay(current: Double, delta: Double): Double {
     val adjusted = ((current + delta) * 10.0).roundToInt() / 10.0
     return if (adjusted == -0.0) 0.0 else adjusted

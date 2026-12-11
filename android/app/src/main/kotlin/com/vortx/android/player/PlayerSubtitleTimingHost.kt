@@ -292,6 +292,12 @@ internal class PlayerSubtitleTimingHost(
     /** The community shift for this load. The machine holds it until a state that allows it (rule 3). */
     suspend fun communityShift(ms: Long) = event(SubtitleTimingEvent.CommunityShift(ms))
 
+    /** A notice the screen raises itself: the own-file notices of design S6 (added, unreadable, too big). */
+    fun notify(notice: SubtitleTimingNotice) {
+        show(SubtitleTimingText(notice))
+        publish()
+    }
+
     fun subtitleOff() {
         forgetSubtitle()
         session.timing(SubtitleTimingEvent.SubtitleOff) { port.admits() }

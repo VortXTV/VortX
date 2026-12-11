@@ -4,6 +4,7 @@ import androidx.media3.common.util.UnstableApi
 import com.vortx.android.player.subtitles.Media3AddonSubtitleParser
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
 import com.vortx.android.player.subtitles.TimedCue
+import com.vortx.android.player.subtitles.ViewerSubtitleFile
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URI
 import kotlinx.coroutines.Dispatchers
@@ -96,6 +97,27 @@ internal object AddonSubtitleFileClient {
         } ?: return null
         if (!live()) return null
         return PlayerAddonSubtitleSource.createGuarded(response.finalFileUri, permitsUse, parsed)
+    }
+
+    /**
+     * The viewer's own file (design S6): its plain SRT, never the picked bytes, parsed into the same guarded source
+     * under its `.invalid` identity, which nothing fetches. Nothing is read from or sent to the network.
+     */
+    suspend fun prepareViewerFile(
+        file: ViewerSubtitleFile.Result.Loaded,
+        permitsUse: () -> Boolean,
+        isCancelled: () -> Boolean,
+    ): PlayerAddonSubtitleSource? {
+        fun live() = runCatching { permitsUse() && !isCancelled() }.getOrDefault(false)
+        if (!live()) return null
+        val parsed = withContext(Dispatchers.Default) {
+            PARSE_MUTEX.withLock {
+                if (!live()) null else Media3AddonSubtitleParser.parse(file.srtBytes(),
+                    Media3AddonSubtitleParser.Format.SRT, permitsUse, isCancelled)
+            }
+        } ?: return null
+        if (!live()) return null
+        return PlayerAddonSubtitleSource.createGuarded(file.identityUrl, permitsUse, parsed)
     }
 
     private fun formatFor(path: String, contentType: String?, releaseName: String?, disposition: String? = null): Media3AddonSubtitleParser.Format? {

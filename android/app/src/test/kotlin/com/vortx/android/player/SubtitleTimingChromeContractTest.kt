@@ -24,8 +24,8 @@ class SubtitleTimingChromeContractTest {
     private val timingChrome = source("src/main/kotlin/com/vortx/android/player/SubtitleTimingChrome.kt")
     private val earBar = source("src/main/kotlin/com/vortx/android/player/SubtitleEarTimingBar.kt")
 
-    /** The roles the surface draws (S1 and the S3 tools); the setting, the own-file row and the TV info row come later. */
-    private val surfaceRoles = setOf("notice", "status", "stepLabel", "badge", "header", "tool")
+    /** The roles the surface draws (S1, the S3 tools and the S6 TV information row); the setting comes later. */
+    private val surfaceRoles = setOf("notice", "status", "stepLabel", "badge", "header", "tool", "info")
 
     @Test fun everyContractStringHasItsExactTextInTheStringResources() {
         val resources = Regex("""<string name="(subtitle_timing_[a-z0-9_]+)"[^>]*>(.*?)</string>""")
@@ -39,10 +39,10 @@ class SubtitleTimingChromeContractTest {
 
     @Test fun everySurfaceStringIdIsReferencedByTheChrome() {
         val surface = chrome + timingChrome + earBar
-        // R_RATIO_OFF is the frame rate list's first choice (S2).
+        // R_RATIO_OFF is the frame rate list's first choice (S2); R_ADD_FILE ends the subtitle list (S6).
         val ids = copy.keyNames().filter { id ->
             copy.getJSONObject(id).getString("role") in surfaceRoles || SubtitleTimingRow.entries.any { it.name == id } ||
-                id == "R_RATIO_OFF"
+                id == "R_RATIO_OFF" || id == "R_ADD_FILE"
         }
         assertTrue(ids.size >= SubtitleTimingNotice.entries.size + SubtitleTimingStatus.entries.size + SubtitleTimingRow.entries.size + 2)
         for (id in ids) {
@@ -89,13 +89,15 @@ class SubtitleTimingChromeContractTest {
         assertTrue(page.contains("formatDelay(timing.handSeconds)"))
     }
 
-    @Test fun addOnAndCommunityRowsCanShowSelectedAndOnlyTheFitsBadge() {
-        val list = chrome.substringAfter("addonSubtitles.forEach { sub ->").substringBefore("if (secondarySubtitleAvailable")
+    @Test fun addOnCommunityAndOwnFileRowsCanShowSelectedAndOnlyTheFitsBadge() {
+        // The subtitle rows only: the add row and the TV information row that end the list are not subtitles.
+        val list = chrome.substringAfter("addonSubtitles.forEach { sub ->").substringBefore("if (onAddSubtitleFile != null)")
         assertFalse(list.contains("selected = false"))
-        assertEquals(2, Regex("""selected = subtitleTiming\.isActive\(""").findAll(list).count())
-        assertEquals(2, Regex("""detail = subtitleTiming\.fitsBadge\(""").findAll(list).count())
+        assertEquals(3, Regex("""selected = subtitleTiming\.isActive\(""").findAll(list).count())
+        assertEquals(3, Regex("""detail = subtitleTiming\.fitsBadge\(""").findAll(list).count())
         assertTrue(list.contains("SubtitleTimingMemory.addonSubtitleKey(sub.url)"))
         assertTrue(list.contains("SubtitleTimingMemory.poolSubtitleKey(sub.id.toString())"))
+        assertTrue(list.contains("subtitleTiming.isActive(file.subtitleKey)"))
         assertTrue(timingChrome.contains("R.string.subtitle_timing_b_fits"))
     }
 
