@@ -22,7 +22,7 @@ import { defaultSeason, episodesForSeason, isSeries, seasonsOf, sortedVideos } f
 import { actionOf, escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { icon } from "../lib/icons";
 import { play, setSkipSegments, currentPlayToken, close as closePlayer, isPlayerOpen, type SourceOutcome } from "../lib/player";
-import { deadFromMediaError, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
+import { browserOnline, countsAgainstLink, webReleaseMemory, type ReleaseSnapshot } from "../lib/usenetReleaseMemory";
 import { isDesktop, nativePlaybackOwned } from "../lib/desktop";
 import { playNative, releaseNative } from "../lib/nativePlayer";
 import { cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
@@ -174,11 +174,12 @@ function releases(): ReleaseSnapshot {
   return webReleaseMemory.snapshot();
 }
 
-/** Remember how a usenet link turned out: played, or could not be loaded at all. Other links are ignored. */
+/** Remember how a usenet link turned out: played, or could not be loaded (twice marks it dead). A network
+ *  error or an offline browser teaches nothing. Other links are ignored. */
 function rememberSourceOutcome(stream: Stream | undefined, outcome: SourceOutcome): void {
   if (!stream) return;
   if (outcome.kind === "played") webReleaseMemory.recordPlayed(stream);
-  else if (deadFromMediaError(outcome.code, isWebReady(stream))) webReleaseMemory.recordDead(stream);
+  else if (countsAgainstLink(outcome.code, isWebReady(stream), browserOnline())) webReleaseMemory.recordFailure(stream);
 }
 
 /** Fetch streams for a movie or episode id; only the newest request may repaint the surface. */

@@ -1,9 +1,13 @@
 import type { Stream } from "./types";
 
 // What this browser remembers about usenet releases an add-on serves as direct links: a link that could not
-// be loaded at all (dead, for 30 days) and a link that played (for 14 days). The ranker lists known-dead rows
+// be loaded twice (dead, for 30 days) and a link that played (for 14 days). The ranker lists known-dead rows
 // last and labels both kinds; nothing is ever hidden. The browser cannot open NZB rows itself, so only the
 // add-on's direct usenet links are remembered here.
+//
+// A browser cannot tell a missing release from a passing outage as well as the engine can, so one failure is
+// only noted (for a day, never shown) and a second one while that note lasts marks the link dead. A network
+// error or an offline browser never counts (see countsAgainstLink), and the settings can forget it all.
 //
 // Per profile and per browser, never synced. Only digests are saved: a link can carry an indexer or add-on
 // key, so neither the link nor its host is ever written.
@@ -13,6 +17,8 @@ export type UsenetVerdict = "dead" | "played";
 export const RELEASE_STORE_KEY = "vortx.web.usenetReleases.v1";
 export const DEAD_LIFETIME_MS = 30 * 86_400_000;
 export const PLAYED_LIFETIME_MS = 14 * 86_400_000;
+/** How long a first failure is noted: a second failure of the same link within it marks the link dead. */
+export const FIRST_FAILURE_LIFETIME_MS = 86_400_000;
 /** How many links are kept, newest first. */
 export const RELEASE_CAPACITY = 400;
 
@@ -32,16 +38,20 @@ export interface ReleaseSnapshot {
 /** One browser's memory for the active profile. */
 export interface ReleaseMemory {
   snapshot(): ReleaseSnapshot;
-  /** The link could not be loaded at all. */
+  /** The link could not be loaded (see countsAgainstLink). The second such failure in a day marks it dead. */
+  recordFailure(stream: Stream): void;
+  /** The link is dead now. */
   recordDead(stream: Stream): void;
-  /** The link played: a dead verdict for it no longer holds. */
+  /** The link played: a dead verdict or a first failure for it no longer holds. */
   recordPlayed(stream: Stream): void;
+  /** How many links are remembered as dead or played, for the settings. */
+  rememberedCount(): number;
   forgetAll(): void;
 }
 
-/** One remembered link: d(ead) or p(layed), and when. */
+/** One remembered link: d(ead), p(layed) or f(ailed once), and when. */
 interface SavedVerdict {
-  v: "d" | "p";
+  v: "d" | "p" | "f";
   at: number;
 }
 
@@ -72,18 +82,28 @@ export function linkKey(url: string): string {
 }
 
 /**
- * Whether a media element error means the link could not be loaded at all. A network failure always does; a
- * "source not supported" answer does only for a source the browser should be able to play, so an MKV or HEVC
- * release the browser cannot decode is never called dead. A decode error happens after the release was
- * found, and an abort is the viewer's.
+ * Whether a media element error counts against the link. Only "source not supported" (code 4) can mean the
+ * link could not be loaded at all, and only for a source the browser should be able to play (an MKV or HEVC
+ * release it cannot decode is never called dead) while the browser is online. A network error (code 2) comes
+ * after the link was found usable, so it is a stall or a drop; a decode error (3) happens after the release
+ * was found, and an abort (1) is the viewer's.
  */
-export function deadFromMediaError(code: number, webReady: boolean): boolean {
-  if (code === 2) return true;
-  return code === 4 && webReady;
+export function countsAgainstLink(code: number, webReady: boolean, online: boolean): boolean {
+  return code === 4 && webReady && online;
+}
+
+/** False only when the browser says it is offline. */
+export function browserOnline(): boolean {
+  return typeof navigator === "undefined" || navigator.onLine !== false;
+}
+
+function lifetime(record: SavedVerdict): number {
+  if (record.v === "d") return DEAD_LIFETIME_MS;
+  return record.v === "p" ? PLAYED_LIFETIME_MS : FIRST_FAILURE_LIFETIME_MS;
 }
 
 function isLive(record: SavedVerdict, now: number): boolean {
-  return now - record.at < (record.v === "d" ? DEAD_LIFETIME_MS : PLAYED_LIFETIME_MS);
+  return now - record.at < lifetime(record);
 }
 
 function parse(raw: string | null): { [key: string]: SavedVerdict } {
@@ -94,7 +114,7 @@ function parse(raw: string | null): { [key: string]: SavedVerdict } {
     const out: { [key: string]: SavedVerdict } = {};
     for (const [key, entry] of Object.entries(value as { [key: string]: unknown })) {
       const record = entry as Partial<SavedVerdict> | null;
-      if (!/^[0-9a-f]{16}$/.test(key) || !record || (record.v !== "d" && record.v !== "p")) continue;
+      if (!/^[0-9a-f]{16}$/.test(key) || !record || (record.v !== "d" && record.v !== "p" && record.v !== "f")) continue;
       if (typeof record.at !== "number" || !Number.isFinite(record.at)) continue;
       out[key] = { v: record.v, at: record.at };
     }
@@ -142,9 +162,13 @@ export function createReleaseMemory(
     }
   }
 
-  function record(stream: Stream, verdict: "d" | "p"): void {
+  function record(stream: Stream, verdict: (previous: SavedVerdict | undefined, at: number) => "d" | "p" | "f"): void {
     if (!isUsenetDirect(stream) || !stream.url) return;
-    write({ ...read(), [linkKey(stream.url)]: { v: verdict, at: now() } });
+    const records = read();
+    const key = linkKey(stream.url);
+    const at = now();
+    const previous = records[key] && isLive(records[key], at) ? records[key] : undefined;
+    write({ ...records, [key]: { v: verdict(previous, at), at } });
   }
 
   return {
@@ -157,16 +181,23 @@ export function createReleaseMemory(
         verdict(stream: Stream): UsenetVerdict | null {
           if (isEmpty || !isUsenetDirect(stream) || !stream.url) return null;
           const found = records[linkKey(stream.url)];
-          if (!found || !isLive(found, at)) return null;
+          if (!found || found.v === "f" || !isLive(found, at)) return null;
           return found.v === "d" ? "dead" : "played";
         },
       };
     },
+    recordFailure(stream: Stream): void {
+      record(stream, (previous) => (previous?.v === "f" || previous?.v === "d" ? "d" : "f"));
+    },
     recordDead(stream: Stream): void {
-      record(stream, "d");
+      record(stream, () => "d");
     },
     recordPlayed(stream: Stream): void {
-      record(stream, "p");
+      record(stream, () => "p");
+    },
+    rememberedCount(): number {
+      const at = now();
+      return Object.values(read()).filter((saved) => saved.v !== "f" && isLive(saved, at)).length;
     },
     forgetAll(): void {
       write({});

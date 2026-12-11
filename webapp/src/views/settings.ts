@@ -2,6 +2,7 @@ import { actionOf, escapeHtml } from "../lib/dom";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
 import { exportBackup, importBackup } from "../lib/store";
+import { webReleaseMemory } from "../lib/usenetReleaseMemory";
 import {
   profiles,
   activeProfileId,
@@ -40,7 +41,7 @@ import {
 } from "../lib/settings";
 
 // The Settings screen: the web twin of the Apple Settings Form, built section-for-section to match the
-// app (Account, Metadata, Playback, Notifications, Streams, Appearance, Audio & Subtitles, Subtitle
+// app (Account, Metadata, Playback, Notifications, Streams, Usenet, Appearance, Audio & Subtitles, Subtitle
 // Style, Backup, About). The four app sections a serverless browser tab cannot honour - Streaming Server,
 // Advanced (mpv) options, audio-output device routing, Dolby-Vision/HDR tone-map - and Profiles (a
 // separate subsystem) are intentionally omitted. Theme, text size, performance, and subtitle style apply
@@ -94,6 +95,7 @@ function isKnownSourceType(value: unknown): value is SourceType {
 
 let host: HTMLElement | null = null;
 let logoutNotice = "";
+let releasesNotice = "";
 
 export function renderSettings(target: HTMLElement): void {
   host = target;
@@ -107,6 +109,7 @@ export function renderSettings(target: HTMLElement): void {
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers)}
       ${notificationsSection(s.episodeAlerts)}
       ${streamsSection(s)}
+      ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
       ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode)}
       ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge)}
@@ -320,6 +323,22 @@ function streamsSection(s: Settings): string {
     "Streams",
     body,
     "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. Source priority and torrent / Usenet filters carry over to your other VortX devices; torrents are shown here but cannot play in the browser.",
+  );
+}
+
+/** What this browser remembers about the profile's usenet links, and the one way to forget it (the web twin of
+ *  the app's usenet settings row). */
+function usenetReleasesSection(): string {
+  const remembered = webReleaseMemory.rememberedCount();
+  if (remembered > 0) releasesNotice = "";
+  const forget = `<button class="chip" data-action="forget-usenet-releases"${remembered ? "" : " disabled"}>Forget remembered releases</button>`;
+  const body =
+    row("Remembered releases", forget, remembered === 1 ? "1 link" : `${remembered} links`) +
+    `<p class="settings-footer" role="status">${escapeHtml(releasesNotice)}</p>`;
+  return group(
+    "Usenet",
+    body,
+    "For this profile, this browser remembers add-on usenet links that could not be loaded twice for 30 days, and links that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are marked Played fine.",
   );
 }
 
@@ -608,6 +627,11 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return true;
     case "select-backup":
       host?.querySelector<HTMLInputElement>("[data-import-backup]")?.click();
+      return true;
+    case "forget-usenet-releases":
+      webReleaseMemory.forgetAll();
+      releasesNotice = "Remembered releases forgotten.";
+      rerender();
       return true;
     default:
       return false;

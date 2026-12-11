@@ -15,7 +15,7 @@ registerHooks({ resolve(specifier, context, next) {
 
 const memoryModule = await import("./usenetReleaseMemory.ts");
 const ranking = await import("./streamRanking.ts");
-const { createReleaseMemory, isUsenetDirect, deadFromMediaError, EMPTY_RELEASES } = memoryModule;
+const { createReleaseMemory, isUsenetDirect, countsAgainstLink, EMPTY_RELEASES } = memoryModule;
 
 const day = 86_400_000;
 const start = 1_800_000_000_000;
@@ -109,12 +109,56 @@ test("a storage outage or garbage value never breaks ranking", () => {
   assert.equal(garbage.snapshot().verdict(dead), "dead");
 });
 
-test("only a failure the browser could not blame on the format marks a release dead", () => {
-  assert.equal(deadFromMediaError(2, false), true, "network failure");
-  assert.equal(deadFromMediaError(4, true), true, "a web-ready source the browser could not load");
-  assert.equal(deadFromMediaError(4, false), false, "an MKV or HEVC source the browser cannot decode");
-  assert.equal(deadFromMediaError(3, true), false, "a decode error happens after the release was found");
-  assert.equal(deadFromMediaError(1, true), false, "aborted by the viewer");
+test("only a load failure the browser cannot blame on the network or the format counts against a link", () => {
+  assert.equal(countsAgainstLink(4, true, true), true, "a web-ready source the browser could not load while online");
+  assert.equal(countsAgainstLink(2, true, true), false, "a network error comes after the link was found usable");
+  assert.equal(countsAgainstLink(2, false, true), false);
+  assert.equal(countsAgainstLink(4, true, false), false, "an offline browser cannot load anything");
+  assert.equal(countsAgainstLink(4, false, true), false, "an MKV or HEVC source the browser cannot decode");
+  assert.equal(countsAgainstLink(3, true, true), false, "a decode error happens after the release was found");
+  assert.equal(countsAgainstLink(1, true, true), false, "aborted by the viewer");
+  assert.equal(countsAgainstLink(0, true, true), false, "an unknown error proves nothing");
+});
+
+test("a link is unavailable only after a second failure, and a play starts the count again", () => {
+  const storage = fakeStorage();
+  let now = start;
+  const memory = createReleaseMemory(() => storage, () => "", () => now);
+
+  memory.recordFailure(dead);
+  assert.equal(memory.snapshot().verdict(dead), null, "one failure can be a passing outage");
+  assert.equal(memory.rememberedCount(), 0, "a first failure is not shown or counted");
+  now = start + 60_000;
+  memory.recordFailure(dead);
+  assert.equal(memory.snapshot().verdict(dead), "dead");
+  assert.equal(memory.rememberedCount(), 1);
+  now = start + 60_000 + 29 * day;
+  assert.equal(memory.snapshot().verdict(dead), "dead", "the second failure starts the 30 days");
+
+  now = start;
+  memory.recordFailure(other);
+  now = start + memoryModule.FIRST_FAILURE_LIFETIME_MS;
+  memory.recordFailure(other);
+  assert.equal(memory.snapshot().verdict(other), null, "a first failure is forgotten after a day");
+  memory.recordFailure(other);
+  assert.equal(memory.snapshot().verdict(other), "dead");
+
+  memory.recordFailure(fine);
+  memory.recordPlayed(fine);
+  memory.recordFailure(fine);
+  assert.equal(memory.snapshot().verdict(fine), null, "a failure after a play is a first failure again");
+  memory.recordPlayed(fine);
+  assert.equal(memory.snapshot().verdict(fine), "played");
+
+  memory.recordFailure(debrid);
+  memory.recordFailure(debrid);
+  assert.equal(memory.snapshot().verdict(debrid), null, "a debrid link is not a usenet release");
+  for (const value of storage.values.values()) assert.equal(value.includes("SECRET"), false);
+
+  memory.forgetAll();
+  assert.equal(memory.rememberedCount(), 0);
+  memory.recordFailure(dead);
+  assert.equal(memory.snapshot().verdict(dead), null, "forgetting also forgets first failures");
 });
 
 test("known-dead rows sort last, are labelled, and are never hidden", () => {
