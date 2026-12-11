@@ -25,7 +25,7 @@
 #   PATH     <commit> <top-level-path> <tree-oid>
 #   MARKER   <commit> <file>
 #   MANIFEST <commit> <file>
-#   ARTIFACT <commit> <path> <blob-oid> <name|magic>
+#   ARTIFACT <commit> <path> <blob-oid> <name|magic|archive>
 #
 # An ARTIFACT path can contain spaces: read the commit as field 2 and the blob and rule as
 # the last two fields. Control bytes and backslashes in a path are written as \ooo octal.
@@ -95,6 +95,17 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #        /spec/v1" line, or the pre-release hawser spec line): the real object lives on the
 #        LFS server, out of reach of every content scan here.
 #    Header bytes, PE images and LFS pointers are all reported as rule "magic".
+#
+#    Zip data that neither rule sees (an archive behind a stub under an innocent name, the way
+#    self-extracting archives are built: no archive name, no header bytes at the start, yet zip
+#    tools open it) is found by its end-of-central-directory record in the last 64 KiB, and
+#    its member list is read from the blob bytes in memory, never extracted to disk. It is
+#    reported as rule "archive" when a member name matches the name rules above, or a member
+#    starts with any of the header bytes above or with MZ (its PE header lies past the 8 bytes
+#    read from each member), and also, failing closed, when the list cannot be read in full
+#    within the limits ARCHIVE_MAX_* below (corrupt, encrypted, too many members, too many
+#    bytes read, too large). The reason goes to stderr. Archives the name or magic rule already
+#    flags are not opened: they are refused whatever they hold.
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
 #    is still seen. Submodule entries (gitlinks) are skipped: they carry no blob.
 ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
@@ -116,7 +127,7 @@ ARTIFACT_ALLOWED_PATHS=""
 # this repository reads in seconds. Kept inline so the installed copy of this file stays
 # self-contained (install-git-hooks.sh copies this one file).
 ARTIFACT_PROBE_PY='
-import fnmatch, re, subprocess, sys, threading
+import fnmatch, io, re, subprocess, sys, threading
 
 def die(msg):
     sys.stderr.write("scan-proprietary-engine: %s\n" % msg)
@@ -141,6 +152,11 @@ MAGIC = (
 )
 HEAD_BYTES = 512        # covers the PE header offset at 0x3c and the tar magic at 257
 CHUNK = 1 << 20
+TAIL_BYTES = 65535 + 22 # the longest zip comment plus the end-of-central-directory record
+EOCD = b"PK\x05\x06"
+ARCHIVE_MAX_BYTES = 16 << 20    # larger zip data is not opened, and counts
+ARCHIVE_MAX_MEMBERS = 4096      # a longer member list counts
+ARCHIVE_MAX_READ = 8 << 20      # bytes read from one archive while listing and reading members
 HEX = re.compile(rb"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 def git(args, data):
@@ -231,10 +247,10 @@ for commit, path, oid in entries:
         need.append(oid)
 
 def read_blob(out, oid, size):
-    """Stream one blob from git cat-file --batch. Returns its first HEAD_BYTES and the four
-    bytes a PE header offset points at (empty when the blob is not an MZ image with an
-    offset inside it), wherever in the blob they sit."""
-    head, pe, pe_at, pos = b"", b"", -1, 0
+    """Stream one blob from git cat-file --batch. Returns its first HEAD_BYTES, the four bytes
+    a PE header offset points at (empty when the blob is not an MZ image with an offset inside
+    it), wherever in the blob they sit, and its last TAIL_BYTES."""
+    head, pe, pe_at, pos, tail = b"", b"", -1, 0, b""
     while pos < size:
         chunk = out.read(min(size - pos, CHUNK))
         if not chunk:
@@ -249,19 +265,77 @@ def read_blob(out, oid, size):
             start = pe_at + len(pe) - pos
             if 0 <= start < len(chunk):
                 pe += chunk[start:start + 4 - len(pe)]
+        if pos + len(chunk) > size - TAIL_BYTES:      # this chunk reaches into the last bytes
+            if tail and len(chunk) < TAIL_BYTES:
+                tail = (tail + chunk)[-TAIL_BYTES:]
+            else:
+                tail = chunk[-TAIL_BYTES:]
         pos += len(chunk)
     if out.read(1) != b"\n":
         die("unexpected git cat-file output")
     if 0 <= pe_at and pe_at + 4 <= len(head):
         pe = head[pe_at:pe_at + 4]
-    return head, pe
+    return head, pe, tail
 
 def magic_rule(head, pe):
     return head.startswith(MAGIC) or head[257:262] == b"ustar" or pe == b"PE\0\0"
 
+class Budget(io.BytesIO):
+    """Blob bytes for zipfile, counting every byte it reads against ARCHIVE_MAX_READ."""
+    def __init__(self, data):
+        super().__init__(data)
+        self.left = ARCHIVE_MAX_READ
+    def read(self, n=-1):
+        data = super().read(n)
+        self.left -= len(data)
+        if self.left < 0:
+            raise OverflowError("listing read more than %d bytes" % ARCHIVE_MAX_READ)
+        return data
+    def read1(self, n=-1):
+        return self.read(n)
+    def readinto(self, b):
+        data = self.read(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+def archive_reason(oid, size):
+    """Why this zip data counts as an artifact, or None when every member was read and none
+    matched. The blob is read from git into memory; nothing is extracted to disk."""
+    if size > ARCHIVE_MAX_BYTES:
+        return "larger than %d bytes, not opened" % ARCHIVE_MAX_BYTES
+    data = git(["cat-file", "blob", oid.decode("ascii")], None)
+    if len(data) != size:
+        die("short read on blob %s" % oid.decode("ascii", "replace"))
+    import zipfile
+    try:
+        with zipfile.ZipFile(Budget(data)) as archive:
+            members = archive.infolist()
+            if len(members) > ARCHIVE_MAX_MEMBERS:
+                return "more than %d members" % ARCHIVE_MAX_MEMBERS
+            for member in members:
+                name = member.filename.replace("\\", "/")
+                if name_rule(name):
+                    return "member %s matches a name rule" % name
+                if name.endswith("/"):
+                    continue
+                try:
+                    with archive.open(member) as f:
+                        first = f.read(8)
+                except OverflowError:
+                    raise
+                except Exception as e:
+                    return "member %s cannot be read (%s: %s)" % (name, type(e).__name__, e)
+                if first.startswith(MAGIC) or first.startswith(b"MZ"):
+                    return "member %s starts with native or archive header bytes" % name
+    except OverflowError as e:
+        return str(e)
+    except Exception as e:
+        return "cannot be listed (%s: %s)" % (type(e).__name__, e)
+    return None
+
 # Every candidate blob, one cat-file process for all of them. A writer thread feeds the oids
 # so a large answer never deadlocks against a full input pipe.
-magic = {}
+verdict, zipdata, sizes = {}, [], {}
 if need:
     p = subprocess.Popen(["git", "cat-file", "--batch"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -279,8 +353,13 @@ if need:
         h = out.readline().split()
         if len(h) != 3 or h[0] != o or h[1] != b"blob":
             die("could not read blob %s" % o.decode("ascii", "replace"))
-        head, pe = read_blob(out, o, int(h[2]))
-        magic[o] = magic_rule(head, pe)
+        size = int(h[2])
+        head, pe, tail = read_blob(out, o, size)
+        if magic_rule(head, pe):
+            verdict[o] = b"magic"
+        elif EOCD in tail:
+            zipdata.append(o)
+            sizes[o] = size
     writer.join()
     if p.wait() != 0:
         die("git cat-file failed")
@@ -289,12 +368,24 @@ def shown(path):
     return b"".join(b"\\%03o" % c if c < 0x20 or c == 0x7f or c == 0x5c else bytes([c])
                     for c in path)
 
+# Zip data the name and magic rules did not see: open it once the batch read is done.
+notes = {}
+for o in zipdata:
+    reason = archive_reason(o, sizes[o])
+    if reason is not None:
+        verdict[o] = b"archive"
+        notes[o] = shown(reason.encode("utf-8", "surrogateescape"))
+
 w = sys.stdout.buffer
 for commit, path, oid, rule in hits:
     if rule is None:
-        if not magic[oid]:
+        rule = verdict.get(oid)
+        if rule is None:
             continue
-        rule = b"magic"
+        if rule == b"archive":
+            sys.stderr.buffer.write(b"scan-proprietary-engine: archive " + shown(path) + b" "
+                                    + oid + b": " + notes[oid] + b"\n")
+            sys.stderr.buffer.flush()
     w.write(b"ARTIFACT " + commit + b" " + shown(path) + b" " + oid + b" " + rule + b"\n")
 w.flush()
 '
