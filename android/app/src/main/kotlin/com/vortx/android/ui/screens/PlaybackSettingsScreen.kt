@@ -176,8 +176,7 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
             SettingsSection(
                 title = "Audio output",
-                footer = "Applies to the built-in libmpv player. On the ExoPlayer path Android negotiates " +
-                    "the channel layout with your TV or receiver itself, so this has no effect there.",
+                footer = audioOutputFooter(),
             ) {
                 AudioOutputMode.entries.forEach { mode ->
                     OptionRow(
@@ -194,8 +193,7 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
             SettingsSection(
                 title = "Loudness normalization",
-                footer = "Evens out volume so quiet dialogue is lifted and loud peaks are contained " +
-                    "(late-night viewing). Applies to the built-in libmpv player.",
+                footer = loudnessNormalizationFooter(),
             ) {
                 var loudnessOn by remember { mutableStateOf(LoudnessNormalizationSetting.isEnabled(appContext)) }
                 ToggleRow(
@@ -412,8 +410,7 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
             if (MpvEngineFactory.isBundled) {
                 SettingsSection(
                     title = "Video quality",
-                    footer = "Applied by the built-in libmpv player on the next load. Anime4K is not implemented " +
-                        "on Android; it requires both packaged shaders and application wiring.",
+                    footer = videoQualityFooter(),
                 ) {
                     VideoUpscaling.androidChoices.forEach { preset ->
                         OptionRow(
@@ -805,5 +802,44 @@ private fun SubtitlePreview(style: SubtitleStyle) {
                 .background(Color(style.backgroundColorArgb))
                 .padding(horizontal = VortXTheme.spacing.xs),
         )
+    }
+}
+
+/**
+ * The Video quality footer. The section shows only where the built-in libmpv player is bundled (the full
+ * flavour). Anime4K is named only when [choices] offers it: the full flavour's libmpv applies the bundled
+ * shader chain (MpvPlayer), and the play flavour has no libmpv and offers no Anime4K.
+ */
+internal fun videoQualityFooter(choices: List<VideoUpscaling> = VideoUpscaling.androidChoices): String {
+    val applied = "Applied by VortX Player on the next load."
+    if (VideoUpscaling.ANIME4K !in choices) return applied
+    return "$applied Anime4K runs on that player with its bundled shaders; if they cannot load, playback " +
+        "keeps the standard picture."
+}
+
+/**
+ * The Audio output footer. Only VortX Player (MpvPlayer, bundled in the full flavour) applies the chosen mode;
+ * any other playback leaves the channel layout to Android's own negotiation with the TV or receiver, and the
+ * play flavour has no VortX Player at all.
+ */
+internal fun audioOutputFooter(vortxPlayerBundled: Boolean = MpvEngineFactory.isBundled): String =
+    if (vortxPlayerBundled) {
+        "Applied when VortX Player plays the title. Otherwise Android matches the sound to your TV or " +
+            "receiver on its own, so this setting has no effect."
+    } else {
+        "This edition does not include VortX Player, so this setting has no effect here. Android matches " +
+            "the sound to your TV or receiver on its own."
+    }
+
+/**
+ * The Loudness normalization footer, shared by the phone screen and the Android TV quick toggle. Only VortX
+ * Player applies the filter, so the play flavour says plainly that the toggle does nothing there.
+ */
+internal fun loudnessNormalizationFooter(vortxPlayerBundled: Boolean = MpvEngineFactory.isBundled): String {
+    val effect = "Evens out volume so quiet dialogue is lifted and loud peaks are contained (late-night viewing)."
+    return if (vortxPlayerBundled) {
+        "$effect Applied when VortX Player plays the title."
+    } else {
+        "$effect This edition does not include VortX Player, so this setting has no effect here."
     }
 }

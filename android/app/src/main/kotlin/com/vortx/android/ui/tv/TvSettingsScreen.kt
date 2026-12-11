@@ -80,6 +80,7 @@ import com.vortx.android.ui.screens.PlaybackSettingsScreen
 import com.vortx.android.ui.screens.SourcesSettingsScreen
 import com.vortx.android.ui.screens.ConfiguredUsenetServersSettingsScreen
 import com.vortx.android.ui.screens.ConfiguredNzbIndexerSettingsScreen
+import com.vortx.android.ui.screens.loudnessNormalizationFooter
 import com.vortx.android.iptv.IPTVSettingsScreen
 import com.vortx.android.ui.prefs.AppearancePrefs
 import com.vortx.android.ui.viewmodel.AccountViewModel
@@ -665,8 +666,7 @@ fun TvSettingsScreen(
                     }
                     TvToggleRow(
                         label = "Normalize loudness",
-                        detail = "Evens out volume: quiet dialogue lifted, loud peaks contained " +
-                            "(late-night viewing). Built-in libmpv player only.",
+                        detail = loudnessNormalizationFooter(),
                         checked = loudnessOn,
                         onToggle = {
                             loudnessOn = !loudnessOn

@@ -535,6 +535,12 @@ struct SettingsView: View {
                     Label("Usenet provider", systemImage: "network")
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
+                // VortX Lite has no streaming server, so it plays usenet through TorBox only.
+                if let note = UsenetProviderCopy.settingsNote {
+                    Text(note)
+                        .font(Theme.Typography.label)
+                        .foregroundStyle(Theme.Palette.textTertiary)
+                }
                 NavigationLink { NZBIndexerSettingsView() } label: {
                     Label("NZB indexers", systemImage: "newspaper")
                 }

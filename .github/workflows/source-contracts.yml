@@ -551,6 +551,10 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: swiftc -parse-as-library app/SourcesShared/TabBarPrefs.swift app/Tests/CompactNavigationPolicyTests.swift -o /tmp/compact-navigation-test && /tmp/compact-navigation-test
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: swiftc -parse-as-library app/SourcesShared/UsenetProviderCopy.swift app/Tests/UsenetProviderCopyTests.swift -o /tmp/usenet-provider-copy-full && /tmp/usenet-provider-copy-full
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: swiftc -parse-as-library -D VORTX_NO_EMBEDDED_SERVER app/SourcesShared/UsenetProviderCopy.swift app/Tests/UsenetProviderCopyTests.swift -o /tmp/usenet-provider-copy-lite && /tmp/usenet-provider-copy-lite
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
   web:
     if: ${{ !inputs.native_media_candidates && !inputs.apple_hotfix_checks }}
     runs-on: ubuntu-24.04

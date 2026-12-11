@@ -27,7 +27,7 @@ enum TVSettingsCategory: String, CaseIterable, Identifiable, Hashable {
         case .sources: return String(localized: "Source filters, community and streaming server")
         case .audioSubtitles: return String(localized: "Track languages and subtitle style")
         case .appearance: return String(localized: "Theme, Home, display and visible tabs")
-        case .advanced: return String(localized: "mpv options, logging and diagnostic export")
+        case .advanced: return String(localized: "Custom VortX Player options, logging and diagnostic export")
         case .backupAbout: return String(localized: "Backup, restore, version and updates")
         }
     }

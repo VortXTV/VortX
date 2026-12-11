@@ -41,6 +41,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -63,6 +64,7 @@ import com.vortx.android.player.PlayerEngineRouter
 import com.vortx.android.player.PlayerLaunchPolicy
 import com.vortx.android.sources.SourcePinScope
 import com.vortx.android.sources.SourcePinStore
+import com.vortx.android.sources.SourcePreferencesStore
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
@@ -178,6 +180,9 @@ private fun TvSourceListContent(
     var qualityOpen by remember { mutableStateOf(false) }
     var qualityTier by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
+    // Compact source rows (Sources settings, Display), read live like the phone list so returning from
+    // Settings shows the new density at once.
+    val compactRows = SourcePreferencesStore(LocalContext.current.applicationContext).compactStreamLabels
     val groupKeys = groups.mapIndexed { index, group -> tvSourceGroupKey(group, index) }
     val groupFocus = remember(groupKeys) { groupKeys.associateWith { FocusRequester() } }
     fun acceptFocus() { focusRevision++ }
@@ -283,6 +288,7 @@ private fun TvSourceListContent(
             groupFocus = groupFocus,
             hasMore = hasMore,
             remainingRows = expandableTotal - shownRows,
+            compactRows = compactRows,
             onToggle = { entry ->
                 collapsed = if (entry.collapsed) collapsed - entry.key else collapsed + entry.key
             },
@@ -340,6 +346,7 @@ private fun TvSourceResultsList(
     groupFocus: Map<String, FocusRequester>,
     hasMore: Boolean,
     remainingRows: Int,
+    compactRows: Boolean,
     onToggle: (TvSourceItem.Header) -> Unit,
     onPinMenuChange: (String?) -> Unit,
     onShowMore: () -> Unit,
@@ -411,6 +418,7 @@ private fun TvSourceResultsList(
                         resolving = resolving,
                         pin = pin,
                         entryNoun = entryNoun,
+                        compact = compactRows,
                         menuOpen = pinMenuFor == menuKey,
                         onOpenMenu = { onPinMenuChange(menuKey) },
                         onDismissMenu = { onPinMenuChange(null) },
@@ -671,6 +679,7 @@ private fun TvSourceDepthRow(
     resolving: Boolean,
     pin: DetailViewModel.PinUi,
     entryNoun: String,
+    compact: Boolean,
     menuOpen: Boolean,
     onOpenMenu: () -> Unit,
     onDismissMenu: () -> Unit,
@@ -729,10 +738,9 @@ private fun TvSourceDepthRow(
             ),
         ) {
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
-                Text(
-                    text = sourceAuthoredText(source.title, source.description),
-                    style = VortXTheme.type.body,
-                )
+                tvSourceReleaseText(source, compact)?.let { release ->
+                    Text(text = release, style = VortXTheme.type.body)
+                }
                 // The meta line: the edged quality pill, then add-on, size and seeders (class and codec live
                 // in the facts tail below, never here).
                 val metaLine = listOfNotNull(

@@ -55,6 +55,7 @@ class SourcePresentationTest {
         val prefix = "src/main/kotlin/com/vortx/android/ui/"
         assertTrue(read(prefix + "screens/DetailScreen.kt").contains("description = source.description"))
         assertTrue(read(prefix + "components/SourceRow.kt").contains("sourceAuthoredText(title, description)"))
-        assertTrue(read(prefix + "tv/TvSourceList.kt").contains("sourceAuthoredText(source.title, source.description)"))
+        assertTrue(read(prefix + "tv/TvSourcePresentationPolicy.kt").contains("sourceAuthoredText(source.title, source.description)"))
+        assertTrue(read(prefix + "tv/TvSourceList.kt").contains("tvSourceReleaseText(source, compact)"))
     }
 }
