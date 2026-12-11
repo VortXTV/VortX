@@ -466,9 +466,9 @@ elif kind == "tar":
 elif kind == "stubzip":
     import zipfile
     how = sys.argv[3]
-    def build(members, method=zipfile.ZIP_DEFLATED):
+    def build(members, method=zipfile.ZIP_DEFLATED, level=None):
         buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", method) as z:
+        with zipfile.ZipFile(buf, "w", method, compresslevel=level) as z:
             for name, body in members:
                 z.writestr(name, body)
         return bytearray(buf.getvalue())
@@ -503,6 +503,12 @@ elif kind == "stubzip":
     elif how == "trailing":
         # Padded below: the directory ends up past the last 64 KiB, where zipfile stops looking.
         z = build([("lib/libvortx_ffi.dylib", macho)])
+    elif how == "cd-stored":
+        # Level 0 deflate keeps the bytes in stored blocks behind a short block header. The
+        # directory then says stored while the local header still says deflate.
+        z = build([("assets/data.bin", macho)], zipfile.ZIP_DEFLATED, 0)
+        cd = z.find(b"PK\x01\x02")
+        z[cd + 10:cd + 12] = zipfile.ZIP_STORED.to_bytes(2, "little")
     elif how == "two":
         z = build([("assets/data.bin", macho)]) + build([("docs/readme.txt", b"hello\n")])
     elif how == "orphan":
@@ -581,12 +587,14 @@ probe_silent artmz "text starting MZ, an MZ blob without a PE header and a note 
 # read, too large) counts too: fail closed. The probe names the reason on stderr.
 #
 # Zip tools read further than zipfile does, so each disagreement counts as well: a directory
-# past the last 64 KiB, where zipfile stops looking and unzip still finds it (trailing); and
-# zip entries the directory does not list, which `zip -FF` recovers: a second archive before
-# the last one (two), a local entry outside the directory (orphan), local entries with no
-# directory at all (loc-only).
+# past the last 64 KiB, where zipfile stops looking and unzip still finds it (trailing); a
+# local header whose method differs from the directory's, which unzip and bsdtar follow
+# (cd-stored: they inflate a Mach-O that zipfile reads as stored bytes); and zip entries the
+# directory does not list, which `zip -FF` recovers: a second archive before the last one
+# (two), a local entry outside the directory (orphan), local entries with no directory at all
+# (loc-only).
 ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large straddle
-trailing two orphan loc-only"
+trailing cd-stored two orphan loc-only"
 new_repo artzip
 mkdir -p "$tmp/artzip/tools"
 for shape in $ZIP_SHAPES text; do
@@ -603,6 +611,7 @@ for pair in "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
             "member-mz.sh:tools/run.bin" "corrupt.sh:cannot be listed" "encrypted.sh:encrypted" \
             "many.sh:more than 4096 members" "heavy.sh:read more than" "large.sh:larger than" \
             "straddle.sh:libvortx_ffi.so" "trailing.sh:cannot be listed" \
+            "cd-stored.sh:local header differs from the central directory (method)" \
             "two.sh:2 end-of-central-directory records" "orphan.sh:that no listed member starts at" \
             "loc-only.sh:cannot be listed"; do
     file="${pair%%:*}"
@@ -631,6 +640,16 @@ git -C "$tmp/artziptail" add -A
 git -C "$tmp/artziptail" commit --quiet -m "readme"
 probe_expect artziptail archive docs/readme.txt
 push_expect_artifact artziptail "zip data whose directory sits past the last 64 KiB is refused at push time" ""
+
+# The directory says stored, the local header says deflate: zipfile reads a deflate block
+# header where unzip and bsdtar inflate a Mach-O.
+new_repo artzipmethod
+mkdir -p "$tmp/artzipmethod/docs"
+mkbin stubzip "$tmp/artzipmethod/docs/notes.txt" cd-stored
+git -C "$tmp/artzipmethod" add -A
+git -C "$tmp/artzipmethod" commit --quiet -m "notes"
+probe_expect artzipmethod archive docs/notes.txt
+push_expect_artifact artzipmethod "a member whose local header method differs from the directory is refused at push time" ""
 
 # The artifact baseline lists blobs already public, as "<blob-oid> <path> # <reason>". CI filters
 # probe output through it with the scanner's artifact-baseline mode. The key is the exact blob
