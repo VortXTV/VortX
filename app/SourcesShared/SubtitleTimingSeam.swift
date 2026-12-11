@@ -31,19 +31,14 @@ enum SubtitleTimingVerdict: Hashable, Sendable {
     case notEligible
 
     /// The verdict for an adapter outcome. `sent` are the cues of the subtitle as it was sent; the shift is
-    /// measured from them and the returned cues. When the two lists cannot be paired the engine's own offset
-    /// and rate stand in and the correction never folds, so the thin-reference bar still sees the real shift.
+    /// measured from them and the returned cues, never taken from the engine's own offset and rate (design 5.5).
+    /// When the two lists cannot be paired the summary is unmeasured: no number, never folds, shown only as the
+    /// no-number notice, and the thin-reference bar treats it as large (the same rule Android keeps).
     init(_ outcome: SubtitleReferenceNativeQuery.Outcome, sent: [SubtitleTimedCue]) {
         switch outcome {
         case .aligned(let file, let facts):
-            let summary: SubtitleCorrectionSummary
-            if !sent.isEmpty, sent.count == file.cues.count {
-                summary = SubtitleTimingMath.observedCorrection(sent: sent, returned: file.cues,
+            let summary = SubtitleTimingMath.observedCorrection(sent: sent, returned: file.cues,
                                                                 confidence: file.confidence)
-            } else {
-                summary = SubtitleCorrectionSummary(shiftMs: file.offsetMs, ratePpm: file.driftPpm, spreadMs: 0,
-                                                    foldable: false, confidence: file.confidence)
-            }
             self = .corrected(summary, correctedSRT: file.srt, facts)
         case .rejected(let facts): self = .rejected(facts)
         case .invalidInput: self = .notEligible

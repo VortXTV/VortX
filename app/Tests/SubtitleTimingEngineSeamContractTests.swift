@@ -236,10 +236,39 @@ private func startsAttempt(_ effects: [SubtitleTimingEffect]) -> Bool {
             check("corrected file is the engine output", corrected == file.srt && verdictFacts == facts)
             let unmatched = SubtitleTimingVerdict(outcome, sent: sentCues(9))
             if case .corrected(let fallback, _, _) = unmatched {
-                check("unequal cue counts keep the engine's own shift and never fold",
-                      fallback.shiftMs == 2_000 && !fallback.foldable)
+                check("unequal cue counts carry no number and never fold (design 5.5: never the engine's own numbers)",
+                      fallback.shiftMs == 0 && fallback.ratePpm == 0 && fallback.spreadMs == 0 && !fallback.foldable)
             } else {
                 check("unequal cue counts still correct", false)
+            }
+        }
+
+        group("an unmeasured correction never shows a number, whatever drift the engine reports") {
+            // The engine's own offset and drift are not measured by the app. With rates 1 to 149 ppm they once
+            // reached the plain "corrected: {d} s" notice with an unmeasured number.
+            for drift: Int32 in [0, 1, 75, 149, 150, -1, -149] {
+                var shape = AlignedShape(); shape.driftPpm = drift; shape.offsetMs = 2_000
+                let reply = shape.reply
+                let outcome = align(srt, full) { _ in reply }
+                for sent in [sentCues(9), sentCues(11), []] {
+                    let run = throughMachine(SubtitleTimingVerdict(outcome, sent: sent))
+                    let label = "drift \(drift) ppm, \(sent.count) sent cues"
+                    check("\(label): corrected without a number, \(run.state)", run.state == .correctedRate(shiftMs: 0))
+                    check("\(label): only the no-number notice",
+                          run.effects == [.showNotice(SubtitleTimingLine(C.N_CORRECTED_RATE))])
+                    check("\(label): no notice text holds a digit", run.effects.allSatisfy {
+                        guard case .showNotice(let line) = $0 else { return true }
+                        return line.id != C.N_CORRECTED.id && !line.text.contains(where: \.isNumber)
+                    })
+                }
+                let thinOutcome = align(srt, thin) { _ in reply }
+                if case .aligned = thinOutcome {
+                    let run = throughMachine(SubtitleTimingVerdict(thinOutcome, sent: sentCues(9)))
+                    check("drift \(drift) ppm: an unmeasured shift against a thin reference fails closed, \(run.state)",
+                          run.state == .original(.noReference))
+                } else {
+                    check("drift \(drift) ppm: thin reference aligns: \(outcomeName(thinOutcome))", false)
+                }
             }
         }
 
