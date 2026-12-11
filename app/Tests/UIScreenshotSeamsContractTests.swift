@@ -21,7 +21,9 @@ enum UIScreenshotSeamsContractTests {
         let tabs = detail.components(separatedBy: "private var sourceAddonTabs: some View {")[1]
             .components(separatedBy: "@ViewBuilder\n    private func sourceAddonTab")[0]
         let sourceLabel = detail.components(separatedBy: "struct iOSStreamLabel: View {")[1]
-            .components(separatedBy: "@ViewBuilder private func badge")[0]
+            .components(separatedBy: "private struct iOSLoadingRow")[0]
+        let sourceBadges = try String(contentsOfFile: "app/SourcesiOS/iOSSourceRowBadges.swift", encoding: .utf8)
+        let compactLine = sourceBadges.components(separatedBy: "@ViewBuilder private var compactLine: some View {")[1]
         let episodeCard = detail.components(separatedBy: "struct CinemaEpisodeRailCard: View {")[1]
             .components(separatedBy: "// MARK: - Per-episode source list")[0]
         let rowStyle = detail.components(separatedBy: "private struct iOSSourceRowFocusStyle: ButtonStyle {")[1]
@@ -62,9 +64,17 @@ enum UIScreenshotSeamsContractTests {
         precondition(stepButton.contains(".frame(width: 34, height: 34)")
                      && stepButton.contains(".frame(width: 44, height: 44)"),
                      "source arrows remain visually compact inside a 44-point hit area")
-        precondition(sourceLabel.contains("let flavors = compactLabels")
-                     && sourceLabel.contains("let size = compactLabels ? StreamRanking.sizeText(stream) : nil"),
-                     "hidden compact-only flavor and size labels are not parsed for every visible source row")
+        // Every row now parses its pills once (StreamRanking.rowFacts); the separate compact flavor and size
+        // line is still parsed only while Compact labels shows it.
+        precondition(sourceLabel.contains("iOSSourceRowBadges(")
+                     && !sourceLabel.contains("StreamRanking.flavorTags(") && !sourceLabel.contains("StreamRanking.sizeText(")
+                     && sourceBadges.contains("if compactLabels { compactLine }")
+                     && sourceBadges.components(separatedBy: "if compactLabels { compactLine }").count == 2
+                     && compactLine.contains("StreamRanking.flavorTags(stream)")
+                     && compactLine.contains("StreamRanking.sizeText(stream)")
+                     && sourceBadges.components(separatedBy: "StreamRanking.flavorTags(").count == 2
+                     && sourceBadges.components(separatedBy: "StreamRanking.sizeText(").count == 2,
+                     "the compact-only flavor and size line is parsed only when Compact labels shows it")
         precondition(episodeCard.contains(".vortxGlassTintedSurface(")
                      && episodeCard.contains("forceOpaque: reduceTransparency || accessibilityContrast == .increased"),
                      "episode cards use the accessibility-aware contained tinted-glass recipe")

@@ -17,17 +17,21 @@ private func runPresentationContracts() throws {
            && presentation.contains(".presentationDetents([.medium, .large], selection: $sheetDetent)"),
            "Quick View initially exposes the large sheet while retaining both detents")
     let detail = try source("app/SourcesiOS/iOSDetailView.swift")
+    let rowBadges = try source("app/SourcesiOS/iOSSourceRowBadges.swift")
+    let badge = try source("app/SourcesShared/SourceRowBadges.swift")
     let flowLayout = try source("app/SourcesShared/FlowLayout.swift")
     let labels = detail.components(separatedBy: "struct iOSStreamLabel: View {")[1]
         .components(separatedBy: "private struct iOSLoadingRow")[0]
-    expect(labels.contains("FlowLayout(spacing: 8, constrainOversizedItems: true)")
-           && !labels.contains("ScrollView(.horizontal"), "source badges wrap without a hidden horizontal badge scroller")
+    expect(labels.contains("iOSSourceRowBadges(")
+           && rowBadges.contains("FlowLayout(spacing: 8, constrainOversizedItems: true)")
+           && !labels.contains("ScrollView(.horizontal") && !rowBadges.contains("ScrollView(.horizontal"),
+           "source badges wrap without a hidden horizontal badge scroller")
     expect(labels.contains("SourcePresentationPolicy.text(") && labels.contains("Text(verbatim: line)"),
            "wrapping preserves the add-on's authored source details")
     expect(flowLayout.contains("var constrainOversizedItems = false")
            && flowLayout.contains("guard constrainOversizedItems, natural.width > maxWidth else { return natural }"),
            "oversized-badge bounding is opt-in; unrelated hero/action layouts retain their behavior")
-    expect(labels.contains(".lineLimit(1)") && labels.contains(".fixedSize(horizontal: false, vertical: true)"),
+    expect(badge.contains(".lineLimit(1)") && badge.contains(".fixedSize(horizontal: false, vertical: true)"),
            "an oversized badge stays a single-line label, not vertical letters")
     let renderer = try source("app/SourcesiOS/CinemaUISmokeIOSRendererApp.swift")
     let app = try source("app/SourcesiOS/VortXiOSApp.swift")
