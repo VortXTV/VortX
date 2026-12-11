@@ -244,6 +244,22 @@ class ExoPlayerEngineSubtitleContractTest {
         assertNull(SubtitleTimingVerdict.reported(SubtitleTimingVerdict.PlayerCannot, SubtitleAttemptEnd.SUPERSEDED))
     }
 
+    @Test
+    fun `a prepared timing file is parsed off the main thread and drawn on the overlay with no attempt`() {
+        val exo = exoSource()
+        val prepared = exo.between("override suspend fun mountPreparedSubtitle(", "\n    }\n")
+        val parse = prepared.indexOf("withContext(Dispatchers.Default)")
+        assertTrue("parsed off the main thread", parse >= 0)
+        assertTrue(prepared.indexOf("Media3AddonSubtitleParser.parse(srt, Media3AddonSubtitleParser.Format.SRT") > parse)
+        assertTrue("checked current again after the parse", prepared.lastIndexOf("isSubtitleSelectionCurrent(request)") > parse)
+        assertTrue("drawn with no attempt: it is the result of one", prepared.contains("attempt = false"))
+        assertFalse(prepared.contains("startOverlayAttempt("))
+        val mount = exo.between("private fun mountOverlay(", "private fun startOverlayAttempt(")
+        assertTrue(mount.contains("if (attempt) startOverlayAttempt(owned, alignmentBytes, language)"))
+        // The ear tool reads the live position: the published one is polled once a second.
+        assertTrue(exo.contains("override val currentPositionMs: Long"))
+    }
+
     private fun exoSource(): String = playerSource("ExoPlayerEngine.kt")
 
     private fun playerSource(name: String): String {

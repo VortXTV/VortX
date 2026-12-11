@@ -19,12 +19,12 @@ class SubtitleTimingMathTest {
     @Test fun everyVectorGroupHasAnAndroidOwner() {
         val metadata = setOf("schema", "version", "contract", "conventions", "vocabulary", "requiredCoverage")
         val groups = vectors.keyNames() - metadata
-        // Pure math is replayed here; SubtitleMountLedgerTest replays the ledger and SubtitleTimingMachineTest
-        // the timing page and the transition table. The tool event sequences belong to the tool task. A new
-        // group needs an owner.
+        // Pure math is replayed here; SubtitleMountLedgerTest replays the ledger, SubtitleTimingMachineTest
+        // the timing page and the transition table, and SubtitleTimingToolsTest the two hand tools' event
+        // sequences. A new group needs an owner.
         val stateGroups = setOf("mountLedger", "timingPage", "transitions")
-        val laterTasks = setOf("lineTool", "earTool")
-        assertEquals(MATH_GROUPS + stateGroups + laterTasks, groups)
+        val toolGroups = setOf("lineTool", "earTool")
+        assertEquals(MATH_GROUPS + stateGroups + toolGroups, groups)
         MATH_GROUPS.forEach { assertTrue("$it has vectors", vectors.getJSONArray(it).length() > 0) }
     }
 

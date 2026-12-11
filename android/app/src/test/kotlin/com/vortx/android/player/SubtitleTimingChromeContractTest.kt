@@ -22,9 +22,10 @@ class SubtitleTimingChromeContractTest {
     private val strings = source("src/main/res/values/strings.xml")
     private val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
     private val timingChrome = source("src/main/kotlin/com/vortx/android/player/SubtitleTimingChrome.kt")
+    private val earBar = source("src/main/kotlin/com/vortx/android/player/SubtitleEarTimingBar.kt")
 
-    /** The roles the S1 surface draws; tools, the setting, the own-file row and the TV info row come later. */
-    private val surfaceRoles = setOf("notice", "status", "stepLabel", "badge", "header")
+    /** The roles the surface draws (S1 and the S3 tools); the setting, the own-file row and the TV info row come later. */
+    private val surfaceRoles = setOf("notice", "status", "stepLabel", "badge", "header", "tool")
 
     @Test fun everyContractStringHasItsExactTextInTheStringResources() {
         val resources = Regex("""<string name="(subtitle_timing_[a-z0-9_]+)"[^>]*>(.*?)</string>""")
@@ -37,9 +38,11 @@ class SubtitleTimingChromeContractTest {
     }
 
     @Test fun everySurfaceStringIdIsReferencedByTheChrome() {
-        val surface = chrome + timingChrome
+        val surface = chrome + timingChrome + earBar
+        // R_RATIO_OFF is the frame rate list's first choice (S2).
         val ids = copy.keyNames().filter { id ->
-            copy.getJSONObject(id).getString("role") in surfaceRoles || SubtitleTimingRow.entries.any { it.name == id }
+            copy.getJSONObject(id).getString("role") in surfaceRoles || SubtitleTimingRow.entries.any { it.name == id } ||
+                id == "R_RATIO_OFF"
         }
         assertTrue(ids.size >= SubtitleTimingNotice.entries.size + SubtitleTimingStatus.entries.size + SubtitleTimingRow.entries.size + 2)
         for (id in ids) {

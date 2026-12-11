@@ -100,11 +100,14 @@ import com.vortx.android.player.audio.AudioRouteMonitor
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
 import com.vortx.android.player.subtitles.SubtitlePoolClient
 import com.vortx.android.player.subtitles.SubtitleKind
+import com.vortx.android.player.subtitles.SubtitleEarTool
 import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleTimingContract
 import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import com.vortx.android.player.subtitles.SubtitleTimingRecord
+import com.vortx.android.player.subtitles.SubtitleTimingRow
 import com.vortx.android.player.subtitles.SubtitleTimingSession
+import com.vortx.android.player.subtitles.TimedCue
 import com.vortx.android.player.subtitles.runAutomaticPooledSubtitleSelection
 import com.vortx.android.player.subtitles.subtitlePoolPlaybackQuery
 import com.vortx.android.profile.ContinueWatchingOwnerGate
@@ -125,13 +128,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
@@ -415,6 +423,11 @@ fun PlayerScreen(
     val subtitleTimingPorts = remember(playbackSessionKey) { SubtitleTimingPortHolder() }
     val subtitleTimingHost = remember(playbackSessionKey) { PlayerSubtitleTimingHost(subtitleTiming, subtitleTimingPorts) }
     val subtitleTimingUi by subtitleTimingHost.ui.collectAsStateWithLifecycle()
+    // The viewer's seeks, for the hand timing tools (design S3): a seek drops the line tool's anchor and
+    // cancels a half-done ear tool. Delivered in order on the main thread.
+    val subtitleTimingSeeks = remember(playbackSessionKey) {
+        MutableSharedFlow<Long>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    }
     val subtitleTimingMemory = remember(playbackSessionKey) {
         SubtitleTimingMemory(
             context.getSharedPreferences(TrackPreferencesStore.PREFS_FILE, Context.MODE_PRIVATE),
@@ -1019,6 +1032,7 @@ fun PlayerScreen(
         invalidateDownloadedEnd()
         invalidateAutoSkipPending(engine.state.value.positionMs)
         engine.seekTo(positionMs)
+        subtitleTimingSeeks.tryEmit(positionMs)
     }
 
     fun userSeekLocalBy(deltaMs: Long) {
@@ -1029,6 +1043,7 @@ fun PlayerScreen(
             .coerceIn(0, state.durationMs.takeIf { it > 0L }?.coerceAtMost(86_400_000) ?: 86_400_000)
         invalidateAutoSkipPending(state.positionMs)
         engine.seekBy(deltaMs)
+        subtitleTimingSeeks.tryEmit(predicted)
         partyPublisher.get()?.invoke("seek", predicted)
     }
     fun userSeekLocalTo(positionMs: Long) {
@@ -1597,6 +1612,7 @@ fun PlayerScreen(
         AutoSkipCountdownPolicy.invalidatePending(next, latestState.positionMs)
         invalidateDownloadedEnd()
         engine.seekTo(target)
+        subtitleTimingSeeks.tryEmit(target)
         partyPublisher.get()?.invoke("seek", target)
         autoSkipCountdown = next
         autoSkipDecision = AutoSkipCountdownDecision.Idle
@@ -1836,7 +1852,9 @@ fun PlayerScreen(
         finally { if (!currentCoroutineContext().isActive) mount.cancel() }
     }
     // The external subtitle files of this load by timing key, so the timing host can mount one again.
-    val subtitleTimingFiles = remember(playbackSessionKey, engine) { mutableMapOf<String, SubtitleTimingFile>() }
+    val subtitleTimingFiles = remember(playbackSessionKey, engine) { ConcurrentHashMap<String, SubtitleTimingFile>() }
+    // The original lines of the add-on file last fetched, kept in app memory for the hand timing tools.
+    val subtitleTimingKeptLines = remember(playbackSessionKey, engine) { AtomicReference<Pair<String, List<TimedCue>>?>(null) }
     // Puts the original file of [sub] on screen for [original]: an installed add-on file through its guarded
     // client (never its raw URL), a community file from its local copy. Null when the player was never asked.
     suspend fun mountAddonSubtitleRaw(sub: AddonSubtitle, key: String, original: PlayerSubtitleSelection,
@@ -1860,6 +1878,7 @@ fun PlayerScreen(
             !withCurrentSubtitleOwner {
                 latestSubtitleEngine === engine && engine.isSubtitleSelectionCurrent(original)
             }) return null
+        source.snapshotIfCurrent()?.cues?.let { subtitleTimingKeptLines.set(key to it) }
         return engine.selectAddonSubtitle(source, sub.lang, original, key)
     }
     // Every external subtitle mount goes through the timing machine (design S1): it resets the delay or
@@ -2069,9 +2088,35 @@ fun PlayerScreen(
                 val timingKey = SubtitleTimingMemory.timingKey(subtitleContentKey, key) ?: return
                 withCurrentSubtitleOwnerState { subtitleTimingMemory.save(timingKey, record) }
             }
+
+            // The original lines of the file mounted for [key]: those kept from its fetch, a community file's
+            // local copy, or the installed add-on's file fetched again from where it was first fetched.
+            override suspend fun originalCues(key: String): List<TimedCue>? {
+                subtitleTimingKeptLines.get()?.takeIf { it.first == key }?.let { return it.second }
+                val file = subtitleTimingFiles[key] ?: return null
+                if (!file.permitsUse()) return null
+                if (file.sub.originalInstalledBase == null) {
+                    return withContext(Dispatchers.IO) { SubtitleKeptLines.readLocal(file.sub.url) }
+                }
+                val owner = originalPlaybackOwner ?: return null
+                val source = AddonSubtitleFileClient.fetch(file.sub,
+                    permitsUse = { owner.isActive && file.permitsUse() }, isCancelled = { false }) ?: return null
+                return source.snapshotIfCurrent()?.cues?.also { subtitleTimingKeptLines.set(key to it) }
+            }
+
+            override suspend fun parsedCues(srt: ByteArray): List<TimedCue>? = SubtitleKeptLines.parseSrt(srt)
         }
     }
     SideEffect { subtitleTimingPorts.current = subtitleTimingPort }
+    // Pauses and resumes, with the playhead itself, and seeks drive the hand timing tools (design S3).
+    LaunchedEffect(engine, subtitleTimingHost) {
+        engine.state.map { it.isPaused }.distinctUntilChanged().collect { paused ->
+            subtitleTimingHost.playback(paused, engine.currentPositionMs)
+        }
+    }
+    LaunchedEffect(subtitleTimingHost) {
+        subtitleTimingSeeks.collect { positionMs -> subtitleTimingHost.seeked(positionMs) }
+    }
     // The player's timing events drive the machine (design S1). A picked community row stops showing
     // "Loading..." once its file is on screen; from then on the status line owns "Checking timing...".
     LaunchedEffect(engine, subtitleTimingHost) {
@@ -2614,7 +2659,7 @@ fun PlayerScreen(
     // which consumes it and re-shows the controls (Back/Escape excepted, so Back still exits the player).
     val rootFocus = remember { FocusRequester() }
     fun keyboardOverlayOpen() = controlSheet.value != ControlSheet.NONE || showSkipEditor || partyPanelOpen ||
-        castChooserOpen || castOwned || stillWatchingPrompt
+        castChooserOpen || castOwned || stillWatchingPrompt || subtitleTimingUi.ear != null
     val overlayOpen = keyboardOverlayOpen()
     // Once the TV player is mounted, Back clears its visible chrome before leaving playback.
     // Child sheets handle their own Back. The earlier exit handler still covers startup.
@@ -2651,7 +2696,7 @@ fun PlayerScreen(
         when (shortcut) {
             PlayerKeyboardShortcut.TOGGLE_PLAYBACK -> {
                 showControls()
-                userTogglePlayback()
+                if (subtitleTimingHost.requestLinePause()) userSetPlaying(false) else userTogglePlayback()
             }
             PlayerKeyboardShortcut.SEEK_BACK, PlayerKeyboardShortcut.SEEK_FORWARD -> {
                 showControls()
@@ -2759,7 +2804,8 @@ fun PlayerScreen(
                 when (event.key) {
                     Key.MediaPlayPause -> {
                         showControls()
-                        userTogglePlayback()
+                        // While the line picker waits, this key is its Pause control (design S3).
+                        if (subtitleTimingHost.requestLinePause()) userSetPlaying(false) else userTogglePlayback()
                         return@onKeyEvent true
                     }
                     Key.MediaPlay -> {
@@ -2995,9 +3041,38 @@ fun PlayerScreen(
                 subtitlePoolScope.launch {
                     if (!admitCurrentSubtitleEngine { true }) return@launch
                     subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
-                    subtitleTimingHost.pick(row)
+                    when (row) {
+                        SubtitleTimingRow.R_LINE -> subtitleTimingHost.openLine()
+                        SubtitleTimingRow.R_TAP -> subtitleTimingHost.openEar(
+                            if (isTvPlayer) SubtitleEarTool.Form.REMOTE else SubtitleEarTool.Form.TOUCH,
+                        )
+                        else -> subtitleTimingHost.pick(row)
+                    }
                 }
             },
+            subtitleTimingTools = SubtitleTimingToolActions(
+                onChooseRatio = { ratio ->
+                    subtitlePoolScope.launch {
+                        if (admitCurrentSubtitleEngine { true }) subtitleTimingHost.chooseRatio(ratio)
+                    }
+                },
+                onLinePause = { if (subtitleTimingHost.requestLinePause()) userSetPlaying(false) },
+                onLinePick = { index ->
+                    subtitlePoolScope.launch {
+                        if (!admitCurrentSubtitleEngine { true }) return@launch
+                        // Playback resumes only after a pause the tool's own control made.
+                        if (subtitleTimingHost.pickLine(index)) userSetPlaying(true)
+                    }
+                },
+                onLineClose = subtitleTimingHost::closeLine,
+                onEarPress = { control ->
+                    // The playhead at the press itself, read before anything else runs.
+                    val atMs = engine.currentPositionMs
+                    subtitlePoolScope.launch { subtitleTimingHost.earPress(control, atMs) }
+                },
+                onEarAnswer = { first -> subtitlePoolScope.launch { subtitleTimingHost.earAnswer(first) } },
+                onEarClose = subtitleTimingHost::closeEar,
+            ),
             subtitleStyle = subtitleStyle,
             pooledSubtitles = pooledSubtitles,
             poolLoadingId = poolLoadingId,

@@ -1,11 +1,17 @@
 package com.vortx.android.player
 
+import com.vortx.android.player.subtitles.SubtitleEarTool
+import com.vortx.android.player.subtitles.SubtitleFrameRatio
 import com.vortx.android.player.subtitles.SubtitleKind
+import com.vortx.android.player.subtitles.SubtitleLineIndex
+import com.vortx.android.player.subtitles.SubtitleLineTool
 import com.vortx.android.player.subtitles.SubtitleMountBase
+import com.vortx.android.player.subtitles.SubtitleTimingBaseKind
 import com.vortx.android.player.subtitles.SubtitleTimingContext
 import com.vortx.android.player.subtitles.SubtitleTimingContract
 import com.vortx.android.player.subtitles.SubtitleTimingEffect
 import com.vortx.android.player.subtitles.SubtitleTimingEvent
+import com.vortx.android.player.subtitles.SubtitleTimingMath
 import com.vortx.android.player.subtitles.SubtitleTimingNotice
 import com.vortx.android.player.subtitles.SubtitleTimingRecord
 import com.vortx.android.player.subtitles.SubtitleTimingRow
@@ -13,9 +19,13 @@ import com.vortx.android.player.subtitles.SubtitleTimingSession
 import com.vortx.android.player.subtitles.SubtitleTimingSource
 import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.SubtitleTimingText
+import com.vortx.android.player.subtitles.TimedCue
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 
 // The S1 host (design 6 S1, task K6): turns the timing machine's effects into player calls in order and the
 // player's timing events into machine events. It never reads a selection's return value for timing; the
@@ -76,6 +86,15 @@ internal interface PlayerSubtitleTimingPort {
 
     /** Saves the viewer's hand timing for [key], or forgets it when [record] is null. */
     fun save(key: String, record: SubtitleTimingRecord?)
+
+    /**
+     * The lines of [key]'s original file with their text, from the bytes the app already holds (the line tool
+     * and the frame rate fix, design S2 and S3). Called off the main thread only; null when the app has none.
+     */
+    suspend fun originalCues(key: String): List<TimedCue>? = null
+
+    /** The lines of a prepared SRT file (the engine's corrected file). Called off the main thread only. */
+    suspend fun parsedCues(srt: ByteArray): List<TimedCue>? = null
 }
 
 /** Forwards to the screen's current port, so the host can be created before the screen's player calls exist. */
@@ -91,6 +110,28 @@ internal class SubtitleTimingPortHolder : PlayerSubtitleTimingPort {
     override suspend fun remountRaw(key: String, bind: (PlayerSubtitleSelection) -> Unit): Boolean =
         current?.remountRaw(key, bind) == true
     override fun save(key: String, record: SubtitleTimingRecord?) { current?.save(key, record) }
+    override suspend fun originalCues(key: String): List<TimedCue>? = current?.originalCues(key)
+    override suspend fun parsedCues(srt: ByteArray): List<TimedCue>? = current?.parsedCues(srt)
+}
+
+/** The line picker as the sheet draws it: waiting for a pause, or the lines around the paused position. */
+internal data class SubtitleLinePickerUi(
+    val waiting: Boolean,
+    val lines: List<Line> = emptyList(),
+    /** The line to focus: the one nearest to the pause less the reaction allowance. */
+    val focusIndex: Int? = null,
+) {
+    data class Line(val index: Int, val shownStartMs: Long, val text: String)
+}
+
+/** The ear bar: its form, what is marked so far, and whether it asks which came first. */
+internal data class SubtitleEarBarUi(
+    val form: SubtitleEarTool.Form,
+    val heard: Boolean = false,
+    val seen: Boolean = false,
+    val marks: Int = 0,
+) {
+    val asking: Boolean get() = marks == 2
 }
 
 /** What the subtitle list, the Timing page and the notice draw. Immutable; the host publishes a new one. */
@@ -106,6 +147,12 @@ internal data class SubtitleTimingUi(
     val notice: SubtitleTimingText? = null,
     /** Changes with every notice, so the same text shown twice is shown again. */
     val noticeSerial: Long = 0L,
+    /** The frame rate fix in effect, for the ratio list's mark. */
+    val ratio: SubtitleFrameRatio? = null,
+    /** The open line picker, or null. */
+    val line: SubtitleLinePickerUi? = null,
+    /** The open ear bar, or null. */
+    val ear: SubtitleEarBarUi? = null,
 ) {
     fun isActive(key: String?): Boolean = key != null && key == activeKey
 
@@ -116,6 +163,9 @@ internal data class SubtitleTimingUi(
 internal class PlayerSubtitleTimingHost(
     private val session: SubtitleTimingSession,
     private val port: PlayerSubtitleTimingPort,
+    /** Where the kept lines are read, parsed and retimed: never the main thread. */
+    private val lineDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val onMainThread: () -> Boolean = SubtitleLineIndex::onMainThread,
 ) {
     private val published = MutableStateFlow(SubtitleTimingUi())
     val ui: StateFlow<SubtitleTimingUi> = published.asStateFlow()
@@ -134,6 +184,22 @@ internal class PlayerSubtitleTimingHost(
     private val fits = linkedSetOf<String>()
     private var notice: SubtitleTimingText? = null
     private var noticeSerial = 0L
+
+    // The hand tools (design S3). Playback is reported by the screen; the open line picker and ear bar belong
+    // to the subtitle on screen and close with no change when it changes.
+    private var paused = false
+    private var pausedAtMs: Long? = null
+    private var seekedSincePause = false
+    /** The line tool's own Pause control asked for the pause that is pending. */
+    private var pausingForLine = false
+    private var line: LineSession? = null
+    private var ear: Pair<String, SubtitleEarTool>? = null
+    /** The last line the viewer matched in this subtitle: a second one far enough away measures a frame rate. */
+    private var lastAnchor: Pair<String, SubtitleTimingMath.Anchor>? = null
+    /** The kept lines of the subtitle on screen only. */
+    private var keptLines: Pair<String, List<TimedCue>>? = null
+    /** The retimed file of a frame rate choice, made before the machine mounts it. */
+    private var ratioFile: RatioFile? = null
 
     /** What the player and the viewer allow now; takes effect from the next event. */
     fun updateCapabilities(next: SubtitleTimingCapabilities) {
@@ -167,6 +233,9 @@ internal class PlayerSubtitleTimingHost(
         this.kind = kind
         session.updateTimingContext(capabilities.contextFor(kind))
         if (corrected?.first != key) corrected = null
+        closeTools()
+        if (keptLines?.first != key) keptLines = null
+        if (ratioFile?.key != key) ratioFile = null
         val effects = session.timing(SubtitleTimingEvent.Mount(key, kind, eligible, record)) { admit() && port.admits() }
         val token = request ?: Any()
         mountToken = token
@@ -207,7 +276,7 @@ internal class PlayerSubtitleTimingHost(
 
     suspend fun step(deltaSeconds: Double) = event(SubtitleTimingEvent.Step(deltaSeconds))
 
-    /** A Timing page row. The line, ear and frame rate tools are not on this surface yet. */
+    /** A Timing page row. The line, ear and frame rate tools open their own surfaces through the calls below. */
     suspend fun pick(row: SubtitleTimingRow) {
         when (row) {
             SubtitleTimingRow.R_BACK_AUTO, SubtitleTimingRow.R_REMOVE_HAND -> event(SubtitleTimingEvent.BackToAutomatic)
@@ -235,6 +304,229 @@ internal class PlayerSubtitleTimingHost(
         attempt = null
         mountToken = null
         corrected = null
+        closeTools()
+        keptLines = null
+        ratioFile = null
+        lastAnchor = null
+    }
+
+    private fun closeTools() {
+        line = null
+        ear = null
+        pausingForLine = false
+    }
+
+    // ---- Playback, as the screen reports it ----
+
+    /** Playback paused or resumed at [positionMs]. Only a change counts. */
+    suspend fun playback(paused: Boolean, positionMs: Long) {
+        if (paused == this.paused) return
+        this.paused = paused
+        val byTool = pausingForLine
+        pausingForLine = false
+        if (paused) {
+            pausedAtMs = positionMs.coerceAtLeast(0L)
+            seekedSincePause = false
+            val by = if (byTool) SubtitleLineTool.PausedBy.TOOL_CONTROL else SubtitleLineTool.PausedBy.VIEWER
+            lineStep(SubtitleLineTool.Event.Pause(positionMs, by))
+            earStep(SubtitleEarTool.Event.Pause)
+        } else {
+            pausedAtMs = null
+            lineStep(SubtitleLineTool.Event.Play)
+        }
+        publish()
+    }
+
+    /** The viewer moved the playhead. An open line tool drops its anchor; a half-marked ear tool cancels. */
+    suspend fun seeked(positionMs: Long) {
+        seekedSincePause = true
+        lineStep(SubtitleLineTool.Event.Seek(positionMs))
+        earStep(SubtitleEarTool.Event.Seek)
+        publish()
+    }
+
+    // ---- Frame rate fix (design S2) ----
+
+    /**
+     * The viewer's frame rate choice, or "Off". The retimed file is made from the kept lines before the machine
+     * moves; a ratio that would push a line past the timeline, or no kept lines, changes nothing.
+     */
+    suspend fun chooseRatio(ratio: SubtitleFrameRatio?) {
+        val key = session.timingSubtitleKey ?: return
+        if (kind?.isExternal != true) return
+        if (ratio != null && !prepareRatio(key, ratio)) return
+        event(SubtitleTimingEvent.ChooseRatio(ratio))
+    }
+
+    private suspend fun prepareRatio(key: String, ratio: SubtitleFrameRatio): Boolean {
+        ratioFile?.takeIf { it.key == key && it.ratio == ratio }?.let { return true }
+        val original = originalLines(key) ?: return false
+        val srt = withContext(lineDispatcher) {
+            SubtitleTimingMath.retimed(original, ratio)?.let(SubtitleTimingMath::srt)
+        } ?: return false
+        if (session.timingSubtitleKey != key) return false
+        ratioFile = RatioFile(key, ratio, srt)
+        return true
+    }
+
+    /** The original lines of [key], read once off the main thread and kept for the subtitle on screen only. */
+    private suspend fun originalLines(key: String): List<TimedCue>? {
+        keptLines?.takeIf { it.first == key }?.let { return it.second }
+        val cues = SubtitleLineIndex.build(lineDispatcher, onMainThread) { port.originalCues(key) } ?: return null
+        if (session.timingSubtitleKey != key) return null
+        keptLines = key to cues
+        return cues
+    }
+
+    // ---- "Match a line I heard" (design S3) ----
+
+    /**
+     * Opens the line picker. Opened while paused with no seek since the pause, the paused position is the
+     * anchor; otherwise the picker waits for a pause and never pauses on its own. The list is built off the
+     * main thread from the kept lines of the subtitle on screen.
+     */
+    suspend fun openLine() {
+        val key = session.timingSubtitleKey ?: return
+        if (kind?.isExternal != true || !capabilities.contextFor(kind).delayAvailable) return
+        ear = null
+        val opened = LineSession(key, SubtitleLineTool.open(paused && !seekedSincePause, pausedAtMs ?: -1L), null)
+        line = opened
+        publish()
+        val lines = shownLines(key)
+        val current = line
+        if (current == null || current.token !== opened.token) return
+        line = if (lines == null) null else current.copy(lines = lines)
+        publish()
+    }
+
+    /**
+     * The picker's Pause control, or the play and pause key while the picker waits: true when the screen
+     * should pause now. The pause that follows is the tool's own, so the pick resumes playback.
+     */
+    fun requestLinePause(): Boolean {
+        val open = line ?: return false
+        if (!open.tool.waiting || paused) return false
+        pausingForLine = true
+        return true
+    }
+
+    fun closeLine() {
+        line = null
+        pausingForLine = false
+        publish()
+    }
+
+    /**
+     * The viewer picked the line at [index] of the kept list. True when playback should resume (the tool's own
+     * control made the pause). Two matched lines far enough apart may apply a frame rate fix instead (S2).
+     */
+    suspend fun pickLine(index: Int): Boolean {
+        val open = line ?: return false
+        val lines = open.lines ?: return false
+        val anchor = open.tool.anchorMs ?: return false
+        if (session.timingSubtitleKey != open.key) return false
+        val window = SubtitleLineIndex.window(lines.shown, anchor, lines.tenths / TENTHS_PER_SECOND)
+        if (index !in window.start until window.end) return false
+        val cue = lines.shown[index]
+        when (val pick = open.tool.pick(cue.startMs + lines.tenths * MS_PER_TENTH, lines.tenths / TENTHS_PER_SECOND)) {
+            null -> return false
+            is SubtitleLineTool.Pick.Refused -> {
+                event(SubtitleTimingEvent.ToolRefused(pick.reason))
+                return false
+            }
+            is SubtitleLineTool.Pick.Accepted -> {
+                line = null
+                pausingForLine = false
+                val here = lines.original?.getOrNull(index)?.let { SubtitleTimingMath.Anchor(anchor - SubtitleTimingContract.LINE_REACTION_MS, it.startMs) }
+                val previous = lastAnchor?.takeIf { it.first == open.key }?.second
+                if (here != null) lastAnchor = open.key to here
+                val fixed = here != null && previous != null && applyMeasuredRatio(open.key, previous, here)
+                if (!fixed) {
+                    val delta = (pick.tenths - lines.tenths) / TENTHS_PER_SECOND
+                    event(SubtitleTimingEvent.ToolDelta(SubtitleTimingEvent.Tool.LINE, delta))
+                }
+                return pick.resumes
+            }
+        }
+    }
+
+    /**
+     * Two matched lines measure a table ratio other than the one in effect: that ratio is applied with the hand
+     * value that lines this line up under it, and the viewer is told. Otherwise only the delay changes.
+     */
+    private suspend fun applyMeasuredRatio(key: String, previous: SubtitleTimingMath.Anchor, here: SubtitleTimingMath.Anchor): Boolean {
+        val current = (session.timingState as? SubtitleTimingState.Hand)?.ratio
+        val fix = SubtitleLineTool.ratioFix(previous, here, current) ?: return false
+        if (!prepareRatio(key, fix.ratio)) return false
+        event(SubtitleTimingEvent.ChooseRatio(fix.ratio))
+        val hand = session.timingState as? SubtitleTimingState.Hand
+        if (hand?.ratio != fix.ratio) return false
+        event(SubtitleTimingEvent.Step((fix.tenths - hand.tenths) / TENTHS_PER_SECOND))
+        show(SubtitleTimingText(SubtitleTimingNotice.N_RATIO, ratio = fix.ratio))
+        publish()
+        return true
+    }
+
+    private fun lineStep(event: SubtitleLineTool.Event) {
+        val open = line ?: return
+        line = open.copy(tool = open.tool.step(event))
+    }
+
+    /** The lines as shown now: the original lines, retimed by a frame rate fix, or the engine's corrected file. */
+    private suspend fun shownLines(key: String): ShownLines? {
+        val shown = shownBase(session.timingState)
+        return when (val base = shown.base) {
+            ShownBase.Original -> originalLines(key)?.let { ShownLines(base, shown.tenths, it, it) }
+            is ShownBase.Ratio -> originalLines(key)?.let { original ->
+                withContext(lineDispatcher) { SubtitleTimingMath.retimed(original, base.ratio) }
+                    ?.let { ShownLines(base, shown.tenths, it, original) }
+            }
+            ShownBase.Engine -> corrected?.takeIf { it.first == key }?.second?.let { srt ->
+                SubtitleLineIndex.build(lineDispatcher, onMainThread) { port.parsedCues(srt) }
+            }?.let { ShownLines(base, shown.tenths, it, null) }
+        }
+    }
+
+    // ---- "Time it by ear" (design S3) ----
+
+    /** Opens the ear bar for the subtitle on screen; the line picker closes. */
+    fun openEar(form: SubtitleEarTool.Form) {
+        val key = session.timingSubtitleKey ?: return
+        if (!capabilities.contextFor(kind).delayAvailable) return
+        line = null
+        pausingForLine = false
+        ear = key to SubtitleEarTool.open(form)
+        publish()
+    }
+
+    /** A press of the bar at the video position [atMs]. */
+    suspend fun earPress(control: SubtitleEarTool.Control, atMs: Long) = earStep(SubtitleEarTool.Event.Press(control, atMs))
+
+    suspend fun earAnswer(first: SubtitleEarTool.First) = earStep(SubtitleEarTool.Event.Answer(first))
+
+    fun closeEar() {
+        ear = null
+        publish()
+    }
+
+    /** An accepted result closes the bar; a refused one starts it over with the reason shown. */
+    private suspend fun earStep(event: SubtitleEarTool.Event) {
+        val (key, tool) = ear ?: return
+        if (session.timingSubtitleKey != key) {
+            closeEar()
+            return
+        }
+        val hand = shownBase(session.timingState).tenths
+        val step = tool.step(event, hand / TENTHS_PER_SECOND)
+        ear = key to step.tool
+        when (val result = step.result) {
+            null -> publish()
+            is SubtitleTimingMath.HandResult.Accepted -> {
+                ear = null
+                event(SubtitleTimingEvent.ToolDelta(SubtitleTimingEvent.Tool.EAR, (result.tenths - hand) / TENTHS_PER_SECOND))
+            }
+            is SubtitleTimingMath.HandResult.Refused -> event(SubtitleTimingEvent.ToolRefused(result.reason))
+        }
     }
 
     private suspend fun event(event: SubtitleTimingEvent) = perform(session.timing(event) { port.admits() })
@@ -306,11 +598,17 @@ internal class PlayerSubtitleTimingHost(
     }
 
     /**
-     * Mounts a prepared variant; true when the raw mount ran in its place. With no file for it (a frame rate
-     * base before the ratio tool exists) the original file is mounted so the subtitle is still on screen.
+     * Mounts a prepared variant; true when the raw mount ran in its place. With no file for it (no kept lines
+     * for a frame rate fix) the original file is mounted so the subtitle is still on screen.
      */
     private suspend fun mountPrepared(effect: SubtitleTimingEffect.MountPrepared, raw: (suspend () -> Unit)?): Boolean {
-        val srt = corrected?.takeIf { it.first == effect.subtitleKey && effect.base == SubtitleMountBase.EngineCorrected }?.second
+        val key = effect.subtitleKey
+        val srt = when (val base = effect.base) {
+            SubtitleMountBase.EngineCorrected -> corrected?.takeIf { it.first == key }?.second
+            // A saved frame rate fix coming back is made from the kept lines like a new choice.
+            is SubtitleMountBase.Ratio -> if (prepareRatio(key, base.ratio)) ratioFile?.takeIf { it.key == key && it.ratio == base.ratio }?.srt else null
+            SubtitleMountBase.Original -> null
+        }
         when (port.mountPrepared(effect.subtitleKey, effect.base, srt)) {
             PlayerSubtitleMountResult.MOUNTED, PlayerSubtitleMountResult.RESELECTED, PlayerSubtitleMountResult.SUPERSEDED -> Unit
             PlayerSubtitleMountResult.FULL -> show(SubtitleTimingText(SubtitleTimingNotice.N_SUB_LIMIT))
@@ -342,17 +640,79 @@ internal class PlayerSubtitleTimingHost(
             fits = fits.toSet(),
             notice = notice,
             noticeSerial = noticeSerial,
+            ratio = (state as? SubtitleTimingState.Hand)?.ratio,
+            line = line?.let(::linePickerUi),
+            ear = ear?.second?.let(::earBarUi),
         )
+    }
+
+    private fun linePickerUi(open: LineSession): SubtitleLinePickerUi {
+        val anchor = open.tool.anchorMs ?: return SubtitleLinePickerUi(waiting = true)
+        val lines = open.lines ?: return SubtitleLinePickerUi(waiting = false)
+        val window = SubtitleLineIndex.window(lines.shown, anchor, lines.tenths / TENTHS_PER_SECOND)
+        val shiftMs = lines.tenths * MS_PER_TENTH
+        val listed = (window.start until window.end).map { index ->
+            val cue = lines.shown[index]
+            SubtitleLinePickerUi.Line(index, cue.startMs + shiftMs, cue.text)
+        }
+        val focus = window.nearest?.takeIf { it in window.start until window.end } ?: listed.firstOrNull()?.index
+        return SubtitleLinePickerUi(waiting = false, lines = listed, focusIndex = focus)
+    }
+
+    private fun earBarUi(tool: SubtitleEarTool): SubtitleEarBarUi = when (tool) {
+        is SubtitleEarTool.Touch -> SubtitleEarBarUi(tool.form, heard = tool.heardAtMs != null, seen = tool.seenAtMs != null)
+        is SubtitleEarTool.Remote -> SubtitleEarBarUi(tool.form, marks = tool.marksMs.size)
+    }
+
+    /** The open line picker. [token] tells an older opening from a newer one while the list is built. */
+    private data class LineSession(val key: String, val tool: SubtitleLineTool, val lines: ShownLines?, val token: Any = Any())
+
+    /** The lines as shown, the hand value on top of them, and the original lines in the same order when known. */
+    private class ShownLines(val base: ShownBase, val tenths: Long, val shown: List<TimedCue>, val original: List<TimedCue>?)
+
+    private class RatioFile(val key: String, val ratio: SubtitleFrameRatio, val srt: ByteArray)
+
+    private sealed interface ShownBase {
+        data object Original : ShownBase
+        data class Ratio(val ratio: SubtitleFrameRatio) : ShownBase
+        data object Engine : ShownBase
+    }
+
+    private data class Shown(val base: ShownBase, val tenths: Long)
+
+    /**
+     * Which lines are on screen and the hand value on top of them, as the machine counts a hand change from
+     * each state (rule 4): a plain shift is folded into the hand value on the original lines; a step on the
+     * engine's corrected file is relative to its lines.
+     */
+    private fun shownBase(state: SubtitleTimingState): Shown = when (state) {
+        is SubtitleTimingState.Hand -> when (state.baseKind) {
+            SubtitleTimingBaseKind.NONE -> Shown(ShownBase.Original, state.tenths)
+            SubtitleTimingBaseKind.RATIO -> Shown(state.ratio?.let(ShownBase::Ratio) ?: ShownBase.Original, state.tenths)
+            SubtitleTimingBaseKind.AUTOMATIC -> Shown(ShownBase.Engine, state.tenths)
+        }
+        is SubtitleTimingState.Corrected -> if (state.source == SubtitleTimingSource.COMMUNITY || state.foldable) {
+            Shown(ShownBase.Original, SubtitleTimingMath.toTenths(state.shiftMs))
+        } else {
+            Shown(ShownBase.Engine, 0)
+        }
+        is SubtitleTimingState.CorrectedRate -> Shown(ShownBase.Engine, 0)
+        is SubtitleTimingState.Original, SubtitleTimingState.Checking, SubtitleTimingState.NoFit -> Shown(ShownBase.Original, 0)
     }
 
     companion object {
         private const val MS_PER_SECOND = 1_000.0
+        private const val MS_PER_TENTH = 100L
+        private const val TENTHS_PER_SECOND = 10.0
 
-        /** The rows this surface runs. The line, ear and frame rate tools join in task K7. */
+        /** The rows this surface runs. */
         val SURFACE_ROWS: Set<SubtitleTimingRow> = setOf(
             SubtitleTimingRow.R_BACK_AUTO,
             SubtitleTimingRow.R_REMOVE_HAND,
             SubtitleTimingRow.R_USE_ORIGINAL,
+            SubtitleTimingRow.R_LINE,
+            SubtitleTimingRow.R_TAP,
+            SubtitleTimingRow.R_RATIO,
             SubtitleTimingRow.R_STEP_EARLIER_COARSE,
             SubtitleTimingRow.R_STEP_LATER_COARSE,
             SubtitleTimingRow.R_STEP_EARLIER_FINE,

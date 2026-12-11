@@ -26,6 +26,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.vortx.android.R
+import com.vortx.android.player.subtitles.SubtitleEarTool
+import com.vortx.android.player.subtitles.SubtitleFrameRatio
 import com.vortx.android.player.subtitles.SubtitleTimingContract
 import com.vortx.android.player.subtitles.SubtitleTimingCopy
 import com.vortx.android.player.subtitles.SubtitleTimingNotice
@@ -120,6 +122,12 @@ internal class SubtitleTimingStrings(resources: Resources) {
     /** "Fits this video", the only mark a list row carries in this wave (design S4). */
     val fitsBadge: String = resources.getString(R.string.subtitle_timing_b_fits)
 
+    /** The line picker (design S3) and the frame rate list's first choice (S2). */
+    val lineTitle: String = resources.getString(R.string.subtitle_timing_t_line_title)
+    val linePrompt: String = resources.getString(R.string.subtitle_timing_t_line_prompt)
+    val linePause: String = resources.getString(R.string.subtitle_timing_t_line_pause)
+    val ratioOff: String = resources.getString(R.string.subtitle_timing_r_ratio_off)
+
     /** A status line or notice with its {d} and {label} filled. */
     fun text(text: SubtitleTimingText): String = text.render(templates[text.entry] ?: text.entry.template)
 
@@ -127,6 +135,19 @@ internal class SubtitleTimingStrings(resources: Resources) {
 
     fun detail(row: SubtitleTimingRow): String? = details[row]
 }
+
+/** What the hand tools' surfaces ask the screen to do (design S2 and S3). */
+internal class SubtitleTimingToolActions(
+    val onChooseRatio: (SubtitleFrameRatio?) -> Unit = {},
+    /** The line picker's Pause control. */
+    val onLinePause: () -> Unit = {},
+    /** A line of the kept list, by its index. */
+    val onLinePick: (Int) -> Unit = {},
+    val onLineClose: () -> Unit = {},
+    val onEarPress: (SubtitleEarTool.Control) -> Unit = {},
+    val onEarAnswer: (SubtitleEarTool.First) -> Unit = {},
+    val onEarClose: () -> Unit = {},
+)
 
 @Composable
 internal fun rememberSubtitleTimingStrings(): SubtitleTimingStrings {

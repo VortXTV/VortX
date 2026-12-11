@@ -1,0 +1,181 @@
+package com.vortx.android.player.subtitles
+
+import com.vortx.android.player.subtitles.SubtitleTimingContract.LINE_LIST_MAX_CUES
+import com.vortx.android.player.subtitles.SubtitleTimingFixtures.optional
+import com.vortx.android.player.subtitles.SubtitleTimingFixtures.vectors
+import java.util.concurrent.Executors
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The two hand tools of design S3 (task K7): the shared event vectors, and the line list they read. */
+class SubtitleTimingToolsTest {
+    @Test fun lineToolVectors() = each("lineTool") { vector, id ->
+        val hand = vector.getDouble("initialHandSeconds")
+        var tool: SubtitleLineTool? = null
+        var picked: SubtitleLineTool.Pick? = null
+        forEachEvent(vector) { event ->
+            val position = event.optLong("positionMs")
+            when (val type = event.getString("type")) {
+                "open" -> tool = SubtitleLineTool.open(event.getString("playback") == "paused", position)
+                "pause" -> tool = checkNotNull(tool).step(SubtitleLineTool.Event.Pause(position, pausedBy(event)))
+                "play" -> tool = checkNotNull(tool).step(SubtitleLineTool.Event.Play)
+                "seek" -> tool = checkNotNull(tool).step(SubtitleLineTool.Event.Seek(position))
+                "pick" -> picked = checkNotNull(tool).pick(event.getLong("cueShownStartMs"), hand)
+                else -> error("$id: unknown event $type")
+            }
+        }
+        val expected = vector.getJSONObject("expected")
+        when {
+            expected.optBoolean("noChange") -> assertNull(id, picked)
+            expected.has("refused") -> assertEquals(id, expected.getString("refused"),
+                (picked as? SubtitleLineTool.Pick.Refused)?.reason?.noticeId)
+            else -> {
+                val accepted = picked as? SubtitleLineTool.Pick.Accepted ?: error("$id: expected a hand value, got $picked")
+                assertEquals(id, SubtitleTimingMath.tenthsOf(expected.getDouble("handSeconds")), accepted.tenths)
+                assertEquals(id, expected.getBoolean("resumes"), accepted.resumes)
+            }
+        }
+    }
+
+    @Test fun earToolVectors() = each("earTool") { vector, id ->
+        val hand = vector.getDouble("initialHandSeconds")
+        val form = if (vector.getString("form") == "remote") SubtitleEarTool.Form.REMOTE else SubtitleEarTool.Form.TOUCH
+        var tool = SubtitleEarTool.open(form)
+        val results = mutableListOf<SubtitleTimingMath.HandResult>()
+        forEachEvent(vector) { event ->
+            val next = when (val type = event.getString("type")) {
+                "press" -> SubtitleEarTool.Event.Press(control(event.getString("control")), event.getLong("atMs"))
+                "answer" -> SubtitleEarTool.Event.Answer(
+                    if (event.getString("first") == "sound") SubtitleEarTool.First.SOUND else SubtitleEarTool.First.SUBTITLE)
+                "seek" -> SubtitleEarTool.Event.Seek
+                "pause" -> SubtitleEarTool.Event.Pause
+                else -> error("$id: unknown event $type")
+            }
+            val step = tool.step(next, hand)
+            tool = step.tool
+            step.result?.let(results::add)
+        }
+        // One result, accepted or refused; presses after a refusal start the tool over and give none.
+        val result = results.singleOrNull() ?: error("$id: expected one result, got $results")
+        val expected = vector.getJSONObject("expected")
+        if (expected.has("refused")) {
+            assertEquals(id, expected.getString("refused"), (result as? SubtitleTimingMath.HandResult.Refused)?.reason?.noticeId)
+        } else {
+            val accepted = result as? SubtitleTimingMath.HandResult.Accepted ?: error("$id: expected a hand value, got $result")
+            assertEquals(id, SubtitleTimingMath.tenthsOf(expected.getDouble("handSeconds")), accepted.tenths)
+        }
+    }
+
+    @Test fun theRemoteFormAsksWhichCameFirstOnlyAfterTwoMarksAndIgnoresTouchControls() {
+        var tool = SubtitleEarTool.open(SubtitleEarTool.Form.REMOTE)
+        assertNull(tool.step(SubtitleEarTool.Event.Press(SubtitleEarTool.Control.HEAR, 1_000), 0.0).result)
+        assertEquals(SubtitleEarTool.open(SubtitleEarTool.Form.REMOTE), tool.step(SubtitleEarTool.Event.Answer(SubtitleEarTool.First.SOUND), 0.0).tool)
+        tool = tool.step(SubtitleEarTool.Event.Press(SubtitleEarTool.Control.MARK, 1_000), 0.0).tool
+        assertFalse((tool as SubtitleEarTool.Remote).asking)
+        tool = tool.step(SubtitleEarTool.Event.Press(SubtitleEarTool.Control.MARK, 1_300), 0.0).tool
+        assertTrue((tool as SubtitleEarTool.Remote).asking)
+        // Once both moments are marked a seek or a pause no longer matters; a third press is ignored.
+        assertEquals(tool, tool.step(SubtitleEarTool.Event.Seek, 0.0).tool)
+        assertEquals(tool, tool.step(SubtitleEarTool.Event.Press(SubtitleEarTool.Control.MARK, 1_900), 0.0).tool)
+    }
+
+    @Test fun theLineListIsBuiltOffTheMainThreadFromKeptBytesAndCapped() = runBlocking {
+        val worker = Executors.newSingleThreadExecutor { Thread(it, "line-list-worker") }
+        try {
+            val dispatcher = worker.asCoroutineDispatcher()
+            // The kept bytes of a long file: one more line than the list may ever hold.
+            val kept = keptBytes(LINE_LIST_MAX_CUES + 5)
+            // The calling thread stands in for the main thread: no reading or parsing may run on it.
+            val caller = Thread.currentThread()
+            var readOn: Thread? = null
+            val list = SubtitleLineIndex.build(dispatcher, onMainThread = { Thread.currentThread() === caller }) {
+                readOn = Thread.currentThread()
+                decode(kept)
+            }
+            assertTrue("read on the worker", readOn?.name.orEmpty().startsWith("line-list-worker"))
+            assertFalse(readOn === caller)
+            assertEquals(LINE_LIST_MAX_CUES, list?.size)
+            assertEquals(0L, list?.first()?.startMs)
+            assertEquals("line ${LINE_LIST_MAX_CUES - 1}", list?.last()?.text)
+        } finally {
+            worker.shutdownNow()
+        }
+    }
+
+    @Test fun theLineListIsRefusedWhenItWouldBeBuiltOnTheMainThread() = runBlocking {
+        var read = false
+        val list = SubtitleLineIndex.build(kotlinx.coroutines.Dispatchers.Unconfined, onMainThread = { true }) {
+            read = true
+            decode(keptBytes(3))
+        }
+        assertNull(list)
+        assertFalse("nothing is read or parsed on the main thread", read)
+        assertNull(SubtitleLineIndex.build(kotlinx.coroutines.Dispatchers.Unconfined, onMainThread = { false }) { null })
+    }
+
+    @Test fun theListShowsTheWindowAroundThePauseOrTheNearestLineAlone() {
+        val cues = (0 until 40).map { TimedCue(it * 10_000L, it * 10_000L + 2_000, "line $it") }
+        val around = SubtitleLineIndex.window(cues, aroundShownMs = 200_000, handSeconds = 0.0)
+        assertEquals(11, around.start) // 110 s: the first start within 90 s of 200 s
+        assertEquals(30, around.end) // 290 s is the last one
+        assertEquals(20, around.nearest)
+        // A pause long after the last line: nothing within the window, so the nearest line is listed alone.
+        val lonely = SubtitleLineIndex.window(cues, aroundShownMs = 2_000_000, handSeconds = 0.0)
+        assertEquals(39 until 40, lonely.start until lonely.end)
+        assertEquals(39, lonely.nearest)
+        val empty = SubtitleLineIndex.window(emptyList(), aroundShownMs = 0, handSeconds = 0.0)
+        assertEquals(empty.start, empty.end)
+        assertNull(empty.nearest)
+    }
+
+    @Test fun aSecondAnchorFarEnoughAwayMeasuresATableRatioAndTheHandThatLinesItUp() {
+        // Lines authored for 25 fps played back at 23.976 fps: every video moment is cue time x 1001/960.
+        val ratio = SubtitleFrameRatio.R25_23976
+        val first = SubtitleTimingMath.Anchor(videoMs = 60_000 * 1001 / 960, cueMs = 60_000)
+        val second = SubtitleTimingMath.Anchor(videoMs = 1_200_000L * 1001 / 960 + 400, cueMs = 1_200_000)
+        val fix = SubtitleLineTool.ratioFix(first, second, current = null) ?: error("expected a frame rate fix")
+        assertEquals(ratio, fix.ratio)
+        assertEquals(4L, fix.tenths) // the 0.4 s left once the ratio is applied
+        assertNull("the ratio in effect is not applied again", SubtitleLineTool.ratioFix(first, second, current = ratio))
+        val close = SubtitleTimingMath.Anchor(videoMs = 90_000L * 1001 / 960, cueMs = 90_000)
+        assertNull("anchors closer than the minimum gap measure nothing", SubtitleLineTool.ratioFix(first, close, current = null))
+    }
+
+    private fun keptBytes(count: Int): ByteArray =
+        (0 until count).joinToString("\n") { "${it * 1_000L}|line $it" }.toByteArray()
+
+    private fun decode(bytes: ByteArray): List<TimedCue> = String(bytes).lines().map { row ->
+        val start = row.substringBefore('|').toLong()
+        TimedCue(start, start + 500, row.substringAfter('|'))
+    }
+
+    private fun pausedBy(event: JSONObject) =
+        if (event.optional("by") == "toolControl") SubtitleLineTool.PausedBy.TOOL_CONTROL else SubtitleLineTool.PausedBy.VIEWER
+
+    private fun control(name: String) = when (name) {
+        "hear" -> SubtitleEarTool.Control.HEAR
+        "see" -> SubtitleEarTool.Control.SEE
+        "mark" -> SubtitleEarTool.Control.MARK
+        else -> error("unknown control $name")
+    }
+
+    private fun forEachEvent(vector: JSONObject, handle: (JSONObject) -> Unit) {
+        val events = vector.getJSONArray("events")
+        for (index in 0 until events.length()) handle(events.getJSONObject(index))
+    }
+
+    private fun each(group: String, check: (JSONObject, String) -> Unit) {
+        val list = vectors.getJSONArray(group)
+        assertTrue("$group has vectors", list.length() > 0)
+        for (index in 0 until list.length()) {
+            val vector = list.getJSONObject(index)
+            check(vector, "$group ${vector.getString("id")}")
+        }
+    }
+}

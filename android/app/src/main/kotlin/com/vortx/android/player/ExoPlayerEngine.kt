@@ -55,6 +55,7 @@ import com.vortx.android.player.subtitles.Media3ReferenceDataSourceFactory
 import com.vortx.android.player.subtitles.Media3AddonSubtitleParser
 import com.vortx.android.player.subtitles.Media3ReferenceWait
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
+import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleReferencePresentationCore
 import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.TimedCue
@@ -161,6 +162,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     private var ownedSubtitle: OwnedSubtitle? = null
     override val hasUnlistedPrimarySubtitle: Boolean get() = ownedSubtitle != null
     override val activeSubtitleCues: List<TimedCue>? get() = ownedSubtitle?.cues
+    // The published position is polled once a second; the ear tool's presses need the playhead itself.
+    override val currentPositionMs: Long
+        get() = if (Looper.myLooper() === player.applicationLooper) player.currentPosition.coerceAtLeast(0L) else state.value.positionMs
     override var subtitleTimingStateReader: (() -> SubtitleTimingState)? = null
     // Player-wide like libmpv's sub-delay: positive draws every overlay cue later. Bounded to the hand range.
     private var overlayDelayMs = 0L
@@ -744,6 +748,38 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     }
 
     /**
+     * A prepared timing file (the engine's corrected file, or the kept lines retimed by a frame rate fix) is
+     * drawn on the overlay like any app file, with no attempt: it is the result of one. The overlay keeps no
+     * variants, so a variant is always parsed and drawn again.
+     */
+    override suspend fun mountPreparedSubtitle(
+        srt: ByteArray,
+        language: String,
+        request: PlayerSubtitleSelection,
+        subtitleKey: String,
+        base: SubtitleMountBase,
+    ): PlayerSubtitleMountResult {
+        if (!isSubtitleSelectionCurrent(request)) return PlayerSubtitleMountResult.SUPERSEDED
+        val originalOwner = originalPlaybackOwner ?: return PlayerSubtitleMountResult.SUPERSEDED
+        val job = currentCoroutineContext()[Job]
+        val parsed = withContext(Dispatchers.Default) {
+            Media3AddonSubtitleParser.parse(srt, Media3AddonSubtitleParser.Format.SRT,
+                permitsUse = { originalOwner.isActive && subtitleSelections.isCurrent(request) },
+                isCancelled = { job?.isActive == false })
+        }
+        currentCoroutineContext().ensureActive()
+        if (!isSubtitleSelectionCurrent(request)) return PlayerSubtitleMountResult.SUPERSEDED
+        if (parsed == null) return PlayerSubtitleMountResult.FAILED
+        return when (mountOverlay(request, parsed.presentation, parsed.cues, alignmentBytes = null, language, attempt = false) { true }) {
+            PlayerExternalSubtitleSelectionResult.SUPERSEDED, PlayerExternalSubtitleSelectionResult.NEEDS_STOP ->
+                PlayerSubtitleMountResult.SUPERSEDED
+            PlayerExternalSubtitleSelectionResult.FAILED, PlayerExternalSubtitleSelectionResult.LIMIT -> PlayerSubtitleMountResult.FAILED
+            PlayerExternalSubtitleSelectionResult.ALIGNED, PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT ->
+                PlayerSubtitleMountResult.MOUNTED
+        }
+    }
+
+    /**
      * Draws an app-parsed subtitle on the overlay over the load that is playing. No embedded reference is needed:
      * without one the subtitle is drawn as delivered and the attempt reports that this player cannot check it.
      */
@@ -753,6 +789,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         cues: List<TimedCue>,
         alignmentBytes: ByteArray?,
         language: String,
+        /** False for a prepared timing file: it is the result of an attempt and starts none. */
+        attempt: Boolean = true,
         permitsUse: () -> Boolean,
     ): PlayerExternalSubtitleSelectionResult {
         if (!isSubtitleSelectionCurrent(request) || !permitsUse()) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
@@ -771,7 +809,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         redrawOwnedSubtitle()
         if (!ownsSubtitle(owned)) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
         timingGate.mounted(request)
-        startOverlayAttempt(owned, alignmentBytes, language)
+        if (attempt) startOverlayAttempt(owned, alignmentBytes, language)
         return PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
     }
 

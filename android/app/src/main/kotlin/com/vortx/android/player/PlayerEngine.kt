@@ -163,6 +163,9 @@ interface PlayerEngine {
      */
     val activeSubtitleCues: List<TimedCue>? get() = null
 
+    /** The playhead now, for the hand timing tools; the published state may lag it. Main thread only. */
+    val currentPositionMs: Long get() = state.value.positionMs
+
     /**
      * Set by the host: reads the subtitle timing state of this playback. A player that can replace what it
      * draws after the mount asks it first, so a late correction never lands on a subtitle timed by hand.
