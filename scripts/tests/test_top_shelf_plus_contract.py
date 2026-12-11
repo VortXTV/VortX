@@ -2590,7 +2590,7 @@ def for_you_test_contract(script: str, test: str, workflow: str, paths: str) -> 
                      r"handedOver\.append\(landing\.interestRowItems\(from: rows,", code)
     if not sink or 'expect(handedOver.last == finalRows, "the final delivery hands the final rows to the shelf")' not in code:
         raise ValueError("the rows test does not check the hand-off on the last delivery of the rows")
-    if listed_paths(paths).count(FOR_YOU_SCRIPT_SOURCE) != 1:
+    if plain_listed_paths(paths).count(FOR_YOU_SCRIPT_SOURCE) != 1:
         raise ValueError("the workflow's path list does not list the For You model script once")
     lines = workflow.split("\n")
     runs = [i for i, line in enumerate(lines) if line + "\n" == FOR_YOU_RUN]
@@ -2725,6 +2725,7 @@ def _() -> None:
     if listed_paths(unlisted) == listed_paths(paths):
         raise ValueError("expected a path list entry to build a broken copy from")
     rejects(for_you_test_contract, script, test, workflow, unlisted)
+    rejects(for_you_test_contract, script, test, workflow, paths + "\n!" + FOR_YOU_SCRIPT_SOURCE + "\n")
     rejects(for_you_test_contract, changed(script, '  "$dir/$target/run"\n', "  true\n"), test, workflow, paths)
     rejects(for_you_test_contract, changed(script, 'cp "$dir/preview.swift" app/SourcesShared/ForYouRowsModel.swift "$dir/rows/"',
                                            'cp "$dir/preview.swift" "$dir/rows/"'), test, workflow, paths)
@@ -4009,6 +4010,14 @@ def listed_paths(paths: str) -> List[str]:
     return [line.strip() for line in paths.splitlines() if line.strip() and not line.strip().startswith("#")]
 
 
+def plain_listed_paths(paths: str) -> List[str]:
+    """The path list entries, refused when one excludes: an exclude line could drop an entry read here as listed."""
+    entries = listed_paths(paths)
+    if any(entry.startswith("!") for entry in entries):
+        raise ValueError("the workflow's path list excludes a path; these contracts read plain entries only")
+    return entries
+
+
 def workflow_contract(workflow: str, paths: str) -> None:
     """The source-contracts workflow runs this contract when this file changes.
 
@@ -4016,7 +4025,7 @@ def workflow_contract(workflow: str, paths: str) -> None:
     and is run once, under the same condition as the Python contract beside it. A contract that no workflow runs
     protects nothing.
     """
-    if listed_paths(paths).count(THIS_CONTRACT) != 1:
+    if plain_listed_paths(paths).count(THIS_CONTRACT) != 1:
         raise ValueError("the workflow's path list does not list this contract once")
     lines = workflow.split("\n")
 
@@ -4048,6 +4057,7 @@ def _() -> None:
     if listed_paths(unlisted) == listed_paths(paths):
         raise ValueError("expected a path list entry to build a broken copy from")
     rejects(workflow_contract, workflow, unlisted)
+    rejects(workflow_contract, workflow, paths + "\n!" + THIS_CONTRACT + "\n")
     always = changed(workflow, run, run + "        if: ${{ always() }}\n")
     rejects(workflow_contract, always, paths)
 

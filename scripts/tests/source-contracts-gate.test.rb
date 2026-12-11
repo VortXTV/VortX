@@ -36,6 +36,22 @@ class SourceContractsGateTest < Minitest::Test
     .github/source-contracts-paths.txt scripts/source-contracts-changed.sh scripts/test-source-contracts-changed.sh
     scripts/tests/lib/workflow_yaml.rb scripts/tests/source-contracts-gate.test.rb
   ].freeze
+  # Changed paths the real list must select, through git itself: a sample under each kept glob (a literal
+  # entry is its own sample) and every file of this gate.
+  GLOB_SAMPLES = {
+    "app/**" => %w[app/project.yml app/Sources/Deep/Sample.swift],
+    "webapp/**" => %w[webapp/src/lib/sample.ts],
+    "workers/vortx-appcast/**" => %w[workers/vortx-appcast/src/index.js],
+    "android/**/*.gradle.kts" => %w[android/build.gradle.kts android/app/build.gradle.kts],
+    ".github/workflows/**" => %w[.github/workflows/android.yml]
+  }.freeze
+  # Changed paths the real list must not select: a docs-only change reports the gate without the suites.
+  UNSELECTED_SAMPLES = %w[docs/BUILDING.md README.md].freeze
+  # Push runs compare github.event.before with HEAD, so each sees only its own push. In one shared group a
+  # second push to main cancels or replaces the first run, and a docs-only second push then leaves the gate
+  # green over a change no suite ran on. Pull requests and dispatches keep one group per ref.
+  PUSH_GROUP = "github.event_name == 'push' && github.sha || github.ref"
+  REPO_GIT = { "GIT_DIR" => nil, "GIT_WORK_TREE" => nil, "GIT_INDEX_FILE" => nil }.freeze
   HERMETIC_GIT = {
     "GIT_CONFIG_GLOBAL" => "/dev/null", "GIT_CONFIG_NOSYSTEM" => "1",
     "GIT_AUTHOR_NAME" => "fixture", "GIT_AUTHOR_EMAIL" => "fixture@example.invalid",
@@ -135,6 +151,68 @@ class SourceContractsGateTest < Minitest::Test
     entries.each do |entry|
       refute_match(/\s/, entry, "an entry holds whitespace: #{entry.inspect}")
       refute_match(/\A!?\z|\A!?\//, entry, "an entry must be a repository-relative glob: #{entry.inspect}")
+    end
+    # The contracts that read this list check plain entries; an exclude line could drop what they see listed.
+    assert_empty entries.select { |entry| entry.start_with?("!") },
+                 "the path list must not exclude anything until the contracts that read it apply excludes"
+  end
+
+  def test_every_path_list_entry_selects_a_tracked_file
+    path_entries(File.read(PATHS_FILE)).each do |entry|
+      out, status = Open3.capture2e(REPO_GIT, "git", "-C", ROOT, "ls-files", "--", ":(top,glob)#{entry}")
+      assert status.success?, "git ls-files #{entry}: #{out}"
+      refute_empty out.strip, "#{entry} selects no tracked file; a renamed input would leave its contract unrun"
+    end
+  end
+
+  def test_the_real_path_list_selects_what_the_suites_need
+    selected = KEPT_FILTERS.flat_map { |entry| GLOB_SAMPLES.fetch(entry, [entry]) } + OWN_FILES
+    Dir.mktmpdir("source-contracts-list") do |dir|
+      git = lambda do |*args|
+        out, status = Open3.capture2e(HERMETIC_GIT, "git", *args, chdir: dir)
+        assert status.success?, "git #{args.join(' ')}: #{out}"
+        out.strip
+      end
+      FileUtils.mkdir_p(File.join(dir, ".github"))
+      FileUtils.cp(PATHS_FILE, File.join(dir, ".github/source-contracts-paths.txt"))
+      git.call("init", "-q")
+      git.call("add", ".")
+      git.call("commit", "-q", "-m", "the real path list")
+      base = git.call("rev-parse", "HEAD")
+      decide = lambda do |path|
+        git.call("checkout", "-q", "--detach", base)
+        FileUtils.mkdir_p(File.dirname(File.join(dir, path)))
+        File.open(File.join(dir, path), "a") { |file| file.write("# sample change\n") }
+        git.call("add", "--", path)
+        git.call("commit", "-q", "-m", "change #{path}")
+        out, status = Open3.capture2e(HERMETIC_GIT, "bash", CHANGED_SCRIPT, base, "HEAD", chdir: dir)
+        assert status.success?, "the script failed for #{path}: #{out}"
+        out.lines.map(&:strip).grep(/\Arun=/).last
+      end
+      selected.each { |path| assert_equal "run=true", decide.call(path), "the path list must select #{path}" }
+      UNSELECTED_SAMPLES.each { |path| assert_equal "run=false", decide.call(path), "#{path} alone must not run the suites" }
+    end
+  end
+
+  def test_push_runs_never_cancel_or_replace_each_other
+    group = workflow.dig("concurrency", "group").to_s
+    segments = group.scan(/\$\{\{(.*?)\}\}/m).flatten.map { |segment| segment.strip.gsub(/\s+/, " ") }
+    assert_includes segments, PUSH_GROUP, "every push run needs a concurrency group of its own commit"
+    (segments - [PUSH_GROUP]).each do |segment|
+      refute_match(/\bgithub\.(ref|ref_name|head_ref)\b/, segment, "only the push-aware segment may name the ref: #{segment}")
+    end
+    jobs.each { |name, job| refute job.key?("concurrency"), "#{name}: a job concurrency group could cancel a suite" }
+  end
+
+  def test_no_other_workflow_reports_the_gate_context
+    WorkflowYaml.all(File.join(ROOT, ".github/workflows")).each do |file, data|
+      next if file == File.basename(WORKFLOW)
+
+      (data["jobs"] || {}).each do |key, job|
+        refute_equal GATE, key, "#{file}: job #{key} would report the #{GATE} context"
+        refute_equal GATE, (job.is_a?(Hash) ? job["name"] : nil).to_s.strip,
+                     "#{file}: job #{key} would report the #{GATE} context"
+      end
     end
   end
 
@@ -248,6 +326,11 @@ class SourceContractsGateTest < Minitest::Test
     assert_empty named.keys, "only the gate may report the #{GATE} context"
     jobs.each do |name, job|
       refute job.key?("continue-on-error"), "#{name}: continue-on-error would hide a failure from the gate"
+      Array(job["steps"]).each_with_index do |step, index|
+        label = (step["name"] || step["uses"] || step["run"]).to_s.lines.first.to_s.strip
+        refute step.key?("continue-on-error"),
+               "#{name} step #{index + 1} (#{label}): continue-on-error would end a failing step as success"
+      end
     end
   end
 
@@ -269,8 +352,8 @@ class SourceContractsGateTest < Minitest::Test
       end
     end
     verdict = lambda do |needs_json, run|
+      # A nil value unsets the variable, so a NEEDS_JSON in the caller's environment cannot leak in.
       env = { "NEEDS_JSON" => needs_json, "RUN" => run }
-      env.delete("NEEDS_JSON") if needs_json.nil?
       out, status = run_bash(step.fetch("run"), env, ROOT)
       [status.success?, out]
     end

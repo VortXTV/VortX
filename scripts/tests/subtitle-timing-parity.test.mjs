@@ -1030,6 +1030,8 @@ const occurrences = (text, needle) => text.split(needle).length - 1;
 test('every subtitle timing runner is a listed contract path once and a guarded run step once', () => {
   const workflow = readPlatform(SOURCE_CONTRACTS_WORKFLOW);
   const contractPaths = listedPaths(readPlatform(SOURCE_CONTRACTS_PATHS));
+  // This check reads plain entries; an exclude line could drop a runner it sees listed.
+  assert.deepEqual(contractPaths.filter(path => path.startsWith('!')), [], 'the path list excludes nothing');
   const applePolicies = block(workflow, '\n  apple-policies:\n', '\n  web:\n', 'apple-policies job');
   for (const [runner, command] of Object.entries(TIMING_RUNNERS)) {
     assert.ok(existsSync(new URL(`../../${runner}`, import.meta.url)), `${runner} exists`);

@@ -171,9 +171,10 @@ function triggerPaths(text) {
   return lists;
 }
 
-// GitHub path filter: `**` crosses directories, `*` stays inside one.
-const pathFilterMatches = (pattern, path) => new RegExp(`^${pattern.split('**').map(part =>
-  part.split('*').map(text => text.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*')}$`).test(path);
+// GitHub path filter and git glob: `**` crosses directories, `*` stays inside one, and `/**/` also
+// matches zero directories.
+const pathFilterMatches = (pattern, path) => new RegExp(`^${pattern.split('/**/').map(piece => piece.split('**').map(part =>
+  part.split('*').map(text => text.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*')).join('/(?:.*/)?')}$`).test(path);
 
 // The source-contracts workflow starts on every pull request and every push to main; its changes job
 // runs the suites when a file this list selects changed (scripts/source-contracts-changed.sh).
@@ -210,6 +211,11 @@ test('every file the cache scope contract reads re-runs it', () => {
   assert(!pathFilterMatches('android/**/*.gradle.kts', 'android/gradle.properties'));
   assert(!pathFilterMatches('android/*.properties', 'android/app/gradle.properties'));
   assert(!pathFilterMatches('android/gradle.properties', 'android/gradle-properties'));
+  // As in git and in GitHub filters, `/**/` also matches zero directories.
+  assert(pathFilterMatches('android/**/*.properties', 'android/gradle.properties'));
+  assert(pathFilterMatches('android/**/*.gradle.kts', 'android/build.gradle.kts'));
+  assert(pathFilterMatches('a/**/b', 'a/x/y/b'));
+  assert(!pathFilterMatches('a/**/b', 'ab'));
   assert.deepEqual(listEntries('# note\n\n  a/**  \n!a/b\n'), ['a/**', '!a/b']);
   assertContractRunsForItsInputs();
   const workflow = read(SOURCE_CONTRACTS);
@@ -224,6 +230,7 @@ test('every file the cache scope contract reads re-runs it', () => {
     assert.throws(() => assertContractRunsForItsInputs(workflow, changed), name);
   }
   assert.throws(() => assertContractRunsForItsInputs(workflow, `${list}\n!android/gradle.properties\n`), 'excluded input');
+  assert.throws(() => assertContractRunsForItsInputs(workflow, `${list}\n!android/**/*.properties\n`), 'input excluded by a glob');
   // A path filter back on either trigger would stop the workflow, and so the gate, from reporting.
   for (const trigger of ['pull_request', 'push']) {
     const filtered = workflow.replace(new RegExp(`^  ${trigger}:\\n`, 'm'), `  ${trigger}:\n    paths:\n      - "app/**"\n`);

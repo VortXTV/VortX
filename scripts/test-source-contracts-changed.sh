@@ -173,6 +173,38 @@ case_exclude_line_keeps_a_path_out() {
   expect_decision "$dir" true "$base" "$list"
 }
 
+case_list_edit_that_excludes_itself_still_runs() {
+  local dir base
+  dir="$(new_repo selfexclude)"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  change "$dir" app/Sources/Main.swift changed
+  # On a pull request the list comes from the head commit; this edit would switch off every suite.
+  printf '%s\n' '!.github/source-contracts-paths.txt' '!app/**' >> "$dir/.github/source-contracts-paths.txt"
+  git -C "$dir" commit -q -am "exclude the list and the app"
+  expect_decision "$dir" true "$base"
+}
+
+case_list_edit_that_drops_its_entries_still_runs() {
+  local dir base
+  dir="$(new_repo droplist)"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  change "$dir" app/Sources/Main.swift changed
+  # The new list selects neither the app nor itself.
+  printf '%s\n' 'webapp/**' > "$dir/.github/source-contracts-paths.txt"
+  git -C "$dir" commit -q -am "drop the app and the list from the list"
+  expect_decision "$dir" true "$base"
+}
+
+case_change_to_the_deciding_script_always_runs() {
+  local dir base list
+  dir="$(new_repo script)"
+  list="$work/script.list"
+  printf '%s\n' 'webapp/**' > "$list"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  change "$dir" scripts/source-contracts-changed.sh 'echo run=false'
+  expect_decision "$dir" true "$base" "$list"
+}
+
 case_default_list_is_read_from_the_repository_root() {
   local dir base out
   dir="$(new_repo root)"
@@ -256,6 +288,9 @@ run_case "double-star glob matches a nested path" case_double_star_glob_matches_
 run_case "single star stays inside one directory" case_single_star_stays_inside_one_directory
 run_case "comment and blank lines are ignored" case_comment_and_blank_lines_are_ignored
 run_case "exclude line keeps a path out" case_exclude_line_keeps_a_path_out
+run_case "list edit that excludes itself still runs" case_list_edit_that_excludes_itself_still_runs
+run_case "list edit that drops its entries still runs" case_list_edit_that_drops_its_entries_still_runs
+run_case "change to the deciding script always runs" case_change_to_the_deciding_script_always_runs
 run_case "default list is read from the repository root" case_default_list_is_read_from_the_repository_root
 run_case "missing list fails without a decision" case_missing_list_fails_without_a_decision
 run_case "list without an include pattern fails without a decision" case_list_without_an_include_pattern_fails_without_a_decision

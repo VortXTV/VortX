@@ -25,8 +25,10 @@ on:
 # Pure source/HTTP fixtures only: no private engine checkout, signing credentials or publication.
 permissions:
   contents: read
+# A push run decides from its own pushed range, so each push to main keeps a group of its own commit:
+# a later push must never cancel or replace it. Pull requests and dispatches keep one group per ref.
 concurrency:
-  group: source-contracts-${{ github.workflow }}-${{ github.ref }}${{ inputs.native_media_candidates && format('-native-media-{0}-{1}', inputs.native_media_apple, inputs.native_media_android) || '' }}
+  group: source-contracts-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}${{ inputs.native_media_candidates && format('-native-media-{0}-{1}', inputs.native_media_apple, inputs.native_media_android) || '' }}
   cancel-in-progress: ${{ !inputs.native_media_candidates }}
 jobs:
   apple-policies:

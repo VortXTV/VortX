@@ -159,6 +159,8 @@ test("a change to the shared fixture alone still runs this runner, on pull reque
   // request and push to main, and runs its suites only when a path in its path list changed.
   const list = readFileSync(new URL("../../../.github/source-contracts-paths.txt", import.meta.url), "utf8");
   const paths = list.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
+  // This check reads plain entries; an exclude line could drop the fixture it sees listed.
+  assert.deepEqual(paths.filter((path) => path.startsWith("!")), [], "the path list excludes nothing");
   assert.ok(paths.includes("webapp/**"), "the path list still lists the web app");
   assert.ok(paths.includes("test/fixtures/source-row-facts-v1.json"), "the path list lists the shared fixture");
 });

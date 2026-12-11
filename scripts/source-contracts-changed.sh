@@ -5,8 +5,11 @@
 #
 # Prints one line for $GITHUB_OUTPUT: run=true or run=false.
 #   run=true  when BASE is empty, all zeros or not a commit in this clone (nothing to compare with, so
-#             every suite runs), or when a file PATHS_FILE selects differs between BASE and HEAD.
-#   run=false when no file PATHS_FILE selects differs.
+#             every suite runs), when .github/source-contracts-paths.txt or this script differs between
+#             BASE and HEAD, or when a file PATHS_FILE selects differs between BASE and HEAD.
+#   run=false otherwise.
+# The list and this script always count, whatever the list says: on a pull request the list comes from
+# the head commit, and one edit to it must not switch off the suites together with the check of the list.
 # PATHS_FILE defaults to .github/source-contracts-paths.txt at the repository root: one git glob per
 # line, '#' comments and blank lines skipped, a line starting with '!' excludes.
 # Anything else (HEAD not a commit, a missing or empty list, a git failure) exits non-zero and prints no
@@ -56,8 +59,12 @@ if ! base_commit="$(git rev-parse --verify --quiet "$base^{commit}")"; then
   exit 0
 fi
 
+always=(":(top,literal).github/source-contracts-paths.txt" ":(top,literal)scripts/source-contracts-changed.sh")
 status=0
-git diff --quiet --no-ext-diff "$base_commit" "$head_commit" -- "${pathspecs[@]}" || status=$?
+git diff --quiet --no-ext-diff "$base_commit" "$head_commit" -- "${always[@]}" || status=$?
+if [ "$status" -eq 0 ]; then
+  git diff --quiet --no-ext-diff "$base_commit" "$head_commit" -- "${pathspecs[@]}" || status=$?
+fi
 case "$status" in
   0) decision=false ;;
   1) decision=true ;;

@@ -1,6 +1,8 @@
 # Paths whose change runs the source contract suites (.github/workflows/source-contracts.yml).
 # One git glob per line: '**' crosses directories, '*' stays inside one; a line starting with '!'
 # excludes. '#' comments and blank lines are skipped. scripts/source-contracts-changed.sh reads it.
+# A change to this list or to that script always runs every suite, whatever the list says. The
+# contracts that read this list check plain entries, so it holds no exclude line yet.
 .github/workflows/**
 android/**/*.gradle.kts
 android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt
