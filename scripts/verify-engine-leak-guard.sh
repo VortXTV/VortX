@@ -691,5 +691,58 @@ else
     printf '%s\n' "$base_new" "$other_new" | sed 's/^/      /' >&2
 fi
 
+# Content hidden from the marker sweep. A committed .gitattributes can mark engine source
+# binary, -diff or -text, and a NUL byte makes git treat a file as binary; `git grep -I` skips
+# both. The sweep must read every blob as bytes whatever its attributes say. Each case first
+# proves the file really is binary to git (git grep -I does not list it), then requires the
+# markers probe to list it and the push to be refused.
+marker_expect() { # <repo> <label> <file>...
+    local name="$1" label="$2" out rc path missed=0 skipped
+    shift 2
+    skipped="$(git -C "$tmp/$name" grep -I -l -F -e "$MARKER_SPDX" HEAD -- . 2>&1)"
+    if [ -n "$skipped" ]; then
+        bad "markers: $label: setup did not hide the files from git grep -I"
+        printf '%s\n' "$skipped" | sed 's/^/      /' >&2
+        return
+    fi
+    out="$(cd "$tmp/$name" && .git/scripts/scan-proprietary-engine.sh markers HEAD 2>&1)"
+    rc=$?
+    for path in "$@"; do
+        if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -qxF "MARKER   HEAD $path"; then
+            ok "markers: $label: $path is listed"
+        else
+            bad "markers: $label: $path is not listed (probe exit $rc)"
+            missed=1
+        fi
+    done
+    [ "$missed" -eq 0 ] || printf '%s\n' "$out" | sed 's/^/      /' >&2
+    out="$(cd "$tmp/$name" && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin main 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'PUSH BLOCKED' \
+       && printf '%s' "$out" | grep -q 'MARKER'; then
+        ok "markers: $label: the push is refused (exit $rc, MARKER)"
+    else
+        bad "markers: $label: the push was not refused by the marker sweep (exit $rc)"
+        printf '%s\n' "$out" | sed 's/^/      /' >&2
+    fi
+}
+
+new_repo markattr
+printf '*.rs binary\n*.dat -diff -text\n' > "$tmp/markattr/.gitattributes"
+mkdir -p "$tmp/markattr/hidden"
+printf '// SPDX-License-Identifier: %s\nfn main() {}\n' "$MARKER_SPDX" > "$tmp/markattr/hidden/lib.rs"
+printf 'notes %s\n' "$MARKER_SPDX" > "$tmp/markattr/hidden/notes.dat"
+git -C "$tmp/markattr" add -A
+git -C "$tmp/markattr" commit --quiet -m "engine source marked binary"
+marker_expect markattr "a committed .gitattributes marks the files binary or -diff -text" \
+    hidden/lib.rs hidden/notes.dat
+
+new_repo marknul
+mkdir -p "$tmp/marknul/hidden"
+printf 'fn a() {}\000\000// SPDX-License-Identifier: %s\n' "$MARKER_SPDX" > "$tmp/marknul/hidden/core.rs"
+git -C "$tmp/marknul" add -A
+git -C "$tmp/marknul" commit --quiet -m "engine source with NUL bytes"
+marker_expect marknul "the file holds NUL bytes" hidden/core.rs
+
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [ "$failures" -eq 0 ] || exit 1
