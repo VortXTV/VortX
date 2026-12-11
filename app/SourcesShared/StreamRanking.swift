@@ -1440,9 +1440,36 @@ enum StreamRanking {
     /// the CACHED pill shows. `debridCached` is the coordinator's proof for a raw torrent. A media server
     /// is never shown as cached: it plays directly from the viewer's own server.
     static func rowFacts(_ s: CoreStream, debridCached: Bool = false) -> SourceRowFacts {
+        let parse = rowParseCache.value(for: ScoreStreamKey(s)) { parseRow(s) }
+        let codes = viewerFirst(parse.languageCodes)
+        let languages = codes.isEmpty ? [] : [codes.map { $0.uppercased() }.joined(separator: " ")]
+        return SourceRowFacts(quality: parse.quality, pills: parse.pills, facts: parse.facts + languages,
+                              showsCached: s.vortxProvider == nil && (debridCached || parse.tags.contains("Cached")),
+                              languageCodes: codes, flavorTags: parse.tags, size: parse.size)
+    }
+
+    /// The part of a row's facts that depends on the stream alone. The viewer's languages and the
+    /// coordinator's cache proof are applied on every call instead.
+    private struct RowParse: Sendable {
+        let quality: String?
+        let pills: [String]
+        /// The facts line without the language codes.
+        let facts: [String]
+        let tags: [String]
+        let size: String?
+        /// Sorted; `rowFacts` puts the viewer's languages first.
+        let languageCodes: [String]
+    }
+
+    /// One parse per stream. A row's body runs again on every focus move, scroll and list update, and those
+    /// runs only look the parse up. Keyed like the score memo (the text plus the URL, info hash, media server
+    /// and torrent flags), which covers everything `parseRow` reads: the cache and Direct tags and the
+    /// torrent-only seeder count. Only drawn rows land here, so it is bounded well below the ranking memos.
+    private static let rowParseCache = RankingMemo<ScoreStreamKey, RowParse>(capacity: 4_096)
+
+    private static func parseRow(_ s: CoreStream) -> RowParse {
         let tags = flavorTags(s)
         let label = qualityLabel(s)
-        let isMediaServer = s.vortxProvider != nil
         var pills = rangePillTags.filter(tags.contains).prefix(2).map { $0 }
         if let junk = tags.lazy.compactMap({ junkWords[$0] }).first {
             pills.append(junk)
@@ -1451,14 +1478,12 @@ enum StreamRanking {
             pills.append(channels.map { "\(format) \($0)" } ?? format)
         }
         var facts = tags.filter { sourceClassTags.contains($0) } + tags.filter { codecTags.contains($0) }
-        if isMediaServer { facts.append("Direct") }
-        if let size = sizeText(s) { facts.append(size) }
+        if s.vortxProvider != nil { facts.append("Direct") }
+        let size = sizeText(s)
+        if let size { facts.append(size) }
         if s.isTorrent, let seeders = displaySeeders(s) { facts.append(seedersText(seeders)) }
-        let codes = viewerFirst(audioLanguageCodes(s))
-        if !codes.isEmpty { facts.append(codes.map { $0.uppercased() }.joined(separator: " ")) }
-        return SourceRowFacts(quality: label == "Other" ? nil : label, pills: pills, facts: facts,
-                              showsCached: !isMediaServer && (debridCached || tags.contains("Cached")),
-                              languageCodes: codes)
+        return RowParse(quality: label == "Other" ? nil : label, pills: pills, facts: facts, tags: tags, size: size,
+                        languageCodes: audioLanguageCodes(s))
     }
 
     /// The audio language codes a row shows, read the way the ranker reads audio (`languageScore`): only in
@@ -1470,8 +1495,10 @@ enum StreamRanking {
         return langTokens.keys.filter { claimsAudioLanguage(tags, $0) }.sorted()
     }
 
-    /// The viewer's own audio languages first, then the rest, each part sorted.
+    /// The viewer's own audio languages first, then the rest, each part sorted. The viewer's preference is
+    /// read only for a row that names languages.
     private static func viewerFirst(_ codes: [String]) -> [String] {
+        guard !codes.isEmpty else { return [] }
         let viewer = Set(canonicalAudioLanguagePreference())
         return codes.filter(viewer.contains).sorted() + codes.filter { !viewer.contains($0) }.sorted()
     }
@@ -1762,6 +1789,9 @@ struct SourceRowFacts: Equatable, Sendable {
     let showsCached: Bool
     /// Advertised audio language codes, the viewer's language first.
     let languageCodes: [String]
+    /// Every parsed tag (`StreamRanking.flavorTags`) and the size, so the Compact labels line reuses this parse.
+    let flavorTags: [String]
+    let size: String?
     var factsLine: String { facts.joined(separator: " · ") }
 }
 

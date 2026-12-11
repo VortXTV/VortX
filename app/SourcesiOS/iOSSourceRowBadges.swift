@@ -46,10 +46,10 @@ struct iOSSourceRowBadges: View {
 
     /// Compact rows (#117): parsed flavour tags + size, the clean line tvOS shows, minus the resolution (it
     /// is the quality pill above), so the row never reads as a doubled "4K · 4K · HDR". The plain "Cached"
-    /// tag is dropped when the row already shows the CACHED pill.
+    /// tag is dropped when the row already shows the CACHED pill. It reads the row's one parse.
     @ViewBuilder private var compactLine: some View {
-        let flavors = StreamRanking.flavorTags(stream).filter { !($0 == "Cached" && facts.showsCached) }
-        let size = StreamRanking.sizeText(stream)
+        let flavors = facts.flavorTags.filter { !($0 == "Cached" && facts.showsCached) }
+        let size = facts.size
         if !flavors.isEmpty || size != nil {
             HStack(spacing: 8) {
                 if !flavors.isEmpty {

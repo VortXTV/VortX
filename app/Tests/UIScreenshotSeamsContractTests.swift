@@ -64,17 +64,24 @@ enum UIScreenshotSeamsContractTests {
         precondition(stepButton.contains(".frame(width: 34, height: 34)")
                      && stepButton.contains(".frame(width: 44, height: 44)"),
                      "source arrows remain visually compact inside a 44-point hit area")
-        // Every row now parses its pills once (StreamRanking.rowFacts); the separate compact flavor and size
-        // line is still parsed only while Compact labels shows it.
+        // Every visible row now shows parsed pills, so the parse can no longer be skipped. Instead a row parses
+        // each stream once: StreamRanking.rowFacts memoizes the parse, so a row body that runs again on focus,
+        // scroll or a list update only looks it up; the Compact labels line reads that same parse; and the
+        // viewer's audio languages are read only for a row that names languages.
+        let ranking = try String(contentsOfFile: "app/SourcesShared/StreamRanking.swift", encoding: .utf8)
+        let rowFacts = ranking.components(separatedBy: "static func rowFacts(_ s: CoreStream, debridCached: Bool = false) -> SourceRowFacts {")[1]
+            .components(separatedBy: "\n    }\n")[0]
+        let viewerFirst = ranking.components(separatedBy: "private static func viewerFirst(_ codes: [String]) -> [String] {")[1]
+            .components(separatedBy: "\n    }\n")[0]
         precondition(sourceLabel.contains("iOSSourceRowBadges(")
+                     && sourceLabel.components(separatedBy: "StreamRanking.rowFacts(").count == 2
                      && !sourceLabel.contains("StreamRanking.flavorTags(") && !sourceLabel.contains("StreamRanking.sizeText(")
-                     && sourceBadges.contains("if compactLabels { compactLine }")
+                     && !sourceBadges.contains("StreamRanking.flavorTags(") && !sourceBadges.contains("StreamRanking.sizeText(")
                      && sourceBadges.components(separatedBy: "if compactLabels { compactLine }").count == 2
-                     && compactLine.contains("StreamRanking.flavorTags(stream)")
-                     && compactLine.contains("StreamRanking.sizeText(stream)")
-                     && sourceBadges.components(separatedBy: "StreamRanking.flavorTags(").count == 2
-                     && sourceBadges.components(separatedBy: "StreamRanking.sizeText(").count == 2,
-                     "the compact-only flavor and size line is parsed only when Compact labels shows it")
+                     && compactLine.contains("facts.flavorTags") && compactLine.contains("facts.size")
+                     && rowFacts.contains("rowParseCache.value(for: ScoreStreamKey(s))")
+                     && viewerFirst.contains("guard !codes.isEmpty else { return [] }"),
+                     "a source row parses each stream once and reuses it; the compact line adds no second parse")
         precondition(episodeCard.contains(".vortxGlassTintedSurface(")
                      && episodeCard.contains("forceOpaque: reduceTransparency || accessibilityContrast == .increased"),
                      "episode cards use the accessibility-aware contained tinted-glass recipe")

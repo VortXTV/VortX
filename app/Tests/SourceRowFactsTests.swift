@@ -106,6 +106,9 @@ private func checkCase(_ item: RowFactsFixture.Case, _ failures: inout Failures)
     failures.check(id, "facts", facts.facts, want.facts)
     failures.check(id, "factsLine", facts.factsLine, want.factsLine)
     failures.check(id, "languageCodes", facts.languageCodes, want.languageCodes)
+    // The Compact labels line reads these from the row's parse.
+    failures.check(id, "rowFacts.flavorTags", facts.flavorTags, want.flavorTags)
+    failures.check(id, "rowFacts.size", facts.size, want.sourceDetail.size)
     failures.check(id, "displaySeeders", StreamRanking.displaySeeders(s), want.displaySeeders)
     // The coordinator's cache proof lights CACHED on any source except the viewer's own media server.
     failures.check(id, "showsCached(debridCached)", StreamRanking.rowFacts(s, debridCached: true).showsCached,
@@ -124,13 +127,13 @@ private func checkLiterals(_ failures: inout Failures) {
     }
     let spoken: [(String, SourceRowFacts, String)] = [
         ("sample-09", SourceRowFacts(quality: "4K", pills: ["DV", "HDR10+", "ATMOS 5.1"],
-            facts: ["WEB", "HEVC", "18.4 GB", "212 seeders", "EN ES"], showsCached: false, languageCodes: ["en", "es"]),
+            facts: ["WEB", "HEVC", "18.4 GB", "212 seeders", "EN ES"], showsCached: false, languageCodes: ["en", "es"], flavorTags: [], size: nil),
          "Dolby Vision, HDR10 plus, Dolby Atmos 5.1, web, HEVC, 18.4 gigabytes, 212 seeders, English, Spanish"),
         ("sample-11", SourceRowFacts(quality: "4K", pills: ["HDR10", "DTS-HD MA 7.1"],
-            facts: ["BluRay", "HEVC", "31.9 GB", "87 seeders", "ES"], showsCached: false, languageCodes: ["es"]),
+            facts: ["BluRay", "HEVC", "31.9 GB", "87 seeders", "ES"], showsCached: false, languageCodes: ["es"], flavorTags: [], size: nil),
          "HDR10, DTS-HD Master Audio 7.1, Blu-ray, HEVC, 31.9 gigabytes, 87 seeders, Spanish"),
         ("sample-13", SourceRowFacts(quality: nil, pills: ["CAM"],
-            facts: ["H.264", "1.4 GB", "320 seeders"], showsCached: false, languageCodes: []),
+            facts: ["H.264", "1.4 GB", "320 seeders"], showsCached: false, languageCodes: [], flavorTags: [], size: nil),
          "cam, H.264, 1.4 gigabytes, 320 seeders"),
     ]
     for (id, facts, text) in spoken {
@@ -140,6 +143,43 @@ private func checkLiterals(_ failures: inout Failures) {
                          ("TRUEHD 7.1", "Dolby TrueHD 7.1"), ("DTS-HD 5.1", "DTS-HD 5.1"), ("AAC", "AAC"),
                          ("TELESYNC", "telesync"), ("R5", "R5"), ("HDR", "HDR")] {
         failures.check("spokenPill \(pill)", "text", StreamRanking.spokenPill(pill), text)
+    }
+}
+
+private func stream(_ fields: [String: String]) -> CoreStream {
+    // Test input built from literals; a decode failure is a broken test, not a runtime condition.
+    try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: fields))
+}
+
+/// The row parse may be reused across calls, but never across what it does not depend on: the viewer's
+/// languages, the coordinator's cache proof, or two streams that share their text but not their kind.
+private func checkReuse(_ failures: inout Failures) {
+    let languages = stream(["infoHash": "00000000000000000000000000000000000000f1",
+                            "name": "Saltwater.Meridian.2026.1080p.WEB-DL.German.English.AAC.x264"])
+    for viewer in [["en"], ["de"], ["en"]] {
+        TrackPreferences.$audioLanguagesOverride.withValue(viewer) {
+            let want = viewer == ["de"] ? ["de", "en"] : ["en", "de"]
+            failures.check("reuse viewer \(viewer)", "languageCodes", StreamRanking.rowFacts(languages).languageCodes, want)
+            failures.check("reuse viewer \(viewer)", "factsLine", StreamRanking.rowFacts(languages).factsLine,
+                           "WEB · H.264 · " + want.map { $0.uppercased() }.joined(separator: " "))
+        }
+    }
+    let torrent = stream(["infoHash": "00000000000000000000000000000000000000f2",
+                          "name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeders: 12"])
+    failures.check("reuse proof", "showsCached", StreamRanking.rowFacts(torrent).showsCached, false)
+    failures.check("reuse proof", "showsCached(debridCached)",
+                   StreamRanking.rowFacts(torrent, debridCached: true).showsCached, true)
+    failures.check("reuse proof", "showsCached again", StreamRanking.rowFacts(torrent).showsCached, false)
+    // The same text as a torrent, a direct link and the viewer's media server.
+    let text = ["name": "Saltwater.Meridian.2026.1080p.WEB-DL.x264 Seeders: 12"]
+    let direct = stream(text.merging(["url": "https://fixture.invalid/reuse"]) { $1 })
+    let server = stream(text.merging(["url": "https://fixture.invalid/reuse", "vortxProvider": "fixture"]) { $1 })
+    for (id, s, facts, cached) in [("torrent", torrent, ["WEB", "H.264", "12 seeders"], false),
+                                   ("direct", direct, ["WEB", "H.264"], true),
+                                   ("server", server, ["WEB", "H.264", "Direct"], false),
+                                   ("torrent again", torrent, ["WEB", "H.264", "12 seeders"], false)] {
+        failures.check("reuse kind \(id)", "facts", StreamRanking.rowFacts(s).facts, facts)
+        failures.check("reuse kind \(id)", "showsCached", StreamRanking.rowFacts(s).showsCached, cached)
     }
 }
 
@@ -158,6 +198,7 @@ private func checkLiterals(_ failures: inout Failures) {
             TrackPreferences.$audioLanguagesOverride.withValue(fixture.conventions.viewerAudioLanguages) {
                 for item in cases { checkCase(item, &failures) }
             }
+            checkReuse(&failures)
         }
         for item in fixture.displayDolbyVision {
             failures.check("dv \"\(item.text)\"", "routing", StreamRanking.isDolbyVision(item.text), item.routing)
