@@ -418,20 +418,35 @@ ${script(acceptance)}`], { encoding: 'utf8', env: { ...process.env, TVOS_TEST_ON
   assert.match(result.stdout, /^codesign:--force --deep --sign - .*VortX.app\ncodesign:--verify --deep --strict .*VortX.app\naccept:/);
   assert(result.stdout.includes('--receipt out/native-macos.json'));
   assert.equal((workflow.match(/codesign --force --deep --sign -/g) ?? []).length, 1);
-  for (const candidateTag of ['v0.5.6-beta.12-candidate.3', beta13Candidate]) {
-    const candidate = spawnSync('/bin/bash', ['-c', `
-codesign() { return 99; }
+  // The signing proof follows the resolve step's mode (the verifier's PACKAGES_BY_REF), never a ref list
+  // of its own: a protected dispatch signs through the verifier whatever its ref, anything else signs ad hoc.
+  assert.match(step(signing), /^          AETHER_RELEASE_MODE: \$\{\{ steps\.aether_release\.outputs\.mode \}\}$/m);
+  assert.doesNotMatch(step(signing), /refs\/tags\//);
+  const sign = (overrides) => spawnSync('/bin/bash', ['-c', `
+codesign() { printf 'codesign:%s\\n' "$*"; }
 python3() { printf '%s\\n' "$@"; }
 ${script(signing)}`], { encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NAME: 'workflow_dispatch',
-      GITHUB_REF: 'refs/tags/' + candidateTag, AETHER_RELEASE_PACKAGES: '/fixture packages',
-      AETHER_RELEASE_LOCK: '/fixture lock', AETHER_RELEASE_EVIDENCE: '/fixture evidence',
-      AETHER_MACOS_SIGNING_PROOF: '/private proof/receipt.json' } });
+      AETHER_RELEASE_PACKAGES: '/fixture packages', AETHER_RELEASE_LOCK: '/fixture lock',
+      AETHER_RELEASE_EVIDENCE: '/fixture evidence', AETHER_MACOS_SIGNING_PROOF: '/private proof/receipt.json',
+      ...overrides } });
+  for (const candidateTag of ['v0.5.6-beta.12-candidate.3', beta13Candidate, 'v0.5.8-beta.1-candidate.1', 'v9.9.9-beta.1-candidate.1']) {
+    const candidate = sign({ GITHUB_REF: 'refs/tags/' + candidateTag, AETHER_RELEASE_MODE: 'protected' });
     assert.equal(candidate.status, 0, candidate.stderr);
     assert.deepEqual(candidate.stdout.trimEnd().split('\n'), ['scripts/verify-protected-apple-aether.py',
       '--sign-macos', '--key', 'macos', '--packages', '/fixture packages', '--lock', '/fixture lock',
       '--resolution-receipt', '/fixture evidence/aether-resolved.json', '--app',
       'app/build/ci-mac/Build/Products/Release/VortX.app', '--derived', 'app/build/ci-mac',
       '--output', '/private proof/receipt.json']);
+  }
+  const adHoc = /^codesign:--force --deep --sign - app\/build\/ci-mac\/Build\/Products\/Release\/VortX\.app\ncodesign:--verify --deep --strict app\/build\/ci-mac\/Build\/Products\/Release\/VortX\.app\n$/;
+  for (const overrides of [
+    { GITHUB_REF: 'refs/tags/v0.5.8-beta.1-candidate.1', AETHER_RELEASE_MODE: '' },
+    { GITHUB_REF: 'refs/tags/' + beta13Candidate, AETHER_RELEASE_MODE: 'unprotected' },
+    { GITHUB_REF: 'refs/heads/main', AETHER_RELEASE_MODE: 'unprotected' },
+    { GITHUB_REF: 'refs/tags/v0.5.8-beta.1-candidate.1', AETHER_RELEASE_MODE: 'protected', GITHUB_EVENT_NAME: 'release' }]) {
+    const unprotected = sign(overrides);
+    assert.equal(unprotected.status, 0, unprotected.stderr);
+    assert.match(unprotected.stdout, adHoc, JSON.stringify(overrides));
   }
 }));
 

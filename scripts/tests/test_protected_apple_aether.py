@@ -616,6 +616,30 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertIn("RELEASE_TAG: ${{ inputs.release_tag }}", block)
         self.assertLess(block.index("release_build_mode"), block.index("xcodebuild -resolvePackageDependencies"))
 
+    def test_protected_aether_steps_follow_the_resolve_mode_not_a_ref_list(self):
+        workflow = (ROOT / ".github/workflows/release-tvos.yml").read_text()
+        resolve = step_block(workflow, "Resolve pinned Apple Aether release packages")
+        self.assertTrue(resolve.startswith("        id: aether_release\n"), resolve[:120])
+        self.assertEqual(resolve.count('echo "mode=unprotected" >> "$GITHUB_OUTPUT"'), 1)
+        self.assertEqual(resolve.count('echo "mode=protected" >> "$GITHUB_OUTPUT"'), 1)
+        # Protected is reported only after the exact pins resolved and verified.
+        self.assertLess(resolve.index('--output "$EVIDENCE/aether-resolved.json"'), resolve.index("mode=protected"))
+        condition = "\n        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected'\n"
+        for name in ("Verify packaged Apple Aether linkage", "Upload protected Apple Aether release evidence"):
+            with self.subTest(step=name):
+                block = step_block(workflow, name)
+                self.assertTrue(("\n" + block).startswith(condition), block[:200])
+                self.assertNotIn("refs/tags/", block)
+        signing = step_block(workflow, "Final-sign macOS before native app acceptance")
+        self.assertIn("\n          AETHER_RELEASE_MODE: ${{ steps.aether_release.outputs.mode }}\n", signing)
+        self.assertIn('if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] && [ "${AETHER_RELEASE_MODE:-}" = protected ]; then',
+                      signing)
+        self.assertNotIn("refs/tags/", signing)
+        # Same refs as the lists these steps used to carry: recovery dispatches run only from main, so every
+        # PACKAGES_BY_REF tag reaches the resolve step, and the map holds exactly those six refs.
+        self.assertIn('[ "$GITHUB_REF" = refs/heads/main ]', step_block(workflow, "Validate immutable Beta 1 source recovery"))
+        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, BETA1_CANDIDATE})
+
     def test_checker_receipts_match_the_verifier_maps(self):
         self.assertEqual(CHECKER.BETA12_AETHER_PACKAGES, {
             "aetherengine": {"version": "7.53.0", "revision": "4a82484b256deb70a2ae80d6923707d1fe54c6e7",

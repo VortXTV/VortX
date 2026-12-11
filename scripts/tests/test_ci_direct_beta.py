@@ -832,10 +832,23 @@ class NativeBeta058Contract(NativeBeta12Contract):
             return text[start:end]
         ref = "refs/tags/" + self.candidate
         for name in ("Verify protected Apple legacy archive recovery", MODULE.BETA15_APPLE_UPDATE,
-                     MODULE.BETA15_APPLE_TRAILER, MODULE.BETA15_APPLE_SHORT_HISTORY, MODULE.BETA12_AETHER_VERIFY,
-                     MODULE.BETA12_AETHER_EVIDENCE, "Final-sign macOS before native app acceptance"):
+                     MODULE.BETA15_APPLE_TRAILER, MODULE.BETA15_APPLE_SHORT_HISTORY):
             with self.subTest(name=name):
                 self.assertEqual(step("release-tvos.yml", name).count(ref), 1)
+        # The protected Aether steps run for the candidate through the resolve step's mode, which the verifier's
+        # PACKAGES_BY_REF decides; none of them lists refs of its own.
+        script = root / "scripts/verify-protected-apple-aether.py"
+        spec = importlib.util.spec_from_file_location("protected_apple_aether_gates", script)
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        self.assertIn(ref, verifier.PACKAGES_BY_REF)
+        self.assertIn("\n        id: aether_release\n", step("release-tvos.yml", MODULE.BETA12_AETHER_RESOLVE))
+        for name in (MODULE.BETA12_AETHER_VERIFY, MODULE.BETA12_AETHER_EVIDENCE,
+                     "Final-sign macOS before native app acceptance"):
+            with self.subTest(name=name):
+                block = step("release-tvos.yml", name)
+                self.assertIn("steps.aether_release.outputs.mode", block)
+                self.assertNotIn("refs/tags/", block)
         dispatch = step("release-tvos.yml", "Verify protected Beta 1 artifact-only dispatch")
         self.assertIn(f'test "$GITHUB_REF" = {ref} &&', dispatch)
         self.assertIn("refs/tags/v0.5.8-beta.1:*|*:v0.5.8-beta.1)", dispatch)

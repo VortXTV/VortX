@@ -953,7 +953,10 @@ jobs:
       # PACKAGES_BY_REF map decides. A listed ref resolves and checks its exact pins, a branch test build or
       # an operational tag is reported and skipped, and any other release ref stops the build here instead
       # of building with packages nobody reviewed. Historical recovery cuts predate AetherEngine.
+      # Its `mode` output is the one source of truth for the later protected Aether steps (macOS signing
+      # proof, packaged linkage and evidence upload); none of them keeps its own list of refs.
       - name: Resolve pinned Apple Aether release packages
+        id: aether_release
         if: github.event_name == 'workflow_dispatch' && inputs.recovery_source_commit == ''
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -962,7 +965,10 @@ jobs:
           MODE="$(python3 -B -c "import runpy; print(runpy.run_path('scripts/verify-protected-apple-aether.py')['release_build_mode']())")"
           case "$MODE" in
             protected) ;;
-            unprotected) echo "Not a release build ($GITHUB_REF); protected Aether pins are not resolved"; exit 0 ;;
+            unprotected)
+              echo "Not a release build ($GITHUB_REF); protected Aether pins are not resolved"
+              echo "mode=unprotected" >> "$GITHUB_OUTPUT"
+              exit 0 ;;
             *) echo "::error::unexpected Aether release mode '$MODE'"; exit 1 ;;
           esac
           if [ "$GITHUB_REF" != refs/tags/v0.5.7 ]; then
@@ -987,6 +993,8 @@ jobs:
             printf 'AETHER_RELEASE_LOCK=%s\n' "$LOCK"
             printf 'AETHER_MACOS_SIGNING_PROOF=%s\n' "$MAC_SIGNING_PROOF"
           } >> "$GITHUB_ENV"
+          # Only after the exact pins resolved and verified.
+          echo "mode=protected" >> "$GITHUB_OUTPUT"
 
       - name: Capture exact native SDK and player inputs before app compilation
         env:
@@ -1377,18 +1385,15 @@ jobs:
 
       - name: Final-sign macOS before native app acceptance
         if: inputs.tvos_test_only != true
+        env:
+          # Set only by the resolve step, from the verifier's PACKAGES_BY_REF (release_build_mode).
+          AETHER_RELEASE_MODE: ${{ steps.aether_release.outputs.mode }}
         run: |
           set -euo pipefail
           # Signing can change normalized Mach-O load commands as well as signature blobs.
           # The accepted receipt must describe this final app; no later step may re-sign it.
           MAC_APP="app/build/ci-mac/Build/Products/Release/VortX.app"
-          if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] &&
-             { [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.12-candidate.3 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.13-candidate.1 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.14-candidate.2 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.15-candidate.6 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.7 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.1-candidate.1 ]; }; then
+          if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] && [ "${AETHER_RELEASE_MODE:-}" = protected ]; then
             python3 scripts/verify-protected-apple-aether.py --sign-macos --key macos \
               --packages "$AETHER_RELEASE_PACKAGES" --lock "$AETHER_RELEASE_LOCK" \
               --resolution-receipt "$AETHER_RELEASE_EVIDENCE/aether-resolved.json" \
@@ -1423,11 +1428,7 @@ jobs:
           fi
 
       - name: Verify packaged Apple Aether linkage
-        if: github.event_name == 'workflow_dispatch' &&
-          (github.ref == 'refs/tags/v0.5.6-beta.12-candidate.3' ||
-           github.ref == 'refs/tags/v0.5.6-beta.13-candidate.1' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' ||
-           github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' ||
-           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1')
+        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected'
         run: |
           set -euo pipefail
           check_app() {
@@ -1718,11 +1719,7 @@ jobs:
           fi
 
       - name: Upload protected Apple Aether release evidence
-        if: github.event_name == 'workflow_dispatch' &&
-          (github.ref == 'refs/tags/v0.5.6-beta.12-candidate.3' ||
-           github.ref == 'refs/tags/v0.5.6-beta.13-candidate.1' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' ||
-           github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' ||
-           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1')
+        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-Apple-Aether-release-evidence
