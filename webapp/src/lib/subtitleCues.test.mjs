@@ -219,9 +219,12 @@ test("a line of unclosed tags or override blocks is read in linear time and kept
   const ass = ["[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     `Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,a${"{".repeat(size)}`].join("\n");
   timed("unclosed { in ASS", ass, "a" + "{".repeat(size));
+  timed("nested <", srt("a" + "<".repeat(size / 2) + ">".repeat(size / 2)), "a");
   // Closed tags and blocks are still removed, and an opener is never matched across another one.
   assert.equal(cues.parseSubtitle(srt("<<i>a</i> < b <b>c</b>"))?.cues[0].text, "<a < b c");
   assert.equal(cues.parseSubtitle(srt("{\\an8}x{\\i1}y{{\\b1}z"))?.cues[0].text, "xy{z");
+  // A tag split by another cannot rejoin into one that survives.
+  assert.equal(cues.parseSubtitle(srt("<i<b>>x <scr<b>ipt>y</script>"))?.cues[0].text, "x y");
 });
 
 test("HTML, XML, JSON, prose, binary and files with no usable cue are refused", () => {

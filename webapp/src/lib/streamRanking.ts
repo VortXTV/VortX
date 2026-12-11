@@ -168,6 +168,8 @@ const DEBRID_CODES = "rd|ad|pm|tb|dl|oc|ed|st|db|pp";
 const DEBRID_TAG_RE = new RegExp(`\\[(${DEBRID_CODES}|putio)([+⚡⏳⬇🔄]|\\s+download|\\s+[cu])?\\]`, "u");
 const DEBRID_CODE_RE = new RegExp(`(?<![a-z0-9])(${DEBRID_CODES})(?![a-z0-9])\\s*[⚡⏳⬇)]`, "u");
 const DEBRID_INSTANT_RE = new RegExp(`\\(instant\\s+(${DEBRID_CODES})\\)`, "u");
+// Service names in the release text. A word match, not a URL check: "put.io" is a name here.
+const DEBRID_SERVICE_NAME_RE = /debrid|premiumize|torbox|offcloud|pikpak|put\.io/;
 const typeCache = new WeakMap<Stream, SourceType>();
 
 /** The source type a stream ranks under. The same grammar as the Apple and Android apps
@@ -186,12 +188,7 @@ function classify(s: Stream, t: string): SourceType {
   // A torrent a service already resolved to a link keeps its infoHash and gains a url.
   if (s.url && s.infoHash) return "debrid";
   if (DEBRID_TAG_RE.test(t) || DEBRID_CODE_RE.test(t) || DEBRID_INSTANT_RE.test(t)) return "debrid";
-  if (
-    t.includes("debrid") || t.includes("premiumize") || t.includes("torbox") ||
-    t.includes("offcloud") || t.includes("pikpak") || t.includes("put.io")
-  ) {
-    return "debrid";
-  }
+  if (DEBRID_SERVICE_NAME_RE.test(t)) return "debrid";
   if (isTorrent(s)) return "torrent";
   // An instant link from a service whose tag is not in the grammar above ranks with debrid.
   if (isCached(s, t)) return "debrid";
