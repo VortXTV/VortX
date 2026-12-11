@@ -128,6 +128,52 @@ struct AppleHomePresentationCacheTests {
         race.refreshContinueWatchingAfterHistoryReceipt()
         expect(race.continueWatchingRenderSnapshot.items.count == 100,
                "receipt still admits a newly settled or retired producer using the committed source")
-        print("AppleHomePresentationCacheTests: \(checks) checks passed; production Home selection, card conversion and stale-intent guard")
+        waitingPlaceholderIsNeverReused(core: core, profiles: profiles, profileID: profileID, source: source)
+        print("AppleHomePresentationCacheTests: \(checks) checks passed; production Home selection, card conversion, stale-intent guard and waiting placeholder recapture")
+    }
+
+    /// Mac Home kept "Waiting for this profile's acknowledged account and Continue Watching settings"
+    /// until a tab switch remounted it. A full refresh that lands while the profile's stored Continue
+    /// Watching settings are out of step with the flat keys caches that placeholder with a real captured
+    /// context, and that context turns current once the settings settle. Every later publication path
+    /// must then select again instead of keeping the placeholder as accepted data.
+    static func waitingPlaceholderIsNeverReused(core: CoreBridge, profiles: ProfileStore, profileID: UUID, source: [CoreCWItem]) {
+        let settled = UserProfile(id: profileID, usesEngineHistory: true,
+            discovery: .init(continueWatchingSource: "local", continueWatchingWindow: "100"))
+        let outOfStep = UserProfile(id: profileID, usesEngineHistory: true,
+            discovery: .init(continueWatchingSource: "local", continueWatchingWindow: "20"))
+        core.continueWatching = source
+        var latched: [String] = []
+        let paths = ["board or metadata publication", "unchanged history publication", "history receipt"]
+        for (index, path) in paths.enumerated() {
+            profiles.active = settled
+            let home = ProductionHomePresentation(core: core, profiles: profiles)
+            home.refreshContinueWatchingPresentation()
+            expect(home.continueWatchingRenderSnapshot.items.count == 100, path + ": the settled profile shows its row")
+            profiles.active = outOfStep
+            home.refreshContinueWatchingPresentation()
+            expect(showsWaiting(home), path + ": a full refresh while the stored settings are out of step shows the waiting placeholder")
+            publish(index, to: home, source: source)
+            expect(showsWaiting(home), path + ": out-of-step stored settings still refuse the row on this path")
+            profiles.active = settled
+            publish(index, to: home, source: source)
+            if home.continueWatchingRenderSnapshot.items.count != 100 { latched.append(path) }
+        }
+        expect(latched.isEmpty, "the settled row replaces the waiting placeholder on every publication path; still waiting after: "
+            + latched.joined(separator: ", "))
+    }
+
+    static func showsWaiting(_ home: ProductionHomePresentation) -> Bool {
+        let render = home.continueWatchingRenderSnapshot
+        return render.items.isEmpty && render.status?.hasPrefix("Waiting for this profile's") == true
+    }
+
+    /// The three Home publications that reuse a cached selection rather than recapturing one.
+    static func publish(_ path: Int, to home: ProductionHomePresentation, source: [CoreCWItem]) {
+        switch path {
+        case 0: home.refreshContinueWatchingPresentation(selectionChanged: false)
+        case 1: home.refreshContinueWatchingPresentation(localItems: source)
+        default: home.refreshContinueWatchingAfterHistoryReceipt()
+        }
     }
 }
