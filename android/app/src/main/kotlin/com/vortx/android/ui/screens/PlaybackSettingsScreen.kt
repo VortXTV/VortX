@@ -176,8 +176,7 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
             SettingsSection(
                 title = "Audio output",
-                footer = "Applies to the built-in libmpv player. On the ExoPlayer path Android negotiates " +
-                    "the channel layout with your TV or receiver itself, so this has no effect there.",
+                footer = audioOutputFooter(),
             ) {
                 AudioOutputMode.entries.forEach { mode ->
                     OptionRow(
@@ -194,8 +193,7 @@ fun PlaybackSettingsScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 
             SettingsSection(
                 title = "Loudness normalization",
-                footer = "Evens out volume so quiet dialogue is lifted and loud peaks are contained " +
-                    "(late-night viewing). Applies to the built-in libmpv player.",
+                footer = loudnessNormalizationFooter(),
             ) {
                 var loudnessOn by remember { mutableStateOf(LoudnessNormalizationSetting.isEnabled(appContext)) }
                 ToggleRow(
@@ -817,4 +815,31 @@ internal fun videoQualityFooter(choices: List<VideoUpscaling> = VideoUpscaling.a
     if (VideoUpscaling.ANIME4K !in choices) return applied
     return "$applied Anime4K runs on that player with its bundled shaders; if they cannot load, playback " +
         "keeps the standard picture."
+}
+
+/**
+ * The Audio output footer. Only VortX Player (MpvPlayer, bundled in the full flavour) applies the chosen mode;
+ * any other playback leaves the channel layout to Android's own negotiation with the TV or receiver, and the
+ * play flavour has no VortX Player at all.
+ */
+internal fun audioOutputFooter(vortxPlayerBundled: Boolean = MpvEngineFactory.isBundled): String =
+    if (vortxPlayerBundled) {
+        "Applied when VortX Player plays the title. Otherwise Android matches the sound to your TV or " +
+            "receiver on its own, so this setting has no effect."
+    } else {
+        "This edition does not include VortX Player, so this setting has no effect here. Android matches " +
+            "the sound to your TV or receiver on its own."
+    }
+
+/**
+ * The Loudness normalization footer, shared by the phone screen and the Android TV quick toggle. Only VortX
+ * Player applies the filter, so the play flavour says plainly that the toggle does nothing there.
+ */
+internal fun loudnessNormalizationFooter(vortxPlayerBundled: Boolean = MpvEngineFactory.isBundled): String {
+    val effect = "Evens out volume so quiet dialogue is lifted and loud peaks are contained (late-night viewing)."
+    return if (vortxPlayerBundled) {
+        "$effect Applied when VortX Player plays the title."
+    } else {
+        "$effect This edition does not include VortX Player, so this setting has no effect here."
+    }
 }
