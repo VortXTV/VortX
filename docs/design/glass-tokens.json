@@ -77,12 +77,20 @@
       "glyph": 0.58,
       "primary": 0.61,
       "secondary": 0.70
+    },
+    "tintAlpha": {
+      "about": "Tint (T1) alphas for over-media roles on constrained devices, where no blur sits under the fill. Text assumes #D4CFC1; bars also take their ink's alpha.",
+      "glyph": 0.62,
+      "label": 0.66,
+      "text": 0.74,
+      "bar": 0.76
     }
   },
   "platform": {
     "apple": {
       "inkSecondary": "#BCB1A1",
       "liquidTintSecondary": 0.782,
+      "tintAlphaText": 0.83,
       "unassignedRole": {
         "about": "A vortxGlass surface that has not named its role yet: capped at frost, treated as over media, held to the secondary-ink floor.",
         "cap": "frost",

@@ -137,12 +137,25 @@ enum GlassTokensParityTests {
                             ("inkSecondaryApple", appleSecondary)] {
             equal(number(floors, name), floor(ink), "legibility.floor.\(name) is the measured threshold", tolerance: 0.002)
         }
-        let tint = object(legibility, "liquidTint")
-        let cases: [(String, Double?, [Double])] = [
-            ("liquidTint.glyph", number(tint, "glyph"), white),
-            ("liquidTint.primary", number(tint, "primary"), primary),
-            ("liquidTint.secondary", number(tint, "secondary"), webSecondary),
+        let liquid = object(legibility, "liquidTint")
+        let liquidCases: [(String, Double?, [Double])] = [
+            ("liquidTint.glyph", number(liquid, "glyph"), white),
+            ("liquidTint.primary", number(liquid, "primary"), primary),
+            ("liquidTint.secondary", number(liquid, "secondary"), webSecondary),
             ("platform.apple.liquidTintSecondary", number(apple, "liquidTintSecondary"), appleSecondary),
+        ]
+        let tint = object(legibility, "tintAlpha")
+        equal(number(tint, "glyph"), VortXGlass.tintAlphaGlyph, "legibility.tintAlpha.glyph")
+        equal(number(tint, "label"), VortXGlass.tintAlphaLabel, "legibility.tintAlpha.label")
+        equal(number(tint, "bar"), VortXGlass.tintAlphaBar, "legibility.tintAlpha.bar")
+        equal(number(apple, "tintAlphaText"), VortXGlass.tintAlphaText, "platform.apple.tintAlphaText")
+        check(VortXGlass.tintAlphaText >= (number(tint, "text") ?? 1), "Apple's T1 text alpha is not below the shared one")
+        let cases: [(String, Double?, [Double])] = liquidCases + [
+            ("tintAlpha.glyph", number(tint, "glyph"), white),
+            ("tintAlpha.label", number(tint, "label"), primary),
+            ("tintAlpha.text", number(tint, "text"), webSecondary),
+            ("tintAlpha.bar", number(tint, "bar"), webSecondary),
+            ("platform.apple.tintAlphaText", number(apple, "tintAlphaText"), appleSecondary),
         ]
         for (name, alpha, ink) in cases {
             guard let alpha else { check(false, "\(name) is missing"); continue }

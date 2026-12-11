@@ -283,6 +283,37 @@ enum VortXGlass {
     static let controlLiquidTintAlpha = liquidTintSecondary
     static let controlSelectedWashAlpha = chipSelectedAlpha
 
+    /// Tint (T1) alphas (r2 4.3). Constrained devices draw the fill with no blur beneath it, so the scrim
+    /// alone carries legibility over the brightest frame. The shared text value in glass-tokens.json (0.74)
+    /// assumes #D4CFC1; Apple's #BCB1A1 needs 0.83 for the same ~5.2:1 margin, so Apple's value sits under
+    /// platform.apple until it adopts the brighter ink.
+    static let tintAlphaGlyph = 0.62
+    static let tintAlphaLabel = 0.66
+    static let tintAlphaText = 0.83
+    static let tintAlphaBar = 0.76
+
+    static func tintAlphaFloor(_ ink: Ink) -> Double {
+        switch ink {
+        case .glyph: return tintAlphaGlyph
+        case .primary: return tintAlphaLabel
+        case .secondary: return tintAlphaText
+        }
+    }
+
+    /// The fill a surface draws on the Tint tier. A role that can float over media takes the scrim, never
+    /// below the T1 alpha for its ink (and the bar alpha for a bar), whatever tone and alpha the caller
+    /// declared. A surface on VortX's own canvas (fields, content) keeps its declared tone and alpha.
+    static func tintFill(_ fillAlpha: Double, tone: Tone, role: VortXGlassRole?, ink: Ink? = nil)
+        -> (alpha: Double, tone: Tone) {
+        guard VortXGlassGate.overMedia(role) else { return (fillAlpha, tone) }
+        let floor = tintAlphaFloor(ink ?? VortXGlassGate.defaultInk(role))
+        return (max(fillAlpha, floor, VortXGlassGate.isBar(role) ? tintAlphaBar : 0), .scrim)
+    }
+
+    /// The profile control on Tint: the same neutral scrim rule as Liquid, at the T1 text alpha, with the
+    /// accent only as the selection wash.
+    static let controlTintAlpha = tintAlphaText
+
     /// Rim tokens (shared with docs/design/glass-tokens.json).
     static let rimDefaultTop = 0.14
     static let rimTopScale = 1.9
@@ -720,6 +751,12 @@ enum VortXGlassGate {
         }
     }
 
+    /// Bars and edge strips: the un-roled default (`barFillAlpha`), chrome and the strip. They take the T1
+    /// bar alpha as well as their ink's.
+    static func isBar(_ role: VortXGlassRole?) -> Bool {
+        role == nil || role == .chrome || role == .strip
+    }
+
     /// The role's tone as docs/design/glass-tokens.json names it (roleTone).
     static func toneToken(_ role: VortXGlassRole?) -> String {
         if role == .primaryAction { return "accent" }
@@ -973,14 +1010,17 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
         .shadow(color: shadow.color, radius: shadow.radius, x: shadow.x, y: shadow.y)
     }
 
-    /// Tint: the same fill and rim without any blur, compositing group or shadow. Only constrained
-    /// devices with Glass On reach it, where a live blur and a shadow pass are the costliest layers.
+    /// Tint: the fill and rim without any blur, compositing group or shadow. Only constrained devices with
+    /// Glass On reach it, where a live blur and a shadow pass are the costliest layers. With no blur under
+    /// it the fill alone carries legibility, so a role that can float over media takes the scrim at the T1
+    /// alpha for its ink (`VortXGlass.tintFill`); a surface on VortX's own canvas keeps its own fill.
     private var tintLayer: some View {
-        ZStack {
+        let face = VortXGlass.tintFill(fillAlpha, tone: tone, role: role, ink: resolvedInk)
+        return ZStack {
             if let resolvedOpaqueTVFill {
                 shape.fill(resolvedOpaqueTVFill)
             } else {
-                shape.fill(VortXGlass.fill(fillAlpha, tone: tone))
+                shape.fill(VortXGlass.fill(face.alpha, tone: face.tone))
                 shape.fill(VortXGlass.sheen)
             }
             selectionFills
@@ -1105,8 +1145,11 @@ private struct VortXGlassStripModifier: ViewModifier {
                 x: stripShadowOffset.x, y: stripShadowOffset.y)
     }
 
+    /// No blur under it: the offline strip floats over posters and carries secondary ink, so it takes the
+    /// scrim at the T1 alpha rather than its Frost lift.
     private var tintLayer: some View {
-        Rectangle().fill(VortXGlass.fill(fillAlpha)).overlay(alignment: .top) { topLine }
+        let face = VortXGlass.tintFill(fillAlpha, tone: .lift, role: .strip)
+        return Rectangle().fill(VortXGlass.fill(face.alpha, tone: face.tone)).overlay(alignment: .top) { topLine }
     }
 
     private var solidLayer: some View {
@@ -1134,9 +1177,9 @@ private struct VortXGlassStripModifier: ViewModifier {
 
 /// Opt-in chrome for profile-themed controls, separate from the neutral card/TV scrolling presets.
 /// Liquid: scrim-tinted system glass with the accent as the selection wash (interactive on iPhone and
-/// iPad). Frost: the profile wash over
-/// frosted material. Tint: the wash over the warm fill without blur. Solid (Reduce Transparency,
-/// Increase Contrast, Effects Off, disabled): an opaque face with the wash and the accent edge.
+/// iPad). Frost: the profile wash over frosted material. Tint: the same neutral scrim and selection wash as
+/// Liquid, without blur. Solid (Reduce Transparency, Increase Contrast, Effects Off, disabled): an opaque
+/// face with the wash and the accent edge.
 private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let active: Bool
@@ -1181,10 +1224,12 @@ private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
         .clipShape(shape)
     }
 
+    /// No blur under it: the neutral scrim at the T1 text alpha (inactive tab labels are secondary ink),
+    /// with the accent only as the selection wash, as on Liquid.
     private var tintLayer: some View {
         ZStack {
-            shape.fill(VortXGlass.fill(VortXGlass.pillFillAlpha))
-            shape.fill(accent.opacity(active ? 0.28 : 0.18))
+            shape.fill(VortXGlass.fill(VortXGlass.controlTintAlpha, tone: .scrim))
+            selectedWash
         }
     }
 

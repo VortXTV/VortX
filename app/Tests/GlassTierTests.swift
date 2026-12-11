@@ -23,6 +23,7 @@ enum GlassTierTests {
             hardwareClasses()
             roleCaps()
             liquidTints()
+            tintFills()
             sourceContracts(root: root)
         }
         if failures.isEmpty {
@@ -135,6 +136,48 @@ enum GlassTierTests {
         }
     }
 
+    /// Tint (T1, constrained devices with Glass On): no blur sits under the fill, so a surface that can float
+    /// over media takes the scrim at no less than the r2 4.3 T1 alpha for its ink (glyph 0.62, label 0.66,
+    /// text 0.74, bar 0.76) and clears 4.5:1 over white with Apple's real inks. Surfaces on VortX's own
+    /// canvas keep the tone and alpha they declare.
+    private static func tintFills() {
+        let spec: [VortXGlass.Ink: Double] = [.glyph: 0.62, .primary: 0.66, .secondary: 0.74]
+        for role in [nil] + VortXGlassRole.allCases.map(Optional.some) {
+            let name = role.map(\.rawValue) ?? "un-roled"
+            for ink in VortXGlass.Ink.allCases {
+                for tone in [VortXGlass.Tone.lift, .scrim] {
+                    for declared in [0.20, 0.50, 0.55, 0.62, 0.66] {
+                        let face = VortXGlass.tintFill(declared, tone: tone, role: role, ink: ink)
+                        guard VortXGlassGate.overMedia(role) else {
+                            check(face.alpha == declared && face.tone == tone, "\(name) on VortX's canvas keeps its own Tint fill")
+                            continue
+                        }
+                        let ratio = contrast(ink: inkRGB(ink), over: composite([(scrimRGB, face.alpha)]))
+                        check(face.tone == .scrim, "\(name) takes the scrim on Tint (declared \(tone))")
+                        check(face.alpha >= spec[ink] ?? 1, "\(name) \(ink) ink on Tint is at least the T1 alpha (got \(face.alpha))")
+                        check(!VortXGlassGate.isBar(role) || face.alpha >= 0.76, "\(name) is a bar, so at least 0.76 on Tint")
+                        check(ratio >= 4.5, "\(name) \(ink) ink on Tint clears 4.5:1 over white (\(String(format: "%.2f", ratio)):1)")
+                    }
+                }
+            }
+        }
+        // The player overlays on Apple TV HD: un-roled vortxGlass at the bar alpha with the default lift tone.
+        let overlay = VortXGlass.tintFill(VortXGlass.barFillAlpha, tone: .lift, role: nil)
+        check(overlay.tone == .scrim && overlay.alpha >= 0.76, "an un-roled player overlay is a scrim of at least 0.76 on Tint")
+        check(VortXGlass.tintAlphaFloor(.secondary) >= 0.8225,
+              "Apple secondary ink (#BCB1A1) keeps the T1 text margin (5.24:1) the spec gives #D4CFC1 at 0.74")
+
+        // The profile control on Tint: neutral scrim at the text alpha, accent only as the selection wash.
+        let control = VortXGlass.controlTintAlpha
+        check(contrast(ink: inkRGB(.secondary), over: composite([(scrimRGB, control)])) >= 4.5,
+              "a resting control's secondary ink clears 4.5:1 on Tint")
+        for accent in ThemeManager.accents {
+            let ratio = contrast(ink: inkRGB(.primary),
+                                 over: composite([(scrimRGB, control), (rgb(accent.base), VortXGlass.controlSelectedWashAlpha)]))
+            check(ratio >= 4.5, "an active control's primary ink clears 4.5:1 on Tint under the \(accent.id) wash")
+        }
+    }
+
     // MARK: Contrast (WCAG, sRGB)
 
     private static let scrimRGB = [VortXGlass.scrimRGB.r, VortXGlass.scrimRGB.g, VortXGlass.scrimRGB.b]
@@ -187,6 +230,13 @@ enum GlassTierTests {
         for body in tint {
             for banned in ["compositingGroup", "Material", "material", "glassEffect", "liquidGlass"] {
                 check(!body.contains(banned), "a Tint layer must not use \(banned)")
+            }
+            // r2 4.2/4.3: a Tint fill goes through the over-media rule (scrim at the T1 alpha), never the
+            // caller's tone and role alpha as they stand.
+            if body.contains("VortXGlass.fill(") {
+                check(body.contains("VortXGlass.tintFill(")
+                        || (body.contains("tone: .scrim") && body.range(of: "TintAlpha", options: .caseInsensitive) != nil),
+                      "a Tint layer takes the scrim at the T1 alpha for over-media roles")
             }
         }
         for body in liquid {

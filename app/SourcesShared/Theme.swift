@@ -543,8 +543,11 @@ struct GlassChromeModifier<GlassShape: Shape, Fallback: View>: ViewModifier {
                                interactive: interactive)
     }
 
-    /// Constrained devices with Glass On: the chrome's scrim without a live blur.
-    private var tintLayer: some View { shape.fill(VortXGlass.fill(VortXGlass.discFillAlpha, tone: .scrim)) }
+    /// Constrained devices with Glass On: the chrome's scrim without a live blur, at no less than the T1
+    /// alpha for its ink.
+    private var tintLayer: some View {
+        shape.fill(VortXGlass.fill(max(VortXGlass.discFillAlpha, VortXGlass.tintAlphaFloor(ink)), tone: .scrim))
+    }
 
     private var solidLayer: some View { shape.fill(Theme.Palette.surface1) }
 }
