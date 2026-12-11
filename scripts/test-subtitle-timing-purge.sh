@@ -5,7 +5,7 @@
 # inside this runner's temporary build folder. No app build, network, player or engine; the app's own saved
 # data and the preferences folder are never touched.
 #
-# Merge gate: this fails until DevicePlaybackMemory.profileKeyPrefixes lists SubtitleTimingContract.MEMORY_KEY_PREFIX.
+# Merge gate: this fails unless DevicePlaybackMemory.profileKeyPrefixes lists SubtitleTimingContract.MEMORY_KEY_PREFIX.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }

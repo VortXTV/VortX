@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Device-local playback memory (last stream, prepared next-episode pick, pending external player handoffs):
-# the one purge against the real stores, then the account and profile boundaries that call it. No app
-# build, network, player or saved app data: the stores run on this test process's own defaults, which are
-# removed again when the script ends, along with the build directory when this run created it empty.
+# Device-local playback memory (last stream, prepared next-episode pick, saved subtitle hand timings, pending
+# external player handoffs): the one purge against the real stores, then the account and profile boundaries
+# that call it. No app build, network, player or saved app data: the stores run on this test process's own
+# defaults, which are removed again when the script ends, along with the build directory when this run
+# created it empty.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p app/build
@@ -22,6 +23,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=c
   app/SourcesShared/InfuseReturn.swift \
   app/SourcesShared/DevicePlaybackMemory.swift \
   app/SourcesShared/UsenetReleaseMemory.swift \
+  app/SourcesShared/SubtitleTimingContract.swift \
   app/Tests/DevicePlaybackMemoryTests.swift -o "$memory_dir/device-playback-memory-tests"
 "$memory_dir/device-playback-memory-tests"
 node - <<'NODE'
@@ -166,6 +168,7 @@ const literal = (file, declaration) => {
 for (const [file, declaration] of [
   ['app/SourcesShared/LastStreamStore.swift', 'static let keyPrefix'],
   ['app/SourcesShared/PreparedEpisodePickStore.swift', 'static let keyPrefix'],
+  ['app/SourcesShared/SubtitleTimingContract.swift', 'static let MEMORY_KEY_PREFIX'],
 ]) {
   const prefix = literal(file, declaration);
   check(prefix !== '' && localPrefixes.includes(`"${prefix}"`), `settings sync keeps ${prefix} on the device`);

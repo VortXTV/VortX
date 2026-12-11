@@ -205,12 +205,14 @@ struct DevicePlaybackMemoryTests {
         let defaults = Fixture.defaults
         let owner = Fixture.owner
         let second = Fixture.second
-        let classPrefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]
+        let classPrefixes = [
+            LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
+        ]
         Fixture.removeEverything()
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream and the prepared pick")
+               "the per-profile families are the last stream, the prepared pick and the saved subtitle timings")
         expect(DevicePlaybackMemory.deviceKeys == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey],
                "the device-wide family is the pending external player handoffs and the remembered usenet releases")
 
