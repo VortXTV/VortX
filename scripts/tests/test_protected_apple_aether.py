@@ -734,6 +734,41 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertIn('[ "$GITHUB_REF" = refs/heads/main ]', step_block(workflow, "Validate immutable Beta 1 source recovery"))
         self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, BETA1_CANDIDATE})
 
+    def test_every_ref_a_protected_step_lists_is_a_reviewed_package_map_ref(self):
+        # The non-Aether protected steps keep their own ref lists. A ref added to one of them and forgotten in
+        # PACKAGES_BY_REF would only surface when that release build fails closed at the resolve step.
+        workflow = (ROOT / ".github/workflows/release-tvos.yml").read_text()
+        build = re.search(r"^  build-tvos:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow, re.M | re.S).group(1)
+        reviewed = set(VERIFIER.PACKAGES_BY_REF)
+        literal = re.compile(r"github\.ref == '(refs/[^']+)'")
+        steps = {match.group(1): match.group(2) for match in
+                 re.finditer(r"^      - name: ([^\n]+)\n(.*?)(?=^      - |\Z)", build, re.M | re.S)}
+        listed = {}
+        for name, block in steps.items():
+            condition = re.search(r"^        if: (.+)$", block, re.M)
+            refs = literal.findall(condition.group(1)) if condition else []
+            if refs:
+                listed[name] = refs
+        for name in ("Verify protected stable 0.5.7 dispatch", "Verify protected Apple legacy archive recovery",
+                     "Verify protected Apple update checking and presentation",
+                     "Verify protected Apple trailer seek containment", "Verify protected Apple short playback history"):
+            with self.subTest(step=name):
+                self.assertIn(name, listed, "expected an if: list of protected refs")
+        # Every literal ref in any build step condition, not only the steps named above.
+        for name, refs in listed.items():
+            for ref in refs:
+                with self.subTest(step=name, ref=ref):
+                    self.assertIn(ref, reviewed, f"{name} lists {ref}, which has no PACKAGES_BY_REF entry")
+        # Each per-beta identity step pins its one exact candidate ref, also a map key.
+        identities = {name: block for name, block in steps.items()
+                      if re.fullmatch(r"Verify protected .+ dispatch", name)}
+        self.assertEqual(len(identities), 5, sorted(identities))
+        for name, block in identities.items():
+            exact = re.findall(r'test "\$GITHUB_REF" = (refs/[^\s&|;]+)', block)
+            with self.subTest(step=name):
+                self.assertEqual(len(exact), 1, exact)
+                self.assertIn(exact[0], reviewed, f"{name} pins {exact[0]}, which has no PACKAGES_BY_REF entry")
+
     def test_checker_receipts_match_the_verifier_maps(self):
         self.assertEqual(CHECKER.BETA12_AETHER_PACKAGES, {
             "aetherengine": {"version": "7.53.0", "revision": "4a82484b256deb70a2ae80d6923707d1fe54c6e7",
