@@ -85,6 +85,15 @@ const nag = readFileSync('app/SourcesiOS/MoveSeedingNagView.swift', 'utf8');
 assert(nag.includes('let outcome = await sync.pushThisDeviceForSyncNow()') && nag.includes('setupFailed = outcome == .failed')
   && nag.includes('setupPending = outcome == .pending') && !nag.includes('pushThisDevice()'),
   'the move backup prompt treats only a failed manual push as a failure and shows a queued one as waiting');
+// The inline seeding Sync now buttons have no status text, but they still take the manual path.
+for (const file of ['app/SourcesiOS/iOSSettingsView.swift', 'app/SourcesTV/SettingsView.swift']) {
+  const view = readFileSync(file, 'utf8');
+  const kick = '// Signed in but the first round-trip has not landed yet: offer the manual kick.';
+  assert.equal(view.split(kick).length, 2, `${file} has one inline seeding Sync now button`);
+  const button = view.slice(view.indexOf(kick), view.indexOf('Label("Sync now"', view.indexOf(kick)));
+  assert(button.includes('Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }')
+    && !button.includes('pushThisDevice()'), `${file} inline seeding Sync now uses the manual push`);
+}
 const syncUp = method(manager, 'func syncUp(');
 assert(!syncUp.includes('NSLog('), 'upload refusals go to the diagnostics log');
 for (const reason of ['restore_busy', 'provider_journal', 'pending_apply', 'restore_gate', 'checkpoint_unavailable',

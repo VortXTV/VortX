@@ -450,7 +450,7 @@ struct SettingsView: View {
                 if vortxSync.isSignedIn {
                     // Signed in but the first round-trip has not landed yet: offer the manual kick.
                     Button {
-                        Task { await vortxSync.pushThisDevice() }
+                        Task { @MainActor () async -> Void in _ = await vortxSync.pushThisDeviceForSyncNow() }
                     } label: {
                         Label("Sync now", systemImage: "arrow.triangle.2.circlepath")
                     }

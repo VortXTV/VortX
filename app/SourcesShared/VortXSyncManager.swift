@@ -6993,10 +6993,10 @@ final class VortXSyncManager: ObservableObject {
     }
     /// Push this device's profiles + settings to the account. STAYS BEHIND THE #145 RESTORE GATE. The
     /// callers are automatic, not user choices (the engine-driven pushes in CoreBridge, the in-app add-on
-    /// reorder, the inline Sync now buttons), so on a reinstall this restores first and then pushes, which is
-    /// the intended order. False covers both "failed" and "queued behind an upload already running"; Settings
-    /// Sync now needs that difference and calls pushThisDeviceForSyncNow() instead. The deliberate "Keep this
-    /// device" button calls keepThisDeviceOverridingAccount().
+    /// reorder), so on a reinstall this restores first and then pushes, which is the intended order. False
+    /// covers both "failed" and "queued behind an upload already running"; every Sync now button (Settings,
+    /// the move backup prompt, the inline seeding buttons) calls pushThisDeviceForSyncNow() instead. The
+    /// deliberate "Keep this device" button calls keepThisDeviceOverridingAccount().
     @discardableResult func pushThisDevice() async -> Bool { await syncUp() }
 
     /// Settings Sync now, once rosterConflictWithAccount() found no conflict. An upload or receive this
