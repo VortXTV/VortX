@@ -1368,8 +1368,9 @@ enum StreamRanking {
         else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
         else if t.contains("web") { tags.append("WEB") }
         // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so they're additive
-        // rather than exclusive, mirrors Stremio's "HDR10 | DV | HDR" line. The DV tag uses the display
-        // test, not the router's wide `isDolbyVision`, so a bare profile token ("x264 p5") draws no DV.
+        // rather than exclusive, mirrors Stremio's "HDR10 | DV | HDR" line.
+        // The DV tag uses the display test, not the router's wide `isDolbyVision`, so a bare profile token
+        // ("x264 p5") draws no DV.
         if isDolbyVisionDisplay(t) { tags.append("DV") }
         if t.contains("hdr10+") || t.contains("hdr10plus") || boundedMatch(t, "hdr10p") { tags.append("HDR10+") }
         else if t.contains("hdr10") { tags.append("HDR10") }
@@ -1561,16 +1562,15 @@ enum StreamRanking {
             case "WEB": return "web"
             default: break
             }
-            if piece.hasSuffix(" GB") { return piece.dropLast(3) + " gigabytes" }
-            if piece.hasSuffix(" MB") { return piece.dropLast(3) + " megabytes" }
+            // `sizeText` keeps the add-on's spacing: "18.4 GB" and "5.1GB" are both sizes.
+            for (unit, word) in spokenSizeUnits where piece.hasSuffix(unit) {
+                let number = piece.dropLast(unit.count).trimmingCharacters(in: .whitespaces)
+                if Double(number) != nil { return number + " " + word }
+            }
             return piece
         }.joined(separator: ", ")
     }
-
-    /// Everything the row's new pills and facts line say, as a screen reader should read it.
-    static func spokenRowFacts(_ f: SourceRowFacts) -> String {
-        (f.pills.map(spokenPill) + [spokenFacts(f)].filter { !$0.isEmpty }).joined(separator: ", ")
-    }
+    private static let spokenSizeUnits = [("GB", "gigabytes"), ("MB", "megabytes")]
 
     /// Explicit numeric resolution token ("1080p", "2160p", ...) parsed boundary-checked.
     /// It must WIN over the marketing tokens ("UHD", "4K"): a "UHD.BluRay.1080p.Remux" is a

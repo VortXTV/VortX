@@ -118,6 +118,13 @@ private func checkCase(_ item: RowFactsFixture.Case, _ failures: inout Failures)
     failures.check(id, "filters.apple.codecs", facets.codecs, want.filters.apple.codecs)
 }
 
+/// What a screen reader says for the row's new pills and facts line, in the order the row draws them: each
+/// range, audio or junk pill's spoken label, then the facts line's.
+private func spokenRowFacts(_ f: SourceRowFacts) -> String {
+    (f.pills.map(StreamRanking.spokenPill) + [StreamRanking.spokenFacts(f)].filter { !$0.isEmpty })
+        .joined(separator: ", ")
+}
+
 /// Literal checks that are not fixture data: seeder wording and the spoken row text.
 private func checkLiterals(_ failures: inout Failures) {
     for (n, text) in [(0, "0 seeders"), (1, "1 seeder"), (2, "2 seeders"), (999, "999 seeders"),
@@ -137,7 +144,13 @@ private func checkLiterals(_ failures: inout Failures) {
          "cam, H.264, 1.4 gigabytes, 320 seeders"),
     ]
     for (id, facts, text) in spoken {
-        failures.check(id, "spokenRowFacts", StreamRanking.spokenRowFacts(facts), text)
+        failures.check(id, "spokenRowFacts", spokenRowFacts(facts), text)
+    }
+    // sizeText keeps the add-on's spacing, so a size written with no space is spoken the same way.
+    for (size, text) in [("5.1GB", "5.1 gigabytes"), ("850MB", "850 megabytes"), ("18.4 GB", "18.4 gigabytes")] {
+        let facts = SourceRowFacts(quality: "1080p", pills: [], facts: ["WEB", size], showsCached: false,
+                                   languageCodes: [], flavorTags: [], size: size)
+        failures.check("spokenFacts \(size)", "text", StreamRanking.spokenFacts(facts), "web, " + text)
     }
     for (pill, text) in [("DD+ 5.1", "Dolby Digital Plus 5.1"), ("DD 5.1", "Dolby Digital 5.1"),
                          ("TRUEHD 7.1", "Dolby TrueHD 7.1"), ("DTS-HD 5.1", "DTS-HD 5.1"), ("AAC", "AAC"),
