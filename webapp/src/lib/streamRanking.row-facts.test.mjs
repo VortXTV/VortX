@@ -105,3 +105,16 @@ test("a screen reader hears the formats spelled out", () => {
     "HDR10, DTS-HD Master Audio 7.1, Blu-ray, HEVC, 31.9 gigabytes, 87 seeders, audio in Spanish");
   assert.equal(spoken("sample-13-harborline-hdcam"), "camera recording, H.264, 1.4 gigabytes, 320 seeders");
 });
+
+test("a leaked add-on template never sets the quality, and the web-ready check still sees the container", () => {
+  // A broken add-on template can leak "{...replace('2160p','4k')...}" into the stream text.
+  const leaked = { url: "https://media.invalid/leak", name: "Lantern {cannot_apply_modifier_to_null(replace('2160p','4k'))}",
+    description: "Saltwater.Meridian.2026.720p.WEB-DL.x264.AAC.mkv\n1.2 GB" };
+  assert.equal(ranking.qualityLabel(leaked), "720p");
+  assert.equal(ranking.resolutionOf(leaked), 720);
+  assert.equal(ranking.rowFacts(leaked, viewer).factsLine, "WEB · H.264 · 1.2 GB");
+  // The facts read the name without its container, so a ".ts" file is not a TeleSync release.
+  assert.deepEqual(ranking.flavorTags({ infoHash: "ab", name: "Saltwater.Meridian.2026.x264.ts" }), ["H.264"]);
+  // Browsers cannot demux Matroska: the auto-pick must still see ".mkv" in the description.
+  assert.equal(ranking.isWebReady(leaked), false);
+});

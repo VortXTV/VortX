@@ -51,13 +51,30 @@ export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
 
 // ---- Quality text parsing ----------------------------------------------------------------------
 
-/** The lower-cased name + title + description + filename, where add-ons put their quality tags. */
+/** The lower-cased name + title + description + filename, where add-ons put their quality tags. Add-on
+ *  template blobs ("{...}") come out first, as in the Apple ranker: a broken template can leak a raw
+ *  expression such as "{replace('2160p','4k')}" whose literal 2160p would otherwise read as the quality. */
 function qualityText(s: Stream): string {
-  return [s.name, s.title, s.description, s.behaviorHints?.filename]
+  const text = [s.name, s.title, s.description, s.behaviorHints?.filename]
     .filter(Boolean)
     .join(" ")
     .toLowerCase()
-    .replace(/️/g, ""); // strip the variation selector so an emoji + selector matches the bare glyph
+    .replace(/\uFE0F/g, ""); // strip the variation selector so an emoji + selector matches the bare glyph
+  return stripTemplateBlobs(text);
+}
+
+const TEMPLATE_BLOB_RE = /\{[^{}]*\}/g;
+const MAX_TEMPLATE_PASSES = 4;
+
+/** Remove every "{...}" run, innermost first, a few passes deep so nesting cannot loop. */
+function stripTemplateBlobs(text: string): string {
+  let out = text;
+  for (let pass = 0; pass < MAX_TEMPLATE_PASSES && out.includes("{"); pass++) {
+    const next = out.replace(TEMPLATE_BLOB_RE, " ");
+    if (next === out) break;
+    out = next;
+  }
+  return out;
 }
 
 /** A token matched only at delimiter boundaries (no alphanumeric either side). */
@@ -406,20 +423,12 @@ function boundedPattern(pattern: string): RegExp {
   return new RegExp(`(?<![a-z0-9])(?:${pattern})(?![a-z0-9])`);
 }
 
-const TEMPLATE_BLOB_RE = /\{[^{}]*\}/g;
 const CONTAINER_EXTENSION_RE = /\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])/g;
 
-/** The quality text the way the Apple ranker reads it: add-on template blobs ("{...}") and container
- *  extensions removed, so a ".ts" file is not a TeleSync and a leaked template is not a size or a format.
- *  Row facts only: the web-ready checks must still see ".mkv" in qualityText. */
+/** The quality text the way the Apple ranker reads a row: container extensions removed too, so a ".ts"
+ *  file is not a TeleSync release. Row facts only: the web-ready checks must still see ".mkv". */
 function rowText(s: Stream): string {
-  let text = qualityText(s);
-  for (let pass = 0; pass < 4 && text.includes("{"); pass++) {
-    const next = text.replace(TEMPLATE_BLOB_RE, " ");
-    if (next === text) break;
-    text = next;
-  }
-  return text.replace(CONTAINER_EXTENSION_RE, "");
+  return qualityText(s).replace(CONTAINER_EXTENSION_RE, "");
 }
 
 // Dolby Vision as the row and the Watch text show it. A profile number counts only next to DV ("dv p8",
