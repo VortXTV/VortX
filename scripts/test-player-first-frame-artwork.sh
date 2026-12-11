@@ -58,10 +58,16 @@ for (const path of paths.slice(2, 4)) {
   assert(media.includes('pendingAdvance?.issued == true'), 'unissued resolver does not prematurely change visible artwork');
   const layer = declaration(source, 'private var firstFrameCoverLayer: some View');
   assert(!layer.includes('buffering') && !layer.includes('hasStartedPlaying'), 'buffer/recovery flags do not re-cover healthy playback');
-  const surface = source.indexOf('\n            playerSurface\n');
+  // A completed download mounts its surface only once the local file is admitted, so the one surface
+  // statement lives inside that gate. The cover and the input layer still follow it in the same stack.
+  const mount = '\n            if downloadedPlayback == nil || downloadMountAdmitted {\n                playerSurface\n            }\n';
+  const surface = source.indexOf(mount);
+  assert(surface >= 0 && source.indexOf(mount, surface + mount.length) < 0, `one download-admitted player surface mount in ${path}`);
+  assert.equal((source.match(/^[ \t]*playerSurface[ \t]*$/gm) ?? []).length, 1, `player surface is mounted only behind its admission gate in ${path}`);
   const cover = source.indexOf('\n            firstFrameCoverLayer\n', surface);
+  assert.equal((source.match(/^[ \t]*firstFrameCoverLayer[ \t]*$/gm) ?? []).length, 1, `one first-frame cover layer in ${path}`);
   const input = source.indexOf(path.includes('SourcesTV') ? '\n            RemoteCatcher(' : 'PlayerVideoInteractionSurface(', surface);
-  assert(surface >= 0 && cover > surface && input > cover, 'decorative art remains below input/controls/error layers');
+  assert(cover > surface && input > cover, 'decorative art remains below input/controls/error layers');
 }
 const view = readFileSync(resolve(root, paths[1]), 'utf8');
 assert(view.includes('ResolvedTitleLogo(') && view.includes('FallbackArtwork('));

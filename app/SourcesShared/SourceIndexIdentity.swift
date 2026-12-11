@@ -455,6 +455,9 @@ enum SourceIndexDiag {
         case batches
         case descriptors
         case succeeded
+        /// Worker acknowledgement counts on a contribute POST RESULT.
+        case accepted
+        case rejected
         case edgeSigned
         case moatToken
         case status

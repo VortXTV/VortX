@@ -16,7 +16,7 @@ xcrun swiftc -parse-as-library -warnings-as-errors "$continuity_test_dir/ChosenR
   sed -n '/^    static func resolvedEpisodeMediaURL(/,/^    }/p' app/SourcesShared/CoreModels.swift
   printf '%s\n' '}'
 } > "$continuity_test_dir/EpisodeMediaURLPolicy.swift"
-xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/SourceSettlementPolicy.swift app/SourcesShared/EpisodeResolutionBudget.swift app/SourcesShared/NextEpisodePreparationWork.swift "$continuity_test_dir/RankedEpisodeResolver.swift" "$continuity_test_dir/EpisodeMediaURLPolicy.swift" app/Tests/RankedEpisodeResolutionTests.swift -o "$continuity_test_dir/episode-candidates"
+xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/SourceSettlementPolicy.swift app/SourcesShared/EpisodeResolutionBudget.swift app/SourcesShared/NextEpisodePreparationWork.swift app/SourcesShared/PreparedEpisodeRetentionPolicy.swift "$continuity_test_dir/RankedEpisodeResolver.swift" "$continuity_test_dir/EpisodeMediaURLPolicy.swift" app/Tests/RankedEpisodeResolutionTests.swift -o "$continuity_test_dir/episode-candidates"
 "$continuity_test_dir/episode-candidates"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors app/SourcesShared/SourceSettlementPolicy.swift app/SourcesShared/EpisodeResolutionBudget.swift app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift app/Tests/EpisodeResolutionBudgetTests.swift -o "$continuity_test_dir/episode-budget"
 "$continuity_test_dir/episode-budget"

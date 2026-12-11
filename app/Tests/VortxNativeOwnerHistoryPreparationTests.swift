@@ -98,7 +98,177 @@ private final class OwnerPreparationAuthority: VortxMutationAuthority, @unchecke
         }
     }
 
+    /// Stremio's stock collection (trimmed to the fields that matter here): the protected Local Files
+    /// add-on on a loopback http transport, and two OpenSubtitles add-ons whose logos are http.
+    static let stockCollection = Data(#"{"result":{"addons":[{"transportUrl":"https://v3-cinemeta.strem.io/manifest.json","flags":{"official":true,"protected":true},"manifest":{"id":"com.linvo.cinemeta","version":"3.0.12","name":"Cinemeta","resources":["catalog","meta","addon_catalog"],"types":["movie","series"],"idPrefixes":["tt"],"catalogs":[]}},{"transportUrl":"https://v3-channels.strem.io/manifest.json","flags":{"official":true,"protected":false},"manifest":{"id":"com.linvo.stremiochannels","version":"1.30.7","name":"YouTube","resources":["catalog","meta"],"types":["channel"],"idPrefixes":["yt_id:"],"catalogs":[]}},{"transportUrl":"https://watchhub.strem.io/manifest.json","flags":{"official":true,"protected":false},"manifest":{"id":"org.stremio.watchhub","version":"1.15.0","name":"WatchHub","resources":["stream"],"types":["movie","series"],"idPrefixes":["tt"],"logo":"https://www.strem.io/images/watchhub-logo.png","catalogs":[]}},{"transportUrl":"https://caching.stremio.net/publicdomainmovies.now.sh/manifest.json","flags":{"official":true,"protected":false},"manifest":{"id":"org.stremio.pubdomainmovies","version":"1.0.0","name":"Public Domain Movies","resources":["catalog","stream"],"types":["movie"],"idPrefixes":["tt"],"logo":"https://johnserv531.github.io/gh-images/1586344884.jpg","catalogs":[]}},{"transportUrl":"https://opensubtitles-v3.strem.io/manifest.json","flags":{"official":true,"protected":false},"manifest":{"id":"org.stremio.opensubtitlesv3","version":"1.0.0","name":"OpenSubtitles v3","resources":["subtitles"],"types":["movie","series"],"idPrefixes":["tt"],"logo":"http://www.strem.io/images/addons/opensubtitles-logo.png","catalogs":[]}},{"transportUrl":"https://opensubtitles.strem.io/stremio/v1","flags":{"official":true,"protected":false},"manifest":{"id":"org.stremio.opensubtitles","version":"0.24.0","name":"OpenSubtitles","resources":["subtitles"],"types":["series","movie","other"],"logo":"http://www.strem.io/images/addons/opensubtitles-logo.png","catalogs":[]}},{"transportUrl":"http://127.0.0.1:11470/local-addon/manifest.json","flags":{"official":true,"protected":true},"manifest":{"id":"org.stremio.local","version":"1.10.0","name":"Local Files (without catalog support)","resources":[{"name":"meta","types":["other"],"idPrefixes":["local:","bt:"]},{"name":"stream","types":["movie","series"],"idPrefixes":["tt"]}],"types":["movie","series","other"],"catalogs":[]}}],"isInitial":true,"lastModified":"2024-01-01T00:00:00.000Z"}}"#.utf8)
+
+    static func stockFrame(library: Data, addons: Data, token: String = "synthetic-private-token") async throws -> Preparation.Frame {
+        let accountScope = VortxAccountScope(account: scope, ownerProfileID: owner.uuidString)
+        let state: VortxJSON = .object([
+            "activeProfileId": .string(owner.uuidString),
+            "nativeSync": .object(["scope": .string(scope), "ownerProfileId": .string(owner.uuidString)]),
+            "roster": .object(["profiles": .object([
+                owner.uuidString: .object(["owner": .bool(true), "deleted": .bool(false),
+                                           "account": .object(["kind": .string("local_only")])])
+            ])])
+        ])
+        let capture = try VortxNativeOwnerHistorySource.Capture(scope: accountScope, profileID: owner, verifiedUID: uid, state: state)
+        return try await Preparation.fetch(capture: capture, authKey: token, authority: OwnerPreparationAuthority(),
+            verify: { candidate in check(candidate == token); return uid },
+            send: { request in
+                switch request.url?.absoluteString {
+                case "https://api.strem.io/api/datastoreGet": return .init(data: library, statusCode: 200)
+                case "https://api.strem.io/api/addonCollectionGet": return .init(data: addons, statusCode: 200)
+                default: fatalError("unexpected request")
+                }
+            })
+    }
+
+    /// One unsupported URL in an otherwise normal Stremio source (#304) must leave out only that
+    /// value. The loopback Local Files add-on is skipped, the http logos and the http poster are
+    /// stripped, every other byte is kept, and the history still imports.
+    static func testStockStremioCollectionWithProtectedLocalFilesDoesNotRejectWholeSource() async throws {
+        let library = Data(#"{"result":[{"_id":"ttMovie","type":"movie","name":"Movie","poster":"http://images.example/poster.jpg?w=300","future":{"original":1e3},"state":{"timeOffset":1234,"duration":9000,"lastWatched":"2024-01-01T00:00:00.000Z","timesWatched":2,"flaggedWatched":1}}]}"#.utf8)
+        let captured: Preparation.Frame
+        do { captured = try await stockFrame(library: library, addons: stockCollection) }
+        catch { fatalError("stock Stremio collection rejected the whole source: \(error)") }
+        let frameObject = try object(captured.sourceDocument)
+        let storedAddons = Data(base64Encoded: frameObject["addonsResponseBase64"] as! String)!
+        let storedLibrary = Data(base64Encoded: frameObject["libraryResponseBase64"] as! String)!
+        let descriptors = ((try object(storedAddons))["result"] as! [String: Any])["addons"] as! [[String: Any]]
+        check(descriptors.compactMap { ($0["manifest"] as? [String: Any])?["id"] as? String } == [
+            "com.linvo.cinemeta", "com.linvo.stremiochannels", "org.stremio.watchhub", "org.stremio.pubdomainmovies",
+            "org.stremio.opensubtitlesv3", "org.stremio.opensubtitles"])
+        for bytes in [storedAddons, storedLibrary] {
+            check(bytes.range(of: Data("http://".utf8)) == nil && bytes.range(of: Data("127.0.0.1".utf8)) == nil)
+        }
+        // Retained descriptors keep their exact bytes; only the offending logo is gone.
+        let cinemeta = Data(#"{"transportUrl":"https://v3-cinemeta.strem.io/manifest.json","flags":{"official":true,"protected":true},"manifest":{"id":"com.linvo.cinemeta","version":"3.0.12","name":"Cinemeta","resources":["catalog","meta","addon_catalog"],"types":["movie","series"],"idPrefixes":["tt"],"catalogs":[]}}"#.utf8)
+        check(storedAddons.range(of: cinemeta) != nil)
+        let subtitles = descriptors.first { ($0["manifest"] as? [String: Any])?["id"] as? String == "org.stremio.opensubtitlesv3" }!
+        check(subtitles["transportUrl"] as? String == "https://opensubtitles-v3.strem.io/manifest.json")
+        check((subtitles["manifest"] as! [String: Any])["logo"] == nil)
+        check(((try object(storedAddons))["result"] as! [String: Any])["lastModified"] as? String == "2024-01-01T00:00:00.000Z")
+        // The library row keeps its history and its unknown number spelling; only the poster is gone.
+        check(storedLibrary.range(of: Data(#""original":1e3"#.utf8)) != nil)
+        let row = ((try object(storedLibrary))["result"] as! [[String: Any]])[0]
+        check(row["poster"] == nil && row["_id"] as? String == "ttMovie" && row["name"] as? String == "Movie")
+        // The retained frame passes the same strict gate on replay, and the history imports.
+        let reopened = try Preparation.decodeFrame(captured.sourceDocument, scope: scope, ownerProfileID: owner,
+                                                   profileID: owner, verifiedUID: uid)
+        check(reopened.sourceDocument == captured.sourceDocument)
+        guard case .prepared(let prepared) = try await Preparation.prepare(frame: captured, authority: OwnerPreparationAuthority(),
+            fetchMetadata: { _ in fatalError("movie projection must not fetch metadata") })
+        else { fatalError("stock collection history stayed pending") }
+        let items = ((try object(prepared.evidence))["library"] as! [String: Any])["items"] as! [[String: Any]]
+        check(items.compactMap { $0["id"] as? String } == ["ttMovie"])
+
+        // Credential checks stay whole-source: the auth key anywhere, even inside a value that would
+        // otherwise be skipped, still rejects the source instead of being quietly dropped.
+        let token = "synthetic-private-token"
+        for leaking in [
+            String(decoding: stockCollection, as: UTF8.self).replacingOccurrences(of: "local-addon", with: token),
+            String(decoding: stockCollection, as: UTF8.self).replacingOccurrences(of: "\"name\":\"WatchHub\"", with: "\"name\":\"\(token)\"")
+        ] {
+            var rejected = false
+            do { _ = try await stockFrame(library: library, addons: Data(leaking.utf8), token: token) }
+            catch let failure as VortxNativeOwnerHistorySource.Failure { rejected = failure == .credentialCarrier }
+            check(rejected)
+        }
+    }
+
+    /// Add-on prose that mentions a URL is a display value too (#304). Words after the URL ("Need
+    /// help? Paste your API key there.", "mail dev@...") are not that URL's query or userinfo, so the
+    /// description is left out instead of rejecting the whole source. A credential URL written
+    /// inside prose still rejects the whole source.
+    static func testAddonProseAroundURLsDoesNotRejectWholeSource() async throws {
+        let described = String(decoding: stockCollection, as: UTF8.self)
+            .replacingOccurrences(of: #""name":"Cinemeta","#, with:
+                #""name":"Cinemeta","description":"Configure at https://addon.example/configure. Need help? Paste your API key there.","#)
+            .replacingOccurrences(of: #""name":"WatchHub","#, with:
+                #""name":"WatchHub","description":"Site https://addon.example or mail dev@addon.example","#)
+        check(described.contains("Paste your API key") && described.contains("dev@addon.example"))
+        let library = Data(#"{"result":[{"_id":"ttMovie","type":"movie","name":"Movie","state":{"timeOffset":1234,"duration":9000,"lastWatched":"2024-01-01T00:00:00.000Z","timesWatched":2,"flaggedWatched":1}}]}"#.utf8)
+        let captured: Preparation.Frame
+        do { captured = try await stockFrame(library: library, addons: Data(described.utf8)) }
+        catch { fatalError("add-on prose around a URL rejected the whole source: \(error)") }
+        // Local Files is skipped; the two http logos and the two descriptions are left out.
+        check(captured.admission == .init(skippedAddons: 1, strippedValues: 4))
+        let storedAddons = Data(base64Encoded: (try object(captured.sourceDocument))["addonsResponseBase64"] as! String)!
+        check(storedAddons.range(of: Data("Paste your API key".utf8)) == nil
+              && storedAddons.range(of: Data("dev@addon.example".utf8)) == nil)
+        let descriptors = ((try object(storedAddons))["result"] as! [String: Any])["addons"] as! [[String: Any]]
+        check(descriptors.count == 6)
+        guard case .prepared(let prepared) = try await Preparation.prepare(frame: captured, authority: OwnerPreparationAuthority(),
+            fetchMetadata: { _ in fatalError("movie projection must not fetch metadata") })
+        else { fatalError("add-on prose held the history") }
+        let items = ((try object(prepared.evidence))["library"] as! [String: Any])["items"] as! [[String: Any]]
+        check(items.compactMap { $0["id"] as? String } == ["ttMovie"])
+
+        for credential in ["See https://user:secret@addon.example/configure for setup",
+                           "Configure at https://addon.example/configure?apikey=secret then reload",
+                           "(https://addon.example/configure?session=secret)"] {
+            let leaking = described.replacingOccurrences(of: "Site https://addon.example or mail dev@addon.example", with: credential)
+            check(leaking.contains(credential))
+            var rejected = false
+            do { _ = try await stockFrame(library: library, addons: Data(leaking.utf8)) }
+            catch let failure as VortxNativeOwnerHistorySource.Failure { rejected = failure == .credentialCarrier }
+            check(rejected)
+        }
+    }
+
+    /// Cinemeta series metadata carries stremio:/// deep links with query strings. Those display
+    /// links must not hold a series' watched episodes in "waiting for episode metadata" forever.
+    static func testMetadataDeepLinksDoNotHoldSeriesHistory() async throws {
+        let linked = Data(#"{"meta":{"id":"tt2934286","type":"series","links":[{"name":"Drama","category":"Genres","url":"stremio:///discover/https%3A%2F%2Fcatalog.example%2Fmanifest.json/series/top?genre=Drama"},{"name":"Original","category":"imdb","url":"https://imdb.example/title/tt2934286"}],"videos":[{"id":"tt2934286:1:5","season":1,"episode":5,"released":"2005-01-05T00:00:00Z"},{"id":"tt2934286:1:1","season":1,"episode":1,"released":"2005-01-01T00:00:00Z","thumbnail":"https://episodes.example/1/1.jpg?v=2"},{"id":"tt2934286:1:2","season":1,"episode":2,"released":"2005-01-02T00:00:00Z"},{"id":"tt2934286:1:3","season":1,"episode":3,"released":"2005-01-03T00:00:00Z"},{"id":"tt2934286:1:4","season":1,"episode":4,"released":"2005-01-04T00:00:00Z"}],"futureMetadata":{"original":1e2}}}"#.utf8)
+        let authority = OwnerPreparationAuthority()
+        let outcome = try await Preparation.prepare(frame: try frame(), authority: authority, fetchMetadata: { request in
+            .init(request: request, raw: linked)
+        })
+        guard case .prepared(let prepared) = outcome else { fatalError("display deep links held series history") }
+        let receipts = (try object(prepared.archive))["metadataEvidenceBase64"] as! [String]
+        check(receipts.count == 1)
+        let stored = Data(base64Encoded: (try object(Data(base64Encoded: receipts[0])!))["metadataResponseBase64"] as! String)!
+        check(stored.range(of: Data("stremio:///".utf8)) == nil && stored.range(of: Data("?v=2".utf8)) == nil)
+        check(stored.range(of: Data("https://imdb.example/title/tt2934286".utf8)) != nil)
+        check(stored.range(of: Data(#""original":1e2"#.utf8)) != nil)
+        let watches = (try object(prepared.evidence))["watches"] as! [[String: Any]]
+        check(Set(watches.compactMap { $0["videoId"] as? String }) == Set((1...5).map { "tt2934286:1:\($0)" }))
+        let reopened = try Preparation.replay(archive: prepared.archive, scope: scope, ownerProfileID: owner,
+            profileID: owner, verifiedUID: uid, authority: authority)
+        check(reopened.evidence == prepared.evidence)
+    }
+
+    /// The always-on log names the gate that refused a history import, never the value it refused.
+    static func testImportDiagnosticsNameTheGateWithoutValues() async throws {
+        typealias Login = OwnerHistoryLoginPreparation
+        check(Login.diagnosticReason(VortxNativeOwnerHistorySource.Failure.unsupportedURL) == "source.unsupportedURL")
+        check(Login.diagnosticReason(Preparation.Failure.malformedFrame) == "preparation.malformedFrame")
+        check(Login.diagnosticReason(XperiencePersistenceFailure.exportBaseUnavailable) == "export.exportBaseUnavailable")
+        check(Login.diagnosticReason(VortxNativeError.closed) == "native.closed")
+        check(Login.diagnosticReason(LegacyWatchedBitfieldMigrationEvidence.Failure.malformed("tt0903747 https://x.example/?token=1"))
+              == "evidence.malformed")
+        check(Login.diagnosticReason(CancellationError()) == "cancelled")
+        check(Login.diagnosticReason(URLError(.timedOut)) == "network.\(URLError.Code.timedOut.rawValue)")
+        struct Private: Error { let value = "synthetic-private-token" }
+        check(Login.diagnosticReason(Private()) == "other.Private")
+        let captured = try await stockFrame(library: Data(#"{"result":[]}"#.utf8), addons: stockCollection)
+        check(captured.admission == .init(skippedAddons: 1, strippedValues: 2))
+        let outcome = try await Preparation.prepare(frame: captured, authority: OwnerPreparationAuthority(),
+                                                    fetchMetadata: { _ in fatalError("empty library fetched metadata") })
+        check(Login.diagnosticSummary(outcome) == "history=prepared skippedAddons=1 strippedValues=2")
+        // A clean collection reports nothing left out and keeps its exact bytes.
+        let clean = try await stockFrame(library: Data(#"{"result":[]}"#.utf8), addons: addons)
+        check(clean.admission == .init())
+        let stored = Data(base64Encoded: (try object(clean.sourceDocument))["addonsResponseBase64"] as! String)!
+        check(stored == addons)
+    }
+
     static func main() async throws {
+        try await testStockStremioCollectionWithProtectedLocalFilesDoesNotRejectWholeSource()
+        try await testAddonProseAroundURLsDoesNotRejectWholeSource()
+        try await testMetadataDeepLinksDoNotHoldSeriesHistory()
+        try await testImportDiagnosticsNameTheGateWithoutValues()
         try await rawNumericProjectionTests()
         let captured = try frame()
         let authority = OwnerPreparationAuthority()

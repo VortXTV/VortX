@@ -429,6 +429,8 @@ struct TVPlayerView: View {
     @StateObject private var coordinator = MPVMetalPlayerView.Coordinator()
     @State private var buffering = true
     @State private var isPaused = false
+    /// Identifies this player's hold on progress-only sync uploads (held while playing, see VortXSyncManager).
+    @State private var progressUploadHoldToken = UUID()
     @State private var currentTime = 0.0
     @State private var duration = 0.0
     @State private var completionEvidence = PlaybackCompletionEvidence<PlayerLoadToken>()
@@ -1022,6 +1024,9 @@ struct TVPlayerView: View {
     @State private var downloadedSuccessor: AppleDownloadedPlayback?
     @State private var downloadProfileID: UUID?
     private static let idleWatchTimeout: TimeInterval = 4 * 60 * 60   // 4h of no interaction -> "Still watching?"
+    /// How long the control bar stays up after the last remote press. Every press re-arms it, so this is
+    /// only the wait once the viewer stops; Menu hides the bar at once. The same wait on every device.
+    private static let controlsAutoHideSeconds: TimeInterval = 3
     private static let idleAutoAdvanceLimit = 4                       // 4 back-to-back auto-advances, zero input -> same
     @State private var leftPlayback = false             // set the instant leavePlayback() runs, so a pending EOF backfill never resurrects a stopped player
     @State private var warmedID: String?               // next episode whose source was pre-warmed
@@ -1279,6 +1284,8 @@ struct TVPlayerView: View {
             // the meta_details payload while the player is up (the detail page is not on screen). Cleared in
             // onDisappear. Depth-counted so a nested mount cannot clear it early.
             core.setPlayerActive(true)
+            // Progress-only sync uploads wait while this player plays; pause and close flush them.
+            VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken)
             if let downloadedPlayback {
                 guard downloadedPlayback.ownsCurrentContext(core: core),
                       let revalidated = downloadedPlayback.revalidated(), revalidated.url == url else {
@@ -2067,6 +2074,8 @@ struct TVPlayerView: View {
         let integrityOwner = exitAcceptedLoadToken ?? coordinator.player?.activeLoadToken
         let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: integrityOwner)
         core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
+        VortXSyncManager.shared.releasePlaybackProgressUploads(
+            owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
         LoopbackPlaybackAssertion.end()   // #130: release the loopback-playback background assertion
         invalidateNextEpisodePreparation(reason: "player view disappeared")
         invalidateLocalTrickplayCapture()
@@ -2300,6 +2309,8 @@ struct TVPlayerView: View {
                 } else if let loadToken {
                     resumeAVPostReplacementFirstFrameDeadlineIfOwned(by: loadToken)
                 }
+                // Playing again holds progress-only sync uploads until the next pause or close.
+                if !b { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken) }
                 // #157: reflect play/pause on the system card AT ONCE. The play head stops ticking while
                 // paused, so without this the published rate would stay at "playing" and the Control Center
                 // clock would keep running against a frozen picture.
@@ -2333,6 +2344,10 @@ struct TVPlayerView: View {
                     }
                     // The engine writes position ticks at most every 30 s; make this one durable now.
                     core.flushNativeProgress()
+                    // A pause uploads the progress held while playing once it has lasted the pause settle
+                    // (held again on play, above, so a short pause uploads nothing).
+                    VortXSyncManager.shared.releasePlaybackProgressUploads(
+                        owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
                 } else if pendingBoundaryAdvanceAfterPlay {
                     pendingBoundaryAdvanceAfterPlay = false
                     autoAdvance()
@@ -3165,7 +3180,8 @@ struct TVPlayerView: View {
         // left/right seeks on the scrubber or moves within the button row.
         switch type {
         case .menu:
-            if scrubbing { cancelScrub() } else { saveProgress(at: currentTime); leavePlayback() }
+            // Back/Menu dismisses the visible control bar first; pressing Menu while hidden exits playback.
+            if scrubbing { cancelScrub() } else { withAnimation { showInfo = false } }
         case .playPause: toggle()
         case .select: activate(selected)
         case .leftArrow: horizontal(-1)
@@ -5648,11 +5664,12 @@ struct TVPlayerView: View {
 
     /// Auto-pick defaults once per load, while retaining explicit recovery intent across staged track-list events.
     private func autoSelectTracks(applyAutomaticSelections: Bool = true) {
-        let pick = TrackPreferences.$audioLanguagesOverride.withValue(
+        let preferences = TrackPreferences.$audioLanguagesOverride.withValue(
             incomingEpisodeChoice?.audioLanguage.map { [$0] } ?? TrackPreferences.audioLanguagesOverride
         ) {
-            TrackSelector.select(audio: audioTracks, subtitles: subtitleTracks, preferences: TrackPreferences.current)
+            TrackPreferences.current
         }
+        let pick = TrackSelector.select(audio: audioTracks, subtitles: subtitleTracks, preferences: preferences)
         let remuxOwnsInitialAudio =
             (coordinator.player as? AVPlayerEngineController)?.isRemuxMounted == true
         let automaticAudio = TrackSelector.automaticAudioSelection(
@@ -5712,10 +5729,16 @@ struct TVPlayerView: View {
                 }
             }
             // else: an explicit pick with no snapshot to restore; leave the engine's current selection.
-        } else if applyAutomaticSelections, let s = pick.subtitle {
-            coordinator.player?.setSubtitleTrack(s)   // -1 = off
+        } else if applyAutomaticSelections {
+            // Decided once, as the track list arrives and before the forward cache fills. The series memory (the
+            // viewer's last explicit On/Off for this show) wins over the global policy; libmpv holds the chosen
+            // track selected and only switches visibility, so a later On never reselects a demuxer stream.
+            let decision = subtitleLoadDecision(preferences)
+            coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)
+            let s = decision.visible ? decision.track : -1
             let lang = s < 0 ? "off" : (subtitleTracks.first { $0.id == s }.map { langName($0.lang) } ?? "\(s)")
             VXProbe.event("subs", "subs selected \(lang) (auto)")
+            DiagnosticsLog.log("subs", "load decision source=\(decision.source.rawValue) track=\(decision.track) visible=\(decision.visible) external=\(decision.external)")
         }
         contributeContainerLanguagesIfNeeded()   // pool the file's REAL track langs (provenance "container")
         refreshTracksSoon()
@@ -8868,6 +8891,7 @@ struct TVPlayerView: View {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
         suppressRapidBufferingRecovery(reason: id < 0 ? "user subtitle off" : "user embedded subtitle")
+        rememberSeriesSubtitle(off: id < 0, track: subtitleTracks.first(where: { $0.id == id }), kind: .embedded)
         optimisticSelect(type: "sub", id: id)
         coordinator.player?.setSubtitleTrack(id)
         refreshTracksSoon()
@@ -8878,7 +8902,36 @@ struct TVPlayerView: View {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
         suppressRapidBufferingRecovery(reason: "user pooled subtitle")
+        SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .community, forced: false)
         selectPooledSubtitle(sub)
+    }
+
+    /// The series key for the per-profile subtitle memory, nil once this playback no longer owns the active
+    /// profile: the store is read through the ACTIVE profile, so a player that outlived a profile or account
+    /// switch would otherwise record its pick for, or follow the choice of, another profile. Mirror of PlayerScreen.
+    private var seriesSubtitleMemoryKey: String? {
+        guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return seriesStickyKey
+    }
+
+    /// The viewer's explicit primary subtitle pick for this show, so the next episode follows it. Series only,
+    /// like the source memory; automatic selections never reach this. Mirror of PlayerScreen.
+    private func rememberSeriesSubtitle(off: Bool, track: MPVTrack?, kind: SeriesSubtitleChoice.Kind) {
+        guard let series = seriesSubtitleMemoryKey else { return }
+        if off {
+            SeriesSubtitleMemory.recordOff(seriesKey: series)
+        } else {
+            SeriesSubtitleMemory.recordOn(seriesKey: series, language: track?.lang, kind: kind,
+                                          forced: track.map { $0.forced || $0.title.lowercased().contains("forced") } ?? false)
+        }
+    }
+
+    /// Per-series subtitle memory for this show; movies keep the global policy. Mirror of PlayerScreen.
+    private func subtitleLoadDecision(_ preferences: TrackPreferences) -> SubtitleLoadDecision {
+        SeriesSubtitleContinuity.decide(
+            audio: audioTracks, subtitles: subtitleTracks, preferences: preferences,
+            memory: seriesSubtitleMemoryKey.flatMap { SeriesSubtitleMemory.choice(for: $0) },
+            preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
     }
 
     private func togglePreferredSubtitle() -> Bool {
@@ -8894,6 +8947,7 @@ struct TVPlayerView: View {
                 in: tracks, primaryID: player.supportsSecondarySubtitles ? player.primarySubtitleID : nil)
         let secondaryID = player.secondarySubtitleID
         let primaryCandidates = tracks.filter { $0.id != secondaryID }
+        let heldHiddenID = player.hiddenPrimarySubtitleID
         let availableAddon = addonSubs.filter { !addedSubURLs.contains($0.url) || isAetherEngineActive }
         let availablePooled = MoatConsent.contributeAndConsume && VortXSyncManager.shared.isSignedIn
             ? pooledSubs.filter { $0.contentKey == communityContentKey &&
@@ -8904,8 +8958,10 @@ struct TVPlayerView: View {
                 selectPrimarySubtitleTrack(-1, language: "off")
                 return true
             }
-            let loaded = TrackSelector.preferredSelectableSubtitle(
-                in: primaryCandidates, language: language, rejectTerms: preferences.rejectTerms)
+            // The held hidden track turns on with a visibility switch; any other track would write `sid`.
+            let loaded = SeriesSubtitleContinuity.toggleOnTrack(
+                primaryCandidates, language: language, rejectTerms: preferences.rejectTerms,
+                heldHiddenID: heldHiddenID)
             let addon = TrackSelector.preferredSubtitle(in: availableAddon, languages: [language], language: \.lang)
             if let addon, TrackPreferences.prefersAddonSubtitles || loaded == nil {
                 selectAddonSubtitle(addon)
@@ -8939,20 +8995,27 @@ struct TVPlayerView: View {
         // add-on fetch off, missing the exact case the feature exists for. wantsExternalSubtitle already keeps
         // a real chain match (returns false) and respects the off / forced-only policies.
         let prefs = TrackPreferences.current
-        guard TrackSelector.wantsExternalSubtitle(audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
-                                                  preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles) else {
+        // The series memory overrides the policy here too: a remembered Off never fetches, and a remembered
+        // language this file lacks is fetched in exactly that language even where the policy would veto it.
+        guard let languages = SeriesSubtitleContinuity.externalLanguages(
+            subtitleLoadDecision(prefs).external,
+            policyWants: {
+                TrackSelector.wantsExternalSubtitle(audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
+                                                    preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
+            },
+            policyLanguages: prefs.subtitleLanguages) else {
             autoAddonSubTried = true
             return
         }
         // Tier 1 - installed subtitle add-ons. Walk the preference chain in priority order (same tolerant
         // language match the embedded selector uses, so "tur"/"tr-TR" still hit a "tr" preference).
-        let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: prefs.subtitleLanguages, language: \.lang)
+        let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
         if let sub = pick {
             selectAddonSubtitle(sub, automatic: true)
             return
         }
         // Tier 2 - community-pooled subtitles, when no add-on had the chain language. Same tolerant match.
-        let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: prefs.subtitleLanguages, language: \.lang)
+        let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: languages, language: \.lang)
         if let sub = pooledPick {
             autoAddonSubTried = true
             VXProbe.event("subs", "subs selected \(langName(sub.lang)) (community auto)")
@@ -9208,7 +9271,12 @@ struct TVPlayerView: View {
             }
             return
         }
-        if automatic { autoAddonSubTried = true } else { userPickedSubtitle = true }
+        if automatic {
+            autoAddonSubTried = true
+        } else {
+            userPickedSubtitle = true
+            SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
+        }
         let video = curMeta?.videoId
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url,
             selectsRequestedFile: true)
@@ -9296,6 +9364,7 @@ struct TVPlayerView: View {
         }
         let video = curMeta?.videoId
         userPickedSubtitle = true
+        SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url)
         subtitlePresentationEpoch = presentation.id
         subtitleAlignmentPresentation = presentation
@@ -13054,7 +13123,7 @@ struct TVPlayerView: View {
     /// onAppear) does the hiding, so a remote press here is just a Date assignment, not
     /// a Task cancel-and-recreate 6-8 times a second during held-key navigation.
     private func scheduleHide() {
-        hideDeadline = Date().addingTimeInterval(8)
+        hideDeadline = Date().addingTimeInterval(Self.controlsAutoHideSeconds)
     }
 
     /// The one hide loop. Polls twice a second; hides the bar once the deadline passes

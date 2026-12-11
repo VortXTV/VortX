@@ -111,6 +111,13 @@ private enum TraktOAuthBrokerContractTests {
                 && auth.contains("/v1/oauth/trakt/refresh")
                 && auth.contains("/v1/oauth/trakt/revoke"),
               "Trakt OAuth uses only the fixed four-route VortX broker")
+        // A refused Trakt exchange used to surface only as the broker's own status (HTTP 502, or
+        // "unexpected_response" for a 200 "unavailable" envelope), hiding the Trakt status that explains it.
+        check(auth.contains("static func upstreamStatus(in data: Data) -> Int?")
+                && auth.contains("brokerFault(status: status, upstream: Self.upstreamStatus(in: data))")
+                && auth.components(separatedBy: "upstream: Self.upstreamStatus(in: data)").count == 6
+                && auth.contains("(100...599).contains(value)"),
+              "broker failures log Trakt's numeric upstream status, never a response value")
         check(!auth.contains("/oauth/device/code")
                 && !auth.contains("/oauth/device/token")
                 && !auth.contains("/oauth/token"),

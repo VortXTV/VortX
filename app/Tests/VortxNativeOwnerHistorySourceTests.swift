@@ -193,7 +193,10 @@ private final class OwnerSourceCalls: @unchecked Sendable {
             #"{"result":[],"unknown":"eyJhdXRoS2V5Ijoic2VjcmV0In0="}"#,
             #"{"result":[],"unknown":"https://user:secret@example.invalid/image"}"#,
             #"{"result":[],"unknown":"https://example.invalid/image?token=secret"}"#,
-            #"{"result":[],"unknown":"https://127.0.0.1/image"}"#,
+            #"{"result":[],"unknown":"http://example.invalid/image?api_key=secret"}"#,
+            #"{"result":[],"unknown":"stremio://user:secret@example.invalid/x"}"#,
+            #"{"result":[],"unknown":"See https://user:secret@example.invalid/x for setup"}"#,
+            #"{"result":[],"unknown":"Open https://example.invalid/x?api_key=secret now"}"#,
             #"{"result":[],"error":{"message":"remote-error"}}"#,
             #"{"result":[false]}"#
         ] {
@@ -201,6 +204,18 @@ private final class OwnerSourceCalls: @unchecked Sendable {
         }
         let safeUnknown = Data(#"{"result":[],"unknown":{"future":17,"poster":"https://example.invalid/public.jpg"}}"#.utf8)
         check(try await fetch(safeUnknown).response == safeUnknown)
+        check(try await fetch(safeUnknown).admission == .init())
+        // #304: a value with an unsupported but credential-free URL is left out, not the whole source.
+        let loopback = try await fetch(Data(#"{"result":[{"_id":"tt1","poster":"http://127.0.0.1:11470/p.jpg","name":"A","n":1e3}],"links":["stremio:///search?search=A","https://example.invalid/ok"]}"#.utf8))
+        // Rewritten objects list their members in sorted order; every retained value keeps its bytes.
+        check(loopback.response == Data(#"{"links":["https://example.invalid/ok"],"result":[{"_id":"tt1","n":1e3,"name":"A"}]}"#.utf8))
+        check(loopback.admission == .init(skippedAddons: 0, strippedValues: 2) && loopback.rowCount == 1)
+        check(try Source.decodeArchive(loopback.archive, scope: scope.account, ownerProfileID: owner, profileID: owner,
+                                       verifiedUID: uid).response == loopback.response)
+        // Prose around a URL is a display value; its words are not that URL's query or userinfo.
+        let prose = try await fetch(Data(#"{"result":[{"_id":"tt1","description":"Site https://example.invalid or mail dev@example.invalid. Need help? Paste your API key there."}]}"#.utf8))
+        check(prose.response == Data(#"{"result":[{"_id":"tt1"}]}"#.utf8))
+        check(prose.admission == .init(skippedAddons: 0, strippedValues: 1) && prose.rowCount == 1)
         let exactNumbers = Data(#"{"result":[],"unknown":{"exponent":1e3,"negativeZero":-0.0,"wide":9007199254740993}}"#.utf8)
         let exactSource = try await fetch(exactNumbers)
         check(exactSource.response == exactNumbers)

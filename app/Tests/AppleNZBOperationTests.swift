@@ -356,14 +356,185 @@ extension UsenetNodeClient {
               "with own providers a failed local play never starts a new cloud download")
         let ownExplicit = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream)
         if case .failed(let message) = ownExplicit {
-            check(message == UsenetFailureMessage.forLocalReason("http_503_resource_limit"),
-                  "explicit failure explains the provider route's actual reason")
-        } else { check(false, "explicit failure explains the provider route's actual reason") }
+            check(message == UsenetFailureMessage.forLocalReason("http_503_resource_limit")! + " "
+                    + UsenetFailureMessage.torBoxNotTried,
+                  "explicit failure explains the provider route's actual reason and that TorBox wasn't tried")
+        } else { check(false, "explicit failure explains the provider route's actual reason and that TorBox wasn't tried") }
+
+        // An explicit tap on a row TorBox already has cached plays from TorBox (a cached create starts no new
+        // download) instead of trying the own providers first.
+        let cachedNZB = "https://fixture.invalid/failure"
+        let createsBeforeCachedTap = try await creates().count
+        let cachedTap = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream,
+                                                                         torBoxCachedUsenetURLs: [cachedNZB])
+        let cachedTapAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        let createsAfterCachedTap = try await creates().count
+        if case .ready(let ref) = cachedTap {
+            check(ref.usenetRoute == .torBoxCloud && cachedTapAllowedCreate == true
+                  && createsAfterCachedTap == createsBeforeCachedTap,
+                  "an explicit tap honours TorBox's cached marker without trying own providers")
+        } else { check(false, "an explicit tap honours TorBox's cached marker without trying own providers") }
+
+        // TorBox failing a row it marked cached still leaves the viewer's own providers: one more try, local only.
+        let markedReady = [stream.usenetURLs[0]]
+        await FixtureCloudResolver.shared.setError(.providerError("fixture"))
+        let cloudBeforeMarkedFailure = await FixtureCloudResolver.shared.calls
+        let markedFailure = await ownProviders.resolveExplicitUsenetPlayback(for: stream, episode: .init(season: 0, episode: 4),
+                                                                             torBoxCachedUsenetURLs: Set(markedReady))
+        let cloudAfterMarkedFailure = await FixtureCloudResolver.shared.calls
+        await FixtureCloudResolver.shared.setError(nil)
+        if case .ready(let ref) = markedFailure {
+            check(ref.usenetRoute != .torBoxCloud && ref.nativeUsenetLease != nil
+                  && cloudAfterMarkedFailure == cloudBeforeMarkedFailure + 1,
+                  "a TorBox failure on a marked row falls back to own providers without asking TorBox again")
+            ref.nativeUsenetLease?.close()
+        } else { check(false, "a TorBox failure on a marked row falls back to own providers without asking TorBox again") }
+        // A stale marker: TorBox acknowledged a download that is still preparing. Own providers still play it.
+        await FixtureCloudResolver.shared.setExistingJob(true)
+        await FixtureCloudResolver.shared.setError(.notReady)
+        let markedPreparing = await ownProviders.resolveExplicitUsenetPlayback(for: stream, episode: .init(season: 0, episode: 4),
+                                                                               torBoxCachedUsenetURLs: Set(markedReady))
+        await FixtureCloudResolver.shared.setError(nil)
+        await FixtureCloudResolver.shared.setExistingJob(false)
+        if case .ready(let ref) = markedPreparing {
+            check(ref.usenetRoute != .torBoxCloud && ref.nativeUsenetLease != nil,
+                  "a marked row TorBox is still preparing plays from own providers")
+            ref.nativeUsenetLease?.close()
+        } else { check(false, "a marked row TorBox is still preparing plays from own providers") }
+
+        // A new attempt never shows an earlier attempt's reason: the first try records the add-on server's
+        // reason, then a cloud-only attempt (no provider left to retry) fails on its own.
+        let staleCoordinator = CoordinatorFixture()
+        _ = await staleCoordinator.resolveExplicitUsenetPlayback(for: failureStream)
+        let cloudOnlyStream = FixtureStream(usenetURLs: failureStream.usenetURLs, usenetServers: [],
+                                            fileIdx: nil, fileMustInclude: nil)
+        await FixtureCloudResolver.shared.setError(.providerError("fixture"))
+        let staleCheck = await staleCoordinator.resolveExplicitUsenetPlayback(for: cloudOnlyStream,
+                                                                              torBoxCachedUsenetURLs: [cachedNZB])
+        await FixtureCloudResolver.shared.setError(nil)
+        if case .failed(let message) = staleCheck {
+            check(message != UsenetFailureMessage.forLocalReason("http_503_resource_limit")
+                  && !message.contains(UsenetFailureMessage.forLocalReason("http_503_resource_limit")!),
+                  "a new attempt clears the previous attempt's failure reason")
+        } else { check(false, "a new attempt clears the previous attempt's failure reason") }
+
+        // Own providers failing in a way TorBox can fix lets TorBox download this NZB once per account, even
+        // after the resolver is rebuilt; later taps never start another download.
+        let timeoutStream = FixtureStream(usenetURLs: ["https://fixture.invalid/provider-timeout"],
+                                          usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let firstFallback = await ownProviders.resolveExplicitUsenetPlayback(for: timeoutStream)
+        let firstFallbackAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        if case .ready(let ref) = firstFallback {
+            check(ref.usenetRoute == .torBoxCloud && firstFallbackAllowedCreate == true,
+                  "own providers timing out let TorBox download this NZB once")
+        } else { check(false, "own providers timing out let TorBox download this NZB once") }
+        let rebuiltCoordinator = CoordinatorFixture(savedServers: ownProviders.savedServers)
+        let repeatedFallback = await rebuiltCoordinator.resolveExplicitUsenetPlayback(for: timeoutStream)
+        let repeatedAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        if case .failed(let message) = repeatedFallback {
+            check(repeatedAllowedCreate == false
+                  && message.hasPrefix(UsenetFailureMessage.forLocalReason("http_504_provider_timeout")!),
+                  "a failed local try never starts repeated TorBox downloads")
+        } else { check(false, "a failed local try never starts repeated TorBox downloads") }
+
+        // An indexer refusal never starts a TorBox download (TorBox would fetch the same refused link), and the
+        // message names the indexer, not TorBox.
+        let refusedStream = FixtureStream(usenetURLs: ["https://fixture.invalid/indexer-refused"],
+                                          usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let refused = await ownProviders.resolveExplicitUsenetPlayback(for: refusedStream)
+        let refusedAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        if case .failed(let message) = refused {
+            check(refusedAllowedCreate == false
+                  && message == UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_501"),
+                  "an indexer refusal never starts a TorBox download and says the indexer refused")
+        } else { check(false, "an indexer refusal never starts a TorBox download and says the indexer refused") }
+
+        // After an indexer refusal, that indexer's rows for the title rank below other indexers' rows for the
+        // rest of the day. Only the host is kept, never the link (it carries the API key).
+        _ = await ownProviders.resolveExplicitUsenetPlayback(for: refusedStream, titleID: "tt-fixture-refused")
+        _ = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream, titleID: "tt-fixture-resource")
+        check(UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-fixture-refused") == ["fixture.invalid"]
+              && UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-fixture-other").isEmpty
+              && UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-fixture-resource").isEmpty,
+              "an indexer refusal is remembered for that title by host, and only a refusal is")
+        let indexerGroups: [(id: String, addon: String, nzbURLs: [String])] = [
+            ("nzbindexer:geek", "NZBgeek", ["https://fixture.invalid/api?t=get&id=1&apikey=fixture-secret"]),
+            ("nzbindexer:slug", "DrunkenSlug", ["https://other.invalid/getnzb/2"]),
+            ("https://addon.invalid/manifest.json", "Usenet add-on", ["https://fixture.invalid/api?t=get&id=3"]),
+        ]
+        check(UsenetIndexerRefusals.refusedIndexerNames(in: indexerGroups, refusedHosts: ["fixture.invalid"]) == ["nzbgeek"],
+              "only the refusing indexer's own rows are demoted, never another indexer or an add-on")
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let dayStore = UsenetIndexerRefusals(calendar: utc)
+        let refusedAt = Date(timeIntervalSince1970: 1_765_350_000)
+        dayStore.noteRefusal(nzbURL: "https://fixture.invalid/api?t=get&apikey=fixture-secret", titleID: "tt1", now: refusedAt)
+        check(dayStore.refusedHosts(titleID: "tt1", now: refusedAt.addingTimeInterval(3_600)) == ["fixture.invalid"]
+              && dayStore.refusedHosts(titleID: "tt1", now: refusedAt.addingTimeInterval(129_600)).isEmpty,
+              "an indexer refusal preference lasts for the rest of the day")
+
+        // Play-begin and outcome lines name the indexer host only.
+        let diagnosticStream = FixtureStream(usenetURLs: ["https://fixture.invalid/api?t=get&id=9&apikey=fixture-secret"],
+                                             usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let beginLine = UsenetPlaybackDiagnostics.routes(diagnosticStream)
+        let outcomeLine = UsenetPlaybackDiagnostics.outcome(.failed("fixture"), stream: diagnosticStream, startedAt: 0)
+        check(beginLine.contains("indexer=fixture.invalid") && outcomeLine.contains("indexer=fixture.invalid")
+              && ![beginLine, outcomeLine].contains { $0.contains("apikey") || $0.contains("fixture-secret") || $0.contains("/api") },
+              "play-begin and outcome lines name the indexer host and nothing else of the link")
         check(UsenetFailureMessage.forLocalReason("http_504_provider_timeout")?.contains("in time") == true
               && UsenetFailureMessage.forLocalReason("selection_unmatched")?.contains("episode") == true
               && UsenetFailureMessage.forLocalReason("http_502_provider_unavailable")?.contains("couldn't fetch") == true
               && UsenetFailureMessage.forLocalReason("cancelled") == nil,
               "failure messages map only the engine's fixed reason codes")
+
+        // The engine's newer vocabulary is accepted when present; older bodies keep their meaning, and any
+        // other body text is still dropped.
+        for (scenario, expected) in [("indexer-refused", "http_502_nzb_indexer_error_code_501"),
+                                     ("indexer-refused-legacy", "http_502_nzb_indexer_error"),
+                                     ("indexer-bad-code", "http_502_nzb_indexer_error"),
+                                     ("indexer-http", "http_502_nzb_indexer_http_429"),
+                                     ("segment-gap", "http_502_nzb_segment_gap"),
+                                     ("article-missing", "http_502_article_missing"),
+                                     ("echo", "http_502")] {
+            do { _ = try await create(scenario); check(false, "engine body \(scenario) is a failure") }
+            catch {
+                check(UsenetNodeClient.failureReason(error) == expected,
+                      "engine body \(scenario) reports the fixed reason \(expected)")
+            }
+        }
+        let refusal = UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error")
+        check(refusal?.contains("indexer") == true && refusal?.contains("couldn't fetch") == false,
+              "an indexer refusal is not blamed on the usenet providers")
+        check(UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_501")?.contains("limit") == true
+              && UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_http_429")?.contains("limit") == true,
+              "an indexer download limit says so")
+        check(UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_100")?.contains("API key") == true
+              && UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_http_401")?.contains("API key") == true,
+              "an indexer key problem says so")
+        check(["http_502_nzb_indexer_error_code_300", "http_502_nzb_indexer_http_404"].allSatisfy {
+                  let message = UsenetFailureMessage.forLocalReason($0)
+                  return message?.contains("removed") == true && message?.contains("indexer") == true
+              }, "an indexer's removed release says so")
+        let incomplete = UsenetFailureMessage.forLocalReason("http_502_article_integrity_failed")
+        check(incomplete?.contains("incomplete") == true && incomplete?.contains("couldn't fetch") == false,
+              "an incomplete NZB says it is incomplete")
+        check(["http_502_nzb_segment_gap", "http_502_nzb_duplicate_segment", "http_502_nzb_claim_mismatch",
+               "http_502_yenc_crc", "http_502_archive_volume_gap", "http_502_article_missing"]
+                .allSatisfy { UsenetFailureMessage.forLocalReason($0) == incomplete },
+              "the engine's incomplete or damaged NZB sub-codes share the incomplete message")
+        let timeout = UsenetFailureMessage.forLocalReason("http_504_provider_timeout")
+        check(timeout != nil && timeout != incomplete && timeout != refusal, "a provider timeout keeps its own message")
+        check(UsenetLocalFailure.cloudCanRecover("http_504_provider_timeout")
+              && UsenetLocalFailure.cloudCanRecover("http_502_nzb_segment_gap")
+              && UsenetLocalFailure.cloudCanRecover("http_502_article_integrity_failed")
+              && UsenetLocalFailure.cloudCanRecover("unsupported_archive")
+              && !UsenetLocalFailure.cloudCanRecover("http_502_nzb_indexer_error_code_501")
+              && !UsenetLocalFailure.cloudCanRecover("http_502_nzb_indexer_http_429")
+              && !UsenetLocalFailure.cloudCanRecover("http_502_nzb_unreadable")
+              && !UsenetLocalFailure.cloudCanRecover("http_503_resource_limit")
+              && !UsenetLocalFailure.cloudCanRecover("selection_unmatched")
+              && !UsenetLocalFailure.cloudCanRecover("cancelled"),
+              "only failures TorBox can fix may start a TorBox download, never an indexer refusal")
 
         await FixtureCloudResolver.shared.setExistingJob(true)
         let localBeforeCloudRetry = try await creates().count
@@ -440,6 +611,8 @@ extension UsenetNodeClient {
         CoreBridge.shared.generation = UUID()
         await outputGate.release()
         check(await outputWait.value == nil, "actual cloud worker rejects result after original owner retires")
+        check(FixtureProbeLines.shared.snapshot.contains { $0.contains("owner check failed check=native_playback_context") },
+              "the cloud leg logs which owner check cancelled it")
 
         await FixtureCloudResolver.shared.setError(nil)
         let cloudOnlyGate = FixtureWarmGate()

@@ -47,6 +47,15 @@ internal fun interface NativePlaybackResolver {
             throw failure
         }
     }
+
+    /**
+     * [permitsUsenetFallbackCreate] is true only for a source the viewer tapped. It alone lets a usenet play
+     * start the one cloud download its account gets per NZB after the viewer's own providers failed. A
+     * resolver without such a leg ignores it.
+     */
+    suspend fun resolve(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
+        playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable =
+        resolve(source, episode, isCurrent, playbackIsCurrent)
 }
 
 internal fun nativeDirectPlayable(source: StreamSource): Playable? {
@@ -70,7 +79,10 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         resolve(source, episode, isCurrent, { true })
 
     override suspend fun resolve(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
-        playbackIsCurrent: () -> Boolean): Playable {
+        playbackIsCurrent: () -> Boolean): Playable = resolve(source, episode, isCurrent, playbackIsCurrent, false)
+
+    override suspend fun resolve(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
+        playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable {
         if (!isCurrent()) throw CancellationException("Playback owner changed")
         // Capture the user choice before debrid/network work. Never adopt a newer server after I/O.
         val selectedServer = if (source.isTorrent) StreamingServerSelectionStore.instance(context).capture() else null
@@ -83,7 +95,8 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                     coordinator.resolvePlaybackRef(DebridCoordinator.DebridCandidate(nzbUrl = target.nzbUrl,
                         nzbUrls = target.nzbUrls, usenetServers = target.servers,
                         usenetKnownHash = target.knownHash, fileMustInclude = target.fileMustInclude, fileIdx = target.fileIdx), target.episode,
-                        playbackIsCurrent = isCurrent, playbackLifetimeIsCurrent = playbackIsCurrent)
+                        playbackIsCurrent = isCurrent, playbackLifetimeIsCurrent = playbackIsCurrent,
+                        permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (error: Exception) { throw usenetPlaybackFailure(error) }
                     ?: throw usenetPlaybackFailure(DebridResolver.DebridException.NoKey)

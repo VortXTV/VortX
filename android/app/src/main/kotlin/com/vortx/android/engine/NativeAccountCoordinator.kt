@@ -3,6 +3,7 @@ package com.vortx.android.engine
 import com.vortx.android.backup.SettingsBackup
 import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.profile.UserProfile
+import com.vortx.android.sync.NativeAccountDocumentRejected
 import com.vortx.android.sync.NativeAccountGateway
 import com.vortx.android.sync.NativeAccountReadCapture
 import com.vortx.android.sync.NativeAccountExport
@@ -1518,7 +1519,9 @@ internal class NativeAccountCoordinator(
         val parsed = VortXSyncDoc.parse(document)
         val resolved = SettingsBackup.resolveRosterForPull(document.opt("settings"),
             parsed.roster.takeIf { parsed.rosterIsLossless }, parsed.rosterModifiedSeconds, parsed.rosterIsLossless)
-        val roster = checkNotNull(resolved.roster) { "Authenticated full profile roster required for native migration" }
+        // Typed so the sync notice can tell this refused document from a lost race.
+        val roster = resolved.roster
+            ?: throw NativeAccountDocumentRejected("Authenticated full profile roster required for native migration")
         val owner = roster.filter { it.isOwner }.single()
         require(roster.map { it.id }.distinct().size == roster.size)
         val namespace = "account.${UUID.fromString(account.id).toString().lowercase()}"

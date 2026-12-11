@@ -7,6 +7,8 @@ enum UsenetNodeClient {
         case selectionUnmatched, nativeRejected
         /// A native refusal whose body carried one of the engine's fixed reason codes (never free text).
         case nativeFailed(Int, String)
+        /// The indexer refused to hand over the NZB, with its Newznab error code when the engine forwarded one.
+        case indexerRefused(Int, Int?)
 
         /// No file could be chosen for the requested episode: names tagged with another episode, or names
         /// with no episode tag at all and no pattern to follow.
@@ -23,7 +25,27 @@ enum UsenetNodeClient {
         "selection_unsupported", "invalid_selector", "operation_cancelled", "operation_reused",
         // The NZB link answered with an indexer refusal (limits, key) or with something that is not an NZB.
         "nzb_indexer_error", "nzb_unreadable",
+        // An incomplete or damaged NZB (fixed sub-codes), and a missing article reached during playback.
+        "nzb_segment_gap", "nzb_duplicate_segment", "nzb_claim_mismatch", "yenc_crc", "archive_volume_gap",
+        "article_missing",
     ]
+
+    /// Whether `reason` is one of the engine's fixed codes: an exact code above, or an indexer's non-2xx
+    /// answer reported as `nzb_indexer_http_<status>` (three digits only, so nothing else can ride along).
+    static func isNativeReason(_ reason: String) -> Bool {
+        if nativeReasonCodes.contains(reason) { return true }
+        let prefix = "nzb_indexer_http_"
+        guard reason.hasPrefix(prefix) else { return false }
+        let status = reason.utf8.dropFirst(prefix.utf8.count)
+        return status.count == 3 && status.allSatisfy { (48...57).contains($0) }
+            && Int(String(decoding: status, as: UTF8.self)).map { (100...599).contains($0) } == true
+    }
+
+    /// The Newznab error code an indexer refused with, when the engine forwarded it as a plain number.
+    private static func indexerCode(_ object: [String: Any]?) -> Int? {
+        guard let code = object?["indexerCode"] as? Int, (100...999).contains(code) else { return nil }
+        return code
+    }
 
     /// Only fixed reason labels/numeric codes may reach diagnostics. Error descriptions and provider
     /// response bodies can contain an NZB URL or NNTP credentials.
@@ -40,6 +62,8 @@ enum UsenetNodeClient {
             case .selectionUnmatched: return "selection_unmatched"
             case .nativeRejected: return "native_rejected"
             case .nativeFailed(let status, let reason): return "http_\(status)_\(reason)"
+            case .indexerRefused(let status, let code):
+                return "http_\(status)_nzb_indexer_error" + (code.map { "_code_\($0)" } ?? "")
             }
         }
         if let failure = error as? URLError { return "network_\(failure.code.rawValue)" }
@@ -333,15 +357,16 @@ enum UsenetNodeClient {
             switch object?["error"] as? String {
             case "selection_unmatched": throw ClientError.selectionUnmatched
             case "unsupported_archive", "unsupported_archive_or_encoding": throw ClientError.unsupportedArchive
-            case let reason? where nativeReasonCodes.contains(reason): throw ClientError.nativeFailed(code, reason)
+            case let reason? where isNativeReason(reason): throw ClientError.nativeFailed(code, reason)
             default: throw ClientError.nativeRejected
             }
         }
         guard (200...299).contains(code) else {
             // Keep the engine's fixed reason (e.g. provider_unavailable vs provider_timeout) so a failed
             // play is diagnosable; the status alone hid whether the NZB download or the provider failed.
-            if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let reason = object["error"] as? String, nativeReasonCodes.contains(reason) {
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            if let reason = object?["error"] as? String, isNativeReason(reason) {
+                if reason == "nzb_indexer_error" { throw ClientError.indexerRefused(code, indexerCode(object)) }
                 throw ClientError.nativeFailed(code, reason)
             }
             throw ClientError.createFailed(code)
@@ -360,26 +385,105 @@ enum UsenetNodeClient {
     }
 }
 
+/// What kind of failure a local (own provider) NZB attempt ended with, read only from the fixed reason
+/// strings `UsenetNodeClient.failureReason` produces (never provider text).
+enum UsenetLocalFailure: Equatable {
+    /// The indexer would not hand over a usable NZB: a refusal (with its Newznab code when known), a non-2xx
+    /// answer (with its HTTP status), or an answer that is not an NZB.
+    case indexerRefused(code: Int?, status: Int?)
+    case providerTimeout
+    case episodeNotFound
+    case unsupportedArchive
+    /// The NZB is incomplete or damaged: missing or duplicate parts, a wrong part count, a corrupt article.
+    case incomplete
+    case providersCouldNotFetch
+    case tooLarge
+    case other
+
+    private static let incompleteCodes = ["article_integrity", "nzb_segment_gap", "nzb_duplicate_segment",
+                                          "nzb_claim_mismatch", "yenc_crc", "archive_volume_gap", "article_missing"]
+
+    init(reason: String) {
+        if let range = reason.range(of: "nzb_indexer_error") {
+            let code = reason[range.upperBound...].hasPrefix("_code_")
+                ? Int(reason[range.upperBound...].dropFirst("_code_".count)) : nil
+            self = .indexerRefused(code: code, status: nil)
+        } else if let range = reason.range(of: "nzb_indexer_http_") {
+            self = .indexerRefused(code: nil, status: Int(reason[range.upperBound...]))
+        } else if reason.contains("nzb_unreadable") {
+            self = .indexerRefused(code: nil, status: nil)
+        } else if reason.contains("provider_timeout") || reason.hasPrefix("http_504") || reason == "network_-1001" {
+            self = .providerTimeout
+        } else if reason.contains("selection_") {
+            self = .episodeNotFound
+        } else if reason.contains("unsupported_archive") {
+            self = .unsupportedArchive
+        } else if Self.incompleteCodes.contains(where: { reason.contains($0) }) {
+            self = .incomplete
+        } else if reason.contains("provider_unavailable") || reason.hasPrefix("http_502") {
+            self = .providersCouldNotFetch
+        } else if reason.contains("resource_limit") || reason.hasPrefix("http_503") {
+            self = .tooLarge
+        } else {
+            self = .other
+        }
+    }
+
+    static func isIndexerRefusal(_ reason: String) -> Bool {
+        if case .indexerRefused = UsenetLocalFailure(reason: reason) { return true }
+        return false
+    }
+
+    /// Failures TorBox can get past (its own providers, repair, archive handling). An indexer refusal is never
+    /// one: TorBox would fetch the same refused link.
+    static func cloudCanRecover(_ reason: String) -> Bool {
+        switch UsenetLocalFailure(reason: reason) {
+        case .providerTimeout, .incomplete, .unsupportedArchive: return true
+        default: return false
+        }
+    }
+}
+
 /// What to tell the user when an NZB could not be played through their own providers, chosen only from
 /// the engine's fixed reason codes (never provider text). nil keeps the generic message.
 enum UsenetFailureMessage {
+    /// Appended when TorBox is configured but was not asked to download the release.
+    static let torBoxNotTried = "TorBox wasn't tried because you use your own usenet providers."
+
     static func forLocalReason(_ reason: String) -> String? {
-        if reason.contains("provider_timeout") || reason.hasPrefix("http_504") || reason == "network_-1001" {
+        switch UsenetLocalFailure(reason: reason) {
+        case .indexerRefused(let code, let status):
+            return indexerRefusal(code: code, status: status)
+        case .providerTimeout:
             return "Your usenet providers didn't finish opening this release in time. Try again, or pick a release split into fewer parts."
-        }
-        if reason.contains("selection_") {
+        case .episodeNotFound:
             return "This NZB doesn't contain this episode in a way VortX can identify. Try a single-episode release."
-        }
-        if reason.contains("unsupported_archive") {
+        case .unsupportedArchive:
             return "This release is packed in a way on-device playback can't read (compressed or encrypted). Try another release."
-        }
-        if reason.contains("provider_unavailable") || reason.contains("article_integrity") || reason.hasPrefix("http_502") {
+        case .incomplete:
+            return "This NZB is incomplete or damaged, so it can't be played from your usenet providers. Try another release."
+        case .providersCouldNotFetch:
             return "Your usenet providers couldn't fetch this release. It may have been removed or be incomplete. Try another release."
-        }
-        if reason.contains("resource_limit") || reason.hasPrefix("http_503") {
+        case .tooLarge:
             return "This release is too large to open on this device right now. Try another release."
+        case .other:
+            return nil
         }
-        return nil
+    }
+
+    /// Newznab codes: 100-102 and 910 are key or account problems, 300 is a removed item, 500 and 501 are
+    /// request and download limits.
+    private static func indexerRefusal(code: Int?, status: Int?) -> String {
+        if [500, 501].contains(code) || status == 429 {
+            return "Your indexer refused this download because its download limit has been reached. Try a release from another indexer, or try again later."
+        }
+        if [100, 101, 102, 910].contains(code) || [401, 403].contains(status) {
+            return "Your indexer refused this download because of an API key or account problem. Check the indexer in Settings, or try a release from another indexer."
+        }
+        if code == 300 || [404, 410].contains(status) {
+            return "Your indexer no longer has this release (it was removed). Try a release from another indexer."
+        }
+        return "Your indexer refused to hand over this NZB (a download limit, an API key problem, or a removed release). Try a release from another indexer."
     }
 }
 

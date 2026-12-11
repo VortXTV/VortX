@@ -757,7 +757,9 @@ enum SourceIndexClient {
                         try await runtime.transport(req)
                         try Task.checkCancellation()
                         diag(.contributePostResult, counts: [(.batch, i + 1), (.batches, batches.count),
-                                                             (.succeeded, 1)])
+                                                             (.succeeded, 1),
+                                                             (.accepted, SourceIndexContract.contributedSourceCount(in: data) ?? 0),
+                                                             (.rejected, 0)])
                         let finish = await runtime.coordinator.finishAttempt(
                             reservation,
                             result: .succeeded,
@@ -769,7 +771,7 @@ enum SourceIndexClient {
                         break retryLoop
                     } catch {
                         diag(.contributePostResult, counts: [(.batch, i + 1), (.batches, batches.count),
-                                                             (.succeeded, 0)])
+                                                             (.succeeded, 0)] + contributionResultCounts(for: error))
                         let kind = contributionFailureKind(for: error)
                         let result: SourceUploadCoordinator.AttemptResult
                         switch kind {
@@ -1458,6 +1460,19 @@ enum SourceIndexClient {
         return components.url
     }
 
+    /// The HTTP status and worker counts a failed POST can state, for the POST RESULT line: a refused 2xx reads
+    /// differently from a 5xx or a transport failure. Counts only; never a body, URL or identifier.
+    static func contributionResultCounts(for error: Error) -> [(SourceIndexDiag.Count, Int)] {
+        switch error as? SourceIndexTransportError {
+        case let .badStatus(status)?:
+            return [(.status, status)]
+        case let .refusedAcknowledgement(status, accepted, rejected)?:
+            return [(.status, status), (.accepted, accepted), (.rejected, rejected)]
+        default:
+            return []
+        }
+    }
+
     static func contributionFailureKind(for error: Error) -> SourceContributionFailureKind {
         if Task.isCancelled || error is CancellationError { return .cancelled }
         if let transport = error as? SourceIndexTransportError {
@@ -1473,6 +1488,10 @@ enum SourceIndexClient {
                 return .permanent
             case .invalidAcknowledgement:
                 return .transient
+            case .refusedAcknowledgement:
+                // The worker answered and refused: re-posting the identical batch in this lifecycle can only be
+                // refused again. Non-transient, so the coordinator backs off further posts for the lifecycle.
+                return .permanent
             }
         }
         if let urlError = error as? URLError {
@@ -1523,6 +1542,8 @@ enum SourceIndexTransportError: Error, Equatable, Sendable {
     case tooLarge
     case badStatus(Int)
     case invalidAcknowledgement
+    /// A parsed 2xx answer that refused the batch (ok:false or rejected rows), with its counts.
+    case refusedAcknowledgement(status: Int, accepted: Int, rejected: Int)
 }
 
 /// Redirects are never followed, including same-origin redirects. Signed Source Index requests are valid only
@@ -1630,9 +1651,15 @@ final class SourceIndexHTTPTransport: @unchecked Sendable {
                 guard acknowledgement.append(byte) else { throw SourceIndexTransportError.invalidAcknowledgement }
             }
             try Task.checkCancellation()
-            guard SourceIndexContract.acknowledgesContribution(
-                acknowledgement.data, expectedSourceCount: expected
-            ) else { throw SourceIndexTransportError.invalidAcknowledgement }
+            switch SourceIndexContract.contributionReceipt(acknowledgement.data, expectedSourceCount: expected) {
+            case .accepted:
+                break
+            case let .refused(accepted, rejected):
+                throw SourceIndexTransportError.refusedAcknowledgement(
+                    status: http.statusCode, accepted: accepted, rejected: rejected)
+            case .unrecognized:
+                throw SourceIndexTransportError.invalidAcknowledgement
+            }
         } onCancel: {
             bytes.task.cancel()
         }
@@ -2332,7 +2359,10 @@ final class SourceIndexServeSource: ObservableObject, SourceIndexLifecyclePartic
         guard let contentID,
               SourceIndexContract.canonicalContentID(contentID) == contentID,
               serveGate(), accountGate() else { return .inactive }
-        guard settlementContentID == contentID else { return .pending }
+        // Cleared (or never started): no request is in flight, so nothing can arrive to justify holding the
+        // source list open until its deadline.
+        guard let settled = settlementContentID else { return .inactive }
+        guard settled == contentID else { return .pending }
         return settlementTerminal ? .terminal : .pending
     }
 

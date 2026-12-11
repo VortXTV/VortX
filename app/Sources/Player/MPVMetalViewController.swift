@@ -607,6 +607,7 @@ private final class MPVNativeState: Sendable {
         var probeChannel: StaticString = "player"
         var playURLHost: String?
         var decoderFailureReceipts = Set<String>()
+        var audioOutputReceipts = Set<String>()
         var lastTimePosEmit: TimeInterval = 0
         var lastCacheTimeEmit: TimeInterval = 0
         var userSeekedSinceRampSample = false
@@ -947,6 +948,8 @@ final class MPVMetalViewController: PlatformViewController {
     }
     var playHeaders: [String: String]?
     var playUrlLive = false
+    /// Opt-in launch origin for `playUrl` (see `configureLoadStartOrigin`). Nil opens at zero as before.
+    var playStartOrigin: Double?
     var startPaused = false
     /// yt-direct adaptive pair: an EXTERNAL AUDIO stream mounted alongside `playUrl` at load (mpv
     /// `--audio-files`). Set BEFORE viewDidLoad by MPVMetalPlayerView when a trailer resolved to a
@@ -996,6 +999,19 @@ final class MPVMetalViewController: PlatformViewController {
         get { native.read { $0.decoderFailureReceipts } }
         set { native.update { $0.decoderFailureReceipts = newValue } }
     }
+    /// Event-queue owned, bounded for the controller lifetime: distinct audio-output error receipts.
+    private nonisolated var audioOutputReceipts: Set<String> {
+        get { native.read { $0.audioOutputReceipts } }
+        set { native.update { $0.audioOutputReceipts = newValue } }
+    }
+    /// The upscaling preset, scaler options and custom option keys setupMpv installed. macOS diffs
+    /// against these when a new source size arrives, so only a real change becomes a property write.
+    private var appliedVideoUpscaling = VideoUpscaling.standard
+    private var appliedVideoScalingOptions: [(key: String, value: String)] = []
+    private var appliedCustomOptionKeys: [String] = []
+    /// The value of a power-user `ao` option mpv accepted at setup, which replaces the app's audio
+    /// output list. The fallback receipt needs it to tell a deliberate choice from a CoreAudio failure.
+    private var appliedCustomAudioOutput: String?
     private var configuredLiveMode = false
     /// The forward-cache cap (`demuxer-max-bytes`, option-string form) loadFile applied for the CURRENT
     /// file, so the paused-cache clamp can restore it on resume. nil until the first load.
@@ -1217,6 +1233,7 @@ final class MPVMetalViewController: PlatformViewController {
         #endif
 
         if let url = playUrl {
+            if let playStartOrigin { configureLoadStartOrigin(seconds: playStartOrigin) }
             loadFile(url, headers: playHeaders, live: playUrlLive, audioSidecar: playAudioSidecarURL)
         }
     }
@@ -1577,9 +1594,11 @@ final class MPVMetalViewController: PlatformViewController {
 #else
         // FFmpeg's AV_LOG_VERBOSE maps to mpv DEBUG, not "v". Subscribe only to decoder categories when
         // probing: global verbose logs include HTTP traffic and can flood the playback event queue.
+        // macOS also admits audio-output errors, so a CoreAudio init failure (and the fallback it
+        // causes) reaches the always-on log; see MPVOutputPolicy.releaseMessageLevel.
         checkError(mpv_set_option_string(mpv, "terminal", "no"))
         checkError(mpv_set_option_string(mpv, "msg-level",
-            VXProbe.enabled ? "all=no,vd=debug,ffmpeg/video=debug" : "all=no"))
+            MPVOutputPolicy.releaseMessageLevel(platform: .current, decoderProbe: VXProbe.enabled)))
         checkError(mpv_request_log_messages(mpv, "terminal-default"))
 #endif
 #if os(macOS)
@@ -1829,18 +1848,37 @@ final class MPVMetalViewController: PlatformViewController {
         if AudioOutputMode.current == .stereo {
             checkError(mpv_set_option_string(mpv, "audio-channels", "stereo"))
         }
+        // CoreAudio first with AVFoundation as the only, explicit fallback (no autoprobe tail). Same
+        // order as mpv's autoprobe, so this does not change which output opens; it keeps the fallback
+        // from being silent. A CoreAudio failure is logged by the ao=error log admission and the
+        // negotiated-audio poll names the fallback in use. Upstream's AVFoundation feed spin (a field
+        // CPU report: 96% over 93 s) is fixed in libmpv by scripts/mpv-avfoundation-feed-backoff.patch.
+        // A power-user `ao` custom option applied below still wins.
+        if let drivers = MPVOutputPolicy.audioOutputDrivers(platform: .macOS) {
+            checkError(mpv_set_option_string(mpv, "ao", drivers))
+        }
         #endif
 
         // Video upscaling / quality preset (Performance / Standard / High Quality / Anime4K). Applied as a
         // baseline BEFORE the power-user customMpvOptions below, so a custom snippet still wins. Standard is
         // a no-op (keeps libplacebo's sharp defaults). Takes effect on the next played file, like customMpvOptions.
+        // The source size is unknown here (0x0), so this is the preset table itself; macOS High Quality
+        // re-evaluates it per decoded size in updateVideoScalingForCurrentSource.
         let upscaling = PlaybackSettings.videoUpscaling
-        for (key, value) in upscaling.mpvOptions {
+        let customOptionKeys = PlaybackSettings.parsedCustomMpvOptions.map { $0.key }
+        let scalingBaseline = MPVOutputPolicy.videoScalingOptions(
+            preset: upscaling, platform: .current, videoWidth: 0, videoHeight: 0,
+            customOptionKeys: customOptionKeys
+        )
+        for (key, value) in scalingBaseline {
             let err = mpv_set_option_string(mpv, key, value)
             if err < 0 {
                 mpvLog.error("upscaling option rejected: \(key, privacy: .public)=\(value, privacy: .public) (\(String(cString: mpv_error_string(err)), privacy: .public))")
             }
         }
+        appliedVideoUpscaling = upscaling
+        appliedVideoScalingOptions = scalingBaseline
+        appliedCustomOptionKeys = customOptionKeys
         // Anime4K preset: the scaler prerequisites above came from mpvOptions; the glsl-shaders chain
         // itself is a list of bundle paths only knowable at runtime, so set it here. Resolved + joined
         // by anime4kShaderPaths; an empty result (preset not anime4k, or a missing/incomplete bundle)
@@ -1858,6 +1896,7 @@ final class MPVMetalViewController: PlatformViewController {
         // Power-user rendering/audio options retain their existing precedence. Trust/config/script
         // channels are app-owned: do not let a custom option load a later policy or a custom CA.
         // Malformed or reserved options are skipped; the mandatory policy below still must succeed.
+        appliedCustomAudioOutput = nil
         for (key, value) in PlaybackSettings.parsedCustomMpvOptions {
             guard MPVTLSOptions.allowsCustomOption(key, value: value) else {
                 mpvLog.error("custom mpv option reserved by TLS policy: \(key, privacy: .public)")
@@ -1868,6 +1907,7 @@ final class MPVMetalViewController: PlatformViewController {
                 mpvLog.error("custom mpv option rejected: \(key, privacy: .public)=\(value, privacy: .public) (\(String(cString: mpv_error_string(err)), privacy: .public))")
             } else {
                 mpvLog.log("custom mpv option applied: \(key, privacy: .public)=\(value, privacy: .public)")
+                if key == "ao" { appliedCustomAudioOutput = value }
             }
         }
 
@@ -2231,6 +2271,24 @@ final class MPVMetalViewController: PlatformViewController {
         requestedFreshOriginGeneration &+= 1
     }
 
+    /// One-shot request for the next load attempt: open AT this source-time origin through mpv's own per-file
+    /// `start` option instead of opening at zero and seeking once the first frame rendered (a second cold
+    /// seek measured at ~4 s on a resumed 4K start). Opt-in: only the iOS/macOS player's launch surface sets
+    /// it, so every other load (tvOS, previews, trailers, in-place switches) keeps its existing origin path.
+    private var requestedLoadStartOrigin: Double?
+    /// The accepted load that consumed a start origin, so `ownsLoadResumeOrigin` answers for exactly it.
+    private var loadStartOrigin: (owner: PlayerLoadToken, seconds: Double)?
+
+    func configureLoadStartOrigin(seconds: Double) {
+        requestedLoadStartOrigin = seconds.isFinite && seconds > 0 ? seconds : nil
+    }
+
+    func ownsLoadResumeOrigin(seconds: Double) -> Bool {
+        guard let loadStartOrigin, seconds.isFinite,
+              loadStartOrigin.owner == activeLoadToken else { return false }
+        return abs(loadStartOrigin.seconds - seconds) < 0.001
+    }
+
     @discardableResult
     func loadFile(
         _ url: URL,
@@ -2299,6 +2357,10 @@ final class MPVMetalViewController: PlatformViewController {
         let requestedOrigin = requestedFreshOrigin
         let requestedOriginGeneration = requestedFreshOriginGeneration
         loadTokenLock.unlock()
+        // Strictly one-shot: whether or not this attempt is accepted, a stale origin can never reach a later,
+        // unrelated load. Recovery reloads and trailers never open at a start origin.
+        let loadStart = live || preservingSeekEOFRecovery || preparedTrailer != nil ? nil : requestedLoadStartOrigin
+        requestedLoadStartOrigin = nil
         // Keep the prior request's provenance until `loadfile replace` succeeds. The synchronous command can
         // reject before changing mpv's playlist; eagerly invalidating here would erase the still-playing
         // request and make a caller-restored pending episode impossible to commit. START_FILE is blocked by
@@ -2383,6 +2445,11 @@ final class MPVMetalViewController: PlatformViewController {
         // subtitle back to none. Mirror that here so an in-place episode / source switch doesn't leave the
         // dual-subtitle picker showing a stale second-language checkmark from the previous file.
         secondarySubtitleID = -1
+        // `sub-visibility` is deliberately NOT written here. Off keeps the track selected and hides it, and mpv keeps
+        // `sid` across `loadfile` while the track layout is unchanged, exactly as an Off `sid=no` used to survive.
+        // Same-source reloads (stall recovery, retry, a foreground re-mount, the seek-EOF reopen) do not re-run the
+        // subtitle decision, so a reset here would draw the hidden track. Every new-source path writes visibility
+        // itself: the load decision, a restored pick, and an external `sub-add select`.
         // The URL / audio sidecar mpv actually opens. `url` and `audioSidecar` are `let` params; a googlevideo
         // trailer swaps these to their local VXTrailerProxy (127.0.0.1) equivalents below, BEFORE they are handed
         // to mpv via `args` and the `audio-files` append. Everything downstream (args, isLocalStream, the audio
@@ -2392,6 +2459,11 @@ final class MPVMetalViewController: PlatformViewController {
         var args = [playURL.absoluteString]
 
         args.append("replace")
+        if let loadStart {
+            // mpv 0.38+ takes an insertion index before the per-file options; -1 is the documented value when
+            // the action is not insert-at. Per-file options revert when this file ends.
+            args.append(contentsOf: ["-1", String(format: "start=%.3f", loadStart)])
+        }
 
         // yt-direct googlevideo streams no longer play when handed to mpv directly: googlevideo now 403s every
         // Range shape FFmpeg can send (open-ended `bytes=0-` and no-Range alike), so libmpv reports
@@ -2576,7 +2648,7 @@ final class MPVMetalViewController: PlatformViewController {
         // Log only scheme://host/path: debrid and direct-CDN URLs carry API tokens / signed queries in the
         // userinfo and query string, which must not land in the device's persistent unified log.
         let redactedURL = "\(playURL.scheme ?? "?")://\(playURL.host ?? "?")\(playURL.path)"
-        mpvLog.log("loadFile → \(redactedURL, privacy: .public)\(sidecar != nil ? " (+audio sidecar)" : "", privacy: .public)")
+        mpvLog.log("loadFile → \(redactedURL, privacy: .public)\(sidecar != nil ? " (+audio sidecar)" : "", privacy: .public)\(loadStart.map { String(format: " start=%.1fs", $0) } ?? "", privacy: .public)")
         // Apply before load admission so the first frame cannot outrun the NNTP cushion. A rejected
         // replacement restores the prior profile, including an outstanding manual-seek hold.
         let nextCachePauseWait = LocalNNTPBufferPolicy.waitSeconds(url: playURL, live: live, preview: startMuted)
@@ -2608,6 +2680,7 @@ final class MPVMetalViewController: PlatformViewController {
             native.publishContributionLoad(for: issuedToken)
         }
         if commandResult >= 0 {
+            loadStartOrigin = loadStart.map { (owner: issuedToken, seconds: $0) }
             seekSettlement.reset(owner: issuedToken)
             nativeSeekDiagnostics.reset(owner: issuedToken)
             previewSeekStorm.reset(owner: issuedToken)
@@ -3396,6 +3469,51 @@ final class MPVMetalViewController: PlatformViewController {
         capturePipelineDevice = deviceID
     }
 
+    #if os(macOS)
+    /// Re-evaluates the live scaler options from the decoded source size. Runs on every video
+    /// reconfiguration, and is the only path for a file whose container reported no size.
+    private func updateVideoScalingForCurrentSource() {
+        applyVideoScaling(width: getInt("video-params/w"), height: getInt("video-params/h"), containerHint: false)
+    }
+
+    /// Moves the live scaler options to what MPVOutputPolicy picks for a source size: High Quality on
+    /// a UHD source gets the cheaper chroma scaler and one deband pass, and the next smaller file (an
+    /// in-place episode load) gets the preset values back. The size is the container's hint when the
+    /// file loads, so the relief is in place before the first frame, and the decoded size on every
+    /// video reconfiguration after it. A settled state issues no writes, so the second call costs
+    /// nothing when the hint was right. A rejected write keeps its old record.
+    private func applyVideoScaling(width: Int, height: Int, containerHint: Bool) {
+        guard let handle = mpv else { return }
+        let target = MPVOutputPolicy.videoScalingOptions(
+            preset: appliedVideoUpscaling, platform: .macOS, videoWidth: width, videoHeight: height,
+            customOptionKeys: appliedCustomOptionKeys
+        )
+        let changes = MPVOutputPolicy.scalingOptionChanges(applied: appliedVideoScalingOptions, target: target)
+        guard !changes.isEmpty else { return }
+        var applied = appliedVideoScalingOptions
+        var written: [String] = []
+        for change in changes {
+            let status = mpv_set_property_string(handle, change.key, change.value)
+            guard status >= 0 else {
+                mpvLog.error("video scaling option rejected: \(change.key, privacy: .public)=\(change.value, privacy: .public) (\(String(cString: mpv_error_string(status)), privacy: .public))")
+                continue
+            }
+            if let index = applied.firstIndex(where: { $0.key == change.key }) {
+                applied[index] = change
+            } else {
+                applied.append(change)
+            }
+            written.append("\(change.key)=\(change.value)")
+        }
+        appliedVideoScalingOptions = applied
+        guard !written.isEmpty else { return }
+        DiagnosticsLog.log(
+            "perf",
+            "video scaling preset=\(appliedVideoUpscaling.rawValue) source=\(width)x\(height)\(containerHint ? " container-hint" : "") set \(written.joined(separator: " "))"
+        )
+    }
+    #endif
+
     #if os(tvOS)
     /// A successful replacement owns a fresh diagnostics generation. The old cscale is
     /// restored before any new file can become eligible, including in-place episode loads.
@@ -3695,7 +3813,7 @@ final class MPVMetalViewController: PlatformViewController {
     private func selectedSubtitleFramePresentationInfo()
         -> (codec: String?, source: String) {
         let selectedID = getInt(MPVProperty.sid)
-        guard selectedID > 0 else { return (nil, "off") }
+        guard selectedID > 0, diagnosticFlag(MPVProperty.subVisibility) != false else { return (nil, "off") }
         let count = getInt("track-list/count")
         guard count > 0 else { return (nil, "unknown") }
         for index in 0..<count {
@@ -4482,14 +4600,22 @@ final class MPVMetalViewController: PlatformViewController {
 
     /// Read the current audio/subtitle/video tracks from mpv's `track-list`.
     func tracks(ofType type: String) -> [MPVTrack] {
-        readTracks(matching: { $0 == type })
+        presentingPrimarySubtitleVisibility(readTracks(matching: { $0 == type }))
     }
 
     /// One fresh inventory read for both control lists, without caching between refreshes.
     /// Unexpected native node shapes retain the existing scalar-read fallback.
     func audioAndSubtitleTracks() -> (audio: [MPVTrack], subtitles: [MPVTrack]) {
-        let tracks = readTracks(matching: { $0 == "audio" || $0 == "sub" })
+        let tracks = presentingPrimarySubtitleVisibility(readTracks(matching: { $0 == "audio" || $0 == "sub" }))
         return (tracks.filter { $0.type == "audio" }, tracks.filter { $0.type == "sub" })
+    }
+
+    /// A hidden primary subtitle stays selected in mpv (see `setSubtitleTrack(_:visible:)`); the chrome reads it
+    /// as Off. Only a confirmed `sub-visibility=no` hides it, so an unsupported read keeps historic behavior.
+    private func presentingPrimarySubtitleVisibility(_ tracks: [MPVTrack]) -> [MPVTrack] {
+        guard tracks.contains(where: { $0.type == "sub" && $0.selected }),
+              diagnosticFlag(MPVProperty.subVisibility) == false else { return tracks }
+        return MPVTrack.presentingPrimarySubtitle(tracks, primaryID: getInt(MPVProperty.sid), visible: false)
     }
 
     /// Fetch one fresh native value per refresh. No inventory survives a call, so live topology,
@@ -4599,13 +4725,25 @@ final class MPVMetalViewController: PlatformViewController {
         #endif
         setString(MPVProperty.aid, id < 0 ? "no" : String(id))
     }
+    /// Viewer picks: a negative id is Off, any other id is shown.
     func setSubtitleTrack(_ id: Int) {
+        setSubtitleTrack(id, visible: id >= 0)
+    }
+
+    /// Select the primary subtitle and whether it is drawn. Writing `sid` mid-play makes mpv run a demuxer
+    /// refresh-seek that throws away and re-reads the forward cache: turning an embedded subtitle on wiped the
+    /// preloaded range and stalled playback for seconds. So Off and turning the held track back on flip only
+    /// `sub-visibility`; `sid` is written only when a DIFFERENT track is chosen. A negative id keeps the current
+    /// selection and hides it. With `visible: false` a load-time decision holds the track ready but hidden.
+    func setSubtitleTrack(_ id: Int, visible: Bool) {
         retireSubtitleAlignment()
         // Off or an embedded pick supersedes an older external download for this load.
         // Its final sub-add guard shares this transaction, so a late result cannot undo the choice.
         native.update { $0.externalSubtitleRequestGeneration &+= 1 }
         #if os(tvOS)
-        armSeekCacheHold()   // a sid change triggers the same demuxer refresh-seek as an audio switch
+        if id >= 0, id != getInt(MPVProperty.sid) {
+            armSeekCacheHold()   // a sid change triggers the same demuxer refresh-seek as an audio switch
+        }
         #endif
         // mpv refuses to render one track as BOTH the primary and the secondary subtitle. If the new
         // primary is the track currently pinned as the secondary, drop the secondary first so the primary
@@ -4613,7 +4751,7 @@ final class MPVMetalViewController: PlatformViewController {
         if id >= 0, id == secondarySubtitleID {
             setSecondarySubtitleTrack(-1)
         }
-        enqueueManualSubtitleProperty(MPVProperty.sid, id < 0 ? "no" : String(id))
+        enqueueManualPrimarySubtitle(id, visible: visible && id >= 0)
     }
 
     /// The current SECONDARY subtitle id (mpv `secondary-sid`), -1 = none. libmpv can render two subtitle
@@ -4627,7 +4765,16 @@ final class MPVMetalViewController: PlatformViewController {
     /// distinguish the primary track from the secondary one when building the dual-subtitle pickers. mpv
     /// subtitle track ids are 1-based, so a 0/absent read means "off".
     var primarySubtitleID: Int {
-        guard mpv != nil else { return -1 }
+        // A hidden primary is held selected for a free On, but it is Off to the chrome.
+        guard mpv != nil, diagnosticFlag(MPVProperty.subVisibility) != false else { return -1 }
+        let v = getInt(MPVProperty.sid)
+        return v > 0 ? v : -1
+    }
+
+    /// The primary held selected but hidden (an Off, or the load decision's ready track), or -1. Turning this one
+    /// on is a visibility switch; any other track reselects a demuxer stream.
+    var hiddenPrimarySubtitleID: Int {
+        guard mpv != nil, diagnosticFlag(MPVProperty.subVisibility) == false else { return -1 }
         let v = getInt(MPVProperty.sid)
         return v > 0 ? v : -1
     }
@@ -4646,6 +4793,10 @@ final class MPVMetalViewController: PlatformViewController {
         guard id >= 0 else {
             enqueueManualSubtitleProperty(MPVProperty.secondarySid, "no")
             return
+        }
+        // A hidden primary still holds its track, and mpv refuses one track in both slots: release it first.
+        if diagnosticFlag(MPVProperty.subVisibility) == false, getInt(MPVProperty.sid) == id {
+            enqueueManualSubtitleProperty(MPVProperty.sid, "no")
         }
         enqueueManualSubtitleProperty(MPVProperty.secondarySid, String(id))
         enqueueManualSubtitleProperty(MPVProperty.secondarySubPos, "0")   // top of frame, clear of the primary line at the bottom
@@ -5175,6 +5326,25 @@ final class MPVMetalViewController: PlatformViewController {
         }
     }
 
+    /// The primary selection shares the manual-property queue and its load/context guard. The `sid` comparison
+    /// runs there, after every earlier queued write, so it compares against the track mpv will actually hold.
+    private func enqueueManualPrimarySubtitle(_ id: Int, visible: Bool) {
+        guard let context = nativeContext else { return }
+        let load = callbackLoadToken(requiresLoadedFile: false)
+        queue.async { [weak self, context] in
+            guard let self else { return }
+            context.withBorrow { handle in
+                self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
+                guard self.nativeContext === context,
+                      self.callbackLoadToken(requiresLoadedFile: false) == load else { return }
+                if id >= 0, self.getInt(MPVProperty.sid, handle: handle) != id {
+                    self.setString(MPVProperty.sid, String(id), handle: handle)
+                }
+                self.setString(MPVProperty.subVisibility, visible ? "yes" : "no", handle: handle)
+            }
+        }
+    }
+
     /// Explicit alignment keeps the previous selected subtitle when no reliable match is available.
     func alignExternalSubtitle(url: String, title: String, lang: String,
                                owner: PlayerSubtitleAlignmentOwner,
@@ -5603,6 +5773,8 @@ final class MPVMetalViewController: PlatformViewController {
         }
         let status = mpv_command(handle, &arguments)
         checkError(status)
+        // `select` makes the added file the primary; draw it even if subtitles were hidden by an earlier Off.
+        if status >= 0 { setString(MPVProperty.subVisibility, "yes", handle: handle) }
         return status >= 0
     }
 
@@ -6951,6 +7123,24 @@ final class MPVMetalViewController: PlatformViewController {
                     DispatchQueue.main.async { [weak self] in
                         self?.beginSeekEOFRecoveryReloadSeek(loadToken: loadedToken)
                     }
+                    #if os(macOS)
+                    // The container already names the selected video track's size here, ahead of the
+                    // first decoded frame, so High Quality's UHD relief is in place before a frame is
+                    // rendered with the full preset. A container without a size leaves it to
+                    // VIDEO_RECONFIG, which re-evaluates from the decoded size either way.
+                    if let hint = MPVOutputPolicy.earlySourceSize(
+                        demuxWidth: self.getInt("current-tracks/video/demux-w", handle: handle),
+                        demuxHeight: self.getInt("current-tracks/video/demux-h", handle: handle)
+                    ) {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.mpv != nil,
+                                  PlayerLoadProvenanceState.accepts(
+                                    callbackToken: loadedToken, activeToken: self.activeLoadToken
+                                  ) else { return }
+                            self.applyVideoScaling(width: hint.width, height: hint.height, containerHint: true)
+                        }
+                    }
+                    #endif
                     // One-shot audio-negotiation diagnostic: what mpv DECODED vs what the AO actually OPENED
                     // (the negotiated output layout, e.g. 5.1 vs a silent stereo downmix). A6: skip it for a
                     // muted decorative clip or a trailer probe (neither opens a real AO, so it only sampled the
@@ -6972,6 +7162,9 @@ final class MPVMetalViewController: PlatformViewController {
                                 callbackToken: loadToken, activeToken: self.activeLoadToken
                               ) else { return }
                         self.reapplyDynamicRange()
+                        #if os(macOS)
+                        self.updateVideoScalingForCurrentSource()
+                        #endif
                         self.updateCapturePipeline()
                         self.recordHardwareDecoderNegotiation()
                     }
@@ -7044,6 +7237,15 @@ final class MPVMetalViewController: PlatformViewController {
                            self.decoderFailureReceipts.insert(receipt).inserted {
                             DiagnosticsLog.log("decoder", receipt)
                         }
+                        // Audio-output errors (admitted on macOS by the msg-level policy): why CoreAudio
+                        // did not open, so the fallback line from pollNegotiatedAudio has a cause.
+                        if self.audioOutputReceipts.count < 8,
+                           let receipt = MPVOutputPolicy.audioOutputErrorReceipt(
+                               prefix: prefix, level: String(cString: msg.pointee.level), message: text
+                           ),
+                           self.audioOutputReceipts.insert(receipt).inserted {
+                            DiagnosticsLog.log("player", receipt)
+                        }
                         // mpv's verbose log echoes resolved URLs and request headers (Authorization / Cookie),
                         // so keep the message body private; prefix + level stay public for log filtering.
                         #if DEBUG
@@ -7092,6 +7294,12 @@ final class MPVMetalViewController: PlatformViewController {
             let aoName = ao ?? "?"
             NSLog("%@", "[#78 audio] negotiated decode=\(dec) out=\(out) ao=\(aoName)")
             VXProbe.log(self.probeChannel, "audio negotiated decode=\(dec) out=\(out) ao=\(aoName)")
+            // Always-on (not probe-gated): a macOS session that did not get CoreAudio says so.
+            if let fallback = MPVOutputPolicy.audioOutputFallbackReceipt(
+                platform: .current, currentAO: ao, customAO: self.appliedCustomAudioOutput
+            ) {
+                DiagnosticsLog.log("player", fallback)
+            }
         }
     }
 

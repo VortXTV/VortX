@@ -67,8 +67,10 @@ void VortXRemuxInputProbeSnapshotRead(const VortXRemuxInputProbe *probe,
         *snapshot = (VortXRemuxInputProbeSnapshot){0};
         return;
     }
-    snapshot->input_bytes_read = atomic_load_explicit(&probe->input_bytes_read, memory_order_acquire);
+    /* The latch first: a producer stores its receipts before it drops the latch, so a reader that observes the
+     * drop also observes the bytes that ended the wait and never reads it as a stall with nothing in flight. */
     snapshot->open_in_flight = atomic_load_explicit(&probe->open_in_flight, memory_order_acquire);
+    snapshot->input_bytes_read = atomic_load_explicit(&probe->input_bytes_read, memory_order_acquire);
     snapshot->opened = atomic_load_explicit(&probe->opened, memory_order_acquire);
     snapshot->stream_info_done = atomic_load_explicit(&probe->stream_info_done, memory_order_acquire);
 }

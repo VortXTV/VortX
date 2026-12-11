@@ -824,6 +824,12 @@ class ProfileStore private constructor(context: Context) {
     /** Remove a profile (never the last one). Mirrors Apple `remove`. */
     fun remove(profile: UserProfile): SwitchOutcome? = withDirectProfileWrite {
         applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))
+        // The removed profile's saved source must not outlive it. The settings file refuses edits while
+        // an account Restore holds it; the record then stays unreadable to every other owner instead.
+        try {
+            LastStreamStore.forget(prefs, profile.id)
+        } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
+        }
         SwitchOutcome.SameAccount
     }
 

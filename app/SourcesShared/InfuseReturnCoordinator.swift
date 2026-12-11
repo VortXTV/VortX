@@ -6,7 +6,7 @@ import Foundation
 /// devices pick it up like any built-in playback.
 @MainActor
 enum InfuseReturnCoordinator {
-    private static let storeKey = "vortx.infuse.handoffs"
+    private static let storeKey = InfuseReturnPolicy.storeKey
     /// A callback that cold-launches VortX arrives before the account is mounted; these spaced retries
     /// (seconds) cover a normal launch, and every return to the foreground tries again after that.
     private static let retryDelays: [UInt64] = [1, 2, 4, 8, 15, 30]
@@ -19,13 +19,19 @@ enum InfuseReturnCoordinator {
         guard let meta, let profile = ProfileStore.shared.activeID else {
             return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: startSeconds)
         }
+        // The handoff keeps the resolved address, so it belongs to the owner that started this launch.
+        // That owner is captured before the wait below; if it left meanwhile (a sign-out, or another
+        // account took the device, even one that handed it back), nothing is kept. The same owner bound
+        // again meanwhile still keeps it.
+        let owner = CredentialScopeRegistry.shared.ownerMark()
         var start = startSeconds
         if start == nil {
             start = await CoreBridge.shared.nativeResumeSeconds(for: meta, target: .capture(core: CoreBridge.shared))
         }
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let scheme = TopShelfSnapshot.urlScheme
-        guard let success = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: true),
+        guard CredentialScopeRegistry.shared.isSameOwner(owner),
+              let success = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: true),
               let failure = InfuseReturnPolicy.callbackURL(scheme: scheme, token: token, succeeded: false) else {
             return InfuseDeepLink.playURL(stream: stream, metadata: meta, startSeconds: start)
         }

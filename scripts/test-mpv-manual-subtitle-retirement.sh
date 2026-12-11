@@ -117,7 +117,11 @@ const blocks = {
   '    private nonisolated var externalSubtitleRequestGeneration: UInt64',
   '    private nonisolated func callbackLoadToken(requiresLoadedFile: Bool = false)'
   ].map(marker => declaration(controller, marker)).join('\n'),
-  primary: declaration(controller, '    func setSubtitleTrack(_ id: Int)'),
+  primary: [
+    '    func setSubtitleTrack(_ id: Int)',
+    '    func setSubtitleTrack(_ id: Int, visible: Bool)',
+    '    private func enqueueManualPrimarySubtitle('
+  ].map(marker => declaration(controller, marker)).join('\n'),
   secondary: declaration(controller, '    func setSecondarySubtitleTrack(_ id: Int)'),
   apply: declaration(controller, '    private nonisolated func applyExternalSubtitle('),
   arguments: declaration(controller, '    private nonisolated func makeCArgs(_ command: String, _ args: [String?])'),
@@ -149,6 +153,15 @@ if (supportsAlignment) {
     if (!declaration(controller, marker).includes('retireSubtitleAlignment()')) throw new Error('Missing load retirement: ' + marker);
   }
 }
+// Off keeps the track selected and hides it. mpv keeps `sid` across `loadfile` while the track layout is unchanged,
+// and same-source reloads (stall recovery, retry, a foreground re-mount, the seek-EOF reopen) do not re-run the
+// load-time decision, so a load must never write the primary's visibility: a reset would draw the hidden track.
+for (const marker of ['    func loadFile(\n', '    private func loadFile(\n']) {
+  const body = declaration(controller, marker);
+  if (body.includes('MPVProperty.subVisibility') || body.includes('"sub-visibility"')) {
+    throw new Error('A load replacement writes the primary subtitle visibility: ' + marker.trim());
+  }
+}
 for (const marker of ['context.withBorrow', 'loadTokenLock.lock(); defer { loadTokenLock.unlock() }', 'nativeContext === context', '!context.isRetired', 'externalSubtitleRequestGeneration == requestGeneration', 'PlayerLoadProvenanceState.accepts(', 'return mountLocalExternalSubtitle(localFile, title: title, lang: lang, handle: handle)']) {
   if (!blocks.apply.includes(marker)) throw new Error(`Incomplete final-apply source: ${marker}`);
 }
@@ -158,7 +171,14 @@ for (const marker of ['context.withBorrow', 'self.loadTokenLock.lock(); defer { 
 for (const marker of ['mpv_command(handle, &arguments)', 'for case let pointer? in arguments { free(UnsafeMutablePointer(mutating: pointer)) }']) {
   if (!blocks.mountLocalExternalSubtitle.includes(marker)) throw new Error(`Incomplete exact local-mount source: ${marker}`);
 }
-if (!blocks.primary.includes('setSecondarySubtitleTrack(-1)') || !blocks.primary.includes('enqueueManualSubtitleProperty(MPVProperty.sid, id < 0 ? "no" : String(id))')) throw new Error('Incomplete actual primary setter');
+// Off/On of the held track is a visibility write; only a different track writes sid (a demuxer refresh-seek).
+for (const marker of ['setSecondarySubtitleTrack(-1)', 'enqueueManualPrimarySubtitle(id, visible: visible && id >= 0)',
+    'context.withBorrow', 'self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }', 'self.nativeContext === context',
+    'self.callbackLoadToken(requiresLoadedFile: false) == load',
+    'if id >= 0, self.getInt(MPVProperty.sid, handle: handle) != id {',
+    'self.setString(MPVProperty.subVisibility, visible ? "yes" : "no", handle: handle)']) {
+  if (!blocks.primary.includes(marker)) throw new Error(`Incomplete actual primary setter: ${marker}`);
+}
 if (!blocks.secondary.includes('secondarySubtitleID = id') || !blocks.secondary.includes('MPVProperty.secondarySubPos')) throw new Error('Incomplete actual secondary setter');
 let fixture = fs.readFileSync('app/Tests/MPVManualSubtitleRetirementTests.swift', 'utf8');
 inputs['app/Tests/MPVManualSubtitleRetirementTests.swift'] = sha(fixture);

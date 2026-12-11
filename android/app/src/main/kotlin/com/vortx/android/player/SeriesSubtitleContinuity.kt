@@ -1,0 +1,102 @@
+package com.vortx.android.player
+
+import com.vortx.android.model.Playable
+import com.vortx.android.model.TrackPreferences
+import com.vortx.android.sources.SeriesSubtitleChoice
+
+/**
+ * The primary subtitle decision taken once per load, when the track list first arrives (before the forward
+ * cache has filled). The viewer's remembered choice for the series wins over the global policy (an explicit
+ * Off stays off even under "always"); with no memory the policy runs exactly as before. Pure; the Android port
+ * of Apple `SeriesSubtitleContinuity.swift`.
+ */
+object SeriesSubtitleContinuity {
+    enum class Source(val label: String) { SERIES_MEMORY("series-memory"), POLICY("policy") }
+
+    sealed interface External {
+        /** No series memory: the add-on/community auto path keeps today's preference policy. */
+        data object Policy : External
+        /** Never auto-load an external subtitle for this load. */
+        data object None : External
+        /** Load an add-on or community subtitle in exactly this language, even where the policy would veto it. */
+        data class Language(val code: String) : External
+    }
+
+    /**
+     * [track] is the embedded track to hold selected, or [TrackSelector.SUBTITLE_OFF] to leave the engine's
+     * current selection. libmpv keeps [track] selected but hidden when [visible] is false, so a later On flips
+     * only visibility; engines without that switch select Off instead.
+     */
+    data class Decision(val track: Int, val visible: Boolean, val external: External, val source: Source)
+
+    fun decide(
+        audio: List<PlayerTrack>,
+        subtitles: List<PlayerTrack>,
+        preferences: TrackPreferences,
+        memory: SeriesSubtitleChoice?,
+        preferAddonSubtitles: Boolean = false,
+        matchAudioSub: Boolean = false,
+    ): Decision {
+        val chainCandidate = firstMatch(subtitles.filterNot { it.forced }, preferences.subtitleLanguages,
+            preferences.rejectTerms)
+        val policy = TrackSelector.select(audio, subtitles, preferences, matchAudioSub).subtitleId
+            ?: TrackSelector.SUBTITLE_OFF
+        if (memory == null) {
+            return if (policy >= 0) Decision(policy, true, External.Policy, Source.POLICY)
+            else Decision(chainCandidate?.id ?: TrackSelector.SUBTITLE_OFF, false, External.Policy, Source.POLICY)
+        }
+        val remembered = memory.language?.let { rememberedTrack(subtitles, it, memory.forced, preferences.rejectTerms) }
+        if (!memory.enabled) {
+            return Decision((remembered ?: chainCandidate)?.id ?: TrackSelector.SUBTITLE_OFF, false, External.None,
+                Source.SERIES_MEMORY)
+        }
+        val language = memory.language
+        if (language == null) {
+            // An untagged track was chosen: keep subtitles on with the best track this file offers.
+            val fallback = subtitles.firstOrNull { !it.forced && !TrackSelector.isRejected(it, preferences.rejectTerms) }
+            val track = if (policy >= 0) policy else (chainCandidate ?: fallback)?.id ?: TrackSelector.SUBTITLE_OFF
+            return Decision(track, track >= 0, External.None, Source.SERIES_MEMORY)
+        }
+        if (remembered != null) {
+            // An explicit add-on/community pick keeps preferring that source when the viewer prefers add-ons:
+            // the embedded track shows now and the external one replaces it when the list arrives.
+            val external = if (preferAddonSubtitles && !memory.forced && memory.kind != SeriesSubtitleChoice.Kind.EMBEDDED)
+                External.Language(language) else External.None
+            return Decision(remembered.id, true, external, Source.SERIES_MEMORY)
+        }
+        // The remembered language is not embedded in this release: fetch it from an add-on or the community pool.
+        // Forced subtitles are a container property, never offered externally.
+        return Decision(chainCandidate?.id ?: TrackSelector.SUBTITLE_OFF, false,
+            if (memory.forced) External.None else External.Language(language), Source.SERIES_MEMORY)
+    }
+
+    /** The external auto path's languages for this load, or null when it must not run at all. */
+    fun externalLanguages(external: External, policyWants: () -> Boolean, policyLanguages: List<String>): List<String>? =
+        when (external) {
+            External.None -> null
+            is External.Language -> listOf(external.code)
+            External.Policy -> if (policyWants()) policyLanguages else null
+        }
+
+    /** A track of the remembered kind in the remembered language; the only such track is used even if rejected. */
+    private fun rememberedTrack(tracks: List<PlayerTrack>, language: String, forced: Boolean,
+                                reject: List<String>): PlayerTrack? {
+        val sameKind = tracks.filter { track ->
+            val isForced = track.forced || track.title.lowercase().contains("forced")
+            TrackSelector.matches(track.lang, language) && isForced == forced
+        }
+        return sameKind.firstOrNull { !TrackSelector.isRejected(it, reject) } ?: sameKind.firstOrNull()
+    }
+
+    private fun firstMatch(tracks: List<PlayerTrack>, languages: List<String>, reject: List<String>): PlayerTrack? =
+        languages.firstNotNullOfOrNull { language ->
+            tracks.firstOrNull { TrackSelector.matches(it.lang, language) && !TrackSelector.isRejected(it, reject) }
+        }
+}
+
+/** The show identity that keys per-series memory (the same id source memory uses); null for a movie. */
+fun seriesSubtitleKey(playable: Playable): String? {
+    playable.playbackContext?.takeIf { it.type == "series" }?.contentId?.takeIf { it.isNotBlank() }?.let { return it }
+    val ref = playable.mediaRef?.takeIf { it.isSeries } ?: return null
+    return ref.imdb?.takeIf { it.isNotBlank() } ?: ref.tmdb?.let { "tmdb:$it" }
+}

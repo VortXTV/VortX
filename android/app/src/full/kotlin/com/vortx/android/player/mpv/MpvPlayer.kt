@@ -127,7 +127,9 @@ class MpvPlayer private constructor(
     /// -1 when their slot is off (mpv reports the property as `no`, which [MPVLib.getPropertyInt] surfaces
     /// as null). The chrome uses [primarySubtitleId] to key the primary checkmark once a second subtitle
     /// makes mpv flag BOTH tracks `selected`. Mirrors Apple `primarySubtitleID` / `secondarySubtitleID`.
-    override val primarySubtitleId: Int get() = mpv.getPropertyInt(PROP_SID) ?: -1
+    override val primarySubtitleId: Int get() =
+        // A hidden primary is held selected for a free On, but it is Off to the chrome.
+        if (mpv.getPropertyString(PROP_SUB_VISIBILITY) == "no") -1 else mpv.getPropertyInt(PROP_SID) ?: -1
     override val secondarySubtitleId: Int get() = mpv.getPropertyInt(PROP_SECONDARY_SID) ?: -1
 
     /// True once real playback happened for the current file. This controls connecting/buffering and
@@ -319,6 +321,7 @@ class MpvPlayer private constructor(
                     // itself is cleared by PLAYBACK_RESTART (first frame) or a terminal callback.
                     if (value || playbackStarted) _state.update { it.copy(isBuffering = value) }
                 }
+                PROP_SUB_VISIBILITY -> refreshTracks(rearmHealth = false)
             }
         }
 
@@ -464,6 +467,8 @@ class MpvPlayer private constructor(
         mpv.observeProperty(PROP_PAUSED_FOR_CACHE, MPVLib.Format.FLAG)
         mpv.observeProperty(PROP_DEMUXER_CACHE_TIME, MPVLib.Format.DOUBLE)
         mpv.observeProperty(PROP_TRACK_LIST, MPVLib.Format.NONE)
+        // Subtitle Off/On is a visibility switch, which track-list does not report: republish the selection.
+        mpv.observeProperty(PROP_SUB_VISIBILITY, MPVLib.Format.FLAG)
         mpv.observeProperty("video-params/gamma", MPVLib.Format.STRING)
         mpv.observeProperty("video-out-params/gamma", MPVLib.Format.STRING)
         mpv.addObserver(observer)
@@ -580,6 +585,9 @@ class MpvPlayer private constructor(
         // loadfile as an argv array so a URL containing mpv's list/escape chars is one argument.
         synchronized(subtitleGenerationGate) {
             if (released.get() || subtitleLoadGeneration.get() != loadGeneration) return
+            // `sub-visibility` is a global option: start each file visible, as before Off became a visibility
+            // switch, so an Off in the previous file cannot hide what this one selects.
+            mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
             val metadataEntryID = mpv.loadFileWithEntryID(playable.url)
             metadataLoadIdentity.commandReturned(loadGeneration, metadataEntryID)
             reconcileSessionAudioPresetLocked()
@@ -729,10 +737,20 @@ class MpvPlayer private constructor(
         !released.get() && originalPlaybackOwner?.isActive == true && subtitleSelections.isCurrent(request) &&
             request.sourceContext == subtitleLoadGeneration.get()
 
+    /// Viewer picks: null (or a negative id) is Off, any other id is shown.
     override fun selectSubtitleTrack(id: Int?, request: PlayerSubtitleSelection): Boolean =
+        applySubtitleDecision(id, visible = id != null && id >= 0, request = request)
+
+    /// Writing `sid` mid-play makes mpv run a demuxer refresh-seek that throws away and re-reads the forward
+    /// cache: turning an embedded subtitle on wiped the preloaded range and stalled playback. Off and turning the
+    /// held track back on flip only `sub-visibility`; `sid` is written only when a DIFFERENT track is chosen.
+    /// With `visible = false` a load-time decision holds the track ready but hidden. Apple `setSubtitleTrack(_:visible:)`.
+    override fun applySubtitleDecision(track: Int?, visible: Boolean, request: PlayerSubtitleSelection): Boolean =
         synchronized(subtitleGenerationGate) {
             if (!isSubtitleSelectionCurrentLocked(request)) return@synchronized false
-            mpv.setPropertyString(PROP_SID, id?.toString() ?: "no")
+            for ((name, value) in mpvPrimarySubtitleWrites(mpv.getPropertyInt(PROP_SID), track, visible)) {
+                mpv.setPropertyString(name, value)
+            }
             true
         }
 
@@ -780,6 +798,7 @@ class MpvPlayer private constructor(
                         !retainAlignmentFileLocked(file.file, bytes.size.toLong())) return@synchronized null
                     mounted = true
                     mpv.command(arrayOf("sub-add", file.file.absolutePath, "select"))
+                    mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
                     uniqueMpvExternalSubtitleId(mpv.getPropertyString(PROP_TRACK_LIST), file.file.absolutePath,
                         mpv.getPropertyInt(PROP_SID))
                 }
@@ -882,6 +901,7 @@ class MpvPlayer private constructor(
                     !retainAlignmentFileLocked(prepared.file, prepared.byteCount)) return@synchronized null
                 retained = true
                 mpv.command(arrayOf("sub-add", prepared.file.absolutePath, "select"))
+                mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
                 uniqueMpvExternalSubtitleId(mpv.getPropertyString(PROP_TRACK_LIST), prepared.file.absolutePath,
                     mpv.getPropertyInt(PROP_SID))
             }
@@ -976,6 +996,8 @@ class MpvPlayer private constructor(
                 // source replacement and retirement. No host fetch/copy/cancel/destroy/join occurs
                 // under it. The local native command can still do file IO or wait on the MPV core.
                 mpv.command(arrayOf("sub-add", local.absolutePath, "select"))
+                // `select` makes the added file the primary; draw it even if an earlier Off hid subtitles.
+                mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
             }
         }
     }
@@ -1106,6 +1128,11 @@ class MpvPlayer private constructor(
         val original = beginSubtitleSelection() ?: return
         synchronized(subtitleGenerationGate) {
             if (!isSubtitleSelectionCurrentLocked(original)) return
+            // A hidden primary still holds its track, and mpv refuses one track in both slots: release it first.
+            if (id != null && id >= 0 && mpv.getPropertyString(PROP_SUB_VISIBILITY) == "no" &&
+                mpv.getPropertyInt(PROP_SID) == id) {
+                mpv.setPropertyString(PROP_SID, "no")
+            }
             mpv.setPropertyString(PROP_SECONDARY_SID, id?.takeIf { it >= 0 }?.toString() ?: "no")
         }
     }
@@ -1617,7 +1644,9 @@ class MpvPlayer private constructor(
             else metadataLoadIdentity.capture(generation, currentPlayingEntryID())
         }
         val selectedAudioID = mpv.getPropertyString("aid")?.toIntOrNull()
-        val snapshot = parseMpvTrackSnapshot(mpv.getPropertyString(PROP_TRACK_LIST)) ?: run {
+        val snapshot = parseMpvTrackSnapshot(mpv.getPropertyString(PROP_TRACK_LIST))
+            ?.presentingPrimarySubtitle(mpv.getPropertyInt(PROP_SID), mpv.getPropertyString(PROP_SUB_VISIBILITY) != "no")
+            ?: run {
             synchronized(subtitleGenerationGate) {
                 if (!released.get() && subtitleLoadGeneration.get() == generation) {
                     _state.update { it.copy(metadata = com.vortx.android.player.PlaybackMetadata()) }
@@ -1841,6 +1870,7 @@ class MpvPlayer private constructor(
         // Runtime property names.
         private const val PROP_AID = "aid"
         private const val PROP_SID = "sid"
+        private const val PROP_SUB_VISIBILITY = "sub-visibility"
         private const val PROP_SECONDARY_SID = "secondary-sid"
         private const val PROP_SUB_DELAY = "sub-delay"
         private const val PROP_AUDIO_DELAY = "audio-delay"

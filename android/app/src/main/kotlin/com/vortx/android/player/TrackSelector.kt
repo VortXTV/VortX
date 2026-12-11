@@ -146,7 +146,7 @@ object TrackSelector {
         return SUBTITLE_OFF
     }
 
-    private fun isRejected(track: PlayerTrack, reject: List<String>): Boolean {
+    internal fun isRejected(track: PlayerTrack, reject: List<String>): Boolean {
         val title = track.title.lowercase()
         return reject.any { it.isNotEmpty() && title.contains(it.lowercase()) }
     }

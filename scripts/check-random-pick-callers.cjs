@@ -116,7 +116,15 @@ function contracts(files) {
   const lifecycleStart = sourceView.indexOf('// BEGIN TV RANDOM PLAY SOURCE LIFECYCLE');
   const lifecycleEnd = sourceView.indexOf('// END TV RANDOM PLAY SOURCE LIFECYCLE', lifecycleStart);
   const playTask = sourceView.slice(lifecycleStart, lifecycleEnd);
-  for (const term of ['guard autoPlayOnAppear, let intent = randomPlayIntent, intent.isPending', 'intent.bind(meta: metadata, video: randomPlayVideo', '!Task.isCancelled, presenter.request == nil', 'sourceList.playbackReceipt(pin: sourcePin)', 'intent.claim(core: core, profiles: profiles)', 'await playBestResolving', 'fromStart: false', 'proposedInitialStart(fromStart: false)', 'randomAttempt: attempt', '.onDisappear { randomPlayIntent?.revoke() }']) need(playTask.includes(term), 'TV explicit task missing ' + term);
+  for (const term of ['guard autoPlayOnAppear, let intent = randomPlayIntent, intent.isPending', 'intent.bind(meta: metadata, video: randomPlayVideo', '!Task.isCancelled, presenter.request == nil', 'sourceList.playbackReceipt(pin: sourcePin)', 'intent.claim(core: core, profiles: profiles)', 'await playBestResolving', 'fromStart: false', 'proposedInitialStart(fromStart: false)', 'randomAttempt: attempt']) need(playTask.includes(term), 'TV explicit task missing ' + term);
+  // Leaving the source list retires both launch requests it can still own: the pending Random Play
+  // command and the completed-download launch. Read the one actual disappearance closure.
+  const disappearStart = playTask.indexOf('.onDisappear {');
+  need(disappearStart >= 0 && playTask.indexOf('.onDisappear', disappearStart + 1) < 0, 'TV explicit task needs exactly one .onDisappear closure');
+  const disappearEnd = playTask.indexOf('\n        }\n', disappearStart);
+  need(disappearEnd > disappearStart, 'TV explicit task .onDisappear closure is unterminated');
+  const disappear = playTask.slice(disappearStart, disappearEnd);
+  for (const term of ['randomPlayIntent?.revoke()', 'downloadLaunchID = nil']) need(disappear.includes(term), 'TV source list disappearance missing ' + term);
   need(!/presenter\.request\s*=(?!=)/.test(playTask) && !playTask.includes('Task {'), 'explicit task must await existing resolver, not detached handoff');
   need(playTask.includes('.task(id: randomPlayMetadata?.id)') && tv.includes('randomPlayMetadata: fencedMeta'), 'movie waits for actual metadata, not a transient placeholder');
   need(sourceView.includes('guard !suppressPreferenceAutoPlay, randomPlayIntent == nil,'), 'Open/pending request cannot inherit preference auto-pick');
@@ -192,6 +200,8 @@ const mutations = [
   ['app/SourcesTV/DetailView.swift', 'playbackQueueToken?.routingToken(\n                                contentID: meta.id, videoID: v.id, type: meta.type)', 'playbackQueueToken', 'unrelated TV manual episode inherits exact-episode queue capability'],
   ['app/SourcesTV/DetailView.swift', 'startProposal: startProposal,\n            randomAttempt: randomAttempt', 'startProposal: startProposal', 'fallback drops original claim'],
   ['app/SourcesTV/DetailView.swift', 'randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.', '', 'manual source loses to old auto resolver'],
+  ['app/SourcesTV/DetailView.swift', 'downloadLaunchID = nil\n            randomPlayIntent?.revoke()\n', 'downloadLaunchID = nil\n', 'TV source list disappearance keeps a pending Play'],
+  ['app/SourcesTV/DetailView.swift', 'downloadLaunchID = nil\n            randomPlayIntent?.revoke()\n', 'randomPlayIntent?.revoke()\n', 'TV source list disappearance keeps a completed-download launch'],
   ['app/SourcesShared/RandomPickPlayIntent.swift', 'access.isCurrent(profiles: profiles, core: core), originIsCurrent?() == true', 'access.isCurrent(profiles: profiles, core: core)', 'stale ticket origin bypassed'],
   ['app/SourcesShared/RandomPickPlayIntent.swift', 'RandomPickPolicy.EpisodeSource(current) == source', 'true', 'metadata snapshot bypassed'],
   ['app/SourcesShared/RandomPickPlayIntent.swift', 'case .consumed, .revoked: return false', 'case .consumed, .revoked: return true', 'admitted player still full-profile fenced'],

@@ -29,3 +29,32 @@ class MpvTrackSnapshotTest {
         assertTrue(result.subtitles.single().forced)
     }
 }
+
+class MpvPrimarySubtitleVisibilityTest {
+    // Writing `sid` mid-play makes mpv run a demuxer refresh-seek that discards the forward cache. Off and
+    // turning the held track back on must be visibility-only writes.
+    @Test fun `Off writes sub-visibility and never sid`() {
+        assertEquals(listOf("sub-visibility" to "no"), mpvPrimarySubtitleWrites(currentSid = 3, track = null, visible = false))
+    }
+
+    @Test fun `On of the held track writes sub-visibility and never sid`() {
+        assertEquals(listOf("sub-visibility" to "yes"), mpvPrimarySubtitleWrites(currentSid = 3, track = 3, visible = true))
+    }
+
+    @Test fun `a different embedded track is the only sid write`() {
+        assertEquals(listOf("sid" to "5", "sub-visibility" to "yes"),
+            mpvPrimarySubtitleWrites(currentSid = 3, track = 5, visible = true))
+        assertEquals(listOf("sid" to "5", "sub-visibility" to "no"),
+            mpvPrimarySubtitleWrites(currentSid = null, track = 5, visible = false))
+    }
+
+    @Test fun `a hidden primary is presented as Off while the secondary keeps its mark`() {
+        val snapshot = MpvTrackSnapshot(emptyList(), listOf(
+            com.vortx.android.player.PlayerTrack(1, "English", "eng", selected = true),
+            com.vortx.android.player.PlayerTrack(2, "French", "fre", selected = true)))
+        val hidden = snapshot.presentingPrimarySubtitle(primarySid = 1, visible = false)
+        assertFalse(hidden.subtitles.first { it.id == 1 }.selected)
+        assertTrue(hidden.subtitles.first { it.id == 2 }.selected)
+        assertEquals(snapshot, snapshot.presentingPrimarySubtitle(primarySid = 1, visible = true))
+    }
+}

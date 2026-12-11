@@ -26,6 +26,10 @@ struct MPVProperty {
     static let trackList = "track-list"
     static let aid = "aid"
     static let sid = "sid"
+    /// Whether the primary subtitle is drawn. Off and turning the selected track back on flip only this, never
+    /// `sid`: selecting a new subtitle stream mid-play makes mpv run a demuxer refresh-seek that throws away and
+    /// re-reads the forward cache.
+    static let subVisibility = "sub-visibility"
     /// Secondary subtitle stream id (dual-subtitle / language-study feature). libmpv renders this track
     /// simultaneously with the primary `sid`, pinned to the top of the frame via `secondarySubPos` so the
     /// two languages never overlap. "no" = no secondary track.

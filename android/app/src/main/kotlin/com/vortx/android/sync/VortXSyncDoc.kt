@@ -19,17 +19,18 @@ import java.net.URI
  * `decodeRoster` / `byProfile` / `deletedProfiles` reads (read side), in
  * `app/SourcesShared/VortXSyncManager.swift`.
  *
- * WHY A SECOND JSON ROSTER CARRIER: Apple carries the roster inside the opaque base64 `doc.settings`
- * blob (a binary-plist of the whole UserDefaults domain) and emits `doc.vortx.profiles` only as a lossy
- * DASHBOARD summary. Android now reads and writes that canonical settings carrier too, while retaining
- * the older full `doc.vortx.roster` for compatibility with deployed Android clients. This codec carries:
- *   - `vortx.roster`  — the FULL, lossless roster (Apple's exact `UserProfile` Codable field names via
- *     [UserProfile.encodeProfile] / [UserProfile.decodeProfile]), so Android round-trips EVERY field
- *     (usesOwnAccount, email, accentID, the whole PlaybackPrefs) with zero loss on Android<->Android sync.
- *   - `vortx.profiles` — the dashboard summary, byte-parity with Apple's `vortxSummary` profiles shape,
- *     so the vortx.tv dashboard (and an Apple client, when it reads the summary) still renders the roster.
+ * TWO FULL ROSTER CARRIERS: the opaque base64 `doc.settings` blob (a binary plist of the app's
+ * UserDefaults domain) and the JSON `doc.vortx.roster` with its `rosterModified` clock. Current Apple
+ * builds write both (`VortXSyncManager.vortxSummary`), and so does Android. Older Apple builds wrote
+ * only the plist plus `doc.vortx.profiles`, a lossy DASHBOARD summary. This codec carries:
+ *   - `vortx.roster`: the FULL, lossless roster (Apple's exact `UserProfile` Codable field names via
+ *     [UserProfile.encodeProfile] / [UserProfile.decodeProfile]), so EVERY field round-trips
+ *     (usesOwnAccount, email, accentID, the whole PlaybackPrefs) between Android and Apple.
+ *   - `vortx.profiles`: the dashboard summary, byte-parity with Apple's `vortxSummary` profiles shape,
+ *     so the vortx.tv dashboard still renders the roster.
  * On READ, [parse] PREFERS `vortx.roster` (lossless) and falls back to reconstructing from
- * `vortx.profiles` (best-effort, for a doc authored by Apple / the web before SettingsBackup lands).
+ * `vortx.profiles` (best-effort, for a doc authored by an older Apple build or the web). A document
+ * only the vortx.tv dashboard wrote carries neither; native sign-in projects its one-owner roster.
  *
  * NEVER-SHRINK: [buildVortx] deep-copies the pulled vortx block and OVERWRITES only the keys this round
  * owns (profiles / roster / byProfile / activeProfile / updatedAt / rosterModified), so foreign keys

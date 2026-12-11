@@ -86,6 +86,8 @@ struct VortXiOSApp: App {
         #endif
         // Prior-launch termination evidence (jetsam vs watchdog vs clean exit). See TerminationReceipt.
         TerminationReceipt.install()
+        // Always-on main-thread stall lines (over 100 ms, rate-limited) in the exportable diagnostics log.
+        MainThreadHangWatchdog.install()
         // Gated diagnostic logging: starts the once-a-second heartbeat only when VORTX_PROBE=1 or the
         // Settings toggle is on, then narrates the boot. No-op (and no cost) otherwise.
         VXProbeHeartbeat.start()
@@ -532,9 +534,13 @@ import AppKit
 
 /// Ordinary quit is deferred until the owned streaming child exits. If shutdown cannot be
 /// confirmed, cancel quit and keep the app as owner. Force Quit/crash bypasses this contract.
+/// While it waits, held or pending playback progress is uploaded for at most
+/// `MacQuitUploadPolicy.uploadBound`, so other devices resume where this Mac stopped.
 @MainActor
 final class MacAppDelegate: NSObject, NSApplicationDelegate {
-    private var quitRequestPending = false
+    /// The quit request AppKit is waiting on. The id keeps a late callback of an earlier, cancelled
+    /// request from answering a newer one.
+    private var quit: (id: UUID, gate: MacQuitUploadPolicy.Gate)?
     private var quitFailureAlert: NSAlert?
     // Install the macOS 26 (Tahoe) NSToolbar-insert crash guard before any window
     // stands up its (hidden) toolbar. SwiftUI's ToolbarBridge otherwise throws an
@@ -547,30 +553,53 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !quitRequestPending else { return .terminateLater }
-        quitRequestPending = true
-        NodeServer.stop { stopped in
-            self.quitRequestPending = false
-            sender.reply(toApplicationShouldTerminate: stopped)
-            guard !stopped, self.quitFailureAlert == nil else { return }
-            let alert = NSAlert()
-            alert.messageText = "VortX could not finish shutting down the streaming server"
-            alert.informativeText = "Quit was canceled so the app can keep ownership of its server. You can retry Quit or use Restart streaming server in Settings. A forced exit may leave the server running."
-            alert.addButton(withTitle: "Keep VortX Open")
-            self.quitFailureAlert = alert
-            if let window = sender.windows.first(where: { $0.isVisible && $0 !== alert.window }) {
-                alert.beginSheetModal(for: window) { _ in
-                    Task { @MainActor in self.quitFailureAlert = nil }
-                }
-            } else {
-                // Last-window-close can request quit with no remaining document window.
-                // This AppKit modal loop presents the failure; it never joins the server queue.
-                sender.activate()
-                _ = alert.runModal()
-                self.quitFailureAlert = nil
+        guard quit == nil else { return .terminateLater }
+        let id = UUID()
+        let gate = MacQuitUploadPolicy.Gate(uploadDue: VortXSyncManager.shared.quitUploadIsDue)
+        quit = (id, gate)
+        // Cmd+Q while playing never runs the player's close path. Nothing here blocks the main thread:
+        // both tasks suspend, and the first of them to finish settles the upload.
+        if gate.awaitsUpload {
+            Task { @MainActor in
+                await VortXSyncManager.shared.uploadForQuit()
+                self.resolveQuit(id, sender) { $0.uploadDidSettle() }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(MacQuitUploadPolicy.uploadBound * 1_000_000_000))
+                self.resolveQuit(id, sender) { $0.uploadDidSettle() }
             }
         }
+        NodeServer.stop { stopped in
+            self.resolveQuit(id, sender) { $0.serverDidStop(stopped) }
+        }
         return .terminateLater
+    }
+
+    /// Feed one event of quit request `id` to its gate and answer AppKit when the gate says so.
+    private func resolveQuit(_ id: UUID, _ sender: NSApplication, _ event: (inout MacQuitUploadPolicy.Gate) -> Bool?) {
+        guard var current = quit, current.id == id else { return }
+        let reply = event(&current.gate)
+        quit = current
+        guard let stopped = reply else { return }
+        quit = nil
+        sender.reply(toApplicationShouldTerminate: stopped)
+        guard !stopped, quitFailureAlert == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "VortX could not finish shutting down the streaming server"
+        alert.informativeText = "Quit was canceled so the app can keep ownership of its server. You can retry Quit or use Restart streaming server in Settings. A forced exit may leave the server running."
+        alert.addButton(withTitle: "Keep VortX Open")
+        quitFailureAlert = alert
+        if let window = sender.windows.first(where: { $0.isVisible && $0 !== alert.window }) {
+            alert.beginSheetModal(for: window) { _ in
+                Task { @MainActor in self.quitFailureAlert = nil }
+            }
+        } else {
+            // Last-window-close can request quit with no remaining document window.
+            // This AppKit modal loop presents the failure; it never joins the server queue.
+            sender.activate()
+            _ = alert.runModal()
+            quitFailureAlert = nil
+        }
     }
 
     /// Closing the only window must QUIT the app (a single-window media app, not a document app).

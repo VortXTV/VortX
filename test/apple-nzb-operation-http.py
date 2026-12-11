@@ -11,6 +11,18 @@ creates = []
 cancels = []
 active = set()
 retired = set()
+# Engine failure bodies by scenario. Codes are the engine's fixed vocabulary; "echo" stands for any other text,
+# which the client must drop.
+engine_failures = {
+    "indexer-refused": (502, {"error": "nzb_indexer_error", "indexerCode": 501}),
+    "indexer-refused-legacy": (502, {"error": "nzb_indexer_error"}),
+    "indexer-bad-code": (502, {"error": "nzb_indexer_error", "indexerCode": True}),
+    "indexer-http": (502, {"error": "nzb_indexer_http_429"}),
+    "segment-gap": (502, {"error": "nzb_segment_gap"}),
+    "article-missing": (502, {"error": "article_missing"}),
+    "provider-timeout": (504, {"error": "provider_timeout"}),
+    "echo": (502, {"error": "https://fixture.invalid/get?apikey=fixture-secret"}),
+}
 capabilities = {
     "version": 1, "raw": True, "multipartYenc": True, "checksumsRequired": True,
     "archives": ["rar4-store", "rar5-store", "7z-copy"],
@@ -72,7 +84,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             scenario = "mismatch" if "episode" in value else "ready"
         with lock:
             cancelled = operation in retired
-            if not cancelled and scenario not in ("failure", "mismatch", "malformed"):
+            if not cancelled and scenario not in ("failure", "mismatch", "malformed") and scenario not in engine_failures:
                 active.add(operation)
         if cancelled:
             self.reply(410, {"error": "operation_cancelled"})
@@ -82,6 +94,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(422, {"error": "selection_unmatched"})
         elif scenario == "malformed":
             self.reply(200, {"missing": "key"})
+        elif scenario in engine_failures:
+            self.reply(*engine_failures[scenario])
         else:
             self.reply(200, {"key": "key-" + operation})
 

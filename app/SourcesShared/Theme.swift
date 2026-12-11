@@ -497,8 +497,9 @@ struct GlassChromeModifier<GlassShape: Shape, Fallback: View>: ViewModifier {
         if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *), useGlass {
             if interactive {
                 // Interactive glass reacts to touch / pointer. tvOS drives chrome from the remote, not a
-                // cursor, so it keeps the plain regular variant that the existing player buttons use.
-                #if os(tvOS)
+                // cursor, so it keeps the plain regular variant that the existing player buttons use. macOS
+                // keeps it too: pointer tracking ran a per-frame main-thread interaction update per control.
+                #if os(tvOS) || os(macOS)
                 content.glassEffect(.regular, in: shape)
                 #else
                 content.glassEffect(.regular.interactive(), in: shape)

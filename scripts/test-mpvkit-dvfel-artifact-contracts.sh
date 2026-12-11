@@ -19,6 +19,7 @@ TRANSPORT_FFMPEG_PATCH="$ROOT/scripts/ffmpeg-original-transport-evidence.patch"
 TRANSPORT_MPV_PATCH="$ROOT/scripts/mpv-original-transport-evidence.patch"
 READER_FFMPEG_PATCH="$ROOT/scripts/ffmpeg-finite-reference-reader.patch"
 READER_MPV_PATCH="$ROOT/scripts/mpv-finite-reference-reader.patch"
+FEED_BACKOFF_PATCH="$ROOT/scripts/mpv-avfoundation-feed-backoff.patch"
 CONSTRUCTOR_PATCH="$ROOT/scripts/mpv-owned-subtitle-constructor.patch"
 PUBLICATION_PATCH="$ROOT/scripts/mpv-owned-subtitle-publication.patch"
 EDITION_PATCH="$ROOT/scripts/mpv-upstream-edition-title-lifetime.patch"
@@ -130,7 +131,7 @@ grep -Fq 'patch neither applies cleanly nor is already applied' "$PATCH" || fail
 # The next fixed dependency profile retains the shipping verifier and requires
 # a source-built dav1d framework plus the two pinned Shaderc input bodies/receipt.
 grep -Fq 'native-upgrades-dav1d154-shaderc20261-hb150-v2' "$VERIFY" || fail "v2 verifier profile missing"
-grep -Fq 'for library in Libmpv Libavcodec Libavdevice Libavfilter Libavformat Libavutil Libswresample Libswscale Libplacebo lcms2 Libdav1d Libssl Libcrypto gmp nettle hogweed gnutls Libsmbclient Libunibreak Libfribidi Libharfbuzz Libbluray; do' "$BUILD" || fail "combined candidate must require all twenty-two fresh ZIPs"
+grep -Fq 'for library in Libmpv Libavcodec Libavdevice Libavfilter Libavformat Libavutil Libswresample Libswscale Libplacebo lcms2 Libdav1d Libssl Libcrypto gmp nettle hogweed gnutls Libsmbclient Libunibreak Libfribidi Libharfbuzz Libbluray Libfreetype Libdovi; do' "$BUILD" || fail "combined candidate must require all twenty-four fresh ZIPs"
 grep -Fq 'apple-shaderc-inputs "$WORK"' "$BUILD" || fail "Shaderc inputs must be compared before acceptance"
 grep -Fq 'private class BuildDav1d: BaseBuild' "$PATCH" || fail "dav1d must use exact source build route"
 grep -Fq 'static let dav1dPinnedSHA = "54706fc6bc0cdecab7e9593974a4039cc038fca7"' "$PATCH" || fail "dav1d source pin differs"
@@ -297,6 +298,13 @@ grep -Fq 'Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch' 
   fail "Apple finite-reader FFmpeg patch must follow the original-transport patch"
 grep -Fq 'Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch' "$BUILD" ||
   fail "Apple finite-reader MPV patch must follow the original-transport patch"
+FEED_BACKOFF_HASH="$(shasum -a 256 "$FEED_BACKOFF_PATCH")"
+[ "${FEED_BACKOFF_HASH%% *}" = "0b75d155c046e83ebed37e056aee3b4f6d4a1c4e0e21c398251439b88de36784" ] ||
+  fail "MPV AVFoundation feed-backoff carrier differs from the reviewed source"
+grep -Fq 'copy_exact "$FEED_BACKOFF_PATCH" "$GENERATED_FEED_BACKOFF_PATCH"' "$BUILD" ||
+  fail "Apple must retain the exact AVFoundation feed-backoff generated copy"
+grep -Fq 'Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch' "$BUILD" ||
+  fail "Apple AVFoundation feed-backoff patch must follow the finite-reader patch"
 # These ten producer source hashes do not substitute for applying the full FFmpeg
 # sequence to its genuine n9.0.2 source, which remains a separate source-build gate.
 for hash in d1301474b4389256f9862565a399a8888366a68d2e3630338848289fe8a9c831 \
@@ -468,7 +476,7 @@ grep -Fq 'generated response-witness patch must not be a symlink' "$FIXTURE/resp
 rm -f "$FIXTURE_RESPONSE_PATCH"
 
 # Each generated path has the same exact-file and no-symlink retry contract.
-for kind in generation observation sent_ffmpeg sent_mpv prefix transport_ffmpeg transport_mpv reader_ffmpeg reader_mpv; do
+for kind in generation observation sent_ffmpeg sent_mpv prefix transport_ffmpeg transport_mpv reader_ffmpeg reader_mpv feed_backoff; do
   if [ "$kind" = generation ]; then
     canonical="$GENERATION_PATCH"
     generated="$SOURCE/Sources/BuildScripts/patch/FFmpeg/0002-response-generation.patch"
@@ -501,10 +509,14 @@ for kind in generation observation sent_ffmpeg sent_mpv prefix transport_ffmpeg 
     canonical="$READER_FFMPEG_PATCH"
     generated="$SOURCE/Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch"
     label="finite-reference reader"
-  else
+  elif [ "$kind" = reader_mpv ]; then
     canonical="$READER_MPV_PATCH"
     generated="$SOURCE/Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch"
     label="finite-reference reader"
+  else
+    canonical="$FEED_BACKOFF_PATCH"
+    generated="$SOURCE/Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch"
+    label="avfoundation feed-backoff"
   fi
   mkdir -p "$(dirname "$generated")"
   cp "$canonical" "$generated"

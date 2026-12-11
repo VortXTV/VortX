@@ -19,6 +19,13 @@ import Foundation
 
 enum TorBoxSearch {
     private static let base = "https://search-api.torbox.app"
+    /// One session for every search: a per-request session never reused its connection or DNS answer and
+    /// left a session object behind on each call.
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 12
+        return URLSession(configuration: cfg)
+    }()
 
     /// Why a completed search attempt did not produce a usable response. This stays distinct from an
     /// empty result: an empty 2xx response is a cacheable answer, while any of these failures must be
@@ -28,6 +35,12 @@ enum TorBoxSearch {
         case network(URLError.Code)
         case transport
         case decode
+
+        /// The search host does not resolve. Unlike a timeout or 5xx, an immediate retry cannot help.
+        var isHostUnresolvable: Bool {
+            if case let .network(code) = self { return code == .cannotFindHost || code == .dnsLookupFailed }
+            return false
+        }
 
         fileprivate var circuitReason: ProviderCircuitBreaker.FailureReason {
             switch self {
@@ -156,9 +169,6 @@ enum TorBoxSearch {
         req.timeoutInterval = 12
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 12
-        let session = URLSession(configuration: cfg)
         let data: Data
         let response: URLResponse
         do {
@@ -313,6 +323,17 @@ final class TorBoxSearchSource: ObservableObject {
     /// default to the case name), so this matches `Self.breakerProvider` in the real app exactly.
     private static let breakerProvider = "torBox"
     private static let breakerSourceID = "search-api-account"
+    /// How long the search host is skipped after it fails DNS resolution (cannotFindHost / dnsLookupFailed).
+    /// The host is gone, not busy, so no instance or title asks it meanwhile. Bounded, because one failed
+    /// lookup (a captive network, a VPN change, a resolver outage) must not cost the provider for as long as
+    /// the app keeps running, which on a TV is days.
+    static let searchHostRetirement: TimeInterval = 15 * 60
+    private static var searchHostRetiredUntil: Date?
+    private static var searchHostRetired: Bool { searchHostRetiredUntil.map { $0 > Date() } ?? false }
+    /// Main-actor mirror of the shared breaker's cooldown, learned from this type's own breaker reads and
+    /// failure records. While it runs, a new title settles terminal at once instead of first publishing a
+    /// pending generation; the async breaker check below still decides whether a request actually starts.
+    private static var knownCircuitOpenUntil: Date?
     private var task: Task<Void, Never>?
     private let fetchStreams: FetchStreams
     private let hasKey: KeyGate
@@ -365,8 +386,11 @@ final class TorBoxSearchSource: ObservableObject {
               DebridKeys.shared.isConfigured(.torBox),
               RemoteConfig.snapshot.isFeatureOn(
                 "torBoxSearch", default: RemoteConfigDefaults.featureTorBoxSearch
-              ) else { return .inactive }
-        guard settlementContentID == contentID else { return .pending }
+              ), !Self.searchHostRetired else { return .inactive }
+        // Cleared (or never started): no work is in flight, so nothing can arrive to justify holding the
+        // source list open until its deadline.
+        guard let settled = settlementContentID else { return .inactive }
+        guard settled == contentID else { return .pending }
         return settlementTerminal ? .terminal : .pending
     }
 
@@ -391,10 +415,11 @@ final class TorBoxSearchSource: ObservableObject {
         guard hasKey() else { clearResults(); return }
         guard RemoteConfig.snapshot.isFeatureOn(
             "torBoxSearch", default: RemoteConfigDefaults.featureTorBoxSearch
-        ) else {
+        ), !Self.searchHostRetired else {
             clearResults(); return
         }
         let fetchKey = target.contentID
+        let circuitKnownOpen = Self.knownCircuitOpenUntil.map { $0 > Date() } ?? false
         // New title: publish its cached results (or clear), so the prior title's streams never linger.
         if fetchKey != shownKey {
             task?.cancel()
@@ -403,7 +428,7 @@ final class TorBoxSearchSource: ObservableObject {
             shownKey = fetchKey
             publishedTarget = target
             streams = cache[fetchKey] ?? []
-            publishSettlement(contentID: fetchKey, terminal: cache[fetchKey] != nil)
+            publishSettlement(contentID: fetchKey, terminal: cache[fetchKey] != nil || circuitKnownOpen)
         }
         if cache[fetchKey] != nil {
             publishSettlement(contentID: fetchKey, terminal: true)
@@ -412,7 +437,7 @@ final class TorBoxSearchSource: ObservableObject {
         if inFlightKey == fetchKey { return }             // the paired onChange/onAppear for this id: fetch once
         task?.cancel()
         inFlightKey = fetchKey
-        publishSettlement(contentID: fetchKey, terminal: false)
+        publishSettlement(contentID: fetchKey, terminal: circuitKnownOpen)
         let key = keyProvider()
         // H9 diagnostic (terminal-run repro): confirm refresh actually fires with a key. Logs the id + whether
         // a non-empty TorBox key is present (never the key itself). If this line never appears, the gate above
@@ -443,6 +468,7 @@ final class TorBoxSearchSource: ObservableObject {
                 ) else { return }
                 self.inFlightKey = nil
                 self.task = nil
+                Self.knownCircuitOpenUntil = Date().addingTimeInterval(remaining)
                 if self.circuitLogSuppressedUntil == nil || Date() >= self.circuitLogSuppressedUntil! {
                     VXProbe.log("torbox-search", "circuit open for id=\(VXProbeRedaction.identityToken(target.titleID)), skipping fetch for \(Int(remaining))s")
                     self.circuitLogSuppressedUntil = Date().addingTimeInterval(max(1, remaining - 1))
@@ -468,6 +494,13 @@ final class TorBoxSearchSource: ObservableObject {
                 self.publishSettlement(contentID: fetchKey, terminal: true)
                 return
             }
+            // The attempt is granted: only now is this title's search genuinely pending.
+            if SourceContributorCompletionOwnership.accepts(
+                completedKey: fetchKey, shownKey: self.shownKey, inFlightKey: self.inFlightKey,
+                canceled: Task.isCancelled
+            ) {
+                self.publishSettlement(contentID: fetchKey, terminal: false)
+            }
             let result = await self.fetchStreams(target, key)
             guard SourceContributorCompletionOwnership.accepts(
                 completedKey: fetchKey,
@@ -478,7 +511,15 @@ final class TorBoxSearchSource: ObservableObject {
             if let failure = result.failure, result.streams.isEmpty {
                 // An unsuccessful request is never a cacheable empty result. A 429 trips on the first
                 // occurrence, while other failures use the shared breaker's ordinary failure policy.
+                if failure.isHostUnresolvable {
+                    Self.searchHostRetiredUntil = Date().addingTimeInterval(Self.searchHostRetirement)
+                }
                 await self.recordFailure(failure)
+                if let remaining = await ProviderCircuitBreaker.shared.cooldownRemaining(
+                    provider: Self.breakerProvider, sourceID: Self.breakerSourceID
+                ) {
+                    Self.knownCircuitOpenUntil = Date().addingTimeInterval(remaining)
+                }
                 guard SourceContributorCompletionOwnership.accepts(
                     completedKey: fetchKey,
                     shownKey: self.shownKey,
@@ -487,13 +528,15 @@ final class TorBoxSearchSource: ObservableObject {
                 ) else { return }
                 self.inFlightKey = nil
                 self.task = nil
-                VXProbe.log("torbox-search", "\(failure.logLabel) error for id=\(VXProbeRedaction.identityToken(target.titleID)), not caching")
+                VXProbe.log("torbox-search", "\(failure.logLabel) error for id=\(VXProbeRedaction.identityToken(target.titleID)), not caching"
+                    + (failure.isHostUnresolvable ? ", search host retired for \(Int(Self.searchHostRetirement / 60)) min" : ""))
                 self.publishSettlement(contentID: fetchKey, terminal: true)
                 return
             }
             // A completed HTTP response with results (or a legit empty 200): the host is reachable, so
             // reset the breaker before caching.
             await self.recordSuccess()
+            Self.knownCircuitOpenUntil = nil
             guard SourceContributorCompletionOwnership.accepts(
                 completedKey: fetchKey,
                 shownKey: self.shownKey,
@@ -515,6 +558,16 @@ final class TorBoxSearchSource: ObservableObject {
     }
 
     static var breakerSourceIDForTesting: String { breakerSourceID }
+
+    static func resetSessionStateForTesting() {
+        searchHostRetiredUntil = nil
+        knownCircuitOpenUntil = nil
+    }
+
+    /// Moves a running retirement into the past, as the clock would.
+    static func expireSearchHostRetirementForTesting() {
+        if searchHostRetiredUntil != nil { searchHostRetiredUntil = .distantPast }
+    }
 
     var ownerStateForTesting: (shownKey: String?, inFlightKey: String?, hasTask: Bool) {
         (shownKey: shownKey, inFlightKey: inFlightKey, hasTask: task != nil)

@@ -1,6 +1,7 @@
 // Standalone macOS render contract for the exact production player seek surface and toolbar button.
-// The runner supplies only Theme.Palette and external callback fixtures; the actual seek style,
-// track renderer, interaction policy, glass helper, and control bodies are extracted from source.
+// The runner supplies only Theme.Palette, the preview-store stand-in and external callback fixtures;
+// the actual seek style, track renderer, leaf clocks, interaction policy, glass helper, and control
+// bodies are extracted from source.
 
 import SwiftUI
 import AppKit
@@ -17,29 +18,44 @@ private final class TimelineMeasurements {
     var size: CGSize = .zero
 }
 
+/// Stands in for the production preview store (ScrubThumbnails.swift is app-bound): observable like
+/// it, with no decoded frame, which is the no-thumbnail timeline this probe has always rendered.
+typealias ScrubThumbnailsStore = ProbeThumbnails
+private final class ProbeThumbnails: ObservableObject {
+    @Published var image: Int?
+}
+
 private struct BottomTimelineProbe: View {
     @State private var scrubbing = false
     @State private var scrubTarget = 0.0
     let clock: TimePosClock
+    // Production keeps the buffered edge and the pointer hover in leaf clocks. 744 of 1200 seconds is
+    // the 0.62 buffered fraction this probe renders; an untouched hover is the old nil preview time.
+    let buffer: PlaybackBufferClock
+    let hover = SeekHoverPreview()
+    let thumbnails = ProbeThumbnails()
     let measurements: TimelineMeasurements
 
     init(measurements: TimelineMeasurements) {
         let clock = TimePosClock()
         clock.position = 480
         self.clock = clock
+        let buffer = PlaybackBufferClock()
+        buffer.update(744)
+        self.buffer = buffer
         self.measurements = measurements
     }
 
     var body: some View {
         PlayerBottomTimeline(clock: clock, durationText: "20:00", endsAtText: "Ends at 21:00",
-                             hasThumbnail: false) { size in
+                             thumbnails: thumbnails) { size in
             measurements.size = size
             return PlayerSeekTimelineTrack(
                 clock: clock,
                 scrubbing: $scrubbing,
                 scrubTarget: $scrubTarget,
                 duration: 1_200,
-                bufferedTime: 744,
+                buffer: buffer,
                 size: size,
                 chapterFractions: [0.25, 0.75],
                 accent: Color(red: 0.12, green: 0.82, blue: 0.38),
@@ -49,7 +65,8 @@ private struct BottomTimelineProbe: View {
                 showSkipEditor: true,
                 skipEditStart: 200,
                 skipEditEnd: 255,
-                hoverPreviewTime: nil,
+                hover: hover,
+                thumbnails: thumbnails,
                 onScrubChanged: { _ in },
                 onEditingChanged: { _ in },
                 onHoverPreviewChanged: { _ in },
@@ -179,8 +196,8 @@ private enum PlayerPremiumControlsRenderingTests {
             clock: interactionClock,
             scrubbing: .constant(false),
             scrubTarget: .constant(0),
+            buffer: PlaybackBufferClock(),
             duration: 1_200,
-            bufferedTime: 0,
             width: 600,
             accent: Color(red: 0.12, green: 0.82, blue: 0.38),
             animated: false,

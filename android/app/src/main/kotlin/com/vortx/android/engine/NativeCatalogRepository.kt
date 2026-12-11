@@ -1752,18 +1752,24 @@ internal class NativeCatalogRepository(
             }
         } }
     } }.getOrDefault(false)
-    override suspend fun resolve(source: StreamSource, episode: Episode?): Result<Playable> = resolveAttempt {
+    override suspend fun resolve(source: StreamSource, episode: Episode?): Result<Playable> =
+        resolveForeground(source, episode, permitsUsenetFallbackCreate = false)
+    override suspend fun resolveExplicitPick(source: StreamSource, episode: Episode?): Result<Playable> =
+        resolveForeground(source, episode, permitsUsenetFallbackCreate = true)
+    private suspend fun resolveForeground(source: StreamSource, episode: Episode?,
+        permitsUsenetFallbackCreate: Boolean): Result<Playable> = resolveAttempt {
         val session = session(); val read = session.read()
         val context = synchronized(this) { foregroundSources }
         val binding = synchronized(this) { context?.bindings?.get(source.nativePlaybackToken) }
         check(binding != null && binding.owner == read.owner) { "Native source selection expired; reload sources" }
         check(binding.pooled == null || binding.pooled.accepts(source, context?.poolTarget)) { "Pooled source admission expired" }
         check(episode == null || episode.id == binding.context.videoId) { "Native episode selection changed" }
-        resolveOwned(session, read, source, episode, binding, context).copy(playbackContext = binding.context)
+        resolveOwned(session, read, source, episode, binding, context,
+            permitsUsenetFallbackCreate = permitsUsenetFallbackCreate).copy(playbackContext = binding.context)
     }
     private suspend fun resolveOwned(session: VortxNativeSession, read: VortxNativeRead, source: StreamSource,
         episode: Episode?, binding: SourceBinding? = null, context: SourceContext? = null,
-        sequenceOwner: AtomicLong = resolveSequence): Playable {
+        sequenceOwner: AtomicLong = resolveSequence, permitsUsenetFallbackCreate: Boolean = false): Playable {
         val sequence = sequenceOwner.incrementAndGet()
         val sourceToken = source.nativePlaybackToken
         val resolutionCoroutine = currentCoroutineContext()
@@ -1786,7 +1792,8 @@ internal class NativeCatalogRepository(
                 isCurrent = { try { session.owned(read.owner) { requireCurrent(); true } } catch (_: Exception) { false } },
                 // A handed-off lease outlives its resolve Job and later source loads/prewarm.
                 // Its durable account/profile/binding authority is the exact captured native owner.
-                playbackIsCurrent = { try { sessionProvider() === session && session.accepts(read.owner) } catch (_: Exception) { false } })
+                playbackIsCurrent = { try { sessionProvider() === session && session.accepts(read.owner) } catch (_: Exception) { false } },
+                permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
         } catch (cancelled: CancellationException) {
             // Resolver retirement is a handled stale selection, not cancellation of its caller.
             // A genuinely cancelled caller or a still-current resolver cancellation stays terminal.

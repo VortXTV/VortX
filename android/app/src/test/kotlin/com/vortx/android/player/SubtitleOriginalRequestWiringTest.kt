@@ -77,8 +77,12 @@ class SubtitleOriginalRequestWiringTest {
             .substringBefore("override fun addExternalSubtitle(url: String, request:")
         assertTrue(primaryFinal.contains("synchronized(subtitleGenerationGate)"))
         assertTrue(primaryFinal.contains("isSubtitleSelectionCurrentLocked(request)"))
-        assertTrue(primaryFinal.contains("mpv.setPropertyString(PROP_SID"))
-        assertTrue(primaryFinal.indexOf("isSubtitleSelectionCurrentLocked(request)") < primaryFinal.indexOf("mpv.setPropertyString(PROP_SID"))
+        // Off/On of the held track is a visibility write; only a different track writes sid (a refresh-seek).
+        assertTrue(primaryFinal.contains("applySubtitleDecision(id, visible = id != null && id >= 0, request = request)"))
+        assertTrue(primaryFinal.contains("mpvPrimarySubtitleWrites(mpv.getPropertyInt(PROP_SID), track, visible)"))
+        assertTrue(primaryFinal.indexOf("isSubtitleSelectionCurrentLocked(request)") <
+            primaryFinal.indexOf("mpvPrimarySubtitleWrites(") &&
+            primaryFinal.indexOf("mpvPrimarySubtitleWrites(") < primaryFinal.indexOf("mpv.setPropertyString(name, value)"))
         val secondary = mpv.substringAfter("override fun setSecondarySubtitleTrack(id: Int?) {")
             .substringBefore("override fun setHardwareDecoding")
         assertTrue(secondary.contains("synchronized(subtitleGenerationGate)"))
@@ -117,7 +121,7 @@ class SubtitleOriginalRequestWiringTest {
         val automatic = screen.substringAfter("if (defaults.selectSubtitle) {")
             .substringBefore("trackSelectionPhases = trackSelectionPhases.apply(defaults)")
         assertTrue(automatic.contains("engine.captureSubtitleSelection()"))
-        assertTrue(automatic.contains("engine.selectSubtitleTrack(subId?.takeIf { it >= 0 }, original)"))
+        assertTrue(automatic.contains("engine.applySubtitleDecision(decision.track.takeIf { it >= 0 }, decision.visible, original)"))
         assertFalse(automatic.contains("beginSubtitleSelection"))
         val manual = screen.substringAfter("onAdjustSubtitleDelay = { delta ->")
             .substringBefore("subtitleStyle = subtitleStyle")

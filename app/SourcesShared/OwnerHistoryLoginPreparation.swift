@@ -29,4 +29,35 @@ struct OwnerHistoryLoginPreparation: Sendable {
         try read.withActive {}
         return Self(acknowledged: acknowledged, account: account, outcome: outcome)
     }
+
+    /// Bounded, value-free reason for the always-on diagnostics log: error domain and case only,
+    /// never URLs, identifiers, tokens or response bytes. A failed history import used to collapse
+    /// to "import unavailable" with no trace of which gate refused the source (#304).
+    static func diagnosticReason(_ error: Error) -> String {
+        switch error {
+        case let failure as VortxNativeOwnerHistorySource.Failure: return "source.\(failure)"
+        case let failure as VortxNativeOwnerHistoryPreparation.Failure: return "preparation.\(failure)"
+        case let failure as XperiencePersistenceFailure: return "export.\(failure)"
+        case let failure as VortxNativeError: return "native.\(VortxNativeError.diagnosticCode(failure))"
+        case let failure as LegacyWatchedBitfieldMigrationEvidence.Failure:
+            if case .admissionRevoked = failure { return "evidence.admissionRevoked" }
+            return "evidence.malformed"
+        case let failure as VortxLegacyWatchedMigration.Failure: return "migration.\(failure)"
+        case is CancellationError: return "cancelled"
+        case let failure as URLError: return "network.\(failure.code.rawValue)"
+        default: return "other.\(String(describing: type(of: error)))"
+        }
+    }
+
+    /// Counts only: what the source gate left out and what is still waiting.
+    static func diagnosticSummary(_ outcome: VortxNativeOwnerHistoryPreparation.Outcome) -> String {
+        let admission = outcome.admission
+        let state: String
+        switch outcome {
+        case .prepared: state = "prepared"
+        case .pending(let pending):
+            state = "pending unresolvedMetadata=\(pending.unresolvedMetadataCount) held=\(pending.heldProjectionCount)"
+        }
+        return "history=\(state) skippedAddons=\(admission.skippedAddons) strippedValues=\(admission.strippedValues)"
+    }
 }
