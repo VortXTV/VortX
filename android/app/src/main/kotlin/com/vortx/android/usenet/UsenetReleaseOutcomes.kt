@@ -1,5 +1,6 @@
 package com.vortx.android.usenet
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -154,28 +155,40 @@ internal class UsenetOutcomeLookups(
 
     /**
      * The viewer's "Forget remembered releases", for the engine's own book: once it forgot, whatever the open
-     * lists learned from it meanwhile is dropped too, so they ask again.
+     * lists learned from it meanwhile is dropped too, so they ask again. It pays a forget owed before it was asked.
      */
     fun forgetOnEngine(scope: CoroutineScope): Job = scope.launch(Dispatchers.IO) {
-        if (runCatching { engine.forget() }.getOrDefault(false)) {
-            memory.engineForgetPaid()
+        val owed = memory.owedEngineForget
+        if (askEngineToForget()) {
+            owed?.let(memory::engineForgot)
             memory.forgetAll()
         }
     }
 
     /**
-     * The account boundary ([UsenetReleaseMemory.activateAccount]): the engine forgets its device-wide book, so
-     * the next owner never reads what the previous one played or lost. When no engine runs, the forget is owed
-     * and the next lookup asks for it first.
+     * The account boundary ([UsenetReleaseMemory.activateAccount], which owed the forget first): the engine
+     * forgets its device-wide book, so the next owner never reads what the previous one played or lost. Until an
+     * engine confirms, the forget stays owed (saved too) and the next lookup asks for it first.
      */
-    fun forgetAtAccountBoundary(): Job? {
-        val scope = boundary ?: run {
-            memory.noteEngineForgetOwed()
-            return null
-        }
-        return scope.launch(Dispatchers.IO) {
-            if (runCatching { engine.forget() }.getOrDefault(false)) memory.engineForgot() else memory.noteEngineForgetOwed()
-        }
+    fun forgetAtAccountBoundary(): Job? = boundary?.launch(Dispatchers.IO) { payEngineForget() }
+
+    /**
+     * Asks the engine to forget the book owed now. The debt is read before the engine is asked, so only a forget
+     * asked after that account boundary pays it. Returns whether nothing is owed now.
+     */
+    private suspend fun payEngineForget(): Boolean {
+        val owed = memory.owedEngineForget ?: return true
+        // A newer account boundary may owe another forget: that one stays owed.
+        return askEngineToForget() && memory.engineForgot(owed)
+    }
+
+    /** True once the engine confirmed it forgot. A cancelled caller stays cancelled. */
+    private suspend fun askEngineToForget(): Boolean = try {
+        engine.forget()
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        false
     }
 
     /**
@@ -188,11 +201,9 @@ internal class UsenetOutcomeLookups(
         if (NativeNzbTransport.outcomeLookup(emptyList(), emptyList(), saved).servers.isEmpty()) {
             return UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(emptyList(), emptyList()))
         }
-        // The engine may still hold the previous account's book: it forgets first, or nothing is asked.
-        if (memory.engineForgetOwed) {
-            if (!runCatching { engine.forget() }.getOrDefault(false)) return UsenetOutcomeEngine.Answer.Unreachable
-            memory.engineForgetPaid()
-        }
+        // The engine may still hold the previous account's book: it forgets first, or nothing is asked and nothing
+        // is taken (with no engine running, an engine without release outcomes, or a failed forget alike).
+        if (!payEngineForget()) return UsenetOutcomeEngine.Answer.Unreachable
         var answer: UsenetOutcomeEngine.Answer = UsenetOutcomeEngine.Answer.Unreachable
         for (batch in urls.chunked(NativeNzbTransport.OUTCOME_LOOKUP_LIMIT)) {
             val known = memory.knownPostHashes(batch).filterNotNull().distinct()

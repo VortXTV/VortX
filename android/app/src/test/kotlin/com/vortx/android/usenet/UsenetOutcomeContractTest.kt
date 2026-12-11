@@ -1,10 +1,13 @@
 package com.vortx.android.usenet
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -34,9 +37,13 @@ class UsenetOutcomeContractTest {
         var value: String? = null
         override fun read(): String? = value
         override fun write(value: String?) { this.value = value }
+        var forgetOwed: String? = null
+        override fun readForgetOwed(): String? = forgetOwed
+        override fun writeForgetOwed(token: String?) { forgetOwed = token }
     }
 
     private fun memory(clock: () -> Long = { now }) = UsenetReleaseMemory(Saved(), owner = { "contract" }, now = clock)
+    private fun memory(saved: Saved) = UsenetReleaseMemory(saved, owner = { "contract" }) { now }
 
     private fun strings(array: JSONArray?): List<String> = array?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
 
@@ -285,8 +292,8 @@ class UsenetOutcomeContractTest {
 
     @After fun leaveAccounts() {
         UsenetOutcomeLookups.install(null)
-        UsenetReleaseMemory.install(null)
         UsenetReleaseMemory.activateAccount(null)
+        UsenetReleaseMemory.install(null)
     }
 
     private suspend fun settle(scope: CoroutineScope) {
@@ -338,6 +345,152 @@ class UsenetOutcomeContractTest {
             assertFalse(memory.engineForgetOwed)
             assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(link)))
         }
+
+    @Test fun `a quit after leaving an account still owes the forget, and no engine verdict is taken until one forgot`() =
+        runBlocking {
+            UsenetReleaseMemory.activateAccount(null)
+            val saved = Saved()
+            val memory = memory(saved)
+            UsenetReleaseMemory.install(memory)
+            // No lookups are installed: the process quits before any engine is asked.
+            UsenetReleaseMemory.activateAccount("account-a")
+            UsenetReleaseMemory.activateAccount("account-b")
+            assertTrue("leaving an account owes the engine forget at once", memory.engineForgetOwed)
+            val relaunched = memory(saved)
+            assertTrue("a quit before any engine took it still owes the forget at the next launch", relaunched.engineForgetOwed)
+            val dead = "https://indexer.example/getnzb/dead-after-boundary.nzb?apikey=K"
+            relaunched.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(dead, fixtureHash,
+                UsenetReleaseMemory.Verdict.DEAD, 1_796_990_000L, 1_799_582_000L)), relaunched.engineGeneration)
+            assertNull("while the forget is owed nothing the engine answers is taken", relaunched.verdict(listOf(dead)))
+            val own = "https://indexer.example/getnzb/played-by-this-owner.nzb?apikey=K"
+            relaunched.recordPlayed(listOf(own), null)
+            assertEquals("the current owner's own marks still read", UsenetReleaseMemory.Verdict.PLAYED,
+                relaunched.verdict(listOf(own)))
+
+            // No engine runs, then one that refuses the forget, then one that takes it.
+            var running = false
+            var confirms = false
+            var forgets = 0
+            val asked = ArrayList<List<String>>()
+            val engine = object : UsenetOutcomeEngine {
+                override suspend fun lookUp(request: NativeNzbTransport.OutcomeLookup): UsenetOutcomeEngine.Answer {
+                    if (!running) return UsenetOutcomeEngine.Answer.Unreachable
+                    asked += request.nzbUrls
+                    return deadAnswer(request)
+                }
+                override fun isAvailable() = running
+                override suspend fun forget(): Boolean {
+                    if (!running) return false
+                    forgets += 1
+                    return confirms
+                }
+            }
+            val lookups = UsenetOutcomeLookups(relaunched, engine, servers = { listOf("nntps://news.example:563/1") })
+            lookups.ask(listOf(dead), "after the boundary", this)?.join()
+            assertTrue("with no engine running nothing is asked and the forget stays owed",
+                asked.isEmpty() && relaunched.engineForgetOwed)
+            running = true
+            lookups.ask(listOf(dead), "after the boundary", this)?.join()
+            assertEquals("a lookup asks the engine to forget first", 1, forgets)
+            assertTrue("and asks nothing when it does not", asked.isEmpty())
+            assertTrue("a failed forget keeps the debt, saved too", relaunched.engineForgetOwed && memory(saved).engineForgetOwed)
+            assertNull(relaunched.verdict(listOf(dead)))
+            confirms = true
+            lookups.ask(listOf(dead), "after the boundary", this)?.join()
+            assertEquals(2, forgets)
+            assertEquals("once an engine takes the forget, the lookup asks", listOf(listOf(dead)), asked)
+            assertFalse("the confirmed forget clears the debt, saved too",
+                relaunched.engineForgetOwed || memory(saved).engineForgetOwed)
+            assertEquals("and the engine's answer is taken", UsenetReleaseMemory.Verdict.DEAD, relaunched.verdict(listOf(dead)))
+        }
+
+    @Test fun `an account left before the memory loaded still owes the forget once the memory is installed`() {
+        UsenetReleaseMemory.activateAccount(null)
+        UsenetReleaseMemory.install(null)
+        UsenetReleaseMemory.activateAccount("account-a")
+        UsenetReleaseMemory.activateAccount(null)
+        val saved = Saved()
+        val memory = memory(saved)
+        assertFalse(memory.engineForgetOwed)
+        UsenetReleaseMemory.install(memory)
+        assertTrue("the memory installed after the boundary owes the forget, saved too",
+            memory.engineForgetOwed && memory(saved).engineForgetOwed)
+        val other = memory(Saved())
+        UsenetReleaseMemory.install(other)
+        assertFalse("the forget is owed once, by the memory installed first after the boundary", other.engineForgetOwed)
+    }
+
+    @Test fun `a lookup during the boundary's forget takes nothing until a forget for the latest account change is confirmed, once`() =
+        runBlocking {
+            UsenetReleaseMemory.activateAccount(null)
+            val saved = Saved()
+            val memory = memory(saved)
+            // Every forget the engine is asked waits for the reply the test gives it.
+            val forgets = Channel<CompletableDeferred<Boolean>>(Channel.UNLIMITED)
+            val asked = ArrayList<List<String>>()
+            val engine = object : UsenetOutcomeEngine {
+                override suspend fun lookUp(request: NativeNzbTransport.OutcomeLookup): UsenetOutcomeEngine.Answer {
+                    synchronized(asked) { asked += request.nzbUrls }
+                    return deadAnswer(request)
+                }
+                override fun isAvailable() = true
+                override suspend fun forget(): Boolean {
+                    val reply = CompletableDeferred<Boolean>()
+                    forgets.send(reply)
+                    return reply.await()
+                }
+            }
+            suspend fun nextForget(what: String): CompletableDeferred<Boolean> =
+                checkNotNull(withTimeoutOrNull(5_000) { forgets.receive() }) { what }
+            val boundary = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val lookups = UsenetOutcomeLookups(memory, engine, servers = { listOf("nntps://news.example:563/1") },
+                boundary = boundary)
+            UsenetReleaseMemory.install(memory)
+            UsenetOutcomeLookups.install(lookups)
+            val dead = "https://indexer.example/getnzb/dead-after-boundary.nzb?apikey=K"
+
+            UsenetReleaseMemory.activateAccount("account-a")
+            UsenetReleaseMemory.activateAccount("account-b")
+            val first = nextForget("leaving an account asks the engine to forget")
+            val during = lookups.ask(listOf(dead), "during the forget", this)
+            nextForget("a lookup while the boundary's forget runs asks the engine to forget first").complete(false)
+            during?.join()
+            assertTrue("a lookup that starts while the forget runs asks and takes nothing until a forget is confirmed",
+                synchronized(asked) { asked.isEmpty() } && memory.verdict(listOf(dead)) == null && memory.engineForgetOwed)
+
+            // A second account change while the first one's forget still runs, and no engine takes its own.
+            UsenetReleaseMemory.activateAccount("account-c")
+            nextForget("the second account change asks the engine to forget").complete(false)
+            first.complete(true)
+            settle(boundary)
+            assertTrue("the first of two quick account changes confirming its forget does not pay the second one's",
+                memory.engineForgetOwed && memory(saved).engineForgetOwed)
+
+            // A lookup pays the debt while the boundary's own forget runs. The boundary's confirmation after that
+            // changes nothing: the debt is cleared once.
+            UsenetReleaseMemory.activateAccount("account-d")
+            val third = nextForget("the third account change asks the engine to forget")
+            val paying = lookups.ask(listOf(dead), "paying the forget", this)
+            nextForget("the lookup asks the engine to forget first").complete(true)
+            paying?.join()
+            assertEquals("a lookup during the boundary's forget pays the debt itself, then asks",
+                listOf(listOf(dead)), synchronized(asked) { asked.toList() })
+            assertFalse(memory.engineForgetOwed)
+            assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(dead)))
+            val settled = memory.revision
+            third.complete(true)
+            settle(boundary)
+            assertEquals("the boundary's own confirmation after that changes nothing", settled, memory.revision)
+            assertFalse("the debt is cleared once, and stays cleared after a restart",
+                memory.engineForgetOwed || memory(saved).engineForgetOwed)
+            assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(dead)))
+        }
+
+    private fun deadAnswer(request: NativeNzbTransport.OutcomeLookup) = UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(
+        request.nzbUrls.map { link ->
+            if (link.contains("dead")) ReleaseOutcome.Dead(fixtureHash, 1_796_990_000L, 1_799_582_000L) else null
+        },
+        request.postHashes.map { null }))
 
     @Test fun `forgetting remembered releases asks the engine to forget its own and the lists ask again`() = runBlocking {
         val memory = memory()

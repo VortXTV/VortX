@@ -26,6 +26,8 @@ class SourceListVerdictLabelsTest {
         val memory = UsenetReleaseMemory(object : UsenetReleaseMemory.Storage {
             override fun read(): String? = saved
             override fun write(value: String?) { saved = value }
+            override fun readForgetOwed(): String? = null
+            override fun writeForgetOwed(token: String?) = Unit
         }) { 1_800_000_000_000L }
         memory.recordPlayed(second.usenetUrls, null)
         return memory.snapshot()

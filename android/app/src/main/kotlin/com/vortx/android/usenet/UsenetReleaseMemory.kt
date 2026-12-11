@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.UUID
 
 /**
  * What this device remembers about usenet releases it tried: a release whose articles were missing on every
@@ -26,6 +27,10 @@ import java.security.MessageDigest
  * new provider may carry what the old ones lost). Thread-safe; reads never touch storage. Mirrors the Apple
  * `UsenetReleaseMemory`.
  *
+ * Leaving a signed-in account owes the engine's forget of its device-wide book ([activateAccount]). The debt is
+ * saved before the engine is asked and stays owed across a quit until an engine confirms it; meanwhile nothing
+ * the engine answers is taken, and every lookup asks the engine to forget first ([UsenetOutcomeLookups]).
+ *
  * The memory belongs to one owner: the signed-in account, or the signed-out device ([activateAccount]). Only
  * that owner reads it. Another account on the device sees an empty memory, because a played mark is viewing
  * history and a dead verdict was found on providers the next account may not share, and its first outcome
@@ -41,17 +46,27 @@ class UsenetReleaseMemory(
 ) {
     enum class Verdict(val wire: String) { DEAD("dead"), PLAYED("played") }
 
-    /** Where the memory's one JSON value lives. Null clears it. */
+    /** Where the memory's one JSON value lives, and the engine forget owed apart from it. Null clears either. */
     interface Storage {
         fun read(): String?
         fun write(value: String?)
+        /** The token of the account boundary whose engine forget no engine confirmed yet. */
+        fun readForgetOwed(): String?
+        /** Written before the engine is asked, and on disk before it returns. */
+        fun writeForgetOwed(token: String?)
     }
 
-    /** The device store, one private preferences key. */
+    /** The device store: private preferences keys. */
     class PreferencesStorage(private val preferences: SharedPreferences) : Storage {
         override fun read(): String? = preferences.getString(STORE_KEY, null)
         override fun write(value: String?) {
             preferences.edit().apply { if (value == null) remove(STORE_KEY) else putString(STORE_KEY, value) }.apply()
+        }
+        override fun readForgetOwed(): String? = preferences.getString(FORGET_OWED_KEY, null)
+        override fun writeForgetOwed(token: String?) {
+            // Committed, not applied: a crash right after the account boundary must still find the debt.
+            preferences.edit().apply { if (token == null) remove(FORGET_OWED_KEY) else putString(FORGET_OWED_KEY, token) }
+                .commit()
         }
     }
 
@@ -125,8 +140,12 @@ class UsenetReleaseMemory(
     private var engine = Engine()
     /** Whether the engine last asked marks releases missing on every provider (it advertises release outcomes). */
     @Volatile private var marksMissing = false
-    /** An account boundary found no engine to forget its book: the next lookup asks it to forget first. */
-    @Volatile private var forgetOwed = false
+    /**
+     * The token of the account boundary whose engine forget no engine confirmed yet, saved too ([Storage]); null
+     * when none is owed. Written only under [lock], with the saved value, so the two never disagree. A value that
+     * cannot be read is owed: one more forget costs less than taking a stale book.
+     */
+    @Volatile private var forgetOwed: String? = runCatching { storage.readForgetOwed() }.getOrElse { "unreadable" }
     private var changes = 0L
     private var captured: Snapshot? = null
     private val revisions = MutableStateFlow(0L)
@@ -221,16 +240,17 @@ class UsenetReleaseMemory(
     // ---- Engine answers (in memory only) ----
 
     /**
-     * Take the engine's answers for listed links. A link answered again replaces its earlier answer; a link the
-     * engine judged with no verdict standing stays answered. With [generation], the answers are taken only while
-     * no forget, provider or account change came after the lookup was asked ([engineGeneration] when it was), so
-     * an answer about the previous account's book is dropped. A link the engine names another post for than this
-     * device tied it to is no longer tied to that post.
+     * Take the engine's answers for listed links, never while a forget is owed ([engineForgetOwed]). A link answered
+     * again replaces its earlier answer; a link the engine judged with no verdict standing stays answered. With
+     * [generation], the answers are taken only while no forget, provider or account change came after the lookup
+     * was asked ([engineGeneration] when it was), so an answer about the previous account's book is dropped. A link
+     * the engine names another post for than this device tied it to is no longer tied to that post.
      */
     fun applyEngineAnswers(answers: List<EngineAnswer>, generation: Long? = null) {
         var taken = true
         changeEngine { engine ->
-            if (generation != null && generation != engine.generation) {
+            // While a forget is owed the answers may come from the previous account's book: nothing is taken.
+            if (forgetOwed != null || (generation != null && generation != engine.generation)) {
                 taken = false
                 return@changeEngine engine
             }
@@ -261,18 +281,47 @@ class UsenetReleaseMemory(
     /** What the local engine said about release outcomes: it answered (true) or does not advertise them. */
     fun noteEngineMarksMissing(marks: Boolean) { marksMissing = marks }
 
-    /** The previous account's book may still be in the engine. Until it forgot, nothing it answers is taken. */
-    val engineForgetOwed: Boolean get() = forgetOwed
+    /**
+     * The previous account's book may still be in the engine. Until an engine confirms it forgot, nothing it answers
+     * is taken ([applyEngineAnswers]), and a lookup asks it to forget first.
+     */
+    val engineForgetOwed: Boolean get() = forgetOwed != null
 
-    internal fun noteEngineForgetOwed() { forgetOwed = true }
+    /** The debt owed now, null when none. Read it before asking the engine to forget, then pass it to [engineForgot]. */
+    internal val owedEngineForget: String? get() = forgetOwed
 
-    /** The engine forgot the book owed since the last account boundary. */
-    internal fun engineForgetPaid() { forgetOwed = false }
+    /**
+     * Leaving a signed-in account ([activateAccount]): the engine forget is owed, saved before anything else, and
+     * every answer the engine gave is dropped, so the open lists ask again.
+     */
+    internal fun oweEngineForget() {
+        synchronized(lock) {
+            val token = UUID.randomUUID().toString()
+            runCatching { storage.writeForgetOwed(token) }
+            forgetOwed = token
+            engine = engine.copy(answers = emptyMap(), stale = emptySet(), generation = engine.generation + 1)
+            changes += 1
+            captured = null
+        }
+        revisions.value = revision
+    }
 
-    /** The engine forgot its book: what the open lists learned from it goes, and they ask again. */
-    internal fun engineForgot() {
-        forgetOwed = false
-        dropEngineAnswers()
+    /**
+     * An engine confirmed a forget asked after [owed] was read. That debt is paid unless a newer account boundary owes
+     * another; the first confirmation clears it, saved too, and any later one changes nothing. Returns whether nothing
+     * is owed now.
+     */
+    internal fun engineForgot(owed: String): Boolean {
+        synchronized(lock) {
+            if (forgetOwed != owed) return forgetOwed == null
+            runCatching { storage.writeForgetOwed(null) }
+            forgetOwed = null
+            // The lists rebuild, and a lookup that found the forget owed asks again.
+            changes += 1
+            captured = null
+        }
+        revisions.value = revision
+        return true
     }
 
     /** A play attempt may have changed what the engine remembers for these links: drop their answers, ask again. */
@@ -359,12 +408,25 @@ class UsenetReleaseMemory(
         /** How many engine answers and post hashes are held in memory before they are dropped and asked again. */
         private const val ENGINE_CAPACITY = 4_096
 
+        const val FORGET_OWED_KEY = "vortx.usenetReleaseMemory.engineForgetOwed"
+
         @Volatile private var installed: UsenetReleaseMemory? = null
+        /** An account was left before the memory was installed: the memory installed next owes the forget. */
+        private var forgetOwedBeforeInstall = false
 
         /** The process memory, installed once by the application. Null in plain unit tests. */
         fun installed(): UsenetReleaseMemory? = installed
-        /** Installs the process memory; null removes it (unit tests). */
-        fun install(memory: UsenetReleaseMemory?) { installed = memory }
+
+        /**
+         * Installs the process memory. An account left before it was installed (the memory loads off the main
+         * thread) leaves the forget owed on it, before any lookup can use it. Null removes the memory and that
+         * pending forget (unit tests).
+         */
+        fun install(memory: UsenetReleaseMemory?) = synchronized(ownerLock) {
+            if (forgetOwedBeforeInstall) memory?.oweEngineForget()
+            forgetOwedBeforeInstall = false
+            installed = memory
+        }
 
         private const val SIGNED_OUT_OWNER = "signed-out"
         private val ownerLock = Any()
@@ -377,15 +439,23 @@ class UsenetReleaseMemory(
          */
         fun activateAccount(accountId: String?) {
             val next = accountId?.takeIf { it.isNotBlank() }
-            val previous = synchronized(ownerLock) {
+            var leaving = false
+            val memory = synchronized(ownerLock) {
                 if (next == activeAccountScope) return
-                activeAccountScope.also { activeAccountScope = next }
+                // Leaving a signed-in account (signing out, another account): the engine's device-wide book of
+                // releases goes too, so the next owner never reads what this account played or lost. The forget
+                // is owed (and saved) before the next owner is visible and before the engine is asked. Signing in
+                // from the signed-out device (and the restore at launch) keeps the book.
+                leaving = activeAccountScope != null
+                if (leaving) {
+                    val current = installed
+                    if (current != null) current.oweEngineForget() else forgetOwedBeforeInstall = true
+                }
+                activeAccountScope = next
+                installed
             }
-            installed?.ownerChanged()
-            // Leaving a signed-in account (signing out, another account): the engine's device-wide book of
-            // releases goes too, so the next owner never reads what this account played or lost. Signing in
-            // from the signed-out device (and the restore at launch) keeps it.
-            if (previous != null) UsenetOutcomeLookups.installed()?.forgetAtAccountBoundary()
+            memory?.ownerChanged()
+            if (leaving) UsenetOutcomeLookups.installed()?.forgetAtAccountBoundary()
         }
 
         /**
