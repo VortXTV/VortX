@@ -88,13 +88,14 @@ function resolution(t: string): number {
   return 100; // unknown: below any labelled stream
 }
 
-/** A short resolution tag for the Watch button ("4K" / "1080p" / ...), or "Best" when unknown. */
+/** A short resolution tag ("4K" / "1080p" / ...), or "Other" when the release names none: an untagged
+ *  source is of unknown quality, not the best one, so its row draws no quality pill. */
 export function qualityLabel(s: Stream): string {
   const t = qualityText(s);
   const r = explicitResolution(t);
   if (r !== null) return r >= 4000 ? "4K" : `${r}p`;
   if (bounded(t, "4k") || bounded(t, "uhd")) return "4K";
-  return "Best";
+  return "Other";
 }
 
 function sizeGB(t: string): number {
@@ -302,11 +303,13 @@ export function pickPreferred(groups: RankedGroup[], maxRes: number): Stream | u
   return pool.reduce((b, s) => (score(s) > score(b) ? s : b));
 }
 
-/** Enriched label for the Watch button, from the EXACT stream best() plays ("4K - HDR - Remux"). */
+/** Enriched label for the Watch button, from the EXACT stream best() plays ("4K - HDR - Remux"). The
+ *  Watch wording keeps its leading "Best" when the quality is unknown. */
 export function watchLabel(s: Stream): string {
   const t = qualityText(s);
-  const tags = [qualityLabel(s)];
-  if (t.includes("dolby vision") || t.includes("dolbyvision") || t.includes("dovi")) tags.push("DV");
+  const label = qualityLabel(s);
+  const tags = [label === "Other" ? "Best" : label];
+  if (isDolbyVisionDisplay(t)) tags.push("DV");
   else if (t.includes("hdr")) tags.push("HDR");
   if (t.includes("remux")) tags.push("Remux");
   else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
@@ -391,6 +394,342 @@ export function sourceTagList(s: Stream): string[] {
 
 export function sourceTags(s: Stream): string {
   return sourceTagList(s).join(" · ");
+}
+
+// ---- Row facts: the pills and the quiet facts line on one source row ------------------------------
+// The same rules as the Apple and Android rankers (StreamRanking.flavorTags and rowFacts there). The shared
+// corpus test/fixtures/source-row-facts-v1.json holds all three to the same pills and facts. Display only:
+// ranking, Watch, the quality picker and the Streams filters keep reading qualityText exactly as before.
+
+/** A pattern matched only at delimiter boundaries, compiled once. */
+function boundedPattern(pattern: string): RegExp {
+  return new RegExp(`(?<![a-z0-9])(?:${pattern})(?![a-z0-9])`);
+}
+
+const TEMPLATE_BLOB_RE = /\{[^{}]*\}/g;
+const CONTAINER_EXTENSION_RE = /\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])/g;
+
+/** The quality text the way the Apple ranker reads it: add-on template blobs ("{...}") and container
+ *  extensions removed, so a ".ts" file is not a TeleSync and a leaked template is not a size or a format.
+ *  Row facts only: the web-ready checks must still see ".mkv" in qualityText. */
+function rowText(s: Stream): string {
+  let text = qualityText(s);
+  for (let pass = 0; pass < 4 && text.includes("{"); pass++) {
+    const next = text.replace(TEMPLATE_BLOB_RE, " ");
+    if (next === text) break;
+    text = next;
+  }
+  return text.replace(CONTAINER_EXTENSION_RE, "");
+}
+
+// Dolby Vision as the row and the Watch text show it. A profile number counts only next to DV ("dv p8",
+// "dvp8.1") or with its FEL or MEL layer ("p7 fel"), so a bare "p5" in a release name is not DV.
+const DOLBY_VISION_DISPLAY_RE =
+  /(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)/;
+
+export function isDolbyVisionDisplay(text: string): boolean {
+  return DOLBY_VISION_DISPLAY_RE.test(text.toLowerCase());
+}
+
+const HDR10_PLUS_SHORT_RE = boundedPattern("hdr10p");
+const DTS_HD_MA_RE = /dts[ .-]?hd[ .-]?ma/;
+// "DD5.1" and "DD 2.0" are Dolby Digital; "DDP5.1" is not (it reads as DD+ first).
+const DOLBY_DIGITAL_RE = /(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))/;
+// A channel layout, never part of a bigger number or a size: "17.1 GB", "7.1 GB" and "p7.1080p" are not 7.1.
+const CHANNELS_7_1_RE = /(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
+const CHANNELS_5_1_RE = /(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
+const AVC_RE = boundedPattern("avc");
+
+function audioFormatTag(t: string): string | null {
+  if (t.includes("atmos")) return "Atmos";
+  if (t.includes("truehd") || t.includes("true-hd")) return "TrueHD";
+  if (DTS_HD_MA_RE.test(t)) return "DTS-HD MA";
+  if (t.includes("dts-hd") || t.includes("dts hd") || t.includes("dtshd")) return "DTS-HD";
+  if (t.includes("dts")) return "DTS";
+  if (t.includes("eac3") || t.includes("e-ac3") || t.includes("ddp") || t.includes("dd+")) return "DD+";
+  if (t.includes("ac3") || DOLBY_DIGITAL_RE.test(t)) return "DD";
+  if (t.includes("aac")) return "AAC";
+  return null;
+}
+
+function channelTag(t: string): string | null {
+  if (CHANNELS_7_1_RE.test(t)) return "7.1";
+  if (CHANNELS_5_1_RE.test(t)) return "5.1";
+  return null;
+}
+
+function videoCodecTag(t: string): string | null {
+  if (t.includes("hevc") || t.includes("x265") || t.includes("h265") || t.includes("h.265")) return "HEVC";
+  if (t.includes("av1")) return "AV1";
+  if (t.includes("x264") || t.includes("h264") || t.includes("h.264") || AVC_RE.test(t)) return "H.264";
+  return null;
+}
+
+const JUNK_CAM_RE = boundedPattern(String.raw`h[dq][ .\-_]?cam(rip)?|cam[ .\-_]?rip|s[ .\-]+print`);
+const JUNK_TS_RE = boundedPattern(String.raw`telesynch?|hd[ .\-_]?ts(rip)?|ts[ .\-_]?rip`);
+const JUNK_TC_RE = boundedPattern(String.raw`telecine|hd[ .\-_]?tc`);
+const JUNK_SCR_RE = boundedPattern(String.raw`(dvd|bd|br|web|hd)[ .\-_]?scr|p(re)?dvd(rip)?`);
+const JUNK_R5_RE = boundedPattern("r5");
+// Negation guard: "real 4K, NOT upscaled" advertises the opposite.
+const JUNK_UPSCALED_RE = boundedPattern(
+  String.raw`1xbet|read[ .\-_]?note|(?<!not[ .\-_])(?<!non[ .\-_])(upscaled?|up[ .\-_]?rez)|ai[ .\-_]?(upscaled?|enhanced?)|re[ .\-_]?graded?`,
+);
+const GOOD_SOURCE_RE = boundedPattern(String.raw`b[dr][ .\-_]?rip|web[ .\-_]?(dl|rip)?|hdtv|dvd[ .\-_]?rip`);
+const BARE_CAM_RE = boundedPattern("cam");
+const BARE_TS_RE = boundedPattern("ts");
+const BARE_SCR_RE = boundedPattern("scr");
+
+/** Theatrical-rip or fake-release class (CAM, TS, TC, SCR, Workprint, R5, Upscaled), null for anything
+ *  legitimate. Long forms always count; the bare cam, ts and scr tokens count only when nothing marks the
+ *  release as a real source, so "Cam.2018.1080p.WEB-DL" stays a WEB-DL. */
+function junkClass(t: string): string | null {
+  if (JUNK_CAM_RE.test(t)) return "CAM";
+  if (JUNK_TS_RE.test(t)) return "TS";
+  if (JUNK_TC_RE.test(t)) return "TC";
+  // "screener" by substring: run-together forms (DVDScreener) defeat the boundary check.
+  if (t.includes("screener") || JUNK_SCR_RE.test(t)) return "SCR";
+  if (t.includes("workprint")) return "Workprint";
+  if (JUNK_R5_RE.test(t)) return "R5";
+  if (JUNK_UPSCALED_RE.test(t)) return "Upscaled";
+  const goodSource = t.includes("remux") || t.includes("bluray") || t.includes("blu-ray") || GOOD_SOURCE_RE.test(t);
+  if (goodSource) return null;
+  if (BARE_CAM_RE.test(t)) return "CAM";
+  if (BARE_TS_RE.test(t)) return "TS";
+  if (BARE_SCR_RE.test(t)) return "SCR";
+  return null;
+}
+
+/** The parsed tags without the resolution: class, Dolby Vision, HDR, audio, channels, codec, Cached and a
+ *  junk class. "Cached" uses the same cache reading as ranking and the instant-only filter. */
+function flavorTagsIn(s: Stream, t: string): string[] {
+  const tags: string[] = [];
+  if (t.includes("remux")) tags.push("Remux");
+  else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
+  else if (t.includes("web")) tags.push("WEB");
+  // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so DV is additive.
+  if (isDolbyVisionDisplay(t)) tags.push("DV");
+  if (t.includes("hdr10+") || t.includes("hdr10plus") || HDR10_PLUS_SHORT_RE.test(t)) tags.push("HDR10+");
+  else if (t.includes("hdr10")) tags.push("HDR10");
+  else if (t.includes("hdr")) tags.push("HDR");
+  const parsed = [audioFormatTag(t), channelTag(t), videoCodecTag(t)];
+  for (const tag of parsed) if (tag) tags.push(tag);
+  if (isCached(s, qualityText(s))) tags.push("Cached");
+  const junk = junkClass(t);
+  if (junk) tags.push(junk);
+  return tags;
+}
+
+export function flavorTags(s: Stream): string[] {
+  return flavorTagsIn(s, rowText(s));
+}
+
+function sizeText(t: string): string | null {
+  const gb = /(\d+(?:\.\d+)?)\s*(gb|gib)/.exec(t);
+  if (gb) return gb[0].toUpperCase().replace("GIB", "GB");
+  const mb = /(\d+(?:\.\d+)?)\s*(mb|mib)/.exec(t);
+  return mb ? mb[0].toUpperCase().replace("MIB", "MB") : null;
+}
+
+const SEEDER_CAP = 1_000_000;
+const INT64_MAX_DIGITS = "9223372036854775807";
+const SEEDER_COUNT_RES: readonly RegExp[] = [/👤[:\s]*([0-9]+)/, /(?<![a-z0-9])seed(er)?s?\s*:\s*([0-9]+)/];
+// Seeds without a colon only before a peers or leechers count, so "The Bad Seed 2018" is never 2018 seeders.
+const DISPLAY_SEEDERS_RE = /(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,\/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))/;
+
+/** The colon or emoji seeder count ("Seeders: 47", "👤 47"), read the way the app rankers read it: a count
+ *  past the largest whole number they hold is no count, any other is capped at a million. */
+function seederCount(t: string): number | null {
+  for (const re of SEEDER_COUNT_RES) {
+    const match = re.exec(t);
+    if (!match) continue;
+    const digits = match[0].replace(/[^0-9]/g, "").replace(/^0+(?=[0-9])/, "");
+    const tooLarge =
+      digits.length > INT64_MAX_DIGITS.length || (digits.length === INT64_MAX_DIGITS.length && digits > INT64_MAX_DIGITS);
+    return tooLarge ? null : Math.min(Number(digits), SEEDER_CAP);
+  }
+  return null;
+}
+
+function displaySeedersIn(t: string): number | null {
+  const counted = seederCount(t);
+  if (counted !== null) return counted;
+  const match = DISPLAY_SEEDERS_RE.exec(t);
+  return match ? Math.min(Number(match[1]), SEEDER_CAP) : null;
+}
+
+/** The seeder count a row shows: the colon or emoji count first, else "Seeds 212 Peers 19". Display only. */
+export function displaySeeders(s: Stream): number | null {
+  return displaySeedersIn(rowText(s));
+}
+
+/** "1 seeder", "1,402 seeders": grouped the same way on every platform, whatever the browser's locale. */
+export function seedersText(n: number): string {
+  if (n === 1) return "1 seeder";
+  return `${String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",")} seeders`;
+}
+
+// Audio language markers per code, the app rankers' table: whole words by substring, short tokens (up to
+// three characters, flags and CJK included) at boundaries. Sorted by code.
+const LANGUAGE_TOKENS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["ar", ["arabic", "العربية"]],
+  ["de", ["german", "deutsch"]],
+  ["en", ["english", "🇬🇧", "🇺🇸"]],
+  ["es", ["spanish", "español", "espanol", "castellano", "latino"]],
+  ["fr", ["french", "français", "francais", "truefrench", "vostfr"]],
+  ["hi", ["hindi", "🇮🇳"]],
+  ["it", ["italian", "italiano"]],
+  ["ja", ["japanese", "日本", "日本語"]],
+  ["ko", ["korean", "한국", "korsub"]],
+  ["pt", ["portuguese", "português", "portugues", "dublado", "legendado"]],
+  ["ru", ["russian", "русск"]],
+  ["zh", ["chinese", "mandarin", "cantonese", "中文", "中字", "国语", "粤语", "简体", "繁體"]],
+];
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const LANGUAGE_MATCHERS: ReadonlyArray<readonly [string, ReadonlyArray<(t: string) => boolean>]> = LANGUAGE_TOKENS.map(
+  ([code, tokens]) => [
+    code,
+    tokens.map((token) => {
+      if (Array.from(token).length > 3) return (t: string) => t.includes(token);
+      const re = boundedPattern(escapeRegExp(token));
+      return (t: string) => re.test(t);
+    }),
+  ],
+);
+
+/** The audio language codes a release advertises, sorted. */
+function languageCodesAdvertised(t: string): string[] {
+  return LANGUAGE_MATCHERS.filter(([, matchers]) => matchers.some((claims) => claims(t))).map(([code]) => code);
+}
+
+const RANGE_TAGS: ReadonlySet<string> = new Set(["DV", "HDR10+", "HDR10", "HDR"]);
+const AUDIO_TAGS: ReadonlySet<string> = new Set(["Atmos", "TrueHD", "DTS-HD MA", "DTS-HD", "DTS", "DD+", "DD", "AAC"]);
+const CHANNEL_TAGS: ReadonlySet<string> = new Set(["7.1", "5.1"]);
+const CLASS_TAGS: ReadonlySet<string> = new Set(["Remux", "BluRay", "WEB"]);
+const CODEC_TAGS: ReadonlySet<string> = new Set(["HEVC", "AV1", "H.264"]);
+const JUNK_WORDS: ReadonlyMap<string, string> = new Map([
+  ["CAM", "CAM"],
+  ["TS", "TELESYNC"],
+  ["TC", "TELECINE"],
+  ["SCR", "SCREENER"],
+  ["Workprint", "WORKPRINT"],
+  ["R5", "R5"],
+  ["Upscaled", "UPSCALED"],
+]);
+const MAX_RANGE_PILLS = 2;
+const FACTS_SEPARATOR = " · ";
+
+/** What one source row shows after the add-on and TORRENT badges. */
+export interface SourceRowFacts {
+  /** The quality pill ("4K", "1080p"), or null when the quality is unknown: no pill. */
+  quality: string | null;
+  /** Up to two range pills, then the audio pill ("ATMOS 7.1") or a plain junk word ("TELESYNC"). */
+  pills: string[];
+  /** Source class, codec, size, seeders (torrents only) and the advertised audio languages. */
+  facts: string[];
+  /** The facts joined for the row's quiet line, empty when there are none. */
+  factsLine: string;
+  /** The add-on marks the source cached, or it is a plain link. */
+  showsCached: boolean;
+}
+
+/** The viewer's audio language first, then the rest in sorted order. */
+function viewerLanguageFirst(codes: string[], viewerLang: string): string[] {
+  const viewer = viewerLang.trim().toLowerCase();
+  return [...codes.filter((code) => code === viewer), ...codes.filter((code) => code !== viewer)];
+}
+
+/** One parse of a stream into its row pills and facts. `viewerLang` is the audio language setting ("" when
+ *  none), which leads the advertised language codes. */
+export function rowFacts(s: Stream, viewerLang = ""): SourceRowFacts {
+  const t = rowText(s);
+  const tags = flavorTagsIn(s, t);
+  const label = qualityLabel(s);
+  const junkWord = tags.map((tag) => JUNK_WORDS.get(tag)).find((word) => word !== undefined) ?? null;
+  const format = tags.find((tag) => AUDIO_TAGS.has(tag));
+  const channels = tags.find((tag) => CHANNEL_TAGS.has(tag));
+  const audioPill = [format?.toUpperCase(), channels].filter((part) => part).join(" ");
+  const lastPill = junkWord ?? audioPill;
+  const pills = [...tags.filter((tag) => RANGE_TAGS.has(tag)).slice(0, MAX_RANGE_PILLS), ...(lastPill ? [lastPill] : [])];
+
+  const size = sizeText(t);
+  const seeders = isTorrent(s) ? displaySeedersIn(t) : null;
+  const languages = viewerLanguageFirst(languageCodesAdvertised(t), viewerLang);
+  const facts = [
+    ...tags.filter((tag) => CLASS_TAGS.has(tag)),
+    ...tags.filter((tag) => CODEC_TAGS.has(tag)),
+    ...(size ? [size] : []),
+    ...(seeders !== null ? [seedersText(seeders)] : []),
+    ...(languages.length ? [languages.map((code) => code.toUpperCase()).join(" ")] : []),
+  ];
+  return {
+    quality: label === "Other" ? null : label,
+    pills,
+    facts,
+    factsLine: facts.join(FACTS_SEPARATOR),
+    showsCached: tags.includes("Cached"),
+  };
+}
+
+// ---- Spoken row facts (the row's screen reader label) -------------------------------------------
+
+const SPOKEN_FORMATS: ReadonlyMap<string, string> = new Map([
+  ["DV", "Dolby Vision"],
+  ["HDR10+", "HDR10 plus"],
+  ["ATMOS", "Dolby Atmos"],
+  ["TRUEHD", "Dolby TrueHD"],
+  ["DTS-HD MA", "DTS-HD Master Audio"],
+  ["DD+", "Dolby Digital Plus"],
+  ["DD", "Dolby Digital"],
+  ["CAM", "camera recording"],
+  ["TELESYNC", "telesync"],
+  ["TELECINE", "telecine"],
+  ["SCREENER", "screener"],
+  ["WORKPRINT", "workprint"],
+  ["UPSCALED", "upscaled"],
+  ["Remux", "remux"],
+  ["BluRay", "Blu-ray"],
+  ["WEB", "web"],
+  ["Direct", "direct"],
+]);
+const LANGUAGE_NAMES: ReadonlyMap<string, string> = new Map([
+  ["AR", "Arabic"],
+  ["DE", "German"],
+  ["EN", "English"],
+  ["ES", "Spanish"],
+  ["FR", "French"],
+  ["HI", "Hindi"],
+  ["IT", "Italian"],
+  ["JA", "Japanese"],
+  ["KO", "Korean"],
+  ["PT", "Portuguese"],
+  ["RU", "Russian"],
+  ["ZH", "Chinese"],
+]);
+
+function spokenList(words: string[]): string {
+  return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+
+function spokenPiece(piece: string): string {
+  const audio = /^(.+) ([57]\.1)$/.exec(piece);
+  if (audio) return `${SPOKEN_FORMATS.get(audio[1]) ?? audio[1]} ${audio[2]}`;
+  const size = /^([0-9.]+) (GB|MB)$/.exec(piece);
+  if (size) return `${size[1]} ${size[2] === "GB" ? "gigabytes" : "megabytes"}`;
+  const codes = piece.split(" ");
+  if (codes.every((code) => LANGUAGE_NAMES.has(code))) {
+    return `audio in ${spokenList(codes.map((code) => LANGUAGE_NAMES.get(code) ?? code))}`;
+  }
+  return SPOKEN_FORMATS.get(piece) ?? piece;
+}
+
+/** The row's pills and facts with formats spelled out for a screen reader: "Dolby Vision, HDR10 plus,
+ *  Dolby Atmos 5.1, web, HEVC, 18.4 gigabytes, 212 seeders, audio in English and Spanish". */
+export function spokenRowFacts(facts: SourceRowFacts): string {
+  return [...facts.pills, ...facts.facts].map(spokenPiece).join(", ");
 }
 
 // ---- Source filtering (the Streams settings group) ----------------------------------------------

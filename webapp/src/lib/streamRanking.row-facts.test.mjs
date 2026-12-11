@@ -1,0 +1,107 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+
+// The shared source row facts corpus run against the real web ranker. The Apple and Android runners read
+// the same file (test/fixtures/source-row-facts-v1.json), so all three print the same pills and facts.
+registerHooks({ resolve(specifier, context, next) {
+  if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+    const url = new URL(specifier + ".ts", context.parentURL);
+    if (existsSync(fileURLToPath(url))) return { url: url.href, shortCircuit: true };
+  }
+  return next(specifier, context);
+} });
+const ranking = await import("./streamRanking.ts");
+const fixture = JSON.parse(readFileSync(new URL("../../../test/fixtures/source-row-facts-v1.json", import.meta.url), "utf8"));
+const viewer = fixture.conventions.viewerAudioLanguages[0];
+const webCases = fixture.cases.filter((c) => c.platforms.includes("web"));
+const byId = (id) => fixture.cases.find((c) => c.id === id);
+
+/** Every web case whose reading differs from the fixture, as "id: got ... want ...". */
+function mismatches(read, want) {
+  const bad = [];
+  for (const c of webCases) {
+    const got = read(c.stream);
+    const expected = want(c.expect);
+    if (!isDeepStrictEqual(got, expected)) bad.push(`${c.id}: got ${JSON.stringify(got)} want ${JSON.stringify(expected)}`);
+  }
+  return bad;
+}
+
+function expectEveryCase(field, read, want) {
+  const bad = mismatches(read, want);
+  assert.equal(bad.length, 0, `${field} differs on ${bad.length} of ${webCases.length} cases:\n${bad.join("\n")}`);
+}
+
+test("the shared fixture is the version this runner reads", () => {
+  assert.equal(fixture.schemaVersion, 1);
+  assert.equal(fixture.conventions.factsSeparator, " · ");
+  assert.equal(webCases.length, 47);
+  assert.ok(!webCases.some((c) => c.stream.vortxProvider), "the web has no media server rows");
+});
+
+test("an unknown resolution reads Other, so the row draws no quality pill", () => {
+  expectEveryCase("qualityLabel", (s) => ranking.qualityLabel(s), (e) => e.qualityLabel);
+});
+
+test("the Watch text marks Dolby Vision with the display test and keeps Best for an unknown quality", () => {
+  // The Watch wording does not change on any platform, so the web keeps its leading "Best".
+  expectEveryCase("watchLabel", (s) => ranking.watchLabel(s), (e) => e.watchLabel.replace(/^Other/, "Best"));
+});
+
+test("flavour tags read DVHDR, BL+RPU, HDR10P, DTS-HD MA, DD5.1 and AVC, and a size is not a channel layout", () => {
+  expectEveryCase("flavorTags", (s) => ranking.flavorTags(s), (e) => e.flavorTags);
+});
+
+test("the row pills are the quality, then up to two ranges, then the audio or a plain junk word", () => {
+  expectEveryCase("quality pill", (s) => ranking.rowFacts(s, viewer).quality, (e) => e.qualityPill);
+  expectEveryCase("trailing pills", (s) => ranking.rowFacts(s, viewer).pills, (e) => e.trailingPills);
+});
+
+test("the facts line holds class, codec, size, seeders on torrents and the advertised languages, viewer first", () => {
+  expectEveryCase("facts", (s) => ranking.rowFacts(s, viewer).facts, (e) => e.facts);
+  expectEveryCase("factsLine", (s) => ranking.rowFacts(s, viewer).factsLine, (e) => e.factsLine);
+});
+
+test("the row shows CACHED only from the add-on's cache markers or a plain link", () => {
+  expectEveryCase("showsCached", (s) => ranking.rowFacts(s, viewer).showsCached, (e) => e.showsCached);
+});
+
+test("display seeders read seeds without a colon only before peers or leechers, capped at a million", () => {
+  expectEveryCase("displaySeeders", (s) => ranking.displaySeeders(s), (e) => e.displaySeeders);
+});
+
+test("the display Dolby Vision test ignores bare profile tokens", () => {
+  assert.equal(fixture.displayDolbyVision.length, 19);
+  const bad = fixture.displayDolbyVision
+    .filter((d) => ranking.isDolbyVisionDisplay(d.text) !== d.display)
+    .map((d) => `${JSON.stringify(d.text)}: want ${d.display} (${d.note})`);
+  assert.equal(bad.length, 0, bad.join("\n"));
+});
+
+test("without a viewer language the advertised languages are only sorted", () => {
+  const c = byId("languages-viewer-first");
+  assert.deepEqual(c.expect.languageCodes, ["en", "de"]);
+  assert.equal(ranking.rowFacts(c.stream, "").factsLine, "WEB · H.264 · 4.4 GB · 33 seeders · DE EN");
+  assert.equal(ranking.rowFacts(c.stream, " EN ").factsLine, c.expect.factsLine);
+});
+
+test("seeder counts group thousands the same way on every platform", () => {
+  assert.equal(ranking.seedersText(1), "1 seeder");
+  assert.equal(ranking.seedersText(0), "0 seeders");
+  assert.equal(ranking.seedersText(1402), "1,402 seeders");
+  assert.equal(ranking.seedersText(12804), "12,804 seeders");
+  assert.equal(ranking.seedersText(1000000), "1,000,000 seeders");
+});
+
+test("a screen reader hears the formats spelled out", () => {
+  const spoken = (id) => ranking.spokenRowFacts(ranking.rowFacts(byId(id).stream, viewer));
+  assert.equal(spoken("sample-09-harborline-4k-seeds"),
+    "Dolby Vision, HDR10 plus, Dolby Atmos 5.1, web, HEVC, 18.4 gigabytes, 212 seeders, audio in English and Spanish");
+  assert.equal(spoken("sample-11-harborline-4k-dts-hd-ma"),
+    "HDR10, DTS-HD Master Audio 7.1, Blu-ray, HEVC, 31.9 gigabytes, 87 seeders, audio in Spanish");
+  assert.equal(spoken("sample-13-harborline-hdcam"), "camera recording, H.264, 1.4 gigabytes, 320 seeders");
+});
