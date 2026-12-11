@@ -159,6 +159,54 @@ class PlayerSubtitleTimingHostTest {
         assertEquals(SubtitleTimingNotice.N_NO_AUTO, host.ui.value.notice?.entry)
     }
 
+    // Rule 1b for every list that resets the delay: when the zero write is not confirmed the machine's answer
+    // replaces the rest of the list, so nothing queued behind the reset (an attempt, a save) runs on its own.
+    @Test fun anUnconfirmedResetWithTheSettingOffMountsTheFileAndSaysThisPlayerCannotCheck() = runBlocking {
+        val port = FakePort().apply { resetConfirms = false }
+        val (host, session) = host(port, everything.copy(settingOn = false))
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = null) { port.calls += "raw" }
+        assertEquals(listOf("reset", "raw"), port.calls)
+        assertEquals(SubtitleTimingState.Original(com.vortx.android.player.subtitles.SubtitleTimingOriginalReason.PLAYER_CANNOT),
+            session.timingState)
+        assertEquals(SubtitleTimingStatus.ST_ORIGINAL_PLAYER, host.ui.value.statusRows.single().entry)
+    }
+
+    @Test fun anUnconfirmedResetAfterUseOriginalLeavesTheCorrectionAndSavesNothing() = runBlocking {
+        val port = FakePort()
+        val (host, session) = host(port)
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { port.calls += "raw" }
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Mounted(request))
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(1500)))
+        port.calls.clear()
+        port.resetConfirms = false
+        host.pick(SubtitleTimingRow.R_USE_ORIGINAL)
+        assertEquals(listOf("reset"), port.calls)
+        assertFalse(port.saved.containsKey("addon:a"))
+        assertEquals(SubtitleTimingState.Corrected(com.vortx.android.player.subtitles.SubtitleTimingSource.REFERENCE, 1500, true),
+            session.timingState)
+        assertEquals(SubtitleTimingStatus.ST_CORRECTED, host.ui.value.statusRows.single().entry)
+        assertEquals(SubtitleTimingRow.R_USE_ORIGINAL, host.ui.value.rows.first())
+    }
+
+    @Test fun anUnconfirmedResetOnBackToAutomaticReselectsTheFileWithNoAttempt() = runBlocking {
+        for (settingOn in listOf(true, false)) {
+            val port = FakePort()
+            val (host, session) = host(port, everything.copy(settingOn = settingOn))
+            val record = SubtitleTimingRecord(12, SubtitleTimingBaseKind.NONE, null, 0, folded = false)
+            host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = record, request = null) { port.calls += "raw" }
+            port.calls.clear()
+            port.resetConfirms = false
+            host.pick(if (settingOn) SubtitleTimingRow.R_BACK_AUTO else SubtitleTimingRow.R_REMOVE_HAND)
+            assertEquals("setting $settingOn", listOf("save addon:a", "reset", "reselect addon:a original"), port.calls)
+            assertNull(port.remounted)
+            assertEquals(SubtitleTimingState.Original(com.vortx.android.player.subtitles.SubtitleTimingOriginalReason.PLAYER_CANNOT),
+                session.timingState)
+            assertEquals(SubtitleTimingStatus.ST_ORIGINAL_PLAYER, host.ui.value.statusRows.single().entry)
+            assertEquals(if (settingOn) SubtitleTimingNotice.N_NO_AUTO else null, host.ui.value.notice?.entry)
+        }
+    }
+
     @Test fun aStepAfterAnEngineCorrectionWithDriftMountsTheEnginesFileFirst() = runBlocking {
         val port = FakePort()
         val (host, _) = host(port)

@@ -325,8 +325,13 @@ class SubtitleTimingMachine(
     private var attemptCount = 0
     private var attemptFromBackToAutomatic = false
 
-    /** The raw mount that follows the delay reset of the live attempt, redone if that reset fails. */
-    private var attemptRawMount: SubtitleTimingEffect? = null
+    /**
+     * The list whose zero write a reset failure answers (rule 1b): what followed its resetDelay, the state before
+     * it when it was Use original timing, and whether it was Back to automatic timing.
+     */
+    private class OpenReset(val rest: List<SubtitleTimingEffect>, val undo: SubtitleTimingState?, val fromBack: Boolean)
+
+    private var openReset: OpenReset? = null
 
     /** The community shift for this load, applied at most once (rule 3). */
     private var communityShiftMs: Long? = null
@@ -360,7 +365,24 @@ class SubtitleTimingMachine(
         }
     }
 
-    fun apply(event: SubtitleTimingEvent): List<SubtitleTimingEffect> = when (event) {
+    fun apply(event: SubtitleTimingEvent): List<SubtitleTimingEffect> {
+        if (event == SubtitleTimingEvent.DelayResetFailed) return delayResetFailed()
+        // A community shift, or a verdict that is not accepted, may arrive while the zero write waits; anything
+        // else starts a new list, and a later reset failure no longer belongs to the old one.
+        val keepsOpen = event is SubtitleTimingEvent.CommunityShift ||
+            (event is SubtitleTimingEvent.Verdict && (state != Checking || event.attempt != liveAttempt))
+        if (!keepsOpen) openReset = null
+        val before = state
+        val effects = dispatch(event)
+        val reset = effects.indexOf(ResetDelay)
+        if (reset >= 0) {
+            openReset = OpenReset(effects.drop(reset + 1), undo = before.takeIf { event == SubtitleTimingEvent.UseOriginal },
+                fromBack = event == SubtitleTimingEvent.BackToAutomatic)
+        }
+        return effects
+    }
+
+    private fun dispatch(event: SubtitleTimingEvent): List<SubtitleTimingEffect> = when (event) {
         SubtitleTimingEvent.Load -> endLoad()
         is SubtitleTimingEvent.Mount -> mount(event)
         is SubtitleTimingEvent.Verdict -> verdict(event)
@@ -401,7 +423,7 @@ class SubtitleTimingMachine(
         subtitleEligible = event.eligible && event.kind.isExternal
         val raw = if (event.kind.isExternal) MountRaw(event.subtitleKey) else null
         val record = event.record ?: return listOf(CancelAttempt, ResetDelay) + listOfNotNull(raw) +
-            startOrOriginal(raw, fromBackToAutomatic = false)
+            startOrOriginal(fromBackToAutomatic = false)
         val restored = restorable(record, event.kind)
         if (restored == null) {
             state = Original(SubtitleTimingOriginalReason.RESTORE_FAILED)
@@ -431,7 +453,7 @@ class SubtitleTimingMachine(
     }
 
     /** Starts an attempt where one may run, else enters original with the first reason that applies. */
-    private fun startOrOriginal(rawMount: SubtitleTimingEffect?, fromBackToAutomatic: Boolean): List<SubtitleTimingEffect> {
+    private fun startOrOriginal(fromBackToAutomatic: Boolean): List<SubtitleTimingEffect> {
         val reason = when {
             !context.settingOn -> SubtitleTimingOriginalReason.SETTING_OFF
             !context.playerCanCheck -> SubtitleTimingOriginalReason.PLAYER_CANNOT
@@ -445,7 +467,6 @@ class SubtitleTimingMachine(
         attemptCount += 1
         liveAttempt = attemptCount
         attemptFromBackToAutomatic = fromBackToAutomatic
-        attemptRawMount = rawMount
         state = Checking
         return listOf(StartAttempt(key, attemptCount))
     }
@@ -506,13 +527,28 @@ class SubtitleTimingMachine(
         return listOf(notice(SubtitleTimingNotice.N_CORRECTED, SubtitleTimingMath.toTenths(summary.shiftMs)))
     }
 
-    /** The zero write was not confirmed: the attempt never runs, the raw file is still mounted. */
+    /**
+     * The zero write of the open list was not confirmed (rule 1b). The answer replaces what followed the reset:
+     * no attempt runs and nothing queued behind the reset writes or saves a timing. The subtitle is still mounted.
+     * Use original timing is undone (nothing ran, the corrected file stays). A failed restore keeps its rows (H1),
+     * and a state that already says this player cannot check, or a community shift that wrote a known value over
+     * the unknown one, runs the rest as listed. Anything else ends in original(playerCannot).
+     */
     private fun delayResetFailed(): List<SubtitleTimingEffect> {
-        if (state != Checking) return emptyList()
-        val rawMount = attemptRawMount
-        val fromBack = attemptFromBackToAutomatic
+        val open = openReset ?: return emptyList()
+        openReset = null
+        open.undo?.let { before ->
+            state = before
+            return emptyList()
+        }
+        val current = state
+        val listed = current == Original(SubtitleTimingOriginalReason.PLAYER_CANNOT) ||
+            current == Original(SubtitleTimingOriginalReason.RESTORE_FAILED) ||
+            (current is Corrected && current.source == SubtitleTimingSource.COMMUNITY)
+        if (listed) return open.rest
         clearAttempt()
-        return listOfNotNull(rawMount) + enterOriginal(SubtitleTimingOriginalReason.PLAYER_CANNOT, fromBack)
+        val mounts = open.rest.filter { it is MountRaw || it is Reselect }
+        return mounts + enterOriginal(SubtitleTimingOriginalReason.PLAYER_CANNOT, open.fromBack && context.settingOn)
     }
 
     // Rule 3: community shift.
@@ -650,7 +686,7 @@ class SubtitleTimingMachine(
         if (!protectedState) return emptyList()
         clearAttempt()
         val raw = if (subtitleKind?.isExternal == true) Reselect(key, SubtitleMountBase.Original) else null
-        return listOf(Forget(key), ResetDelay) + listOfNotNull(raw) + startOrOriginal(raw, fromBackToAutomatic = true)
+        return listOf(Forget(key), ResetDelay) + listOfNotNull(raw) + startOrOriginal(fromBackToAutomatic = true)
     }
 
     private fun notice(copy: SubtitleTimingNotice, tenths: Long? = null) = ShowNotice(SubtitleTimingText(copy, tenths))
@@ -658,7 +694,6 @@ class SubtitleTimingMachine(
     private fun clearAttempt() {
         liveAttempt = null
         attemptFromBackToAutomatic = false
-        attemptRawMount = null
     }
 
     private fun backRow(settingOn: Boolean) = if (settingOn) SubtitleTimingRow.R_BACK_AUTO else SubtitleTimingRow.R_REMOVE_HAND

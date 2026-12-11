@@ -18,7 +18,7 @@
     "mountLedger": "request(subtitleKey, base, bytes): reselect with the recorded track id when the pair is recorded (it never counts, and makes that pair active); full when the recorded count has reached maxFiles or recorded bytes plus bytes exceed maxBytes (the active pair is unchanged); add otherwise. record(subtitleKey, base, trackId, bytes) is called after a successful mount and makes the pair active. isVariant(trackId) is true for every recorded track, original base included, so app mounts never add rows to the player track list. Base is original, engineCorrected or ratio:<id>.",
     "timingPage": "statusRows then rows, in order. An embedded track on a player with no hand delay shows ST_FIXED and ST_FIXED_HINT and no rows. Otherwise the status line of the state, then R_BACK_AUTO (setting on) or R_REMOVE_HAND (setting off) in hand and original(restoreFailed); R_USE_ORIGINAL in corrected and correctedRate; the four step rows when a delay is available; R_LINE for an external subtitle with a delay; R_TAP when a delay is available; R_RATIO for an external subtitle.",
     "transitions": "Each vector starts a fresh machine for a new load in state original(none) with the given context. Each step applies one event and lists the ordered effects, the state after it and its status line. Effects run in order; a later effect starts only after the one before it completed. Attempt ids count from 1 per machine. A verdict whose attempt is not the live one, or that arrives outside checking, changes nothing. The record field updated is a clock value and is left out.",
-    "stateMachine": "Rule 1 (mount): always cancelAttempt first. A saved record with base none or ratio restores it (mountRaw or mountPrepared(ratio), then applyDelay of the saved value, written even when equal) with no reset and no attempt. A saved record with base automatic gives resetDelay, mountRaw, N_RESTORE_FAILED and original(restoreFailed). With no record: resetDelay, mountRaw (an embedded track is selected by the viewer, so it has no mountRaw), then startAttempt and checking, or original with the first reason that applies of settingOff, playerCannot, notEligible. delayResetFailed after such a mount drops the attempt, mounts the raw file and gives original(playerCannot). Rule 2 (verdict): see adapterOutcomeToVerdict; a corrected verdict whose |shiftMs| exceeds AUTO_LARGE_SHIFT_MS against fewer than NO_FIT_MIN_REFERENCE_CUES reference timings is dropped with reselect(original) and gives original(noReference); otherwise |ratePpm| < RATE_NEGLIGIBLE_PPM gives corrected(reference) else correctedRate. A corrected verdict whose summary has measured false (the app could not pair the cues it sent with those that came back) names no number: against fewer than NO_FIT_MIN_REFERENCE_CUES reference timings nothing proves its shift is small, so it is dropped like the thin-reference bar; otherwise it gives correctedRate with shiftMs 0 (no number in N_CORRECTED_RATE or ST_CORRECTED_RATE, never ST_IN_TIME, and a later step keeps the engine file rather than folding). rejected with at least NO_FIT_MIN_REFERENCE_CUES gives noFit, with fewer original(noReference). Rule 3 (community): the shift is remembered for the load and shown, as applyDelay of the measured value and N_COMMUNITY, only when the state is original(noReference | playerCannot | engineUnavailable), the setting and the gate are on, and no community shift was shown yet in this load; it is checked again whenever such a state is entered. Rule 4 (viewer step, tool delta, ratio choice): from original (not restoreFailed), checking (cancelAttempt first), noFit: hand = step, base none. From original(restoreFailed): hand = step, base none, folded false. From hand: hand + step, base and fold unchanged. From corrected(community) or a foldable corrected(reference): hand = toTenths(shiftMs) + step, base none, folded true (foldable reference also reselects the raw mount first). From correctedRate or a corrected(reference) that is not foldable: mountPrepared(engineCorrected), then the step as the hand value, base automatic. A result past HAND_MAX_ABS_S is refused (a tool shows N_TOO_FAR). Every accepted change saves the record; postCommunity follows only on platforms that post, for base none, folded false, and never for an own file; a tool adds N_HAND. A frame rate choice never posts: choosing a ratio gives base ratio, and Off keeps a value the viewer set against the retimed file, so it is saved but not posted (a later step on the original file posts as usual). A community shift that arrives in any other state is remembered for the load and applied when one of the three original reasons is next entered. useOriginal (corrected or correctedRate only): resetDelay, reselect(original), hand 0. Rule 5 (backToAutomatic, hand or original(restoreFailed) only): forget, resetDelay, reselect(original) for an external subtitle; setting off ends in original(settingOff); otherwise startAttempt and checking, or original with N_NO_AUTO when nothing can run (a community shift, when it applies, shows N_COMMUNITY instead). Back-to-automatic attempts that end in original also show N_NO_AUTO. Rule 6: load and subtitleOff cancel and return to original(none)."
+    "stateMachine": "Rule 1 (mount): always cancelAttempt first. A saved record with base none or ratio restores it (mountRaw or mountPrepared(ratio), then applyDelay of the saved value, written even when equal) with no reset and no attempt. A saved record with base automatic gives resetDelay, mountRaw, N_RESTORE_FAILED and original(restoreFailed). With no record: resetDelay, mountRaw (an embedded track is selected by the viewer, so it has no mountRaw), then startAttempt and checking, or original with the first reason that applies of settingOff, playerCannot, notEligible. delayResetFailed is sent only when a resetDelay effect was not confirmed, and its effects replace the effects that followed resetDelay in that list (an empty answer means nothing more runs). After a mount with no record, or after backToAutomatic: no attempt runs, the raw mount (or the reselect of the original file) is kept and the state is original(playerCannot) whatever the reason was, with N_NO_AUTO only for backToAutomatic with the setting on (a community shift, when it applies, shows N_COMMUNITY instead); when the state is already original(playerCannot), original(restoreFailed) or corrected(community) the rest runs as listed. After useOriginal nothing runs and the state returns to what it was (nothing saved or posted). Any other event in between, except a community shift or a verdict that is not accepted, closes that list, and a later delayResetFailed changes nothing. Rule 2 (verdict): see adapterOutcomeToVerdict; a corrected verdict whose |shiftMs| exceeds AUTO_LARGE_SHIFT_MS against fewer than NO_FIT_MIN_REFERENCE_CUES reference timings is dropped with reselect(original) and gives original(noReference); otherwise |ratePpm| < RATE_NEGLIGIBLE_PPM gives corrected(reference) else correctedRate. A corrected verdict whose summary has measured false (the app could not pair the cues it sent with those that came back) names no number: against fewer than NO_FIT_MIN_REFERENCE_CUES reference timings nothing proves its shift is small, so it is dropped like the thin-reference bar; otherwise it gives correctedRate with shiftMs 0 (no number in N_CORRECTED_RATE or ST_CORRECTED_RATE, never ST_IN_TIME, and a later step keeps the engine file rather than folding). rejected with at least NO_FIT_MIN_REFERENCE_CUES gives noFit, with fewer original(noReference). Rule 3 (community): the shift is remembered for the load and shown, as applyDelay of the measured value and N_COMMUNITY, only when the state is original(noReference | playerCannot | engineUnavailable), the setting and the gate are on, and no community shift was shown yet in this load; it is checked again whenever such a state is entered. Rule 4 (viewer step, tool delta, ratio choice): from original (not restoreFailed), checking (cancelAttempt first), noFit: hand = step, base none. From original(restoreFailed): hand = step, base none, folded false. From hand: hand + step, base and fold unchanged. From corrected(community) or a foldable corrected(reference): hand = toTenths(shiftMs) + step, base none, folded true (foldable reference also reselects the raw mount first). From correctedRate or a corrected(reference) that is not foldable: mountPrepared(engineCorrected), then the step as the hand value, base automatic. A result past HAND_MAX_ABS_S is refused (a tool shows N_TOO_FAR). Every accepted change saves the record; postCommunity follows only on platforms that post, for base none, folded false, and never for an own file; a tool adds N_HAND. A frame rate choice never posts: choosing a ratio gives base ratio, and Off keeps a value the viewer set against the retimed file, so it is saved but not posted (a later step on the original file posts as usual). A community shift that arrives in any other state is remembered for the load and applied when one of the three original reasons is next entered. useOriginal (corrected or correctedRate only): resetDelay, reselect(original), hand 0. Rule 5 (backToAutomatic, hand or original(restoreFailed) only): forget, resetDelay, reselect(original) for an external subtitle; setting off ends in original(settingOff); otherwise startAttempt and checking, or original with N_NO_AUTO when nothing can run (a community shift, when it applies, shows N_COMMUNITY instead). Back-to-automatic attempts that end in original also show N_NO_AUTO. Rule 6: load and subtitleOff cancel and return to original(none)."
   },
   "vocabulary": {
     "events": [
@@ -4021,6 +4021,246 @@
           "statusText": "Original timing: cannot check this video"
         }
       ]
+    },
+    {
+      "id": "T91_reset_failed_setting_off",
+      "covers": ["delayResetFailed.settingOff"],
+      "context": {"settingOn":false,"communityGate":true,"playerCanCheck":true,"delayAvailable":true,"postsCommunity":true},
+      "note": "Rule 1b with the setting off: an unconfirmed zero write still leaves original(playerCannot), and no attempt runs.",
+      "steps": [
+        {
+          "event": {"type":"mount","subtitleKey":"addon:A","kind":"addon","eligible":true,"record":null},
+          "effects": [
+            {"effect":"cancelAttempt"},
+            {"effect":"resetDelay"},
+            {"effect":"mountRaw","subtitleKey":"addon:A"}
+          ],
+          "state": {"kind":"original","reason":"settingOff"},
+          "status": "ST_ORIGINAL_OFF",
+          "statusText": "Original timing: automatic timing is off"
+        },
+        {
+          "event": {"type":"delayResetFailed"},
+          "effects": [{"effect":"mountRaw","subtitleKey":"addon:A"}],
+          "state": {"kind":"original","reason":"playerCannot"},
+          "status": "ST_ORIGINAL_PLAYER",
+          "statusText": "Original timing: this player can't check"
+        }
+      ]
+    },
+    {
+      "id": "T92_reset_failed_use_original",
+      "covers": ["delayResetFailed.useOriginal"],
+      "context": {"settingOn":true,"communityGate":true,"playerCanCheck":true,"delayAvailable":true,"postsCommunity":true},
+      "note": "Use original timing whose zero write is not confirmed does nothing: the corrected file stays, nothing is saved or posted, and the viewer may choose again.",
+      "steps": [
+        {
+          "event": {"type":"mount","subtitleKey":"addon:A","kind":"addon","eligible":true,"record":null},
+          "effects": [
+            {"effect":"cancelAttempt"},
+            {"effect":"resetDelay"},
+            {"effect":"mountRaw","subtitleKey":"addon:A"},
+            {"effect":"startAttempt","subtitleKey":"addon:A","attempt":1}
+          ],
+          "state": {"kind":"checking"},
+          "status": "ST_CHECKING",
+          "statusText": "Checking timing..."
+        },
+        {
+          "event": {"type":"verdict","attempt":1,"verdict":"corrected","referenceCues":200,"summary":{"shiftMs":1500,"ratePpm":0,"spreadMs":0,"foldable":true,"confidence":920}},
+          "effects": [{"effect":"showNotice","id":"N_CORRECTED","d":"+1.5","text":"Subtitle timing corrected: +1.5 s"}],
+          "state": {"kind":"corrected","source":"reference","shiftMs":1500,"foldable":true},
+          "status": "ST_CORRECTED",
+          "statusText": "Corrected automatically: +1.5 s"
+        },
+        {
+          "event": {"type":"useOriginal"},
+          "effects": [
+            {"effect":"resetDelay"},
+            {"effect":"reselect","subtitleKey":"addon:A","base":"original"},
+            {"effect":"save","subtitleKey":"addon:A","record":{"handSeconds":0,"baseKind":"none","ratioId":null,"baseShiftMs":0,"folded":false}},
+            {"effect":"postCommunity","seconds":0}
+          ],
+          "state": {"kind":"hand","handSeconds":0,"baseKind":"none","ratioId":null,"baseShiftMs":0,"folded":false},
+          "status": "ST_HAND_ORIGINAL",
+          "statusText": "Your choice: original timing"
+        },
+        {
+          "event": {"type":"delayResetFailed"},
+          "effects": [],
+          "state": {"kind":"corrected","source":"reference","shiftMs":1500,"foldable":true},
+          "status": "ST_CORRECTED",
+          "statusText": "Corrected automatically: +1.5 s"
+        }
+      ]
+    },
+    {
+      "id": "T93_reset_failed_back_to_automatic_setting_off",
+      "covers": ["delayResetFailed.backToAutomatic"],
+      "context": {"settingOn":false,"communityGate":true,"playerCanCheck":true,"delayAvailable":true,"postsCommunity":false},
+      "note": "Remove my timing whose zero write is not confirmed: the record is already forgotten and the original file is reselected; original(playerCannot) and no N_NO_AUTO with the setting off.",
+      "steps": [
+        {
+          "event": {"type":"mount","subtitleKey":"addon:A","kind":"addon","eligible":true,"record":{"handSeconds":0.8,"baseKind":"none","ratioId":null,"baseShiftMs":0,"folded":false}},
+          "effects": [
+            {"effect":"cancelAttempt"},
+            {"effect":"mountRaw","subtitleKey":"addon:A"},
+            {"effect":"applyDelay","seconds":0.8}
+          ],
+          "state": {"kind":"hand","handSeconds":0.8,"baseKind":"none","ratioId":null,"baseShiftMs":0,"folded":false},
+          "status": "ST_HAND",
+          "statusText": "Your timing: +0.8 s"
+        },
+        {
+          "event": {"type":"backToAutomatic"},
+          "effects": [
+            {"effect":"forget","subtitleKey":"addon:A"},
+            {"effect":"resetDelay"},
+            {"effect":"reselect","subtitleKey":"addon:A","base":"original"}
+          ],
+          "state": {"kind":"original","reason":"settingOff"},
+          "status": "ST_ORIGINAL_OFF",
+          "statusText": "Original timing: automatic timing is off"
+        },
+        {
+          "event": {"type":"delayResetFailed"},
+          "effects": [{"effect":"reselect","subtitleKey":"addon:A","base":"original"}],
+          "state": {"kind":"original","reason":"playerCannot"},
+          "status": "ST_ORIGINAL_PLAYER",
+          "statusText": "Original timing: this player can't check"
+        }
+      ]
+    },
+    {
+      "id": "T94_reset_failed_back_to_automatic_attempt",
+      "covers": ["delayResetFailed.backToAutomatic"],
+      "context": {"settingOn":true,"communityGate":true,"playerCanCheck":true,"delayAvailable":true,"postsCommunity":false},
+      "note": "Back to automatic timing whose zero write is not confirmed: no attempt, the original file is reselected, N_NO_AUTO.",
+      "steps": [
+        {
+          "event": {"type":"mount","subtitleKey":"addon:A","kind":"addon","eligible":true,"record":{"handSeconds":0.8,"baseKind":"none","ratioId":null,"baseShiftMs":0,"folded":false}},
+          "effects": [
+            {"effect":"cancelAttempt"},
+            {"effect":"mountRaw","subtitleKey":"addon:A"},
+            {"effect":"applyDelay","seconds":0.8}
+          ],
+          "state": {"kind":"hand","handSeconds":0.8,"baseKind":"none","ratioId":null,"baseShiftMs":0,"folded":false},
+          "status": "ST_HAND",
+          "statusText": "Your timing: +0.8 s"
+        },
+        {
+          "event": {"type":"backToAutomatic"},
+          "effects": [
+            {"effect":"forget","subtitleKey":"addon:A"},
+            {"effect":"resetDelay"},
+            {"effect":"reselect","subtitleKey":"addon:A","base":"original"},
+            {"effect":"startAttempt","subtitleKey":"addon:A","attempt":1}
+          ],
+          "state": {"kind":"checking"},
+          "status": "ST_CHECKING",
+          "statusText": "Checking timing..."
+        },
+        {
+          "event": {"type":"delayResetFailed"},
+          "effects": [
+            {"effect":"reselect","subtitleKey":"addon:A","base":"original"},
+            {"effect":"showNotice","id":"N_NO_AUTO","text":"Automatic timing is not available here"}
+          ],
+          "state": {"kind":"original","reason":"playerCannot"},
+          "status": "ST_ORIGINAL_PLAYER",
+          "statusText": "Original timing: this player can't check"
+        }
+      ]
+    },
+    {
+      "id": "T95_reset_failed_restore_failed",
+      "covers": ["delayResetFailed.restoreFailed"],
+      "context": {"settingOn":true,"communityGate":true,"playerCanCheck":true,"delayAvailable":true,"postsCommunity":true},
+      "note": "A saved timing that could not be restored keeps its state and rows (H1): the rest of the mount runs as listed.",
+      "steps": [
+        {
+          "event": {"type":"mount","subtitleKey":"addon:A","kind":"addon","eligible":true,"record":{"handSeconds":0.3,"baseKind":"automatic","ratioId":null,"baseShiftMs":1500,"folded":false}},
+          "effects": [
+            {"effect":"cancelAttempt"},
+            {"effect":"resetDelay"},
+            {"effect":"mountRaw","subtitleKey":"addon:A"},
+            {"effect":"showNotice","id":"N_RESTORE_FAILED","text":"Saved timing could not be restored"}
+          ],
+          "state": {"kind":"original","reason":"restoreFailed"},
+          "status": "ST_RESTORE_FAILED",
+          "statusText": "Saved timing could not be restored"
+        },
+        {
+          "event": {"type":"delayResetFailed"},
+          "effects": [
+            {"effect":"mountRaw","subtitleKey":"addon:A"},
+            {"effect":"showNotice","id":"N_RESTORE_FAILED","text":"Saved timing could not be restored"}
+          ],
+          "state": {"kind":"original","reason":"restoreFailed"},
+          "status": "ST_RESTORE_FAILED",
+          "statusText": "Saved timing could not be restored"
+        }
+      ]
+    },
+    {
+      "id": "T96_reset_failed_player_cannot",
+      "covers": ["delayResetFailed.playerCannot"],
+      "context": {"settingOn":true,"communityGate":true,"playerCanCheck":false,"delayAvailable":true,"postsCommunity":false},
+      "note": "Already original(playerCannot): the rest of the mount runs as listed.",
+      "steps": [
+        {
+          "event": {"type":"mount","subtitleKey":"addon:A","kind":"addon","eligible":true,"record":null},
+          "effects": [
+            {"effect":"cancelAttempt"},
+            {"effect":"resetDelay"},
+            {"effect":"mountRaw","subtitleKey":"addon:A"}
+          ],
+          "state": {"kind":"original","reason":"playerCannot"},
+          "status": "ST_ORIGINAL_PLAYER",
+          "statusText": "Original timing: this player can't check"
+        },
+        {
+          "event": {"type":"delayResetFailed"},
+          "effects": [{"effect":"mountRaw","subtitleKey":"addon:A"}],
+          "state": {"kind":"original","reason":"playerCannot"},
+          "status": "ST_ORIGINAL_PLAYER",
+          "statusText": "Original timing: this player can't check"
+        }
+      ]
+    },
+    {
+      "id": "T97_reset_failed_stale",
+      "covers": ["delayResetFailed.stale"],
+      "context": {"settingOn":true,"communityGate":true,"playerCanCheck":true,"delayAvailable":true,"postsCommunity":true},
+      "note": "A reset failure that does not follow a list with resetDelay (here after a verdict was accepted) changes nothing.",
+      "steps": [
+        {
+          "event": {"type":"mount","subtitleKey":"addon:A","kind":"addon","eligible":true,"record":null},
+          "effects": [
+            {"effect":"cancelAttempt"},
+            {"effect":"resetDelay"},
+            {"effect":"mountRaw","subtitleKey":"addon:A"},
+            {"effect":"startAttempt","subtitleKey":"addon:A","attempt":1}
+          ],
+          "state": {"kind":"checking"},
+          "status": "ST_CHECKING",
+          "statusText": "Checking timing..."
+        },
+        {
+          "event": {"type":"verdict","attempt":1,"verdict":"corrected","referenceCues":200,"summary":{"shiftMs":1500,"ratePpm":0,"spreadMs":0,"foldable":true,"confidence":920}},
+          "effects": [{"effect":"showNotice","id":"N_CORRECTED","d":"+1.5","text":"Subtitle timing corrected: +1.5 s"}],
+          "state": {"kind":"corrected","source":"reference","shiftMs":1500,"foldable":true},
+          "status": "ST_CORRECTED",
+          "statusText": "Corrected automatically: +1.5 s"
+        },
+        {
+          "event": {"type":"delayResetFailed"},
+          "effects": [],
+          "state": {"kind":"corrected","source":"reference","shiftMs":1500,"foldable":true},
+          "status": "ST_CORRECTED",
+          "statusText": "Corrected automatically: +1.5 s"
+        }
+      ]
     }
   ],
   "requiredCoverage": [
@@ -4044,6 +4284,12 @@
     "community.duringChecking",
     "community.gateOff",
     "community.oncePerLoad",
+    "delayResetFailed.backToAutomatic",
+    "delayResetFailed.playerCannot",
+    "delayResetFailed.restoreFailed",
+    "delayResetFailed.settingOff",
+    "delayResetFailed.stale",
+    "delayResetFailed.useOriginal",
     "mount.delayResetFailed",
     "mount.embedded",
     "mount.notEligible",

@@ -616,12 +616,10 @@ internal class PlayerSubtitleTimingHost(
                 // In a mount the attempt bound above is the new one; elsewhere the live attempt is dropped.
                 SubtitleTimingEffect.CancelAttempt -> if (token == null) attempt = null
                 SubtitleTimingEffect.ResetDelay -> if (!port.resetDelay()) {
-                    // The attempt never runs; the machine says what is mounted instead (rule 1b).
-                    val instead = session.timing(SubtitleTimingEvent.DelayResetFailed) { port.admits() }
-                    if (instead.isNotEmpty()) {
-                        attempt = null
-                        pending = instead
-                    }
+                    // Rule 1b: no attempt runs, and the machine's answer replaces everything queued behind the
+                    // reset, so a delay, a save or an attempt never runs on an unknown delay. Empty means stop.
+                    attempt = null
+                    pending = session.timing(SubtitleTimingEvent.DelayResetFailed) { port.admits() }
                 }
                 is SubtitleTimingEffect.ApplyDelay -> port.applyDelay(effect.ms / MS_PER_SECOND)
                 is SubtitleTimingEffect.MountRaw -> if (raw != null && !rawDone) {

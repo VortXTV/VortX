@@ -268,15 +268,69 @@ class SubtitleTimingMachineTest {
     private fun walk(context: SubtitleTimingContext, path: List<Int>) {
         val machine = SubtitleTimingMachine(context = context)
         var communityShownThisLoad = false
+        // The list whose zero write a reset failure answers (vectors conventions.stateMachine): opened by a list
+        // with resetDelay, kept across a community shift and a verdict that is not accepted, closed by the rest.
+        var open: ResetOpener? = null
         val trace = StringBuilder("$context:")
         for (pick in path) {
             val before = machine.state
             val event = ALPHABET[pick](machine)
             trace.append(' ').append(event)
+            val accepted = event is SubtitleTimingEvent.Verdict && before == SubtitleTimingState.Checking &&
+                event.attempt == machine.liveAttempt
             val effects = machine.apply(event)
-            assertProtections(trace.toString(), context, before, event, effects, machine, communityShownThisLoad)
+            // A reset failure's answer replaces the rest of its own list, so a community shift that list already
+            // carried is the same showing, not a second one.
+            val replayed = event == SubtitleTimingEvent.DelayResetFailed && open?.rest.orEmpty().any(::isCommunityNotice)
+            assertProtections(trace.toString(), context, before, event, effects, machine, communityShownThisLoad && !replayed)
+            if (event == SubtitleTimingEvent.DelayResetFailed) assertResetFailure(trace.toString(), open, before, effects, machine)
+            val keepsOpen = event is SubtitleTimingEvent.CommunityShift || (event is SubtitleTimingEvent.Verdict && !accepted)
+            if (!keepsOpen) open = null
+            if (ResetDelay in effects) open = ResetOpener(event, before, effects.drop(effects.indexOf(ResetDelay) + 1))
             if (event is SubtitleTimingEvent.Load) communityShownThisLoad = false
-            if (effects.any { it is ShowNotice && it.text.entry == SubtitleTimingNotice.N_COMMUNITY }) communityShownThisLoad = true
+            if (effects.any(::isCommunityNotice)) communityShownThisLoad = true
+        }
+    }
+
+    private fun isCommunityNotice(effect: SubtitleTimingEffect) =
+        effect is ShowNotice && effect.text.entry == SubtitleTimingNotice.N_COMMUNITY
+
+    private data class ResetOpener(val event: SubtitleTimingEvent, val before: SubtitleTimingState, val rest: List<SubtitleTimingEffect>)
+
+    /**
+     * Rule 1b for every list that resets the delay: an unconfirmed zero write never leaves an attempt running and
+     * never writes or saves a timing of its own. Use original timing is undone; a failed restore keeps its rows
+     * (H1); otherwise the subtitle ends in original(playerCannot), or in a community shift that replaced the
+     * unknown delay. With no such list open it changes nothing.
+     */
+    private fun assertResetFailure(
+        trace: String,
+        open: ResetOpener?,
+        before: SubtitleTimingState,
+        effects: List<SubtitleTimingEffect>,
+        machine: SubtitleTimingMachine,
+    ) {
+        val after = machine.state
+        if (open == null) {
+            assertEquals(trace, emptyList<SubtitleTimingEffect>(), effects)
+            assertEquals(trace, before, after)
+            return
+        }
+        assertTrue(trace, effects.none { it is StartAttempt || it is Save || it is Forget || it is ResetDelay })
+        assertNull(trace, machine.liveAttempt)
+        // Whatever it mounts is what the list was about to mount.
+        assertTrue(trace, open.rest.containsAll(effects.filter { it is MountRaw || it is Reselect || it is MountPrepared }))
+        when {
+            open.event == SubtitleTimingEvent.UseOriginal -> {
+                assertEquals(trace, emptyList<SubtitleTimingEffect>(), effects)
+                assertEquals(trace, open.before, after)
+            }
+            before == RESTORE_FAILED -> {
+                assertEquals(trace, RESTORE_FAILED, after)
+                assertTrue(trace, effects.none { it is ApplyDelay })
+            }
+            else -> assertTrue(trace, after == SubtitleTimingState.Original(SubtitleTimingOriginalReason.PLAYER_CANNOT) ||
+                (after is SubtitleTimingState.Corrected && after.source == SubtitleTimingSource.COMMUNITY))
         }
     }
 
@@ -291,8 +345,8 @@ class SubtitleTimingMachineTest {
         communityShownEarlier: Boolean,
     ) {
         val after = machine.state
-        val automatic = event is SubtitleTimingEvent.Verdict || event is SubtitleTimingEvent.CommunityShift ||
-            event is SubtitleTimingEvent.DelayResetFailed
+        // A reset failure answers the viewer's or the mount's own list (checked in assertResetFailure).
+        val automatic = event is SubtitleTimingEvent.Verdict || event is SubtitleTimingEvent.CommunityShift
         // H1: an automatic step never changes a hand timing or a failed restore.
         if (automatic && (before is SubtitleTimingState.Hand || before == RESTORE_FAILED)) {
             assertEquals(trace, emptyList<SubtitleTimingEffect>(), effects)
