@@ -65,6 +65,11 @@ internal fun sourceQuickFilterPolicyCases(): Int {
         check(facts.ranges == setOf(SourceRangeFacet.DOLBY_VISION, SourceRangeFacet.HDR10_PLUS, SourceRangeFacet.HLG, SourceRangeFacet.SDR))
         check(sourceQuickFilterFacts(source("DoVi HDR10 HDR")).ranges ==
             setOf(SourceRangeFacet.DOLBY_VISION, SourceRangeFacet.HDR10, SourceRangeFacet.HDR))
+        // HDR10P is the short release-name form of HDR10+, read the same way the source row pills read it.
+        check(sourceQuickFilterFacts(source("Movie 2160p HDR10P HEVC")).ranges == setOf(SourceRangeFacet.HDR10_PLUS))
+        check(sourceQuickFilterFacts(source("Movie.2160p.WEB-DL.DV.HDR10P.DDP5.1.H265")).ranges ==
+            setOf(SourceRangeFacet.DOLBY_VISION, SourceRangeFacet.HDR10_PLUS))
+        check(sourceQuickFilterFacts(source("Movie 2160p HDR10Pro")).ranges == setOf(SourceRangeFacet.UNKNOWN))
     }
     case("codec aliases use token boundaries") {
         val facts = sourceQuickFilterFacts(source("HEVC x265 H.264 AVC AV1 VP9 MPEG-2"))
