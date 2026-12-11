@@ -91,6 +91,15 @@ nice -n 15 xcrun swiftc "${swift_flags[@]}" \
   "$release_dir/resolver.swift" app/Tests/UsenetReleaseMemoryTests.swift -o "$release_dir/memory"
 run_check 'the usenet release memory checks' "$release_dir/memory"
 
+printf '%s\n' 'Usenet release memory, the forget in settings'
+# "Forget remembered releases" pays the forget owed since an account boundary only through forgetOnEngine, which
+# the outcome contract below checks; the plain engine forget would leave the debt owed.
+settings_forget=$(sed -n '/^    private static func forgetEngineReleases() {$/,/^    }$/p' app/SourcesShared/UsenetProvider.swift)
+if ! grep -Eq '^ *[^ /].*UsenetReleaseOutcomes\.forgetOnEngine\(base: base, memory: memory\)' <<<"$settings_forget"; then
+  echo 'FAIL: UsenetProvider.forgetEngineReleases does not call UsenetReleaseOutcomes.forgetOnEngine' >&2; exit 1
+fi
+printf '%s\n' 'PASS: the forget in settings calls UsenetReleaseOutcomes.forgetOnEngine'
+
 printf '%s\n' 'Usenet outcome contract (the engine samples in scripts/fixtures/usenet-release-outcomes-v1.json)'
 nice -n 15 xcrun swiftc "${swift_flags[@]}" \
   app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
