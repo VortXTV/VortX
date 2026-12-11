@@ -91,6 +91,39 @@ nice -n 15 xcrun swiftc "${swift_flags[@]}" \
   "$release_dir/resolver.swift" app/Tests/UsenetReleaseMemoryTests.swift -o "$release_dir/memory"
 run_check 'the usenet release memory checks' "$release_dir/memory"
 
+printf '%s\n' 'Usenet release memory, the source list reacting to a change made off the main thread'
+# The actual SourceListModel.bind(...) against stand-in sources and the real memory. The memory posts its change
+# on the thread that made it; the 0.5.8 build 303 Mac crash was that post reaching a main-actor closure in bind()
+# from a background lookup. A trap ends the check binary, so it fails this step with a non-zero exit.
+node - "$release_dir/source-list.swift" <<'JS'
+const fs = require("fs");
+const [out] = process.argv.slice(2);
+const source = fs.readFileSync("app/SourcesShared/SourceListModel.swift", "utf8");
+const fixture = fs.readFileSync("app/Tests/SourceListUsenetChangeTests.swift", "utf8");
+const marker = "    func bind(core: CoreBridge,";
+const begin = source.indexOf(marker);
+if (begin < 0 || source.indexOf(marker, begin + 1) >= 0) { console.error("SourceListModel.bind: expected exactly one"); process.exit(1); }
+const open = source.indexOf("{", source.indexOf(")", begin));
+let depth = 0, quoted = false, escaped = false, lineComment = false, end = -1;
+for (let i = open; i < source.length && end < 0; i++) {
+  const c = source[i], n = source[i + 1];
+  if (lineComment) { if (c === "\n") lineComment = false; continue; }
+  if (quoted) { if (escaped) escaped = false; else if (c === "\\") escaped = true; else if (c === '"') quoted = false; continue; }
+  if (c === "/" && n === "/") { lineComment = true; i++; continue; }
+  if (c === '"') { quoted = true; continue; }
+  if (c === "{") depth++;
+  if (c === "}" && --depth === 0) end = i + 1;
+}
+if (end < 0) { console.error("SourceListModel.bind: unbalanced"); process.exit(1); }
+const bind = source.slice(begin, end);
+if (!bind.includes("UsenetReleaseMemory.didChange")) { console.error("SourceListModel.bind no longer observes the memory"); process.exit(1); }
+if (!fixture.includes("    // PRODUCTION_BIND\n")) { console.error("fixture marker missing"); process.exit(1); }
+fs.writeFileSync(out, fixture.replace("    // PRODUCTION_BIND\n", bind + "\n"));
+JS
+nice -n 15 xcrun swiftc "${swift_flags[@]}" \
+  app/SourcesShared/UsenetReleaseMemory.swift "$release_dir/source-list.swift" -o "$release_dir/source-list"
+run_check 'the source list usenet change checks' "$release_dir/source-list"
+
 printf '%s\n' 'Usenet release memory, the forget in settings'
 # "Forget remembered releases" pays the forget owed since an account boundary only through forgetOnEngine, which
 # the outcome contract below checks; the plain engine forget would leave the debt owed.

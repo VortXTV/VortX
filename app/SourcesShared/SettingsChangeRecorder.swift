@@ -9,7 +9,10 @@ struct SettingsChangeRecorder: ViewModifier {
         content
             .task(id: visible) { SettingsChangeLog.setWatching(visible) }   // on appear and on every visibility change
             .onDisappear { SettingsChangeLog.setWatching(false) }
-            .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+            // Defaults are written off main too (the usenet memory's save queue, RemoteConfig, trickplay lookups),
+            // and UserDefaults posts on the writing thread. This action is main-actor isolated: hop first.
+            .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+                .receive(on: DispatchQueue.main)) { _ in
                 SettingsChangeLog.logChanges()
             }
     }

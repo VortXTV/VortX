@@ -355,8 +355,8 @@ enum RemuxItemEndPolicyTests {
             encoding: .utf8)
         let endHandler = sourceSection(
             engine,
-            from: "@objc private func didPlayToEnd",
-            to: "@objc private func failedToEnd")
+            from: "private func handleDidPlayToEnd",
+            to: "private func handleFailedToEnd")
         check(
             "wiring: paused item-end evidence is classified then deferred before terminal-latch claim",
             containsInOrder(endHandler, [
@@ -487,7 +487,7 @@ enum RemuxItemEndPolicyTests {
         let readyHandler = sourceSection(
             engine,
             from: "private func handleStatus(_ item: AVPlayerItem",
-            to: "@objc private func didPlayToEnd")
+            to: "private func handleDidPlayToEnd")
         let statusFailure = sourceSection(
             engine,
             from: "case .failed:",
@@ -585,7 +585,7 @@ enum RemuxItemEndPolicyTests {
                     "deferred.receipt.mountIdentity == playbackMountIdentity",
                 ]))
 
-        let failedEnd = sourceSection(engine, from: "@objc private func failedToEnd", to: "private func emit(")
+        let failedEnd = sourceSection(engine, from: "private func handleFailedToEnd", to: "private func emit(")
         check("wiring: paused failed-to-end coalesces healthy recovery before any terminal capture",
               containsInOrder(failedEnd, ["if !playbackRequested", "switch currentRemuxItemEndDecision()",
                 "case .recoverablePublishedTail:",

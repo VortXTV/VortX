@@ -1898,7 +1898,9 @@ struct iOSHomeView: View {
             HomeContinueWatchingSelection.refreshCurrent(core: core, profiles: profiles)
             refreshContinueWatchingPresentation()
         }
-        .onReceive(NotificationCenter.default.publisher(for: SIMKLContinueWatchingShadow.changedNote)) { _ in
+        // SIMKL sign-out clears the shadow on the SIMKLAuth actor, which posts there. Main-actor action: hop first.
+        .onReceive(NotificationCenter.default.publisher(for: SIMKLContinueWatchingShadow.changedNote)
+            .receive(on: DispatchQueue.main)) { _ in
             guard !playbackGate.playerActive else { return }
             refreshContinueWatchingPresentation()
         }
