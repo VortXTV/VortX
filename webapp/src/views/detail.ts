@@ -9,11 +9,13 @@ import {
   pickPreferred,
   playbackFallbacks,
   rankedGroups,
-  sourceTagList,
+  rowFacts,
+  spokenRowFacts,
   tiers,
   variantOptions,
   watchLabel,
   type RankedGroup,
+  type SourceRowFacts,
 } from "../lib/streamRanking";
 import { fetchSkipSegments } from "../lib/skip";
 import { paginateSourceRows, sourceRows } from "../lib/sourcePaging";
@@ -524,30 +526,40 @@ function sourceList(groups: RankedGroup[], total: number): string {
   return `${filterBar}<div class="streams">${rows}</div>${pageNav}`;
 }
 
-/** Classify a quality tag for chip coloring (resolution / source / HDR / audio / cached). */
-function qtagKind(tag: string): string {
-  if (tag === "Cached") return "cached";
-  if (tag === "DV" || tag === "HDR") return "hdr";
-  if (tag === "Remux" || tag === "BluRay" || tag === "WEB") return "src";
-  if (tag === "Atmos" || tag === "DTS-HD" || tag === "DTS") return "audio";
-  return "res";
+/** The row's screen reader label: what the row shows, in reading order, with formats spelled out. */
+function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts): string {
+  const parts = [
+    facts.quality ?? "",
+    addon,
+    isTorrent(stream) ? "Torrent" : "",
+    facts.showsCached ? "Cached" : "",
+    spokenRowFacts(facts),
+    stream.name || stream.title || "",
+    stream.description ?? "",
+  ];
+  return parts.map((part) => part.replace(/\s+/g, " ").trim()).filter(Boolean).join(", ");
 }
 
+/** One source row: quality, add-on, TORRENT and cached pills, then range and audio (or a plain junk word),
+ *  a quiet facts line, and the add-on's own name and description unchanged. */
 function streamRow(group: RankedGroup, stream: Stream, index: number): string {
+  const facts = rowFacts(stream, getSettings().audioLang ?? "");
+  const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
-  const tags = sourceTagList(stream)
-    .map((tag) => `<span class="qtag qtag-${qtagKind(tag)}">${escapeHtml(tag)}</span>`)
-    .join("");
+  const cached = facts.showsCached ? `<span class="qtag qtag-cached">Cached</span>` : "";
+  const pills = facts.pills.map((pill) => `<span class="qtag">${escapeHtml(pill)}</span>`).join("");
+  const factsLine = facts.factsLine ? `<span class="stream-facts">${escapeHtml(facts.factsLine)}</span>` : "";
   const label = stream.name || stream.title;
   const name = label ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
   const desc = stream.description ? `<div class="stream-desc">${escapeHtml(stream.description)}</div>` : "";
+  const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts));
   return `
-    <button class="stream" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}">
+    <button class="stream" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" aria-label="${spoken}">
       <span class="stream-icon">${icon("play")}</span>
       <span class="stream-text">
-        <span class="stream-meta">${badge}${torrentBadge}${tags}</span>
-        ${name}${desc}
+        <span class="stream-meta">${quality}${badge}${torrentBadge}${cached}${pills}</span>
+        ${factsLine}${name}${desc}
       </span>
     </button>`;
 }

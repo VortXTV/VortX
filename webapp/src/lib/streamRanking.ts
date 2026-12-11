@@ -391,28 +391,6 @@ export function variantOptions(groups: RankedGroup[], wanted: string): QualityOp
     .slice(0, 8);
 }
 
-/** Source-class / cache tags for a stream row, the way the Apple app's sourceDetail labels them. */
-/** The quality/source signals for a stream, as a list (resolution, source type, HDR, audio, cache). The
- *  detail UI renders each as its own colored chip; sourceTags keeps the joined-string form for any caller. */
-export function sourceTagList(s: Stream): string[] {
-  const t = qualityText(s);
-  const tags: string[] = [qualityLabel(s)];
-  if (t.includes("remux")) tags.push("Remux");
-  else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
-  else if (t.includes("web")) tags.push("WEB");
-  if (t.includes("dolby vision") || t.includes("dolbyvision") || t.includes("dovi")) tags.push("DV");
-  else if (t.includes("hdr")) tags.push("HDR");
-  if (t.includes("atmos")) tags.push("Atmos");
-  else if (t.includes("dts-hd") || t.includes("dts hd")) tags.push("DTS-HD");
-  else if (t.includes("dts")) tags.push("DTS");
-  if (isCached(s, t)) tags.push("Cached");
-  return tags.filter(Boolean);
-}
-
-export function sourceTags(s: Stream): string {
-  return sourceTagList(s).join(" · ");
-}
-
 // ---- Row facts: the pills and the quiet facts line on one source row ------------------------------
 // The same rules as the Apple and Android rankers (StreamRanking.flavorTags and rowFacts there). The shared
 // corpus test/fixtures/source-row-facts-v1.json holds all three to the same pills and facts. Display only:

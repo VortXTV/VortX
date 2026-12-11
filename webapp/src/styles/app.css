@@ -16,6 +16,7 @@
   --accent: #d97706;
   --accent-bright: #f59e0b;
   --accent-soft: rgba(245, 158, 11, 0.18);
+  --accent-tint: rgba(217, 119, 6, 0.22); /* the source row's quality pill fill: the accent at 0.22 */
   --on-accent: #0f0d0a;
   --text: #f6f1e9;
   --muted: #d4cfc1; /* lifted to clear WCAG AA (4.5:1) on the dark surfaces; was #bcb1a1 (~4.3) */
@@ -836,6 +837,13 @@ input:focus-visible {
   font-size: 0.8rem;
   color: var(--muted);
   white-space: pre-wrap;
+}
+/* The quiet facts line under a source row's pills: class, codec, size, seeders, languages. */
+.stream-facts {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted-2);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---- Series ---- */
@@ -1978,7 +1986,8 @@ video::cue {
   outline: none;
 }
 
-/* Per-stream quality chips (detail.ts streamRow): resolution / source / HDR / audio / cache, colored by kind. */
+/* Source row pills (detail.ts streamRow): the quality pill (cream on the accent tint with an accent edge, the
+   only pill with an edge), the green cached chip, and neutral range, audio and junk-word pills. */
 .qtag {
   display: inline-flex;
   align-items: center;
@@ -1994,20 +2003,14 @@ video::cue {
 }
 .qtag-res {
   color: var(--text);
+  background: var(--accent-tint);
+  border: 1px solid var(--accent);
   font-weight: 700;
-}
-.qtag-hdr {
-  color: var(--accent-bright);
-  background: var(--accent-soft);
-  border-color: transparent;
 }
 .qtag-cached {
   color: #0f140f;
   background: #7ad48d;
   border-color: transparent;
-}
-.qtag-audio {
-  opacity: 0.78;
 }
 
 /* Home rail hide control (board.ts): a subtle x on each rail header, revealed on hover; plus the
