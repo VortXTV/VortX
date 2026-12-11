@@ -978,13 +978,15 @@ class NativeBeta058Contract(NativeBeta12Contract):
         verifier = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
         reviewed = verifier.PACKAGES_BY_REF["refs/tags/" + self.candidate]
-        self.assertIs(reviewed, verifier.AETHER_7_53)
+        self.assertIs(reviewed, verifier.AETHER_7_53_GRAPH)
         as_receipt = {key: {"version": version, "revision": revision, "location": url}
-                      for key, (_, url, version, revision) in reviewed.items()}
-        self.assertEqual(as_receipt, MODULE.BETA12_AETHER_PACKAGES)
-        # No trait-gated package in the map, so the verifier writes no traitGatedPackages record.
-        self.assertFalse(set(reviewed) & set(verifier.TRAIT_GATED))
-        self.assertEqual(MODULE.aether_resolutions(self.tag), ((MODULE.BETA12_AETHER_PACKAGES, None),))
+                      for key, (_, url, version, revision) in reviewed.items() if revision is not None}
+        self.assertEqual(as_receipt, MODULE.BETA058_AETHER_PACKAGES)
+        # LibTrueHD is listed with no version or commit: reviewed absent, so the verifier records it absent.
+        absent = {key for key, (_, _, version, revision) in reviewed.items() if version is None and revision is None}
+        self.assertEqual(absent, set(verifier.TRAIT_GATED))
+        self.assertEqual(MODULE.aether_resolutions(self.tag),
+                         ((MODULE.BETA058_AETHER_PACKAGES, {key: "absent" for key in absent}),))
         env = {"BUILD_SOURCE_SHA": self.source, "GITHUB_SHA": self.source, "GITHUB_REF": "refs/tags/" + self.candidate,
                "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
                "GITHUB_REPOSITORY": "VortXTV/VortX"}
@@ -1031,36 +1033,64 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 (handoff / f"native-{key}.json").write_bytes(raw)
             return MODULE.protected_aether_gate(contents, self.pointer, tag, self.source, handoff)
 
-    def test_aether_admits_only_the_frozen_7_53_0_receipt(self):
-        frozen = MODULE.BETA12_AETHER_PACKAGES
-        proof = self.check_aether(frozen, None)
-        self.assertEqual(proof["packages"], frozen)
-        self.assertNotIn("traitGatedPackages", proof)
+    def test_aether_sidecar_binds_every_original_native_receipt(self):
+        # Beta 1's own receipt shape (the whole 7.53.0 graph, LibTrueHD absent) replaces the frozen one here.
+        graph, absent = MODULE.BETA058_AETHER_PACKAGES, {"libtruehd": "absent"}
+        proof = self.check_aether(graph, absent)
         self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
+        contents, natives = self.aether_contents(graph, absent, self.tag)
+        changed = json.loads(contents["aether-tvos-lite.json"])
+        changed["binaries"]["VortXAetherKit"]["normalizedSha256"] = "8" * 64
+        with tempfile.TemporaryDirectory() as temporary, self.assertRaisesRegex(ValueError, "normalized bytes"):
+            for key, raw in natives.items():
+                (Path(temporary) / f"native-{key}.json").write_bytes(raw)
+            MODULE.protected_aether_gate({**contents, "aether-tvos-lite.json": MODULE.canonical(changed)},
+                                         self.pointer, self.tag, self.source, Path(temporary))
+
+    def test_aether_admits_only_the_full_7_53_0_graph_receipt(self):
+        graph = MODULE.BETA058_AETHER_PACKAGES
+        absent = {"libtruehd": "absent"}
+        proof = self.check_aether(graph, absent)
+        self.assertEqual((proof["packages"], proof["traitGatedPackages"]), (graph, absent))
+        self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
+        self.assertEqual(set(graph), {"aetherengine", "ffmpegbuild", "libdovi", "smbclient"})
+        frozen = MODULE.BETA12_AETHER_PACKAGES
+        self.assertEqual({key: graph[key] for key in frozen}, frozen)
         location = "https://github.com/superuser404notfound/"
-        ffmpeg = {"version": "3.11.1", "revision": "6b5d084664234649c258248d16111dbac64684be", "location": location + "FFmpegBuild"}
-        smb = {"version": "0.3.1", "revision": "e636c2b2458930770932a36d311ec9d478575b90",
-               "location": "https://github.com/kishikawakatsumi/SMBClient"}
-        truehd = {"version": "9.9.9", "revision": "8" * 40, "location": location + "LibTrueHD"}
-        later_engine = {**frozen["aetherengine"], "version": "7.53.1", "revision": "0839aeee18dd0818c5c307a3c5ecba8ea3161b22"}
-        later_libdovi = {**frozen["libdovi"], "version": "2.2.0", "revision": "caff700968700467c089a3f38c8b4180620518b5"}
-        # The full-graph shape a later engine update writes: every resolved package plus a trait-gated record.
-        later_graph = {"aetherengine": {**frozen["aetherengine"], "version": "7.99.0", "revision": "9" * 40},
-                       "ffmpegbuild": ffmpeg, "libdovi": later_libdovi, "smbclient": smb}
+        truehd = {"version": "3.1.0", "revision": "73bee84d7ac7b8619db570e36490b92761fe91a6", "location": location + "LibTrueHD"}
+
+        def changed(key, **fields):
+            return {**graph, key: {**graph[key], **fields}}
+
+        def missing(key):
+            return {name: value for name, value in graph.items() if name != key}
+
         for label, packages, trait_gated in (
-                ("absent trait record on the frozen pins", frozen, {"libtruehd": "absent"}),
-                ("pinned trait record", {**frozen, "libtruehd": truehd}, {"libtruehd": "pinned"}),
-                ("later engine graph, LibTrueHD absent", later_graph, {"libtruehd": "absent"}),
-                ("later engine graph, LibTrueHD pinned", {**later_graph, "libtruehd": truehd}, {"libtruehd": "pinned"}),
-                ("later engine graph without a trait record", later_graph, None),
-                ("full 7.53.0 graph instead of the frozen pins", {**frozen, "ffmpegbuild": ffmpeg, "smbclient": smb}, None),
-                ("next AetherEngine patch", {**frozen, "aetherengine": later_engine}, None),
-                ("next LibDovi minor", {**frozen, "libdovi": later_libdovi}, None),
-                ("missing LibDovi", {"aetherengine": frozen["aetherengine"]}, None),
-                ("unknown trait state", frozen, {"libtruehd": "skipped"})):
+                ("frozen two-pin receipt", frozen, None),
+                ("frozen two pins recorded absent", frozen, absent),
+                ("graph without the trait record", graph, None),
+                ("graph with LibTrueHD pinned", {**graph, "libtruehd": truehd}, {"libtruehd": "pinned"}),
+                ("graph recorded pinned without a pin", graph, {"libtruehd": "pinned"}),
+                ("LibTrueHD pin recorded absent", {**graph, "libtruehd": truehd}, absent),
+                ("unknown trait state", graph, {"libtruehd": "skipped"}),
+                ("drifted FFmpegBuild patch", changed("ffmpegbuild", version="3.11.2", revision="d" * 40), absent),
+                ("next FFmpegBuild minor", changed("ffmpegbuild", version="3.12.0",
+                                                   revision="4eba12172680a357542368e36afce1b42d4c47bf"), absent),
+                ("FFmpegBuild from another owner", changed("ffmpegbuild", location="https://github.com/someone-else/FFmpegBuild"),
+                 absent),
+                ("SMBClient at another revision", changed("smbclient", revision="d" * 40), absent),
+                ("SMBClient from another owner", changed("smbclient", location=location + "SMBClient"), absent),
+                ("missing FFmpegBuild", missing("ffmpegbuild"), absent),
+                ("missing SMBClient", missing("smbclient"), absent),
+                ("missing LibDovi", missing("libdovi"), absent),
+                ("next AetherEngine patch", changed("aetherengine", version="7.53.1",
+                                                    revision="0839aeee18dd0818c5c307a3c5ecba8ea3161b22"), absent),
+                ("next LibDovi minor", changed("libdovi", version="2.2.0",
+                                               revision="caff700968700467c089a3f38c8b4180620518b5"), absent),
+                ("an extra package", {**graph, "unrelated": graph["smbclient"]}, absent)):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "resolution source or pins"):
                 self.check_aether(packages, trait_gated)
-        wrong_ref, natives = self.aether_contents(frozen, None, self.tag)
+        wrong_ref, natives = self.aether_contents(graph, absent, self.tag)
         wrong_ref["aether-resolved.json"] = MODULE.canonical(
             {**json.loads(wrong_ref["aether-resolved.json"]), "ref": "refs/tags/" + self.tag + "-candidate.2"})
         with tempfile.TemporaryDirectory() as temporary, \
@@ -1068,10 +1098,11 @@ class NativeBeta058Contract(NativeBeta12Contract):
             for key, raw in natives.items():
                 (Path(temporary) / f"native-{key}.json").write_bytes(raw)
             MODULE.protected_aether_gate(wrong_ref, self.pointer, self.tag, self.source, Path(temporary))
-        # Published betas keep admitting only the same frozen receipt.
+        # Published betas keep admitting only their frozen receipt, never the 0.5.8 Beta 1 graph.
         self.assertNotIn("traitGatedPackages", self.check_aether(frozen, None, NativeBeta15Contract.tag))
-        for packages, trait_gated in ((later_graph, {"libtruehd": "absent"}), ({**frozen, "libtruehd": truehd}, {"libtruehd": "pinned"})):
-            with self.subTest(beta15=trait_gated), self.assertRaisesRegex(ValueError, "resolution source or pins"):
+        for packages, trait_gated in ((graph, absent), (graph, None), (frozen, absent)):
+            with self.subTest(beta15=(sorted(packages), trait_gated)), \
+                    self.assertRaisesRegex(ValueError, "resolution source or pins"):
                 self.check_aether(packages, trait_gated, NativeBeta15Contract.tag)
         self.assertEqual(MODULE.aether_resolutions(NativeBeta15Contract.tag), ((frozen, None),))
 

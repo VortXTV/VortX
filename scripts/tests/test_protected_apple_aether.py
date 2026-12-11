@@ -32,35 +32,39 @@ CANDIDATE = "refs/tags/v0.5.8-beta.1-candidate.1"
 HISTORICAL = ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
               "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
               "refs/tags/v0.5.7")
-# The two pins every protected ref, the next candidate included, checks in the release build.
+UPSTREAM = "https://github.com/superuser404notfound/"
+# The two pins the published refs, 0.5.6 Beta 12 through 0.5.7, check in the release build.
 REVIEWED_PINS = {
-    "aetherengine": ("AetherEngine", "https://github.com/superuser404notfound/AetherEngine", "7.53.0",
-                     "4a82484b256deb70a2ae80d6923707d1fe54c6e7"),
-    "libdovi": ("LibDovi", "https://github.com/superuser404notfound/LibDovi", "2.1.0",
-                "0d7cce1d6836a30d13a3a2326e50a153af53f014"),
+    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.53.0", "4a82484b256deb70a2ae80d6923707d1fe54c6e7"),
+    "libdovi": ("LibDovi", UPSTREAM + "LibDovi", "2.1.0", "0d7cce1d6836a30d13a3a2326e50a153af53f014"),
 }
 # Every package the AetherEngine 7.53.0 graph resolves under Xcode 26.6 (v0.5.7 run 43995790455: AetherEngine
 # 7.53.0, FFmpegBuild 3.11.1, LibDovi 2.1.0 and SMBClient 0.3.1, plus GoogleCast and GTMSessionFetcher, which
-# the app pins itself). The packaging lane holds all four Aether packages to these commits.
+# the app pins itself). The next candidate's release build and the packaging lane hold all four to these commits.
 GRAPH_PINS = {
     **REVIEWED_PINS,
-    "ffmpegbuild": ("FFmpegBuild", "https://github.com/superuser404notfound/FFmpegBuild", "3.11.1",
-                    "6b5d084664234649c258248d16111dbac64684be"),
+    "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "3.11.1", "6b5d084664234649c258248d16111dbac64684be"),
     "smbclient": ("SMBClient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1",
                   "e636c2b2458930770932a36d311ec9d478575b90"),
 }
 # The next AetherEngine and LibDovi tags: a resolve that floats onto either must not pass for a 7.53.0 ref.
-NEXT_ENGINE = ("AetherEngine", "https://github.com/superuser404notfound/AetherEngine", "7.53.1",
-               "0839aeee18dd0818c5c307a3c5ecba8ea3161b22")
-NEXT_LIBDOVI = ("LibDovi", "https://github.com/superuser404notfound/LibDovi", "2.2.0",
-                "caff700968700467c089a3f38c8b4180620518b5")
+NEXT_ENGINE = ("AetherEngine", UPSTREAM + "AetherEngine", "7.53.1", "0839aeee18dd0818c5c307a3c5ecba8ea3161b22")
+NEXT_LIBDOVI = ("LibDovi", UPSTREAM + "LibDovi", "2.2.0", "caff700968700467c089a3f38c8b4180620518b5")
+# FFmpegBuild 3.12.0 is the next minor upstream; 3.11.2 and SMBClient 0.3.2 stand in for a patch tag published
+# inside the upToNextMinor ranges AetherEngine 7.53.0 declares.
+NEXT_FFMPEGBUILD = ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "3.12.0", "4eba12172680a357542368e36afce1b42d4c47bf")
+PATCH_FFMPEGBUILD = ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "3.11.2", "d" * 40)
+PATCH_SMBCLIENT = ("SMBClient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.2", "d" * 40)
+# LibTrueHD 3.1.0, the newest tag in the range AetherEngine 7.53.0 declares (annotated tag e53b9c79, peeled commit
+# below). The next candidate reviews LibTrueHD absent, so even this pin must fail there.
+LIBTRUEHD_3_1_0 = ("LibTrueHD", UPSTREAM + "LibTrueHD", "3.1.0", "73bee84d7ac7b8619db570e36490b92761fe91a6")
 UNRELATED_PIN = {"identity": "google-cast-ios-sdk", "kind": "remoteSourceControl",
                  "location": "https://github.com/googlecast/google-cast-ios-sdk",
                  "state": {"revision": "c" * 40, "version": "4.8.6"}}
-# Synthetic trait-gated package for the generic "absent or exact" rule. No reviewed map lists one today;
-# this exists only inside the tests, under a ref no release can carry.
+# Synthetic trait-gated pin for the generic "absent or exact" rule. No reviewed map pins one today; this exists
+# only inside the tests, under a ref no release can carry.
 FIXTURE_REF = "refs/tags/v0.0.0-candidate.1"
-FIXTURE_TRUEHD = ("LibTrueHD", "https://github.com/superuser404notfound/LibTrueHD", "9.9.9", "7" * 40)
+FIXTURE_TRUEHD = ("LibTrueHD", UPSTREAM + "LibTrueHD", "9.9.9", "7" * 40)
 
 
 def environment(ref, release_tag=""):
@@ -75,8 +79,9 @@ def pin(name, location, version, revision):
 
 
 def receipt_packages(pins):
+    """The receipt rows a map's exact pins produce; a package reviewed absent has no row."""
     return {key: {"version": version, "revision": revision, "location": location}
-            for key, (_, location, version, revision) in pins.items()}
+            for key, (_, location, version, revision) in pins.items() if revision is not None}
 
 
 def step_block(workflow, name):
@@ -93,12 +98,15 @@ class ResolutionCase(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
 
-    def resolve(self, ref, pins, heads=None, dirty=(), checkouts=None):
-        """`checkouts` names the checkout directories on disk; by default one per pin. Each call starts empty."""
+    def resolve(self, ref, pins, heads=None, dirty=(), checkouts=None, links=()):
+        """`checkouts` names the checkout directories on disk; by default one per pin. `links` names dangling
+        symlinks planted among them. Each call starts empty."""
         self.packages = Path(tempfile.mkdtemp(dir=self.root)) / "packages"
         (self.packages / "checkouts").mkdir(parents=True)
         for name in (checkouts if checkouts is not None else [row[0] for row in pins]):
             (self.packages / "checkouts" / name).mkdir(parents=True, exist_ok=True)
+        for name in links:
+            (self.packages / "checkouts" / name).symlink_to(self.packages / "missing")
         lock = self.packages.parent / "Package.resolved"
         lock.write_text(json.dumps({"version": 3, "pins": [pin(*row) for row in pins] + [UNRELATED_PIN]}))
         heads = heads or {}
@@ -124,68 +132,97 @@ class ResolutionCase(unittest.TestCase):
 class ProtectedResolution(ResolutionCase):
     RECEIPT_KEYS = {"schemaVersion", "sourceCommit", "workflowCommit", "ref", "runId", "attempt",
                     "packageResolvedSha256", "packages"}
+    GRAPH = list(GRAPH_PINS.values())
 
-    def test_next_candidate_resolves_the_reviewed_7_53_0_pins(self):
-        receipt = self.resolve(CANDIDATE, list(GRAPH_PINS.values()))
+    def without(self, key):
+        return [row for other, row in GRAPH_PINS.items() if other != key]
+
+    def test_next_candidate_pins_the_whole_7_53_0_graph_and_records_libtruehd_absent(self):
+        receipt = self.resolve(CANDIDATE, self.GRAPH)
         self.assertEqual(receipt["ref"], CANDIDATE)
-        self.assertEqual(receipt["packages"], receipt_packages(REVIEWED_PINS))
-        # The exact shape the hosted checker admits for 0.5.8 beta 1: no trait-gated record at all.
-        self.assertEqual(set(receipt), self.RECEIPT_KEYS)
+        self.assertEqual(receipt["packages"], receipt_packages(GRAPH_PINS))
+        self.assertEqual(receipt["traitGatedPackages"], {"libtruehd": "absent"})
+        self.assertEqual(set(receipt), self.RECEIPT_KEYS | {"traitGatedPackages"})
+        # The exact shape the hosted checker admits for 0.5.8 beta 1, and the only one.
         (admitted, trait_gated), = CHECKER.aether_resolutions("v0.5.8-beta.1")
-        self.assertEqual((receipt["packages"], trait_gated), (admitted, None))
+        self.assertEqual((receipt["packages"], receipt["traitGatedPackages"]), (admitted, trait_gated))
 
-    def test_the_reviewed_pins_stay_mandatory(self):
-        for key, row in REVIEWED_PINS.items():
+    def test_every_graph_pin_stays_mandatory(self):
+        for key, row in GRAPH_PINS.items():
             name = row[0]
-            others = [value for other, value in GRAPH_PINS.items() if other != key]
             with self.subTest(package=name, case="missing"), \
                     self.assertRaisesRegex(ValueError, f"missing or ambiguous SwiftPM pin for {name}"):
-                self.resolve(CANDIDATE, others)
+                self.resolve(CANDIDATE, self.without(key))
             with self.subTest(package=name, case="two pins"), \
                     self.assertRaisesRegex(ValueError, f"missing or ambiguous SwiftPM pin for {name}"):
-                self.resolve(CANDIDATE, list(GRAPH_PINS.values()) + [row])
+                self.resolve(CANDIDATE, self.GRAPH + [row])
             with self.subTest(package=name, case="pinned without a checkout"), \
                     self.assertRaisesRegex(ValueError, f"{name} is pinned but has no checkout"):
-                self.resolve(CANDIDATE, list(GRAPH_PINS.values()),
-                             checkouts=[value[0] for other, value in GRAPH_PINS.items() if other != key])
+                self.resolve(CANDIDATE, self.GRAPH, checkouts=[value[0] for value in self.without(key)])
 
-    def test_wrong_location_or_revision_fails(self):
-        for key, (name, location, version, revision) in REVIEWED_PINS.items():
-            others = [value for other, value in GRAPH_PINS.items() if other != key]
+    def test_wrong_location_version_or_revision_and_moved_or_dirty_checkouts_fail(self):
+        for key, (name, location, version, revision) in GRAPH_PINS.items():
             for label, changed in (("another owner", (name, f"https://github.com/someone-else/{name}", version, revision)),
                                    ("another revision", (name, location, version, "e" * 40)),
                                    ("another version", (name, location, "9.9.9", revision))):
                 with self.subTest(package=name, case=label), self.assertRaisesRegex(ValueError, name):
-                    self.resolve(CANDIDATE, others + [changed])
+                    self.resolve(CANDIDATE, self.without(key) + [changed])
             with self.subTest(package=name, case="checkout off its pin"), self.assertRaisesRegex(ValueError, name):
-                self.resolve(CANDIDATE, list(GRAPH_PINS.values()), heads={name: "f" * 40})
+                self.resolve(CANDIDATE, self.GRAPH, heads={name: "f" * 40})
             with self.subTest(package=name, case="dirty checkout"), self.assertRaisesRegex(ValueError, name):
-                self.resolve(CANDIDATE, list(GRAPH_PINS.values()), dirty={name})
+                self.resolve(CANDIDATE, self.GRAPH, dirty={name})
+
+    def test_ffmpegbuild_and_smbclient_cannot_float_or_change_owner(self):
+        # Both are upToNextMinor ranges upstream and Package.resolved is not tracked, so only these checks stop a
+        # fresh resolve from linking an unreviewed FFmpeg into the app.
+        for key, changed in (("ffmpegbuild", PATCH_FFMPEGBUILD), ("ffmpegbuild", NEXT_FFMPEGBUILD),
+                             ("ffmpegbuild", ("FFmpegBuild", "https://github.com/someone-else/FFmpegBuild", "3.11.1",
+                                              GRAPH_PINS["ffmpegbuild"][3])),
+                             ("smbclient", PATCH_SMBCLIENT),
+                             ("smbclient", ("SMBClient", UPSTREAM + "SMBClient", "0.3.1", GRAPH_PINS["smbclient"][3]))):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, changed[0]):
+                self.resolve(CANDIDATE, self.without(key) + [changed])
 
     def test_a_resolve_that_floats_to_the_next_engine_or_libdovi_fails(self):
         for key, changed in (("aetherengine", NEXT_ENGINE), ("libdovi", NEXT_LIBDOVI)):
-            pins = [value for other, value in GRAPH_PINS.items() if other != key] + [changed]
             for ref in (CANDIDATE, *HISTORICAL):
                 with self.subTest(package=changed[0], ref=ref), self.assertRaisesRegex(ValueError, changed[0]):
-                    self.resolve(ref, pins)
+                    self.resolve(ref, self.without(key) + [changed])
+
+    def test_next_candidate_rejects_any_libtruehd_pin_or_checkout(self):
+        name = "LibTrueHD"
+        for label, row in (("the newest 3.1.0 commit", LIBTRUEHD_3_1_0),
+                           ("the annotated tag object", (*LIBTRUEHD_3_1_0[:3], "e53b9c792cf59c541c86e374c00be2ef65e14aee")),
+                           ("another owner", (name, "https://github.com/someone-else/LibTrueHD", *LIBTRUEHD_3_1_0[2:])),
+                           ("an unreviewed revision", FIXTURE_TRUEHD)):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, "LibTrueHD is pinned but reviewed absent"):
+                self.resolve(CANDIDATE, self.GRAPH + [row])
+        with self.assertRaisesRegex(ValueError, "LibTrueHD is pinned but reviewed absent"):
+            self.resolve(CANDIDATE, self.GRAPH + [LIBTRUEHD_3_1_0, LIBTRUEHD_3_1_0])
+        with self.assertRaisesRegex(ValueError, "LibTrueHD has a checkout but no SwiftPM pin"):
+            self.resolve(CANDIDATE, self.GRAPH, checkouts=[row[0] for row in self.GRAPH] + [name])
+        # A dangling link where the checkout would be is not absent either.
+        with self.assertRaisesRegex(ValueError, "LibTrueHD has a checkout but no SwiftPM pin"):
+            self.resolve(CANDIDATE, self.GRAPH, links=[name])
 
     def test_published_refs_keep_their_original_evidence_meaning(self):
         for ref in HISTORICAL:
-            with self.subTest(ref=ref):
-                receipt = self.resolve(ref, list(REVIEWED_PINS.values()))
-                # The hosted checker compares these receipts byte-for-byte with its frozen map.
-                self.assertEqual(receipt["packages"], CHECKER.BETA12_AETHER_PACKAGES)
-                self.assertEqual(set(receipt), self.RECEIPT_KEYS)
+            for label, pins in (("two pins", list(REVIEWED_PINS.values())), ("whole graph", self.GRAPH)):
+                with self.subTest(ref=ref, lock=label):
+                    receipt = self.resolve(ref, pins)
+                    # The hosted checker compares these receipts byte-for-byte with its frozen map.
+                    self.assertEqual(receipt["packages"], CHECKER.BETA12_AETHER_PACKAGES)
+                    self.assertEqual(set(receipt), self.RECEIPT_KEYS)
 
     def test_unlisted_ref_cannot_produce_evidence(self):
         for ref in ("refs/tags/v0.5.8-beta.1-candidate.2", "refs/tags/v0.5.8-beta.2-candidate.1",
                     "refs/tags/v0.5.8-beta.1", "refs/tags/v0.5.8", "refs/heads/main", FIXTURE_REF):
             with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "exact candidate"):
-                self.resolve(ref, list(GRAPH_PINS.values()))
+                self.resolve(ref, self.GRAPH)
 
 
 class TraitGatedPackages(ResolutionCase):
-    """The generic "absent or exact" rule, exercised on a map built here; no reviewed map lists such a package."""
+    """The generic "absent or exact" rule, exercised on a map built here; no reviewed map pins such a package."""
 
     def setUp(self):
         super().setUp()
@@ -194,12 +231,20 @@ class TraitGatedPackages(ResolutionCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_no_reviewed_map_lists_a_trait_gated_package(self):
+    def test_reviewed_maps_list_trait_gated_packages_absent_only(self):
         self.assertEqual(VERIFIER.TRAIT_GATED, {"libtruehd": "TrueHDObjectAudio"})
         for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
-            if ref != FIXTURE_REF:
-                with self.subTest(ref=ref):
-                    self.assertFalse(set(packages) & set(VERIFIER.TRAIT_GATED))
+            if ref == FIXTURE_REF:
+                continue
+            for key, (name, location, version, revision) in packages.items():
+                with self.subTest(ref=ref, package=name):
+                    if key in VERIFIER.TRAIT_GATED:
+                        self.assertEqual((version, revision), (None, None))
+                    else:
+                        self.assertRegex(version, r"^[0-9]+\.[0-9]+\.[0-9]+$")
+                        self.assertRegex(revision, r"^[0-9a-f]{40}$")
+        self.assertEqual(VERIFIER.PACKAGES_BY_REF[CANDIDATE]["libtruehd"],
+                         ("LibTrueHD", UPSTREAM + "LibTrueHD", None, None))
 
     def test_absent_trait_gated_package_is_recorded_absent(self):
         receipt = self.resolve(FIXTURE_REF, list(GRAPH_PINS.values()))
@@ -229,6 +274,15 @@ class TraitGatedPackages(ResolutionCase):
                             ("two pins", dict(pins=rows + [FIXTURE_TRUEHD]))):
             with self.subTest(case=label), self.assertRaisesRegex(ValueError, "LibTrueHD"):
                 self.resolve(FIXTURE_REF, **case)
+
+    def test_a_linked_package_without_a_reviewed_pin_fails_closed(self):
+        # Only a trait-gated package may be listed without a version and commit.
+        name, location, _, _ = GRAPH_PINS["ffmpegbuild"]
+        with mock.patch.dict(VERIFIER.PACKAGES_BY_REF,
+                             {FIXTURE_REF: {**VERIFIER.AETHER_7_53, "ffmpegbuild": (name, location, None, None)}}):
+            for pins in (list(GRAPH_PINS.values()), list(REVIEWED_PINS.values())):
+                with self.subTest(pins=len(pins)), self.assertRaisesRegex(ValueError, "FFmpegBuild has no reviewed pin"):
+                    self.resolve(FIXTURE_REF, pins)
 
 
 class TraitGatedTrueHDNeverLinks(unittest.TestCase):
@@ -361,10 +415,11 @@ class PackagingLaneResolve(unittest.TestCase):
                 with self.subTest(package=name, case=label):
                     self.assertNotEqual(self.run_step(**case).returncode, 0)
 
-    def test_a_resolve_that_floats_to_the_next_engine_or_libdovi_fails(self):
-        for key, changed in (("aetherengine", NEXT_ENGINE), ("libdovi", NEXT_LIBDOVI)):
+    def test_a_resolve_that_floats_to_a_later_tag_fails(self):
+        for key, changed in (("aetherengine", NEXT_ENGINE), ("libdovi", NEXT_LIBDOVI), ("ffmpegbuild", NEXT_FFMPEGBUILD),
+                             ("ffmpegbuild", PATCH_FFMPEGBUILD), ("smbclient", PATCH_SMBCLIENT)):
             pins = [row for other, row in GRAPH_PINS.items() if other != key] + [changed]
-            with self.subTest(package=changed[0]):
+            with self.subTest(changed=changed):
                 self.assertNotEqual(self.run_step(pins).returncode, 0)
 
     def test_build_step_rejects_a_linked_libtruehd(self):
@@ -381,30 +436,41 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertIsNotNone(match)
         _, location, version, _ = VERIFIER.CURRENT_PACKAGES["aetherengine"]
         self.assertEqual((match.group(1), match.group(2)), (location, version))
-        self.assertEqual(VERIFIER.CURRENT_PACKAGES, REVIEWED_PINS)
-        self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_53)
+        self.assertEqual(receipt_packages(VERIFIER.CURRENT_PACKAGES), receipt_packages(GRAPH_PINS))
+        self.assertEqual(set(VERIFIER.CURRENT_PACKAGES), set(GRAPH_PINS) | {"libtruehd"})
+        self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_53_GRAPH)
         self.assertIs(VERIFIER.PACKAGES_BY_REF[CANDIDATE], VERIFIER.CURRENT_PACKAGES)
 
-    def test_every_protected_ref_reaches_only_the_7_53_0_map(self):
+    def test_every_protected_ref_reaches_a_reviewed_7_53_0_map(self):
         self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, CANDIDATE})
-        for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
+        for ref in HISTORICAL:
             with self.subTest(ref=ref):
-                self.assertIs(packages, VERIFIER.AETHER_7_53)
+                self.assertIs(VERIFIER.PACKAGES_BY_REF[ref], VERIFIER.AETHER_7_53)
+        self.assertIs(VERIFIER.PACKAGES_BY_REF[CANDIDATE], VERIFIER.AETHER_7_53_GRAPH)
+        # The graph map keeps the published refs' two pins byte for byte.
+        self.assertEqual({key: VERIFIER.AETHER_7_53_GRAPH[key] for key in VERIFIER.AETHER_7_53}, VERIFIER.AETHER_7_53)
+        self.assertEqual(VERIFIER.AETHER_7_53, REVIEWED_PINS)
         # No other engine map is defined anywhere in the verifier, so none can be wired to a ref later by accident.
         maps = [name for name, value in vars(VERIFIER).items()
                 if isinstance(value, dict) and "aetherengine" in value]
-        self.assertEqual(maps, ["AETHER_7_53", "CURRENT_PACKAGES"])
+        self.assertEqual(maps, ["AETHER_7_53", "AETHER_7_53_GRAPH", "CURRENT_PACKAGES"])
 
-    def test_packaging_lane_asserts_every_graph_revision(self):
+    def test_packaging_lane_binds_the_same_graph_as_the_release_build(self):
         workflow = (ROOT / ".github/workflows/release-packaging-validation.yml").read_text()
         block = step_block(workflow, "Resolve Aether packages into this job's owned directory")
+        exact = {key: row for key, row in VERIFIER.CURRENT_PACKAGES.items() if row[3] is not None}
+        absent = {key for key, row in VERIFIER.CURRENT_PACKAGES.items() if row[3] is None}
+        self.assertEqual(exact, GRAPH_PINS)
+        self.assertEqual(absent, {"libtruehd"})
         asserted = dict(re.findall(r'checkouts/(\w+)" rev-parse HEAD\)" = ([0-9a-f]{40})', block))
-        self.assertEqual(asserted, {name: revision for name, _, _, revision in GRAPH_PINS.values()})
+        self.assertEqual(asserted, {name: revision for name, _, _, revision in exact.values()})
         bound = re.findall(r'\["(\w+)", "(https://[^"]+)", "([0-9a-f]{40})"\]', block)
         self.assertEqual(sorted(bound), sorted((key, location, revision)
-                                               for key, (_, location, _, revision) in GRAPH_PINS.items()))
-        # The release build's reviewed pins are a part of the graph the packaging lane binds.
-        self.assertEqual({key: GRAPH_PINS[key] for key in VERIFIER.CURRENT_PACKAGES}, VERIFIER.CURRENT_PACKAGES)
+                                               for key, (_, location, _, revision) in exact.items()))
+        # Every package the release build reviews absent is absent in the packaging lane too.
+        for key in absent:
+            with self.subTest(absent=key):
+                self.assertIn(f'select(.identity == "{key}")] == []', block)
 
     def test_release_workflow_resolves_protected_packages_for_every_release_ref(self):
         workflow = (ROOT / ".github/workflows/release-tvos.yml").read_text()
@@ -416,18 +482,23 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertIn("RELEASE_TAG: ${{ inputs.release_tag }}", block)
         self.assertLess(block.index("release_build_mode"), block.index("xcodebuild -resolvePackageDependencies"))
 
-    def test_checker_keeps_its_frozen_beta_map(self):
+    def test_checker_receipts_match_the_verifier_maps(self):
         self.assertEqual(CHECKER.BETA12_AETHER_PACKAGES, {
             "aetherengine": {"version": "7.53.0", "revision": "4a82484b256deb70a2ae80d6923707d1fe54c6e7",
                              "location": "https://github.com/superuser404notfound/AetherEngine"},
             "libdovi": {"version": "2.1.0", "revision": "0d7cce1d6836a30d13a3a2326e50a153af53f014",
                         "location": "https://github.com/superuser404notfound/LibDovi"}})
-        for ref in ("refs/tags/v0.5.7", CANDIDATE):
+
+        def digest(value):
+            return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+        for ref in HISTORICAL:
             with self.subTest(ref=ref):
-                self.assertEqual(
-                    hashlib.sha256(json.dumps(CHECKER.BETA12_AETHER_PACKAGES, sort_keys=True).encode()).hexdigest(),
-                    hashlib.sha256(json.dumps(receipt_packages(VERIFIER.PACKAGES_BY_REF[ref]),
-                                              sort_keys=True).encode()).hexdigest())
+                self.assertEqual(digest(CHECKER.BETA12_AETHER_PACKAGES),
+                                 digest(receipt_packages(VERIFIER.PACKAGES_BY_REF[ref])))
+        self.assertEqual(digest(CHECKER.BETA058_AETHER_PACKAGES), digest(receipt_packages(VERIFIER.PACKAGES_BY_REF[CANDIDATE])))
+        self.assertEqual(CHECKER.BETA058_AETHER_TRAIT_GATED,
+                         {key: "absent" for key, row in VERIFIER.PACKAGES_BY_REF[CANDIDATE].items() if row[3] is None})
 
 
 if __name__ == "__main__":

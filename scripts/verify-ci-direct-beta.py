@@ -207,14 +207,25 @@ BETA15_ANDROID_SUITES = BETA14_ANDROID_SUITES + tuple("com.vortx.android." + nam
 # 0.5.8 Beta 1 runs the 0.5.7 protected regression set: Beta 15's suites plus the TV player exit contract.
 BETA058_ANDROID_SUITES = BETA15_ANDROID_SUITES + ("com.vortx.android.player.PlayerTvExitContractTest",)
 ANDROID_DRAFT_STEP = "Create or append to the draft release"
-# AetherEngine 7.53.0 and LibDovi 2.1.0 (verify-protected-apple-aether.py AETHER_7_53): the one Aether receipt
-# every protected tag admits, 0.5.6 Beta 12 through 0.5.8 Beta 1 (refs/tags/v0.5.8-beta.1-candidate.1).
+# AetherEngine 7.53.0 and LibDovi 2.1.0 (verify-protected-apple-aether.py AETHER_7_53): the frozen Aether receipt
+# of the published tags, 0.5.6 Beta 12 through 0.5.7.
 BETA12_AETHER_PACKAGES = {
     "aetherengine": {"version": "7.53.0", "revision": "4a82484b256deb70a2ae80d6923707d1fe54c6e7",
                      "location": "https://github.com/superuser404notfound/AetherEngine"},
     "libdovi": {"version": "2.1.0", "revision": "0d7cce1d6836a30d13a3a2326e50a153af53f014",
                 "location": "https://github.com/superuser404notfound/LibDovi"},
 }
+# 0.5.8 Beta 1 (verify-protected-apple-aether.py AETHER_7_53_GRAPH for refs/tags/v0.5.8-beta.1-candidate.1): the
+# same engine, with every package the AetherEngine 7.53.0 graph resolves held to its exact commit and repository.
+# LibTrueHD sits behind the TrueHDObjectAudio trait, which is off, and is reviewed absent only.
+BETA058_AETHER_PACKAGES = {
+    **BETA12_AETHER_PACKAGES,
+    "ffmpegbuild": {"version": "3.11.1", "revision": "6b5d084664234649c258248d16111dbac64684be",
+                    "location": "https://github.com/superuser404notfound/FFmpegBuild"},
+    "smbclient": {"version": "0.3.1", "revision": "e636c2b2458930770932a36d311ec9d478575b90",
+                  "location": "https://github.com/kishikawakatsumi/SMBClient"},
+}
+BETA058_AETHER_TRAIT_GATED = {"libtruehd": "absent"}
 BETA12_AETHER_APPS = {"tvos-simulator": ("tvos", "simulator"), "ios-simulator": ("ios", "simulator"),
     "tvos": ("tvos", ""), "tvos-lite": ("tvos", ""), "ios": ("ios", ""), "macos": ("macos", "")}
 BETA12_AETHER_BINARIES = {"VortXAetherKit", "AetherLibavcodec", "AetherLibavfilter", "AetherLibavformat",
@@ -415,10 +426,11 @@ def jni_tables(tag):
 def aether_resolutions(tag):
     """Every exact Aether resolution a protected tag admits: (packages, traitGatedPackages or None).
 
-    Every protected tag, 0.5.8 Beta 1 included, builds AetherEngine 7.53.0, and its receipt is the frozen
-    two-pin shape. verify-protected-apple-aether.py maps refs/tags/v0.5.8-beta.1-candidate.1 to AETHER_7_53,
-    which lists no trait-gated package, so its receipt carries no traitGatedPackages record.
+    The published tags keep their frozen two-pin receipt with no traitGatedPackages record. 0.5.8 Beta 1 binds
+    the whole AetherEngine 7.53.0 graph and records LibTrueHD absent; nothing else passes for it.
     """
+    if tag == NATIVE_058_BETA1_TAG:
+        return ((BETA058_AETHER_PACKAGES, BETA058_AETHER_TRAIT_GATED),)
     return ((BETA12_AETHER_PACKAGES, None),)
 
 

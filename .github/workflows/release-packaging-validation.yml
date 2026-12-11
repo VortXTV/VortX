@@ -486,10 +486,11 @@ jobs:
       # Build only that missing slice from its exact underlying 3.4.0 source, preserving
       # the other upstream bytes. All original universal/explicit-x86 shell gates remain.
       # Every package in the resolved AetherEngine 7.53.0 graph is held to its exact commit and repository,
-      # not to its upToNextMinor range: AetherEngine 7.53.0 and LibDovi 2.1.0 (the pins in
-      # scripts/verify-protected-apple-aether.py CURRENT_PACKAGES), FFmpegBuild 3.11.1 and SMBClient 0.3.1.
-      # LibTrueHD must be absent: AetherEngine reaches it only through its TrueHDObjectAudio trait, which is
-      # off, Xcode 26.6 does not resolve it (v0.5.7 run 43995790455), and no LibTrueHD pin is reviewed here.
+      # not to its upToNextMinor range: AetherEngine 7.53.0, FFmpegBuild 3.11.1, LibDovi 2.1.0 and
+      # SMBClient 0.3.1, the same pins the release build checks (scripts/verify-protected-apple-aether.py
+      # CURRENT_PACKAGES). LibTrueHD must be absent, as that map reviews it: AetherEngine reaches it only
+      # through its TrueHDObjectAudio trait, which is off, and Xcode 26.6 does not resolve it (v0.5.7 run
+      # 43995790455).
       - name: Resolve Aether packages into this job's owned directory
         run: |
           set -euo pipefail
