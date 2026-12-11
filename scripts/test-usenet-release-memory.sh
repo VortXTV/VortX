@@ -28,6 +28,17 @@ swift_flags=(-parse-as-library -swift-version 6 -strict-concurrency=complete -wa
   -j 1 -num-threads 1 -target "$host_arch-apple-macosx14.0" -sdk "$host_sdk"
   -module-cache-path "$release_dir/module-cache")
 
+# Runs a check binary for at most check_limit seconds (perl's alarm survives the exec; perl ships on every macOS
+# runner): a hang ends with a named FAIL line and a non-zero exit instead of a stuck runner.
+check_limit=300
+run_check() {
+  local name=$1 status=0
+  shift
+  perl -e 'alarm shift; exec @ARGV or die "$ARGV[0]: $!\n"' "$check_limit" "$@" || status=$?
+  if [ "$status" -eq 142 ]; then printf 'FAIL: %s did not finish within %s s\n' "$name" "$check_limit"; fi
+  return "$status"
+}
+
 # Exits non-zero unless every line of FILE containing NEEDLE is compiled into the Lite build: no enclosing
 # `#if !VORTX_NO_EMBEDDED_SERVER` branch and no `#else` of `#if VORTX_NO_EMBEDDED_SERVER`.
 lite_compiles() {
@@ -78,14 +89,14 @@ nice -n 15 xcrun swiftc "${swift_flags[@]}" \
   app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
   app/SourcesShared/UsenetReleaseMemory.swift app/SourcesShared/UsenetRoutingPolicy.swift \
   "$release_dir/resolver.swift" app/Tests/UsenetReleaseMemoryTests.swift -o "$release_dir/memory"
-"$release_dir/memory"
+run_check 'the usenet release memory checks' "$release_dir/memory"
 
 printf '%s\n' 'Usenet outcome contract (the engine samples in scripts/fixtures/usenet-release-outcomes-v1.json)'
 nice -n 15 xcrun swiftc "${swift_flags[@]}" \
   app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
   app/SourcesShared/UsenetReleaseMemory.swift app/SourcesShared/UsenetReleaseOutcomes.swift \
   app/Tests/UsenetOutcomeContractTests.swift -o "$release_dir/contract"
-"$release_dir/contract"
+run_check 'the usenet outcome contract checks' "$release_dir/contract"
 
 printf '%s\n' 'Usenet release ranking (actual ranker and value types)'
 node scripts/extract-ranking-cache-fixtures.cjs "$PWD" > "$release_dir/Fixtures.swift"
@@ -96,4 +107,4 @@ nice -n 15 xcrun swiftc "${swift_flags[@]}" -whole-module-optimization -module-n
   app/SourcesShared/SourceSettlementPolicy.swift app/Sources/Player/AudioLanguagePolicy.swift \
   app/SourcesShared/UsenetReleaseMemory.swift \
   app/Tests/UsenetReleaseRankingTests.swift -o "$release_dir/ranking"
-"$release_dir/ranking"
+run_check 'the usenet release ranking checks' "$release_dir/ranking"
