@@ -430,6 +430,38 @@ probe_silent() { # <repo> <label>: the probe on HEAD exits 0 and prints nothing
     fi
 }
 
+note_expect() { # <probe output> <dir> <file:reason>...: the archive note for each dir/file names its reason
+    local out="$1" dir="$2" pair file reason
+    shift 2
+    for pair in "$@"; do
+        file="${pair%%:*}"
+        reason="${pair#*:}"
+        if printf '%s\n' "$out" | grep -F "$dir/$file" | grep -v '^ARTIFACT ' | grep -qF "$reason"; then
+            ok "artifacts: the archive note for $dir/$file names $reason"
+        else
+            bad "artifacts: no archive note for $dir/$file naming $reason"
+            printf '%s\n' "$out" | sed 's/^/      /' >&2
+        fi
+    done
+}
+
+push_refuses() { # <repo> <branch> <label> <rule> <path>...: pushing the branch to origin is refused, naming every path with that rule
+    local name="$1" branch="$2" label="$3" rule="$4" out rc path missed=0
+    shift 4
+    out="$(cd "$tmp/$name" \
+        && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin "$branch" 2>&1)"
+    rc=$?
+    for path in "$@"; do
+        if [ "$rc" -ne 0 ] && probe_has "$(printf '%s\n' "$out" | sed 's/^[[:space:]]*//')" "$path" "$rule"; then
+            ok "artifacts: $label: the push is refused and names $path ($rule)"
+        else
+            bad "artifacts: $label: the push did not refuse $path by the $rule rule (exit $rc)"
+            missed=1
+        fi
+    done
+    [ "$missed" -eq 0 ] || printf '%s\n' "$out" | sed 's/^/      /' >&2
+}
+
 put_text() { # <repo> <path>...: plain text at each path, no header bytes of any kind
     local name="$1" path
     shift
@@ -495,21 +527,25 @@ def v7_tar():
 ELF = b"\x7fELF\x02\x01\x01\x00" + bytes(4 << 10)
 LIB = b"lib/arm64-v8a/libvortx_ffi.so"
 def handzip(members, version=20, flags=0, method=8, local_name=True, directory=True,
-            zip64=False, absolute=0, cd_size=None):
-    # Zip data built field by field, for shapes zipfile does not write. Bodies are deflated.
-    # version, flags, method and local_name set the local headers only, the directory keeps the
-    # real values. directory=False stops after the local entries. absolute counts that many
+            zip64=False, absolute=0, cd_size=None, central_method=8, stored=False):
+    # Zip data built field by field, for shapes zipfile does not write. Bodies are deflated, or
+    # kept as they are with stored=True. version, flags, method and local_name set the local
+    # headers only, the directory keeps the real values unless central_method names another
+    # method for it. directory=False stops after the local entries. absolute counts that many
     # bytes in front of the zip data in every offset. zip64 puts a zip64 end record and locator
     # between the directory and the end record, which keeps its real 32-bit values. cd_size
     # replaces the directory size in the end record.
     import zlib
     out, central = bytearray(), bytearray()
     for name, body in members:
-        packer = zlib.compressobj(9, zlib.DEFLATED, -15)
-        data = packer.compress(body) + packer.flush()
+        if stored:
+            data = body
+        else:
+            packer = zlib.compressobj(9, zlib.DEFLATED, -15)
+            data = packer.compress(body) + packer.flush()
         crc, lname = zlib.crc32(body), (name if local_name else b"")
-        central += struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, 8, 0, 0x21, crc,
-                               len(data), len(body), len(name), 0, 0, 0, 0, 0,
+        central += struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, central_method, 0, 0x21,
+                               crc, len(data), len(body), len(name), 0, 0, 0, 0, 0,
                                absolute + len(out)) + name
         out += struct.pack("<4s2B4HL2L2H", b"PK\x03\x04", version, 0, flags, method, 0, 0x21, crc,
                            len(data), len(body), len(lname), 0) + lname + data
@@ -631,20 +667,43 @@ elif kind == "stubzip":
     elif how == "spanned":
         # The split-archive marker in place of the stub, which unzip reads past.
         z = handzip([(LIB, ELF)], version=200, zip64=True)
-    elif how == "local-straddle":
+    elif how in ("local-straddle", "sig-straddle"):
         z = local_entries([("assets/data.bin", macho)])
     elif how in ("eocd-straddle", "central-straddle"):
         # The local header names a method no zip tool knows, so only the directory and its end
         # record tell the probe this is zip data.
         z = build([("assets/data.bin", macho)])
         z[8:10] = (0x4b1d).to_bytes(2, "little")
+    # Shapes libarchive (bsdtar, the macOS tar) extracts the library from. It reads only the low
+    # byte of a local header method, so 0x0108 is deflate and 0x0100 is stored. Its streaming
+    # reader opens a file that starts with PK 07 08 or PK00 and reads on to the local header;
+    # its seeking reader searches forward for a directory header from the end record less the
+    # directory size it records.
+    elif how in ("la-marker", "la-pk00"):
+        z = handzip([(LIB, ELF)], method=0x0108, directory=False)
+    elif how == "la-stored":
+        z = handzip([(LIB, ELF)], method=0x0100, stored=True, directory=False)
+    elif how == "la-dir":
+        z = handzip([(LIB, ELF)], method=0x0108, cd_size=46 + len(LIB) + 5)
+    elif how == "la-dir-method":
+        z = handzip([(LIB, ELF)], method=0x0108, central_method=0x0108, cd_size=46 + len(LIB) + 5)
+    elif how == "la-loc-only":
+        z = handzip([(LIB, ELF)], method=0x0108, directory=False)
+    elif how == "la-nested":
+        # An otherwise benign archive whose member is the la-marker shape.
+        z = build([("docs/readme.txt", b"hello\n"),
+                   ("tools/setup.dat", b"PK\x07\x08" + handzip([(LIB, ELF)], method=0x0108,
+                                                               directory=False))])
     else:
         sys.exit("mkbin: unknown stubzip shape " + how)
-    data = (b"PK\x07\x08" if how == "spanned" else STUB) + bytes(z)
+    prefix = {"spanned": b"PK\x07\x08", "la-marker": b"PK\x07\x08", "la-stored": b"PK\x07\x08",
+              "la-pk00": b"PK00"}.get(how, STUB)
+    data = prefix + bytes(z)
     # Pad the stub so a record crosses the 1 MiB mark, where the probe moves from one read to the
-    # next: a local header 10 bytes in, an end record 10 bytes in, a directory header 2 bytes in.
+    # next: a local header 10 bytes in, an end record 10 bytes in, a directory header 2 bytes in,
+    # and a local header signature split in half.
     cross = {"local-straddle": (b"PK\x03\x04", 10), "eocd-straddle": (b"PK\x05\x06", 10),
-             "central-straddle": (b"PK\x01\x02", 2)}.get(how)
+             "central-straddle": (b"PK\x01\x02", 2), "sig-straddle": (b"PK\x03\x04", 2)}.get(how)
     if cross:
         at = len(STUB) + bytes(z).find(cross[0])
         data = STUB + b"#" * ((1 << 20) - cross[1] - at) + bytes(z)
@@ -702,8 +761,8 @@ elif kind == "png":
     with zipfile.ZipFile(zipped, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("lib/arm64-v8a/libvortx_ffi.so", TEXT)
     payloads = {
-        # A local header with one implausible field each: a method no zip tool knows, a name
-        # that runs past the end of the blob.
+        # A local header with one odd field each: a method no zip tool knows, a name that runs
+        # past the end of the blob.
         "local-method": local(method=0x4b1d), "local-method-large": local(method=0x4b1d),
         "local-name": local(nlen=0xfff0),
         # An end record whose directory does not fit before it, and one whose directory fits
@@ -803,28 +862,29 @@ probe_silent artmz "text starting MZ, an MZ blob without a PE header and notes q
 # stub followed by zip data holding the library (nested), or by RAR data (nested-rar). Deflate
 # hides the inner signatures from a read of the outer blob, so the probe has to read the member.
 #
-# The probe opens zip data only where a plausible local header or end record sits, and decides
-# that while it streams the blob, so a record that crosses the 1 MiB read boundary must still be
-# seen whole: a local header (local-straddle), an end record whose local header is implausible
-# (eocd-straddle), and the directory header that end record points at (central-straddle).
+# Every local header or end record signature anywhere in a blob opens it as zip data. The probe
+# looks for them while it streams the blob, so a record that crosses the 1 MiB read boundary is
+# still read: a local header (local-straddle), a local header signature split across the
+# boundary with no other signature in the blob (sig-straddle), an end record whose local header
+# names an unknown method (eocd-straddle), and the directory header that end record points at
+# (central-straddle).
 #
-# A local header is plausible when its method is one zip tools know and its name fits in the
-# blob. unzip, zipfile and bsdtar read past an odd version needed, reserved flag bits and an
-# empty local name (unzip then takes the directory name), so local entries holding the library
-# under each of those count: with no directory (loc-only-version, loc-only-flags,
-# loc-only-noname), and in front of a directory reached through a zip64 locator, with real
-# 32-bit values in the end record (zip64-version, zip64-flags, zip64-noname, and zip64-method,
-# whose unknown local method zipfile ignores, reading the directory's), behind the split-archive
-# marker unzip reads past (spanned) and inside a member (nested-zip64). An end record is
-# plausible as well when its recorded offset holds the directory, whatever size it records
-# (eocd-offset). Once a blob is opened as zip data, every local header and end record counts,
-# plausible or not: an orphan local entry with a reserved flag bit or an unknown method
-# (orphan-flags, orphan-method) and a bare end record with no directory (extra-eocd) are refused.
+# Zip readers trust different fields. unzip, zipfile and bsdtar read past an odd version needed,
+# reserved flag bits and an empty local name (unzip then takes the directory name), so local
+# entries holding the library under each of those count: with no directory (loc-only-version,
+# loc-only-flags, loc-only-noname), and in front of a directory reached through a zip64 locator,
+# with real 32-bit values in the end record (zip64-version, zip64-flags, zip64-noname, and
+# zip64-method, whose unknown local method zipfile ignores, reading the directory's), behind the
+# split-archive marker unzip reads past (spanned) and inside a member (nested-zip64). So does a
+# directory unzip finds only at its recorded offset, whatever size the end record gives
+# (eocd-offset). Every local header and end record counts: an orphan local entry with a reserved
+# flag bit or an unknown method (orphan-flags, orphan-method) and a bare end record with no
+# directory (extra-eocd) are refused.
 ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large straddle
 trailing cd-stored two orphan loc-only nested nested-rar local-straddle eocd-straddle
 central-straddle orphan-flags orphan-method extra-eocd loc-only-version loc-only-flags
 loc-only-noname zip64-version zip64-flags zip64-noname zip64-method eocd-offset spanned
-nested-zip64"
+nested-zip64 sig-straddle"
 new_repo artzip
 mkdir -p "$tmp/artzip/tools"
 for shape in $ZIP_SHAPES text; do
@@ -837,38 +897,30 @@ for shape in $ZIP_SHAPES; do zip_paths="$zip_paths tools/$shape.sh"; done
 # shellcheck disable=SC2086
 probe_expect artzip archive $zip_paths
 zip_out="$(cd "$tmp/artzip" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
-for pair in "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
-            "member-mz.sh:tools/run.bin" "corrupt.sh:cannot be listed" "encrypted.sh:encrypted" \
-            "many.sh:more than 4096 members" "heavy.sh:read more than" "large.sh:larger than" \
-            "straddle.sh:libvortx_ffi.so" "trailing.sh:cannot be listed" \
-            "cd-stored.sh:local header differs from the central directory (method)" \
-            "two.sh:2 end-of-central-directory records" "orphan.sh:that no listed member starts at" \
-            "loc-only.sh:cannot be listed" "nested.sh:member tools/install.sh holds zip data" \
-            "nested-rar.sh:member tools/install.sh holds RAR data" \
-            "local-straddle.sh:cannot be listed" \
-            "eocd-straddle.sh:local header differs from the central directory (method)" \
-            "central-straddle.sh:local header differs from the central directory (method)" \
-            "orphan-flags.sh:that no listed member starts at" \
-            "orphan-method.sh:that no listed member starts at" \
-            "extra-eocd.sh:2 end-of-central-directory records" \
-            "loc-only-version.sh:cannot be listed" "loc-only-flags.sh:cannot be listed" \
-            "loc-only-noname.sh:cannot be listed" \
-            "zip64-version.sh:libvortx_ffi.so matches a name rule" \
-            "zip64-flags.sh:libvortx_ffi.so matches a name rule" \
-            "zip64-noname.sh:libvortx_ffi.so matches a name rule" \
-            "zip64-method.sh:libvortx_ffi.so matches a name rule" \
-            "eocd-offset.sh:that no listed member starts at" \
-            "spanned.sh:libvortx_ffi.so matches a name rule" \
-            "nested-zip64.sh:member tools/install.sh holds zip data"; do
-    file="${pair%%:*}"
-    reason="${pair#*:}"
-    if printf '%s\n' "$zip_out" | grep -F "tools/$file" | grep -v '^ARTIFACT ' | grep -qF "$reason"; then
-        ok "artifacts: the archive note for tools/$file names $reason"
-    else
-        bad "artifacts: no archive note for tools/$file naming $reason"
-        printf '%s\n' "$zip_out" | sed 's/^/      /' >&2
-    fi
-done
+note_expect "$zip_out" tools "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
+    "member-mz.sh:tools/run.bin" "corrupt.sh:cannot be listed" "encrypted.sh:encrypted" \
+    "many.sh:more than 4096 members" "heavy.sh:read more than" "large.sh:larger than" \
+    "straddle.sh:libvortx_ffi.so" "trailing.sh:cannot be listed" \
+    "cd-stored.sh:local header differs from the central directory (method)" \
+    "two.sh:2 end-of-central-directory records" "orphan.sh:that no listed member starts at" \
+    "loc-only.sh:cannot be listed" "nested.sh:member tools/install.sh holds zip data" \
+    "nested-rar.sh:member tools/install.sh holds RAR data" \
+    "local-straddle.sh:cannot be listed" \
+    "eocd-straddle.sh:local header differs from the central directory (method)" \
+    "central-straddle.sh:local header differs from the central directory (method)" \
+    "orphan-flags.sh:that no listed member starts at" \
+    "orphan-method.sh:that no listed member starts at" \
+    "extra-eocd.sh:2 end-of-central-directory records" \
+    "loc-only-version.sh:cannot be listed" "loc-only-flags.sh:cannot be listed" \
+    "loc-only-noname.sh:cannot be listed" \
+    "zip64-version.sh:libvortx_ffi.so matches a name rule" \
+    "zip64-flags.sh:libvortx_ffi.so matches a name rule" \
+    "zip64-noname.sh:libvortx_ffi.so matches a name rule" \
+    "zip64-method.sh:libvortx_ffi.so matches a name rule" \
+    "eocd-offset.sh:that no listed member starts at" \
+    "spanned.sh:libvortx_ffi.so matches a name rule" \
+    "nested-zip64.sh:member tools/install.sh holds zip data" \
+    "sig-straddle.sh:cannot be listed"
 if ! printf '%s\n' "$zip_out" | grep -qF 'tools/text.sh'; then
     ok "artifacts: a zip of plain text behind a stub stays silent"
 else
@@ -897,30 +949,61 @@ git -C "$tmp/artzipmethod" commit --quiet -m "notes"
 probe_expect artzipmethod archive docs/notes.txt
 push_expect_artifact artzipmethod "a member whose local header method differs from the directory is refused at push time" ""
 
-# A zip signature can turn up in a genuine image by chance: in a 12 MB PNG, PK\003\004 or
-# PK\005\006 at any offset comes up about once in 180 images. Such a hit counts only when it is
-# plausible zip data: a local header with a method zip tools know and a name that fits in the
-# blob, or an end record with a directory header where its directory would end at the record or
-# at its recorded offset, or a zip64 locator right before it. Each image below is a real PNG
-# whose pixels carry a signature with one implausible field, and must pass, the large one too,
-# past the size the probe opens. A real zip in the pixels, or after IEND, is still refused.
+# Zip data that libarchive (bsdtar, the macOS tar) extracts the library from, while zipfile finds
+# no archive, or no directory, in it. libarchive reads only the low byte of a local header method
+# (0x0108 inflates, 0x0100 is stored), opens a file that starts with PK 07 08 or PK00 and reads on
+# to the local header (la-marker, la-pk00, la-stored), and finds a directory by searching forward
+# from the end record less the size it records (la-dir, and la-dir-method whose directory names
+# 0x0108 too). The same local entry behind a stub with no directory (la-loc-only), and the
+# la-marker shape as a member of an otherwise benign archive (la-nested), count as well. No test
+# of the bytes around a signature says which reader extracts what, so every signature opens the
+# blob: each shape is refused, by the probe and at push time.
+LIBARCHIVE_SHAPES="la-marker la-pk00 la-stored la-dir la-dir-method la-loc-only la-nested"
+new_repo artlibarchive
+mkdir -p "$tmp/artlibarchive/tools"
+la_paths=""
+for shape in $LIBARCHIVE_SHAPES; do
+    mkbin stubzip "$tmp/artlibarchive/tools/$shape.sh" "$shape"
+    la_paths="$la_paths tools/$shape.sh"
+done
+git -C "$tmp/artlibarchive" add -A
+git -C "$tmp/artlibarchive" commit --quiet -m "installers libarchive reads"
+# shellcheck disable=SC2086
+probe_expect artlibarchive archive $la_paths
+la_out="$(cd "$tmp/artlibarchive" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+note_expect "$la_out" tools "la-marker.sh:cannot be listed" "la-pk00.sh:cannot be listed" \
+    "la-stored.sh:cannot be listed" "la-dir.sh:cannot be listed" "la-dir-method.sh:cannot be listed" \
+    "la-loc-only.sh:cannot be listed" \
+    "la-nested.sh:member tools/setup.dat holds zip data (cannot be listed"
+# shellcheck disable=SC2086
+push_refuses artlibarchive main "zip data libarchive reads" archive $la_paths
+
+# A zip signature turns up in genuine compressed bytes by chance, about twice in every 2^32
+# bytes: in about 0.15 percent of 3 MB screenshots and 0.56 percent of 12 MB PNGs. The probe
+# cannot tell such a signature from zip data some reader extracts (the libarchive shapes above),
+# so it fails closed. Each image below is a real PNG whose pixels carry a signature with one odd
+# field, and each is refused as rule "archive" with its reason on stderr: the large one because
+# it is past the size the probe opens, the others because zipfile cannot list them. A genuine
+# image refused this way takes the reviewed baseline route, tested further down. A real zip in
+# the pixels, or after IEND, is refused as well.
 PNG_CHANCE="local-method local-name eocd-outside eocd-nodir local-method-large"
 new_repo artpng
 mkdir -p "$tmp/artpng/screens"
+png_paths=""
 for shape in $PNG_CHANCE; do
     mkbin png "$tmp/artpng/screens/$shape.png" "$shape"
+    png_paths="$png_paths screens/$shape.png"
 done
 git -C "$tmp/artpng" add -A
 git -C "$tmp/artpng" commit --quiet -m "screenshots"
-probe_silent artpng "PNG images holding implausible zip signatures by chance"
-out="$(cd "$tmp/artpng" && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin main 2>&1)"
-rc=$?
-if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qE 'PUSH BLOCKED|ARTIFACT|engine leak guard'; then
-    ok "artifacts: PNG images holding implausible zip signatures push cleanly"
-else
-    bad "artifacts: PNG images holding implausible zip signatures: push exit $rc"
-    printf '%s\n' "$out" | sed 's/^/      /' >&2
-fi
+# shellcheck disable=SC2086
+probe_expect artpng archive $png_paths
+png_out="$(cd "$tmp/artpng" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+note_expect "$png_out" screens "local-method.png:cannot be listed" "local-name.png:cannot be listed" \
+    "eocd-outside.png:cannot be listed" "eocd-nodir.png:cannot be listed" \
+    "local-method-large.png:larger than"
+# shellcheck disable=SC2086
+push_refuses artpng main "PNG images holding a zip signature by chance" archive $png_paths
 
 new_repo artpngzip
 mkdir -p "$tmp/artpngzip/screens"
