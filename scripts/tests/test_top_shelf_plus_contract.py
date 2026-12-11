@@ -1863,13 +1863,13 @@ def wide_lease_contract(writer: str) -> None:
     """The wide-art pass is one detached utility task inside a background task that is always ended.
 
     The background task is begun first and the pass starts only when it was granted. Its expiration cancels the
-    pass and ends the task, and the pass ends it on every other exit, as the last thing it does; the lease ends
-    it once.
+    pass and ends the task before the handler returns, on the main thread the system calls it on, as the system
+    requires; the pass ends it on every other exit, as the last thing it does; the lease ends it once.
     """
     code = scan(writer, keep_literals=False)
     start = block(code, START_WIDE)
-    if "lease.expire()" not in block(start, "beginBackgroundTask("):
-        raise ValueError("the background task's expiration does not expire the lease")
+    if squeeze(block(start, "beginBackgroundTask(")) != "MainActor.assumeIsolated { () -> Void in lease.expire() }":
+        raise ValueError("the background task's expiration does not expire the lease before the handler returns")
     lease, task = start.find(LEASE_GUARD), start.find(WIDE_TASK)
     if lease < 0 or task < 0 or not lease < task:
         raise ValueError("the pass is not a detached utility task started after the background task was granted")
@@ -2179,8 +2179,9 @@ def _() -> None:
                                          "        let pass = Task.detached(priority: .background) {\n"))
     rejects(wide_lease_contract, changed(writer, "        " + LEASE_GUARD + "\n            lastWidePassEnded = Date()\n"
                                                  "            return\n        }\n", ""))
-    rejects(wide_lease_contract, changed(writer, "            Task { @MainActor in lease.expire() }\n",
-                                         "            Task { @MainActor in lease.finish() }\n"))
+    expire = "            MainActor.assumeIsolated { () -> Void in lease.expire() }\n"
+    rejects(wide_lease_contract, changed(writer, expire, "            MainActor.assumeIsolated { () -> Void in lease.finish() }\n"))
+    rejects(wide_lease_contract, changed(writer, expire, "            Task { @MainActor in lease.expire() }\n"))
     rejects(wide_lease_contract, changed(writer, "            await lease.finish()\n", ""))
     rejects(wide_lease_contract, changed(writer, "        func expire() { worker?.cancel(); finish() }\n",
                                          "        func expire() { finish() }\n"))

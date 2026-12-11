@@ -1090,8 +1090,10 @@ enum TopShelfSnapshotWriter {
         lastWideOutcomes = []
         let app = UIApplication.shared
         let lease = WideBackgroundLease(app: app)
+        // The system calls the expiration on the main thread and needs the task ended before the handler returns,
+        // so the lease is expired right here rather than in a task that runs later.
         lease.id = app.beginBackgroundTask(withName: "vortx.topShelf.wideArt") {
-            Task { @MainActor in lease.expire() }
+            MainActor.assumeIsolated { () -> Void in lease.expire() }
         }
         guard lease.id != .invalid else {
             lastWidePassEnded = Date()
