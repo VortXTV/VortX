@@ -28,8 +28,9 @@ class SeriesSubtitleContinuityTest {
     private fun prefs(policy: TrackPreferences.ForcedPolicy) =
         TrackPreferences(listOf("en"), listOf("en"), policy, listOf("commentary", "sdh"))
 
+    // A confirmed device owner: the memory reads and writes nothing without one (SeriesSubtitleMemoryAccountOwnerTest).
     private fun store(persistence: MemoryPersistence = MemoryPersistence(), profile: () -> String = { "profile-a" }) =
-        SeriesSubtitleMemory(persistence, activeProfileId = profile, nowMs = { 1_000L })
+        SeriesSubtitleMemory(persistence, activeProfileId = profile, nowMs = { 1_000L }, owner = { "account-a" })
 
     @Test
     fun nextEpisodeReappliesRememberedEmbeddedSubtitleOverForcedPolicy() {

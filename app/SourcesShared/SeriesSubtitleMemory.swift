@@ -28,11 +28,18 @@ struct SeriesSubtitleChoice: Codable, Equatable, Sendable {
 /// the prepared episode. Only explicit viewer picks are recorded (never an automatic selection), and the store is
 /// device-local for now (`SettingsBackup.deviceLocalKeyPrefixes`). Same namespace, cap and main-actor ownership
 /// as `SeriesSourceSticky`.
+///
+/// Every account has the same owner profile id, so the choices belong with the device playback memory:
+/// `DevicePlaybackMemory` forgets them at sign-out, account adoption and profile deletion, by `keyPrefix`, and
+/// drops the in-memory view with them (`invalidateCache()`).
 enum SeriesSubtitleMemory {
     private static let maxSeries = 200
     private static let keepSeries = 180
 
-    static func storageKey(_ profile: String) -> String { "stremiox.seriesSubtitleMemory.\(profile)" }
+    /// One saved value per profile: `<keyPrefix><profile id>`.
+    static let keyPrefix = "stremiox.seriesSubtitleMemory."
+
+    static func storageKey(_ profile: String) -> String { keyPrefix + profile }
 
     @MainActor
     private static var activeProfileKey: String { ProfileStore.shared.activeID?.uuidString ?? "default" }
@@ -41,6 +48,14 @@ enum SeriesSubtitleMemory {
     private static var cache: [String: SeriesSubtitleChoice]?
     @MainActor
     private static var cachedProfile: String?
+
+    /// Drops the in-memory view. A removal of the saved values must drop it too, or the next read would still
+    /// answer from it and the next write would put back what was removed.
+    @MainActor
+    static func invalidateCache() {
+        cache = nil
+        cachedProfile = nil
+    }
 
     /// Decoded once per profile and kept in memory; the player reads this on every load.
     @MainActor
