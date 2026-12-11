@@ -95,9 +95,14 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #        (fd377a585a00), zstd (28b52ffd) or 7z (377abcaf271c) header bytes; or is a tar
 #        archive ("ustar" at offset 257); or is a PE image ("MZ" whose header offset at 0x3c
 #        points at "PE\0\0" inside the blob, so text that merely starts with MZ passes);
-#      - the blob is a Git LFS pointer, which starts with the line
-#        "version https://git-lfs.github.com/spec/v1" (or the pre-release hawser spec line):
-#        the real object lives on the LFS server, out of reach of every content scan here.
+#      - the blob is a Git LFS pointer, whose real object lives on the LFS server, out of reach
+#        of every content scan here: it starts with the line
+#        "version https://git-lfs.github.com/spec/v1" (or the pre-release hawser or the alpha
+#        git-media version line), or its first 1024 bytes hold git-media, hawser or git-lfs
+#        together with a line starting "oid sha256:". git-lfs decodes a pointer from the first
+#        1024 bytes of a blob of any size, trims leading Unicode white space and finds those
+#        words anywhere, so every pointer it accepts meets the second test. A note that quotes
+#        a whole pointer in its first 1024 bytes is refused too: indent the oid line.
 #    Header bytes, PE images and LFS pointers are all reported as rule "magic".
 #
 #    Zip data that neither rule sees (an archive behind a stub under an innocent name, the way
@@ -161,10 +166,17 @@ MAGIC = (
     # zip (local header, empty archive), gzip, xz, zstd, 7z
     b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd",
     b"7z\xbc\xaf\x27\x1c",
-    # Git LFS pointers: the current spec line and the pre-release one git-lfs still reads
+    # Git LFS pointers: the current spec line, and the pre-release and alpha ones git-lfs still
+    # reads
     b"version https://git-lfs.github.com/spec/v1", b"version https://hawser.github.com/spec/v1",
+    b"version http://git-media.io/v/2",
 )
-HEAD_BYTES = 512        # covers the PE header offset at 0x3c and the tar magic at 257
+# Any other pointer git-lfs accepts: one of the words its decoder looks for, anywhere, and an
+# oid line, both within the first HEAD_BYTES.
+LFS_WORD = re.compile(rb"git-media|hawser|git-lfs")
+LFS_OID = re.compile(rb"(?:^|\n)oid sha256:")
+HEAD_BYTES = 1024       # the PE header offset at 0x3c, the tar magic at 257, and the 1024
+                        # bytes git-lfs decodes a pointer from
 CHUNK = 1 << 20
 EOCD = b"PK\x05\x06"    # end-of-central-directory record
 LOCAL = b"PK\x03\x04"   # local file header
@@ -295,7 +307,8 @@ def read_blob(out, oid, size):
     return head, pe, zipsig
 
 def magic_rule(head, pe):
-    return head.startswith(MAGIC) or head[257:262] == b"ustar" or pe == b"PE\0\0"
+    return (head.startswith(MAGIC) or head[257:262] == b"ustar" or pe == b"PE\0\0"
+            or (LFS_WORD.search(head) is not None and LFS_OID.search(head) is not None))
 
 class Budget(io.BytesIO):
     """Blob bytes for zipfile, counting every byte it reads against ARCHIVE_MAX_READ."""
