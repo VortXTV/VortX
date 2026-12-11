@@ -185,11 +185,11 @@ object SubtitleLineIndex {
      */
     fun window(cues: List<TimedCue>, aroundShownMs: Long, handSeconds: Double): SubtitleTimingMath.LineWindow {
         val range = SubtitleTimingMath.lineWindow(cues, aroundShownMs, handSeconds)
-        val nearest = range.nearest
-        val lonely = range.start == range.end && nearest != null
-        val start = if (lonely && nearest != null) nearest else range.start
-        val end = minOf(if (lonely) start + 1 else range.end, start + LINE_LIST_MAX_CUES)
-        return SubtitleTimingMath.LineWindow(start, end, nearest)
+        // Set only when no line is within the window: the nearest line, listed alone.
+        val lonelyAt = range.nearest?.takeIf { range.start == range.end }
+        val start = lonelyAt ?: range.start
+        val end = minOf(if (lonelyAt != null) start + 1 else range.end, start + LINE_LIST_MAX_CUES)
+        return SubtitleTimingMath.LineWindow(start, end, range.nearest)
     }
 
     /** The app's main thread; false where there is none (the JVM unit tests). */

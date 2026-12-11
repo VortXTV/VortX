@@ -12,6 +12,7 @@ import com.vortx.android.debrid.DebridOwnerScope
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.sync.VortXSyncManager.SessionUiState
 import java.lang.reflect.Proxy
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import com.vortx.android.ui.viewmodel.VortXAccountFormState
@@ -564,10 +565,10 @@ class AndroidRealtimeSyncTest {
 
     @Test fun synchronousSocketStartupFailureRetainsSessionWorkerPollingAndRetry() = test {
         val f = Fixture(testScheduler)
-        var attempts = 0
+        val attempts = AtomicInteger()
         val channel = VortXSyncRealtime(f.manager, f.work, "wss://fixture.invalid/v1/sync/connect",
             clockMs = { testScheduler.currentTime }) { _, _ ->
-            attempts++
+            attempts.incrementAndGet()
             throw IllegalStateException("https://fixture.invalid/private?token=fixture-private")
         }
         try {
@@ -575,10 +576,10 @@ class AndroidRealtimeSyncTest {
             f.context.getSharedPreferences("fixture-retained", 0).edit().putString("saved", "keep").commit()
             f.manager.installRealtimeTestSeam(channel)
             f.manager.setRealtimeForeground(true); runCurrent()
-            assertTrue(channel.isActive()); assertEquals(1, attempts); assertEquals(1, f.gets)
+            assertTrue(channel.isActive()); assertEquals(1, attempts.get()); assertEquals(1, f.gets)
             assertSame(saved, f.manager.currentSession()); assertEquals(account, f.manager.account.value)
             advanceTimeBy(3_001); runCurrent()
-            assertTrue(attempts >= 2)
+            assertTrue(attempts.get() >= 2)
             val afterRetries = f.gets
             advanceTimeBy(3_001); runCurrent() // Poll at 6 s; next socket retry is at 7 s.
             assertTrue(f.gets > afterRetries)
