@@ -1,6 +1,7 @@
 // RUN through scripts/test-move-seeding-status.sh. The script injects the real
 // SyncSettingsView.syncNow implementation into the MainActor harness before compiling,
-// together with the real AccountAuthenticationPresentation that owns its manual lease.
+// together with the real AccountAuthenticationPresentation that owns its manual lease, and
+// the move backup prompt's real backup action and note (MoveSeedingNagView).
 
 import Foundation
 
@@ -36,6 +37,8 @@ final class VortXSyncManager {
     var rosterResult: RosterResult = .noConflict
     var pushResult = ConflictResolutionOutcome.completed
     var restoreResult = true
+    /// A completed push lands this device's first sync, as an accepted upload does.
+    var pushCompletesFirstSync = false
     private(set) var pushCalls = 0
     private(set) var automaticPushCalls = 0
 
@@ -52,6 +55,7 @@ final class VortXSyncManager {
     func pushThisDeviceForSyncNow() async -> ConflictResolutionOutcome {
         await Task.yield()
         pushCalls += 1
+        if pushResult == .completed, pushCompletesFirstSync { hasCompletedFirstSync = true }
         return pushResult
     }
 
@@ -198,10 +202,43 @@ struct MoveSeedingStatusTests {
         check("a successful no-conflict push clears the old failure", successfulPush.syncNote == nil)
     }
 
+    private static func testMoveBackupPromptStates() async {
+        let waiting = "Your changes are still waiting to sync. Try again shortly."
+
+        let queued = MoveSeedingNagHarness()
+        queued.sync.pushResult = .pending
+        await queued.backUpThisDevice()
+        check("a queued move backup says it is still waiting", queued.setupNote == waiting)
+        check("a queued move backup is not a failure", !queued.setupFailed && !queued.dismissed)
+        check("a queued move backup ends its progress", !queued.savingBackup)
+        check("the move backup uses the manual push once",
+              queued.sync.pushCalls == 1 && queued.sync.automaticPushCalls == 0)
+
+        queued.sync.pushResult = .failed
+        await queued.backUpThisDevice()
+        check("a failed retry replaces the waiting note with the failure", queued.setupFailed && queued.setupNote == nil)
+
+        let landed = MoveSeedingNagHarness()
+        landed.sync.pushResult = .pending
+        await landed.backUpThisDevice()
+        landed.sync.pushResult = .completed
+        landed.sync.pushCompletesFirstSync = true
+        await landed.backUpThisDevice()
+        check("a completed retry clears the waiting note and closes the prompt",
+              landed.setupNote == nil && !landed.setupFailed && landed.dismissed)
+
+        let restoreFailure = MoveSeedingNagHarness()
+        restoreFailure.sync.restoreResult = false
+        await restoreFailure.backUpThisDevice()
+        check("a failed restore shows the failure, not the waiting note",
+              restoreFailure.setupFailed && restoreFailure.setupNote == nil && restoreFailure.sync.pushCalls == 0)
+    }
+
     static func main() async {
         testBackedUpLineStates()
         testRestorePresentation()
         await testSyncNowStates()
+        await testMoveBackupPromptStates()
         if failures > 0 {
             print("\n\(failures) MoveSeeding status test(s) FAILED.")
             exit(1)

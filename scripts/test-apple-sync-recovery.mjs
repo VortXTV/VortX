@@ -82,8 +82,9 @@ const settings = readFileSync('app/SourcesShared/SyncSettingsView.swift', 'utf8'
 assert(settings.includes('let outcome = await sync.pushThisDeviceForSyncNow()') && !settings.includes('pushThisDevice()'),
   'Settings Sync now reports the manual outcome, not the automatic Bool');
 const nag = readFileSync('app/SourcesiOS/MoveSeedingNagView.swift', 'utf8');
-assert(nag.includes('setupFailed = await sync.pushThisDeviceForSyncNow() == .failed') && !nag.includes('pushThisDevice()'),
-  'the move backup prompt treats only a failed manual push as a failure');
+assert(nag.includes('let outcome = await sync.pushThisDeviceForSyncNow()') && nag.includes('setupFailed = outcome == .failed')
+  && nag.includes('setupPending = outcome == .pending') && !nag.includes('pushThisDevice()'),
+  'the move backup prompt treats only a failed manual push as a failure and shows a queued one as waiting');
 const syncUp = method(manager, 'func syncUp(');
 assert(!syncUp.includes('NSLog('), 'upload refusals go to the diagnostics log');
 for (const reason of ['restore_busy', 'provider_journal', 'pending_apply', 'restore_gate', 'checkpoint_unavailable',

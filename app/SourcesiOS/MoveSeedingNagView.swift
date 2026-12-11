@@ -15,6 +15,7 @@ struct MoveSeedingNagView: View {
     @State private var backupDocument: BackupDocument?
     @State private var exportError: String?
     @State private var setupFailed = false
+    @State private var setupPending = false
     @State private var savingBackup = false
 
     private var presentation: MoveSeeding.Presentation {
@@ -70,15 +71,13 @@ struct MoveSeedingNagView: View {
                  : "This account has no backup yet. You can back up this device now.")
                 .font(Theme.Typography.body)
                 .foregroundStyle(Theme.Palette.textSecondary)
+            if let setupNote {
+                Text(setupNote)
+                    .font(Theme.Typography.body)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+            }
             Button(presentation == .retry || setupFailed ? "Try again" : "Back up now") {
-                Task { @MainActor in
-                    savingBackup = true
-                    defer { savingBackup = false }
-                    guard await sync.retryAccountRestore() else { setupFailed = true; return }
-                    // A push queued behind an upload already running is not a failure.
-                    if !sync.hasCompletedFirstSync { setupFailed = await sync.pushThisDeviceForSyncNow() == .failed }
-                    if sync.hasCompletedFirstSync { dismiss() }
-                }
+                Task { @MainActor () async -> Void in await backUpThisDevice() }
             }
             .buttonStyle(PrimaryActionStyle())
         }
@@ -88,6 +87,26 @@ struct MoveSeedingNagView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(Theme.Palette.textSecondary)
+    }
+
+    /// Settings Sync now's waiting note, for a backup queued behind an upload already running.
+    private var setupNote: String? {
+        setupPending ? "Your changes are still waiting to sync. Try again shortly." : nil
+    }
+
+    /// Back up this device to an account the restore found empty.
+    private func backUpThisDevice() async {
+        savingBackup = true
+        defer { savingBackup = false }
+        setupPending = false
+        guard await sync.retryAccountRestore() else { setupFailed = true; return }
+        if !sync.hasCompletedFirstSync {
+            // A push queued behind an upload already running is not a failure: it is still waiting.
+            let outcome = await sync.pushThisDeviceForSyncNow()
+            setupFailed = outcome == .failed
+            setupPending = outcome == .pending
+        }
+        if sync.hasCompletedFirstSync { dismiss() }
     }
 
     // MARK: Not seeded yet

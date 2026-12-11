@@ -15,6 +15,14 @@ sed -n '/^[[:space:]]*private func syncNow()/,/^[[:space:]]*private func submit(
     | sed '$d; s/private func syncNow()/func syncNow()/' > "$method_file"
 test "$(grep -c 'func syncNow()' "$method_file")" -eq 1
 
+# The move backup prompt's real backup action and the note it shows, extracted the same way.
+nag_file=app/SourcesiOS/MoveSeedingNagView.swift
+nag_members="$fixture_dir/NagMembers.swift"
+sed -n '/^    private var setupNote: String?/,/^    \/\/ MARK: Not seeded yet/p' "$nag_file" \
+    | sed '$d; s/^    private /    /' > "$nag_members"
+test "$(grep -c 'var setupNote: String?' "$nag_members")" -eq 1
+test "$(grep -c 'func backUpThisDevice() async' "$nag_members")" -eq 1
+
 harness_file="$fixture_dir/SyncNowHarness.swift"
 {
     printf '%s\n' 'import Foundation'
@@ -27,12 +35,24 @@ harness_file="$fixture_dir/SyncNowHarness.swift"
     printf '%s\n' '    var showConflict = false'
     sed -n '1,240p' "$method_file"
     printf '%s\n' '}'
+    printf '%s\n' '@MainActor'
+    printf '%s\n' 'final class MoveSeedingNagHarness {'
+    printf '%s\n' '    var sync = VortXSyncManager()'
+    printf '%s\n' '    var savingBackup = false'
+    printf '%s\n' '    var setupFailed = false'
+    printf '%s\n' '    var setupPending = false'
+    printf '%s\n' '    var dismissed = false'
+    printf '%s\n' '    func dismiss() { dismissed = true }'
+    cat "$nag_members"
+    printf '%s\n' '}'
 } > "$harness_file"
 
 printf 'production source sha256: '
 shasum -a 256 "$source_file" | awk '{print $1}'
 printf 'extracted syncNow sha256: '
 shasum -a 256 "$method_file" | awk '{print $1}'
+printf 'move backup prompt sha256: '
+shasum -a 256 "$nag_file" | awk '{print $1}'
 printf 'status test sha256: '
 shasum -a 256 app/Tests/MoveSeedingStatusTests.swift | awk '{print $1}'
 
