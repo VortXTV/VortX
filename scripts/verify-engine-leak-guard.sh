@@ -565,18 +565,23 @@ probe_expect artmagic magic assets/zip.bin assets/empty-zip.bin assets/gzip.bin 
     assets/model.bin assets/bundle.dat
 push_expect_artifact artmagic "archive, PE and LFS header bytes are refused at push time" ""
 
-# Text that merely starts with MZ, or mentions the LFS spec line, is not a binary.
+# Text that merely starts with MZ, or mentions the LFS spec line, is not a binary. Neither is
+# a line starting "oid sha256:" with no LFS word near it, nor an LFS note that names an oid
+# inside a sentence rather than on a line of its own.
 new_repo artmz
 mkdir -p "$tmp/artmz/notes" "$tmp/artmz/assets"
 printf 'MZ is where this note starts, and it runs well past the sixty-four bytes of a DOS header.\n' \
     > "$tmp/artmz/notes/mz.txt"
 printf 'MZ\n' > "$tmp/artmz/notes/mz-short.txt"
 printf 'Pointers begin: version https://git-lfs.github.com/spec/v1\n' > "$tmp/artmz/notes/lfs.md"
+printf 'checksums\noid sha256:%064d\nsize 4096\n' 0 > "$tmp/artmz/notes/oid.txt"
+printf 'A git-lfs pointer names its object as oid sha256:%064d and a size.\n' 0 \
+    > "$tmp/artmz/notes/lfs-inline.md"
 mkbin pe "$tmp/artmz/assets/mz-nope.bin" 0x40 0x200 NOPE
 mkbin pe "$tmp/artmz/assets/mz-outside.bin" 0x1000 0x80 PE
 git -C "$tmp/artmz" add -A
 git -C "$tmp/artmz" commit --quiet -m "notes that start with MZ"
-probe_silent artmz "text starting MZ, an MZ blob without a PE header and a note quoting the LFS line"
+probe_silent artmz "text starting MZ, an MZ blob without a PE header and notes quoting LFS lines"
 
 # Zip data behind a shell stub, under an innocent name: no archive name, no header bytes at
 # the start, yet zip tools open it (self-extracting archives work this way). The probe has to
@@ -650,6 +655,25 @@ git -C "$tmp/artzipmethod" add -A
 git -C "$tmp/artzipmethod" commit --quiet -m "notes"
 probe_expect artzipmethod archive docs/notes.txt
 push_expect_artifact artzipmethod "a member whose local header method differs from the directory is refused at push time" ""
+
+# Git LFS pointers the way git-lfs reads them. It decodes the first 1024 bytes of a blob after
+# trimming leading Unicode white space, wants git-media, hawser or git-lfs anywhere in them,
+# and accepts the alpha version line http://git-media.io/v/2 besides the two above. Each of
+# these smudges into an object fetched from the LFS server.
+new_repo artlfs
+mkdir -p "$tmp/artlfs/assets"
+LFS_REST='oid sha256:%064d\nsize 4096\n'
+printf "\\nversion https://git-lfs.github.com/spec/v1\\n$LFS_REST" 0 > "$tmp/artlfs/assets/newline.bin"
+printf " version https://git-lfs.github.com/spec/v1\\n$LFS_REST" 0 > "$tmp/artlfs/assets/space.bin"
+printf "\\302\\240version https://git-lfs.github.com/spec/v1\\n$LFS_REST" 0 > "$tmp/artlfs/assets/nbsp.bin"
+printf "\\343\\200\\200\\t\\r\\nversion https://hawser.github.com/spec/v1\\r\\n$LFS_REST" 0 \
+    > "$tmp/artlfs/assets/wide-space.bin"
+printf "version http://git-media.io/v/2\\n$LFS_REST" 0 > "$tmp/artlfs/assets/git-media.bin"
+git -C "$tmp/artlfs" add -A
+git -C "$tmp/artlfs" commit --quiet -m "pointers"
+probe_expect artlfs magic assets/newline.bin assets/space.bin assets/nbsp.bin \
+    assets/wide-space.bin assets/git-media.bin
+push_expect_artifact artlfs "LFS pointers after white space or with the git-media version are refused at push time" ""
 
 # The artifact baseline lists blobs already public, as "<blob-oid> <path> # <reason>". CI filters
 # probe output through it with the scanner's artifact-baseline mode. The key is the exact blob
