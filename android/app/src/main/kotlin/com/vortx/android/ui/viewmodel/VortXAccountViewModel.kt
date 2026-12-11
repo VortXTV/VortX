@@ -689,8 +689,8 @@ class VortXAccountViewModel(private val sync: VortXSyncManager) : ViewModel() {
     // ---- Signed-in actions ----
 
     /// Manual "Sync now": the documented recommended path (union both ways, then push). An upload this
-    /// account already has queued or sending is not a failure: Syncing stays up while the manager waits
-    /// for it, then the note says synced, still waiting, or couldn't sync.
+    /// account already has queued or sending is not a failure: Syncing stays up while the manager sends it
+    /// or waits for the one in flight, then the note says synced, still waiting, or couldn't sync.
     fun syncNow() {
         if (_syncing.value || _postAuthCompleting.value) return
         sync.pendingInteractiveProbeOwner()?.let { owner ->
