@@ -25,6 +25,30 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/SourcesShared/SourceTitleMatch.swift \
   app/Tests/BingeSourceMemoryRaceContractTests.swift -o "$binge_test_dir/ranking"
 "$binge_test_dir/ranking"
+# Mechanical extraction: the pick diagnostics harness reuses the ranking harness's peripheral stubs verbatim.
+{
+  printf '%s\n' 'import Foundation'
+  sed -n '/^enum DebridService: /,/^\/\/ MARK: - Assertion harness/p' app/Tests/BingeSourceMemoryRaceContractTests.swift
+} > "$binge_test_dir/RankingHarnessStubs.swift"
+nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as-library -warnings-as-errors \
+  app/SourcesShared/DetailMetaRecoveryPolicy.swift \
+  app/SourcesShared/CatalogRowResolution.swift \
+  app/SourcesShared/SubtitleReleaseFingerprint.swift \
+  app/SourcesShared/UsenetStreamValidation.swift \
+  app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift \
+  app/SourcesShared/ProfileAddonPreferences.swift \
+  app/SourcesShared/CoreModels.swift \
+  app/SourcesShared/SourceSettlementPolicy.swift \
+  app/Sources/Player/AudioLanguagePolicy.swift \
+  app/SourcesShared/RankingMemo.swift \
+  app/SourcesShared/StreamRanking.swift \
+  app/SourcesShared/UsenetReleaseMemory.swift \
+  app/SourcesShared/SourceTitleMatch.swift \
+  app/SourcesShared/VXProbeRedaction.swift \
+  app/SourcesShared/BingePickDiagnostics.swift \
+  "$binge_test_dir/RankingHarnessStubs.swift" \
+  app/Tests/BingePickDiagnosticsTests.swift -o "$binge_test_dir/pick-diagnostics"
+"$binge_test_dir/pick-diagnostics"
 nice -n 15 xcrun swiftc -frontend -parse -num-threads 1 \
   app/Sources/PlayerScreen.swift app/SourcesTV/TVPlayerView.swift \
   app/SourcesTV/DetailView.swift app/SourcesTV/RootTabView.swift \

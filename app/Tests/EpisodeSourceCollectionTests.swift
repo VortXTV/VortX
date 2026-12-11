@@ -196,6 +196,7 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let preload = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "7",
             deadline: ProcessInfo.processInfo.systemUptime + 1, fetch: fetch)
         check(Array(result.prefix(8)) == preload, "preload and fallback share exact ordered raw candidates")
+        await wantedAddonOutlivesBatch(check)
 
         FixtureAuxiliary.neverSettles = true
         let started = ProcessInfo.processInfo.systemUptime
@@ -357,6 +358,28 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let explicitLines = (player + tv + ios + source("app/SourcesTV/TVEpisodePanel.swift")).components(separatedBy: "\n")
             .filter { $0.contains("for: ") && $0.contains("videoId:") }
         check(explicitLines.count == 10 && explicitLines.allSatisfy { $0.contains("libraryId:") }, "every owned explicit episode binding carries its exact library identity")
+    }
+
+    /// The remembered add-on is often an aggregator that answers after the shared batch (16 to 36 s in the
+    /// S2E15 incident load). Scaled down: the batch is 0.3 s and the remembered add-on answers at 0.9 s.
+    @MainActor static func wantedAddonOutlivesBatch(_ check: (Bool, String) -> Void) async {
+        let sources = ["Wanted", "R1", "R2"].map { StreamSource(base: "https://late.invalid/\($0)", name: $0) }
+        let late: EpisodeSourceCollection.Fetch = { source, episode, _ in
+            let delay: Duration = source.name == "R1" ? .milliseconds(10) : .milliseconds(900)
+            do { try await Task.sleep(for: delay) } catch { return nil }
+            let row = source.name == "Wanted" ? "rel-A" : "\(source.name)-\(episode)"
+            return CoreStreamSourceGroup(id: source.base, addon: source.name, streams: [.init(id: row)])
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        let groups = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "wanted",
+            deadline: started + 20, fetchBudget: 0.3, fetch: late)
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        let rows = groups.flatMap(\.streams).map(\.id)
+        check(rows.contains("rel-A"), "the wanted add-on answering after the batch budget still contributes")
+        check(rows.contains("R1-E8"), "a fast add-on inside the batch still contributes beside the wanted add-on")
+        check(!rows.contains("R2-E8"), "a non-wanted add-on answering after the batch budget is still dropped")
+        check(groups.map(\.addon) == ["Wanted", "R1"], "the wanted add-on's late rows keep account order")
+        check(elapsed < 3, "collection ends when the wanted add-on answers, not at the end of its window")
     }
 
     @MainActor static func metadataFixtures(_ check: (Bool, String) -> Void) async {

@@ -314,6 +314,7 @@ enum BingeSourceMemoryRaceContractTests {
                "the floor never moves the binge off the chosen add-on")
         expect(nextEpisode([group("Debrid", [ep720, ep480])], floor: 1080).first?.id == ep720.id,
                "with nothing at the floor, the best remaining release in the chosen add-on plays")
+        chosenAddonAnsweredKeepsTheBinge()
 
         // Sanity on the fixtures themselves (proves the real CoreStream decode + classification we rely on).
         expect(cometDirect1080.playableURL != nil && !cometDirect1080.isTorrent && !cometDirect1080.isYouTubeTrailer,
@@ -474,5 +475,48 @@ enum BingeSourceMemoryRaceContractTests {
 
         print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    /// Owner rule: when the add-on the viewer is watching answered with a row for the next episode, a row
+    /// from another add-on is never preferred, whatever its cache state, source type, resolution, opaque
+    /// group, add-on order or continuity text. The documented exceptions are the viewer's own explicit pin
+    /// and a known foreign-audio claim (binge language continuity, asserted above).
+    private static func chosenAddonAnsweredKeepsTheBinge() {
+        let chosen = (addon: Optional("AIOStreams"), bingeGroup: Optional("rel-A"))
+        let otherRelease = stream(#"{"infoHash":"\#(String(repeating: "a1", count: 20))","fileIdx":1,"name":"Show S02E16 480p","behaviorHints":{"bingeGroup":"rel-Z"}}"#)
+        let sameRelease = stream(#"{"url":"https://cdn.invalid/rel-a-720.mkv","name":"Show S02E16 720p WEB","behaviorHints":{"bingeGroup":"rel-A"}}"#)
+        let cachedHash = String(repeating: "b2", count: 20)
+        let cached2160 = stream(#"{"url":"https://debrid.invalid/rival-2160.mkv","infoHash":"\#(cachedHash)","name":"[RD+] Show S02E16 2160p","behaviorHints":{"bingeGroup":"rel-A"}}"#)
+        let usenet1080 = stream(#"{"url":"https://nzb.invalid/get/16","name":"Usenet Show S02E16 1080p WEB"}"#)
+        let hinted1080 = stream(#"{"url":"https://cdn.invalid/hinted-1080.mkv","name":"Show S02E16 1080p WEB","behaviorHints":{"bingeGroup":"debrid|1080"}}"#)
+        let rivals = [group("Debridio", [cached2160]), group("Usenet", [usenet1080]), group("Comet", [hinted1080])]
+        for addonOrder in [false, true] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            for chosenRow in [otherRelease, sameRelease] {
+                for groups in [rivals + [group("AIOStreams", [chosenRow])], [group("AIOStreams", [chosenRow])] + rivals] {
+                    let ranked = StreamRanking.rankedCandidates(groups, continuity: "show 1080p web", binge: "debrid|1080",
+                        pin: nil, sticky: chosen, stickyAuthoritative: false, preserveChosenRelease: true,
+                        desiredAudioLanguage: "en", qualityFloor: 1080, providerPenalty: { _ in false },
+                        debridCachedHashes: [cachedHash])
+                    expect(ranked.first?.id == chosenRow.id,
+                           "owner rule: the chosen add-on's \(chosenRow.id == sameRelease.id ? "same" : "other") release leads every other add-on, addonOrder=\(addonOrder)")
+                    expect(StreamRanking.best(groups, continuity: "show 1080p web", binge: "debrid|1080", sticky: chosen,
+                                              stickyAuthoritative: false, preserveChosenRelease: true,
+                                              desiredAudioLanguage: "en", qualityFloor: 1080,
+                                              debridCachedHashes: [cachedHash])?.id == chosenRow.id,
+                           "owner rule: the advance picks the same chosen add-on row, addonOrder=\(addonOrder)")
+                }
+            }
+            let both = StreamRanking.rankedCandidates(rivals + [group("AIOStreams", [otherRelease, sameRelease])],
+                continuity: nil, sticky: chosen, stickyAuthoritative: false, preserveChosenRelease: true,
+                desiredAudioLanguage: "en", qualityFloor: 1080, debridCachedHashes: [cachedHash])
+            expect(both.prefix(2).map(\.id) == [sameRelease.id, otherRelease.id],
+                   "owner rule: inside the chosen add-on the chosen release leads, then its other releases, addonOrder=\(addonOrder)")
+            let absent = StreamRanking.rankedCandidates(rivals, continuity: nil, sticky: chosen, stickyAuthoritative: false,
+                preserveChosenRelease: true, desiredAudioLanguage: "en", qualityFloor: 1080, debridCachedHashes: [cachedHash])
+            expect(absent.count == 3, "owner rule: with the chosen add-on silent, every other add-on stays available")
+        }
+        SourcePreferences.stub = StubPrefs()
     }
 }
