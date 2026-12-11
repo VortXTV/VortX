@@ -93,6 +93,10 @@ export interface PlayerController {
   /** Show a subtitle timing notice (design 5.10) in its one quiet slot for NOTICE_SECONDS. A newer notice
    *  replaces the one showing and gets its own full time. */
   timingNotice(text: string): void;
+  /** Close the innermost open player surface, as Escape does: the ear bar, else a Timing view inside the
+   *  Subtitles menu (back to its main list), else an open menu. False when none was open. For a key that is not
+   *  Escape, such as a TV remote's BACK. */
+  dismissSurface(): boolean;
   /** Update the Timing group's status line, and close a timing tool opened for a subtitle no longer showing. */
   setTimingStatus(text: string): void;
   /** Show (or update) a persistent on-player notice - the honest "browser can't decode this audio" message. */
@@ -515,9 +519,19 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   };
 
-  // Escape: first close the innermost open surface instead of closing the whole player: the ear bar, then a
-  // Timing view inside the Subtitles menu, then a menu. Capture phase + immediate stop so this runs before
-  // (and suppresses) the global Escape handler in main.ts whenever one is open.
+  // The innermost open surface closes first instead of the whole player: the ear bar, then a Timing view inside
+  // the Subtitles menu, then a menu.
+  const dismissSurface = (): boolean => {
+    if (timing.escape()) return true;
+    if (!openMenu) return false;
+    closeMenus();
+    return true;
+  };
+
+  // Escape: capture phase + immediate stop so this runs before (and suppresses) the global Escape handler in
+  // main.ts whenever a surface is open. This listener is on document, as is main.ts's global player-close
+  // listener; stopPropagation() alone does not prevent another listener on the same target from closing the
+  // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.defaultPrevented || e.isComposing) return;
     const typingTarget = e.target instanceof HTMLElement &&
@@ -529,15 +543,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       }
       return;
     }
-    if (timing.escape()) {
+    if (dismissSurface()) {
       e.preventDefault();
       e.stopImmediatePropagation();
-    } else if (openMenu) {
-      e.preventDefault();
-      // This listener is on document, as is main.ts's global player-close listener. stopPropagation()
-      // alone does not prevent another listener on the same target from closing the whole player too.
-      e.stopImmediatePropagation();
-      closeMenus();
     } else if (typingTarget) {
       // A text field may consume Escape locally; do not let main.ts close the whole player behind it.
       e.stopImmediatePropagation();
@@ -803,6 +811,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     timingNotice(text: string) {
       showTimingNotice(text);
     },
+    dismissSurface,
     setTimingStatus(text: string) {
       timing.setStatus(text);
     },

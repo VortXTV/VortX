@@ -29,16 +29,19 @@ const mocks = {
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
   "./playerControls": `export function mountControls(host, video, ctx) {
-    const control = { ctx, video, hls: undefined, disposed: false, setHls(value) { this.hls = value; }, dispose() { this.disposed = true; }, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {}, consumeAutoMuted() { return false; }, toast() {}, timingNotice() {}, notice() {}, setSkipSegments() {} };
+    const control = { ctx, video, hls: undefined, disposed: false, setHls(value) { this.hls = value; }, dispose() { this.disposed = true; }, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {}, consumeAutoMuted() { return false; }, toast() {}, timingNotice() {}, notice() {}, setSkipSegments() {},
+      // Stands in for the live controls' own dismissSurface: the timing surface tests mount real controls.
+      dismissSurface() { return globalThis.__playerSourceFence.dismissSurface?.() ?? false; } };
     globalThis.__playerSourceFence.controls.push(control); return control;
   }`,
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
   // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, ./subtitleFile, ./subtitleTiming, and the timing
-  // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount and
-  // the real settings those controls read (which take the automatic timing default from the contract).
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|playerControls|playerTiming|settings|subtitleCues|subtitleFile|subtitleTiming)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount, the
+  // real settings those controls read (which take the automatic timing default from the contract), and the TV
+  // remote layer with its own imports.
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|playerControls|playerTiming|settings|subtitleCues|subtitleFile|subtitleTiming|tvnav)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
@@ -266,7 +269,7 @@ const FIXTURE_CUES = [
   { startMs: 400_000, endMs: 401_000, text: "Much later" },
 ];
 
-async function withTimingSurfaces(run) {
+async function withTimingSurfaces(run, { beforeControls } = {}) {
   const realDocument = globalThis.document;
   const dom = createFakeDom({
     Base: globalThis.HTMLElement,
@@ -286,6 +289,8 @@ async function withTimingSurfaces(run) {
     const surface = dom.document.createElement("div");
     dom.document.body.appendChild(surface);
     state.surfaceHost = surface;
+    // Anything the app wires at boot (the TV remote layer) is added before the player's controls, as it is there.
+    await beforeControls?.(dom);
     const { mountControls } = await import("./playerControls.ts");
     controller = mountControls(surface, video, {
       title: "Timing surfaces",
@@ -294,9 +299,12 @@ async function withTimingSurfaces(run) {
       timing: () => snapshot,
       onTimingAction: (action) => { actions.push(action); return true; },
     });
+    const live = controller;
+    state.dismissSurface = () => live.dismissSurface();
     await run({ dom, surface, video, actions, reached });
   } finally {
     controller?.dispose();
+    state.dismissSurface = undefined;
     state.surfaceHost = undefined;
     player.close();
     globalThis.document = realDocument;
@@ -358,6 +366,58 @@ test("Escape inside the line picker or the ear bar closes only that surface and 
     press("j", dom.document.body);
     assert.equal(video.currentTime, 60, "and the shortcuts work again");
   });
+});
+
+// The TV packages (webOS, Tizen) add a document capture keydown listener at boot (tvnav.ts initTvPlatform), before
+// the player's controls exist, and the remote's BACK key reaches it with keyCode 461 or 10009 and no Escape. BACK
+// must close only the innermost player surface, as Escape does, and close the player only when none is open.
+test("the TV remote's BACK closes the ear bar, the line picker and the menu one at a time, and only then the player", async () => {
+  const stubs = { MutationObserver: globalThis.MutationObserver, requestAnimationFrame: globalThis.requestAnimationFrame };
+  await withTimingSurfaces(async ({ dom, surface, actions, reached }) => {
+    const menu = surface.querySelector("#pl-menu-subs");
+    const bar = surface.querySelector("#pl-earbar");
+    const row = (id) => menu.querySelector(`[data-action="player-timing"][data-value="${id}"]`);
+    const back = (keyCode, target = dom.document.activeElement) => {
+      const event = keydown("Unidentified", { keyCode });
+      target.dispatchEvent(event);
+      return event;
+    };
+    assert.equal(player.isPlayerOpen(), true);
+
+    surface.querySelector("#pl-subs-btn").click();
+    row("R_TAP").click();
+    assert.equal(bar.hidden, false, "the ear bar is open");
+    assert.equal(back(461).defaultPrevented, true);
+    assert.equal(bar.hidden, true, "BACK closes the ear bar");
+    assert.equal(player.isPlayerOpen(), true, "and leaves the player open");
+
+    surface.querySelector("#pl-subs-btn").click();
+    row("R_LINE").click();
+    assert.equal(menu.querySelector(".pl-menu-h").textContent, TIMING_COPY.T_LINE_TITLE);
+    back(10009);
+    assert.equal(menu.hidden, false, "BACK in the line picker goes back to the Subtitles menu");
+    assert.equal(dom.document.activeElement, row("R_LINE"));
+    assert.equal(player.isPlayerOpen(), true);
+    back(461);
+    assert.equal(menu.hidden, true, "BACK closes the menu");
+    assert.equal(player.isPlayerOpen(), true);
+
+    back(461, dom.document.body);
+    assert.equal(player.isPlayerOpen(), false, "with nothing open, BACK closes the player");
+    assert.deepEqual(actions, [], "no timing changed");
+    assert.equal(reached.global, 0, "BACK is not Escape");
+  }, {
+    async beforeControls() {
+      globalThis.MutationObserver = class { observe() {} };
+      globalThis.requestAnimationFrame = () => 0;
+      window.webOS = {};
+      const { initTvPlatform } = await import("./tvnav.ts");
+      initTvPlatform();
+    },
+  });
+  delete window.webOS;
+  globalThis.MutationObserver = stubs.MutationObserver;
+  globalThis.requestAnimationFrame = stubs.requestAnimationFrame;
 });
 
 test("the Timing menu reads and changes timing only through the current source", async () => {

@@ -1229,6 +1229,13 @@ export function isPlayerOpen(): boolean {
   return el(PLAYER_HOST_ID)?.classList.contains("hidden") === false;
 }
 
+/** Close the innermost open surface of the live player (the subtitle ear bar, a Timing view, a menu), as Escape
+ *  does inside the player. False when none was open or no web player is live. For a key that is not Escape,
+ *  such as a TV remote's BACK, so it closes the whole player only when nothing smaller is open. */
+export function dismissPlayerSurface(): boolean {
+  return controller?.dismissSurface() ?? false;
+}
+
 /** The token identifying the session play() most recently started. The Detail surface reads this right after
  *  calling play() so a skip-segment fetch it kicks off can prove it still belongs to THIS session before
  *  feeding the result in (a later title's play() bumps the token). */
