@@ -54,7 +54,8 @@ PROTECTED_RELEASES = {
     NATIVE_BETA13_TAG: ("v0.5.6-beta.13-candidate.1", "285", "beta13-candidate-preflight"),
     NATIVE_BETA14_TAG: ("v0.5.6-beta.14-candidate.2", "293", "beta14-candidate-preflight"),
     NATIVE_BETA15_TAG: ("v0.5.6-beta.15-candidate.6", "301", "beta15-candidate-preflight"),
-    NATIVE_058_BETA1_TAG: ("v0.5.8-beta.1-candidate.1", "303", "beta058-1-candidate-preflight"),
+    # candidate.1 (Build 303) was cancelled before publication; candidate.2 rebuilds Build 303 from a new head.
+    NATIVE_058_BETA1_TAG: ("v0.5.8-beta.1-candidate.2", "303", "beta058-1-candidate-preflight"),
 }
 NATIVE_BACKUP_CAS_TAGS = (NATIVE_BETA13_TAG, NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, NATIVE_058_BETA1_TAG)
 NATIVE_ACCOUNT_REGRESSION_TAGS = (NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, NATIVE_058_BETA1_TAG)
@@ -215,7 +216,7 @@ BETA12_AETHER_PACKAGES = {
     "libdovi": {"version": "2.1.0", "revision": "0d7cce1d6836a30d13a3a2326e50a153af53f014",
                 "location": "https://github.com/superuser404notfound/LibDovi"},
 }
-# 0.5.8 Beta 1 (verify-protected-apple-aether.py AETHER_7_53_GRAPH for refs/tags/v0.5.8-beta.1-candidate.1): the
+# 0.5.8 Beta 1 (verify-protected-apple-aether.py AETHER_7_53_GRAPH for refs/tags/v0.5.8-beta.1-candidate.2): the
 # same engine, with every package the AetherEngine 7.53.0 graph resolves held to its exact commit and repository.
 # LibTrueHD sits behind the TrueHDObjectAudio trait, which is off, and is reviewed absent only.
 BETA058_AETHER_PACKAGES = {

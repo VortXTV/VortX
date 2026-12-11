@@ -50,7 +50,9 @@ PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.14-candidate.2": AETHER_7_53,
     "refs/tags/v0.5.6-beta.15-candidate.6": AETHER_7_53,
     "refs/tags/v0.5.7": AETHER_7_53,
+    # candidate.1 was built and cancelled before publication; it keeps the map it was cut with.
     "refs/tags/v0.5.8-beta.1-candidate.1": AETHER_7_53_GRAPH,
+    "refs/tags/v0.5.8-beta.1-candidate.2": AETHER_7_53_GRAPH,
 }
 # A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
 RELEASE_REF = re.compile(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?(?:-candidate\.[0-9]+)?")

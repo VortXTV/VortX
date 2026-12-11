@@ -28,7 +28,11 @@ def load(name, path):
 VERIFIER = load("protected_apple_aether", "scripts/verify-protected-apple-aether.py")
 CHECKER = load("ci_direct_beta", "scripts/verify-ci-direct-beta.py")
 SOURCE = "a" * 40
-CANDIDATE = "refs/tags/v0.5.8-beta.1-candidate.1"
+CANDIDATE = "refs/tags/v0.5.8-beta.1-candidate.2"
+# Cut and cancelled before publication; it keeps the map it was cut with, and the hosted checker never binds it.
+CANCELLED = "refs/tags/v0.5.8-beta.1-candidate.1"
+# Unreviewed refs that must fail closed in every gate.
+UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.3", "refs/tags/v0.5.8-beta.2-candidate.1")
 HISTORICAL = ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
               "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
               "refs/tags/v0.5.7")
@@ -185,7 +189,7 @@ class ProtectedResolution(ResolutionCase):
 
     def test_a_resolve_that_floats_to_the_next_engine_or_libdovi_fails(self):
         for key, changed in (("aetherengine", NEXT_ENGINE), ("libdovi", NEXT_LIBDOVI)):
-            for ref in (CANDIDATE, *HISTORICAL):
+            for ref in (CANDIDATE, CANCELLED, *HISTORICAL):
                 with self.subTest(package=changed[0], ref=ref), self.assertRaisesRegex(ValueError, changed[0]):
                     self.resolve(ref, self.without(key) + [changed])
 
@@ -214,8 +218,18 @@ class ProtectedResolution(ResolutionCase):
                     self.assertEqual(receipt["packages"], CHECKER.BETA12_AETHER_PACKAGES)
                     self.assertEqual(set(receipt), self.RECEIPT_KEYS)
 
+    def test_cancelled_candidate_keeps_its_original_evidence_meaning(self):
+        receipt = self.resolve(CANCELLED, self.GRAPH)
+        self.assertEqual(receipt["ref"], CANCELLED)
+        self.assertEqual(receipt["packages"], receipt_packages(GRAPH_PINS))
+        self.assertEqual(receipt["traitGatedPackages"], {"libtruehd": "absent"})
+        # The same pins, but never the final tag's evidence: the hosted checker binds Beta 1 to candidate.2 only.
+        self.assertEqual("refs/tags/" + CHECKER.build_tag("v0.5.8-beta.1"), CANDIDATE)
+        with self.assertRaisesRegex(ValueError, "LibTrueHD is pinned but reviewed absent"):
+            self.resolve(CANCELLED, self.GRAPH + [LIBTRUEHD_3_1_0])
+
     def test_unlisted_ref_cannot_produce_evidence(self):
-        for ref in ("refs/tags/v0.5.8-beta.1-candidate.2", "refs/tags/v0.5.8-beta.2-candidate.1",
+        for ref in (*UNREVIEWED, "refs/tags/v0.5.8-beta.1-candidate.20", "refs/tags/v0.5.8-beta.1-candidate.2-rc",
                     "refs/tags/v0.5.8-beta.1", "refs/tags/v0.5.8", "refs/heads/main", FIXTURE_REF):
             with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "exact candidate"):
                 self.resolve(ref, self.GRAPH)
@@ -323,12 +337,12 @@ class FailClosedReleaseRefs(unittest.TestCase):
             return VERIFIER.release_build_mode()
 
     def test_every_listed_ref_is_protected(self):
-        for ref in (*HISTORICAL, CANDIDATE):
+        for ref in (*HISTORICAL, CANCELLED, CANDIDATE):
             with self.subTest(ref=ref):
                 self.assertEqual(self.mode(ref, "v0.5.7" if ref == "refs/tags/v0.5.7" else ""), "protected")
 
     def test_unlisted_release_or_beta_tag_fails_closed(self):
-        for ref, release_tag in (("refs/tags/v0.5.8-beta.2-candidate.1", ""), ("refs/tags/v0.5.8-beta.1-candidate.2", ""),
+        for ref, release_tag in (*((ref, "") for ref in UNREVIEWED), ("refs/tags/v0.5.8-beta.1-candidate.20", ""),
                                  ("refs/tags/v0.5.8-beta.1", ""), ("refs/tags/v0.5.8", "v0.5.8"),
                                  ("refs/tags/v0.5.6-beta.16-candidate.1", ""), ("refs/tags/v1.0.0", ""),
                                  ("refs/heads/main", "v0.5.8"), ("refs/heads/release/0.5.8", "v0.5.8-beta.1")):
@@ -442,11 +456,13 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertIs(VERIFIER.PACKAGES_BY_REF[CANDIDATE], VERIFIER.CURRENT_PACKAGES)
 
     def test_every_protected_ref_reaches_a_reviewed_7_53_0_map(self):
-        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, CANDIDATE})
+        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, CANCELLED, CANDIDATE})
         for ref in HISTORICAL:
             with self.subTest(ref=ref):
                 self.assertIs(VERIFIER.PACKAGES_BY_REF[ref], VERIFIER.AETHER_7_53)
         self.assertIs(VERIFIER.PACKAGES_BY_REF[CANDIDATE], VERIFIER.AETHER_7_53_GRAPH)
+        # A ref's map never changes after its candidate is cut: candidate.1 keeps the graph it was cut with.
+        self.assertIs(VERIFIER.PACKAGES_BY_REF[CANCELLED], VERIFIER.AETHER_7_53_GRAPH)
         # The graph map keeps the published refs' two pins byte for byte.
         self.assertEqual({key: VERIFIER.AETHER_7_53_GRAPH[key] for key in VERIFIER.AETHER_7_53}, VERIFIER.AETHER_7_53)
         self.assertEqual(VERIFIER.AETHER_7_53, REVIEWED_PINS)

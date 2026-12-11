@@ -441,7 +441,8 @@ jobs:
               echo "::error::0.5.8 Beta 1 packages must come from the exact protected candidate"; exit 1 ;;
             refs/tags/v0.5.8-beta.1-candidate.*:*|*:v0.5.8-beta.1-candidate.*)
               test "$GITHUB_EVENT_NAME" = workflow_dispatch && test "$GITHUB_REPOSITORY" = VortXTV/VortX &&
-                test "$GITHUB_REF" = refs/tags/v0.5.8-beta.1-candidate.1 &&
+                { test "$GITHUB_REF" = refs/tags/v0.5.8-beta.1-candidate.1 ||
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.1-candidate.2; } &&
                 test -z "$RELEASE_TAG" && test "$BUILD_SOURCE_SHA" = "$GITHUB_SHA" || exit 1
               jq -e '.inputs == {
                 native_only:true, publish_release:false, publish_existing_055:false,
@@ -471,7 +472,8 @@ jobs:
           python3 -B -c "import runpy; runpy.run_path('scripts/verify-protected-apple-aether.py')['identity']()"
 
       - name: Verify protected Apple legacy archive recovery
-        if: github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1'
+        if: github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2'
         timeout-minutes: 10
         run: bash scripts/test-native-migration-phase-a.sh bootstrap
 
@@ -623,7 +625,8 @@ jobs:
           echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"
 
       - name: Verify protected Apple update checking and presentation
-        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1'
+        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -636,7 +639,8 @@ jobs:
           echo 'Apple update checker and presentation contracts: verified'
 
       - name: Verify protected Apple trailer seek containment
-        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1'
+        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -648,7 +652,8 @@ jobs:
           "$work/preview-seek-tests"
 
       - name: Verify protected Apple short playback history
-        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1'
+        if: github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1431,7 +1436,8 @@ jobs:
                [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.14-candidate.2 ] ||
                [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.15-candidate.6 ] ||
                [ "${GITHUB_REF:-}" = refs/tags/v0.5.7 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.1-candidate.1 ]; }; then
+               [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.1-candidate.1 ] ||
+               [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.1-candidate.2 ]; }; then
             python3 scripts/verify-protected-apple-aether.py --sign-macos --key macos \
               --packages "$AETHER_RELEASE_PACKAGES" --lock "$AETHER_RELEASE_LOCK" \
               --resolution-receipt "$AETHER_RELEASE_EVIDENCE/aether-resolved.json" \
@@ -1470,7 +1476,7 @@ jobs:
           (github.ref == 'refs/tags/v0.5.6-beta.12-candidate.3' ||
            github.ref == 'refs/tags/v0.5.6-beta.13-candidate.1' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' ||
            github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' ||
-           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1')
+           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2')
         run: |
           set -euo pipefail
           check_app() {
@@ -1737,7 +1743,7 @@ jobs:
           (github.ref == 'refs/tags/v0.5.6-beta.12-candidate.3' ||
            github.ref == 'refs/tags/v0.5.6-beta.13-candidate.1' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' ||
            github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' ||
-           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1')
+           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-Apple-Aether-release-evidence
