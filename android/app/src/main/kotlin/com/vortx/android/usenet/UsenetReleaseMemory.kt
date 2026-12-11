@@ -123,6 +123,10 @@ class UsenetReleaseMemory(
     private var state: State = load()
     /** Never saved. Guarded by [lock]. */
     private var engine = Engine()
+    /** Whether the engine last asked marks releases missing on every provider (it advertises release outcomes). */
+    @Volatile private var marksMissing = false
+    /** An account boundary found no engine to forget its book: the next lookup asks it to forget first. */
+    @Volatile private var forgetOwed = false
     private var changes = 0L
     private var captured: Snapshot? = null
     private val revisions = MutableStateFlow(0L)
@@ -147,6 +151,7 @@ class UsenetReleaseMemory(
     internal fun ownerChanged() {
         synchronized(lock) {
             engine = Engine(generation = engine.generation + 1)
+            // The engine's device-wide book is asked to forget by the lookups (see [activateAccount]).
             changes += 1
             captured = null
         }
@@ -215,18 +220,59 @@ class UsenetReleaseMemory(
 
     // ---- Engine answers (in memory only) ----
 
-    /** Take the engine's answers for listed links. A link answered again replaces its earlier answer. */
-    fun applyEngineAnswers(answers: List<EngineAnswer>) = changeEngine { engine ->
-        val next = (if (engine.answers.size + answers.size > ENGINE_CAPACITY) HashMap() else HashMap(engine.answers))
-        val posts = HashMap(engine.posts)
-        val stale = HashSet(engine.stale)
-        for (answer in answers) {
-            val key = linkKey(answer.url)
-            stale -= key
-            validPostHash(answer.postHash)?.let { posts[key] = it }
-            next[key] = answer.verdict?.let { EngineVerdict(it, answer.at * 1000, answer.expires * 1000) }
+    /**
+     * Take the engine's answers for listed links. A link answered again replaces its earlier answer; a link the
+     * engine judged with no verdict standing stays answered. With [generation], the answers are taken only while
+     * no forget, provider or account change came after the lookup was asked ([engineGeneration] when it was), so
+     * an answer about the previous account's book is dropped. A link the engine names another post for than this
+     * device tied it to is no longer tied to that post.
+     */
+    fun applyEngineAnswers(answers: List<EngineAnswer>, generation: Long? = null) {
+        var taken = true
+        changeEngine { engine ->
+            if (generation != null && generation != engine.generation) {
+                taken = false
+                return@changeEngine engine
+            }
+            val next = (if (engine.answers.size + answers.size > ENGINE_CAPACITY) HashMap() else HashMap(engine.answers))
+            val posts = HashMap(engine.posts)
+            val stale = HashSet(engine.stale)
+            for (answer in answers) {
+                val key = linkKey(answer.url)
+                stale -= key
+                validPostHash(answer.postHash)?.let { posts[key] = it }
+                next[key] = answer.verdict?.let { EngineVerdict(it, answer.at * 1000, answer.expires * 1000) }
+            }
+            engine.copy(answers = next, stale = stale, posts = if (posts.size > ENGINE_CAPACITY) emptyMap() else posts)
         }
-        engine.copy(answers = next, stale = stale, posts = if (posts.size > ENGINE_CAPACITY) emptyMap() else posts)
+        if (!taken) return
+        val named = answers.mapNotNull { answer -> postKey(answer.postHash)?.let { linkKey(answer.url) to it } }
+        if (named.isEmpty()) return
+        mutate { current, _ ->
+            val links = current.links.toMutableMap()
+            for ((link, post) in named) if (links[link]?.let { it.post != post } == true) links.remove(link)
+            current.copy(links = links)
+        }
+    }
+
+    /** Whether the local engine last asked marks releases missing on every provider. */
+    val engineMarksMissing: Boolean get() = marksMissing
+
+    /** What the local engine said about release outcomes: it answered (true) or does not advertise them. */
+    fun noteEngineMarksMissing(marks: Boolean) { marksMissing = marks }
+
+    /** The previous account's book may still be in the engine. Until it forgot, nothing it answers is taken. */
+    val engineForgetOwed: Boolean get() = forgetOwed
+
+    internal fun noteEngineForgetOwed() { forgetOwed = true }
+
+    /** The engine forgot the book owed since the last account boundary. */
+    internal fun engineForgetPaid() { forgetOwed = false }
+
+    /** The engine forgot its book: what the open lists learned from it goes, and they ask again. */
+    internal fun engineForgot() {
+        forgetOwed = false
+        dropEngineAnswers()
     }
 
     /** A play attempt may have changed what the engine remembers for these links: drop their answers, ask again. */
@@ -331,12 +377,29 @@ class UsenetReleaseMemory(
          */
         fun activateAccount(accountId: String?) {
             val next = accountId?.takeIf { it.isNotBlank() }
-            synchronized(ownerLock) {
+            val previous = synchronized(ownerLock) {
                 if (next == activeAccountScope) return
-                activeAccountScope = next
+                activeAccountScope.also { activeAccountScope = next }
             }
             installed?.ownerChanged()
+            // Leaving a signed-in account (signing out, another account): the engine's device-wide book of
+            // releases goes too, so the next owner never reads what this account played or lost. Signing in
+            // from the signed-out device (and the restore at launch) keeps it.
+            if (previous != null) UsenetOutcomeLookups.installed()?.forgetAtAccountBoundary()
         }
+
+        /**
+         * The settings note: what this device remembers. Missing releases are promised only where the local
+         * engine marks them; an engine without release outcomes remembers played releases only.
+         */
+        fun rememberedReleasesNote(marksMissing: Boolean): String =
+            if (marksMissing) {
+                "This device remembers releases that played for 14 days and marks them Played fine. Releases " +
+                    "missing on all your providers are listed last and marked Unavailable for 30 days, while your " +
+                    "providers stay the same."
+            } else {
+                "This device remembers releases that played for 14 days and marks them Played fine."
+            }
 
         private fun activeOwner(): String = ownerOf(activeAccountScope)
 
@@ -404,22 +467,41 @@ class UsenetReleaseMemory(
             return state.copy(links = nextLinks, releases = nextReleases) to keys
         }
 
-        /** The engine's verdict when it holds one for any of the links (newest first), else this device's own. */
+        /**
+         * One row's verdict from the links it lists (every mirror of its release). Played when the engine holds a
+         * played verdict for any of them. Dead only when every link the engine answered for is dead (a link it has
+         * not judged yet does not count): another mirror may still play. A played mark this device made after the
+         * engine's newest dead verdict wins over it (the release played through TorBox). Without an engine
+         * verdict, this device's own newest mark decides.
+         */
         private fun verdict(
             links: Map<String, String>, releases: Map<String, Record>, engine: Map<String, EngineVerdict?>,
             keys: List<String>, at: Long,
         ): Verdict? {
-            var answered: EngineVerdict? = null
+            var answered = 0
+            var dead = 0
+            var newestDead = Long.MIN_VALUE
             for (key in keys) {
+                if (!engine.containsKey(key)) continue
+                answered += 1
                 val answer = engine[key] ?: continue
                 if (at >= answer.expires) continue
-                if (answer.at > (answered?.at ?: Long.MIN_VALUE)) answered = answer
+                when (answer.verdict) {
+                    Verdict.PLAYED -> return Verdict.PLAYED
+                    Verdict.DEAD -> {
+                        dead += 1
+                        newestDead = maxOf(newestDead, answer.at)
+                    }
+                }
             }
-            answered?.let { return it.verdict }
-            return if (releases.isEmpty()) null else verdict(links, releases, keys, at)
+            val own = if (releases.isEmpty()) null else newestRecord(links, releases, keys, at)
+            if (answered > 0 && dead == answered) {
+                return if (own?.verdict == Verdict.PLAYED && own.at > newestDead) Verdict.PLAYED else Verdict.DEAD
+            }
+            return own?.verdict
         }
 
-        private fun verdict(links: Map<String, String>, releases: Map<String, Record>, keys: List<String>, at: Long): Verdict? {
+        private fun newestRecord(links: Map<String, String>, releases: Map<String, Record>, keys: List<String>, at: Long): Record? {
             var newest: Record? = null
             for (link in keys) {
                 for (key in listOfNotNull(links[link], "l$link")) {
@@ -428,7 +510,7 @@ class UsenetReleaseMemory(
                     if (record.at > (newest?.at ?: Long.MIN_VALUE)) newest = record
                 }
             }
-            return newest?.verdict
+            return newest
         }
 
         private fun isLive(record: Record, at: Long): Boolean =

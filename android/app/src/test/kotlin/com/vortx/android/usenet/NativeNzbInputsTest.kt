@@ -56,4 +56,14 @@ class NativeNzbInputsTest {
         assertTrue(urls.last().endsWith("@server16.invalid:563/16"))
         assertEquals(15, NativeNzbInputs.saved(saved.mapIndexed { index, value -> value.copy(enabled = index != 0) }).size)
     }
+
+    @Test fun `a lookup names every valid enabled provider even when one saved provider is invalid`() {
+        val good = UsenetProviderServer(id = "1", name = "Fixture", host = "news.invalid", port = 563,
+            username = "user", password = "pass", maxConnections = 8, useSSL = true)
+        val broken = good.copy(id = "2", host = "bad host")
+        val off = good.copy(id = "3", host = "off.invalid", enabled = false)
+        assertThrows(IllegalArgumentException::class.java) { NativeNzbInputs.saved(listOf(good, broken)) }
+        assertEquals(listOf("nntps://user:pass@news.invalid:563/8"), NativeNzbInputs.lookupServers(listOf(broken, good, off)))
+        assertEquals(NativeNzbInputs.MAX_SERVERS, NativeNzbInputs.lookupServers(List(20) { good.copy(id = "$it") }).size)
+    }
 }

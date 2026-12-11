@@ -1,5 +1,9 @@
 package com.vortx.android.usenet
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -8,9 +12,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Test
 import java.io.File
-import java.net.URI
 
 /**
  * The engine's usenet release outcome contract, read from the shared fixture both apps decode
@@ -35,9 +39,6 @@ class UsenetOutcomeContractTest {
     private fun memory(clock: () -> Long = { now }) = UsenetReleaseMemory(Saved(), owner = { "contract" }, now = clock)
 
     private fun strings(array: JSONArray?): List<String> = array?.let { a -> (0 until a.length()).map { a.getString(it) } }.orEmpty()
-
-    /** `nntps://news.example:563/8` -> `nntps://news.example:563`: the part of a server the engine keeps. */
-    private fun endpoint(server: String): String = URI(server).let { "${it.scheme}://${it.host}:${it.port}" }
 
     private fun kind(outcome: ReleaseOutcome?): String = when (outcome) {
         null -> "nothing"
@@ -111,7 +112,8 @@ class UsenetOutcomeContractTest {
         assertEquals(links, strings(body.getJSONArray("nzbUrls")))
         assertEquals(posts, strings(body.getJSONArray("postHashes")))
         assertFalse(text.contains("PROVIDER-SECRET") || text.contains("viewer") || text.contains("@"))
-        assertEquals(strings(request.getJSONArray("servers")), strings(body.getJSONArray("servers")).map(::endpoint))
+        assertEquals("the engine's own lookup sample, literally", strings(request.getJSONArray("servers")),
+            strings(body.getJSONArray("servers")))
         assertTrue(request.keys().asSequence().toSet().containsAll(body.keys().asSequence().toSet()))
 
         val limit = lookup.getInt("maxEntries")
@@ -218,7 +220,8 @@ class UsenetOutcomeContractTest {
         running = true
         lookups.ask(listOf(dead, fine), "film", this)?.join()
         assertEquals(listOf(listOf(dead, fine)), asked.map { it.nzbUrls })
-        assertEquals(listOf("nntps://news.example:563"), asked.single().servers.map(::endpoint))
+        assertEquals(listOf("nntps://news.example:563/1"), asked.single().servers)
+        assertTrue("an engine that answered marks releases missing on every provider", memory.engineMarksMissing)
         assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(dead)))
         assertNull(memory.verdict(listOf(fine)))
 
@@ -237,7 +240,104 @@ class UsenetOutcomeContractTest {
         lookups.ask(listOf(dead, fine), "older engine", this)?.join()
         lookups.ask(listOf(dead, fine), "older engine", this)?.join()
         assertEquals("an engine without outcomes is never asked", count, asked.size)
+        assertFalse("an engine without outcomes never marks releases missing", memory.engineMarksMissing)
+
+        advertised = true
+        val addonRow = "https://addon.example/getnzb/own-servers.nzb?apikey=K"
+        assertEquals("a row with its own add-on servers is never asked: a create tries those servers first",
+            listOf(dead, fine), UsenetReleaseOutcomes.judgedLinks(listOf(listOf(dead, fine) to emptyList(),
+                listOf(addonRow) to listOf("nntps://u:p@addon.example:563/4"))))
+        val noProviders = UsenetOutcomeLookups(memory, engine, servers = { emptyList() })
+        val before = asked.size
+        noProviders.ask(listOf(dead, fine), "no providers", this)?.join()
+        noProviders.ask(listOf(dead, fine), "no providers", this)?.join()
+        assertEquals("with no saved provider the engine is never asked (its book may hold another account's providers)",
+            before, asked.size)
     }
+
+    @Test fun `every row case reads as the contract says, and an answer from before a forget is dropped`() {
+        val cases = fixture.getJSONObject("rows").getJSONArray("cases")
+        assertTrue(cases.length() >= 6)
+        for (index in 0 until cases.length()) {
+            val row = cases.getJSONObject(index)
+            val entries = row.getJSONArray("links")
+            val links = (0 until entries.length()).map { "https://mirror-$it.example/getnzb/row-$index.nzb?apikey=K" }
+            val memory = memory()
+            memory.applyEngineAnswers(UsenetReleaseOutcomes.engineAnswers(links, links.map { null },
+                ReleaseOutcomes((0 until entries.length()).map { at ->
+                    NativeNzbTransport.releaseOutcome(entries.get(at).takeUnless { it == JSONObject.NULL }, false)
+                }, emptyList()), emptyList()))
+            val wanted = row.get("expect").takeUnless { it == JSONObject.NULL } as? String
+            assertEquals("row case $index", wanted, memory.verdict(links)?.wire)
+        }
+
+        val memory = memory()
+        val link = "https://indexer.example/getnzb/before-boundary.nzb?apikey=K"
+        val played = UsenetReleaseMemory.EngineAnswer(link, fixtureHash, UsenetReleaseMemory.Verdict.PLAYED,
+            1_796_990_000L, 1_798_199_600L)
+        val asked = memory.engineGeneration
+        memory.forgetAll()
+        memory.applyEngineAnswers(listOf(played), generation = asked)
+        assertNull("an answer to a lookup asked before the memory was forgotten is dropped", memory.verdict(listOf(link)))
+        memory.applyEngineAnswers(listOf(played), generation = memory.engineGeneration)
+        assertEquals(UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(listOf(link)))
+    }
+
+    @After fun leaveAccounts() {
+        UsenetOutcomeLookups.install(null)
+        UsenetReleaseMemory.install(null)
+        UsenetReleaseMemory.activateAccount(null)
+    }
+
+    private suspend fun settle(scope: CoroutineScope) {
+        scope.coroutineContext[Job]!!.children.toList().forEach { it.join() }
+    }
+
+    @Test fun `leaving an account asks the engine to forget its device-wide book, and a forget no engine took is owed`() =
+        runBlocking {
+            UsenetReleaseMemory.activateAccount(null)
+            val memory = memory()
+            var forgot = 0
+            var running = true
+            val engine = object : UsenetOutcomeEngine {
+                override suspend fun lookUp(request: NativeNzbTransport.OutcomeLookup): UsenetOutcomeEngine.Answer =
+                    if (!running) UsenetOutcomeEngine.Answer.Unreachable
+                    else UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(
+                        request.nzbUrls.map { ReleaseOutcome.Dead(fixtureHash, 1_796_990_000L, 1_799_582_000L) },
+                        request.postHashes.map { null }))
+                override fun isAvailable() = running
+                override suspend fun forget(): Boolean { forgot += 1; return running }
+            }
+            val boundary = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val lookups = UsenetOutcomeLookups(memory, engine, servers = { listOf("nntps://news.example:563/1") },
+                boundary = boundary)
+            UsenetReleaseMemory.install(memory)
+            UsenetOutcomeLookups.install(lookups)
+            val link = "https://indexer.example/getnzb/previous-account.nzb?apikey=K"
+
+            UsenetReleaseMemory.activateAccount("account-a")
+            settle(boundary)
+            assertEquals("signing in from the signed-out device never forgets", 0, forgot)
+            memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(link, fixtureHash,
+                UsenetReleaseMemory.Verdict.DEAD, 1_796_990_000L, 1_799_582_000L)))
+            val generation = memory.engineGeneration
+            UsenetReleaseMemory.activateAccount("account-b")
+            settle(boundary)
+            assertEquals("another account asks the engine to forget its book", 1, forgot)
+            assertNull(memory.verdict(listOf(link)))
+            assertNotEquals("every open list asks the engine again", generation, memory.engineGeneration)
+
+            running = false
+            UsenetReleaseMemory.activateAccount(null)
+            settle(boundary)
+            assertEquals(2, forgot)
+            assertTrue("a forget no engine could take is owed", memory.engineForgetOwed)
+            running = true
+            lookups.ask(listOf(link), "after sign-out", this)?.join()
+            assertEquals("the next lookup asks the engine to forget first", 3, forgot)
+            assertFalse(memory.engineForgetOwed)
+            assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(link)))
+        }
 
     @Test fun `forgetting remembered releases asks the engine to forget its own and the lists ask again`() = runBlocking {
         val memory = memory()

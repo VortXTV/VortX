@@ -28,6 +28,49 @@ class UsenetVerdictMemoryTest {
     private fun memory(saved: Saved = Saved(), now: () -> Long = { start }) = UsenetReleaseMemory(saved, now = now)
 
     @Test
+    fun aReleasePlayedThroughTorBoxAfterTheEngineFoundItMissingReadsPlayed() {
+        var clock = start
+        val memory = memory(now = { clock })
+        val link = listOf("https://indexer.example/getnzb/torbox-played.nzb?apikey=K")
+        val found = start / 1000
+        val dead = UsenetReleaseMemory.EngineAnswer(link[0], hashB, UsenetReleaseMemory.Verdict.DEAD, found, found + 30 * 86_400)
+        memory.applyEngineAnswers(listOf(dead))
+        clock = start + 30_000
+        assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(link))
+        memory.engineAnswersStale(link)
+        clock = start + 60_000
+        memory.recordPlayed(link, null)
+        memory.applyEngineAnswers(listOf(dead))
+        clock = start + 120_000
+        assertEquals("played on this device after the engine's dead verdict", UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(link))
+        clock = start - 60_000
+        memory.recordPlayed(link, null)
+        clock = start + 120_000
+        assertEquals("played before the engine found it missing", UsenetReleaseMemory.Verdict.DEAD, memory.verdict(link))
+    }
+
+    @Test
+    fun aLinkTheEngineNamesAnotherPostForIsNoLongerTiedToThePostThatPlayed() {
+        val memory = memory()
+        val first = "https://indexer.example/getnzb/mirror-one.nzb?apikey=K"
+        val second = "https://other.example/getnzb/mirror-two.nzb?apikey=K"
+        memory.recordOpened(listOf(first, second), hashA)
+        memory.recordPlayed(listOf(first, second), null)
+        assertEquals(UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(listOf(first)))
+        memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(first, hashB, null, 0, 0)))
+        assertNull(memory.verdict(listOf(first)))
+        assertEquals("the other mirror keeps its mark", UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(listOf(second)))
+    }
+
+    @Test
+    fun theNotePromisesMissingReleasesOnlyWhereTheEngineMarksThem() {
+        val played = UsenetReleaseMemory.rememberedReleasesNote(marksMissing = false)
+        val full = UsenetReleaseMemory.rememberedReleasesNote(marksMissing = true)
+        assertTrue(played.contains("played for 14 days") && !played.contains("Unavailable") && !played.contains("missing"))
+        assertTrue(full.contains("Unavailable for 30 days") && !full.contains("clears the missing"))
+    }
+
+    @Test
     fun missingEverywhereIsItsOwnFixedFailure() {
         assertEquals(UsenetLocalFailure.MISSING_ON_EVERY_PROVIDER, UsenetLocalFailure.of("create_502_missing_on_every_provider"))
         assertEquals(UsenetLocalFailure.PROVIDERS_COULD_NOT_FETCH, UsenetLocalFailure.of("provider_unavailable"))

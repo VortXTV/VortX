@@ -76,6 +76,14 @@ internal object UsenetReleaseOutcomes {
         }
     }
 
+    /**
+     * The links of a list's rows (each row's NZB links with its add-on servers) the engine can judge. A row that
+     * carries its own add-on servers is created on those first, and a lookup judges by the viewer's saved
+     * providers only, so such a row is never asked about.
+     */
+    fun judgedLinks(rows: List<Pair<List<String>, List<String>>>): List<String> =
+        rows.filter { it.second.isEmpty() }.flatMap { it.first }
+
     /** The links a lookup may name: http(s) NZB links without credentials, as the routed resolver accepts them. */
     fun lookupLinks(urls: List<String>): List<String> = urls.filter { value ->
         val uri = runCatching { URI(value) }.getOrNull() ?: return@filter false
@@ -95,6 +103,8 @@ internal class UsenetOutcomeLookups(
     private val engine: UsenetOutcomeEngine,
     /** The viewer's saved providers; read on a worker thread, and only their endpoints are sent. */
     private val servers: () -> List<String>,
+    /** Where the account boundary asks the engine to forget its book (the application scope). */
+    private val boundary: CoroutineScope? = null,
 ) {
     private val lock = Any()
     private var list: Any? = null
@@ -132,7 +142,7 @@ internal class UsenetOutcomeLookups(
         return scope.launch(Dispatchers.IO) {
             var answer: UsenetOutcomeEngine.Answer = UsenetOutcomeEngine.Answer.Unreachable
             try {
-                answer = lookUp(wanted)
+                answer = lookUp(wanted, generation)
             } finally {
                 finished(keys, answer, list, generation)
             }
@@ -147,21 +157,53 @@ internal class UsenetOutcomeLookups(
      * lists learned from it meanwhile is dropped too, so they ask again.
      */
     fun forgetOnEngine(scope: CoroutineScope): Job = scope.launch(Dispatchers.IO) {
-        if (runCatching { engine.forget() }.getOrDefault(false)) memory.forgetAll()
+        if (runCatching { engine.forget() }.getOrDefault(false)) {
+            memory.engineForgetPaid()
+            memory.forgetAll()
+        }
     }
 
-    /** Asks in batches the engine accepts; the first answer that is not a full one ends the lookup. */
-    private suspend fun lookUp(urls: List<String>): UsenetOutcomeEngine.Answer {
+    /**
+     * The account boundary ([UsenetReleaseMemory.activateAccount]): the engine forgets its device-wide book, so
+     * the next owner never reads what the previous one played or lost. When no engine runs, the forget is owed
+     * and the next lookup asks for it first.
+     */
+    fun forgetAtAccountBoundary(): Job? {
+        val scope = boundary ?: run {
+            memory.noteEngineForgetOwed()
+            return null
+        }
+        return scope.launch(Dispatchers.IO) {
+            if (runCatching { engine.forget() }.getOrDefault(false)) memory.engineForgot() else memory.noteEngineForgetOwed()
+        }
+    }
+
+    /**
+     * Asks in batches the engine accepts; the first answer that is not a full one ends the lookup. With no saved
+     * provider the engine is never asked: it would judge by the providers it last used, which may be another
+     * account's, so nothing is learned and the list does not ask again until the providers change.
+     */
+    private suspend fun lookUp(urls: List<String>, generation: Long): UsenetOutcomeEngine.Answer {
         val saved = runCatching(servers).getOrDefault(emptyList())
+        if (NativeNzbTransport.outcomeLookup(emptyList(), emptyList(), saved).servers.isEmpty()) {
+            return UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(emptyList(), emptyList()))
+        }
+        // The engine may still hold the previous account's book: it forgets first, or nothing is asked.
+        if (memory.engineForgetOwed) {
+            if (!runCatching { engine.forget() }.getOrDefault(false)) return UsenetOutcomeEngine.Answer.Unreachable
+            memory.engineForgetPaid()
+        }
         var answer: UsenetOutcomeEngine.Answer = UsenetOutcomeEngine.Answer.Unreachable
         for (batch in urls.chunked(NativeNzbTransport.OUTCOME_LOOKUP_LIMIT)) {
             val known = memory.knownPostHashes(batch).filterNotNull().distinct()
             val request = NativeNzbTransport.outcomeLookup(batch, known, saved)
             if (request.nzbUrls.isEmpty()) continue
             answer = engine.lookUp(request)
+            if (answer == UsenetOutcomeEngine.Answer.NotAdvertised) memory.noteEngineMarksMissing(false)
             if (answer !is UsenetOutcomeEngine.Answer.Answered) return answer
+            memory.noteEngineMarksMissing(true)
             memory.applyEngineAnswers(UsenetReleaseOutcomes.engineAnswers(request.nzbUrls,
-                memory.knownPostHashes(request.nzbUrls), answer.outcomes, request.postHashes))
+                memory.knownPostHashes(request.nzbUrls), answer.outcomes, request.postHashes), generation)
         }
         return answer
     }

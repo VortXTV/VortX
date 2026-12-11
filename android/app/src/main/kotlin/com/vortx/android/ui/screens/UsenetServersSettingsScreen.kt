@@ -191,11 +191,8 @@ private fun RememberedReleasesSection(memory: UsenetReleaseMemory, onForgotten: 
     val engineMayRemember = remember(revision) { lookups?.engineMayRemember == true }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     Text("Remembered releases")
-    Text(
-        "This device remembers releases that were missing on all your providers for 30 days, and releases " +
-            "that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are " +
-            "marked Played fine. Adding or changing a server clears the missing ones.",
-    )
+    // Missing releases are promised only once the local engine said it marks them.
+    Text(UsenetReleaseMemory.rememberedReleasesNote(marksMissing = memory.engineMarksMissing))
     TextButton(enabled = remembered > 0 || engineMayRemember, onClick = {
         memory.forgetAll()
         lookups?.forgetOnEngine(scope)

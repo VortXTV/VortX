@@ -11,6 +11,7 @@ import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.torbox.TorBoxSearchSource
 import com.vortx.android.usenet.UsenetOutcomeLookups
 import com.vortx.android.usenet.UsenetReleaseMemory
+import com.vortx.android.usenet.UsenetReleaseOutcomes
 import com.vortx.android.communityjs.CommunityJsProviderSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -216,7 +217,9 @@ class SourceListModel(
         } ?: ContributorSnapshot(emptyList<StreamGroup>(), 0)
         // Ask the local engine once per list what it remembers about the usenet rows; its answer lands in the
         // release memory, whose change rebuilds this list with the rows marked before anything plays.
-        UsenetOutcomeLookups.installed()?.ask(raw.flatMap { group -> group.streams.flatMap { it.usenetUrls } },
+        // Rows with their own add-on servers are created on those first, so the engine never judges them here.
+        UsenetOutcomeLookups.installed()?.ask(UsenetReleaseOutcomes.judgedLinks(
+            raw.flatMap { group -> group.streams.map { it.usenetUrls to it.usenetServers } }),
             "${ctx.metaId}\u001F${ctx.streamId.orEmpty()}", scope)
         val releases = UsenetReleaseMemory.installed()?.snapshot() ?: UsenetReleaseMemory.Snapshot.EMPTY
 

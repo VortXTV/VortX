@@ -305,10 +305,10 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
         }
         val servers: () -> List<String> = {
             val read = providers.snapshot() as? com.vortx.android.usenet.UsenetProviderRead.Available
-            read?.let { com.vortx.android.usenet.NativeNzbInputs.saved(it.servers.servers) }.orEmpty()
+            read?.let { com.vortx.android.usenet.NativeNzbInputs.lookupServers(it.servers.servers) }.orEmpty()
         }
         com.vortx.android.usenet.UsenetOutcomeLookups.install(
-            com.vortx.android.usenet.UsenetOutcomeLookups(memory, engine, servers))
+            com.vortx.android.usenet.UsenetOutcomeLookups(memory, engine, servers, boundary = applicationScope))
     }
 
     /// Warm the media-server store from disk at process start (idempotent), so a Plex/Jellyfin/Emby server
