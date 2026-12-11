@@ -228,6 +228,13 @@ internal class LastStreamStore(
 
         private fun owner(): String? = activeOwner
 
+        /**
+         * The confirmed owner, for the other per-profile device memories kept behind this same fence (the
+         * per-series subtitle choices, [com.vortx.android.sources.SeriesSubtitleMemory]): null before the session
+         * manager confirms one and while it cannot tell.
+         */
+        internal fun confirmedOwner(): String? = activeOwner
+
         /** A new process, as far as ownership goes. */
         internal fun resetOwnerForTest() {
             activeOwner = null

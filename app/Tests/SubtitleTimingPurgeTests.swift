@@ -32,6 +32,12 @@ struct PlaybackMeta: Hashable {
     let episode: Int?
 }
 
+/// The active profile the per-series subtitle memory, another family of the same purge, keys its value by.
+@MainActor final class ProfileStore {
+    static let shared = ProfileStore()
+    var activeID: UUID?
+}
+
 @MainActor private var checks = 0
 @MainActor private var failures = 0
 

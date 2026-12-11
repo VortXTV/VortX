@@ -824,10 +824,14 @@ class ProfileStore private constructor(context: Context) {
     /** Remove a profile (never the last one). Mirrors Apple `remove`. */
     fun remove(profile: UserProfile): SwitchOutcome? = withDirectProfileWrite {
         applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))
-        // The removed profile's saved source must not outlive it. The settings file refuses edits while
-        // an account Restore holds it; the record then stays unreadable to every other owner instead.
+        // The removed profile's saved source and per-series subtitle choices must not outlive it. The settings
+        // file refuses edits while an account Restore holds it; they then stay unreadable to every other owner.
         try {
             LastStreamStore.forget(prefs, profile.id)
+        } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
+        }
+        try {
+            com.vortx.android.sources.SeriesSubtitleMemory.forget(prefs, profile.id)
         } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
         }
         com.vortx.android.player.subtitles.SubtitleTimingMemory.purgeProfile(prefs, profile.id)

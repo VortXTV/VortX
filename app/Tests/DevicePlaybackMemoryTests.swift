@@ -1,6 +1,7 @@
 // Standalone strict-concurrency contract for the one purge of device-local playback memory: the stream each
-// title last played, the prepared next-episode pick and the pending external player handoffs. Compiles the
-// real stores with minimal dependency stubs. Run through scripts/test-device-playback-memory.sh.
+// title last played, the prepared next-episode pick, the per-series subtitle on and off choices and the pending
+// external player handoffs. Compiles the real stores with minimal dependency stubs. Run through
+// scripts/test-device-playback-memory.sh.
 //
 // The owner profile id is the same fixed value in every account, so a per-profile key alone does not keep
 // two accounts on one device apart. What is proven here, against the production store files:
@@ -30,6 +31,13 @@ enum DiagnosticsLog {
 
 enum VXProbeRedaction {
     static func identityToken(_ raw: String) -> String { "tok" }
+}
+
+/// The active profile the per-series subtitle memory reads and writes under (the real store lives in a file
+/// not compiled into this test).
+@MainActor final class ProfileStore {
+    static let shared = ProfileStore()
+    var activeID: UUID?
 }
 
 struct PlaybackMeta: Hashable {
@@ -91,12 +99,32 @@ private enum Fixture {
             "stremiox.seriesSourceSticky.\(owner.uuidString)": "manual source choice",
             "stremiox.sourcePins.\(owner.uuidString)": "pinned sources",
             "stremiox.savedLinks.\(owner.uuidString)": "saved links",
-            "stremiox.seriesSubtitleMemory.\(owner.uuidString)": "subtitle memory",
             "vortx.streaming.autoPickBest": "a setting"
         ]
     }
 
     static func lastStreamKey(_ profile: UUID) -> String { LastStreamStore.keyPrefix + profile.uuidString }
+
+    /// The per-series subtitle memory's own key form, with no profile id: the family a purge must cover.
+    static let subtitleMemoryPrefix = SeriesSubtitleMemory.storageKey("")
+    static let subtitledSeries = "tt0001"
+
+    /// Records an explicit subtitle choice for `profile` through the real store, the way the player does.
+    static func chooseSubtitle(on: Bool, profile: UUID) {
+        ProfileStore.shared.activeID = profile
+        if on {
+            SeriesSubtitleMemory.recordOn(seriesKey: subtitledSeries, language: "eng", kind: .embedded, forced: false)
+        } else {
+            SeriesSubtitleMemory.recordOn(seriesKey: subtitledSeries, language: "jpn", kind: .addon, forced: false)
+            SeriesSubtitleMemory.recordOff(seriesKey: subtitledSeries)
+        }
+    }
+
+    /// The subtitle choice `profile` reads for the fixture series, through the store's in-memory view.
+    static func subtitleChoice(_ profile: UUID) -> SeriesSubtitleChoice? {
+        ProfileStore.shared.activeID = profile
+        return SeriesSubtitleMemory.choice(for: subtitledSeries)
+    }
 
     static func entry(_ title: String) -> LastStreamStore.Entry {
         LastStreamStore.Entry(
@@ -143,9 +171,13 @@ private enum Fixture {
         _ = LastStreamStore.entry(for: "tt0001", profileID: corrupt)   // keeps the raw bytes aside
         defaults.set(handoffs, forKey: InfuseReturnPolicy.storeKey)
         UsenetReleaseMemory.shared.recordDead(nzbURLs: [releaseLink], postHash: nil)
+        chooseSubtitle(on: true, profile: second)
+        chooseSubtitle(on: false, profile: owner)
         for (key, value) in unrelated { defaults.set(value, forKey: key) }
         // Read once so the per-profile memo of the last stream store is populated, as it is in a running app.
         for profile in [owner, second] { _ = LastStreamStore.entry(for: "tt0001", profileID: profile) }
+        // The subtitle memory keeps the owner profile's choices in memory, as it does while the owner plays.
+        _ = subtitleChoice(owner)
     }
 
     /// A usenet release this device remembers as missing on every provider.
@@ -160,10 +192,11 @@ private enum Fixture {
     /// `releases` false leaves the release memory out: a purge through a stand-in for the standard defaults
     /// (8) does not reach it, because its forget goes through `UsenetReleaseMemory.shared`, not `defaults`.
     static func isEmpty(releases: Bool = true) -> Bool {
-        savedKeys(ofClass: [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]).isEmpty
+        savedKeys(ofClass: [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, subtitleMemoryPrefix]).isEmpty
             && defaults.object(forKey: InfuseReturnPolicy.storeKey) == nil
             && (!releases || UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == nil)
             && LastStreamStore.entry(for: "tt0001", profileID: owner) == nil
+            && subtitleChoice(owner) == nil && subtitleChoice(second) == nil
     }
 
     /// True when the owner profile still reads everything `populate()` wrote.
@@ -172,18 +205,23 @@ private enum Fixture {
             && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults) == pick("tt0001")
             && defaults.data(forKey: InfuseReturnPolicy.storeKey) == handoffs
             && UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == .dead
+            && subtitleChoice(owner)?.enabled == false && subtitleChoice(owner)?.language == "ja"
     }
 
     static var stamp: String? { defaults.string(forKey: DevicePlaybackMemory.ownerKey) }
 
     static func removeEverything() {
-        let prefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix]
+        let prefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, subtitleMemoryPrefix]
         for key in savedKeys(ofClass: prefixes) { defaults.removeObject(forKey: key) }
         defaults.removeObject(forKey: InfuseReturnPolicy.storeKey)
         UsenetReleaseMemory.shared.forgetAll()
         defaults.removeObject(forKey: DevicePlaybackMemory.ownerKey)
         for key in unrelated.keys { defaults.removeObject(forKey: key) }
         LastStreamStore.invalidateCache()
+        // Point the subtitle memory's in-memory view at a profile with nothing saved, so no fixture starts from
+        // what an earlier one left in memory.
+        ProfileStore.shared.activeID = nil
+        _ = SeriesSubtitleMemory.choice(for: subtitledSeries)
     }
 }
 
@@ -207,12 +245,13 @@ struct DevicePlaybackMemoryTests {
         let second = Fixture.second
         let classPrefixes = [
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
+            Fixture.subtitleMemoryPrefix,
         ]
         Fixture.removeEverything()
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick and the saved subtitle timings")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings and the per-series subtitle choices")
         expect(DevicePlaybackMemory.deviceKeys == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey],
                "the device-wide family is the pending external player handoffs and the remembered usenet releases")
 
@@ -222,8 +261,9 @@ struct DevicePlaybackMemoryTests {
                 && LastStreamStore.entry(for: "tt0001", profileID: owner) != nil
                 && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults) != nil
                 && defaults.data(forKey: Fixture.lastStreamKey(Fixture.corrupt) + ".undecodable") != nil
-                && defaults.data(forKey: InfuseReturnPolicy.storeKey) != nil,
-               "the fixture holds a last stream, a prepared pick, a kept-aside blob and a handoff")
+                && defaults.data(forKey: InfuseReturnPolicy.storeKey) != nil
+                && Fixture.subtitleChoice(owner)?.enabled == false && Fixture.subtitleChoice(second)?.enabled == true,
+               "the fixture holds a last stream, a prepared pick, a kept-aside blob, a handoff and per-series subtitle choices")
         final class EngineForgets: @unchecked Sendable {
             let lock = NSLock()
             var count = 0
@@ -265,6 +305,8 @@ struct DevicePlaybackMemoryTests {
                    "the account purge forgets every last stream of \(name)")
             expect(PreparedEpisodePickStore.pick(for: "tt0001", profileID: profile, defaults: defaults) == nil,
                    "the account purge forgets the prepared pick of \(name)")
+            expect(Fixture.subtitleChoice(profile) == nil,
+                   "the account purge forgets the per-series subtitle choice of \(name), saved and in memory")
         }
         expect(Fixture.savedKeys(ofClass: classPrefixes).isEmpty,
                "no saved value of the class is left for any profile, kept-aside copies included")
@@ -279,7 +321,7 @@ struct DevicePlaybackMemoryTests {
                "a release remembered after the purge does not bring back what the purge forgot")
         UsenetReleaseMemory.shared.forgetAll()
         expect(Fixture.unrelated.allSatisfy { defaults.string(forKey: $0.key) == $0.value },
-               "source choices, pins, saved links, subtitle memory and settings survive the account purge")
+               "source choices, pins, saved links and settings survive the account purge")
 
         // 2. Nothing returns through a stale memo.
         LastStreamStore.record(libraryId: "tt0003", entry: Fixture.entry("third"), profileID: owner)
@@ -287,6 +329,12 @@ struct DevicePlaybackMemoryTests {
             .flatMap { try? JSONDecoder().decode([String: LastStreamStore.Entry].self, from: $0) }
         expect(rewritten.map { Set($0.keys) } == ["tt0003"],
                "a write after the purge starts from an empty store")
+        ProfileStore.shared.activeID = owner
+        SeriesSubtitleMemory.recordOn(seriesKey: "tt0003", language: "en", kind: .embedded, forced: false)
+        let subtitlesRewritten = defaults.data(forKey: SeriesSubtitleMemory.storageKey(owner.uuidString))
+            .flatMap { try? JSONDecoder().decode([String: SeriesSubtitleChoice].self, from: $0) }
+        expect(subtitlesRewritten.map { Set($0.keys) } == ["tt0003"],
+               "a subtitle choice after the purge starts from an empty memory, not from the in-memory view")
 
         // 3. The per-profile purge of a deleted profile.
         Fixture.removeEverything()
@@ -294,12 +342,14 @@ struct DevicePlaybackMemoryTests {
         DevicePlaybackMemory.purge(profileID: second, defaults: defaults)
         expect(LastStreamStore.entry(for: "tt0001", profileID: second) == nil
                 && PreparedEpisodePickStore.pick(for: "tt0001", profileID: second, defaults: defaults) == nil
+                && Fixture.subtitleChoice(second) == nil
                 && Fixture.savedKeys(ofClass: classPrefixes).allSatisfy { !$0.contains(second.uuidString) },
-               "a deleted profile's last streams and prepared pick are forgotten")
+               "a deleted profile's last streams, prepared pick and per-series subtitle choices are forgotten")
         expect(LastStreamStore.entry(for: "tt0001", profileID: owner) == Fixture.entry("first")
                 && LastStreamStore.entry(for: "tt0002", profileID: owner) == Fixture.entry("second")
                 && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults)
-                    == Fixture.pick("tt0001"),
+                    == Fixture.pick("tt0001")
+                && Fixture.subtitleChoice(owner)?.enabled == false,
                "deleting one profile keeps every other profile's memory")
         expect(defaults.data(forKey: Fixture.lastStreamKey(Fixture.corrupt) + ".undecodable") != nil
                 && defaults.data(forKey: InfuseReturnPolicy.storeKey) == Fixture.handoffs

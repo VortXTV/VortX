@@ -1,9 +1,9 @@
 import Foundation
 
 /// Playback material that only this device remembers: the stream each title last played, the prepared
-/// next-episode pick, the subtitle timings a viewer set by hand and the pending external player handoffs. An
-/// entry can carry a resolved address, the request headers its add-on requires and debrid identifiers, all
-/// obtained with one account's own keys.
+/// next-episode pick, the subtitle timings a viewer set by hand, the subtitle on and off choice per series and
+/// the pending external player handoffs. An entry can carry a resolved address, the request headers its add-on
+/// requires and debrid identifiers, all obtained with one account's own keys.
 ///
 /// The owner profile id is the same fixed value in every account (`UserProfile.ownerID`), so a per-profile
 /// key alone does not keep two accounts on one device apart. This is the one purge for the whole class:
@@ -27,6 +27,7 @@ enum DevicePlaybackMemory {
     /// One saved value per profile: `<prefix><profile id>`, plus any suffixed copy kept under the same key.
     static let profileKeyPrefixes = [
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
+        SeriesSubtitleMemory.keyPrefix,
     ]
     /// Device-wide values of the same class: the pending external player handoffs, and the usenet releases
     /// this device remembers as missing everywhere or played.
@@ -107,9 +108,11 @@ enum DevicePlaybackMemory {
         for key in defaults.dictionaryRepresentation().keys where isOwned(key) {
             defaults.removeObject(forKey: key)
         }
-        // The last stream store keeps a per-profile view in memory and writes the whole value back through
-        // it, so the view must go with the saved value or the next write would restore what was purged.
+        // The last stream store and the per-series subtitle memory keep a per-profile view in memory and write
+        // the whole value back through it, so the view must go with the saved value or the next read would still
+        // answer from it and the next write would restore what was purged.
         LastStreamStore.invalidateCache()
+        SeriesSubtitleMemory.invalidateCache()
         // The release memory writes its whole value back the same way, from its own save queue. Forgetting
         // through it orders that save after any it already queued, so an older save cannot put back what this
         // removed. The local engine's device-wide book of releases goes too, asked off the main thread.
