@@ -317,6 +317,10 @@ enum BingeSourceMemoryRaceContractTests {
         chosenAddonAnsweredKeepsTheBinge()
         floorStaysInsideTheChosenAddon()
         instantEpisodeNeverBingesOntoP2P()
+        for rung in [4000, 2160, 1440, 1080, 720, 576, 540, 480, 360, 0] {
+            expect(EpisodicAssetSanityPolicy.qualityStep(rung) == StreamRanking.resolutionTierStep(rung),
+                   "the first-frame quality floor and the failover quality cap share one ladder at \(rung)")
+        }
 
         // Sanity on the fixtures themselves (proves the real CoreStream decode + classification we rely on).
         expect(cometDirect1080.playableURL != nil && !cometDirect1080.isTorrent && !cometDirect1080.isYouTubeTrailer,
