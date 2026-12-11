@@ -38,6 +38,8 @@ on:
       - "scripts/verify-aether-dovi-processed.py"
       - "scripts/tests/test_aether_dovi_provider.py"
       - "test/fixtures/source-title-match.json"
+      - "test/fixtures/source-row-facts-v1.json"
+      - "scripts/test-source-row-facts.sh"
       - "scripts/test-apple-player-timeline.sh"
       - "scripts/test-apple-player-body-churn.mjs"
       - "scripts/test-player-tick-state.sh"
@@ -171,6 +173,8 @@ on:
       - "scripts/verify-aether-dovi-processed.py"
       - "scripts/tests/test_aether_dovi_provider.py"
       - "test/fixtures/source-title-match.json"
+      - "test/fixtures/source-row-facts-v1.json"
+      - "scripts/test-source-row-facts.sh"
       - "scripts/test-apple-player-timeline.sh"
       - "scripts/test-apple-player-body-churn.mjs"
       - "scripts/test-player-tick-state.sh"
@@ -493,6 +497,10 @@ jobs:
       - run: bash scripts/test-source-title-match.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-ranking-cache-concurrency.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-source-row-facts.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: swift app/Tests/SourceRowBadgeContractTests.swift
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-binge-language-continuity.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

@@ -8471,8 +8471,9 @@ extension iOSSourceList: @MainActor Equatable {
     }
 }
 
-/// Source rows retain the add-on's authored formatter by default, matching the TV detail page.
-/// Parsed quality/flavour/size labels remain available through the explicit compact preference.
+/// Source rows retain the add-on's authored formatter by default, matching the TV detail page. Quality, range
+/// and audio pills come from the shared row parse; the Mac adds a facts line, and iPhone and iPad keep the
+/// parsed flavour/size line behind the explicit compact preference.
 struct iOSStreamLabel: View {
     let addon: String
     let stream: CoreStream
@@ -8487,64 +8488,19 @@ struct iOSStreamLabel: View {
     @AppStorage("vortx.streams.compactLabels") private var compactLabels = false
 
     var body: some View {
-        let quality = StreamRanking.qualityLabel(stream)        // "4K" / "1080p" / "Best"
-        // A row is cached when EITHER the native coordinator confirmed this raw torrent's hash
-        // (`debridCached`) OR the add-on's own text carries a cache marker (⚡ / [RD+] / "cached" / …).
-        // Owner's streams are pre-resolved debrid-ADDON links, so the native hash check collects nothing;
-        // the text-marker path is what actually lights the badge for him. `signature` is the public
-        // wrapper over the private `qualityText`, so it's the same text `isCached` parses internally.
-        let cached = debridCached || StreamRanking.isCached(stream, StreamRanking.signature(stream))
-        // Drop the plain "Cached" flavour chip when the row already shows the prominent "⚡ CACHED" badge,
-        // so a cached row reads as one bolt badge, not a doubled bolt-plus-plain-"Cached".
-        // The expanded label below already preserves the add-on's authored text. Skip parsing an
-        // additional set of compact flavor/size labels for every visible row unless compact mode shows them.
-        let flavors = compactLabels
-            ? StreamRanking.flavorTags(stream).filter { !($0 == "Cached" && cached) }
-            : []
-        let size = compactLabels ? StreamRanking.sizeText(stream) : nil
+        // One parse per row: the quality, range and audio pills, the Mac facts line and the CACHED pill. A row
+        // is cached when EITHER the native coordinator confirmed this raw torrent's hash (`debridCached`) OR
+        // the add-on's own text carries a cache marker (⚡ / [RD+] / "cached" / …), never for the viewer's own
+        // media server. Owner's streams are pre-resolved debrid-ADDON links, so the native hash check collects
+        // nothing; the text-marker path is what actually lights the badge for him.
+        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 26))
                 .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
             VStack(alignment: .leading, spacing: 6) {
-                // Whole badges wrap on phones, so the add-on/cache facts are visible without a nested
-                // horizontal gesture. Wide windows naturally retain one row; raw authored text stays below.
-                FlowLayout(spacing: 8, constrainOversizedItems: true) {
-                    if pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(Theme.Palette.accent)
-                            .accessibilityLabel("Pinned source")
-                    }
-                    badge(quality, prominent: true)
-                    // Skip the add-on badge when it only repeats the resolution: some add-on configs are
-                    // literally named "1080p" / "4K", which rendered as a second quality pill next to the
-                    // one above (the reported double tag). Real add-on names still show.
-                    if addon.uppercased() != quality.uppercased() { badge(addon.uppercased()) }
-                    if stream.isTorrent { badge("TORRENT") }
-                    // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent)
-                    // OR the add-on already advertises the source as cached. Reuses the prominent (accent)
-                    // badge style with a bolt glyph; only shows when cached.
-                    if cached { badge("⚡ CACHED", prominent: true) }
-                }
-                // Parsed flavour tags + size, the clean line tvOS shows, minus the resolution (it is
-                // the prominent badge above), so the row never reads as a doubled "4K · 4K · HDR".
-                if compactLabels && (!flavors.isEmpty || size != nil) {
-                    HStack(spacing: 8) {
-                        if !flavors.isEmpty {
-                            Text(flavors.joined(separator: " · "))
-                                .font(Theme.Typography.label)
-                                .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
-                                .lineLimit(1)
-                        }
-                        if let size {
-                            Text(size)
-                                .font(Theme.Typography.label)
-                                .foregroundStyle(Theme.Palette.textTertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
+                iOSSourceRowBadges(addon: addon, stream: stream, facts: facts, pinned: pinned, enabled: enabled,
+                                   compactLabels: compactLabels)
                 if !compactLabels {
                     let lines = SourcePresentationPolicy.text(
                         name: stream.name, description: stream.description,
@@ -8563,25 +8519,6 @@ struct iOSStreamLabel: View {
         }
         .padding(Theme.Space.md)
         .opacity(enabled ? 1 : 0.55)
-    }
-
-    @ViewBuilder private func badge(_ text: String, prominent: Bool = false) -> some View {
-        let label = Text(text).font(Theme.Typography.eyebrow).tracking(1)
-            // The flow places whole pills at natural width rather than compressing sibling labels into
-            // vertical slivers. Only a single name wider than the entire row truncates on one line.
-            .lineLimit(1)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 10).padding(.vertical, 4)
-            .foregroundStyle(prominent ? Theme.Palette.accent : Theme.Palette.textSecondary)
-        if prominent {
-            // The prominent (quality / CACHED) badge carries meaning through its ember accent tint, so it
-            // stays a SOLID accent pill rather than glass.
-            label.background(Theme.Palette.accent.opacity(0.22), in: Capsule())
-        } else {
-            // Neutral stream badges (add-on name, TORRENT) become badge-alpha glass pills so they read as
-            // raised chrome; the flat shadow keeps them inline without floating.
-            label.vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat)
-        }
     }
 }
 
