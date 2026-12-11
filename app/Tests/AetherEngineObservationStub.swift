@@ -104,10 +104,7 @@ public final class AetherPlayerView: NSView {}
         audioTracks = []; subtitleTracks = []; activeAudioTrackIndex = nil; activeSubtitleTrackIndex = nil
         mediaChapters = []; subtitleCues = []; secondarySubtitleCues = []; isSecondarySubtitleActive = false
     }
-    /// 7.81.0 (since 7.54.0): `seek(to:)` is `seek(to:exact: false)`. Records each request for the wrapper tests.
-    public var seekRequests: [(seconds: Double, exact: Bool)] = []
-    public func seek(to seconds: Double) async { await seek(to: seconds, exact: false) }
-    public func seek(to seconds: Double, exact: Bool) async { seekRequests.append((seconds, exact)) }
+    public func seek(to seconds: Double) async {}
     public func setRate(_ rate: Float) {}
     public func setAudioDelay(_ seconds: Double) {}
     public func selectAudioTrack(index: Int) { activeAudioTrackIndex = index }

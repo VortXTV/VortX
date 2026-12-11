@@ -93,10 +93,7 @@ enum SubtitleFileFetcher {
     }
     var holdsSeek = false
     var seekCompletions: [() -> Void] = []
-    /// Every seek the controller hands the engine, with whether it asked for an exact landing.
-    var seekRequests: [(seconds: Double, exact: Bool)] = []
-    func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?) {
-        seekRequests.append((seconds, exact))
+    func seek(to seconds: Double, completion: (() -> Void)?) {
         if holdsSeek, let completion { seekCompletions.append(completion) } else { completion?() }
     }
     func setRate(_ rate: Double) { rates.append(rate) }
@@ -244,49 +241,6 @@ enum SubtitleFileFetcher {
             controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
             controller.stop()
             check(!controller.ownsLoadResumeOrigin(seconds: 250), "stop retires resume ownership")
-        }
-        do {
-            // Skip intro, skip credits and chapter jumps aim at a marked boundary, so they ask the engine
-            // for an exact landing (on AV1 decoded in software a plain seek lands on a nearby keyframe).
-            // Scrubbing and relative steps keep the fast keyframe seek.
-            let (controller, fake) = fresh()
-            controller.configureResumeOrigin(seconds: 150)
-            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
-            controller.seekExactly(to: 92.5)
-            check(fake.seekRequests.last.map { $0.seconds == 92.5 && $0.exact } == true,
-                  "a skip or chapter jump reaches the engine as an exact seek")
-            check(!controller.ownsLoadResumeOrigin(seconds: 150), "an exact seek supersedes the load resume like any seek")
-            controller.seek(to: 40)
-            check(fake.seekRequests.last.map { $0.seconds == 40 && !$0.exact } == true,
-                  "a scrub keeps the fast keyframe seek")
-            fake.currentTime = 40
-            controller.seek(by: 10)
-            check(fake.seekRequests.last.map { $0.seconds == 50 && !$0.exact } == true,
-                  "a relative step keeps the fast keyframe seek")
-            controller.seekExactly(to: -3)
-            check(fake.seekRequests.last.map { $0.seconds == 0 && $0.exact } == true,
-                  "an exact seek is clamped to the start like any seek")
-            let issued = fake.seekRequests.count
-            controller.seekExactly(to: .nan)
-            controller.invalidateLoadToken()
-            controller.seekExactly(to: 120)
-            check(fake.seekRequests.count == issued, "an exact seek without a finite target or a live load never reaches the engine")
-        }
-        do {
-            // The exact seek keeps the same settlement fence: completion alone never commits its target.
-            let (controller, fake) = fresh()
-            let owner = controller.activeLoadToken!
-            fake.onFirstFrame?(); fake.onTime?(100)
-            fake.holdsSeek = true
-            controller.seekExactly(to: 300)
-            fake.currentTime = 300; fake.isSeeking = true; fake.onTime?(300)
-            fake.seekCompletions.removeFirst()()
-            for _ in 0..<5 { await Task.yield() }
-            check(controller.admittedProgressPosition(300, owner: owner) == 100,
-                  "an exact seek's completion without a settled landing keeps the old witness")
-            fake.isSeeking = false; fake.onTime?(300)
-            check(controller.admittedProgressPosition(300, owner: owner) == 300,
-                  "an exact seek's settled landing replaces the witness")
         }
         do {
             let (controller, fake) = fresh()
