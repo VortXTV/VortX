@@ -1,7 +1,7 @@
 'use strict';
 // Actual QR/auth methods, inert effects, one serial supervised compiler/runtime.
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
-const {fork} = require('node:child_process');
+const {fork, execFileSync} = require('node:child_process');
 const os = require('node:os');
 const root = path.resolve(__dirname, '..');
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -59,7 +59,10 @@ for (const name of sources.slice(1, 3)) {
 }
 fs.mkdirSync(path.join(root, 'app/build'), {recursive:true});
 const out = fs.mkdtempSync(path.join(root, 'app/build/native-qr-join.'));
-const sdk = fs.realpathSync('/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk');
+// The Xcode this job selected (scripts/select-release-xcode.sh exports DEVELOPER_DIR), else the active one.
+const developer = fs.realpathSync(process.env.DEVELOPER_DIR
+  || execFileSync('/usr/bin/xcode-select', ['-p'], {encoding: 'utf8'}).trim());
+const sdk = fs.realpathSync(path.join(developer, 'Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk'));
 const architecture = process.arch === 'x64' ? 'x86_64' : process.arch;
 const save = (name, value) => fs.writeFileSync(path.join(out, name), JSON.stringify(value, null, 2) + '\n', {flag:'wx'});
 fs.mkdirSync(path.join(out, 'module-cache'));
@@ -84,7 +87,7 @@ async function run(name, command, timeout) {
     stdio:['ignore', fd, fd, 'ipc'], env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin', OMP_NUM_THREADS:'1',
       SWIFTPM_MAXIMUM_CONCURRENT_OPERATIONS:'1', SWIFT_FRONTEND_THREADS:'1',
       OPENBLAS_NUM_THREADS:'1', VECLIB_MAXIMUM_THREADS:'1',
-      DEVELOPER_DIR:'/Applications/Xcode.app/Contents/Developer'}});
+      DEVELOPER_DIR:developer}});
   fs.closeSync(fd); active = child;
   const terminal = await new Promise((resolve, reject) => {
     let started = false;

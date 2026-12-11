@@ -1,7 +1,7 @@
 'use strict';
 // Actual owner/renderer coordinator, one bounded extraction and serial compiler/runtime.
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
-const {fork} = require('node:child_process');
+const {fork, execFileSync} = require('node:child_process');
 const os = require('node:os');
 const root = fs.realpathSync(path.resolve(__dirname, '..'));
 const need = (ok, message) => { if (!ok) throw Error(message); };
@@ -28,7 +28,10 @@ const build = fs.realpathSync(path.join(root, 'app/build'));
 const buildRelative = path.relative(root, build);
 need(buildRelative && buildRelative !== '..' && !buildRelative.startsWith('..' + path.sep)
   && !path.isAbsolute(buildRelative), 'Real app/build must remain inside this repository');
-const sdk = fs.realpathSync('/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk');
+// The Xcode this job selected (scripts/select-release-xcode.sh exports DEVELOPER_DIR), else the active one.
+const developer = fs.realpathSync(process.env.DEVELOPER_DIR
+  || execFileSync('/usr/bin/xcode-select', ['-p'], {encoding: 'utf8'}).trim());
+const sdk = fs.realpathSync(path.join(developer, 'Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk'));
 const sdkSettings = path.join(sdk, 'SDKSettings.json');
 const sdkSHA = shaFile(sdkSettings);
 const slot = path.join(build, '.subtitle-mount-owner.slot');
@@ -71,7 +74,7 @@ async function run(name, command, timeout) {
         OMP_NUM_THREADS: '1', OPENBLAS_NUM_THREADS: '1', VECLIB_MAXIMUM_THREADS: '1',
         SWIFTPM_MAXIMUM_CONCURRENT_OPERATIONS: '1', SWIFT_FRONTEND_THREADS: '1',
         TMPDIR: path.join(out, 'tmp') + '/',
-        DEVELOPER_DIR: '/Applications/Xcode.app/Contents/Developer'}});
+        DEVELOPER_DIR: developer}});
     active = anchor;
   } finally { fs.closeSync(fd); }
   const events = {};

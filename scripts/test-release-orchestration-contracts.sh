@@ -1253,6 +1253,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 LANES = (
     (".github/workflows/release-packaging-validation.yml", "apple-shell-packaging", "Select the pinned release Xcode"),
+    (".github/workflows/source-contracts.yml", "apple-policies", "Select the pinned release Xcode"),
 )
 TOOLCHAIN = re.compile(r"\b(?:swiftc|xcodebuild|xcrun)\b|test-native-watched-retry\.sh|test-native-migration-phase-a\.sh")
 for path, job, name in LANES:
@@ -1276,6 +1277,17 @@ for path, job, name in LANES:
         assert "sort -V" not in step and "xcode-select -p" not in step, f"{job}: no other Xcode selection"
     print(f"ok: {job} runs on xcode-27 and selects the pinned Xcode first after checkout")
 PY
+# No hosted Apple job keeps the Intel image: it tops out at Xcode 26.6, which cannot build AetherEngine 7.81.0.
+# grep exits 1 only when it read every workflow and found no match; a match (0) or a read error (2) fails.
+intel_runner_status=0
+grep -rEq 'runs-on: *macos-[0-9]+-intel' "$REPO_ROOT/.github/workflows" || intel_runner_status=$?
+[ "$intel_runner_status" -eq 1 ] || fail "no workflow runs on an Intel macOS image"
+ok "no workflow runs on an Intel macOS image"
+# Swift source tests compile with the Xcode the job selected (DEVELOPER_DIR), never a hardcoded app path.
+for swift_test in test-native-qr-join.cjs test-subtitle-mount-owner.cjs test-tv-upnext-precheck.cjs; do
+    require_absent "$swift_test uses the selected Xcode" '/Applications/Xcode\.app' "$REPO_ROOT/scripts/$swift_test"
+    require_grep "$swift_test reads DEVELOPER_DIR" 'process\.env\.DEVELOPER_DIR' "$REPO_ROOT/scripts/$swift_test"
+done
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
     for wf in "$RELEASE_WF" "$VALIDATION_WF" "$ANDROID_CI_WF" "$APPLE_RELEASE_WF" "$RECOVERY_WF" "$ANDROID_AUGMENT_WF" "$CODEQL_WF"; do

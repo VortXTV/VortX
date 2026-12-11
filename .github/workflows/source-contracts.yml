@@ -51,6 +51,8 @@ on:
       - "scripts/verify-protected-apple-aether.py"
       - "scripts/verify-ci-direct-beta.py"
       - "scripts/tests/test_protected_apple_aether.py"
+      - "scripts/select-release-xcode.sh"
+      - "scripts/tests/test_select_release_xcode.py"
       - "app/project.yml"
       - "test/fixtures/source-title-match.json"
       - "test/fixtures/source-row-facts-v1.json"
@@ -212,6 +214,8 @@ on:
       - "scripts/verify-protected-apple-aether.py"
       - "scripts/verify-ci-direct-beta.py"
       - "scripts/tests/test_protected_apple_aether.py"
+      - "scripts/select-release-xcode.sh"
+      - "scripts/tests/test_select_release_xcode.py"
       - "app/project.yml"
       - "test/fixtures/source-title-match.json"
       - "test/fixtures/source-row-facts-v1.json"
@@ -349,14 +353,17 @@ concurrency:
 jobs:
   apple-policies:
     if: ${{ !inputs.native_media_candidates && !inputs.apple_hotfix_checks }}
-    # The production SwiftUI views use SDK 26 glass APIs; exercise them on the same
-    # runner generation as Apple packaging instead of the older default SDK.
-    runs-on: macos-26-intel
-    # The serial Intel roster takes 17 to 28 minutes on a normal hosted machine and about twice
-    # that on a slow one; retain time for every final check on both.
+    # The production SwiftUI views use SDK 26 glass APIs and the source tests compile app code with
+    # swiftc; run them on the same arm64 xcode-27 image and the same exact Xcode as Apple packaging.
+    runs-on: xcode-27
+    # Sized for the serial roster on the slow Intel hosts this job ran on (17 to 28 minutes, about
+    # twice that on a slow one). Kept until arm64 timings on xcode-27 are measured.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # First, before any step that runs swiftc or xcodebuild: the same exact Xcode the release build uses.
+      - name: Select the pinned release Xcode
+        run: bash scripts/select-release-xcode.sh
       - name: Ensure ripgrep is available
         id: apple_tools
         shell: bash
