@@ -44,6 +44,9 @@ EXPECTED_NATIVE_FEATURES = "state,resource-host;server=iOS,tvOS,separate-mac"
 REQUIRED_NATIVE_ARCHIVES = frozenset({"libvortx_ffi.a", "Libmpv", "Libavcodec", "Libavformat", "Libplacebo"})
 DEFAULT_TARGETS = ("ios", "macos")
 TV_TARGETS = (*DEFAULT_TARGETS, "tvos", "tvos-lite")
+# The tvOS SDK of the one reviewed release Xcode, 27.2 (27B52), that scripts/select-release-xcode.sh pins.
+# Exact, not a floor: an older or newer SDK did not come from the reviewed toolchain.
+REVIEWED_TVOS_SDK = (27, 2)
 # Artifact keys distinguish TV variants; both use the real native platform tvos.
 ARTIFACTS = {
     "ios": ("ios", "ios", "iOS", IOS_BUNDLE, "ipa", "unsigned-resign-required", "not-applicable"),
@@ -812,8 +815,8 @@ def _verify_tvos_executable(bundle: Path, info: dict[str, Any]) -> None:
             "tvOS executable is not an Apple TV device build")
     require(_version_tuple(fields["minos"][0]) == _version_tuple(NATIVE.FLOORS["tvos"]),
             "tvOS executable deployment floor differs from the accepted minimum")
-    require(_version_tuple(fields["sdk"][0]) >= (26, 5),
-            "tvOS executable SDK is below the reviewed 26.5 floor")
+    require(_version_tuple(fields["sdk"][0]) == REVIEWED_TVOS_SDK,
+            "tvOS executable SDK is not the reviewed tvOS SDK 27.2")
 
 
 def _verify_tvos_bundle(app: Path, target: str, accepted: dict[str, Any]) -> None:

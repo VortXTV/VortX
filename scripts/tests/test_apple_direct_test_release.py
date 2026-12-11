@@ -174,7 +174,7 @@ def tv_commands(command, **kwargs):
         return SimpleNamespace(returncode=0, stdout="arm64\n", stderr="")
     if command[0] == "otool":
         return SimpleNamespace(returncode=0, stdout=("Load command 1\n      cmd LC_BUILD_VERSION\n"
-                                                    "  cmdsize 32\n platform 3\n    minos 18.0\n      sdk 26.5\n"), stderr="")
+                                                    "  cmdsize 32\n platform 3\n    minos 18.0\n      sdk 27.2\n"), stderr="")
     if command[0] == "git":
         return SimpleNamespace(returncode=0, stdout="2" * 40, stderr="")
     raise AssertionError(f"unexpected external command: {command}")
@@ -800,9 +800,10 @@ class TVDirectReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(DIRECT.DirectTestError, "size/SHA differs"):
                     DIRECT.inspect_artifact(artifact, item, "tvos")
 
-    def test_tv_binary_checks_reject_simulator_old_sdk_wrong_floor_arch_and_signature(self):
+    def test_tv_binary_checks_reject_simulator_unreviewed_sdk_wrong_floor_arch_and_signature(self):
         cases = [("lipo", "arm64 x86_64\n"), ("otool", "platform 8"), ("otool", "minos 17.0"),
-                 ("otool", "sdk 26.4"), ("otool", "platform 3\n platform 8"), ("codesign", "signed")]
+                 ("otool", "sdk 26.5"), ("otool", "sdk 27.0"), ("otool", "sdk 27.1"), ("otool", "sdk 27.2.1"),
+                 ("otool", "sdk 27.3"), ("otool", "sdk 28.0"), ("otool", "platform 3\n platform 8"), ("codesign", "signed")]
         for kind, value in cases:
             with self.subTest(kind=kind, value=value), tempfile.TemporaryDirectory(prefix="vortx-tv-binary-policy-") as temporary:
                 artifact, item = tv_ipa(Path(temporary), "tvos")
@@ -815,7 +816,7 @@ class TVDirectReleaseTests(unittest.TestCase):
                             result.stdout = value
                         else:
                             field = value.split()[0]
-                            original = {"platform": "platform 3", "minos": "minos 18.0", "sdk": "sdk 26.5"}[field]
+                            original = {"platform": "platform 3", "minos": "minos 18.0", "sdk": "sdk 27.2"}[field]
                             result.stdout = result.stdout.replace(original, value)
                     return result
                 with patch.object(DIRECT.subprocess, "run", side_effect=commands), self.assertRaises(DIRECT.DirectTestError):
