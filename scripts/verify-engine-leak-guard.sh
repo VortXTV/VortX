@@ -540,14 +540,18 @@ def v7_tar():
 ELF = b"\x7fELF\x02\x01\x01\x00" + bytes(4 << 10)
 LIB = b"lib/arm64-v8a/libvortx_ffi.so"
 def handzip(members, version=20, flags=0, method=8, local_name=True, directory=True,
-            zip64=False, absolute=0, cd_size=None, central_method=8, stored=False):
+            zip64=False, absolute=0, cd_size=None, central_method=8, stored=False,
+            descriptor=False, zip64_sizes=False):
     # Zip data built field by field, for shapes zipfile does not write. Bodies are deflated, or
     # kept as they are with stored=True. version, flags, method and local_name set the local
     # headers only, the directory keeps the real values unless central_method names another
     # method for it. directory=False stops after the local entries. absolute counts that many
     # bytes in front of the zip data in every offset. zip64 puts a zip64 end record and locator
     # between the directory and the end record, which keeps its real 32-bit values. cd_size
-    # replaces the directory size in the end record.
+    # replaces the directory size in the end record. descriptor sets flag bit 3 in both headers,
+    # zeroes the local CRC and sizes and writes them in a data descriptor after the body, the
+    # way a zip written to a stream is laid out. zip64_sizes leaves the local sizes to a zip64
+    # extra field, while the directory keeps the real 32-bit sizes.
     import zlib
     out, central = bytearray(), bytearray()
     for name, body in members:
@@ -557,11 +561,20 @@ def handzip(members, version=20, flags=0, method=8, local_name=True, directory=T
             packer = zlib.compressobj(9, zlib.DEFLATED, -15)
             data = packer.compress(body) + packer.flush()
         crc, lname = zlib.crc32(body), (name if local_name else b"")
-        central += struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, central_method, 0, 0x21,
+        both = 0x08 if descriptor else 0
+        central += struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, both, central_method, 0, 0x21,
                                crc, len(data), len(body), len(name), 0, 0, 0, 0, 0,
                                absolute + len(out)) + name
-        out += struct.pack("<4s2B4HL2L2H", b"PK\x03\x04", version, 0, flags, method, 0, 0x21, crc,
-                           len(data), len(body), len(lname), 0) + lname + data
+        lcrc, lcsize, lsize, extra = crc, len(data), len(body), b""
+        if descriptor:
+            lcrc = lcsize = lsize = 0
+        if zip64_sizes:
+            lcsize = lsize = 0xFFFFFFFF
+            extra = struct.pack("<2H2Q", 1, 16, len(body), len(data))
+        out += struct.pack("<4s2B4HL2L2H", b"PK\x03\x04", version, 0, flags | both, method, 0, 0x21,
+                           lcrc, lcsize, lsize, len(lname), len(extra)) + lname + extra + data
+        if descriptor:
+            out += struct.pack("<4s3L", b"PK\x07\x08", crc, len(data), len(body))
     if not directory:
         return bytes(out)
     count, cd_offset = len(members), absolute + len(out)
@@ -680,7 +693,7 @@ elif kind == "stubzip":
     elif how == "spanned":
         # The split-archive marker in place of the stub, which unzip reads past.
         z = handzip([(LIB, ELF)], version=200, zip64=True)
-    elif how in ("local-straddle", "sig-straddle"):
+    elif how in ("local-straddle", "sig-straddle", "sig-straddle-3"):
         z = local_entries([("assets/data.bin", macho)])
     elif how in ("eocd-straddle", "central-straddle"):
         # The local header names a method no zip tool knows, so only the directory and its end
@@ -707,6 +720,29 @@ elif kind == "stubzip":
         z = build([("docs/readme.txt", b"hello\n"),
                    ("tools/setup.dat", b"PK\x07\x08" + handzip([(LIB, ELF)], method=0x0108,
                                                                directory=False))])
+    # Members whose name reads as a directory still carry bytes. zipfile on a POSIX host keeps a
+    # backslash in a name, and unzip writes a member named payload\ as a file holding the
+    # library (backslash-dir); a name ending in a slash holds the same bytes (slash-dir). A
+    # member named after the library with a trailing backslash is that file name too
+    # (backslash-name).
+    elif how in ("backslash-dir", "slash-dir", "backslash-name"):
+        name, body = {"backslash-dir": ("payload\\", ELF), "slash-dir": ("payload/", ELF),
+                      "backslash-name": ("lib/libvortx_ffi.so\\", TEXT)}[how]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zz:
+            zz.writestr("docs/readme.txt", b"hello\n")
+            info = zipfile.ZipInfo(name)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100644 << 16
+            zz.writestr(info, body)
+        z = bytearray(buf.getvalue())
+    # A plain text member whose local header leaves its CRC and sizes to a data descriptor, and
+    # one that leaves its sizes to a zip64 extra field: each local header differs from the
+    # directory, so each is refused, whatever the member holds.
+    elif how == "descriptor":
+        z = handzip([(b"docs/readme.txt", TEXT)], descriptor=True)
+    elif how == "zip64-sizes":
+        z = handzip([(b"docs/readme.txt", TEXT)], zip64_sizes=True)
     else:
         sys.exit("mkbin: unknown stubzip shape " + how)
     prefix = {"spanned": b"PK\x07\x08", "la-marker": b"PK\x07\x08", "la-stored": b"PK\x07\x08",
@@ -714,9 +750,10 @@ elif kind == "stubzip":
     data = prefix + bytes(z)
     # Pad the stub so a record crosses the 1 MiB mark, where the probe moves from one read to the
     # next: a local header 10 bytes in, an end record 10 bytes in, a directory header 2 bytes in,
-    # and a local header signature split in half.
+    # and a local header signature split in half, and split three bytes to one.
     cross = {"local-straddle": (b"PK\x03\x04", 10), "eocd-straddle": (b"PK\x05\x06", 10),
-             "central-straddle": (b"PK\x01\x02", 2), "sig-straddle": (b"PK\x03\x04", 2)}.get(how)
+             "central-straddle": (b"PK\x01\x02", 2), "sig-straddle": (b"PK\x03\x04", 2),
+             "sig-straddle-3": (b"PK\x03\x04", 3)}.get(how)
     if cross:
         at = len(STUB) + bytes(z).find(cross[0])
         data = STUB + b"#" * ((1 << 20) - cross[1] - at) + bytes(z)
@@ -755,6 +792,9 @@ elif kind == "fmt":
         # unrar and 7-Zip find their archives behind a stub, the way self-extractors work.
         "rar-stub": lambda: STUB + RAR5,
         "7z-stub": lambda: STUB + SEVENZ,
+        # The 8-byte RAR 5 signature split seven bytes to one across the 1 MiB mark, where the
+        # probe moves from one read to the next.
+        "rar-straddle": lambda: STUB + b"#" * ((1 << 20) - 7 - len(STUB)) + RAR5,
     }
     if how not in formats:
         sys.exit("mkbin: unknown fmt " + how)
@@ -893,11 +933,20 @@ probe_silent artmz "text starting MZ, an MZ blob without a PE header and notes q
 # (eocd-offset). Every local header and end record counts: an orphan local entry with a reserved
 # flag bit or an unknown method (orphan-flags, orphan-method) and a bare end record with no
 # directory (extra-eocd) are refused.
+#
+# Every member is read, whatever its name: a member named payload\ that unzip writes as a file
+# holding the library (backslash-dir), a name ending in a slash that holds the same bytes
+# (slash-dir), and the library name with a trailing backslash (backslash-name). A local header
+# that leaves its CRC and sizes to a data descriptor (descriptor), or its sizes to a zip64 field
+# (zip64-sizes), differs from the directory and is refused although the member is plain text.
+# A local header signature split three bytes to one across the read boundary (sig-straddle-3)
+# is still seen.
 ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large straddle
 trailing cd-stored two orphan loc-only nested nested-rar local-straddle eocd-straddle
 central-straddle orphan-flags orphan-method extra-eocd loc-only-version loc-only-flags
 loc-only-noname zip64-version zip64-flags zip64-noname zip64-method eocd-offset spanned
-nested-zip64 sig-straddle"
+nested-zip64 sig-straddle sig-straddle-3 backslash-dir slash-dir backslash-name descriptor
+zip64-sizes"
 new_repo artzip
 mkdir -p "$tmp/artzip/tools"
 for shape in $ZIP_SHAPES text; do
@@ -933,7 +982,12 @@ note_expect "$zip_out" tools "native-name.sh:libvortx_ffi.so" "native-magic.sh:a
     "eocd-offset.sh:that no listed member starts at" \
     "spanned.sh:libvortx_ffi.so matches a name rule" \
     "nested-zip64.sh:member tools/install.sh holds zip data" \
-    "sig-straddle.sh:cannot be listed"
+    "sig-straddle.sh:cannot be listed" "sig-straddle-3.sh:cannot be listed" \
+    'backslash-dir.sh:member payload\134 starts with native or archive header bytes' \
+    "slash-dir.sh:member payload/ starts with native or archive header bytes" \
+    'backslash-name.sh:member lib/libvortx_ffi.so\134 matches a name rule' \
+    "descriptor.sh:local header differs from the central directory (CRC)" \
+    "zip64-sizes.sh:local header differs from the central directory (compressed size)"
 if ! printf '%s\n' "$zip_out" | grep -qF 'tools/text.sh'; then
     ok "artifacts: a zip of plain text behind a stub stays silent"
 else
@@ -961,6 +1015,17 @@ git -C "$tmp/artzipmethod" add -A
 git -C "$tmp/artzipmethod" commit --quiet -m "notes"
 probe_expect artzipmethod archive docs/notes.txt
 push_expect_artifact artzipmethod "a member whose local header method differs from the directory is refused at push time" ""
+
+# A member named payload\ beside a readme, behind a stub, committed as tools/install.sh: zipfile
+# keeps the backslash, and unzip writes payload\ as a file holding the library. A name that reads
+# as a directory is no reason to leave a member unread.
+new_repo artzipdirname
+mkdir -p "$tmp/artzipdirname/tools"
+mkbin stubzip "$tmp/artzipdirname/tools/install.sh" backslash-dir
+git -C "$tmp/artzipdirname" add -A
+git -C "$tmp/artzipdirname" commit --quiet -m "installer"
+probe_expect artzipdirname archive tools/install.sh
+push_refuses artzipdirname main "a member named payload with a trailing backslash" archive tools/install.sh
 
 # Zip data that libarchive (bsdtar, the macOS tar) extracts the library from, while zipfile finds
 # no archive, or no directory, in it. libarchive reads only the low byte of a local header method
@@ -1051,10 +1116,12 @@ push_expect_artifact artlfs "LFS pointers after white space or with the git-medi
 # and lz4 skippable frames in front of a real frame, the zstd v0.7 frame, lz4 frames and legacy
 # frames, RAR 4 and RAR 5, and a pre-POSIX (v7) tar with no ustar magic but a valid header
 # checksum. RAR and 7z data behind a stub counts too: unrar and 7-Zip find it there, the way
-# self-extractors work.
+# self-extractors work, and so does a RAR 5 signature split seven bytes to one across the 1 MiB
+# read boundary (rar-straddle), which pins how many bytes the probe carries from one read into
+# the next.
 FORMATS_MAGIC="bzip2 bzip2-empty-first zstd-skippable lz4-skippable zstd-legacy lz4 lz4-legacy
 rar4 rar5 v7-tar"
-FORMATS_STUB="rar-stub 7z-stub"
+FORMATS_STUB="rar-stub 7z-stub rar-straddle"
 new_repo artformats
 mkdir -p "$tmp/artformats/assets" "$tmp/artformats/tools"
 formats_magic=""
