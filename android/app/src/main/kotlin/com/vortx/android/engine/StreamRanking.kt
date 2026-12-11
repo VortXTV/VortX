@@ -404,7 +404,9 @@ object StreamRanking {
     }
 
     /// The one audio format a row names, best first. "DTS-HD.MA" reads DTS-HD MA, and "DD5.1" reads DD
-    /// (a digit after DD defeats a plain word boundary). Mirrors Apple `flavorTags`.
+    /// (a digit after DD defeats a plain word boundary). AAC needs no letter on either side, so "AAC2.0"
+    /// and "HE-AAC" read AAC while a name such as "Isaac" does not. Mirrors Apple `flavorTags`, which
+    /// still reads any "aac".
     private fun audioFormatTag(t: String): String? = when {
         t.contains("atmos") -> "Atmos"
         t.contains("truehd") || t.contains("true-hd") -> "TrueHD"
@@ -413,7 +415,7 @@ object StreamRanking {
         t.contains("dts") -> "DTS"
         t.contains("eac3") || t.contains("e-ac3") || t.contains("ddp") || t.contains("dd+") -> "DD+"
         t.contains("ac3") || matches(t, """(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))""") -> "DD"
-        t.contains("aac") -> "AAC"
+        matches(t, """(?<![a-z])aac(?![a-z])""") -> "AAC"
         else -> null
     }
 
@@ -1169,8 +1171,9 @@ object StreamRanking {
     /// The display Dolby Vision test on lowercase text (see [isDolbyVisionDisplay]).
     private fun isDolbyVisionDisplayText(text: String): Boolean = matches(text, DISPLAY_DOLBY_VISION)
 
-    /// Bounded release-class "WEB" token (WEB, WEB-DL, WEBRip), the same form [watchLabel] reads.
-    private const val WEB_CLASS = """web[ .\-_]?(dl|rip)?"""
+    /// Bounded release-class "WEB" token (WEB, WEB-DL, WEBRip, WEBHD, WEBCap), the same form [watchLabel]
+    /// reads. Bounded, so a title word such as "Webster" is not the WEB class (Apple still reads any "web").
+    private const val WEB_CLASS = """web[ .\-_]?(dl|rip|hd|cap)?"""
 
     private const val DISPLAY_DOLBY_VISION =
         """(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)"""
