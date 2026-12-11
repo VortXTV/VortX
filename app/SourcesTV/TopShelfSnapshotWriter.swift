@@ -684,6 +684,11 @@ enum TopShelfSnapshotWriter {
         }
         let slots = isLocal ? wideSlots(continueWatching: watching, recommended: titles, scope: gate.recommendations,
                                         source: picked.source, candidates: picked.items) : []
+        // The first composition of a process does not know whose files the folder holds: an earlier run may have left
+        // another profile's there. On a group other apps can read they go now, before anything is published.
+        if wideFolderOwner == nil {
+            pruneSignerWideFolder(keeping: wideFilesNamed(by: slots))
+        }
         let parts = ShelfParts(continueWatching: watching, recommended: titles, slots: slots, labels: shelfLabels(),
                                continueWatchingIsLocal: isLocal, profileID: profiles.activeID, gate: gate)
         lastComposition = parts
@@ -724,13 +729,18 @@ enum TopShelfSnapshotWriter {
                                             requested: requested, remoteSpotlightOn: remoteOn,
                                             continueWatchingIsLocal: parts.continueWatchingIsLocal,
                                             anySlotUndecided: anySlotUndecided)
-        publish(composed.content, reason: composed.reason.rawValue)
+        let written = publish(composed.content, reason: composed.reason.rawValue)
 
         // The wide-art pass, never for a service source, the rows the viewer chose, the remote switch off or a
-        // closed gate. A pass for slots that are no longer wanted is stopped; the files it stored stay.
+        // closed gate. A pass for slots that are no longer wanted is stopped; the files it stored stay, except on a
+        // group other apps can read, where no pass will prune them now: there the folder keeps only the wide files
+        // the file just written names, so a title that left the shelf takes its backdrop with it.
         guard requested == .spotlight, remoteOn, parts.continueWatchingIsLocal, !currentGate().isClosed,
               directory != nil, !parts.slots.isEmpty else {
             if wideTask != nil { cancelWide(clear: false) }
+            if let written {
+                pruneSignerWideFolder(keeping: TopShelfSnapshot.wideArtworkNamed(by: written))
+            }
             return
         }
         let storedFilesPresent = !sameSlots || parts.slots.indices.allSatisfy { (index: Int) -> Bool in
@@ -986,6 +996,30 @@ enum TopShelfSnapshotWriter {
             return TopShelfPlan.wideCandidates(source: .catalogs, scope: .all, derived: metahubBackground(for: item.id),
                                                routeHint: nil, supplied: supplied, poster: item.poster)
         }
+    }
+
+    /// The final wide files every candidate address of `slots` maps to in this group's wide folder: what a pass for
+    /// those slots may store, and so what a prune for them keeps.
+    @MainActor
+    private static func wideFilesNamed(by slots: [TopShelfPlan.WideSlot]) -> Set<URL> {
+        guard let container = TopShelfSnapshot.containerURL else { return [] }
+        let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        return Set(slots.flatMap { (slot: TopShelfPlan.WideSlot) -> [URL] in
+            slot.candidates.compactMap { (address: String) -> URL? in
+                TopShelfSnapshot.wideArtworkURL(for: address, in: directory)
+            }
+        })
+    }
+
+    /// On a group other apps can read, removes every wide file but `kept`, while no pass or prefetch runs that could
+    /// still store one. A pass prunes the folder only when it commits, so a publication that runs no pass, and the
+    /// first composition of a process, prune it here. On any other group this does nothing: the folder is the app's
+    /// own and the next commit prunes it.
+    @MainActor
+    private static func pruneSignerWideFolder(keeping kept: Set<URL>) {
+        guard TopShelfSnapshot.appGroupSource == .signer, wideTask == nil, widePrefetchTask == nil,
+              let container = TopShelfSnapshot.containerURL else { return }
+        TopShelfSnapshot.pruneWideArtwork(keeping: kept, inContainer: container)
     }
 
     /// The address of a slot's stored wide file, when one of its addresses has one on disk now.
@@ -1290,13 +1324,7 @@ enum TopShelfSnapshotWriter {
         lastWidePassEnded = Date()
         guard commit, ownsWide(generation: generation, profileID: profileID, slots: slots),
               let container = TopShelfSnapshot.containerURL else { return }
-        let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
-        let kept = Set(slots.flatMap { (slot: TopShelfPlan.WideSlot) -> [URL] in
-            slot.candidates.compactMap { (address: String) -> URL? in
-                TopShelfSnapshot.wideArtworkURL(for: address, in: directory)
-            }
-        })
-        TopShelfSnapshot.pruneWideArtwork(keeping: kept, inContainer: container)
+        TopShelfSnapshot.pruneWideArtwork(keeping: wideFilesNamed(by: slots), inContainer: container)
         guard let parts = lastComposition, parts.slots == slots, ownsComposition(parts) else { return }
         composeAndPublish(parts, ignoreCooldown: false)
     }

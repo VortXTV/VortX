@@ -1833,8 +1833,9 @@ def wide_fence_contract(writer: str) -> None:
     Each claim, commit, failure note and pass end runs inside a `MainActor.run` closure and first checks the
     fence: the claim and the commit through `ownsWide`, which compares the generation, the active profile and the
     gate; the note and the end through the generation. `commitWideArtwork` is called only by the commit, so the
-    check and the rename happen in one main-actor turn. The fetcher is never called on the main actor, and the
-    folder is pruned only at the end of a pass that still owns it.
+    check and the rename happen in one main-actor turn. The fetcher is never called on the main actor. The folder
+    is pruned at the end of a pass that still owns it, and otherwise only through `pruneSignerWideFolder`, on a
+    group other apps can read and while no pass runs (see `signer_prune_contract`).
     """
     code = scan(writer, keep_literals=False)
     runs = main_actor_runs(code)
@@ -1860,9 +1861,9 @@ def wide_fence_contract(writer: str) -> None:
             raise ValueError("a wide image is fetched on the main actor")
     if not calls(code, "TopShelfWideArtFetcher.fetch"):
         raise ValueError("the writer no longer fetches through the wide-art fetcher")
-    pruned = calls(code, "TopShelfSnapshot.pruneWideArtwork")
+    pruned = sorted(enclosing(code, index) for index, _ in calls(code, "TopShelfSnapshot.pruneWideArtwork"))
     finish = block(code, FINISH_WIDE)
-    if len(pruned) != 1 or enclosing(code, pruned[0][0]) != "finishWidePass" or \
+    if pruned != ["finishWidePass", "pruneSignerWideFolder"] or \
             finish.find("ownsWide(") < 0 or not finish.find("ownsWide(") < finish.find("pruneWideArtwork("):
         raise ValueError("the wide folder is pruned somewhere other than the end of a pass that owns it")
 
@@ -3564,6 +3565,69 @@ def _() -> None:
                                                       "                // Stays in this main-queue delivery turn, as the "
                                                       "settings observer does.\n" + compare,
                                               "            Task { @MainActor in\n" + compare))
+
+
+# On a group other apps can read, a publication that runs no pass prunes the wide folder itself
+
+SIGNER_PRUNE = "private static func pruneSignerWideFolder("
+SIGNER_PRUNE_GUARD = ("TopShelfSnapshot.appGroupSource == .signer", "wideTask == nil")
+PASS_GUARD = "guard requested == .spotlight,"
+NAMED_PRUNE = "pruneSignerWideFolder(keeping: TopShelfSnapshot.wideArtworkNamed(by: written))"
+UNKNOWN_OWNER = "if wideFolderOwner == nil {"
+
+
+def signer_prune_contract(writer: str) -> None:
+    """On a signer group the wide folder never keeps a file the snapshot no longer names, pass or no pass.
+
+    A pass prunes the folder when it commits. A publication that runs no pass (the rows the viewer chose, the remote
+    switch off, a service part or no slots) cancels any pass and then prunes the folder to the wide files the
+    content just written names. The first composition of a process, which does not know whose files the folder
+    holds, prunes it to the files its slots can name before anything is published. Both go through one helper that
+    acts only on a signer group and only while no pass runs, so nothing a running pass could still store is lost.
+    """
+    code = scan(writer, keep_literals=False)
+    helper = block(code, SIGNER_PRUNE)
+    condition, _ = guard_condition(helper, 0)
+    for needed in SIGNER_PRUNE_GUARD:
+        if needed not in squeeze(condition):
+            raise ValueError(f"the signer prune runs without {needed}")
+    if not main_actor_function(code, "pruneSignerWideFolder"):
+        raise ValueError("the signer prune runs off the main actor")
+    parts = block(code, COMPOSE_PARTS)
+    otherwise = parts.index("else {", parts.index(PASS_GUARD))
+    branch = squeeze(parts[otherwise:closing(parts, otherwise + len("else "))])
+    if NAMED_PRUNE not in branch or "cancelWide(clear: false)" not in branch or \
+            not branch.find("cancelWide(clear: false)") < branch.find(NAMED_PRUNE):
+        raise ValueError("a publication that runs no pass does not prune to the files it wrote, after the pass stops")
+    if "let written = publish(" not in squeeze(parts):
+        raise ValueError("the signer prune does not read what the write reports")
+    rows = block(code, COMPOSE_ROWS)
+    if UNKNOWN_OWNER not in rows or "pruneSignerWideFolder(" not in block(rows, UNKNOWN_OWNER):
+        raise ValueError("a folder of unknown owner is not pruned on the first composition")
+    if not rows.find("let slots =") < rows.find(UNKNOWN_OWNER) < rows.find("composeAndPublish(parts"):
+        raise ValueError("a folder of unknown owner is pruned before its slots are known or after the publication")
+    if len(calls(code, "pruneSignerWideFolder")) != 2:
+        raise ValueError("the signer prune is called somewhere other than these two places")
+
+
+@check("on a signer group a publication that runs no pass, or a first composition, prunes the wide folder")
+def _() -> None:
+    signer_prune_contract(read(WRITER))
+
+
+@check("a signer prune for every group, during a pass, or missing from either place is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(signer_prune_contract, changed(writer, "TopShelfSnapshot.appGroupSource == .signer, wideTask == nil,",
+                                           "wideTask == nil,"))
+    rejects(signer_prune_contract, changed(writer, "TopShelfSnapshot.appGroupSource == .signer, wideTask == nil,",
+                                           "TopShelfSnapshot.appGroupSource == .signer,"))
+    rejects(signer_prune_contract, changed(writer, "            " + NAMED_PRUNE + "\n", ""))
+    rejects(signer_prune_contract, changed(writer, "            pruneSignerWideFolder(keeping: wideFilesNamed(by: slots))\n",
+                                           ""))
+    rejects(wide_fence_contract, changed(writer, "            " + NAMED_PRUNE + "\n",
+                                         "            " + NAMED_PRUNE + "\n            TopShelfSnapshot.pruneWideArtwork("
+                                         "keeping: [], inContainer: URL(fileURLWithPath: \"/\"))\n"))
 
 
 # A wide image is encoded at the width of this Apple TV's display

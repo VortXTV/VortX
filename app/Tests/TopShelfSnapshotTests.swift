@@ -1982,6 +1982,49 @@ do {
     check(false, "disposable wide prune fixture failed: \(error)")
 }
 
+section("a publication that runs no pass prunes to the wide files it names")
+
+do {
+    let container = try disposableDirectory("wide-named")
+    defer { try? FileManager.default.removeItem(at: container) }
+    let wideDirectory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+    try FileManager.default.createDirectory(at: wideDirectory, withIntermediateDirectories: true)
+    func storedWide(for address: String) throws -> URL {
+        guard let url = TopShelfSnapshot.wideArtworkURL(for: address, in: wideDirectory) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        try jpegBytes.write(to: url)
+        return url
+    }
+    let leftShelf = try storedWide(for: "https://images.metahub.space/background/big/tt0000417/img")
+    let stillShown = try storedWide(for: "https://images.metahub.space/background/big/tt0000439/img")
+    let recommendedWide = try storedWide(for: "https://images.metahub.space/background/big/tt0000501/img")
+    // A rows publication still names the wide files of its rows; the title that left the shelf names none.
+    let rows = TopShelfSnapshot.Content(
+        items: [TopShelfSnapshot.Item(id: "tt0000439", type: "movie", title: "Still shown", poster: nil, progress: 0.4,
+                                      wide: stillShown.absoluteString)],
+        recommended: [TopShelfSnapshot.Item(id: "tt0000501", type: "movie", title: "Pick", poster: nil, progress: 0,
+                                            wide: recommendedWide.absoluteString),
+                      TopShelfSnapshot.Item(id: "tt0000502", type: "series", title: "No wide", poster: nil, progress: 0)],
+        layout: .rows, labels: nil)
+    let named = TopShelfSnapshot.wideArtworkNamed(by: rows)
+    check(named.map(\.lastPathComponent).sorted() == [stillShown, recommendedWide].map(\.lastPathComponent).sorted(),
+          "the wide files a content names are exactly the wide values of both its parts")
+    TopShelfSnapshot.pruneWideArtwork(keeping: named, inContainer: container)
+    let left = (try? FileManager.default.contentsOfDirectory(atPath: wideDirectory.path)) ?? []
+    check(left.sorted() == [stillShown, recommendedWide].map(\.lastPathComponent).sorted() && !onDisk(leftShelf),
+          "after a rows publication only the wide files it names remain; the title that left the shelf keeps none")
+    let empty = TopShelfSnapshot.Content(items: [], recommended: [], layout: .rows, labels: nil)
+    check(TopShelfSnapshot.wideArtworkNamed(by: empty).isEmpty, "an empty content names no wide file")
+    let remote = TopShelfSnapshot.Content(
+        items: [TopShelfSnapshot.Item(id: "tt0000439", type: "movie", title: "Remote", poster: nil, progress: 0.4,
+                                      wide: "https://fixture.invalid/wide.jpg")],
+        recommended: [], layout: .rows, labels: nil)
+    check(TopShelfSnapshot.wideArtworkNamed(by: remote).isEmpty, "a wide value that is not a file address names no file")
+} catch {
+    check(false, "disposable named wide fixture failed: \(error)")
+}
+
 // MARK: Presentation
 
 section("a spotlight has at most ten slots: in-progress titles first, then recommended titles")

@@ -900,6 +900,16 @@ enum TopShelfSnapshot {
         }
     }
 
+    /// The wide files `content` names: the `wide` value of every row of both parts that is a file address. A folder
+    /// pruned to these keeps exactly the files that content can show, so on a group other apps can read no backdrop
+    /// outlives the titles it was stored for. A value that is not a file address names nothing. Nothing is read.
+    static func wideArtworkNamed(by content: Content) -> Set<URL> {
+        Set((content.items + content.recommended).compactMap { (item: Item) -> URL? in
+            guard let wide = item.wide, let url = URL(string: wide), url.isFileURL else { return nil }
+            return url
+        })
+    }
+
     /// What a path names on disk right now. The answer describes the entry itself, never the target of a
     /// link, and is read without the per-URL resource cache, so a check made after the disk changed sees the
     /// change.
