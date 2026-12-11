@@ -57,4 +57,24 @@ class SourceBadgeLayoutContractTest {
         assertFalse("No textTertiary on TV rows", row.contains("textTertiary"))
         assertTrue(list.contains(".border(1.5.dp, edge, VortXShapes.pill)"))
     }
+
+    @Test
+    fun `android TV depth row speaks the formats spelled out and draws Instant cream on the accent tint`() {
+        val list = read(ui + "tv/TvSourceList.kt")
+        val row = list.substringAfter("private fun TvSourceDepthRow(").substringBefore("DropdownMenu(")
+        assertTrue("The label spells the formats out", row.contains("StreamRanking.spokenRowFacts(facts)"))
+        assertTrue(
+            "Phone and TV rows share one label wording",
+            row.contains("sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description)"),
+        )
+        assertTrue("The row Surface carries the label", row.contains("contentDescription = spokenLabel"))
+        assertTrue("Instant and Pinned stay a state", row.contains("stateDescription = spokenState"))
+        assertTrue(
+            "Instant reads cream on the accent tint with no edge",
+            row.contains("TvSourceBadge(text = \"Instant\", tint = colors.accent.copy(alpha = 0.22f), onTint = colors.textPrimary)"),
+        )
+        assertFalse("No light ink on the bright accent fill", row.contains("text = \"Instant\", tint = colors.accentBright"))
+        val phone = read(ui + "components/SourceRow.kt")
+        assertTrue(phone.contains("contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)"))
+    }
 }

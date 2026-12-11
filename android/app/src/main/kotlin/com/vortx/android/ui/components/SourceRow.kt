@@ -64,8 +64,7 @@ fun SourceRow(
             .fillMaxWidth()
             .vortxGlassRow()
             .semantics {
-                contentDescription = listOfNotNull("$addon source, $title", spokenFacts?.takeIf { it.isNotBlank() })
-                    .joinToString(", ")
+                contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)
                 stateDescription = when {
                     !enabled -> "Unavailable while another source is starting"
                     cached -> "Cached"

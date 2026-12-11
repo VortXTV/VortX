@@ -29,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.withFrameNanos
 import com.vortx.android.ui.components.sourceAuthoredText
+import com.vortx.android.ui.components.sourceRowSpokenLabel
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -40,6 +41,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -685,6 +689,12 @@ private fun TvSourceDepthRow(
     // Display-only seeder reading (torrents only); Sort by Seeders keeps seedersForSort.
     val seeders = remember(source) { if (source.isTorrent) StreamRanking.displaySeeders(source) else null }
     val size = StreamRanking.sizeText(source)
+    // What a screen reader hears: the add-on, its own text, then the formats spelled out ("Dolby Vision",
+    // "18.4 gigabytes", "212 seeders"), the same wording as the phone row. Instant and Pinned stay a state.
+    val spokenLabel = remember(source, facts) {
+        sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description), StreamRanking.spokenRowFacts(facts))
+    }
+    val spokenState = listOfNotNull("Instant".takeIf { cached }, "Pinned".takeIf { pinned }).joinToString(", ")
     // The neutral pills sit on surface3 at rest; a focused row is itself surface3, so they switch to canvas
     // there to keep their shape.
     var focused by remember { mutableStateOf(false) }
@@ -693,10 +703,16 @@ private fun TvSourceDepthRow(
             onClick = { onPlay(source) },
             onLongClick = onOpenMenu,
             enabled = !resolving,
-            modifier = Modifier.fillMaxWidth().onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused) onFocused()
-            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics {
+                    contentDescription = spokenLabel
+                    if (spokenState.isNotEmpty()) stateDescription = spokenState
+                }
+                .onFocusChanged {
+                    focused = it.isFocused
+                    if (it.isFocused) onFocused()
+                },
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = colors.surface1,
@@ -756,8 +772,10 @@ private fun TvSourceDepthRow(
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                         modifier = Modifier.padding(top = 6.dp),
                     ) {
+                        // Cream on the accent tint, no edge, like the phone's cached badge: at least 6.2:1 for
+                        // every accent at rest and focused (light ink on the bright Crimson fill was 2.6:1).
                         if (cached) {
-                            TvSourceBadge(text = "Instant", tint = colors.accentBright, onTint = colors.onAccent)
+                            TvSourceBadge(text = "Instant", tint = colors.accent.copy(alpha = 0.22f), onTint = colors.textPrimary)
                         }
                         if (pinned) {
                             TvSourceBadge(text = "Pinned", tint = colors.accent, onTint = colors.onAccent)
