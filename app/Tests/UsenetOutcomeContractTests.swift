@@ -136,6 +136,22 @@ private final class Gate: @unchecked Sendable {
     }
 }
 
+/// Counts the signals sent and not yet taken by a wait. A wait that times out takes none and ends nothing, so a
+/// later wait still takes a signal sent after that timeout, and each FAIL line names the wait that actually missed.
+private final class Signal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var unclaimed = 0
+    func send() { lock.withLock { unclaimed += 1 } }
+    /// Takes one signal sent and not yet taken; false while there is none.
+    func take() -> Bool {
+        lock.withLock {
+            guard unclaimed > 0 else { return false }
+            unclaimed -= 1
+            return true
+        }
+    }
+}
+
 @main @MainActor
 private enum UsenetOutcomeContractTests {
     static var failures = 0
@@ -145,23 +161,12 @@ private enum UsenetOutcomeContractTests {
         fflush(nil)
     }
 
-    /// Waits for the next signal on `stream` for at most `seconds`. Without one it records a named FAIL and moves
-    /// on, so a regression fails with a line instead of hanging the runner.
+    /// Waits for the next signal on `sent` for at most `seconds`. Without one it records a named FAIL and moves on,
+    /// so a regression fails with a line instead of hanging the runner. A timed-out wait leaves `sent` as it was: a
+    /// signal sent after it is taken by the next wait, which passes or fails on its own.
     @discardableResult
-    static func signal(_ stream: AsyncStream<Void>, within seconds: UInt64 = 5, _ name: String) async -> Bool {
-        let arrived = await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
-            group.addTask {
-                var signals = stream.makeAsyncIterator()
-                return await signals.next() != nil
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
-        }
+    static func signal(_ sent: Signal, within seconds: UInt64 = 5, _ name: String) async -> Bool {
+        let arrived = await eventually(within: TimeInterval(seconds)) { sent.take() }
         if !arrived { check(false, "\(name) (no signal within \(seconds) s)") }
         return arrived
     }
@@ -641,12 +646,14 @@ private enum UsenetOutcomeContractTests {
                 && OutcomeEngine.askedLinks().isEmpty && relaunched.engineForgetOwed,
               "an engine without release outcomes is not asked to forget, and the forget stays owed")
 
-        // A lookup that starts while the boundary's forget is still running.
-        let (firstAsked, noteFirstAsked) = AsyncStream<Void>.makeStream()
-        let (firstRelease, releaseFirst) = AsyncStream<Void>.makeStream()
+        // A lookup that starts while the boundary's forget is still running. Each engine forget here waits on a
+        // latched gate, so a boundary that asks the engine twice gets through the second ask too and fails named
+        // checks instead of hanging the runner.
+        let firstAsked = Signal()
+        let firstRelease = Gate()
         let slowFirst: UsenetReleaseMemory.EngineForget = {
-            noteFirstAsked.yield()
-            for await _ in firstRelease { break }
+            firstAsked.send()
+            await firstRelease.wait()
             return true
         }
         let first = Task { await relaunched.forgetAtAccountBoundary(engineForget: slowFirst) }
@@ -661,18 +668,18 @@ private enum UsenetOutcomeContractTests {
 
         // A second account change while the first one's forget still runs, and no engine takes its own.
         await relaunched.forgetAtAccountBoundary(engineForget: { false })
-        releaseFirst.yield()
+        firstRelease.release()
         await first.value
         check(relaunched.engineForgetOwed && UsenetReleaseMemory(defaults: defaults).engineForgetOwed,
               "the first of two quick account changes confirming its forget does not pay the second one's")
 
         // A lookup pays the debt while the boundary's own forget runs. The boundary's confirmation after that
         // changes nothing: the debt is cleared once.
-        let (thirdAsked, noteThirdAsked) = AsyncStream<Void>.makeStream()
-        let (thirdRelease, releaseThird) = AsyncStream<Void>.makeStream()
+        let thirdAsked = Signal()
+        let thirdRelease = Gate()
         let slowThird: UsenetReleaseMemory.EngineForget = {
-            noteThirdAsked.yield()
-            for await _ in thirdRelease { break }
+            thirdAsked.send()
+            await thirdRelease.wait()
             return true
         }
         let third = Task { await relaunched.forgetAtAccountBoundary(engineForget: slowThird) }
@@ -684,7 +691,7 @@ private enum UsenetOutcomeContractTests {
                 && relaunched.verdict(forNZBURLs: [dead], now: now) == .dead,
               "a lookup during the boundary's forget pays the debt itself, then asks and takes the answer")
         let settled = relaunched.revision
-        releaseThird.yield()
+        thirdRelease.release()
         await third.value
         check(relaunched.revision == settled && !relaunched.engineForgetOwed
                 && relaunched.verdict(forNZBURLs: [dead], now: now) == .dead,
@@ -695,13 +702,13 @@ private enum UsenetOutcomeContractTests {
         // forget only once it took each of their cancels: nothing that owner started lands in the book after it.
         let steps = Steps()
         let cancelsTaken = Gate()
-        let (settling, noteSettling) = AsyncStream<Void>.makeStream()
+        let settling = Signal()
         let retire: @Sendable () -> Void = {
             steps.add(relaunched.engineForgetOwed ? "retire after owing" : "retire")
         }
         let settle: @Sendable () async -> Void = {
             steps.add("settle")
-            noteSettling.yield()
+            settling.send()
             await cancelsTaken.wait()
             steps.add("settled")
         }
@@ -733,7 +740,6 @@ private enum UsenetOutcomeContractTests {
         } ?? false
         check(forgotAfter && !relaunched.engineForgetOwed,
               "once the engine took every cancel it is asked to forget, and the debt is paid")
-        noteSettling.finish()
         await relaunched.savesWritten()
         await memory.savesWritten()
     }
@@ -796,20 +802,20 @@ private enum UsenetOutcomeContractTests {
         let memory = UsenetReleaseMemory(defaults: defaults)
         let steps = Steps()
         let cancelsTaken = Gate()
-        let (settling, noteSettling) = AsyncStream<Void>.makeStream()
-        let (forgetting, noteForgetting) = AsyncStream<Void>.makeStream()
+        let settling = Signal()
+        let forgetting = Signal()
         let retire: @Sendable () -> Void = {
             steps.add(memory.engineForgetOwed ? "retire after owing" : "retire")
         }
         let settle: @Sendable () async -> Void = {
             steps.add("settle")
-            noteSettling.yield()
+            settling.send()
             await cancelsTaken.wait()
             steps.add("settled")
         }
         let forget: UsenetReleaseMemory.EngineForget = {
             steps.add("forget")
-            noteForgetting.yield()
+            forgetting.send()
             return true
         }
         UsenetReleaseMemory.installOperationRetirement(retire: retire, settle: settle)
@@ -826,8 +832,6 @@ private enum UsenetOutcomeContractTests {
         let paid = await eventually { !memory.engineForgetOwed }
         check(asked && paid && steps.all == ["retire", "settle", "settled", "forget"],
               "once the engine took every cancel the installed boundary asks it to forget, and the debt is paid")
-        noteSettling.finish()
-        noteForgetting.finish()
         await memory.savesWritten()
     }
 }
