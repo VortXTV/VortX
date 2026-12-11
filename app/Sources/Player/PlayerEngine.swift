@@ -196,6 +196,10 @@ protocol PlayerEngine: AnyObject {
     /// A stored resume offset is not a viewer scrub. libmpv overrides this to avoid the tvOS
     /// out-of-window user-seek cache-hold transaction; engines without that distinction use seek(to:).
     func seekForResume(to seconds: Double)
+    /// A jump to a marked boundary (the end of a skipped intro, recap or credits, or a chapter start), chosen
+    /// by `PlayerSeekPrecision`. AetherEngine overrides this so its AV1 software route lands on the boundary
+    /// instead of a nearby keyframe; engines whose seeks already land on the target use seek(to:).
+    func seekExactly(to seconds: Double)
     func seek(by seconds: Double)
     func setSpeed(_ speed: Double)
     func stop()
@@ -319,6 +323,7 @@ extension PlayerEngine {
     }
 
     func seekForResume(to seconds: Double) { seek(to: seconds) }
+    func seekExactly(to seconds: Double) { seek(to: seconds) }
 
     /// libmpv receives its resume as an ordinary post-load seek. Origin-aware engines override this.
     func configureResumeOrigin(seconds: Double) {}

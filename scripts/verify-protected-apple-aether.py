@@ -24,26 +24,39 @@ AETHER_7_53 = {
 }
 # Every package the AetherEngine 7.53.0 graph resolves. AetherEngine declares FFmpegBuild (the nine AetherLib*
 # frameworks), SMBClient, LibDovi and LibTrueHD as upToNextMinor ranges, and Package.resolved is not tracked, so
-# the release build itself holds each one to its exact commit and repository. The packaging lane binds the same
-# four commits (release-packaging-validation.yml, "Resolve Aether packages into this job's owned directory").
+# the release build itself holds each one to its exact commit and repository. The 0.5.8 Beta 1 candidate uses it.
 AETHER_7_53_GRAPH = {
     **AETHER_7_53,
     "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "3.11.1", "6b5d084664234649c258248d16111dbac64684be"),
     "smbclient": ("SMBClient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1",
                   "e636c2b2458930770932a36d311ec9d478575b90"),
     # Trait-gated (see TRAIT_GATED) and reviewed absent only: no version or commit, so any LibTrueHD pin or
-    # checkout fails, the same rule the packaging lane applies.
+    # checkout fails, the same rule the packaging lane applied for it.
     "libtruehd": ("LibTrueHD", UPSTREAM + "LibTrueHD", None, None),
 }
+# Every package the 7.81.0 graph resolves. FFmpegBuild (the nine AetherLib* frameworks), LibDovi,
+# SMBClient and LibTrueHD are upToNextMinor ranges upstream, so each one is held to its exact commit. The
+# packaging lane binds the same commits (release-packaging-validation.yml, "Resolve Aether packages into this
+# job's owned directory").
+AETHER_7_81 = {
+    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.81.0", "f41a67614f567acdbed0516e3b4c3023bb4488e8"),
+    "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "4.1.0", "bcb6972b3182b550b1880e37e4c89e75b807a5e0"),
+    "libdovi": ("LibDovi", UPSTREAM + "LibDovi", "2.2.0", "caff700968700467c089a3f38c8b4180620518b5"),
+    # Trait-gated, see TRAIT_GATED. When a toolchain does resolve it, it must be this exact pin. The tag is
+    # annotated; SwiftPM records and checks out the commit it points to.
+    "libtruehd": ("LibTrueHD", UPSTREAM + "LibTrueHD", "3.2.1", "75d2090039f09a52ac7bcc81e78fb2dafb1371af"),
+    "smbclient": ("SMBClient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1",
+                  "e636c2b2458930770932a36d311ec9d478575b90"),
+}
 # Packages AetherEngine reaches only through a trait that is off by default, so they are never linked into
-# VortX. AetherEngine 7.53.0 declares LibTrueHD behind its TrueHDObjectAudio trait, and Xcode 26.6 does not
-# resolve it at all (v0.5.7 run 43995790455: every one of its seven resolves lists AetherEngine, FFmpegBuild,
-# LibDovi, SMBClient, GoogleCast and GTMSessionFetcher only). A map lists such a package either with no version
-# and commit (absent only) or with its exact pin (absent or exactly that pin); the receipt records which case
-# was seen. Either way inspect_link_map and inspect_app reject any link of the decoder.
+# VortX. AetherEngine 7.53.0 and 7.81.0 declare LibTrueHD behind their TrueHDObjectAudio trait, and Xcode 26.6
+# does not resolve it at all (v0.5.7 run 43995790455: every one of its seven resolves lists AetherEngine,
+# FFmpegBuild, LibDovi, SMBClient, GoogleCast and GTMSessionFetcher only). A map lists such a package either
+# with no version and commit (absent only) or with its exact pin (absent or exactly that pin); the receipt
+# records which case was seen. Either way inspect_link_map and inspect_app reject any link of the decoder.
 TRAIT_GATED = {"libtruehd": "TrueHDObjectAudio"}
-# The pins app/project.yml builds today.
-CURRENT_PACKAGES = AETHER_7_53_GRAPH
+# The pins app/project.yml builds today. No release ref maps to it until the owner names the next candidate.
+CURRENT_PACKAGES = AETHER_7_81
 PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
     "refs/tags/v0.5.6-beta.13-candidate.1": AETHER_7_53,

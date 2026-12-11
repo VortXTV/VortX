@@ -482,43 +482,50 @@ jobs:
           xcodegen generate --spec .native-ci-project.yml
           ruby ../scripts/native-apple-swift6-policy.rb VortX.xcodeproj native
 
-      # LibDovi 2.1.0 ships the real arm64 tvOS simulator provider but omits Intel.
-      # Build only that missing slice from its exact underlying 3.4.0 source, preserving
-      # the other upstream bytes. All original universal/explicit-x86 shell gates remain.
-      # Every package in the resolved AetherEngine 7.53.0 graph is held to its exact commit and repository,
-      # not to its upToNextMinor range: AetherEngine 7.53.0, FFmpegBuild 3.11.1, LibDovi 2.1.0 and
+      # LibDovi 2.2.0 ships the real arm64 tvOS simulator provider but omits Intel.
+      # Build only that missing slice from its exact underlying 3.4.0 source plus LibDovi's own
+      # published C API patch (applied to a fresh copy; the pristine source stays clean and both
+      # the patch and the patched tree are bound in the receipts), preserving the other upstream
+      # bytes. All original universal/explicit-x86 shell gates remain.
+      # Every package in the resolved AetherEngine 7.81.0 graph is held to its exact commit and repository,
+      # not to its upToNextMinor range: AetherEngine 7.81.0, FFmpegBuild 4.1.0, LibDovi 2.2.0 and
       # SMBClient 0.3.1, the same pins the release build checks (scripts/verify-protected-apple-aether.py
-      # CURRENT_PACKAGES). LibTrueHD must be absent, as that map reviews it: AetherEngine reaches it only
-      # through its TrueHDObjectAudio trait, which is off, and Xcode 26.6 does not resolve it (v0.5.7 run
-      # 43995790455).
+      # CURRENT_PACKAGES). LibTrueHD is "absent or exact" (TRAIT_GATED there): AetherEngine reaches it only
+      # through its TrueHDObjectAudio trait, which is off, and Xcode 26.6 does not resolve it at all.
       - name: Resolve Aether packages into this job's owned directory
         run: |
           set -euo pipefail
           LOCK=app/VortX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           xcodebuild -resolvePackageDependencies -project app/VortX.xcodeproj -scheme VortXTVLite \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/aether-packages"
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/AetherEngine" rev-parse HEAD)" = 4a82484b256deb70a2ae80d6923707d1fe54c6e7
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/FFmpegBuild" rev-parse HEAD)" = 6b5d084664234649c258248d16111dbac64684be
-          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibDovi" rev-parse HEAD)" = 0d7cce1d6836a30d13a3a2326e50a153af53f014
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/AetherEngine" rev-parse HEAD)" = f41a67614f567acdbed0516e3b4c3023bb4488e8
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/FFmpegBuild" rev-parse HEAD)" = bcb6972b3182b550b1880e37e4c89e75b807a5e0
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibDovi" rev-parse HEAD)" = caff700968700467c089a3f38c8b4180620518b5
           test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/SMBClient" rev-parse HEAD)" = e636c2b2458930770932a36d311ec9d478575b90
-          if [ "$(jq '[.pins[] | select(.identity == "libtruehd")] | length' "$LOCK")" != 0 ]; then
-            echo "::error::LibTrueHD is pinned; the AetherEngine 7.53.0 graph resolves it only with its trait on"; exit 1
-          fi
-          if [ -e "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ] || [ -L "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ]; then
-            echo "::error::LibTrueHD has a checkout but no SwiftPM pin"; exit 1
-          fi
+          TRUEHD_PINS="$(jq '[.pins[] | select(.identity == "libtruehd")] | length' "$LOCK")"
+          case "$TRUEHD_PINS" in
+            0)
+              if [ -e "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ] || [ -L "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ]; then
+                echo "::error::LibTrueHD has a checkout but no SwiftPM pin"; exit 1
+              fi
+              echo "LibTrueHD: not resolved (TrueHDObjectAudio trait off)" ;;
+            1)
+              test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" rev-parse HEAD)" = 75d2090039f09a52ac7bcc81e78fb2dafb1371af
+              echo "LibTrueHD: resolved at the reviewed 3.2.1 commit" ;;
+            *) echo "::error::ambiguous SwiftPM pins for LibTrueHD"; exit 1 ;;
+          esac
           # Checkout directories are named by the last URL component only; bind each pin to its repository.
-          # The four linked packages appear exactly once each, and LibTrueHD does not appear at all.
+          # The four linked packages appear exactly once each; LibTrueHD appears not at all or exactly as reviewed.
           jq -e '([.pins[] | select(.identity == "aetherengine" or .identity == "ffmpegbuild" or
                     .identity == "libdovi" or .identity == "smbclient") |
                   [.identity, (.location | sub("\\.git$"; "")), .state.revision]] | sort) == [
-            ["aetherengine", "https://github.com/superuser404notfound/AetherEngine", "4a82484b256deb70a2ae80d6923707d1fe54c6e7"],
-            ["ffmpegbuild", "https://github.com/superuser404notfound/FFmpegBuild", "6b5d084664234649c258248d16111dbac64684be"],
-            ["libdovi", "https://github.com/superuser404notfound/LibDovi", "0d7cce1d6836a30d13a3a2326e50a153af53f014"],
+            ["aetherengine", "https://github.com/superuser404notfound/AetherEngine", "f41a67614f567acdbed0516e3b4c3023bb4488e8"],
+            ["ffmpegbuild", "https://github.com/superuser404notfound/FFmpegBuild", "bcb6972b3182b550b1880e37e4c89e75b807a5e0"],
+            ["libdovi", "https://github.com/superuser404notfound/LibDovi", "caff700968700467c089a3f38c8b4180620518b5"],
             ["smbclient", "https://github.com/kishikawakatsumi/SMBClient", "e636c2b2458930770932a36d311ec9d478575b90"]
-          ] and ([.pins[] | select(.identity == "libtruehd")] == [])
+          ] and ([.pins[] | select(.identity == "libtruehd") | [(.location | sub("\\.git$"; "")), .state.revision]] |
+                 . == [] or . == [["https://github.com/superuser404notfound/LibTrueHD", "75d2090039f09a52ac7bcc81e78fb2dafb1371af"]])
           ' "$LOCK" >/dev/null
-          echo "LibTrueHD: not resolved (TrueHDObjectAudio trait off)"
 
       - name: Acquire the exact public libdovi source
         run: |

@@ -115,7 +115,7 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             let read = watching(player)
             send(engine, 5, .began, origin: .deferred); engine.clock.currentTime = 700
             send(engine, 5, .superseded, origin: .deferred)
-            engine.clock.currentTime = 501 // 7.53.0 restores nativeHost.currentTime/sourceTime here.
+            engine.clock.currentTime = 501 // 7.53.0 and later restore nativeHost.currentTime/sourceTime here.
             send(engine, 102, .rejected(.sourceNotSeekable))
             let sample = await read.value()
             check(sample.time == 501 && sample.settled, "forward-only deferred refusal accepts only its explicitly restored physical clock")
@@ -251,6 +251,15 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             check(canvas.imageLayers.count == 1, "bitmap is active immediately before explicit Off")
             player.clearSubtitle()
             check(canvas.imageLayers.isEmpty, "Off clears native bitmap presentation immediately")
+        }
+        do {
+            // A skip or chapter jump asks AetherEngine for an exact landing; a scrub keeps its keyframe seek.
+            let before = engine.seekRequests.count
+            await player.seek(to: 92.5, exact: true)
+            await player.seek(to: 40, exact: false)
+            let issued = engine.seekRequests.dropFirst(before)
+            check(issued.map(\.seconds) == [92.5, 40] && issued.map(\.exact) == [true, false],
+                  "the actual wrapper hands the exact flag to AetherEngine's seek(to:exact:)")
         }
         player.stop()
         check(!player.positionIsSettled, "stop immediately retires stored settlement snapshot")

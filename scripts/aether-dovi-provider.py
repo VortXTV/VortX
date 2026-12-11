@@ -17,17 +17,21 @@ import struct
 import subprocess
 import tempfile
 
-# LibDovi 2.1.0 (the package AetherEngine 7.53.0 resolves) over pristine dovi_tool libdovi-3.4.0.
-PACKAGE = '0d7cce1d6836a30d13a3a2326e50a153af53f014'
+# LibDovi 2.2.0 (the package AetherEngine 7.81.0 resolves) over pristine dovi_tool libdovi-3.4.0.
+PACKAGE = 'caff700968700467c089a3f38c8b4180620518b5'
 SOURCE = 'd1abe0e27ff2c7ab3339614d06db9f8a058af6b2'
 SOURCE_TREE = 'b2183f7cc3d62918ad43b346835a2dab7d2ad875'
 LOCK = '5c9f344b8a49f684e409af8304e4e175618098c9b24ed8acafc5f1a469088814'
-HEADER = '772414183763c6ab234789f38fd6850168faf6b288a1763b6bb19370b14af7be'
-ARM = '001a7890e3455d38a180becad09ebdd273e0c73433e8a26eea7485d5ed7010c7'
-# The C functions libdovi 3.4.0's header declares.
-API_ROSTER = 24
-TOOLCHAIN = 'nightly-2026-07-19'
-CARGO_C = '0.10.26+cargo-0.100.0'
+# LibDovi 2.2.0 adds dovi_rpu_set_polynomial_mapping as its own published patch against that tag. The
+# patch is read from the resolved package and applied to a fresh copy; the pristine checkout stays clean.
+PATCH = '0001-capi-set-polynomial-mapping.patch'
+PATCH_SHA256 = '50355317552dc0c33ac696988b62e593d7a558dd7fa2c3e187fdcfbcd65e5fec'
+PATCHED_TREE = '3c3f66c2c0cc22c031e12826877c76cf9e321043'
+PATCHED_FILES = 'dolby_vision/src/capi.rs'
+HEADER = '9ef6271409d990cf7d4253435bb429e13f704e212a761dd5af8fb0ffe43e24e6'
+ARM = 'dffba6fc6b535617a765d6371d2abc28b031633d909d048273a71bbb28f9688b'
+# libdovi 3.4.0's 24 C functions plus the patched dovi_rpu_set_polynomial_mapping.
+API_ROSTER = 25
 OLD = 'tvos-arm64-simulator'
 NEW = 'tvos-arm64_x86_64-simulator'
 
@@ -102,28 +106,66 @@ def replace_staged_file(path, body, work):
                 temporary.unlink()
 
 
+def no_ambient_cargo(source):
+    for directory in [source/'dolby_vision', source, *source.parents]:
+        for name in ('config', 'config.toml'):
+            need(not os.path.lexists(directory/'.cargo'/name), 'ambient ancestor Cargo configuration: '+str(directory))
+
+
 def source_clean(source):
     need(run(['git','-C',source,'rev-parse','HEAD']) == SOURCE, 'source commit differs')
     need(run(['git','-C',source,'rev-parse','HEAD^{tree}']) == SOURCE_TREE, 'source tree differs')
     need(not run(['git','-C',source,'status','--porcelain','--untracked-files=all']), 'dirty library source')
     need(not run(['git','-C',source,'ls-files','--others','--ignored','--exclude-standard']), 'ignored source inputs are forbidden')
     need(sha(read(source/'dolby_vision/Cargo.lock')) == LOCK, 'library lock changed')
-    for directory in [source/'dolby_vision', source, *source.parents]:
-        for name in ('config', 'config.toml'):
-            need(not os.path.lexists(directory/'.cargo'/name), 'ambient ancestor Cargo configuration: '+str(directory))
+    no_ambient_cargo(source)
+
+
+def patch_bytes(package):
+    patches = package/'patches'
+    need(patches.is_dir() and not patches.is_symlink(), 'missing LibDovi patch set')
+    need(sorted(path.name for path in patches.iterdir()) == [PATCH], 'LibDovi patch set changed')
+    body = read(patches/PATCH)
+    need(sha(body) == PATCH_SHA256, 'LibDovi C API patch changed')
+    return body
+
+
+def patched_clean(patched):
+    # The copy keeps the pristine commit as HEAD and carries exactly the reviewed patch in its index.
+    need(run(['git','-C',patched,'rev-parse','HEAD']) == SOURCE, 'patched source base differs')
+    need(run(['git','-C',patched,'write-tree']) == PATCHED_TREE, 'patched source tree differs')
+    need(run(['git','-C',patched,'diff','--cached','--name-only']) == PATCHED_FILES, 'patch changed unreviewed files')
+    need(not run(['git','-C',patched,'diff','--name-only']), 'patched source differs from its reviewed index')
+    need(not run(['git','-C',patched,'ls-files','--others','--exclude-standard']), 'untracked patched source inputs')
+    need(not run(['git','-C',patched,'ls-files','--others','--ignored','--exclude-standard']), 'ignored source inputs are forbidden')
+    need(sha(read(patched/'dolby_vision/Cargo.lock')) == LOCK, 'library lock changed')
+    no_ambient_cargo(patched)
+
+
+def prepare_patched(source, package, patched, root):
+    owned(patched, root, fresh=True)
+    source_clean(source)
+    body = patch_bytes(package)
+    shutil.copytree(source, patched, symlinks=True)
+    # The copied index still holds the pristine checkout's file stat data; git apply --index refuses
+    # files whose stat data differs, so refresh it against the copy before applying.
+    run(['git','-C',patched,'update-index','-q','--refresh'])
+    subprocess.run(['git','-C',str(patched),'apply','--index','-'], input=body, check=True)
+    patched_clean(patched)
+    source_clean(source)
 
 
 def api_symbols(header):
-    # Comments of either style never count: only declarations the compiler sees.
     text = re.sub(r'/\*.*?\*/|//[^\n]*', '', header.decode(), flags=re.S)
     symbols = sorted(set(re.findall(r'\b(dovi_[a-z0-9_]+)\s*\(', text)))
-    need(len(symbols) == API_ROSTER, 'pinned C API roster changed')
+    need(len(symbols) == API_ROSTER and 'dovi_rpu_set_polynomial_mapping' in symbols, 'pinned C API roster changed')
     return symbols
 
 
 def bind_build(build):
     need(build['schema'] == 1 and build['sourceCommit'] == SOURCE and build['sourceTree'] == SOURCE_TREE and build['packageCommit'] == PACKAGE, 'unbound producer source/package')
-    need(build['sourceFiles']['dolby_vision/Cargo.lock'] == LOCK and build['toolchain'] == TOOLCHAIN and build['cargoCVersion'] == CARGO_C, 'producer tool/source pins changed')
+    need(build.get('patch') == PATCH and build.get('patchSHA256') == PATCH_SHA256 and build.get('patchedTree') == PATCHED_TREE, 'unbound producer patch or patched tree')
+    need(build['sourceFiles']['dolby_vision/Cargo.lock'] == LOCK and build['toolchain'] == 'nightly-2026-07-19' and build['cargoCVersion'] == '0.10.26+cargo-0.100.0', 'producer tool/source pins changed')
     need(build['compiled'] is True and build['apiLinked'] is True and build['runtimeTested'] is False, 'producer completion flags')
 
 
@@ -225,10 +267,12 @@ def verify_provider(package, provider):
     original = read(package/'Dovi.xcframework'/OLD/'Headers/dovi.h')
     need(sha(original) == HEADER, 'upstream header changed')
     generated = read(provider/'install/include/libdovi/rpu_parser.h')
+    # The provider is built from the patched copy, so its generated header must equal LibDovi 2.2.0's.
     need(tokens(original) == tokens(generated), 'complete generated C API differs from consumed upstream header')
     pc = read(provider/'install/lib/pkgconfig/dovi.pc').decode()
     need(re.search(r'^Version:\s*3\.4\.0\s*$', pc, re.M), 'library version differs')
     symbols = api_symbols(original)
+    patch_bytes(package)
     body = read(provider/'install/lib/libdovi.a')
     build = json.loads(read(provider/'build-receipt.json'))
     bind_build(build)
@@ -247,7 +291,8 @@ def verify_provider(package, provider):
     sdk_values = list(map(int,sdk_parts))+[0,0]
     sdk = sdk_values[0] << 16 | sdk_values[1] << 8 | sdk_values[2]
     evidence = archive(body, symbols, sdk)
-    receipt = {'schema': 1, 'packageCommit': PACKAGE, 'sourceCommit': SOURCE, 'libraryVersion': '3.4.0',
+    receipt = {'schema': 1, 'packageCommit': PACKAGE, 'sourceCommit': SOURCE, 'sourceTree': SOURCE_TREE,
+               'patch': PATCH, 'patchSHA256': PATCH_SHA256, 'patchedTree': PATCHED_TREE, 'libraryVersion': '3.4.0',
                'rustTarget': 'x86_64-apple-tvos', 'consumedHeaderSHA256': HEADER, 'generatedHeaderSHA256': sha(generated),
                'archiveSHA256': sha(body), 'archiveBytes': len(body), 'inspection': evidence,
                'buildReceiptSHA256': sha(read(provider/'build-receipt.json')),
@@ -314,8 +359,8 @@ def link_probe(package, provider, clang, sdk):
     header = read(package/'Dovi.xcframework'/OLD/'Headers/dovi.h')
     need(sha(header) == HEADER, 'consumed header changed')
     need(tokens(header) == tokens(read(provider/'install/include/libdovi/rpu_parser.h')), 'generated ABI header differs')
-    symbols = api_symbols(header)
     text = re.sub(r'/\*.*?\*/|//[^\n]*', '', header.decode(), flags=re.S)
+    symbols = api_symbols(header)
     values = []
     for fields, name in re.findall(r'typedef\s+struct\s*\{(.*?)\}\s*(Dovi\w+)\s*;', text, re.S):
         values += ['sizeof('+name+')', '_Alignof('+name+')']
@@ -344,7 +389,8 @@ def link_probe(package, provider, clang, sdk):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['preflight', 'link-probe', 'verify-provider', 'extend', 'verify-installed'])
+    parser.add_argument('mode', choices=['preflight', 'prepare-patched', 'check-patched', 'link-probe',
+                                         'verify-provider', 'extend', 'verify-installed'])
     parser.add_argument('--package', required=True, type=Path)
     parser.add_argument('--provider', type=Path)
     parser.add_argument('--work', type=Path)
@@ -352,6 +398,7 @@ def main():
     parser.add_argument('--source', type=Path)
     parser.add_argument('--clang', type=Path)
     parser.add_argument('--sdk', type=Path)
+    parser.add_argument('--patched', type=Path)
     args = parser.parse_args()
     package = args.package
     package_owned(package, args.owned_root)
@@ -361,6 +408,16 @@ def main():
         source_clean(args.source)
         need(run(['git','-C',package,'rev-parse','HEAD']) == PACKAGE, 'package commit differs')
         need(not run(['git','-C',package,'status','--porcelain','--untracked-files=all']), 'dirty package')
+        patch_bytes(package)
+    elif args.mode == 'prepare-patched':
+        need(args.source is not None and args.patched is not None, 'source/patched required')
+        need(run(['git','-C',package,'rev-parse','HEAD']) == PACKAGE, 'package commit differs')
+        prepare_patched(args.source, package, args.patched, args.owned_root)
+    elif args.mode == 'check-patched':
+        need(args.source is not None and args.patched is not None, 'source/patched required')
+        owned(args.patched, args.owned_root)
+        source_clean(args.source)
+        patched_clean(args.patched)
     elif args.mode == 'verify-installed':
         need(args.work is not None, '--work required')
         owned(args.work,args.owned_root)
