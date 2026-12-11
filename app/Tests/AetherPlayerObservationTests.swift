@@ -252,6 +252,15 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             player.clearSubtitle()
             check(canvas.imageLayers.isEmpty, "Off clears native bitmap presentation immediately")
         }
+        do {
+            // A skip or chapter jump asks AetherEngine for an exact landing; a scrub keeps its keyframe seek.
+            let before = engine.seekRequests.count
+            await player.seek(to: 92.5, exact: true)
+            await player.seek(to: 40, exact: false)
+            let issued = engine.seekRequests.dropFirst(before)
+            check(issued.map(\.seconds) == [92.5, 40] && issued.map(\.exact) == [true, false],
+                  "the actual wrapper hands the exact flag to AetherEngine's seek(to:exact:)")
+        }
         player.stop()
         check(!player.positionIsSettled, "stop immediately retires stored settlement snapshot")
         print("\(checks) actual wrapper observation checks passed")

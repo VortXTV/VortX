@@ -232,7 +232,11 @@ final class AetherEngineController: NSObject, PlayerEngine {
     func play() { player?.play() }
     func pause() { player?.pause() }
     func togglePause() { lastPaused == true ? player?.play() : player?.pause() }
-    func seek(to seconds: Double) {
+    func seek(to seconds: Double) { seek(to: seconds, exact: false) }
+    /// A skip past an intro or credits, or a chapter jump: lands on the boundary itself even on the AV1
+    /// software route, where an ordinary seek lands on a nearby keyframe.
+    func seekExactly(to seconds: Double) { seek(to: seconds, exact: true) }
+    private func seek(to seconds: Double, exact: Bool) {
         guard seconds.isFinite, let player, let token = activeLoadToken else { return }
         // Fence immediately, before the bridge's queued seek enters the engine. A preceding
         // clock publication cannot consume a manual seek's pending progress receipt.
@@ -240,7 +244,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         seekRevision &+= 1
         let revision = seekRevision
         awaitingSeekCompletion = true
-        player.seek(to: max(0, seconds)) { [weak self] in
+        player.seek(to: max(0, seconds), exact: exact) { [weak self] in
             Task { @MainActor [weak self] in
                 // The wrapper settles its @Published mutation on the next actor turn.
                 await Task.yield()

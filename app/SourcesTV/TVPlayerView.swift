@@ -12599,7 +12599,12 @@ struct TVPlayerView: View {
             "playback",
             String(format: "seek reason=%@ from=%.3f to=%.3f duration=%.3f", reason, currentTime, target, duration)
         )
-        coordinator.player?.seek(to: target)
+        // Skip and chapter jumps land on their boundary; a scrub keeps the fast keyframe seek.
+        if PlayerSeekPrecision.landsExactly(reason: reason) {
+            coordinator.player?.seekExactly(to: target)
+        } else {
+            coordinator.player?.seek(to: target)
+        }
         if sharesUserSeek { shareWatchPartyControl("seek", at: target) }
     }
 

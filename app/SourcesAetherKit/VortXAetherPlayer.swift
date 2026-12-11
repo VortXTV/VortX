@@ -118,7 +118,9 @@ public final class VortXAetherPlayer {
         subtitleCanvas.present(images: [], ids: [], secondaryText: nil, videoSize: .zero, mode: sizeMode)
         publishSubtitle(nil)
     }
-    public func seek(to seconds: Double) async { await engine.seek(to: seconds) }
+    /// AetherEngine's `seek(to:exact:)`: exact lands on the target on the AV1 software route too, at the cost
+    /// of decoding from the keyframe before it. Every other route is exact either way.
+    public func seek(to seconds: Double, exact: Bool) async { await engine.seek(to: seconds, exact: exact) }
     public func setRate(_ rate: Double) { engine.setRate(Float(rate)) }
     public func setVideoSize(_ mode: String) {
         sizeMode = mode
