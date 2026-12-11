@@ -12,10 +12,11 @@
 //      guest's own;
 //   4. a finished download is never removed: it only loses the address and headers it no longer needs;
 //   5. a record that names neither an account nor the signed-out device was written by a build that
-//      recorded no owners. The first owner this process learns settles it: an account keeps it, so a single
-//      account keeps every unfinished download across the update, also when the launch could not read the
-//      saved session and the account signs in. A launch with no saved session keeps it as owned by nobody
-//      known: the signed-out device runs it, and no account ever takes it. Any other boundary ends it;
+//      recorded no owners. Only the owner a launch read from the saved session settles it, at the first
+//      boundary: an account keeps it, so a single account keeps every unfinished download across the update.
+//      A launch with no saved session keeps it as owned by nobody known: the signed-out device runs it, and
+//      no account ever takes it. A launch that could not read the saved session settles nothing, and no
+//      account signing in after it takes such a record, the same account included. Any other boundary ends it;
 //   6. only the owner a boundary named may start, resume or reconnect a transfer, and a launch that could
 //      not read who owns the device holds nothing back;
 //   7. a transfer the system finishes anyway completes only for an owner that may keep it. One whose account
@@ -170,14 +171,28 @@ struct DownloadAccountBoundaryTests {
                 && !DownloadAccountBoundary.mayTransfer(keptUnknown, under: nil),
                "a download nobody can name never runs for an account, nor while the owner is unread")
 
-        // The first owner this process learns: the launch owner, or after an unread launch the first one named.
+        // The first owner this process learns: only the owner the launch read from the saved session.
         let accountA = DownloadAccountBoundary.Owner.account("account-a")
         let accountB = DownloadAccountBoundary.Owner.account("account-b")
         expect(DownloadAccountBoundary.isFirstOwner(accountA, previous: nil, launchOwner: accountA)
                 && DownloadAccountBoundary.isFirstOwner(.noAccount, previous: nil, launchOwner: .noAccount),
                "the launch owner applied first is the first owner")
-        expect(DownloadAccountBoundary.isFirstOwner(accountA, previous: nil, launchOwner: nil),
-               "after a launch that could not read the saved session, the first account named is the first owner")
+        // A launch that could not read the saved session proves nothing about who queued a record that names
+        // nobody, so no owner a later boundary names settles it: not the account that signs in first, whoever
+        // that is, and not a sign-out.
+        expect(![accountA, accountB, .signedOut, .noAccount].contains {
+                   DownloadAccountBoundary.isFirstOwner($0, previous: nil, launchOwner: nil)
+               },
+               "after a launch that could not read the saved session, no owner a boundary names is the first owner")
+        for owner in [accountA, accountB] {
+            let unreadSignIn = DownloadAccountBoundary.plan(
+                for: owner, items: legacy,
+                firstOwner: DownloadAccountBoundary.isFirstOwner(owner, previous: nil, launchOwner: nil))
+            expect(unreadSignIn.claim.isEmpty && unreadSignIn.keepUnknown.isEmpty && unreadSignIn.retire == legacyUnfinished,
+                   "an account signing in after a launch that could not read the saved session takes no unfinished download from before the update and ends them")
+            expect(unreadSignIn.forgetAddress == [legacyFinished] && !unreadSignIn.retire.contains(legacyFinished),
+                   "and keeps the finished one, which forgets only its address")
+        }
         expect(!DownloadAccountBoundary.isFirstOwner(accountB, previous: nil, launchOwner: accountA)
                 && !DownloadAccountBoundary.isFirstOwner(accountB, previous: nil, launchOwner: .noAccount),
                "an account replacing the launch owner before it was applied is not the first owner")

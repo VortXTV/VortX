@@ -13,13 +13,15 @@ import Foundation
 ///
 /// A record names the account that queued it, or is marked as queued on the signed-out device. This build
 /// stores no record without one, so a record with neither was written by a build that recorded no owners
-/// and ended nothing at any boundary: the one before this update, or an older one installed over it. The
-/// first owner this process learns settles such a record: the owner the saved session names at launch, or,
-/// when the launch could not read the saved session, the first owner a boundary names. An account keeps it,
-/// which is all that build ever did with it. A device with no saved session cannot say who queued it: an
-/// account may have signed out on that build, which held nothing. It keeps it marked as owned by nobody
-/// known, runs it while nobody is signed in, and no account ever takes it: the first account boundary ends it.
-/// Any later boundary that finds a record with neither mark ends it while it is unfinished.
+/// and ended nothing at any boundary: the one before this update, or an older one installed over it. Only
+/// the owner a launch read from the saved session settles such a record, at the first boundary of this
+/// process. An account keeps it, which is all that build ever did with it. A device with no saved session
+/// cannot say who queued it: an account may have signed out on that build, which held nothing. It keeps it
+/// marked as owned by nobody known, runs it while nobody is signed in, and no account ever takes it: the first
+/// account boundary ends it. A launch that could not read the saved session settles nothing and proves nothing
+/// about who queued it, so an account signing in after it takes none, the same account included: like one
+/// owned by nobody known, it ends at that boundary, and a finished one only forgets its address. Any later
+/// boundary that finds a record with neither mark ends it while it is unfinished.
 enum DownloadAccountBoundary {
     /// Who owns the device at the boundary.
     enum Owner: Equatable {
@@ -73,7 +75,8 @@ enum DownloadAccountBoundary {
         /// Finished downloads whose address and headers are forgotten. The files stay.
         var forgetAddress: [UUID] = []
         /// Unfinished transfers the account that owns the device takes: the ones the signed-out device
-        /// queued, and for the first owner this process learns the ones a build that recorded no owners left.
+        /// queued, and for the account a launch read from the saved session the ones a build that recorded no
+        /// owners left.
         var claim: [UUID] = []
         /// For a first owner that is a launch with no saved session, unfinished transfers a build that
         /// recorded no owners left: they are kept as owned by nobody known.
@@ -85,8 +88,8 @@ enum DownloadAccountBoundary {
         }
     }
 
-    /// - Parameter firstOwner: this boundary names the first owner this process learns: the one the saved
-    ///   session named at launch, or, when the launch could not read the saved session, this one.
+    /// - Parameter firstOwner: this boundary is the first of this process and names the owner the launch read
+    ///   from the saved session. Never after a launch that could not read it.
     static func plan(for owner: Owner, items: [Item], firstOwner: Bool = false) -> Plan {
         var plan = Plan()
         for item in items {
@@ -168,11 +171,14 @@ enum DownloadAccountBoundary {
         }
     }
 
-    /// Whether this boundary names the first owner this process learns. `launchOwner` is the owner the saved
-    /// session named at launch, nil when the launch could not read it; `previous` is the owner the last
-    /// boundary named, nil before any. A boundary that replaces the launch owner before it was applied is
-    /// first only when it names that same owner.
+    /// Whether this boundary names the first owner this process learns, the one that settles what a build
+    /// that recorded no owners left. `launchOwner` is the owner the saved session named at launch, nil when
+    /// the launch could not read it; `previous` is the owner the last boundary named, nil before any. Only the
+    /// first boundary naming the owner the launch read is first. An unread launch proves nothing about who
+    /// queued those records, so no boundary after it is first, and one that replaces the launch owner before
+    /// it was applied is first only when it names that same owner.
     static func isFirstOwner(_ owner: Owner, previous: Owner?, launchOwner: Owner?) -> Bool {
-        previous == nil && (launchOwner == nil || launchOwner == owner)
+        guard previous == nil, let launchOwner else { return false }
+        return launchOwner == owner
     }
 }

@@ -479,9 +479,9 @@ final class DownloadManager: NSObject, ObservableObject {
     /// An account boundary, applied by the session manager where the owner of this device changes or is
     /// read back at launch. Unfinished transfers another account queued go through the same removal as the
     /// remove control. A signed-out device holds what its account left running or waiting, and that account
-    /// coming back starts it again. Finished downloads stay and only forget their address and headers. The
-    /// first owner this process learns settles what a build that recorded no owners left: the launch owner,
-    /// or, after a launch that could not read the saved session, the first account that signs in.
+    /// coming back starts it again. Finished downloads stay and only forget their address and headers. Only
+    /// the owner the launch read from the saved session settles what a build that recorded no owners left.
+    /// After a launch that could not read it, the account that signs in takes none of those transfers.
     func applyAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {
         // The owner this boundary names replaces whatever the saved session named at launch, and from here
         // on decides which transfer may start or resume.
