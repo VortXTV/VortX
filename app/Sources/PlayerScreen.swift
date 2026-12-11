@@ -2488,11 +2488,29 @@ struct PlayerScreen: View {
 
     var body: some View {
         playerSceneWithWatchPartyOwnership
-        // The timing notice: over the video, outside every alert and panel, never focusable (design 5.10).
+        // The timing notice and the ear bar: over the top of the picture, outside every alert, panel and
+        // sheet. The notice is never focusable (design 5.10); the bar takes its own presses (design S3).
         .overlay(alignment: .top) {
-            SubtitleTimingNoticeView(notice: subtitleTiming.notice)
-                .padding(.top, 72)
-                .animation(.easeInOut(duration: 0.2), value: subtitleTiming.notice)
+            let earPress: @MainActor (SubtitleEarTool.Control) -> Void = { subtitleTiming.earPress($0) }
+            let earAnswer: @MainActor (SubtitleEarTool.Answer) -> Void = { subtitleTiming.earAnswer($0) }
+            let earClose: @MainActor () -> Void = { subtitleTiming.closeTool(.ear) }
+            VStack(spacing: Theme.Space.sm) {
+                if let ear = subtitleTiming.earTool {
+                    SubtitleEarTimingBar(tool: ear, onPress: earPress, onAnswer: earAnswer, onClose: earClose)
+                }
+                SubtitleTimingNoticeView(notice: subtitleTiming.notice)
+            }
+            .padding(.top, 72)
+            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.notice)
+            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.earTool)
+        }
+        // The hand tools follow the viewer's pauses; leaving the Timing page closes the line picker unchanged.
+        .onValueChange(of: isPaused) { paused in
+            if paused { subtitleTiming.playbackPaused(atMs: subtitleTimingPositionMs, byTool: false) }
+            else { subtitleTiming.playbackResumed() }
+        }
+        .onValueChange(of: panel == .subtitleSettings) { onTimingPage in
+            if !onTimingPage { subtitleTiming.closeTool(.line) }
         }
         // A verdict or a step lands while the Timing page is open: its status and rows follow the machine.
         .onValueChange(of: subtitleTiming.state) { _ in
@@ -9957,6 +9975,7 @@ struct PlayerScreen: View {
         // countdown that was built from the old playhead. Cancelled/completed segment memory lives in the
         // policy, so this fencing does not make Back/X or a manual Skip forget the user's choice.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+        subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         if handleDeferredResumeUserSeek(.absolute(target)) { return }
         cancelPendingResumeForUserSeek()
         if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
@@ -10871,6 +10890,7 @@ struct PlayerScreen: View {
 
     private func handlePlayerKeyboardAction(_ action: PlayerKeyboardAction, _ isRepeat: Bool) -> Bool {
         guard keyboardPresentationAvailable else { return false }
+        if handleEarBarKey(action, isRepeat) { return true }
         if action == .back {
             // Let the system dismiss native sheets, and leave the still-watching decision to its buttons.
             guard !stillWatchingPrompt else { return false }
@@ -11297,7 +11317,15 @@ struct PlayerScreen: View {
         for line in page.lines { rs.append(Row(label: line.text, isStatus: true)) }
         for row in page.rows {
             rs.append(Row(label: row.copy.text, detail: subtitleTiming.detail(for: row)) {
-                if let step = row.stepSeconds { adjustSubDelay(step) } else { subtitleTiming.perform(row) }
+                switch row {
+                case .line:
+                    subtitleTiming.openLineTool(paused: isPaused, positionMs: subtitleTimingPositionMs)
+                case .tap:
+                    close()   // the ear bar sits over the picture, never inside the sheet (design S3)
+                    subtitleTiming.openEarTool(form: .touch)
+                default:
+                    if let step = row.stepSeconds { adjustSubDelay(step) } else { subtitleTiming.perform(row) }
+                }
             })
             // The frame rate list opens under its row: Off, then the six ratios (design 5.10, R_RATIO).
             guard row == .ratio else { continue }
@@ -11306,6 +11334,41 @@ struct PlayerScreen: View {
             }
         }
         return rs
+    }
+
+    /// The live position for the hand tools: the engine's own, else the last reported time.
+    private var subtitleTimingPositionMs: Int64 {
+        let live = coordinator.player?.playbackPositionSeconds ?? 0
+        return SubtitleTimingCoordinator.positionMs(seconds: live > 0 ? live : currentTime)
+    }
+
+    /// The line picker's Pause control. A pause made here is the tool's own, so a pick after it resumes
+    /// playback; it never pauses by itself.
+    private func toggleForLineTool() {
+        let paused = engineSurfaceTransfer != nil ? playbackDeadlineClock.isPaused : isPaused
+        if !paused { subtitleTiming.playbackPaused(atMs: subtitleTimingPositionMs, byTool: true) }
+        viewerToggleFromWatchPartyInput()
+    }
+
+    private func pickTimingLine(_ index: Int) {
+        if subtitleTiming.pickLine(index) { viewerToggleFromWatchPartyInput() }
+    }
+
+    /// A keyboard with the ear bar open: Escape closes only the bar, Left and Right choose the answer once
+    /// both marks are made. Enter is the bar's own default action.
+    private func handleEarBarKey(_ action: PlayerKeyboardAction, _ isRepeat: Bool) -> Bool {
+        guard let ear = subtitleTiming.earTool else { return false }
+        switch action {
+        case .back:
+            if !isRepeat { subtitleTiming.closeTool(.ear) }
+            return true
+        case .seekBackward, .seekForward:
+            guard ear.awaitsAnswer else { return false }
+            if !isRepeat { subtitleTiming.moveEarAnswer(action == .seekBackward ? -1 : 1) }
+            return true
+        default:
+            return false
+        }
     }
 
     /// Clear only the request whose presentation UUID still owns the shared loading row.
@@ -11844,14 +11907,24 @@ struct PlayerScreen: View {
                 }
                 .padding(.horizontal).padding(.vertical, 14)
                 Divider().overlay(.white.opacity(0.15))
-                ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(panelRows) { row in
-                            panelRow(row)
+                if p == .subtitleSettings, let picker = subtitleTiming.linePicker {
+                    // "Match a line I heard" in place of the Timing page's rows (design S3).
+                    let pause: @MainActor () -> Void = { toggleForLineTool() }
+                    let pick: @MainActor (Int) -> Void = { pickTimingLine($0) }
+                    let reveal: @MainActor (Bool) -> Void = { subtitleTiming.revealLines(earlier: $0) }
+                    SubtitleLinePickerView(picker: picker, onPause: pause, onPick: pick, onReveal: reveal)
+                        .padding()
+                        .frame(maxHeight: 360)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(panelRows) { row in
+                                panelRow(row)
+                            }
                         }
                     }
+                    .frame(maxHeight: 360)
                 }
-                .frame(maxHeight: 360)
             }
             // Selection panel on the shared high-alpha VortX glass panel so it stays legible over bright,
             // moving video, upgrading to Liquid Glass on OS 26. Content is clipped to the same rounded shape

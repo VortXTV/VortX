@@ -1475,11 +1475,29 @@ struct TVPlayerView: View {
 
     var body: some View {
         playerSceneWithSessionObservers
-        // The timing notice: over the video, outside every panel, never focusable (design 5.10).
+        // The timing notice and the ear bar: over the top of the picture, outside every panel. The notice is
+        // never focusable (design 5.10); the remote reaches the bar through handlePress (design S3).
         .overlay(alignment: .top) {
-            SubtitleTimingNoticeView(notice: subtitleTiming.notice)
-                .padding(.top, 60)
-                .animation(.easeInOut(duration: 0.2), value: subtitleTiming.notice)
+            let earPress: @MainActor (SubtitleEarTool.Control) -> Void = { subtitleTiming.earPress($0) }
+            let earAnswer: @MainActor (SubtitleEarTool.Answer) -> Void = { subtitleTiming.earAnswer($0) }
+            let earClose: @MainActor () -> Void = { subtitleTiming.closeTool(.ear) }
+            VStack(spacing: Theme.Space.sm) {
+                if let ear = subtitleTiming.earTool {
+                    SubtitleEarTimingBar(tool: ear, onPress: earPress, onAnswer: earAnswer, onClose: earClose)
+                }
+                SubtitleTimingNoticeView(notice: subtitleTiming.notice)
+            }
+            .padding(.top, 60)
+            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.notice)
+            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.earTool)
+        }
+        // The hand tools follow the viewer's pauses; leaving the Timing page closes the line picker unchanged.
+        .onChange(of: isPaused) { _, paused in
+            if paused { subtitleTiming.playbackPaused(atMs: subtitleTimingPositionMs, byTool: false) }
+            else { subtitleTiming.playbackResumed() }
+        }
+        .onChange(of: showOptions && panelKind == .subtitleSettings) { _, onTimingPage in
+            if !onTimingPage { subtitleTiming.closeTool(.line) }
         }
         // A verdict or a step lands while the Timing page is open: its status and rows follow the machine.
         .onChange(of: subtitleTiming.state) {
@@ -3099,7 +3117,15 @@ struct TVPlayerView: View {
             }
             return
         }
+        if subtitleTiming.earTool != nil {
+            handleEarBarPress(type)
+            return
+        }
         if showOptions {
+            if timingLinePicker != nil {
+                handleLinePickerPress(type)
+                return
+            }
             switch type {
             case .menu:
                 switch panelKind {                       // Back from a settings sub-panel returns to its list
@@ -5394,57 +5420,66 @@ struct TVPlayerView: View {
         return HStack(spacing: 0) {
             Spacer()
             VStack(alignment: .leading, spacing: 0) {
-                Text(panelTitle)
-                    .font(Theme.Typography.sectionTitle).foregroundStyle(Theme.Palette.textPrimary)
-                    .padding(.horizontal, Theme.Space.xl).padding(.top, Theme.Space.xl).padding(.bottom, Theme.Space.sm)
-                ScrollViewReader { proxy in
-                    ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
-                            if row.isStatus {
-                                Text(row.label)
-                                    .font(Theme.Typography.body)
-                                    .foregroundStyle(Theme.Palette.textSecondary)
-                                    .lineLimit(2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.xs)
-                                    .id(i)
-                            } else if row.isHeader {
-                                Text(row.label.uppercased())
-                                    .font(Theme.Typography.eyebrow).tracking(1)
-                                    .foregroundStyle(Theme.Palette.textTertiary)
-                                    .padding(.horizontal, Theme.Space.lg).padding(.top, Theme.Space.md).padding(.bottom, 2)
-                                    .id(i)
-                            } else {
-                                HStack {
-                                    Text(row.label).lineLimit(1)
-                                        .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.textPrimary)
-                                    Spacer()
-                                    if row.isSelected {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.accent)
-                                    } else if !row.detail.isEmpty {
-                                        Text(row.detail)
-                                            .foregroundStyle(i == optionRow ? Theme.Palette.canvas.opacity(0.85) : Theme.Palette.textSecondary)
+                if let picker = timingLinePicker {
+                    // "Match a line I heard" in place of the Timing page's rows (design S3).
+                    let pause: @MainActor () -> Void = { toggleForLineTool() }
+                    let pick: @MainActor (Int) -> Void = { pickTimingLine($0) }
+                    let reveal: @MainActor (Bool) -> Void = { subtitleTiming.revealLines(earlier: $0) }
+                    SubtitleLinePickerView(picker: picker, onPause: pause, onPick: pick, onReveal: reveal)
+                        .padding(.horizontal, Theme.Space.xl).padding(.vertical, Theme.Space.xl)
+                } else {
+                    Text(panelTitle)
+                        .font(Theme.Typography.sectionTitle).foregroundStyle(Theme.Palette.textPrimary)
+                        .padding(.horizontal, Theme.Space.xl).padding(.top, Theme.Space.xl).padding(.bottom, Theme.Space.sm)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
+                                if row.isStatus {
+                                    Text(row.label)
+                                        .font(Theme.Typography.body)
+                                        .foregroundStyle(Theme.Palette.textSecondary)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.xs)
+                                        .id(i)
+                                } else if row.isHeader {
+                                    Text(row.label.uppercased())
+                                        .font(Theme.Typography.eyebrow).tracking(1)
+                                        .foregroundStyle(Theme.Palette.textTertiary)
+                                        .padding(.horizontal, Theme.Space.lg).padding(.top, Theme.Space.md).padding(.bottom, 2)
+                                        .id(i)
+                                } else {
+                                    HStack {
+                                        Text(row.label).lineLimit(1)
+                                            .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+                                        Spacer()
+                                        if row.isSelected {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.accent)
+                                        } else if !row.detail.isEmpty {
+                                            Text(row.detail)
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas.opacity(0.85) : Theme.Palette.textSecondary)
+                                        }
                                     }
+                                    .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
+                                    .background(i == optionRow ? Theme.Palette.accent : Color.clear)
+                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                                    .opacity(row.isEnabled ? 1 : 0.55)
+                                    .id(i)
                                 }
-                                .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
-                                .background(i == optionRow ? Theme.Palette.accent : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-                                .opacity(row.isEnabled ? 1 : 0.55)
-                                .id(i)
                             }
                         }
+                        .padding(Theme.Space.lg)
                     }
-                    .padding(Theme.Space.lg)
-                }
-                .onChange(of: optionRow) {
-                    if accessibilityReduceMotion {
-                        proxy.scrollTo(optionRow, anchor: .center)
-                    } else {
-                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(optionRow, anchor: .center) }
+                    .onChange(of: optionRow) {
+                        if accessibilityReduceMotion {
+                            proxy.scrollTo(optionRow, anchor: .center)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(optionRow, anchor: .center) }
+                        }
                     }
-                }
+                    }
                 }
             }
             .frame(width: 760)
@@ -9180,7 +9215,15 @@ struct TVPlayerView: View {
         for row in page.rows {
             rows.append(OptionRow(accessibilityID: "timing.\(row.rawValue)", label: row.copy.text,
                                   detail: subtitleTiming.detail(for: row)) {
-                if let step = row.stepSeconds { adjustSubDelay(step) } else { subtitleTiming.perform(row) }
+                switch row {
+                case .line:
+                    subtitleTiming.openLineTool(paused: isPaused, positionMs: subtitleTimingPositionMs)
+                case .tap:
+                    closePanel()   // the ear bar sits over the picture, never inside the panel (design S3)
+                    subtitleTiming.openEarTool(form: .remote)
+                default:
+                    if let step = row.stepSeconds { adjustSubDelay(step) } else { subtitleTiming.perform(row) }
+                }
             })
             // The frame rate list opens under its row: Off, then the six ratios (design 5.10, R_RATIO).
             guard row == .ratio else { continue }
@@ -9196,6 +9239,60 @@ struct TVPlayerView: View {
     /// text, never capitalised, up to two lines.
     private func timingStatusRow(_ line: SubtitleTimingLine) -> OptionRow {
         OptionRow(accessibilityID: "timing.status.\(line.id)", label: line.text, isHeader: true, isStatus: true)
+    }
+
+    /// The line picker, shown in place of the Timing page's rows while it is open (design S3).
+    private var timingLinePicker: SubtitleLinePicker? {
+        panelKind == .subtitleSettings ? subtitleTiming.linePicker : nil
+    }
+
+    /// The live position for the hand tools: the engine's own, else the last reported time.
+    private var subtitleTimingPositionMs: Int64 {
+        let live = coordinator.player?.playbackPositionSeconds ?? 0
+        return SubtitleTimingCoordinator.positionMs(seconds: live > 0 ? live : currentTime)
+    }
+
+    /// The line picker's Pause control, also on the remote's play and pause key. A pause made here is the
+    /// tool's own, so a pick after it resumes playback; it never pauses by itself.
+    private func toggleForLineTool() {
+        if !playbackDeadlineClock.isPaused {
+            subtitleTiming.playbackPaused(atMs: subtitleTimingPositionMs, byTool: true)
+        }
+        viewerToggle()
+    }
+
+    private func pickTimingLine(_ index: Int) {
+        if subtitleTiming.pickLine(index) { viewerToggle() }
+    }
+
+    /// Up and Down move through the lines, Select picks the one in focus (or pauses while the picker waits for
+    /// a pause), Back returns to the Timing page with no change.
+    private func handleLinePickerPress(_ type: UIPress.PressType) {
+        guard let picker = timingLinePicker else { return }
+        switch type {
+        case .menu: subtitleTiming.closeTool(.line)
+        case .upArrow: subtitleTiming.moveLineFocus(-1)
+        case .downArrow: subtitleTiming.moveLineFocus(1)
+        case .playPause: toggleForLineTool()
+        case .select:
+            if picker.waitsForPause { toggleForLineTool() } else if let focus = picker.focus { pickTimingLine(focus) }
+        default: break
+        }
+    }
+
+    /// One control: Select marks, twice, then answers "Which came first?" with Left and Right choosing. Back
+    /// closes the bar with no change; play and pause still work and cancel a mark waiting for its pair.
+    private func handleEarBarPress(_ type: UIPress.PressType) {
+        guard let ear = subtitleTiming.earTool else { return }
+        switch type {
+        case .menu: subtitleTiming.closeTool(.ear)
+        case .playPause: viewerToggle()
+        case .leftArrow: subtitleTiming.moveEarAnswer(-1)
+        case .rightArrow: subtitleTiming.moveEarAnswer(1)
+        case .select:
+            if ear.awaitsAnswer { subtitleTiming.earAnswer(ear.focusedAnswer) } else { subtitleTiming.earPress(.mark) }
+        default: break
+        }
     }
 
     /// Clear only the request whose presentation UUID still owns the shared loading row.
@@ -12541,6 +12638,7 @@ struct TVPlayerView: View {
         // Retire any countdown accumulated against the old playhead before issuing a user or automatic seek;
         // cancellation/completion memory remains keyed to this media identity in the policy state.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+        subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let sharesUserSeek = ["restart", "scrub", "skip", "chapter", "system-seek"].contains(reason)
         if handleDeferredResumeUserSeek(.absolute(target)) {
             if sharesUserSeek { shareWatchPartyControl("seek", at: target) }
@@ -12558,6 +12656,7 @@ struct TVPlayerView: View {
 
     private func seek(_ delta: Double) {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+        subtitleTiming.playbackSeeked()
         let partyTarget = currentTime.isFinite && delta.isFinite ? max(0, currentTime + delta) : Double.nan
         if handleDeferredResumeUserSeek(.relative(delta)) {
             shareWatchPartyControl("seek", at: partyTarget)

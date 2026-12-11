@@ -1,11 +1,14 @@
-"""Subtitle timing twins (design section 7, task A5): the two Apple player surfaces wire the timing coordinator
-the same way. Source checks only; no compiler, simulator or network.
+"""Subtitle timing twins (design section 7, tasks A5 and A7): the two Apple player surfaces wire the timing
+coordinator the same way. Source checks only; no compiler, simulator or network.
 
 - The same coordinator calls appear in PlayerScreen.swift and TVPlayerView.swift.
 - Neither surface assigns a subtitle delay of its own or calls setSubDelay outside the coordinator's effect
   handler (`subtitleTimingPort`), and the community seed flag is gone.
 - Neither contains the removed "Auto-align" rows.
 - Both renderers draw status rows as status rows: not capitalised, up to two lines, never focusable.
+- Both host the two hand tools (design S3): the line picker inside the Timing page of the options panel or
+  sheet, as a lazy list; the ear bar over the picture, outside every panel and sheet, with no dimming layer,
+  and on Apple TV as one control the remote's press handler drives (nothing in it takes focus).
 """
 from pathlib import Path
 import re
@@ -15,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 IOS = ROOT / "app/Sources/PlayerScreen.swift"
 TV = ROOT / "app/SourcesTV/TVPlayerView.swift"
 COORDINATOR = ROOT / "app/SourcesShared/SubtitleTimingCoordinator.swift"
+VIEWS = ROOT / "app/SourcesShared/SubtitleTimingViews.swift"
 
 # Calls every surface must make: binding the player, the load boundary, every mount, the player's events, the
 # community seed, the steps, the end of a subtitle, the Timing page and its rows, and the teardown flush.
@@ -23,6 +27,15 @@ REQUIRED_CALLS = {
     "perform", "flush",
 }
 HANDLER = "private func subtitleTimingPort("
+# The remote moves the line picker's focus; touch and pointer pick a line directly.
+TV_REMOTE_ONLY = {"moveLineFocus"}
+LINE_PICKER = "struct SubtitleLinePickerView: View {"
+EAR_BAR = "struct SubtitleEarTimingBar: View {"
+TV_PANEL = "private var optionsPanel: some View {"
+IOS_SHEET = "private func selectionSheet(_ p: Panel) -> some View {"
+TV_BODY = "    var body: some View {\n        playerSceneWithSessionObservers"
+IOS_BODY = "    var body: some View {\n        playerSceneWithWatchPartyOwnership"
+DIMMING = ["Color.black", ".black.opacity", "scrim", "ignoresSafeArea", "maxHeight: .infinity", "dimm"]
 
 
 def read(path):
@@ -81,7 +94,8 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         ios, tv = coordinator_calls(self.ios), coordinator_calls(self.tv)
         self.assertTrue(REQUIRED_CALLS <= ios, f"PlayerScreen.swift lacks {sorted(REQUIRED_CALLS - ios)}")
         self.assertTrue(REQUIRED_CALLS <= tv, f"TVPlayerView.swift lacks {sorted(REQUIRED_CALLS - tv)}")
-        self.assertEqual(ios, tv, "the two surfaces call the coordinator differently")
+        self.assertEqual(ios, tv - TV_REMOTE_ONLY, "the two surfaces call the coordinator differently")
+        self.assertTrue(TV_REMOTE_ONLY <= tv, f"TVPlayerView.swift lacks {sorted(TV_REMOTE_ONLY - tv)}")
         for text in (self.ios, self.tv):
             self.assertTrue_in("@StateObject private var subtitleTiming = SubtitleTimingCoordinator(", text)
 
@@ -152,6 +166,61 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
             pooled = declaration(text, "    private func selectPooledSubtitle(")
             self.assertTrue_in("selectAutomaticPooledSubtitle(", pooled, name)
             self.assertFalse_in("addExternalSubtitle(", pooled, f"{name}: a manual community pick skips correction")
+
+
+    def test_both_surfaces_host_both_hand_tools(self):
+        for name, text in (("PlayerScreen.swift", self.ios), ("TVPlayerView.swift", self.tv)):
+            self.assertEqual(text.count("SubtitleLinePickerView("), 1, f"{name}: hosts the line picker once")
+            self.assertEqual(text.count("SubtitleEarTimingBar("), 1, f"{name}: hosts the ear bar once")
+            for call in ["openLineTool(", "openEarTool(", "pickLine(", "earPress(", "earAnswer(", "closeTool(",
+                         "playbackPaused(", "playbackResumed(", "playbackSeeked(", "revealLines("]:
+                self.assertTrue_in(f"subtitleTiming.{call}", text, f"{name}: {call}")
+        self.assertTrue_in("openEarTool(form: .remote)", self.tv, "Apple TV opens the remote form")
+        self.assertFalse_in("openEarTool(form: .touch)", self.tv)
+        self.assertTrue_in("openEarTool(form: .touch)", self.ios, "iPhone, iPad and Mac open the touch form")
+        self.assertFalse_in("openEarTool(form: .remote)", self.ios)
+
+    def test_the_line_picker_is_a_lazy_list_inside_the_timing_page(self):
+        views = read(VIEWS)
+        picker = declaration(views, LINE_PICKER)
+        lazy = picker.find("LazyVStack(")
+        self.assertGreaterEqual(lazy, 0, "the line list is lazy")
+        self.assertGreater(picker.find("ForEach(picker.shown", lazy), lazy, "the lines are built inside the lazy stack")
+        self.assertFalse_in("ForEach(list.cues", picker, "never every line at once")
+        self.assertTrue_in("SubtitleLinePickerView(", declaration(self.tv, TV_PANEL), "TV: inside the options panel")
+        self.assertTrue_in("SubtitleLinePickerView(", declaration(self.ios, IOS_SHEET), "iOS: inside the sheet")
+
+    def test_the_ear_bar_is_over_the_picture_outside_every_panel(self):
+        for name, text, panel, body in (("PlayerScreen.swift", self.ios, IOS_SHEET, IOS_BODY),
+                                        ("TVPlayerView.swift", self.tv, TV_PANEL, TV_BODY)):
+            self.assertFalse_in("SubtitleEarTimingBar(", declaration(text, panel), f"{name}: the bar is in a panel")
+            host = declaration(text, body)
+            bar = host.find("SubtitleEarTimingBar(")
+            self.assertGreaterEqual(bar, 0, f"{name}: the bar is an overlay of the player body")
+            overlay = host.rfind(".overlay(alignment: .top)", 0, bar)
+            self.assertGreaterEqual(overlay, 0, f"{name}: the bar is aligned to the top of the picture")
+            for layer in DIMMING:
+                self.assertFalse_in(layer, host[overlay:bar + 400], f"{name}: the bar's host dims the picture")
+
+    def test_the_ear_bar_has_no_dimming_layer(self):
+        bar = declaration(read(VIEWS), EAR_BAR)
+        for layer in DIMMING:
+            self.assertFalse_in(layer, bar, f"the ear bar declares {layer}")
+
+    def test_on_apple_tv_the_ear_bar_is_one_control_and_takes_no_focus(self):
+        bar = declaration(read(VIEWS), EAR_BAR)
+        start = bar.find("#if os(tvOS)")
+        end = bar.find("#else", start)
+        self.assertGreaterEqual(start, 0, "the bar has an Apple TV form")
+        self.assertGreater(end, start)
+        tv = bar[start:end]
+        self.assertEqual(tv.count("T_EAR_MARK"), 1, "one Mark control on Apple TV")
+        for focusable in ["Button(", ".focusable(", ".focused(", "FocusState"]:
+            self.assertFalse_in(focusable, tv, f"Apple TV bar uses {focusable}")
+        self.assertFalse_in("T_EAR_HEAR", tv, "no touch buttons on Apple TV")
+        handler = declaration(self.tv, "private func handlePress(_ type: UIPress.PressType) {")
+        self.assertTrue_in("subtitleTiming.earTool", handler, "the remote's presses reach the ear bar")
+        self.assertTrue_in("subtitleTiming.linePicker", self.tv)
 
 
 if __name__ == "__main__":
