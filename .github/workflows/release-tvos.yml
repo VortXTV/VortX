@@ -138,7 +138,7 @@ jobs:
           set -euo pipefail
           node "$RUNNER_TEMP/publication-055.mjs" publish "$RUNNER_TEMP/publication-plan.json" e0ca40062d06f3b49cc2b7153fa944157249cd6fc3c6febf01958495b7201dc2 "$RUNNER_TEMP/publication-result.json"
       - name: Retain the public-only publication receipt
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-055-publication-receipt
           path: ${{ runner.temp }}/publication-result.json
@@ -913,7 +913,7 @@ jobs:
       # artifacts, and never expand the immutable app/feed/release asset lists.
       - name: Retain account backup ABI evidence
         if: ${{ always() && steps.account_backup_abi.outcome != 'skipped' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-account-backup-abi-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/account-backup-abi-evidence/*.json
@@ -1711,7 +1711,7 @@ jobs:
           (github.ref == 'refs/tags/v0.5.6-beta.12-candidate.3' ||
            github.ref == 'refs/tags/v0.5.6-beta.13-candidate.1' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' ||
            github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7')
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-Apple-Aether-release-evidence
           path: ${{ env.AETHER_RELEASE_EVIDENCE }}/aether-*.json
@@ -1776,7 +1776,7 @@ jobs:
       - name: Upload the immutable app handoff
         id: apps_handoff
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-tvOS-ci
           path: |
@@ -1795,7 +1795,7 @@ jobs:
       - name: Upload the immutable feed handoff
         id: feed_handoff
         if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-release-feed
           path: feed-artifact
@@ -2771,13 +2771,13 @@ jobs:
           persist-credentials: false
       - name: Set up JDK 21 for read-only Android package verification
         if: github.event.release.tag_name != 'v0.5.6-beta.11'
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
       - name: Set up Android package inspection tools
         if: github.event.release.tag_name != 'v0.5.6-beta.11'
-        uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699 # v4.0.1
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: "platform-tools platforms;android-36 build-tools;36.0.0"
       - name: Verify original CI handoffs and all public beta bytes without feed writes

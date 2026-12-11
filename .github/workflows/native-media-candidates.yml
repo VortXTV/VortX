@@ -68,7 +68,7 @@ jobs:
           bash scripts/native-media-hosted/build.sh apple 2>&1 | tee _build/native-media/apple/build.log
       - name: Retain candidate and evidence even after failure
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: native-media-apple-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -103,7 +103,7 @@ jobs:
           ref: fcf6745703dc1265bca88f12fee8fc355ddf251e
           path: _native-publisher
           persist-credentials: false
-      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: '21'
@@ -135,7 +135,7 @@ jobs:
           bash scripts/native-media-hosted/build.sh android 2>&1 | tee _build/native-media/android/build.log
       - name: Retain candidate and evidence even after failure
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: native-media-android-${{ github.run_id }}-${{ github.run_attempt }}
           path: _build/native-media/android/*

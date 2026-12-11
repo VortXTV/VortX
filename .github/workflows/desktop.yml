@@ -54,7 +54,7 @@ jobs:
             libssl-dev \
             pkg-config
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # Exact Node 22 LTS patch for the Tauri CLI (Node 20 is EOL since April 2026).
           node-version: "22.23.3"
@@ -71,7 +71,7 @@ jobs:
       # run, fork PRs included, can restore caches saved under its base branch and the default branch
       # by the key printed in the public log, so a save from main or beta would expose the engine
       # source to them. This workflow runs on branches, so it restores but does not save.
-      - uses: swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "desktop/src-tauri -> target"
           save-if: ${{ startsWith(github.ref, 'refs/tags/') }}
@@ -280,7 +280,7 @@ jobs:
           ENGINE_REPO_TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}
 
       - name: Upload desktop bundles
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-desktop-${{ matrix.os }}
           path: |

@@ -248,7 +248,8 @@ targets:
         buildPhase: resources
       # License texts for AetherEngine and its FFmpeg (AetherLib*), LibDovi, SMBClient and Anime4K, which ship inside
       # this app. Their licenses require distributing these texts with the binaries; folder reference so
-      # they land under `licenses/aether-engine/` in the bundle.
+      # they land under `licenses/aether-engine/` in the bundle. The Google Cast SDK and GTMSessionFetcher
+      # notes (this app only) land under `licenses/google-cast/`.
       - path: Resources/licenses
         type: folder
         buildPhase: resources
