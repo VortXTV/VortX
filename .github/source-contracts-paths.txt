@@ -14,6 +14,7 @@ android/native-sync-hosted.init.gradle
 app/**
 app/project.yml
 docs/design/glass-tokens.json
+engine-bundle/about.toml
 scripts/aether-dovi-provider.py
 scripts/build-aether-dovi-tv-simulator.sh
 scripts/build-ffi-xcframework.sh
@@ -23,6 +24,7 @@ scripts/check-addon-first-open-recovery.cjs
 scripts/embed-aether-frameworks.sh
 scripts/fixtures/android-native-selection.gradle
 scripts/fixtures/usenet-release-outcomes-v1.json
+scripts/generate-engine-notices.py
 scripts/generate-native-apple-project.rb
 scripts/install-pinned-ripgrep.sh
 scripts/native-apple-swift6-policy.rb
@@ -127,6 +129,7 @@ scripts/tests/subtitle-timing-parity.test.mjs
 scripts/tests/test_aether_dovi_provider.py
 scripts/tests/test_android_release_version.py
 scripts/tests/test_embed_aether_permissions.py
+scripts/tests/test_generate_engine_notices.py
 scripts/tests/test_native_apple_package.py
 scripts/tests/test_native_builder_startup.py
 scripts/tests/test_player_controls_auto_hide_delay.py

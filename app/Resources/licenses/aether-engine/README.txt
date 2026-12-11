@@ -15,5 +15,6 @@ LibDovi 2.1.0, MIT: LibDovi-LICENSE.txt. https://github.com/superuser404notfound
 SMBClient 0.3.1 (Kishikawa Katsumi), MIT: SMBClient-LICENSE.txt. https://github.com/kishikawakatsumi/SMBClient
 
 The AetherLib* libraries are separate dynamic frameworks inside the app (Frameworks/AetherLib*.framework),
-so they can be replaced with modified builds. VortX itself is GPL-3.0; its full source is at
-https://github.com/VortXTV/VortX.
+so they can be replaced with modified builds. The VortX application code is under the license in its
+LICENSE file, and that source is at https://github.com/VortXTV/VortX. The VortX engine inside the app
+is proprietary and is not part of that source.

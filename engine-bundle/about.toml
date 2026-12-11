@@ -1,0 +1,35 @@
+# cargo-about configuration for the VortX engine third-party notices.
+#
+# `cargo about generate --format json` runs with this file once per engine dependency graph, and
+# scripts/generate-engine-notices.py turns that JSON into ENGINE-THIRD-PARTY-NOTICES.txt.
+#
+# accepted: every license the engine's third-party crates name, measured from the pinned engine
+# lockfile, without any GPL family id. Order is preference: for a crate under "A OR B",
+# cargo-about picks the accepted license listed first. A crate that only a GPL, LGPL or AGPL
+# license could satisfy fails the run, and the generator refuses any expression that names one.
+#
+# private: skips the engine's own crates, which are all publish = false. The generator never
+# lists one either. Build and dev dependencies do not ship in any engine binary.
+#
+# Keep every setting a top-level key and add no table header: the engine-bundle workflow appends a
+# `targets = [...]` line per graph, and that line must stay a top-level key.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "0BSD",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }

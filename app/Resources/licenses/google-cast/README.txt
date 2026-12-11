@@ -12,5 +12,6 @@ GTMSessionFetcher 3.x (Google), Apache-2.0: Apache-2.0.txt.
   Source: https://github.com/google/gtm-session-fetcher
 
 The Apple TV and Mac apps do not include the Cast SDK or GTMSessionFetcher; this folder is bundled
-with every app because the license folder is shared. VortX itself is GPL-3.0; its full source is at
-https://github.com/VortXTV/VortX.
+with every app because the license folder is shared. The VortX application code is under the license
+in its LICENSE file, and that source is at https://github.com/VortXTV/VortX. The VortX engine inside
+the app is proprietary and is not part of that source.

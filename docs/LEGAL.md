@@ -23,7 +23,7 @@ Add-ons and sources are created and operated by third parties, entirely outside 
 
 ## The built-in streaming server
 
-VortX on Apple TV, iPhone, iPad, Mac and Android includes the VortX streaming server, which is part of the VortX engine, so that torrent and proxy playback work out of the box. VortX Lite on Apple TV does not include it, and the web app cannot run one.
+VortX on Apple TV, iPhone, iPad, Mac and Android includes the VortX streaming server, which is part of the VortX engine, so that torrent and proxy playback work out of the box. VortX Lite on Apple TV does not include it, and the web app cannot run one. The engine, its streaming server included, is proprietary and is built with third-party Rust crates that keep their own licenses; [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) says where their notices are.
 
 Earlier releases bundled Stremio's streaming server file (`server.js`) unmodified. Current releases do not include it.
 
