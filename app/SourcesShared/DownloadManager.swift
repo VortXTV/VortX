@@ -1564,13 +1564,19 @@ final class DownloadManager: NSObject, ObservableObject {
     /// unlocked again. Each still-`.paused` record goes back through `resume()` (which continues from stashed
     /// resume data if the OS provided any, else restarts from the source) and its holding message is cleared.
     /// A record the user cancelled or that changed state is skipped. No-op when nothing is parked (the common
-    /// case), so an ordinary unlock / foreground pays nothing.
+    /// case), so an ordinary unlock / foreground pays nothing. A transfer the owner of the device may not run
+    /// (its account is away, or no boundary named the owner yet) keeps its message and waits for a later retry,
+    /// so its account still gets the retry once it owns the device again.
     private func retryDownloadsAwaitingUnlock() {
         guard isProtectedDataAvailable, !awaitingUnlockRetry.isEmpty else { return }
         let ids = awaitingUnlockRetry
         awaitingUnlockRetry.removeAll()
         for id in ids {
             guard let record = store.record(id: id), record.state == .paused else { continue }
+            guard mayTransfer(record) else {
+                awaitingUnlockRetry.insert(id)
+                continue
+            }
             store.update(id: id) { $0.errorText = nil }
             resume(id: id)
         }

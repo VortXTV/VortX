@@ -198,6 +198,14 @@ check(ordered(start, ['guard record.state == .queued else { return .deferred }',
 const resume = slice(manager, '    func resume(id: UUID) {', '\n    }\n');
 check(ordered(resume, ['settleLaunchBoundary()', 'guard let record = store.record(id: id), mayTransfer(record) else { return }', '$0.state = .queued']),
   'resuming applies the launch owner, then changes nothing for a transfer the owner of the device may not run');
+const unlockRetry = slice(manager, '    private func retryDownloadsAwaitingUnlock() {', '\n    }\n');
+check(ordered(unlockRetry, [
+  'guard let record = store.record(id: id), record.state == .paused else { continue }',
+  'guard mayTransfer(record) else {',
+  'awaitingUnlockRetry.insert(id)',
+  '$0.errorText = nil',
+  'resume(id: id)',
+]), 'a retry after an unlock keeps waiting, line included, for a transfer the owner of the device may not run');
 check(manager.includes('    private func fillAvailableSlots() {\n        settleLaunchBoundary()\n'),
   'the one task starter applies the launch boundary before it starts anything');
 const reconnectPass = slice(manager, '        barrier: HLSBackgroundEventBarrier? = nil\n    ) {\n', '\n    }\n');

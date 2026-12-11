@@ -108,7 +108,8 @@ enum AppleNativeDownloadLeaseTests {
                            "private func parkMacDownload(", "private func finishMacExternalTask(",
                            "func settleLaunchBoundary(", "func applyAccountBoundary(", "private func forgetAddress(",
                            "private func boundaryItem(", "private func mayTransfer(", "private func awaitsReconnection(", "private func admitAfterBoundary(",
-                           "private func queuedByAnotherAccount(", "private func discardUnrecordedFile("] {
+                           "private func queuedByAnotherAccount(", "private func discardUnrecordedFile(",
+                           "private func retryDownloadsAwaitingUnlock("] {
                 source += try function(manager, marker) + "\n"
             }
         }
@@ -1025,6 +1026,53 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         unreadOnly.applyAccountBoundary(.account(accountID(accountA)))
         check("the account signing in starts it, though the boundary had nothing else to change",
               unreadOnly.taskForRecord[waitingOnly.id]?.started == true && requested(unreadOnly) == ["unread-waiting-only.mp4"])
+        // On that launch the reconnection pass can still adopt a transfer the system kept running for the account.
+        // When the system cannot save its file, neither the restart nor the retry after an unlock requests the
+        // account's address before a boundary names the owner, and the retry waits for that instead of being lost.
+        VortXSyncManager.shared.sign(in: accountA)
+        let savingSource = reset(); savingSource.maxConcurrentDownloads = 0; savingSource.applyAccountBoundary(.account(accountID(accountA)))
+        let healing = await queue(savingSource, "unread-self-heal"), parked = await queue(savingSource, "unread-parked")
+        let systemTasks = [(healing, 81), (parked, 82)]
+        for (record, taskID) in systemTasks {
+            savingSource.store.update(id: record.id) { $0.state = .downloading; $0.taskIdentifier = taskID }
+        }
+        let savingIndex = savingSource.store.records
+        VortXSyncManager.shared.launchDownloadOwner = nil
+        let saving = reset(); saving.maxConcurrentDownloads = 6; saving.store.records = savingIndex
+        saving.settleLaunchBoundary()
+        var adoptedTasks: [UUID: URLSessionDownloadTask] = [:]
+        for (record, taskID) in systemTasks {
+            let task = URLSessionDownloadTask(id: taskID); task.taskDescription = record.localFilename
+            saving.taskForRecord[record.id] = task
+            saving.recordForTask[DownloadManager.taskKey(saving.backgroundSession, taskID)] = record.id
+            adoptedTasks[record.id] = task
+        }
+        let cannotSave = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotCreateFile)
+        if let task = adoptedTasks[healing.id] { saving.urlSession(saving.backgroundSession, task: task, didCompleteWithError: cannotSave) }
+        await flush()
+        check("on that launch, the account's transfer the system could not save waits in the queue and is not restarted",
+              saving.store.record(id: healing.id)?.state == .queued && saving.taskForRecord[healing.id] == nil && asked(saving) == 0)
+        saving.isProtectedDataAvailable = false
+        if let task = adoptedTasks[parked.id] { saving.urlSession(saving.backgroundSession, task: task, didCompleteWithError: cannotSave) }
+        await flush()
+        let parkedLine = saving.store.record(id: parked.id)?.errorText
+        check("a save that failed while locked parks the account's transfer for the retry after an unlock",
+              saving.store.record(id: parked.id)?.state == .paused && saving.awaitingUnlockRetry.contains(parked.id) && parkedLine != nil)
+        saving.isProtectedDataAvailable = true
+        saving.retryDownloadsAwaitingUnlock()
+        check("the retry after an unlock on that launch requests nothing for the account",
+              saving.store.record(id: parked.id)?.state == .paused && saving.taskForRecord[parked.id] == nil && asked(saving) == 0)
+        check("and keeps that retry, with its line, for when the account owns the device again",
+              saving.awaitingUnlockRetry.contains(parked.id) && saving.store.record(id: parked.id)?.errorText == parkedLine)
+        // The account signing in names the owner: the queued restart starts, and the next retry resumes the parked one.
+        VortXSyncManager.shared.sign(in: accountA)
+        saving.applyAccountBoundary(.account(accountID(accountA)))
+        check("the account signing in restarts the transfer that waited",
+              saving.taskForRecord[healing.id]?.started == true && requested(saving) == ["unread-self-heal.mp4"])
+        saving.retryDownloadsAwaitingUnlock()
+        check("and the next retry after an unlock resumes the parked one",
+              saving.taskForRecord[parked.id]?.started == true && saving.store.record(id: parked.id)?.state == .downloading
+                && !saving.awaitingUnlockRetry.contains(parked.id) && requested(saving) == ["unread-self-heal.mp4", "unread-parked.mp4"])
         print("Native download fixture: \(failures) failures")
         exit(failures == 0 ? 0 : 1)
         #endif
