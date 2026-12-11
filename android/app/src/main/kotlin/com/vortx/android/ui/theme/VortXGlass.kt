@@ -72,16 +72,22 @@ object VortXGlass {
     /// white top-down gradient that fades out by the vertical midpoint, giving the surface a lit, liquid
     /// quality without any blur. Skipped on the opaque fallback (the solid surface needs no sheen).
     val sheen: Brush = Brush.verticalGradient(
-        0f to Color.White.copy(alpha = 0.06f),
+        0f to Color.White.copy(alpha = sheenTopAlpha),
         0.5f to Color.Transparent,
     )
+
+    /// Named rim and sheen values shared with docs/design/glass-tokens.json (the parity test reads both).
+    const val sheenTopAlpha = 0.06f
+    const val rimTopAlpha = 0.14f
+    const val rimBottomFactor = 0.42f
+    val rimBottom = Color(0.949f, 0.925f, 0.886f)
 
     /// The 1px edge treatment: a bright top highlight fading into a faint warm hairline toward the bottom
     /// (Apple: `inset 0 1px 0 rgba(255,255,255,~.12)` over a `1px solid rgba(242,236,226,~.14)` border).
     /// One gradient stroke reads as both, so a single bordered brush gives the lit top edge.
-    fun highlightBrush(top: Float = 0.14f): Brush = Brush.verticalGradient(
+    fun highlightBrush(top: Float = rimTopAlpha): Brush = Brush.verticalGradient(
         0f to Color.White.copy(alpha = top),
-        1f to Color(0.949f, 0.925f, 0.886f, top * 0.42f),
+        1f to rimBottom.copy(alpha = top * rimBottomFactor),
     )
 
     /// Soft drop-shadow presets under a raised element, expressed as [VortXElevationSpec] so they ride the

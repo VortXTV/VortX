@@ -241,6 +241,7 @@ private struct PrimaryActionContent: View {
     @Environment(\.isFocused) private var focused
     @ReducedMotion private var reduceMotion
     @EnvironmentObject private var theme: ThemeManager   // observe so a theme change repaints this style
+    @GlassDeviceTier private var deviceTier
     #if os(macOS)
     @State private var isHovered = false   // Mac drives the same brighten/scale/glow from pointer hover
     #endif
@@ -251,6 +252,10 @@ private struct PrimaryActionContent: View {
         #else
         let active = focused
         #endif
+        // The prominent preset's tier. The focus glow is ours only on Frost and Tint; on Solid and Liquid the
+        // focus shows as the outline (docs/DESIGN-SYSTEM.md "States") with the brighten and scale.
+        let ownsShadow = VortXGlassGate.ownsShadow(
+            VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false))
         let label = configuration.label
             .font(Theme.Typography.label)
             .foregroundStyle(Theme.Palette.onAccent)
@@ -258,11 +263,18 @@ private struct PrimaryActionContent: View {
             .padding(.vertical, Theme.Space.md)
             // Prominent ember GLASS (was a solid accent fill): translucent + Liquid-Glass on OS 26, still
             // ember-forward, still AA-legible (onAccent on a near-opaque accent tint). The focus brighten
-            // flows through the tint (accentBright on focus); the scale + glow below are preserved.
+            // flows through the tint (accentBright on focus); the scale below is kept, and the glow only
+            // where VortX owns the shadow.
             .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous),
                                  tint: active ? Theme.Palette.accentBright : Theme.Palette.accent)
+            .overlay {
+                if !ownsShadow {
+                    GlassFocusOutline(cornerRadius: Theme.Radius.control, increaseContrast: _deviceTier.increaseContrast)
+                        .opacity(focused ? 1 : 0)
+                }
+            }
             .scaleEffect(active && !reduceMotion ? 1.06 : (configuration.isPressed ? 0.97 : 1))
-            .shadow(color: Theme.Palette.accent.opacity(active ? 0.55 : 0), radius: 26, y: 12)
+            .glassOwnedShadow(ownsShadow, color: Theme.Palette.accent.opacity(active ? 0.55 : 0), radius: 26, y: 12)
             .animation(reduceMotion ? nil : Theme.Motion.focus, value: active)
         #if os(macOS)
         return label.onHover { isHovered = $0 }
@@ -286,6 +298,7 @@ private struct RowFocusContent: View {
     @Environment(\.isFocused) private var focused
     @ReducedMotion private var reduceMotion
     @EnvironmentObject private var theme: ThemeManager   // observe so a theme change repaints this style
+    @GlassDeviceTier private var deviceTier
     #if os(macOS)
     @State private var isHovered = false   // Mac drives the same fill/ring/lift from pointer hover
     #endif
@@ -296,17 +309,22 @@ private struct RowFocusContent: View {
         #else
         let active = focused
         #endif
+        // The row preset is a content surface (at most Frost). Its focus glow is ours on Frost and Tint; on
+        // Solid the 3px ring alone carries focus.
+        let ownsShadow = VortXGlassGate.ownsShadow(
+            VortXGlassGate.effective(device: deviceTier, role: .content, hugsTightly: false))
         let label = configuration.label
-            // Glass row fill (renders BELOW the ember ring / scale / lift-shadow below, which are kept
-            // byte-identical). `focused` lifts the fill alpha for the same brighten the old surface1 ->
-            // surface2 step gave; the `flat` shadow inside means it never fights the lift shadow here.
+            // Glass row fill (renders BELOW the ember ring / scale / lift-shadow below; the lift shadow
+            // only where VortX owns the shadow). `focused` lifts the fill alpha for the same brighten the
+            // old surface1 -> surface2 step gave; the `flat` shadow inside means it never fights the lift
+            // shadow here.
             .vortxGlassRow(focused: active)
             .overlay(
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.accent, lineWidth: active ? 3 : 0)
             )
             .scaleEffect(active && !reduceMotion ? 1.015 : (configuration.isPressed ? 0.99 : 1))
-            .shadow(color: active ? Theme.Palette.accent.opacity(0.28) : .clear, radius: 22, y: 10)
+            .glassOwnedShadow(ownsShadow, color: active ? Theme.Palette.accent.opacity(0.28) : .clear, radius: 22, y: 10)
             .animation(reduceMotion ? nil : Theme.Motion.focus, value: active)
         #if os(macOS)
         return label.onHover { isHovered = $0 }
@@ -373,6 +391,7 @@ struct CircleIconButtonStyle: ButtonStyle {
     private struct Content: View {
         let configuration: ButtonStyleConfiguration
         @ReducedMotion private var reduceMotion
+        @GlassDeviceTier private var deviceTier
         #if os(macOS)
         @State private var isHovered = false
         #endif
@@ -385,9 +404,12 @@ struct CircleIconButtonStyle: ButtonStyle {
             let scale: CGFloat = configuration.isPressed ? 0.92 : 1
             let shadowOpacity = 0.0
             #endif
+            // The disc preset is an un-roled tight surface (at most Frost): no hover glow on Solid.
+            let ownsShadow = VortXGlassGate.ownsShadow(
+                VortXGlassGate.effective(device: deviceTier, role: nil, hugsTightly: true))
             let label = configuration.label
                 .scaleEffect(scale)
-                .shadow(color: Theme.Palette.accent.opacity(shadowOpacity), radius: 14, y: 0)
+                .glassOwnedShadow(ownsShadow, color: Theme.Palette.accent.opacity(shadowOpacity), radius: 14)
                 .animation(reduceMotion ? nil : Theme.Motion.state, value: configuration.isPressed)
             #if os(macOS)
             return label.onHover { isHovered = $0 }
@@ -406,6 +428,7 @@ struct HeroPlayButtonStyle: ButtonStyle {
         let configuration: ButtonStyleConfiguration
         @ReducedMotion private var reduceMotion
         @EnvironmentObject private var theme: ThemeManager
+        @GlassDeviceTier private var deviceTier
         #if os(macOS)
         @State private var isHovered = false
         #endif
@@ -418,6 +441,10 @@ struct HeroPlayButtonStyle: ButtonStyle {
             let glassTint = Theme.Palette.accent
             let shadowOpacity = 0.30
             #endif
+            // The prominent preset's tier. The resting and hover glow are ours only on Frost and Tint: Solid
+            // draws no shadow, and on Liquid the system glass draws the only one.
+            let ownsShadow = VortXGlassGate.ownsShadow(
+                VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false))
             let label = configuration.label
                 .font(Theme.Typography.cardTitle.weight(.bold))
                 .foregroundStyle(Theme.Palette.onAccent)
@@ -425,11 +452,11 @@ struct HeroPlayButtonStyle: ButtonStyle {
                 .padding(.vertical, Theme.Space.md)
                 // Prominent ember GLASS hero CTA (was a solid accent fill): translucent + Liquid-Glass on
                 // OS 26, still ember-forward and AA-legible; the focus brighten flows through the tint, and
-                // the press scale + resting / focus glow below are preserved.
+                // the press scale below is kept, and the resting / hover glow only where VortX owns the shadow.
                 .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.hero, style: .continuous),
                                      tint: glassTint)
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
-                .shadow(color: Theme.Palette.accent.opacity(shadowOpacity), radius: 22, y: 10)
+                .glassOwnedShadow(ownsShadow, color: Theme.Palette.accent.opacity(shadowOpacity), radius: 22, y: 10)
                 .animation(reduceMotion ? nil : Theme.Motion.state, value: configuration.isPressed)
             #if os(macOS)
             return label.onHover { isHovered = $0 }
@@ -459,12 +486,14 @@ struct MetaBadge: View {
 
 // MARK: - Liquid Glass (OS 26 floating-chrome material, gated with a fallback)
 
-/// Observed eligibility for the legacy glass chrome and native TV tab bar. Policy stays in
+/// Observed eligibility for the native bars (the TV tab bar, the iOS navigation bars). Policy stays in
 /// VisualEffects; these readers only make preference and accessibility changes invalidate consumers.
 /// No preference is written here, and non-TV Auto keeps VisualEffects' existing full-effects default.
+/// Increase Contrast makes the bars opaque, as it makes every glass tier Solid.
 @propertyWrapper
 struct GlassEligibility: DynamicProperty {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @AppStorage(VisualEffects.glassKey) private var glassChoice = VisualEffects.auto
     #if os(tvOS)
     @AppStorage(PerformanceMode.overrideKey) private var performanceChoice = "auto"
@@ -476,53 +505,86 @@ struct GlassEligibility: DynamicProperty {
         // PerformanceMode resolver, not a copied hardware/override policy, still decides Auto.
         _ = performanceChoice
         #endif
-        return !reduceTransparency
+        return !reduceTransparency && contrast != .increased
             && VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto)
     }
 }
 
+/// Observed inputs of the glass tier gate (`VortXGlassGate` in GlassStyle.swift): the Glass setting,
+/// Performance on Apple TV, Reduce Transparency and Increase Contrast. Reading `wrappedValue` (or
+/// `tier(reduceTransparency:)`) inside a body makes any of them re-render that surface. Writes nothing.
+@propertyWrapper
+struct GlassDeviceTier: DynamicProperty {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @AppStorage(VisualEffects.glassKey) private var glassChoice = VisualEffects.auto
+    #if os(tvOS)
+    @AppStorage(PerformanceMode.overrideKey) private var performanceChoice = "auto"
+    #endif
+
+    var wrappedValue: VortXGlassTier { tier(reduceTransparency: reduceTransparency) }
+
+    /// The device tier, with a caller's own opaque request folded into Reduce Transparency.
+    func tier(reduceTransparency: Bool) -> VortXGlassTier {
+        #if os(tvOS)
+        _ = performanceChoice
+        #endif
+        return VortXGlassGate.deviceTier(
+            glassChoice: glassChoice, reducedForAuto: VisualEffects.reducedForAuto,
+            reduceTransparency: reduceTransparency, increaseContrast: contrast == .increased,
+            hardware: VortXGlassGate.currentHardware, liquidOS: VortXGlassGate.liquidOS)
+    }
+
+    var increaseContrast: Bool { contrast == .increased }
+}
+
 /// Apple's Liquid Glass belongs on CHROME that floats OVER content: the player transport buttons, the hero
 /// back / overflow discs, floating pills and cards. It never goes on scrolling content, poster art, or an
-/// opaque background. Every use here is gated to OS 26 with the app's current material / fill as the older
-/// fallback. Reduce Transparency or ineligible app glass selects opaque surface1 on every OS, never a
-/// translucent caller fallback. Eligible glass keeps the existing player-button material idiom.
+/// opaque background. The tier gate decides: Liquid applies the system glass to the content; Frost keeps
+/// the caller's own material fallback (already shaped); Tint is the warm scrim without any blur; Solid
+/// (Effects Off, Reduce Transparency, Increase Contrast, reduced Auto) is an opaque surface1 with no
+/// glass created.
 struct GlassChromeModifier<GlassShape: Shape, Fallback: View>: ViewModifier {
     let shape: GlassShape
     let interactive: Bool
+    /// What the chrome carries, which sets its scrim floor on Liquid.
+    let ink: VortXGlass.Ink
     let fallback: Fallback
-    @GlassEligibility private var glassEnabled
+    @GlassDeviceTier private var deviceTier
 
     @ViewBuilder func body(content: Content) -> some View {
-        let useGlass = glassEnabled
-        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *), useGlass {
-            if interactive {
-                // Interactive glass reacts to touch / pointer. tvOS drives chrome from the remote, not a
-                // cursor, so it keeps the plain regular variant that the existing player buttons use. macOS
-                // keeps it too: pointer tracking ran a per-frame main-thread interaction update per control.
-                #if os(tvOS) || os(macOS)
-                content.glassEffect(.regular, in: shape)
-                #else
-                content.glassEffect(.regular.interactive(), in: shape)
-                #endif
-            } else {
-                content.glassEffect(.regular, in: shape)
-            }
-        } else if !useGlass {
-            // Match the shared blur gate: Off, reduced Auto and Reduce Transparency use an opaque
-            // surface instead of the caller's potentially translucent fallback material.
-            content.background { shape.fill(Theme.Palette.surface1) }
-        } else {
-            content.background { fallback }
+        switch min(deviceTier, VortXGlassGate.roleCap(.chrome)) {
+        case .liquid: liquidLayer(content)
+        case .frost: content.background { fallback }
+        case .tint: content.background { tintLayer }
+        case .solid: content.background { solidLayer }
         }
     }
+
+    /// The shared system glass, tinted with the scrim at the floor for the chrome's ink (r2 C10): an
+    /// untinted glass over a bright frame leaves a label at about 1.3:1. The helper keeps the plain variant
+    /// on tvOS (driven by the remote) and macOS (pointer tracking ran a per-frame main-thread update).
+    private func liquidLayer(_ content: Content) -> some View {
+        VortXGlass.liquidGlass(content, in: shape,
+                               glassTint: VortXGlass.fill(VortXGlass.liquidTintAlpha(0, ink: ink), tone: .scrim),
+                               interactive: interactive)
+    }
+
+    /// Constrained devices with Glass On: the chrome's scrim without a live blur, at no less than the T1
+    /// alpha for its ink.
+    private var tintLayer: some View {
+        shape.fill(VortXGlass.fill(max(VortXGlass.discFillAlpha, VortXGlass.tintAlphaFloor(ink)), tone: .scrim))
+    }
+
+    private var solidLayer: some View { shape.fill(Theme.Palette.surface1) }
 }
 
 /// Groups adjacent glass chrome so OS 26 blends the panes into one continuous glass surface instead of a
-/// run of isolated discs. Passthrough below OS 26 or whenever glass is ineligible.
+/// run of isolated discs. Only on the Liquid tier; a passthrough everywhere else.
 struct GlassChromeClusterModifier: ViewModifier {
-    @GlassEligibility private var glassEnabled
+    @GlassDeviceTier private var deviceTier
     @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *), glassEnabled {
+        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *), deviceTier == .liquid {
             GlassEffectContainer { content }
         } else {
             content
@@ -530,19 +592,49 @@ struct GlassChromeClusterModifier: ViewModifier {
     }
 }
 
+/// The focus outline a glass control shows on the tiers where it draws no focus glow (Solid and Liquid):
+/// 2px accentBright, 3pt outside the shape (docs/DESIGN-SYSTEM.md "States"), 3px under Increase Contrast
+/// (r2 7.2). It sits outside the shape, so it never doubles the glass rim.
+struct GlassFocusOutline: View {
+    let cornerRadius: CGFloat
+    let increaseContrast: Bool
+    private static let gap: CGFloat = 3
+
+    var body: some View {
+        let width: CGFloat = increaseContrast ? 3 : 2
+        let reach = Self.gap + width
+        RoundedRectangle(cornerRadius: cornerRadius + reach, style: .continuous)
+            .strokeBorder(Theme.Palette.accentBright, lineWidth: width)
+            .padding(-reach)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 extension View {
-    /// Swap a floating-chrome element's MATERIAL layer for Liquid Glass on OS 26, keeping `fallback`
-    /// (the element's current material / fill, already shaped) on older systems only while glass is
-    /// eligible. Otherwise use opaque surface1. `interactive` opts into the interactive glass variant.
+    /// A button style's own shadow or glow around a glass preset, created only when `drawn`. Pass
+    /// `VortXGlassGate.ownsShadow` of the preset's tier: on Solid and Liquid no shadow modifier exists at all.
+    @ViewBuilder func glassOwnedShadow(_ drawn: Bool, color: Color, radius: CGFloat, y: CGFloat = 0) -> some View {
+        if drawn {
+            shadow(color: color, radius: radius, y: y)
+        } else {
+            self
+        }
+    }
+
+    /// Swap a floating-chrome element's MATERIAL layer for Liquid Glass on the Liquid tier, keeping
+    /// `fallback` (the element's current material / fill, already shaped) on Frost. Tint is a warm scrim
+    /// without blur; Solid uses opaque surface1. `interactive` opts into the interactive glass variant.
     func glassChrome<GlassShape: Shape, Fallback: View>(
         in shape: GlassShape,
         interactive: Bool = false,
+        ink: VortXGlass.Ink = .primary,
         @ViewBuilder fallback: () -> Fallback
     ) -> some View {
-        modifier(GlassChromeModifier(shape: shape, interactive: interactive, fallback: fallback()))
+        modifier(GlassChromeModifier(shape: shape, interactive: interactive, ink: ink, fallback: fallback()))
     }
 
-    /// Wrap adjacent eligible glass panes on OS 26. No-op below OS 26 or when glass is ineligible.
+    /// Wrap adjacent glass panes on the Liquid tier. No-op on every other tier.
     func glassChromeCluster() -> some View {
         modifier(GlassChromeClusterModifier())
     }
