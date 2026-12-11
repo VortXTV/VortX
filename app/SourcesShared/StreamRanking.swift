@@ -1393,13 +1393,11 @@ enum StreamRanking {
         else if t.contains("x264") || t.contains("h264") || t.contains("h.264") || boundedMatch(t, "avc") {
             tags.append("H.264")
         }
-        if s.vortxProvider != nil {
-            // The viewer's own media server plays directly; it is never a cache and never a junk release.
-            tags.append("Direct")
-        } else {
-            if isCached(s, t) { tags.append("Cached") }
-            if let junk = junkClass(t) { tags.append(junk) }   // why this source sits at the bottom
-        }
+        // The viewer's own media server plays directly from their server, so it reads Direct, never Cached.
+        if s.vortxProvider != nil { tags.append("Direct") }
+        else if isCached(s, t) { tags.append("Cached") }
+        // Why this source sits at the bottom. `score` sinks a junk name on a media server too, so it shows there.
+        if let junk = junkClass(t) { tags.append(junk) }
         return tags
     }
 
@@ -1446,7 +1444,6 @@ enum StreamRanking {
         let label = qualityLabel(s)
         let isMediaServer = s.vortxProvider != nil
         var pills = rangePillTags.filter(tags.contains).prefix(2).map { $0 }
-        // flavorTags never emits a junk class for a media server, so the junk word stays off those rows.
         if let junk = tags.lazy.compactMap({ junkWords[$0] }).first {
             pills.append(junk)
         } else if let format = tags.lazy.compactMap({ audioPillText[$0] }).first {

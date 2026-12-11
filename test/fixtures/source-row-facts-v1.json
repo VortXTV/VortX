@@ -3374,6 +3374,69 @@
           }
         }
       }
+    },
+    {
+      "id": "media-server-junk-word",
+      "addon": "Home server",
+      "platforms": [
+        "apple"
+      ],
+      "note": "C2 and C5: a media server file with a low-quality name shows Direct, no CACHED pill, and still the junk word, because Apple ranking still sinks it. Android skips both the junk word and the junk penalty for a media server.",
+      "stream": {
+        "url": "https://media-server.invalid/fixture/junk",
+        "name": "Home server",
+        "vortxProvider": "fixture-media-server",
+        "description": "Direct Play · Saltwater.Meridian.2026.HDCAM.720p.x264.mkv · 1.4 GB"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": "CAM",
+        "trailingPills": [
+          "CAM"
+        ],
+        "showsCached": false,
+        "facts": [
+          "H.264",
+          "Direct",
+          "1.4 GB"
+        ],
+        "factsLine": "H.264 · Direct · 1.4 GB",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "H.264",
+          "Direct",
+          "CAM"
+        ],
+        "sourceDetail": {
+          "tags": "720p · H.264 · Direct · CAM",
+          "size": "1.4 GB"
+        },
+        "watchLabel": "720p",
+        "cacheReason": "instant from your server",
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
     }
   ],
   "displayDolbyVision": [
