@@ -27,9 +27,11 @@ import java.util.UUID
  * new provider may carry what the old ones lost). Thread-safe; reads never touch storage. Mirrors the Apple
  * `UsenetReleaseMemory`.
  *
- * Leaving a signed-in account owes the engine's forget of its device-wide book ([activateAccount]). The debt is
- * saved before the engine is asked and stays owed across a quit until an engine confirms it; meanwhile nothing
- * the engine answers is taken, and every lookup asks the engine to forget first ([UsenetOutcomeLookups]).
+ * Every owner change owes the engine's forget of its device-wide book ([activateAccount]), and so does a launch
+ * whose first owner is not the one the book was last left by: the device records that owner, and only once the
+ * debt for it is on disk. The debt is saved before the engine is asked and stays owed across a quit until an
+ * engine confirms it; meanwhile nothing the engine answers is taken, and every lookup asks the engine to forget
+ * first ([UsenetOutcomeLookups]).
  *
  * The memory belongs to one owner: the signed-in account, or the signed-out device ([activateAccount]). Only
  * that owner reads it. Another account on the device sees an empty memory, because a played mark is viewing
@@ -46,14 +48,21 @@ class UsenetReleaseMemory(
 ) {
     enum class Verdict(val wire: String) { DEAD("dead"), PLAYED("played") }
 
-    /** Where the memory's one JSON value lives, and the engine forget owed apart from it. Null clears either. */
+    /**
+     * Where the memory's one JSON value lives, and apart from it the engine forget owed and the owner the engine's
+     * book was last left by. Null clears a value.
+     */
     interface Storage {
         fun read(): String?
         fun write(value: String?)
         /** The token of the account boundary whose engine forget no engine confirmed yet. */
         fun readForgetOwed(): String?
-        /** Written before the engine is asked, and on disk before it returns. */
+        /** Written before the engine is asked, and on disk before it returns; throws when it is not on disk. */
         fun writeForgetOwed(token: String?)
+        /** The owner ([ownerKey]) whose releases the engine's book may hold since its last owed forget. */
+        fun readBookOwner(): String?
+        /** On disk before it returns; throws when it is not. */
+        fun writeBookOwner(owner: String)
     }
 
     /** The device store: private preferences keys. */
@@ -63,10 +72,15 @@ class UsenetReleaseMemory(
             preferences.edit().apply { if (value == null) remove(STORE_KEY) else putString(STORE_KEY, value) }.apply()
         }
         override fun readForgetOwed(): String? = preferences.getString(FORGET_OWED_KEY, null)
-        override fun writeForgetOwed(token: String?) {
-            // Committed, not applied: a crash right after the account boundary must still find the debt.
-            preferences.edit().apply { if (token == null) remove(FORGET_OWED_KEY) else putString(FORGET_OWED_KEY, token) }
-                .commit()
+        override fun writeForgetOwed(token: String?) = commit {
+            if (token == null) remove(FORGET_OWED_KEY) else putString(FORGET_OWED_KEY, token)
+        }
+        override fun readBookOwner(): String? = preferences.getString(BOOK_OWNER_KEY, null)
+        override fun writeBookOwner(owner: String) = commit { putString(BOOK_OWNER_KEY, owner) }
+
+        /** Committed, not applied: a crash right after the account boundary must still find it. */
+        private fun commit(change: SharedPreferences.Editor.() -> Unit) {
+            check(preferences.edit().apply(change).commit()) { "The usenet release memory was not saved" }
         }
     }
 
@@ -146,6 +160,12 @@ class UsenetReleaseMemory(
      * cannot be read is owed: one more forget costs less than taking a stale book.
      */
     @Volatile private var forgetOwed: String? = runCatching { storage.readForgetOwed() }.getOrElse { "unreadable" }
+    /**
+     * The owner ([ownerKey]) whose releases the engine's book may hold: the last owner adopted in this process, or
+     * the one saved. Null when none is known (a new install, an unreadable value), which never matches an owner.
+     * Guarded by [lock].
+     */
+    private var bookOwner: String? = runCatching { storage.readBookOwner() }.getOrNull()
     private var changes = 0L
     private var captured: Snapshot? = null
     private val revisions = MutableStateFlow(0L)
@@ -291,19 +311,27 @@ class UsenetReleaseMemory(
     internal val owedEngineForget: String? get() = forgetOwed
 
     /**
-     * Leaving a signed-in account ([activateAccount]): the engine forget is owed, saved before anything else, and
-     * every answer the engine gave is dropped, so the open lists ask again.
+     * [owner] ([ownerOf]) is now the owner ([activateAccount]). When the engine's book may hold another owner's
+     * releases, its forget is owed: the last owner differs, [changed] says the owner changed before this memory was
+     * installed, or no owner is known. The debt is saved before anything else and every answer the engine gave is
+     * dropped, so the open lists ask again. The new owner is saved only once the debt is on disk: a debt that was
+     * not saved is owed again at the next launch. Returns whether a forget is owed for this change.
      */
-    internal fun oweEngineForget() {
+    internal fun adoptOwner(owner: String, changed: Boolean): Boolean {
+        val key = ownerKey(owner)
         synchronized(lock) {
+            if (!changed && bookOwner == key) return false
+            bookOwner = key
             val token = UUID.randomUUID().toString()
-            runCatching { storage.writeForgetOwed(token) }
+            val saved = runCatching { storage.writeForgetOwed(token) }.isSuccess
             forgetOwed = token
+            if (saved) runCatching { storage.writeBookOwner(key) }
             engine = engine.copy(answers = emptyMap(), stale = emptySet(), generation = engine.generation + 1)
             changes += 1
             captured = null
         }
         revisions.value = revision
+        return true
     }
 
     /**
@@ -409,53 +437,65 @@ class UsenetReleaseMemory(
         private const val ENGINE_CAPACITY = 4_096
 
         const val FORGET_OWED_KEY = "vortx.usenetReleaseMemory.engineForgetOwed"
+        /** The owner the engine's book was last left by, saved as a digest ([ownerKey]). */
+        const val BOOK_OWNER_KEY = "vortx.usenetReleaseMemory.engineBookOwner"
 
         @Volatile private var installed: UsenetReleaseMemory? = null
-        /** An account was left before the memory was installed: the memory installed next owes the forget. */
-        private var forgetOwedBeforeInstall = false
+        /** The owner changed before the memory was installed: the memory installed next owes the forget. */
+        private var ownerChangedBeforeInstall = false
 
         /** The process memory, installed once by the application. Null in plain unit tests. */
         fun installed(): UsenetReleaseMemory? = installed
 
         /**
-         * Installs the process memory. An account left before it was installed (the memory loads off the main
-         * thread) leaves the forget owed on it, before any lookup can use it. Null removes the memory and that
-         * pending forget (unit tests).
+         * Installs the process memory. Once an owner is active, the memory adopts it ([adoptOwner]): an owner change
+         * before it was installed (the memory loads off the main thread), or an owner that is not the one the
+         * engine's book was last left by, leaves the forget owed on it, before any lookup can use it. Null removes
+         * the memory and that pending change (unit tests).
          */
         fun install(memory: UsenetReleaseMemory?) = synchronized(ownerLock) {
-            if (forgetOwedBeforeInstall) memory?.oweEngineForget()
-            forgetOwedBeforeInstall = false
+            activeOwnerName?.let { owner -> memory?.adoptOwner(owner, ownerChangedBeforeInstall) }
+            ownerChangedBeforeInstall = false
             installed = memory
         }
 
         private const val SIGNED_OUT_OWNER = "signed-out"
         private val ownerLock = Any()
-        @Volatile private var activeAccountScope: String? = null
+        /** The owner the session manager last activated ([ownerOf]); null until it first did in this process. */
+        @Volatile private var activeOwnerName: String? = null
+
+        /** A new process, for tests: no owner activated yet and no memory installed. */
+        internal fun relaunchForTests() = synchronized(ownerLock) {
+            activeOwnerName = null
+            installed = null
+            ownerChangedBeforeInstall = false
+        }
 
         /**
          * The account boundary. VortXSyncManager is the sole source of account ownership and calls this wherever it
-         * binds the other account stores; null (or blank) means no account is signed in. A change re-ranks open
-         * source lists with the new owner's memory.
+         * binds the other account stores, the restore at launch included; null (or blank) means no account is
+         * signed in. A change re-ranks open source lists with the new owner's memory.
+         *
+         * The engine's device-wide book of releases goes at every owner change (signing out, another account,
+         * signing in on the signed-out device), so the next owner never reads what the previous one played or lost.
+         * The forget is owed (and saved) before the next owner is visible and before the engine is asked. The first
+         * owner of a launch owes it too when the book was last left by another one ([adoptOwner]): a process that
+         * died between saving a session and owing the forget, or a session that could not be read at launch.
          */
         fun activateAccount(accountId: String?) {
-            val next = accountId?.takeIf { it.isNotBlank() }
-            var leaving = false
+            val next = ownerOf(accountId?.takeIf { it.isNotBlank() })
+            var owed = false
             val memory = synchronized(ownerLock) {
-                if (next == activeAccountScope) return
-                // Leaving a signed-in account (signing out, another account): the engine's device-wide book of
-                // releases goes too, so the next owner never reads what this account played or lost. The forget
-                // is owed (and saved) before the next owner is visible and before the engine is asked. Signing in
-                // from the signed-out device (and the restore at launch) keeps the book.
-                leaving = activeAccountScope != null
-                if (leaving) {
-                    val current = installed
-                    if (current != null) current.oweEngineForget() else forgetOwedBeforeInstall = true
-                }
-                activeAccountScope = next
-                installed
+                val previous = activeOwnerName
+                if (next == previous) return
+                activeOwnerName = next
+                val current = installed
+                if (current != null) owed = current.adoptOwner(next, changed = false)
+                else if (previous != null) ownerChangedBeforeInstall = true
+                current
             }
             memory?.ownerChanged()
-            if (leaving) UsenetOutcomeLookups.installed()?.forgetAtAccountBoundary()
+            if (owed) UsenetOutcomeLookups.installed()?.forgetAtAccountBoundary()
         }
 
         /**
@@ -471,7 +511,7 @@ class UsenetReleaseMemory(
                 "This device remembers releases that played for 14 days and marks them Played fine."
             }
 
-        private fun activeOwner(): String = ownerOf(activeAccountScope)
+        private fun activeOwner(): String = activeOwnerName ?: SIGNED_OUT_OWNER
 
         /** The owner name for an account id, or for the signed-out device. The two can never collide. */
         internal fun ownerOf(accountId: String?): String = accountId?.let { "account:$it" } ?: SIGNED_OUT_OWNER

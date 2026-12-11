@@ -30,11 +30,13 @@ class UsenetVerdictAccountScopeTest {
         var forgetOwed: String? = null
         override fun readForgetOwed(): String? = forgetOwed
         override fun writeForgetOwed(token: String?) { forgetOwed = token }
+        var bookOwner: String? = null
+        override fun readBookOwner(): String? = bookOwner
+        override fun writeBookOwner(owner: String) { bookOwner = owner }
     }
 
     @After fun signOut() {
-        UsenetReleaseMemory.activateAccount(null)
-        UsenetReleaseMemory.install(null)
+        UsenetReleaseMemory.relaunchForTests()
     }
 
     @Test fun `another account reads nothing the first account remembered`() {

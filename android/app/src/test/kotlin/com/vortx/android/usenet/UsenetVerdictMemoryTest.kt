@@ -26,6 +26,9 @@ class UsenetVerdictMemoryTest {
         var forgetOwed: String? = null
         override fun readForgetOwed(): String? = forgetOwed
         override fun writeForgetOwed(token: String?) { forgetOwed = token }
+        var bookOwner: String? = null
+        override fun readBookOwner(): String? = bookOwner
+        override fun writeBookOwner(owner: String) { bookOwner = owner }
     }
 
     private fun memory(saved: Saved = Saved(), now: () -> Long = { start }) = UsenetReleaseMemory(saved, now = now)

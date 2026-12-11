@@ -39,6 +39,9 @@ class UsenetPlayedOnProgressTest {
         var forgetOwed: String? = null
         override fun readForgetOwed(): String? = forgetOwed
         override fun writeForgetOwed(token: String?) { forgetOwed = token }
+        var bookOwner: String? = null
+        override fun readBookOwner(): String? = bookOwner
+        override fun writeBookOwner(owner: String) { bookOwner = owner }
     }
 
     private val dead = listOf("https://indexer.example.invalid/api?t=get&id=dead&apikey=KEY")

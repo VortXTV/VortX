@@ -40,6 +40,9 @@ class UsenetOutcomeContractTest {
         var forgetOwed: String? = null
         override fun readForgetOwed(): String? = forgetOwed
         override fun writeForgetOwed(token: String?) { forgetOwed = token }
+        var bookOwner: String? = null
+        override fun readBookOwner(): String? = bookOwner
+        override fun writeBookOwner(owner: String) { bookOwner = owner }
     }
 
     private fun memory(clock: () -> Long = { now }) = UsenetReleaseMemory(Saved(), owner = { "contract" }, now = clock)
@@ -292,8 +295,7 @@ class UsenetOutcomeContractTest {
 
     @After fun leaveAccounts() {
         UsenetOutcomeLookups.install(null)
-        UsenetReleaseMemory.activateAccount(null)
-        UsenetReleaseMemory.install(null)
+        UsenetReleaseMemory.relaunchForTests()
     }
 
     private suspend fun settle(scope: CoroutineScope) {
@@ -324,24 +326,25 @@ class UsenetOutcomeContractTest {
 
             UsenetReleaseMemory.activateAccount("account-a")
             settle(boundary)
-            assertEquals("signing in from the signed-out device never forgets", 0, forgot)
+            assertEquals("signing in on the signed-out device forgets what the signed-out device played", 1, forgot)
+            assertFalse(memory.engineForgetOwed)
             memory.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(link, fixtureHash,
                 UsenetReleaseMemory.Verdict.DEAD, 1_796_990_000L, 1_799_582_000L)))
             val generation = memory.engineGeneration
             UsenetReleaseMemory.activateAccount("account-b")
             settle(boundary)
-            assertEquals("another account asks the engine to forget its book", 1, forgot)
+            assertEquals("another account asks the engine to forget its book", 2, forgot)
             assertNull(memory.verdict(listOf(link)))
             assertNotEquals("every open list asks the engine again", generation, memory.engineGeneration)
 
             running = false
             UsenetReleaseMemory.activateAccount(null)
             settle(boundary)
-            assertEquals(2, forgot)
+            assertEquals(3, forgot)
             assertTrue("a forget no engine could take is owed", memory.engineForgetOwed)
             running = true
             lookups.ask(listOf(link), "after sign-out", this)?.join()
-            assertEquals("the next lookup asks the engine to forget first", 3, forgot)
+            assertEquals("the next lookup asks the engine to forget first", 4, forgot)
             assertFalse(memory.engineForgetOwed)
             assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(link)))
         }
@@ -415,7 +418,8 @@ class UsenetOutcomeContractTest {
         UsenetReleaseMemory.install(memory)
         assertTrue("the memory installed after the boundary owes the forget, saved too",
             memory.engineForgetOwed && memory(saved).engineForgetOwed)
-        val other = memory(Saved())
+        memory.owedEngineForget?.let(memory::engineForgot)
+        val other = memory(saved)
         UsenetReleaseMemory.install(other)
         assertFalse("the forget is owed once, by the memory installed first after the boundary", other.engineForgetOwed)
     }
@@ -450,6 +454,9 @@ class UsenetOutcomeContractTest {
             val dead = "https://indexer.example/getnzb/dead-after-boundary.nzb?apikey=K"
 
             UsenetReleaseMemory.activateAccount("account-a")
+            nextForget("signing in on the signed-out device asks the engine to forget").complete(true)
+            settle(boundary)
+            assertFalse(memory.engineForgetOwed)
             UsenetReleaseMemory.activateAccount("account-b")
             val first = nextForget("leaving an account asks the engine to forget")
             val during = lookups.ask(listOf(dead), "during the forget", this)
@@ -485,6 +492,115 @@ class UsenetOutcomeContractTest {
                 memory.engineForgetOwed || memory(saved).engineForgetOwed)
             assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(dead)))
         }
+
+    /** The first run of the app: [account] signs in, and an engine confirms the forget that owed. */
+    private fun firstRun(saved: Saved, account: String?) {
+        UsenetReleaseMemory.relaunchForTests()
+        val memory = memory(saved)
+        UsenetReleaseMemory.install(memory)
+        UsenetReleaseMemory.activateAccount(account)
+        memory.owedEngineForget?.let(memory::engineForgot)
+        assertFalse(memory.engineForgetOwed)
+    }
+
+    @Test fun `a launch whose first owner is not the one the engine's book was left by owes the forget`() {
+        // The process died after account B's session was saved and before the boundary owed the forget, so this
+        // launch restores B while the engine's book still holds what account A played and lost.
+        for (installFirst in listOf(true, false)) {
+            val saved = Saved()
+            firstRun(saved, "account-a")
+            UsenetReleaseMemory.relaunchForTests()
+            val relaunched = memory(saved)
+            if (installFirst) UsenetReleaseMemory.install(relaunched)
+            UsenetReleaseMemory.activateAccount("account-b")
+            if (!installFirst) UsenetReleaseMemory.install(relaunched)
+            assertTrue("the first owner of a launch differs from the book's last one (memory installed " +
+                (if (installFirst) "first" else "last") + ")", relaunched.engineForgetOwed)
+            assertTrue("saved too", memory(saved).engineForgetOwed)
+            val dead = "https://indexer.example/getnzb/left-by-account-a.nzb?apikey=K"
+            relaunched.applyEngineAnswers(listOf(UsenetReleaseMemory.EngineAnswer(dead, fixtureHash,
+                UsenetReleaseMemory.Verdict.DEAD, 1_796_990_000L, 1_799_582_000L)), relaunched.engineGeneration)
+            assertNull("account B never reads account A's book", relaunched.verdict(listOf(dead)))
+        }
+        // A launch that comes up signed out after the sign-out's boundary was cut short owes it too.
+        val saved = Saved()
+        firstRun(saved, "account-a")
+        UsenetReleaseMemory.relaunchForTests()
+        val signedOut = memory(saved)
+        UsenetReleaseMemory.install(signedOut)
+        UsenetReleaseMemory.activateAccount(null)
+        assertTrue("a signed-out launch after account A owes the forget", signedOut.engineForgetOwed)
+    }
+
+    @Test fun `a launch with an unreadable session and then another account's sign-in owes the forget`() {
+        val saved = Saved()
+        firstRun(saved, "account-a")
+        UsenetReleaseMemory.relaunchForTests()
+        val relaunched = memory(saved)
+        UsenetReleaseMemory.install(relaunched)
+        // The saved session could not be read at launch: no account is named.
+        UsenetReleaseMemory.activateAccount(null)
+        relaunched.owedEngineForget?.let(relaunched::engineForgot)
+        UsenetReleaseMemory.activateAccount("account-b")
+        assertTrue("signing in as account B owes the forget of what account A left", relaunched.engineForgetOwed)
+    }
+
+    @Test fun `the same owner at the next launch owes nothing`() {
+        val saved = Saved()
+        firstRun(saved, "account-a")
+        UsenetReleaseMemory.relaunchForTests()
+        val relaunched = memory(saved)
+        UsenetReleaseMemory.activateAccount("account-a")
+        UsenetReleaseMemory.install(relaunched)
+        assertFalse("account A keeps the engine's book across a launch", relaunched.engineForgetOwed)
+    }
+
+    @Test fun `a debt the device store did not commit is owed again at the next launch`() {
+        val preferences = FailingPreferences()
+        val storage = UsenetReleaseMemory.PreferencesStorage(preferences)
+        assertTrue("a commit that did not reach the disk is reported",
+            runCatching { storage.writeForgetOwed("token") }.isFailure)
+        UsenetReleaseMemory.relaunchForTests()
+        val memory = UsenetReleaseMemory(storage, owner = { "contract" }) { now }
+        UsenetReleaseMemory.install(memory)
+        UsenetReleaseMemory.activateAccount("account-a")
+        UsenetReleaseMemory.activateAccount("account-b")
+        assertTrue("the debt is held in memory", memory.engineForgetOwed)
+        UsenetReleaseMemory.relaunchForTests()
+        val relaunched = UsenetReleaseMemory(storage, owner = { "contract" }) { now }
+        UsenetReleaseMemory.install(relaunched)
+        UsenetReleaseMemory.activateAccount("account-b")
+        assertTrue("nothing was saved, so the next launch owes the forget again", relaunched.engineForgetOwed)
+    }
+
+    /** Device preferences whose every commit fails, as a full or read-only disk does. */
+    private class FailingPreferences : android.content.SharedPreferences {
+        private val values = HashMap<String, Any?>()
+        override fun getAll(): MutableMap<String, *> = HashMap(values)
+        override fun getString(key: String?, defValue: String?): String? = values[key] as? String ?: defValue
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+        override fun getInt(key: String?, defValue: Int): Int = defValue
+        override fun getLong(key: String?, defValue: Long): Long = defValue
+        override fun getFloat(key: String?, defValue: Float): Float = defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = defValue
+        override fun contains(key: String?): Boolean = values.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(
+            listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(
+            listener: android.content.SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun edit(): android.content.SharedPreferences.Editor = object : android.content.SharedPreferences.Editor {
+            override fun putString(key: String?, value: String?) = this
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = this
+            override fun putInt(key: String?, value: Int) = this
+            override fun putLong(key: String?, value: Long) = this
+            override fun putFloat(key: String?, value: Float) = this
+            override fun putBoolean(key: String?, value: Boolean) = this
+            override fun remove(key: String?) = this
+            override fun clear() = this
+            override fun commit(): Boolean = false
+            override fun apply() = Unit
+        }
+    }
 
     private fun deadAnswer(request: NativeNzbTransport.OutcomeLookup) = UsenetOutcomeEngine.Answer.Answered(ReleaseOutcomes(
         request.nzbUrls.map { link ->
