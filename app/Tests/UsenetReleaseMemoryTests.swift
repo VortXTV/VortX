@@ -1,7 +1,8 @@
 // Usenet release memory: the fixed failure vocabulary, the release report an engine that advertises it returns
 // with every create, the per-device memory with its dead and played lifetimes, and clearing dead verdicts when
-// a provider is added or changed. No app, network, provider account or saved app data: the memory runs on its
-// own defaults suite, removed again by the runner.
+// a provider is added or changed. No app, network, provider account or saved app data: each check runs the
+// memory on a defaults suite of its own, so a save another check left queued never lands in it, and removes it
+// again (the runner removes any a late save brought back).
 // Run from repository root: bash scripts/test-usenet-release-memory.sh
 
 import Foundation
@@ -176,7 +177,7 @@ private enum UsenetReleaseMemoryTests {
     }
 
     static func memory() async {
-        let suite = "usenet-release-memory-tests"
+        let suite = "usenet-release-memory-tests.memory"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -265,13 +266,11 @@ private enum UsenetReleaseMemoryTests {
     /// The routed resolver's actual rule for what one resolve teaches the memory. The engine keeps the dead and
     /// played book; the memory only ties links to posts and asks the engine again.
     static func resolverOutcomes() async {
-        let suite = "usenet-release-memory-tests"
+        let suite = "usenet-release-memory-tests.resolver-outcomes"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
         let memory = UsenetReleaseMemory(defaults: defaults)
-        // An earlier check's save can still land in the suite after it was cleared: start from nothing.
-        memory.forgetAll()
         let link = ["https://indexer.example/api?t=get&id=7&apikey=KEY"]
         let sibling = ["https://other.example/api?t=get&id=9&apikey=KEY2"]
         typealias Report = UsenetNodeClient.ReleaseReport
@@ -296,7 +295,6 @@ private enum UsenetReleaseMemoryTests {
         check(memory.staleEngineLinks().contains(UsenetReleaseMemory.linkKey(link[0]))
               && memory.verdict(forNZBURLs: link) == .played,
               "a release that opened on a later route stays tied to its post and is asked about again")
-        // Its saves must land before the next check reads the same suite.
         await memory.savesWritten()
     }
 
@@ -306,9 +304,10 @@ private enum UsenetReleaseMemoryTests {
     /// main runs it. A save made while holding the memory's lock would therefore wait for a main thread that is
     /// itself waiting for that lock. A deadlock never returns, so a watchdog thread reports it and ends the run.
     static func backgroundChangeWhileMainReads() async {
-        let suite = "usenet-release-memory-tests"
+        let suite = "usenet-release-memory-tests.background-change"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
         let memory = UsenetReleaseMemory(defaults: defaults)
         let link = ["https://indexer.example/api?t=get&id=background&apikey=KEY"]
         let settingsSync = NotificationCenter.default.addObserver(
@@ -335,14 +334,13 @@ private enum UsenetReleaseMemoryTests {
         check(UsenetReleaseMemory(defaults: defaults).verdict(forNZBURLs: link) == .dead,
               "the change made off the main thread is saved")
         NotificationCenter.default.removeObserver(settingsSync)
-        defaults.removePersistentDomain(forName: suite)
     }
 
     /// The engine's answer and this device's own marks together: a release the viewer played after the engine
     /// found it missing on every provider (it played through TorBox) reads played, and a link the engine names
     /// another post for no longer reads that post's marks.
     static func engineAndDevice() async {
-        let suite = "usenet-release-memory-tests"
+        let suite = "usenet-release-memory-tests.engine-and-device"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -380,7 +378,7 @@ private enum UsenetReleaseMemoryTests {
 
     /// One saved entry this build cannot read never drops the others.
     static func partialLoad() async {
-        let suite = "usenet-release-memory-tests"
+        let suite = "usenet-release-memory-tests.partial-load"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
