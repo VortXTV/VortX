@@ -195,7 +195,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
         retainLease = true
         return .refreshed(PlayerEpisodeStream(stream: stream, url: url, meta: retained.meta, title: retained.title,
             resume: retained.resume, debridRef: ref, engineAddonBase: retained.engineAddonBase,
-            preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment))
+            preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
+            supplyingAddon: retained.supplyingAddon))
     }
 
     private func prepare(_ request: NextEpisodePreparationRequest,
@@ -247,6 +248,11 @@ final class iOSNextEpisodePreparer: ObservableObject {
         groups = SourceIndexServeSource.merge(authorizedBy: SourceIndexIdentity.mergeAuthorization(published: sourceIndex.publishedTarget, page: target), auxiliary.sourceIndex, into: groups)
         groups = MediaServerSource.merge(authorizedBy: SourceIndexIdentity.mediaServerMergeAuthorization(published: mediaServers.publishedTarget, page: mediaTarget), auxiliary.mediaServers, into: groups)
         let displayGroups = iOSDisplayGroups(groups)
+        if let rows = BingePickDiagnostics.chosenAddonRows(displayGroups, chosenAddon: sticky.addon,
+                                                           desiredAudio: choice.audioLanguage,
+                                                           debridCachedHashes: context.cachedHashes) {
+            DiagnosticsLog.log("binge", "next prepare chosen rows target=\(VXProbeRedaction.identityToken(video.id)) attempt=\(request.attemptSequence) \(rows)")
+        }
         let candidates = StreamRanking.rankedCandidates(displayGroups, continuity: context.continuity,
             binge: context.binge, pin: context.pin, sticky: sticky, stickyAuthoritative: false,
             preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
@@ -315,7 +321,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
         return PlayerEpisodeStream(stream: best, url: url, meta: playbackMeta,
             title: "\(context.seriesName)  ·  S\(video.season ?? context.defaultSeason)E\(video.episodeNumber)",
             resume: resume, debridRef: ref, engineAddonBase: iOSEngineAddonBase(for: best, in: displayGroups),
-            preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment)
+            preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
+            supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: displayGroups, chosenAddon: sticky.addon))
     }
 
     private struct AuxiliarySnapshot {

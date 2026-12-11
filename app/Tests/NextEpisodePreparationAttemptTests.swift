@@ -104,6 +104,8 @@ struct PlayerEpisodeStream: Sendable {
     let preparationRequest: NextEpisodePreparationRequest
     let torrentPreparationLease: PreparedTorrentEngineLease?
     let preparedRemux: VortXPreparedRemuxAttachment?
+    // Mirrors production: a defaulted last field, so the baseline preparer's initializer still compiles.
+    var supplyingAddon: String? = nil
 }
 
 enum PreparedEpisodeRewarm: Sendable {
@@ -569,6 +571,20 @@ enum StreamRanking {
 
 enum ProviderHealth {
     static func penaltyActive(addonName: String) -> Int { 0 }
+}
+
+enum DiagnosticsLog {
+    static func log(_ category: String, _ message: String) {}
+}
+
+enum VXProbeRedaction {
+    static func identityToken(_ raw: String?) -> String { raw == nil ? "-" : "<id>" }
+}
+
+enum BingePickDiagnostics {
+    static func chosenAddonRows(_ groups: [CoreStreamSourceGroup], chosenAddon: String?, desiredAudio: String?,
+                                debridCachedHashes: Set<String>) -> String? { nil }
+    static func supplyingAddon(of stream: CoreStream, in groups: [CoreStreamSourceGroup], chosenAddon: String?) -> String? { nil }
 }
 
 @MainActor

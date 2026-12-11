@@ -62,6 +62,8 @@ struct PlayerEpisodeStream {
     var preparationRequest: NextEpisodePreparationRequest? = nil
     var torrentPreparationLease: PreparedTorrentEngineLease? = nil
     var preparedRemux: VortXPreparedRemuxAttachment? = nil
+    /// The add-on whose row a next-episode preparation picked. Diagnostics only; nil for every other caller.
+    var supplyingAddon: String? = nil
 }
 
 extension PlayerEpisodeStream {
@@ -8926,7 +8928,8 @@ struct PlayerScreen: View {
             DiagnosticsLog.log("binge", "next prepare ready target=\(VXProbeRedaction.identityToken(nextID)) host=\(result.url.host ?? "-") generation=\(generation)")
             DiagnosticsLog.log("binge", "next prepare pick " + BingePickDiagnostics.describe(
                 result.stream, resolvedURL: result.url, season: result.meta.season, episode: result.meta.episode,
-                desiredAudio: choice?.audioLanguage, chosenBingeGroup: choice?.bingeGroup))
+                desiredAudio: choice?.audioLanguage, chosenBingeGroup: choice?.bingeGroup,
+                chosenAddon: choice?.addon, supplyingAddon: result.supplyingAddon))
         }
     }
 

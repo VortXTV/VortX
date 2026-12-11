@@ -11592,6 +11592,8 @@ struct TVPlayerView: View {
         let url: URL
         let debridRef: DebridPlaybackRef?
         let addonBase: String?
+        /// The add-on whose row was picked, for the pick diagnostics line only.
+        let addon: String?
         let streamCount: Int
         let bingeStreamCount: Int
     }
@@ -11740,7 +11742,9 @@ struct TVPlayerView: View {
                 desiredAudioLanguage: choice?.audioLanguage,
                 qualityFloor: choice?.resolution,
                 debridCachedHashes: debridCachedHashes,
-                attemptDeadline: attempt.deadline
+                attemptDeadline: attempt.deadline,
+                diagnosticTarget: episodeToken,
+                attemptSequence: attempt.sequence
             )
             guard sourceOwner.isCurrent, choice == continuityChoice else { return }
             let completion = preloadPolicy.complete(
@@ -11774,6 +11778,10 @@ struct TVPlayerView: View {
                     "binge",
                     "preload next ep: desiredAudio=\(choice?.audioLanguage ?? "unknown") wantedAddon=\(VXProbeRedaction.identityToken(choice?.addon ?? "")) wantedRelease=\(VXProbeRedaction.identityToken(choice?.bingeGroup ?? "")) groups=\(completeGroups.count)"
                 )
+                DiagnosticsLog.log("binge", "preload pick " + BingePickDiagnostics.describe(
+                    best, resolvedURL: selected.url, season: nextSeason, episode: next.episode,
+                    desiredAudio: choice?.audioLanguage, chosenBingeGroup: choice?.bingeGroup,
+                    chosenAddon: choice?.addon, supplyingAddon: selected.addon))
                 preloaded?.preparedRemux?.abandon(reason: "replacement tvOS prepared episode")
                 preloaded = PreloadedEpisode(
                     episodeID: nextID,
@@ -11868,7 +11876,9 @@ struct TVPlayerView: View {
         desiredAudioLanguage: String?,
         qualityFloor: Int?,
         debridCachedHashes: Set<String>,
-        attemptDeadline: TimeInterval
+        attemptDeadline: TimeInterval,
+        diagnosticTarget: String,
+        attemptSequence: Int
     ) async -> PreloadResolution? {
         guard !Task.isCancelled else { return nil }
 
@@ -11906,6 +11916,11 @@ struct TVPlayerView: View {
         // check came back empty (Beta 26 A2). The account set only ever contains confirmed-cached hashes, so
         // the union is a strict superset of what the launch path already trusted.
         let effectiveCachedHashes = cachedHashes.union(debridCachedHashes)
+        if let rows = BingePickDiagnostics.chosenAddonRows(groups, chosenAddon: sticky?.addon,
+                                                           desiredAudio: desiredAudioLanguage,
+                                                           debridCachedHashes: effectiveCachedHashes) {
+            DiagnosticsLog.log("binge", "preload chosen rows target=\(diagnosticTarget) attempt=\(attemptSequence) \(rows)")
+        }
 
         // `sticky` is the source the viewer chose BY HAND for this show and `providerPenalty` demotes an add-on
         // that just failed. Both are what stop the preload drifting to whichever provider answers fastest -
@@ -11959,6 +11974,7 @@ struct TVPlayerView: View {
                 url: url,
                 debridRef: ref,
                 addonBase: groups.first { $0.streams.contains(candidate) }?.id,
+                addon: BingePickDiagnostics.supplyingAddon(of: candidate, in: groups, chosenAddon: sticky?.addon),
                 streamCount: allStreams.count,
                 bingeStreamCount: allStreams.filter {
                     $0.behaviorHints?.bingeGroup?.isEmpty == false

@@ -48,8 +48,13 @@ enum BingePickDiagnosticsTests {
         let same = BingePickDiagnostics.describe(sameRelease, resolvedURL: URL(string: "https://cdn.invalid/rel-a.mkv")!,
             season: 2, episode: 16, desiredAudio: "en", chosenBingeGroup: "rel-A", chosenAddon: "AIOStreams",
             supplyingAddon: "aiostreams")
-        expect(same.contains("priority=3") && same.contains("class=direct"),
-               "the chosen release from the chosen add-on is priority 3; a plain HTTP row is the direct class")
+        expect(same.contains("priority=3") && same.contains("class=debrid"),
+               "the chosen release from the chosen add-on is priority 3; the ranking counts a plain HTTP link as instant")
+        let pending = stream(#"{"url":"https://cdn.invalid/pending.mkv","name":"Show 1080p ⏳"}"#)
+        let direct = BingePickDiagnostics.describe(pending, resolvedURL: URL(string: "https://cdn.invalid/pending.mkv")!,
+            season: 2, episode: 16, desiredAudio: nil, chosenBingeGroup: nil, chosenAddon: "AIOStreams", supplyingAddon: "AIOStreams")
+        expect(direct.contains("priority=2") && direct.contains("class=direct"),
+               "a link the add-on marks as not cached is the direct class")
 
         let debrid = stream(#"{"url":"https://debrid.invalid/x.mkv","infoHash":"\#(hash)","name":"[RD+] 1080p","behaviorHints":{"bingeGroup":"rel-A"}}"#)
         let other = BingePickDiagnostics.describe(debrid, resolvedURL: URL(string: "https://debrid.invalid/x.mkv")!,
@@ -97,7 +102,7 @@ enum BingePickDiagnosticsTests {
                "rows, the playable rows kept by the user filters, then the language-compatible ones: \(all ?? "nil")")
         SourcePreferences.stub.noFiltersActive = false
         SourcePreferences.stub.instantOnly = true
-        let instant = BingePickDiagnostics.chosenAddonRows(groups, chosenAddon: "AIOStreams", desiredAudio: "en",
+        let instant = BingePickDiagnostics.chosenAddonRows(groups, chosenAddon: "aiostreams", desiredAudio: "en",
                                                            debridCachedHashes: [])
         expect(instant == "addon=\(token) rows=4 afterUserFilters=2 afterLanguage=1",
                "a user filter that drops the chosen add-on's uncached torrent is visible: \(instant ?? "nil")")
@@ -105,7 +110,7 @@ enum BingePickDiagnosticsTests {
         expect(BingePickDiagnostics.chosenAddonRows(groups, chosenAddon: nil, desiredAudio: "en", debridCachedHashes: []) == nil
                && BingePickDiagnostics.chosenAddonRows(groups, chosenAddon: "", desiredAudio: "en", debridCachedHashes: []) == nil,
                "no chosen add-on means no row-count line")
-        let absent = BingePickDiagnostics.chosenAddonRows([group("Other", [english])], chosenAddon: "AIOStreams",
+        let absent = BingePickDiagnostics.chosenAddonRows([group("Other", [english])], chosenAddon: "aiostreams",
                                                           desiredAudio: nil, debridCachedHashes: [])
         expect(absent == "addon=\(token) rows=0 afterUserFilters=0 afterLanguage=0",
                "a chosen add-on with no rows for the episode reports zero rows")

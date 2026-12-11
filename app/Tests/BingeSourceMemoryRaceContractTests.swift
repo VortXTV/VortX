@@ -497,7 +497,7 @@ enum BingeSourceMemoryRaceContractTests {
                 for groups in [rivals + [group("AIOStreams", [chosenRow])], [group("AIOStreams", [chosenRow])] + rivals] {
                     let ranked = StreamRanking.rankedCandidates(groups, continuity: "show 1080p web", binge: "debrid|1080",
                         pin: nil, sticky: chosen, stickyAuthoritative: false, preserveChosenRelease: true,
-                        desiredAudioLanguage: "en", qualityFloor: 1080, providerPenalty: { _ in false },
+                        desiredAudioLanguage: "en", qualityFloor: 1080, providerPenalty: { (_: String) -> Bool in false },
                         debridCachedHashes: [cachedHash])
                     expect(ranked.first?.id == chosenRow.id,
                            "owner rule: the chosen add-on's \(chosenRow.id == sameRelease.id ? "same" : "other") release leads every other add-on, addonOrder=\(addonOrder)")
