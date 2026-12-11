@@ -139,7 +139,7 @@ fi
 # The route trusts what this clone's remote-tracking refs say the destination holds, and the
 # destination's review of its default branch. Moving those refs by hand (git update-ref, git
 # remote set-head) or pushing to the default branch without review defeats it, as --no-verify
-# defeats the whole hook; the scheduled CI sweep reads the default branch itself.
+# defeats the whole hook; CI, on a push and on its schedule, reads the remote's default branch.
 ARTIFACT_BASELINE=".github/engine-leak-artifact-baseline.txt"
 BASELINE_COPY="engine-leak-artifact-baseline.txt"
 scratch=""
