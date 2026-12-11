@@ -904,14 +904,14 @@ fun PlayerScreen(
     }
 
     // What subtitle timing may do with this engine now. Media3 shifts only the overlay it draws external
-    // subtitles on, never a track of the file. Both players check external subtitles.
+    // subtitles on, never a track of the file, and cannot check timing (design S1): it shows original timing.
     fun subtitleTimingCapabilities(): SubtitleTimingCapabilities {
         val delayAvailable = engine.subtitleDelayAvailable
         return SubtitleTimingCapabilities(
             settingOn = TrackPreferencesStore(context).autoSubtitleTiming,
             communityGate = com.vortx.android.config.RemoteConfig.isFeatureOn(SubtitleTimingContract.REMOTE_GATE,
                 com.vortx.android.config.RemoteConfigDefaults.FEATURE_SUBTITLE_SYNC),
-            playerCanCheck = true,
+            playerCanCheck = engine.canCheckSubtitleTiming,
             embeddedDelay = delayAvailable,
             externalDelay = engine.externalSubtitleDelayAvailable,
         )

@@ -132,6 +132,7 @@ class MpvPlayer private constructor(
     private val _state = MutableStateFlow(PlayerState(sessionAudioPreset = sessionAudioPreset.state))
     override val state: StateFlow<PlayerState> = _state.asStateFlow()
     override val subtitleDelayAvailable: Boolean = true
+    override val canCheckSubtitleTiming: Boolean = true
     override val audioDelayAvailable: Boolean = true
     override val audioOutputModeAvailable: Boolean = true
     override val secondarySubtitleAvailable: Boolean = true

@@ -204,6 +204,8 @@ class PlayerSubtitleTimingSeamTest {
 
     @Test fun playersWithoutAutomaticTimingRefuseEverySeamCall() = runBlocking {
         val engine = SilentEngine()
+        // An engine that does not say it can check is treated as unable to (design S1: ST_ORIGINAL_PLAYER).
+        assertFalse(engine.canCheckSubtitleTiming)
         assertNull(engine.retainedSubtitleReference)
         assertFalse(engine.resetSubtitleDelay())
         assertEquals(PlayerSubtitleMountResult.FAILED, engine.mountPreparedSubtitle(byteArrayOf(1), "eng", request,

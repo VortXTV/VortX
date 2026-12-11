@@ -40,6 +40,12 @@ interface PlayerEngine {
     /** True when an external subtitle this engine mounts can be shifted once it is on screen. */
     val externalSubtitleDelayAvailable: Boolean get() = subtitleDelayAvailable
 
+    /**
+     * True only when this engine can run the automatic timing attempt against the video's own subtitle track
+     * (design S1). An engine that cannot leaves subtitles as delivered and the status line says so.
+     */
+    val canCheckSubtitleTiming: Boolean get() = false
+
     /** True only when this engine can shift audio presentation time while playback is live. */
     val audioDelayAvailable: Boolean get() = false
 
