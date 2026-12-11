@@ -375,5 +375,71 @@ else
     printf '%s\n' "$out" | sed 's/^/      /' >&2
 fi
 
+# Archives and packaged binaries. A native library travels just as well inside an archive or
+# an app package as on its own. Each case below reads the probe's own output and asserts the
+# exact rule that fired for each path, so one rule can never pass for another. Unless a case
+# says otherwise the file contents are plain text, so only the rule under test can see them.
+probe_has() { # <probe output> <path> <rule>: true when the output reports that path with that rule
+    printf '%s\n' "$1" | awk -v want="$2" -v rule="$3" '
+        $1 == "ARTIFACT" && $NF == rule {
+            p = $0; sub(/^ARTIFACT [^ ]+ /, "", p); sub(/ [^ ]+ [^ ]+$/, "", p)
+            if (p == want) found = 1
+        }
+        END { exit found ? 0 : 1 }'
+}
+
+probe_expect() { # <repo> <rule> <path>...: the probe on HEAD reports every path with that rule
+    local name="$1" rule="$2" out rc path missed=0
+    shift 2
+    out="$(cd "$tmp/$name" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+    rc=$?
+    for path in "$@"; do
+        if [ "$rc" -eq 1 ] && probe_has "$out" "$path" "$rule"; then
+            ok "artifacts: $path is refused by the $rule rule"
+        else
+            bad "artifacts: $path was not refused by the $rule rule (probe exit $rc)"
+            missed=1
+        fi
+    done
+    [ "$missed" -eq 0 ] || printf '%s\n' "$out" | sed 's/^/      /' >&2
+}
+
+probe_silent() { # <repo> <label>: the probe on HEAD exits 0 and prints nothing
+    local name="$1" label="$2" out rc
+    out="$(cd "$tmp/$name" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ -z "$out" ]; then
+        ok "artifacts: $label stays silent (probe exit 0)"
+    else
+        bad "artifacts: $label: probe exit $rc"
+        printf '%s\n' "$out" | sed 's/^/      /' >&2
+    fi
+}
+
+put_text() { # <repo> <path>...: plain text at each path, no header bytes of any kind
+    local name="$1" path
+    shift
+    for path in "$@"; do
+        mkdir -p "$(dirname "$tmp/$name/$path")"
+        printf 'plain text, nothing packed inside\n' > "$tmp/$name/$path"
+    done
+}
+
+# Archive and package names, and bundle directories, whatever the bytes. Mixed case on purpose:
+# the rules compare names case-insensitively.
+ARCHIVE_NAMES="dist/app.zip dist/OTHER.ZIP libs/engine.aar out/app.apk out/app.aab out/VortX.ipa
+libs/engine.jar pkg/engine.tar pkg/engine.tgz pkg/engine.tar.gz pkg/engine.tar.xz
+pkg/engine.tar.zst pkg/engine.7z pkg/engine.xz pkg/engine.gz pkg/engine.zst
+Frameworks/VortX.framework/VortX Symbols/VortX.app.dSYM/Contents/Info.plist
+build/prelocalize.zip build/localized-objects.zip build/vortx-engine-1.2.3.zip"
+new_repo artnames
+# shellcheck disable=SC2086
+put_text artnames $ARCHIVE_NAMES
+git -C "$tmp/artnames" add -A
+git -C "$tmp/artnames" commit --quiet -m "archives and packages"
+# shellcheck disable=SC2086
+probe_expect artnames name $ARCHIVE_NAMES
+push_expect_artifact artnames "archive and package names are refused at push time" ""
+
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [ "$failures" -eq 0 ] || exit 1
