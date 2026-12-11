@@ -38,10 +38,34 @@ enum TopShelfWideArtFetcher {
     /// before anything is decoded. A 4K backdrop is well inside it.
     static let maxSourcePixels = 16_777_216
 
-    /// The image types decoded at all. Anything else is refused from its header.
+    /// The image types decoded at all. A body is handed to ImageIO only when its first bytes are those of one of
+    /// these types (`hasDecodableSignature`), and the type ImageIO then reports must be one of them too, checked
+    /// before anything else it reads, the number of frames included.
     private static let decodableTypes: Set<String> = [
         "public.jpeg", "public.png", "org.webmproject.webp", "public.heic", "public.heif",
     ]
+
+    private static let jpegSignature: [UInt8] = [0xFF, 0xD8, 0xFF]
+    private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    private static let riffTag = Array("RIFF".utf8)
+    private static let webpTag = Array("WEBP".utf8)
+    private static let fileTypeTag = Array("ftyp".utf8)
+    /// The major brands of a HEIF still image or image sequence, read at bytes 8 to 11 after `ftyp`.
+    private static let heifBrands: Set<[UInt8]> = Set(["heic", "heix", "mif1", "msf1", "heim", "heis", "hevc"].map {
+        (brand: String) -> [UInt8] in Array(brand.utf8)
+    })
+
+    /// Whether the first bytes of `data` are those of a JPEG, a PNG, a WebP or a HEIF image. Nothing else is
+    /// handed to ImageIO, so a GIF of thousands of frames or another container is refused without being parsed.
+    static func hasDecodableSignature(_ data: Data) -> Bool {
+        let head = [UInt8](data.prefix(12))
+        func has(_ tag: [UInt8], at offset: Int) -> Bool {
+            head.count >= offset + tag.count && Array(head[offset..<(offset + tag.count)]) == tag
+        }
+        if has(jpegSignature, at: 0) || has(pngSignature, at: 0) { return true }
+        if has(riffTag, at: 0) && has(webpTag, at: 8) { return true }
+        return has(fileTypeTag, at: 4) && head.count >= 12 && heifBrands.contains(Array(head[8..<12]))
+    }
 
     private static let jpegType = "public.jpeg"
     private static let jpegQuality = 0.85
@@ -164,10 +188,10 @@ enum TopShelfWideArtFetcher {
     /// from the header alone. Nothing is decoded here.
     private static func inspected(_ data: Data) -> (source: CGImageSource, width: Int, height: Int)? {
         let options = [kCGImageSourceShouldCache: false] as [CFString: Any] as CFDictionary
-        guard !data.isEmpty, data.count <= maxSourceBytes,
+        guard !data.isEmpty, data.count <= maxSourceBytes, hasDecodableSignature(data),
               let source = CGImageSourceCreateWithData(data as CFData, options),
-              CGImageSourceGetCount(source) == 1,
               let type = CGImageSourceGetType(source) as String?, decodableTypes.contains(type),
+              CGImageSourceGetCount(source) == 1,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,

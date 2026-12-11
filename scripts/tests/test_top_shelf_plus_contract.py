@@ -1428,6 +1428,23 @@ def decode_queue_contract(fetcher: str) -> None:
         raise ValueError("a decode does not look at its ticket before it starts")
 
 
+INSPECTED = "private static func inspected("
+
+
+def signature_first_contract(fetcher: str) -> None:
+    """ImageIO reads a body only when its first bytes are those of a type the fetcher decodes.
+
+    A GIF of thousands of frames, or any container ImageIO knows, would otherwise be parsed to count its frames
+    before its type was refused. The signature is checked before an image source is made, and the type the source
+    reports before its frame count.
+    """
+    code = block(scan(fetcher, keep_literals=False), INSPECTED)
+    sniffed, made = code.find("hasDecodableSignature(data)"), code.find("CGImageSourceCreateWithData(")
+    typed, counted = code.find("CGImageSourceGetType("), code.find("CGImageSourceGetCount(")
+    if not 0 <= sniffed < made or not 0 <= made < typed < counted:
+        raise ValueError("ImageIO reads a body before its signature, or counts frames before checking the type")
+
+
 def redirect_contract(fetcher: str) -> None:
     """A redirect is followed only to an https address with a host, and only while the shared budget admits it.
 
@@ -1483,6 +1500,22 @@ def _() -> None:
                                            "        } onCancel: {\n"))
     rejects(decode_queue_contract, changed(fetcher, "        guard ticket?.isCancelled != true,\n              let destination",
                                            "        guard let destination"))
+
+
+@check("ImageIO reads a body only after its signature, and checks the type before counting frames")
+def _() -> None:
+    signature_first_contract(read(FETCHER))
+
+
+@check("an image source made before the signature, or a frame count before the type, is refused")
+def _() -> None:
+    fetcher = read(FETCHER)
+    rejects(signature_first_contract, changed(fetcher, "data.count <= maxSourceBytes, hasDecodableSignature(data),",
+                                              "data.count <= maxSourceBytes,"))
+    rejects(signature_first_contract, changed(fetcher, "              CGImageSourceGetCount(source) == 1,\n", "")
+            .replace("let source = CGImageSourceCreateWithData(data as CFData, options),\n",
+                     "let source = CGImageSourceCreateWithData(data as CFData, options),\n"
+                     "              CGImageSourceGetCount(source) == 1,\n", 1))
 
 
 @check("a fetcher that imports a user interface or shelf framework is refused")

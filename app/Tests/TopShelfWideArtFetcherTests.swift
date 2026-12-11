@@ -145,6 +145,29 @@ check(landscape.map { size($0.prefix(24)) == nil } == true, "a PNG cut off insid
 check(size(tiff) == nil, "a type the fetcher does not decode gives no size")
 check(size(animatedType) == nil, "an animated image type gives no size")
 
+section("the first bytes decide whether ImageIO reads a body at all")
+func bytes(_ values: [UInt8]) -> Data { Data(values) }
+func ascii(_ text: String) -> [UInt8] { Array(text.utf8) }
+let heifBrands = ["heic", "heix", "mif1", "msf1", "heim", "heis", "hevc"]
+check(landscape.map(Fetcher.hasDecodableSignature) == true, "a PNG is read")
+check(Fetcher.encodeJPEG(landscape ?? Data(), maxPixelWidth: 1920).map(Fetcher.hasDecodableSignature) == true,
+      "a JPEG is read")
+check(Fetcher.hasDecodableSignature(bytes(ascii("RIFF") + [0x24, 0, 0, 0] + ascii("WEBPVP8 "))), "a WebP is read")
+check(heifBrands.allSatisfy { (brand: String) -> Bool in
+          Fetcher.hasDecodableSignature(bytes([0, 0, 0, 0x18] + ascii("ftyp" + brand) + [0, 0, 0, 0]))
+      }, "a HEIF file of every image brand is read")
+check(animatedType.map(Fetcher.hasDecodableSignature) == false, "a GIF is never handed to ImageIO, however many frames it has")
+check(tiff.map(Fetcher.hasDecodableSignature) == false, "a TIFF is never handed to ImageIO")
+check(!Fetcher.hasDecodableSignature(notAnImage), "a page is never handed to ImageIO")
+check(!Fetcher.hasDecodableSignature(Data()) && !Fetcher.hasDecodableSignature(bytes([0xFF, 0xD8])),
+      "a body too short for any signature is never handed to ImageIO")
+check(!Fetcher.hasDecodableSignature(bytes(ascii("RIFF") + [0x24, 0, 0, 0] + ascii("WAVEfmt "))),
+      "a RIFF file that is not WebP is never handed to ImageIO")
+check(!Fetcher.hasDecodableSignature(bytes([0, 0, 0, 0x18] + ascii("ftypavif") + [0, 0, 0, 0]))
+          && !Fetcher.hasDecodableSignature(bytes([0, 0, 0, 0x18] + ascii("ftypmp42") + [0, 0, 0, 0])),
+      "a file of another ftyp brand, an AVIF or a video, is never handed to ImageIO")
+check(examined(animatedType, type: "image/gif").end == .refusedType, "a GIF body is refused for its type")
+
 // MARK: Re-encoding
 
 section("one re-encode to JPEG, no wider than the bound, orientation applied")
