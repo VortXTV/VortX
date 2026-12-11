@@ -14,7 +14,12 @@ module WorkflowYaml
   INHERITED_SECRETS = "secrets: inherit"
   NAMED_SECRET = /(?<![\w.-])secrets\.([A-Za-z_][A-Za-z0-9_]*)/i.freeze
   ANY_SECRETS = /(?<![\w.-])secrets(?![\w-])/i.freeze
-  EXPRESSION = /\$\{\{(.*?)\}\}/m.freeze
+  # One step of a property path after a context name: .name, .*, ['name'], [0], [*], or [ followed by an
+  # expression, whose property nothing fixes.
+  PROPERTY = /\A\s*\.\s*([\w-]+|\*)/.freeze
+  QUOTED_INDEX = /\A\s*\[\s*'((?:[^']|'')*)'\s*\]/.freeze
+  FIXED_INDEX = /\A\s*\[\s*(\d+|\*)\s*\]/.freeze
+  OPEN_INDEX = /\A\s*\[/.freeze
 
   module_function
 
@@ -38,9 +43,84 @@ module WorkflowYaml
     end
   end
 
-  # The ${{ }} expressions in text, without their wrappers.
+  # The ${{ }} expressions in text, without their wrappers, found the way the runner's template reader finds
+  # them: from ${{, a single quote opens or closes a string literal, and the expression ends at the first }}
+  # outside one. An expression that never closes runs to the end of the text.
   def expressions(text)
-    text.to_s.scan(EXPRESSION).flatten
+    text = text.to_s
+    found = []
+    start = text.index("${{")
+    until start.nil?
+      finish = expression_end(text, start + 3)
+      found << text[(start + 3)...(finish || text.length)]
+      start = finish && text.index("${{", finish + 2)
+    end
+    found
+  end
+
+  def expression_end(text, from)
+    in_string = false
+    (from...(text.length - 1)).each do |index|
+      if text[index] == "'"
+        in_string = !in_string
+      elsif !in_string && text[index, 2] == "}}"
+        return index
+      end
+    end
+    nil
+  end
+
+  # Every context read in an expression (no ${{ }} wrapper), as its lower-cased property path:
+  # toJSON(github.event.pull_request['title']) gives ["github", "event", "pull_request", "title"]. A step
+  # indexed by an expression is nil, since nothing fixes which property it reads; the index expression is
+  # read in turn. Function names and string literals are not reads.
+  def context_paths(expr)
+    text = expr.to_s
+    paths = []
+    index = 0
+    while index < text.length
+      if text[index] == "'"
+        index = string_end(text, index)
+      elsif text[index].match?(/[A-Za-z_]/) && (index.zero? || !text[index - 1].match?(/[\w.-]/))
+        name = text[index..-1][/\A[A-Za-z_][\w-]*/]
+        index += name.length
+        next if text[index..-1].match?(/\A\s*\(/)
+
+        path, index = property_path(text, index, [name.downcase])
+        paths << path
+      else
+        index += 1
+      end
+    end
+    paths
+  end
+
+  # The index just past the string literal that opens at text[from]; '' inside one is a quote.
+  def string_end(text, from)
+    index = from + 1
+    loop do
+      close = text.index("'", index)
+      return text.length if close.nil?
+      return close + 1 unless text[close + 1] == "'"
+
+      index = close + 2
+    end
+  end
+
+  def property_path(text, index, path)
+    loop do
+      rest = text[index..-1]
+      if (match = rest.match(PROPERTY) || rest.match(FIXED_INDEX))
+        path << match[1].downcase
+      elsif (match = rest.match(QUOTED_INDEX))
+        path << match[1].gsub("''", "'").downcase
+      elsif (match = rest.match(OPEN_INDEX))
+        return [path << nil, index + match.end(0)]
+      else
+        return [path, index]
+      end
+      index += match.end(0)
+    end
   end
 
   # Secret names read anywhere in node (a workflow, a job or any part of one), upper-cased and sorted,

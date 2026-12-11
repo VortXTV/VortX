@@ -20,8 +20,11 @@ class WorkflowPolicyTest < Minitest::Test
   ROOT = File.expand_path("../..", __dir__)
   WORKFLOWS = File.join(ROOT, ".github/workflows")
 
-  # The secrets each deployment environment holds. SYMBOL_VAULT_TOKEN stays listed until the symbol vault
-  # moves to the App credential.
+  # The secrets each deployment environment holds or is about to hold. Two engine-ci names are listed ahead
+  # of the environment and not held yet: SYMBOL_VAULT_TOKEN, which stays listed until the symbol vault moves
+  # to the App credential (Task 16), and VORTX_BIN_APP_PRIVATE_KEY, which arrives with the App (Task 18), as
+  # does the engine-bin-publish environment itself. Until then this test cannot flag a read of either name in
+  # engine-ci, and such a read resolves to an empty value.
   ENV_SECRETS = {
     "engine-ci" => %w[
       ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
@@ -36,16 +39,39 @@ class WorkflowPolicyTest < Minitest::Test
   PR_TARGET_FILES = %w[cla.yml engine-leak-guard-pr.yml].freeze
   PRODUCTION_IDENTITY = "vortx.debug.productionIdentity"
 
-  # A checkout ref or repository that names pull request code.
-  PULL_REQUEST_REF = %r{github\.event\.pull_request|github\.event\.number|github\.head_ref|refs/pull/}i.freeze
-  # A command that puts other commits into the working tree. A pull_request_target job reads pull request
-  # commits only as git data, so it has no use for any of these, and a ref can name a pull request
-  # indirectly (FETCH_HEAD, a local ref written by the data fetch, a variable).
-  WORKTREE_SWITCH = /\bgit(?:\s+-[Cc]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+(?:checkout|switch|worktree\s+add)\b|\bgh\s+pr\s+checkout\b/.freeze
-  # Text a pull request author or commenter controls. Interpolated into a script it runs as code; it may
-  # reach a step only through env.
-  UNTRUSTED_TEXT = /\bgithub\.head_ref\b|\bgithub\.event\.[\w.*\[\]]*?\.(?:body|title|message|page_name|
-                    head\.(?:ref|label|repo\.default_branch)|author\.(?:name|email))\b/ix.freeze
+  # The only ref and repository a pull_request_target checkout may name: the base repository's own branch or
+  # commit. Any other value can name pull request code, directly or through a value set earlier (an event
+  # field such as after, env, a step output).
+  BASE_CHECKOUT = {
+    "ref" => %w[github.event.repository.default_branch github.base_ref github.sha].freeze,
+    "repository" => %w[github.repository].freeze
+  }.freeze
+  SOLE_EXPRESSION = /\A\$\{\{\s*([\w.-]+)\s*\}\}\z/.freeze
+  # The git subcommands a pull_request_target run may use. It reads pull request commits only as git data,
+  # and a ref can name a pull request indirectly (FETCH_HEAD, a local ref written by the data fetch, a
+  # variable), so every subcommand that can put other commits into the working tree is refused by omission.
+  READ_ONLY_GIT = %w[fetch rev-list rev-parse log diff ls-tree cat-file show merge-base for-each-ref config].freeze
+  # git's global options that take the next word as their value.
+  GIT_VALUE_OPTIONS = %w[-C -c --git-dir --work-tree --namespace --super-prefix --config-env --attr-source].freeze
+  # gh commands that put other commits on disk.
+  GH_CHECKOUTS = [%w[pr checkout], %w[repo clone]].freeze
+  # A git or gh word that is not part of a longer name, a path segment or a URL. Case-insensitive, since a
+  # macOS runner's file system is.
+  TOOL_WORD = %r{(?<![\w.-])(git|gh)(?![\w./@:-])}i.freeze
+  # Unquoted characters that end a simple shell command.
+  COMMAND_END = ";&|()<>`\n"
+  # Event fields a pull_request_target script may interpolate: numbers, commit ids and the base repository's
+  # default branch. Every other event field, github.head_ref and the whole github context can carry text a
+  # pull request author or commenter wrote, which interpolated into a script runs as code; it reaches a step
+  # only through env, read there as a shell variable.
+  EVENT_SCALARS = %w[
+    github.event.number github.event.pull_request.number github.event.pull_request.id
+    github.event.pull_request.head.sha github.event.pull_request.base.sha
+    github.event.repository.default_branch github.event.repository.id
+    github.event.issue.number github.event.comment.id
+  ].freeze
+  # Contexts that hold whatever an earlier step, job or caller put there, which can be pull request text.
+  CARRIED_CONTEXTS = %w[env steps needs matrix inputs].freeze
 
   def workflows
     @workflows ||= WorkflowYaml.all(WORKFLOWS)
@@ -115,6 +141,8 @@ class WorkflowPolicyTest < Minitest::Test
   end
 
   # Rule S8: a pull_request_target workflow never runs pull request code and reads no secret but GITHUB_TOKEN.
+  # Everything it runs is in its own steps, where these rules can read it: a called workflow or a local action
+  # runs in the same context (the event, the token, the secrets of any environment it names) unchecked.
   def pull_request_code_violations(file, spec)
     found = []
     secrets = WorkflowYaml.secret_names(spec)
@@ -122,23 +150,138 @@ class WorkflowPolicyTest < Minitest::Test
       found << "#{file}: reads #{secrets.join(', ')}; a pull_request_target workflow may read only GITHUB_TOKEN"
     end
     jobs_of(spec).each do |id, job|
+      if job.key?("uses")
+        found << "#{file} job #{id}: calls #{job['uses']}, which runs in this pull_request_target context " \
+                 "where these rules do not read it; put its steps in this job"
+      end
       steps_of(job).each_with_index do |step, index|
-        where = "#{file} job #{id} step #{index + 1}"
-        with = step["with"].is_a?(Hash) ? step["with"] : {}
-        if step["uses"].to_s.match?(%r{\Aactions/checkout@}i) &&
-           %w[ref repository].any? { |key| with[key].to_s.match?(PULL_REQUEST_REF) }
-          found << "#{where}: checks out pull request code"
-        end
-        if step["run"].to_s.match?(WORKTREE_SWITCH)
-          found << "#{where}: changes the working tree with git; read pull request commits only as data"
-        end
-        scripts = [step["run"], with["script"]].compact.map(&:to_s)
-        if scripts.any? { |text| WorkflowYaml.expressions(text).any? { |expr| expr.match?(UNTRUSTED_TEXT) } }
-          found << "#{where}: interpolates pull request or comment text into a script; pass it through env"
-        end
+        found.concat(pull_request_step_violations("#{file} job #{id} step #{index + 1}", step))
       end
     end
     found
+  end
+
+  def pull_request_step_violations(where, step)
+    found = []
+    uses = step["uses"].to_s.strip
+    with = action_inputs(step)
+    if uses.start_with?("./")
+      found << "#{where}: runs the local action #{uses}, which these rules do not read; put its steps here"
+    end
+    if uses.match?(%r{\Aactions/checkout@}i)
+      named = BASE_CHECKOUT.keys.reject do |key|
+        with[key].all? { |value| base_checkout_value?(value, BASE_CHECKOUT.fetch(key)) }
+      end
+      found << "#{where}: checks out a #{named.join(' and ')} other than the base repository's own" unless named.empty?
+    end
+    writes = tree_writing_commands(step["run"])
+    unless writes.empty?
+      found << "#{where}: runs #{writes.join(', ')}; a pull_request_target job reads pull request commits only " \
+               "as data (git #{READ_ONLY_GIT.join(', ')})"
+    end
+    scripts = [step["run"], step["shell"]] + with["script"]
+    reads = scripts.flat_map { |script| interpolated_reads(script) }.uniq
+    unless reads.empty?
+      found << "#{where}: interpolates #{reads.join(', ')} into a script; pass pull request text through env " \
+               "and read it as a shell variable"
+    end
+    found
+  end
+
+  # A step's with values by lower-cased input name: the runner hands an action each input as
+  # INPUT_<NAME in upper case>, so Ref and ref reach actions/checkout as the same input.
+  def action_inputs(step)
+    inputs = Hash.new { |_, _| [] }
+    with = step["with"].is_a?(Hash) ? step["with"] : {}
+    with.each { |name, value| inputs[name.to_s.downcase] += [value] }
+    inputs
+  end
+
+  # An absent checkout input keeps the base; a set one must be exactly one of the allowed expressions.
+  def base_checkout_value?(value, allowed)
+    return true if value.nil? || value.to_s.strip.empty?
+
+    match = value.to_s.strip.match(SOLE_EXPRESSION)
+    !match.nil? && allowed.include?(match[1].downcase)
+  end
+
+  # The git subcommands and gh checkouts in a run script that are not read-only, as "git <subcommand>".
+  def tree_writing_commands(script)
+    text = script.to_s.gsub(/\\\r?\n/, " ")
+    found = []
+    text.scan(TOOL_WORD) do
+      match = Regexp.last_match
+      words = shell_words(text[match.end(0)..-1])
+      if match[1].casecmp?("git")
+        subcommand = git_subcommand(words)
+        found << "git #{subcommand}" unless subcommand.nil? || READ_ONLY_GIT.include?(subcommand)
+      else
+        command = words.reject { |word| word.start_with?("-") }.first(2)
+        found << "gh #{command.join(' ')}" if GH_CHECKOUTS.include?(command)
+      end
+    end
+    found.uniq
+  end
+
+  # The word after git's global options, or nil when there is none (git --version).
+  def git_subcommand(words)
+    index = 0
+    while index < words.size && words[index].start_with?("-")
+      index += GIT_VALUE_OPTIONS.include?(words[index]) ? 2 : 1
+    end
+    words[index]
+  end
+
+  # The words of the simple shell command at the start of text, with quotes and backslashes resolved; it
+  # ends at an unquoted operator or newline. An expansion stays as written ($), which no allowlist holds.
+  def shell_words(text)
+    words = []
+    word = nil
+    quote = nil
+    index = 0
+    while index < text.length
+      char = text[index]
+      if quote
+        if char == quote
+          quote = nil
+        elsif quote == '"' && char == "\\" && index + 1 < text.length
+          index += 1
+          word << text[index]
+        else
+          word << char
+        end
+      elsif char == "'" || char == '"'
+        quote = char
+        word ||= +""
+      elsif COMMAND_END.include?(char)
+        break
+      elsif char.match?(/\s/)
+        words << word if word
+        word = nil
+      elsif char == "\\" && index + 1 < text.length
+        index += 1
+        word = (word || +"") << text[index]
+      else
+        word = (word || +"") << char
+      end
+      index += 1
+    end
+    words << word if word
+    words
+  end
+
+  # The context reads in a script's expressions that can carry pull request or comment text.
+  def interpolated_reads(script)
+    paths = WorkflowYaml.expressions(script).flat_map { |expr| WorkflowYaml.context_paths(expr) }
+    paths.select { |path| untrusted_read?(path) }.map { |path| path.map { |step| step || "[...]" }.join(".") }
+  end
+
+  def untrusted_read?(path)
+    return CARRIED_CONTEXTS.include?(path.first) unless path.first == "github"
+    return true if path.size == 1 || path[1].nil? || path[1] == "head_ref"
+    return false unless path[1] == "event"
+
+    path.include?(nil) || !EVENT_SCALARS.include?(path.join("."))
   end
 
   # Rule S8: an explicit token scope at the top of every workflow, and write-all nowhere.
@@ -286,6 +429,15 @@ class WorkflowPolicyTest < Minitest::Test
     }.each do |label, (from, to)|
       assert_fires_once(label, rule.call(mutate(SECRET_BASE, from, to)))
     end
+
+    # The runner ends an expression at the first }} outside a string literal, so a }} inside one hides nothing.
+    no_environment = mutate(SECRET_BASE, "    environment: engine-ci\n", "")
+    {
+      "a secret read by index after a quoted }}" => "TOKEN: ${{ format('}}{0}', secrets['ENGINE_REPO_TOKEN']) }}",
+      "the whole secrets context after a quoted }}" => "TOKEN: ${{ format('}}{0}', toJSON(secrets)) }}"
+    }.each do |label, to|
+      assert_fires_once(label, rule.call(mutate(no_environment, "TOKEN: ${{ secrets.ENGINE_REPO_TOKEN }}", to)))
+    end
   end
 
   def test_unknown_secret_names_fail
@@ -351,6 +503,146 @@ class WorkflowPolicyTest < Minitest::Test
     }.each do |label, (from, to)|
       assert_fires_once(label, rule.call(mutate(PR_TARGET_BASE, from, to)))
     end
+  end
+
+  # A called workflow or a local action runs in the caller's pull_request_target context (its event, its
+  # token, and the secrets of any environment it names), but these rules read only the caller's steps.
+  def test_pull_request_target_jobs_call_no_other_workflow_or_local_action
+    rule = ->(text) { pull_request_code_violations("fixture.yml", fixture(text)) }
+    jobs = "jobs:\n  scan:\n"
+    step = "      - name: Fetch the pull request head as data\n"
+    {
+      "a local reusable workflow" => [jobs, "jobs:\n  check:\n    uses: ./.github/workflows/cla-check.yml\n  scan:\n"],
+      "a remote reusable workflow" =>
+        [jobs, "jobs:\n  check:\n    uses: example/shared/.github/workflows/scan.yml@#{'0' * 40}\n  scan:\n"],
+      "a local action" => [step, "      - uses: ./.github/actions/scan\n#{step}"],
+      "a local action at the root" => [step, "      - uses: ./\n#{step}"]
+    }.each do |label, (from, to)|
+      assert_fires_once(label, rule.call(mutate(PR_TARGET_BASE, from, to)))
+    end
+  end
+
+  def test_pull_request_target_checkout_names_only_the_base
+    rule = ->(text) { pull_request_code_violations("fixture.yml", fixture(text)) }
+    default_ref = "ref: ${{ github.event.repository.default_branch }}"
+    credentials = "persist-credentials: false"
+    {
+      "no ref" => ["          #{default_ref}\n", ""],
+      "the base ref" => [default_ref, "ref: ${{ github.base_ref }}"],
+      "the base commit" => [default_ref, "ref: ${{ github.sha }}"],
+      "the default branch without spaces" => [default_ref, "ref: ${{github.event.repository.default_branch}}"],
+      "the base repository" => [credentials, "repository: ${{ github.repository }}\n          #{credentials}"]
+    }.each do |label, (from, to)|
+      assert_clean(label, rule.call(mutate(PR_TARGET_BASE, from, to)))
+    end
+    {
+      "the event after sha" => [default_ref, "ref: ${{ github.event.after }}"],
+      "a ref from env" => [default_ref, "ref: ${{ env.HEAD_SHA }}"],
+      "a ref from a step output" => [default_ref, "ref: ${{ steps.pr.outputs.sha }}"],
+      "a repository from env" => [credentials, "repository: ${{ env.HEAD_REPO }}\n          #{credentials}"],
+      "an input name in another case" => [credentials, "Ref: ${{ github.event.after }}\n          #{credentials}"]
+    }.each do |label, (from, to)|
+      assert_fires_once(label, rule.call(mutate(PR_TARGET_BASE, from, to)))
+    end
+  end
+
+  def test_pull_request_target_git_reads_commits_only_as_data
+    rule = ->(text) { pull_request_code_violations("fixture.yml", fixture(text)) }
+    fetch = %(git log -1 --format=%H refs/remotes/pr/head\n)
+    with_command = ->(command) { mutate(PR_TARGET_BASE, fetch, "#{fetch}          #{command}\n") }
+    [
+      %(commits=$(git rev-list refs/remotes/pr/head --not "origin/${DEFAULT_BRANCH}")),
+      %(git -C "$GITHUB_WORKSPACE" diff --name-only HEAD refs/remotes/pr/head),
+      "git --no-pager show --stat refs/remotes/pr/head",
+      "git -c core.quotepath=off ls-tree -r --name-only refs/remotes/pr/head",
+      "git cat-file -t refs/remotes/pr/head",
+      "git merge-base HEAD refs/remotes/pr/head",
+      "git for-each-ref refs/remotes/pr",
+      "git rev-parse refs/remotes/pr/head",
+      "git config --get remote.origin.url",
+      "git --version",
+      "gh pr view \"$PR_NUMBER\" --json number"
+    ].each do |command|
+      assert_clean(command, rule.call(with_command.call(command)))
+    end
+    [
+      "git reset --hard refs/remotes/pr/head",
+      "git restore --source=refs/remotes/pr/head --worktree -- .",
+      "git merge --ff-only refs/remotes/pr/head",
+      %(git pull origin "pull/${PR_NUMBER}/head"),
+      %(git clone "$HEAD_REPO_URL" pr),
+      "git archive refs/remotes/pr/head | tar -x",
+      %(git --work-tree "$GITHUB_WORKSPACE" checkout refs/remotes/pr/head -- .),
+      "git -c advice.detachedHead=false \\\n          checkout refs/remotes/pr/head",
+      "git read-tree -u --reset refs/remotes/pr/head",
+      "git apply pr.patch",
+      "git am pr.mbox",
+      "git cherry-pick refs/remotes/pr/head",
+      "git rebase refs/remotes/pr/head",
+      "git stash pop",
+      "git submodule update --init --remote",
+      "git --git-dir .git checkout refs/remotes/pr/head",
+      %(git "checkout" refs/remotes/pr/head),
+      "/usr/bin/git checkout refs/remotes/pr/head",
+      "head=$(git checkout refs/remotes/pr/head)",
+      "git $(printf checkout) refs/remotes/pr/head",
+      %(gh repo clone "$HEAD_REPO" pr)
+    ].each do |command|
+      assert_fires_once(command, rule.call(with_command.call(command)))
+    end
+  end
+
+  def test_pull_request_target_scripts_interpolate_no_pull_request_text
+    rule = ->(text) { pull_request_code_violations("fixture.yml", fixture(text)) }
+    title = '"$PR_TITLE"'
+    [
+      '"${{ github.event.pull_request.number }}"',
+      '"${{ github.event.pull_request.head.sha }}"',
+      '"${{ github.event.repository.default_branch }}"',
+      '"${{ github.repository }}"',
+      '"${{ runner.temp }}"',
+      %("${{ 'literal text' }}")
+    ].each do |to|
+      assert_clean(to, rule.call(mutate(PR_TARGET_BASE, title, to)))
+    end
+    [
+      "'${{ toJSON(github.event.pull_request) }}'",
+      "'${{ toJSON(github.event) }}'",
+      "'${{ toJSON(github) }}'",
+      %("${{ github.event.pull_request['title'] }}"),
+      %("${{ github.event.pull_request.head['ref'] }}"),
+      %("${{ github[format('{0}', 'event')].pull_request.title }}"),
+      '"${{ github . event . pull_request . title }}"',
+      '"${{ github.event.pull_request.*.title }}"',
+      %("${{ format('}}{0}', github.event.pull_request.title) }}"),
+      '"${{ env.PR_TITLE }}"',
+      '"${{ steps.pr.outputs.title }}"',
+      '"${{ needs.meta.outputs.title }}"'
+    ].each do |to|
+      assert_fires_once(to, rule.call(mutate(PR_TARGET_BASE, title, to)))
+    end
+    comment = "context.payload.comment ? context.payload.comment.body : ''"
+    assert_fires_once("the comment as JSON in a script",
+                      rule.call(mutate(PR_TARGET_BASE, comment, "'${{ toJSON(github.event.comment) }}'")))
+    assert_fires_once("a script input name in another case",
+                      rule.call(mutate(mutate(PR_TARGET_BASE, "script: |", "Script: |"),
+                                       comment, "'${{ toJSON(github.event.comment) }}'")))
+    assert_fires_once("the title in a custom shell",
+                      rule.call(mutate(PR_TARGET_BASE, "        run: |\n",
+                                       "        shell: bash -c \"${{ github.event.pull_request.title }}\" {0}\n" \
+                                       "        run: |\n")))
+  end
+
+  def test_expression_scanner_reads_like_the_runner
+    assert_equal [" format('}}{0}', x) ", " y "], WorkflowYaml.expressions("a ${{ format('}}{0}', x) }} b ${{ y }}")
+    assert_equal [" 'it''s }}' "], WorkflowYaml.expressions("${{ 'it''s }}' }}")
+    assert_equal [" unclosed }"], WorkflowYaml.expressions("${{ unclosed }")
+    assert_equal [%w[github event pull_request title], %w[secrets x]],
+                 WorkflowYaml.context_paths("format('{0} {1}', github.event.pull_request['title'], SECRETS.X)")
+    assert_equal [%w[github event], ["github", nil], %w[env]],
+                 WorkflowYaml.context_paths("toJSON(github . event) || github[env].sha")
+    assert_equal [%w[github event pull_request labels 0 name]],
+                 WorkflowYaml.context_paths("github.event.pull_request.labels[0].name == 'it''s github.head_ref'")
   end
 
   def test_every_workflow_declares_top_level_permissions
