@@ -980,6 +980,62 @@ struct PreparedEpisodeRetentionPolicyTests {
                 .sequence == 1,
             "the following episode prepares normally"
         )
+
+        // A slow raw torrent warm is not retained (2026-12-12: the prepared torrent's 8 MiB head took 14.3 s,
+        // about 0.56 MiB/s, and the advance then sat 24.6 s in open). HTTP values are never gated.
+        let warmHead = 8 * 1_024 * 1_024
+        expect(
+            PreparedTorrentAdmissionPolicy.warmHeadBytes == warmHead
+                && PreparedTorrentAdmissionPolicy.warmHeadMaxSeconds == 6,
+            "a prepared raw torrent must deliver its 8 MiB head within 6 s"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: 14.3),
+            "the incident's 14.3 s raw torrent head warm is refused"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: 3),
+            "a raw torrent whose 8 MiB head arrives in 3 s is kept"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: false, bytes: warmHead, elapsed: 20),
+            "an HTTP value is not gated by its warm time"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: 4 * 1_024 * 1_024, elapsed: 2),
+            "a raw torrent head that came back short is refused however fast it was"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: 6)
+                && !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: 6.01),
+            "the gate refuses only a head that took longer than 6 s"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: 0, elapsed: 0)
+                && !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: .nan)
+                && !PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true, bytes: warmHead, elapsed: -1),
+            "a raw torrent with no warm, or with an unmeasurable one, is refused"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: false, bytes: 0, elapsed: .infinity),
+            "an HTTP value that skipped or failed its warm is still not gated"
+        )
+        let tvHead = 32 * 1_024 * 1_024
+        expect(
+            PreparedTorrentAdmissionPolicy.admitsWarm(
+                rawTorrent: true, bytes: tvHead, elapsed: 20, requestedBytes: tvHead
+            )
+                && !PreparedTorrentAdmissionPolicy.admitsWarm(
+                    rawTorrent: true, bytes: tvHead, elapsed: 57, requestedBytes: tvHead
+                ),
+            "the tvOS 32 MiB head is held to the same rate (24 s), so 0.56 MiB/s is refused there too"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.admitsWarm(
+                rawTorrent: true, bytes: warmHead, elapsed: 1, requestedBytes: tvHead
+            ),
+            "a tvOS head that came back short of its 32 MiB is refused"
+        )
         print("ALL PASS (\(passed) checks)")
     }
 }

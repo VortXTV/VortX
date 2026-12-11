@@ -116,6 +116,22 @@ struct PreparedEpisodeRefreshWiringTests {
             "the bounded range warm reports a refused status to the player"
         )
 
+        // A raw torrent whose prepared head warm is slow or short is not kept: prepare fails into the normal
+        // retries and its deferred cleanup retires the engine once.
+        let prepare = region(preparer, from: "private func prepare(", to: "private struct AuxiliarySnapshot")
+        expect(!prepare.isEmpty, "the preparer's prepare region is present")
+        expect(
+            precedes(prepare, "let warmStarted = ProcessInfo.processInfo.systemUptime", "BoundedRangeWarmup.fetch(snapshot")
+                && prepare.contains("let warmElapsed = ProcessInfo.processInfo.systemUptime - warmStarted"),
+            "prepare times the bounded head warm"
+        )
+        expect(
+            prepare.contains("PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: rawTorrent")
+                && precedes(prepare, "PreparedTorrentAdmissionPolicy.admitsWarm(", "retainLease = true")
+                && prepare.contains("next prepare torrent warm refused"),
+            "prepare refuses a slow or short raw torrent warm before it retains the engine, and logs it"
+        )
+
         // Both iOS and macOS lanes wire the rewarm.
         expect(
             detail.contains("rewarmNextEpisode: launch.downloadedPlayback == nil")
@@ -136,6 +152,20 @@ struct PreparedEpisodeRefreshWiringTests {
             tvWarm.contains("let url = pre.url") && !tvWarm.contains("resolvePreloadedEpisode")
                 && !tvWarm.contains("rankedCandidates("),
             "the tvOS transport warm re-warms the held pick and never re-resolves"
+        )
+        // tvOS applies the same rate gate to its 32 MiB head: a slow or short raw torrent is discarded, and the
+        // credits attempt may prepare again.
+        expect(
+            precedes(tvWarm, "let warmStarted = ProcessInfo.processInfo.systemUptime", "BoundedRangeWarmup.fetch(")
+                && tvWarm.contains("PreparedTorrentAdmissionPolicy.admitsWarm(")
+                && tvWarm.contains("requestedBytes: Self.nextEpisodeLibmpvWarmPrefixBytes")
+                && precedes(tvWarm, "PreparedTorrentAdmissionPolicy.admitsWarm(", "let retained = await MainActor.run"),
+            "the tvOS transport warm times its head and gates a raw torrent before keeping it"
+        )
+        expect(
+            tvWarm.contains("discardPreparedEpisode(pre, reason: \"slow raw torrent warm\")")
+                && tvWarm.contains("preload torrent warm refused"),
+            "tvOS discards a slow or short raw torrent and logs it"
         )
 
         if failed.isEmpty {
