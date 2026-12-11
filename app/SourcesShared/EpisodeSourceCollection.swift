@@ -158,8 +158,85 @@ enum EpisodeRefindCompletionPolicy {
 /// Each call owns its auxiliary publishers, so cancellation/ABA cleanup cannot clear another request.
 enum EpisodeSourceCollection {
     @TaskLocal static var receipt: EpisodeSourceReceipt?
-    typealias Fetch = @Sendable (StreamSource, String, TimeInterval) async -> CoreStreamSourceGroup?
-    typealias MetadataFetch = @Sendable (StreamSource, String, String, TimeInterval) async -> CoreStreamSourceGroup?
+
+    /// One add-on resource answer. The HTTP status is kept so the binge diagnostics can say why the
+    /// remembered add-on supplied nothing.
+    enum Reply: Sendable {
+        /// The add-on answered with this status; `group` holds the episode's rows, nil when it had none.
+        case answered(statusCode: Int, group: CoreStreamSourceGroup?)
+        /// The request's own timeout ended it.
+        case timedOut
+        /// No usable answer: an invalid address, a transport error or a cancellation.
+        case failed
+
+        var group: CoreStreamSourceGroup? {
+            if case .answered(_, let group) = self { return group }
+            return nil
+        }
+    }
+
+    /// What the remembered add-on contributed to one collection. Logged once per collection, by token only.
+    enum WantedAddonOutcome: Equatable, Sendable {
+        /// No installed add-on carries the remembered name (not installed, or renamed).
+        case notInstalled
+        /// Installed, but it serves neither streams nor metadata for this video.
+        case noRequest
+        case rows(Int)
+        /// A 2xx answer with no rows for the episode.
+        case empty(statusCode: Int)
+        case httpStatus(Int)
+        case failed
+        case timedOut
+        /// The shared batch ended before the remembered add-on's own cap.
+        case batchCut
+        /// The attempt itself was cancelled.
+        case cancelled
+
+        /// Rows win. Otherwise the first reason the answer was not a clean empty one: the attempt's own
+        /// cancellation, a request with no reply (the batch or its own cap ended it), a request timeout, a
+        /// refusal, a transport failure. A clean 2xx answer with no rows for the episode comes last.
+        static func classify(rows: Int, replies: [Reply?], cancelled: Bool, cutByBatch: Bool) -> WantedAddonOutcome {
+            if rows > 0 { return .rows(rows) }
+            guard !replies.isEmpty else { return .noRequest }
+            if cancelled { return .cancelled }
+            var empty: Int?
+            var refused: Int?
+            var unanswered = false
+            var timedOut = false
+            var failed = false
+            for reply in replies {
+                switch reply {
+                case .answered(let statusCode, _)?:
+                    if (200..<300).contains(statusCode) { empty = empty ?? statusCode } else { refused = refused ?? statusCode }
+                case .timedOut?: timedOut = true
+                case .failed?: failed = true
+                case nil: unanswered = true
+                }
+            }
+            if unanswered { return cutByBatch ? .batchCut : .timedOut }
+            if timedOut { return .timedOut }
+            if let refused { return .httpStatus(refused) }
+            if failed { return .failed }
+            return .empty(statusCode: empty ?? 0)
+        }
+
+        var logValue: String {
+            switch self {
+            case .notInstalled: return "notInstalled"
+            case .noRequest: return "noRequest"
+            case .rows(let count): return "rows:\(count)"
+            case .empty(let statusCode): return "empty:\(statusCode)"
+            case .httpStatus(let statusCode): return "http:\(statusCode)"
+            case .failed: return "failed"
+            case .timedOut: return "timeout"
+            case .batchCut: return "batchCut"
+            case .cancelled: return "cancelled"
+            }
+        }
+    }
+
+    typealias Fetch = @Sendable (StreamSource, String, TimeInterval) async -> Reply
+    typealias MetadataFetch = @Sendable (StreamSource, String, String, TimeInterval) async -> Reply
     @MainActor
     static func collect(seriesID: String, videoID: String, season: Int?, episode: Int?, title: String?,
                         defaultVideoID: String? = nil, sources: [StreamSource], wantedAddon: String?,
@@ -192,9 +269,10 @@ enum EpisodeSourceCollection {
             EpisodeSourceProvider(source: $0.source, videoID: $0.videoID, streamID: $0.streamID,
                                   metadataID: $0.metadataID == seriesID ? $0.metadataID : nil)
         }
+        // The cold path keeps the remembered add-on inside its twenty-second batch: the viewer is waiting.
         async let raw = rawGroups(providers: exactProviders, episodeID: videoID, wantedAddon: wantedAddon,
                                  deadline: deadline, fetchBudget: SourceSettlementPolicy.maximumWait,
-                                 fetch: fetch, fetchMetadata: fetchMetadata)
+                                 wantedAddonReserve: nil, fetch: fetch, fetchMetadata: fetchMetadata)
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex, isSignedIn: isSignedIn)
         mediaServers.refresh(imdb: titleID, season: season, episode: episode, title: title, publicationTarget: mediaTarget)
         while !Task.isCancelled && isCurrent() {
@@ -228,10 +306,12 @@ enum EpisodeSourceCollection {
     static func rawGroups(sources: [StreamSource], episodeID: String, wantedAddon: String?, deadline: TimeInterval,
                           attemptSequence: Int = 1,
                           fetchBudget: TimeInterval = NextEpisodePreparationBudget.addonFetchBudget,
+                          wantedAddonReserve: TimeInterval? = NextEpisodePreparationBudget.wantedAddonResolutionReserve,
                           fetch: @escaping Fetch = { await fetchStreams($0, episodeID: $1, timeout: $2) }) async -> [CoreStreamSourceGroup] {
         await rawGroups(providers: sources.map { EpisodeSourceProvider(source: $0, videoID: episodeID, streamID: episodeID, metadataID: nil) },
                         episodeID: episodeID, wantedAddon: wantedAddon, deadline: deadline,
-                        attemptSequence: attemptSequence, fetchBudget: fetchBudget, fetch: fetch)
+                        attemptSequence: attemptSequence, fetchBudget: fetchBudget,
+                        wantedAddonReserve: wantedAddonReserve, fetch: fetch)
     }
 
     private struct ResourceWork: Sendable {
@@ -240,16 +320,22 @@ enum EpisodeSourceCollection {
         let metadataID: String?
     }
 
+    /// `wantedAddonReserve` lets the remembered add-on answer after the shared batch, up to the deadline less
+    /// that reserve (`NextEpisodePreparationBudget.wantedAddonWindow`). Nil keeps it inside the batch.
     static func rawGroups(providers: [EpisodeSourceProvider], episodeID: String, wantedAddon: String?, deadline: TimeInterval,
                           attemptSequence: Int = 1,
                           fetchBudget: TimeInterval = NextEpisodePreparationBudget.addonFetchBudget,
+                          wantedAddonReserve: TimeInterval? = NextEpisodePreparationBudget.wantedAddonResolutionReserve,
                           fetch: @escaping Fetch = { await fetchStreams($0, episodeID: $1, timeout: $2) },
                           fetchMetadata: @escaping MetadataFetch = { await fetchMetadataStreams($0, titleID: $1, episodeID: $2, timeout: $3) }) async -> [CoreStreamSourceGroup] {
-        let remaining = max(0, min(fetchBudget, deadline - ProcessInfo.processInfo.systemUptime))
+        let started = ProcessInfo.processInfo.systemUptime
+        let untilDeadline = deadline - ProcessInfo.processInfo.systemUptime
+        let remaining = max(0, min(fetchBudget, untilDeadline))
         guard remaining > 0, !Task.isCancelled, !episodeID.isEmpty else { return [] }
+        let wantedIndex = wantedAddon.flatMap { wanted in providers.firstIndex { $0.source.name.caseInsensitiveCompare(wanted) == .orderedSame } }
         let order = PreloadProviderRotation.order(count: providers.count, attemptSequence: attemptSequence,
             stride: NextEpisodePreparationBudget.providerRotationStride,
-            prioritizedIndex: wantedAddon.flatMap { wanted in providers.firstIndex { $0.source.name.caseInsensitiveCompare(wanted) == .orderedSame } })
+            prioritizedIndex: wantedIndex)
         // Pool resource requests, rather than doubling network concurrency for mixed-capability providers.
         // Metadata precedes stream within each provider, matching the existing detail projection contract.
         let work = order.flatMap { index -> [ResourceWork] in
@@ -264,22 +350,62 @@ enum EpisodeSourceCollection {
             }
             return requests
         }
-        let fetched: [CoreStreamSourceGroup?] = await BoundedPreloadWorkPool.map(work,
-            limit: NextEpisodePreparationBudget.addonConcurrencyLimit,
-            timeoutNanoseconds: UInt64(remaining * 1_000_000_000),
-            operationTimeoutFor: { UInt64(NextEpisodePreparationBudget.requestTimeout(addon: $0.source.name, wantedAddon: wantedAddon) * 1_000_000_000) }
-        ) { request in
-            let timeout = NextEpisodePreparationBudget.requestTimeout(addon: request.source.name, wantedAddon: wantedAddon)
+        // The remembered add-on is often an aggregator slower than the shared batch. When the attempt leaves it
+        // more time than the batch, its requests run beside the batch until the deadline less the resolution
+        // reserve. The batch keeps every other add-on's request cap and narrows by the remembered add-on's
+        // requests, so the device still runs at most five add-on requests at once.
+        let window: TimeInterval? = if wantedIndex == nil { nil } else {
+            NextEpisodePreparationBudget.wantedAddonWindow(batch: remaining, untilDeadline: untilDeadline,
+                                                           reserve: wantedAddonReserve)
+        }
+        var batchWork: [ResourceWork] = []
+        var windowWork: [ResourceWork] = []
+        for request in work {
+            if window != nil && request.providerIndex == wantedIndex { windowWork.append(request) } else { batchWork.append(request) }
+        }
+        let perform: @Sendable (ResourceWork, TimeInterval) async -> Reply = { (request: ResourceWork, timeout: TimeInterval) async -> Reply in
             if let titleID = request.metadataID { return await fetchMetadata(request.source, titleID, episodeID, timeout) }
             return await fetch(request.source, episodeID, timeout)
         }
+        let ownWindow = window ?? 0
+        async let windowReplies: [Reply?] = BoundedPreloadWorkPool.map(windowWork,
+            limit: windowWork.count,
+            timeoutNanoseconds: UInt64(ownWindow * 1_000_000_000),
+            operationTimeoutNanoseconds: UInt64(ownWindow * 1_000_000_000)
+        ) { (request: ResourceWork) async -> Reply? in
+            await perform(request, ownWindow)
+        }
+        let batchReplies: [Reply?] = await BoundedPreloadWorkPool.map(batchWork,
+            limit: max(1, NextEpisodePreparationBudget.addonConcurrencyLimit - windowWork.count),
+            timeoutNanoseconds: UInt64(remaining * 1_000_000_000),
+            operationTimeoutFor: { (request: ResourceWork) -> UInt64? in
+                UInt64(NextEpisodePreparationBudget.requestTimeout(addon: request.source.name, wantedAddon: wantedAddon) * 1_000_000_000)
+            }
+        ) { (request: ResourceWork) async -> Reply? in
+            await perform(request, NextEpisodePreparationBudget.requestTimeout(addon: request.source.name, wantedAddon: wantedAddon))
+        }
+        let answered = Array(zip(batchWork, batchReplies)) + Array(zip(windowWork, await windowReplies))
         var groups = Array<CoreStreamSourceGroup?>(repeating: nil, count: providers.count)
-        for (request, result) in zip(work, fetched) {
-            guard let result, !result.streams.isEmpty else { continue }
+        for (request, reply) in answered {
+            guard let result = reply?.group, !result.streams.isEmpty else { continue }
             let index = request.providerIndex, source = request.source
             var streams = groups[index]?.streams ?? []
             for stream in result.streams where !streams.contains(stream) { streams.append(stream) }
             groups[index] = CoreStreamSourceGroup(id: source.base, addon: source.name, streams: streams)
+        }
+        if let wantedAddon, !wantedAddon.isEmpty {
+            let outcome: WantedAddonOutcome
+            if let wantedIndex {
+                let wantedReplies = answered.filter { (entry: (ResourceWork, Reply?)) -> Bool in entry.0.providerIndex == wantedIndex }
+                    .map { (entry: (ResourceWork, Reply?)) -> Reply? in entry.1 }
+                let cap = NextEpisodePreparationBudget.requestTimeout(addon: providers[wantedIndex].source.name, wantedAddon: wantedAddon)
+                outcome = .classify(rows: groups[wantedIndex]?.streams.count ?? 0, replies: wantedReplies,
+                                    cancelled: Task.isCancelled, cutByBatch: window == nil && remaining < cap)
+            } else {
+                outcome = .notInstalled
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - started
+            DiagnosticsLog.log("binge", "episode sources wanted target=\(VXProbeRedaction.identityToken(episodeID)) attempt=\(attemptSequence) addon=\(VXProbeRedaction.identityToken(wantedAddon)) outcome=\(outcome.logValue) window=\(window == nil ? "batch" : "extended") budgetMs=\(Int((window ?? remaining) * 1_000)) elapsedMs=\(Int(elapsed * 1_000))")
         }
         return groups.compactMap { $0 }
     }
@@ -300,16 +426,17 @@ enum EpisodeSourceCollection {
         return url.url
     }
 
-    private static func fetchStreams(_ source: StreamSource, episodeID: String, timeout: TimeInterval) async -> CoreStreamSourceGroup? {
+    private static func fetchStreams(_ source: StreamSource, episodeID: String, timeout: TimeInterval) async -> Reply {
         struct Response: Decodable { let streams: [CoreStream]? }
-        guard let data = await fetchResource(source, resource: "stream", id: episodeID, timeout: timeout),
-              let decoded = try? JSONDecoder().decode(Response.self, from: data),
-              let streams = decoded.streams, !streams.isEmpty else { return nil }
-        return CoreStreamSourceGroup(id: source.base, addon: source.name, streams: streams)
+        let fetched = await fetchResource(source, resource: "stream", id: episodeID, timeout: timeout)
+        guard case .answered(let statusCode, let data?) = fetched else { return fetched.reply }
+        guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
+              let streams = decoded.streams, !streams.isEmpty else { return .answered(statusCode: statusCode, group: nil) }
+        return .answered(statusCode: statusCode, group: CoreStreamSourceGroup(id: source.base, addon: source.name, streams: streams))
     }
 
     private static func fetchMetadataStreams(_ source: StreamSource, titleID: String, episodeID: String,
-                                            timeout: TimeInterval) async -> CoreStreamSourceGroup? {
+                                            timeout: TimeInterval) async -> Reply {
         struct Response: Decodable {
             struct Meta: Decodable {
                 struct Video: Decodable { let id: String; let streams: [CoreStream]? }
@@ -323,23 +450,47 @@ enum EpisodeSourceCollection {
             }
             let meta: Meta?
         }
-        guard let data = await fetchResource(source, resource: "meta", id: titleID, timeout: timeout),
-              let meta = (try? JSONDecoder().decode(Response.self, from: data))?.meta,
+        let fetched = await fetchResource(source, resource: "meta", id: titleID, timeout: timeout)
+        guard case .answered(let statusCode, let data?) = fetched else { return fetched.reply }
+        guard let meta = (try? JSONDecoder().decode(Response.self, from: data))?.meta,
               meta.id == titleID, meta.type == nil || meta.type == "series",
               let streams = meta.videos?.compactMap(\.value).first(where: { $0.id == episodeID })?.streams,
-              !streams.isEmpty else { return nil }
-        return CoreStreamSourceGroup(id: source.base, addon: source.name, streams: streams)
+              !streams.isEmpty else { return .answered(statusCode: statusCode, group: nil) }
+        return .answered(statusCode: statusCode, group: CoreStreamSourceGroup(id: source.base, addon: source.name, streams: streams))
     }
 
-    private static func fetchResource(_ source: StreamSource, resource: String, id: String, timeout: TimeInterval) async -> Data? {
-        guard let url = resourceURL(base: source.base, resource: resource, id: id) else { return nil }
+    /// One add-on resource body. A non-2xx answer keeps its status and drops its body.
+    private enum ResourceFetch {
+        case answered(statusCode: Int, data: Data?)
+        case timedOut
+        case failed
+
+        /// The reply for an answer that carries no rows to decode.
+        var reply: Reply {
+            switch self {
+            case .answered(let statusCode, _): return .answered(statusCode: statusCode, group: nil)
+            case .timedOut: return .timedOut
+            case .failed: return .failed
+            }
+        }
+    }
+
+    private static func fetchResource(_ source: StreamSource, resource: String, id: String, timeout: TimeInterval) async -> ResourceFetch {
+        guard let url = resourceURL(base: source.base, resource: resource, id: id) else { return .failed }
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
         // Match AddonClient's CDN-compatible request identity; configured credentials remain in the
         // captured source base, and playback-specific headers remain on the decoded CoreStream.
         request.setValue("Mozilla/5.0 (Apple TV; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await URLSession.shared.data(for: request), !Task.isCancelled,
-              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
-        return data
+        let data: Data, response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError where error.code == .timedOut {
+            return .timedOut
+        } catch {
+            return .failed
+        }
+        guard !Task.isCancelled, let http = response as? HTTPURLResponse else { return .failed }
+        return .answered(statusCode: http.statusCode, data: (200..<300).contains(http.statusCode) ? data : nil)
     }
 }

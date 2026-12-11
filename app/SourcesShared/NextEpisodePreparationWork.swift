@@ -240,6 +240,21 @@ enum NextEpisodePreparationBudget {
     static let addonRequestTimeout: TimeInterval = 6
     static let stickyAddonRequestTimeout: TimeInterval = 13
     static let providerRotationStride = addonConcurrencyLimit * 4
+    /// Seconds of a preparation attempt held back for ranking, resolving and warming the winner when the
+    /// remembered add-on may answer after the shared batch. Inside the 34 s attempt it leaves that add-on about
+    /// 24 s, instead of 13 s, against aggregator lists measured at 16 to 36 s. Every other add-on keeps the 6 s
+    /// request cap and the 14 s batch.
+    static let wantedAddonResolutionReserve: TimeInterval = 10
+
+    /// How long the remembered add-on may answer: the time to the attempt deadline less the resolution
+    /// reserve. Nil when there is no reserve or that window would not outlast the shared batch, in which case
+    /// the remembered add-on stays in the batch with `stickyAddonRequestTimeout`.
+    static func wantedAddonWindow(batch: TimeInterval, untilDeadline: TimeInterval,
+                                  reserve: TimeInterval?) -> TimeInterval? {
+        guard let reserve else { return nil }
+        let window = untilDeadline - reserve
+        return window > batch ? window : nil
+    }
 
     static func requestTimeout(addon: String, wantedAddon: String?) -> TimeInterval {
         let isWanted = wantedAddon.map {

@@ -11,7 +11,8 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   app/SourcesShared/SourceSettlementPolicy.swift app/SourcesShared/NextEpisodePreparationWork.swift \
   app/SourcesShared/PreparedEpisodeRetentionPolicy.swift \
   app/SourcesShared/SourceIndexContract.swift app/SourcesShared/SourceIndexIdentity.swift \
-  app/SourcesShared/EpisodeEngineBindingRequest.swift app/SourcesShared/EpisodeSourceCollection.swift app/Tests/EpisodeSourceCollectionTests.swift \
+  app/SourcesShared/EpisodeEngineBindingRequest.swift app/SourcesShared/EpisodeSourceCollection.swift \
+  app/SourcesShared/VXProbeRedaction.swift app/Tests/EpisodeSourceCollectionTests.swift \
   -o "$episode_test_dir/collection"
 "$episode_test_dir/collection"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
