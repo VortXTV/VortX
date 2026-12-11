@@ -235,6 +235,8 @@ private typealias VortXSyncManager = Manager
         expect(busyUpload.waits == 1 && busyUpload.writes == 0 && busyUpload.queuedWrites == 0
                && DiagnosticsLog.manualLines.isEmpty,
                "Sync now waits for this account's upload in flight instead of reporting a failure")
+        expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
+               "Sync now names the upload it waits behind in one deferred reason line")
         busyUpload.releaseUpload(launchUpload)
         let afterUpload = await tap.value
         expect(afterUpload == .completed && busyUpload.writes == 1 && busyUpload.reads == 0,
@@ -242,11 +244,14 @@ private typealias VortXSyncManager = Manager
         expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "completed"),
                "each Sync now writes exactly one manual result line")
 
+        DiagnosticsLog.lines = []
         let busyReceive = Manager()
         let routineReceive = busyReceive.occupyReceive()
         let receiveTap = Task { await busyReceive.pushThisDeviceForSyncNow() }
         await waitForJoin(busyReceive)
         expect(busyReceive.writes == 0, "Sync now does not collide with this account's receive")
+        expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=receive_in_flight"],
+               "Sync now names the receive it waits behind in one deferred reason line")
         busyReceive.releaseReceive(routineReceive)
         let afterReceive = await receiveTap.value
         expect(afterReceive == .completed && busyReceive.writes == 1 && busyReceive.reads == 0,
@@ -263,11 +268,14 @@ private typealias VortXSyncManager = Manager
         expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "pending"),
                "a pending Sync now writes one manual result line")
 
+        DiagnosticsLog.lines = []
         let lostRace = Manager()
         lostRace.beforeUpload = { () -> Void in lostRace.beforeUpload = nil; lostRace.occupyUpload() }
         let racing = Task { await lostRace.pushThisDeviceForSyncNow() }
         await waitForJoin(lostRace)
         expect(lostRace.queuedWrites == 1 && lostRace.writes == 0, "losing the slot race queues once and keeps waiting")
+        expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
+               "a lost slot race names its deferral once, not again for the wait that follows")
         lostRace.releaseUpload(lostRace.activeUpload!)
         let wonLater = await racing.value
         expect(wonLater == .completed && lostRace.writes == 1 && lostRace.queuedWrites == 1,
@@ -393,8 +401,9 @@ private typealias VortXSyncManager = Manager
         incident.nativeMutationDidCommit(credentialCapture: launch)
         let syncNow = Task { await incident.pushThisDeviceForSyncNow() }
         await settle { incident.waits == 1 }
-        expect(incident.waits == 1 && incident.uploadsStarted == 1 && DiagnosticsLog.lines.isEmpty,
-               "replay: Sync now during the slow launch upload keeps waiting with no failure")
+        expect(incident.waits == 1 && incident.uploadsStarted == 1
+               && DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
+               "replay: Sync now during the slow launch upload keeps waiting with no failure and names the wait")
         incident.answerHeldUpload()
         await settle { incident.heldUploads == 1 && FixtureSleep.sleepers == 1 }
         expect(incident.uploads == 1 && incident.heldUploads == 1 && FixtureSleep.sleepers == 1,
@@ -409,8 +418,9 @@ private typealias VortXSyncManager = Manager
         expect(!incident.nativePushQueue.hasPendingPush && !incident.nativeDurablePushPending,
                "replay: the generation is acknowledged once both uploads land")
         expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "completed")
-               && !DiagnosticsLog.lines.contains { (line: String) -> Bool in line.contains("result=deferred") },
-               "replay: one manual result line and no deferred refusal")
+               && DiagnosticsLog.lines.filter({ (line: String) -> Bool in line.contains("result=deferred") })
+                   == ["sync upload result=deferred reason=upload_in_flight"],
+               "replay: one manual result line and one deferred line for its one wait")
     }
     static func main() async {
         let existingReceive = Manager()

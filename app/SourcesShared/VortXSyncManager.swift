@@ -7017,8 +7017,16 @@ final class VortXSyncManager: ObservableObject {
             DiagnosticsLog.log("sync", "manual result=\(outcome) waited=\(String(format: "%.1f", seconds))")
         }
         var requestQueued = false
+        // syncUp names its own in-flight refusal; the wait right after it adds no second line.
+        var deferralLogged = false
         while isSignedIn, isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled {
             if let operationID = activeSyncOperation(for: capture) {
+                // One reason line per wait, as Android writes for each of its waits.
+                if !deferralLogged {
+                    let reason = activeSyncUp?.id == operationID ? "upload_in_flight" : "receive_in_flight"
+                    DiagnosticsLog.log("sync", "upload result=deferred reason=\(reason)")
+                }
+                deferralLogged = false
                 let waitStarted = clock.now
                 let remaining = deadline - waitStarted
                 var finished = false
@@ -7034,6 +7042,7 @@ final class VortXSyncManager: ObservableObject {
             let generation = nativePushQueue.generation
             var queued = false
             let accepted = await syncUp(credentialCapture: capture, reportQueued: { () -> Void in queued = true })
+            deferralLogged = queued
             guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
             if accepted {
                 nativePushQueue.acknowledge(generation, accepted: true)
