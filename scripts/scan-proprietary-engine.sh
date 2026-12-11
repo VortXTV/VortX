@@ -92,9 +92,16 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #      - the blob starts with Mach-O (feedface feedfacf cefaedfe cffaedfe, fat cafebabe and
 #        fat64 cafebabf), ELF (7f454c46) or ar ("!<arch>\n") header bytes, whatever the file
 #        is called; or with zip (504b0304, empty archive 504b0506), gzip (1f8b), xz
-#        (fd377a585a00), zstd (28b52ffd) or 7z (377abcaf271c) header bytes; or is a tar
-#        archive ("ustar" at offset 257); or is a PE image ("MZ" whose header offset at 0x3c
-#        points at "PE\0\0" inside the blob, so text that merely starts with MZ passes);
+#        (fd377a585a00), zstd (28b52ffd, the legacy frames 1e, 22 to 27 then b52ffd), 7z
+#        (377abcaf271c), RAR 4 (526172211a0700), RAR 5 (526172211a070100), lz4 (04224d18,
+#        legacy 02214c18) or bzip2 ("BZh", a block size digit 1 to 9, then the block magic
+#        314159265359 or the end-of-stream magic 177245385090 of an empty stream) header
+#        bytes, or a zstd or lz4 skippable frame (5? 2a4d18, the magic 0x184D2A50 to 0x184D2A5F
+#        little-endian), which both tools skip to reach the next frame; or is a tar archive
+#        ("ustar" at offset 257, or a first header whose checksum holds, the pre-POSIX layout
+#        with no magic that GNU tar and bsdtar still read); or is a PE image ("MZ" whose header
+#        offset at 0x3c points at "PE\0\0" inside the blob, so text that merely starts with MZ
+#        passes);
 #      - the blob is a Git LFS pointer, whose real object lives on the LFS server, out of reach
 #        of every content scan here: it starts with the line
 #        "version https://git-lfs.github.com/spec/v1" (or the pre-release hawser or the alpha
@@ -105,16 +112,21 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #        a whole pointer in its first 1024 bytes is refused too: indent the oid line.
 #    Header bytes, PE images and LFS pointers are all reported as rule "magic".
 #
+#    RAR and 7z data anywhere in a blob is reported as rule "archive": unrar and 7-Zip search a
+#    file for their signature, so an archive behind a stub opens under any name.
+#
 #    Zip data that neither rule sees (an archive behind a stub under an innocent name, the way
 #    self-extracting archives are built: no archive name, no header bytes at the start, yet zip
 #    tools open it) is found by an end-of-central-directory record or a local file header
 #    signature anywhere in the blob, and its member list is read from the blob bytes in memory,
 #    never extracted to disk. It is reported as rule "archive" when a member name matches the
-#    name rules above, or a member starts with any of the header bytes above or with MZ (its PE
-#    header lies past the 8 bytes read from each member), and also, failing closed, when the
-#    list cannot be read in full within the limits ARCHIVE_MAX_* below (corrupt, encrypted, too
-#    many members, too many bytes read, too large), or when the blob holds zip data the list
-#    does not cover. zipfile looks for the directory only in the last 64 KiB, while unzip reads
+#    name rules above, or a member starts with any of the header bytes above or with MZ, or
+#    holds RAR or 7z data anywhere, or holds zip data of its own that counts by these same
+#    rules (an installer packed inside an archive: each member is unpacked in memory and read
+#    whole, so deflate cannot hide it), and also, failing closed, when the list cannot be read
+#    in full within the limits ARCHIVE_MAX_* below (corrupt, encrypted, too many members, too
+#    many bytes read or unpacked, too large, nested too deep), or when the blob holds zip data
+#    the list does not cover. zipfile looks for the directory only in the last 64 KiB, while unzip reads
 #    further back, so a directory zipfile cannot find is refused rather than passed. A second
 #    end-of-central-directory record, or a local header that no listed member starts at, is
 #    refused too: `zip -FF` recovers those entries. So is a member whose local header differs
@@ -126,9 +138,19 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #    opened: they are refused whatever they hold.
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
 #    is still seen. Submodule entries (gitlinks) are skipped: they carry no blob.
+#
+#    Known limits. These shapes pass:
+#      - gzip, bzip2, xz, zstd, lz4 or tar data that starts past the first byte of a blob. Their
+#        tools do not search a file for it, so it opens only once cut out, and most of their
+#        magic is short enough that a search would refuse genuine files by chance. Only RAR, 7z
+#        and zip data, whose tools do search, is looked for anywhere.
+#      - A tar whose first header fails its checksum. GNU tar skips on to the next header that
+#        holds, but a checksum test on every 512-byte block would refuse genuine files by chance.
+#      - RAR 1.4 archives ("RE~^", four printable bytes) and formats not named here (cab, cpio,
+#        arj, lzh, dmg, iso and the like).
 ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
 ARTIFACT_ARCHIVE_SUFFIXES=".zip .aar .apk .aab .ipa .jar
-    .tar .tgz .tar.gz .tar.xz .tar.zst .7z .xz .gz .zst"
+    .tar .tgz .tar.gz .tar.xz .tar.zst .tar.bz2 .tbz2 .7z .rar .xz .gz .zst .bz2 .lz4"
 ARTIFACT_BUNDLE_SUFFIXES=".xcframework .framework .dsym"
 # The engine bundle archives by name (shell patterns), listed on their own so that no future
 # change to the archive suffixes can let them through.
@@ -163,11 +185,20 @@ MAGIC = (
     # Mach-O (thin, fat, fat64), ELF, ar
     b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
     b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf", b"\x7fELF", b"!<arch>\n",
-    # zip (local header, empty archive), gzip, xz, zstd, 7z
+    # zip (local header, empty archive), gzip, xz, zstd, 7z, RAR 4 and 5, lz4 frame and legacy
+    # frame
     b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd",
-    b"7z\xbc\xaf\x27\x1c",
-    # Git LFS pointers: the current spec line, and the pre-release and alpha ones git-lfs still
-    # reads
+    b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00", b"\x04\x22\x4d\x18",
+    b"\x02\x21\x4c\x18",
+)
+# Header bytes with a variable part: bzip2 ("BZh", the block size digit, then the block magic,
+# or the end-of-stream magic of an empty stream that bzip2 -d reads past), a zstd or lz4
+# skippable frame (magic 0x184D2A50 to 0x184D2A5F, little-endian), and the zstd legacy frames
+# v0.1 to v0.7.
+MAGIC_PATTERN = re.compile(rb"BZh[1-9](?:\x31\x41\x59\x26\x53\x59|\x17\x72\x45\x38\x50\x90)"
+                           rb"|[\x50-\x5f]\x2a\x4d\x18|[\x1e\x22-\x27]\xb5\x2f\xfd")
+# Git LFS pointers: the current spec line, and the pre-release and alpha ones git-lfs still reads
+LFS_LINES = (
     b"version https://git-lfs.github.com/spec/v1", b"version https://hawser.github.com/spec/v1",
     b"version http://git-media.io/v/2",
 )
@@ -175,8 +206,15 @@ MAGIC = (
 # oid line, both within the first HEAD_BYTES.
 LFS_WORD = re.compile(rb"git-media|hawser|git-lfs")
 LFS_OID = re.compile(rb"(?:^|\n)oid sha256:")
-HEAD_BYTES = 1024       # the PE header offset at 0x3c, the tar magic at 257, and the 1024
-                        # bytes git-lfs decodes a pointer from
+# Archives whose tools find them anywhere in a file, past a stub, the way self-extractors work:
+# unrar and 7-Zip search for these signatures: RAR 4 and RAR 5 ("Rar!\x1a\x07" then 00, or
+# 01 00) and 7z.
+RAR = b"Rar!\x1a\x07"
+RAR_VERSIONS = (b"\x00", b"\x01\x00")
+SEVENZ = b"7z\xbc\xaf\x27\x1c"
+ANYWHERE_KEEP = 7       # bytes carried into the next read, so a signature across reads is seen
+HEAD_BYTES = 1024       # the PE header offset at 0x3c, a tar header (512 bytes, its magic at
+                        # 257), and the 1024 bytes git-lfs decodes a pointer from
 CHUNK = 1 << 20
 EOCD = b"PK\x05\x06"    # end-of-central-directory record
 LOCAL = b"PK\x03\x04"   # local file header
@@ -184,8 +222,26 @@ ZIP_SIGNATURES = (EOCD, LOCAL)
 LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")    # the fixed 30 bytes, as zipfile reads them
 ARCHIVE_MAX_BYTES = 16 << 20    # larger zip data is not opened, and counts
 ARCHIVE_MAX_MEMBERS = 4096      # a longer member list counts
-ARCHIVE_MAX_READ = 8 << 20      # bytes read from one archive while listing and reading members
+ARCHIVE_MAX_READ = 8 << 20      # bytes zipfile reads from one blob while listing and reading
+                                # members, at every depth
+ARCHIVE_MAX_UNPACKED = 32 << 20 # member bytes unpacked from one blob, at every depth
+ARCHIVE_MAX_DEPTH = 4           # zip data in a member of zip data in a member, and so on
 HEX = re.compile(rb"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+def find_anywhere(data):
+    """The first RAR or 7z signature wholly inside these bytes, as (label, offset), or
+    (None, -1)."""
+    hits = []
+    at = data.find(RAR)
+    while at >= 0:
+        if data.startswith(RAR_VERSIONS, at + len(RAR)):
+            hits.append((at, "RAR"))
+            break
+        at = data.find(RAR, at + 1)
+    at = data.find(SEVENZ)
+    if at >= 0:
+        hits.append((at, "7z"))
+    return min(hits)[::-1] if hits else (None, -1)
 
 def git(args, data):
     try:
@@ -277,10 +333,13 @@ for commit, path, oid in entries:
 def read_blob(out, oid, size):
     """Stream one blob from git cat-file --batch. Returns its first HEAD_BYTES, the four bytes
     a PE header offset points at (empty when the blob is not an MZ image with an offset inside
-    it), wherever in the blob they sit, and whether a zip signature occurs anywhere in it. The
-    last 3 bytes of each chunk are carried into the next, so a signature that crosses a chunk
-    boundary is still seen."""
+    it), wherever in the blob they sit, whether a zip signature occurs anywhere in it, and the
+    first RAR or 7z signature anywhere in it with its offset (None when there is none). The
+    last bytes of each chunk are carried into the next, so a signature that crosses a chunk
+    boundary is still seen. Once the first bytes alone settle the magic rule, the rest of the
+    blob is read past unsearched."""
     head, pe, pe_at, pos, carry, zipsig = b"", b"", -1, 0, b"", False
+    found, kept, settled = None, b"", False
     while pos < size:
         chunk = out.read(min(size - pos, CHUNK))
         if not chunk:
@@ -291,34 +350,75 @@ def read_blob(out, oid, size):
                 at = int.from_bytes(head[0x3c:0x40], "little")
                 if at + 4 <= size:
                     pe_at = at
+            if len(head) == min(HEAD_BYTES, size):
+                settled = head_magic(head)
         if pe_at >= 0 and len(pe) < 4:
             start = pe_at + len(pe) - pos
             if 0 <= start < len(chunk):
                 pe += chunk[start:start + 4 - len(pe)]
-        if not zipsig:
+        if not settled and not zipsig:
             edge = carry + chunk[:3]
             zipsig = any(s in chunk or s in edge for s in ZIP_SIGNATURES)
             carry = (carry + chunk[-3:])[-3:]
+        if not settled and found is None:
+            sig, at = find_anywhere(chunk)
+            hits = [(pos + at, sig)] if sig else []
+            sig, at = find_anywhere(kept + chunk[:ANYWHERE_KEEP])
+            hits += [(pos - len(kept) + at, sig)] if sig else []
+            if hits:
+                found = min(hits)[::-1]
+            kept = (kept + chunk[-ANYWHERE_KEEP:])[-ANYWHERE_KEEP:]
         pos += len(chunk)
     if out.read(1) != b"\n":
         die("unexpected git cat-file output")
     if 0 <= pe_at and pe_at + 4 <= len(head):
         pe = head[pe_at:pe_at + 4]
-    return head, pe, zipsig
+    return head, pe, zipsig, found
 
-def magic_rule(head, pe):
-    return (head.startswith(MAGIC) or head[257:262] == b"ustar" or pe == b"PE\0\0"
+def tar_header(block):
+    """Whether these bytes open with a tar header whose checksum holds: the test GNU tar and
+    bsdtar apply to a header that carries no ustar magic, the pre-POSIX (v7) layout. The
+    checksum is the sum of the 512 header bytes with its own field counted as spaces, unsigned
+    or signed, written in octal."""
+    if len(block) < 512:
+        return False
+    field = block[148:156].split(b"\0", 1)[0].strip()
+    if not field or field.strip(b"01234567"):
+        return False
+    rest = block[:148] + b" " * 8 + block[156:512]
+    unsigned = sum(rest)
+    signed = unsigned - 256 * sum(1 for c in rest if c > 0x7f)
+    return int(field, 8) in (unsigned, signed)
+
+def header_rule(head):
+    """Native or archive header bytes at the start of these bytes."""
+    return (head.startswith(MAGIC) or MAGIC_PATTERN.match(head) is not None
+            or head[257:262] == b"ustar" or tar_header(head))
+
+def head_magic(head):
+    """The magic rule as far as the first HEAD_BYTES of a blob settle it."""
+    return (header_rule(head) or head.startswith(LFS_LINES)
             or (LFS_WORD.search(head) is not None and LFS_OID.search(head) is not None))
 
+def magic_rule(head, pe):
+    return head_magic(head) or pe == b"PE\0\0"
+
+class Meter:
+    """What one blob may still cost: bytes zipfile reads, and member bytes unpacked, counted
+    across every archive nested in it."""
+    def __init__(self):
+        self.read = ARCHIVE_MAX_READ
+        self.unpacked = ARCHIVE_MAX_UNPACKED
+
 class Budget(io.BytesIO):
-    """Blob bytes for zipfile, counting every byte it reads against ARCHIVE_MAX_READ."""
-    def __init__(self, data):
+    """Zip bytes for zipfile, counting every byte it reads against the blob meter."""
+    def __init__(self, data, meter):
         super().__init__(data)
-        self.left = ARCHIVE_MAX_READ
+        self.meter = meter
     def read(self, n=-1):
         data = super().read(n)
-        self.left -= len(data)
-        if self.left < 0:
+        self.meter.read -= len(data)
+        if self.meter.read < 0:
             raise OverflowError("listing read more than %d bytes" % ARCHIVE_MAX_READ)
         return data
     def read1(self, n=-1):
@@ -350,6 +450,37 @@ def local_header_mismatch(data, member):
             return field
     return None
 
+def read_member(archive, member, meter):
+    """The whole of one member, unpacked in memory, counted against the blob meter."""
+    parts = []
+    with archive.open(member) as f:
+        while True:
+            piece = f.read(1 << 16)
+            if not piece:
+                return b"".join(parts)
+            meter.unpacked -= len(piece)
+            if meter.unpacked < 0:
+                raise OverflowError("members unpack to more than %d bytes"
+                                    % ARCHIVE_MAX_UNPACKED)
+            parts.append(piece)
+
+def member_reason(body, depth, meter):
+    """Why the bytes of one member count, or None. A member is held to the header bytes rules,
+    and searched for RAR, 7z and zip data anywhere in it, as a blob is: an installer packed in
+    an archive is still an installer. Zip data found in it is opened in turn."""
+    if header_rule(body[:HEAD_BYTES]) or body.startswith(b"MZ"):
+        return "starts with native or archive header bytes"
+    sig, at = find_anywhere(body)
+    if sig:
+        return "holds %s data at offset %d" % (sig, at)
+    if any(s in body for s in ZIP_SIGNATURES):
+        if depth >= ARCHIVE_MAX_DEPTH:
+            return "holds zip data nested more than %d deep" % ARCHIVE_MAX_DEPTH
+        inner = zip_reason(body, depth + 1, meter)
+        if inner:
+            return "holds zip data (%s)" % inner
+    return None
+
 def archive_reason(oid, size):
     """Why this zip data counts as an artifact, or None when every member was read and none
     matched. The blob is read from git into memory; nothing is extracted to disk."""
@@ -358,6 +489,13 @@ def archive_reason(oid, size):
     data = git(["cat-file", "blob", oid.decode("ascii")], None)
     if len(data) != size:
         die("short read on blob %s" % oid.decode("ascii", "replace"))
+    try:
+        return zip_reason(data, 1, Meter())
+    except OverflowError as e:
+        return str(e)
+
+def zip_reason(data, depth, meter):
+    """Why the zip data in these bytes counts, or None. Raises OverflowError past the meter."""
     # zipfile reads the last record in its window; zip -FF recovers the archive an earlier
     # one closes, so a second record leaves zip data the listing below would not cover.
     records = data.count(EOCD)
@@ -365,7 +503,7 @@ def archive_reason(oid, size):
         return "%d end-of-central-directory records" % records
     import zipfile
     try:
-        with zipfile.ZipFile(Budget(data)) as archive:
+        with zipfile.ZipFile(Budget(data, meter)) as archive:
             members = archive.infolist()
             if len(members) > ARCHIVE_MAX_MEMBERS:
                 return "more than %d members" % ARCHIVE_MAX_MEMBERS
@@ -388,23 +526,23 @@ def archive_reason(oid, size):
                 if name.endswith("/"):
                     continue
                 try:
-                    with archive.open(member) as f:
-                        first = f.read(8)
+                    body = read_member(archive, member, meter)
                 except OverflowError:
                     raise
                 except Exception as e:
                     return "member %s cannot be read (%s: %s)" % (name, type(e).__name__, e)
-                if first.startswith(MAGIC) or first.startswith(b"MZ"):
-                    return "member %s starts with native or archive header bytes" % name
-    except OverflowError as e:
-        return str(e)
+                why = member_reason(body, depth, meter)
+                if why:
+                    return "member %s %s" % (name, why)
+    except OverflowError:
+        raise
     except Exception as e:
         return "cannot be listed (%s: %s)" % (type(e).__name__, e)
     return None
 
 # Every candidate blob, one cat-file process for all of them. A writer thread feeds the oids
 # so a large answer never deadlocks against a full input pipe.
-verdict, zipdata, sizes = {}, [], {}
+verdict, zipdata, sizes, notes = {}, [], {}, {}
 if need:
     p = subprocess.Popen(["git", "cat-file", "--batch"],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -423,9 +561,12 @@ if need:
         if len(h) != 3 or h[0] != o or h[1] != b"blob":
             die("could not read blob %s" % o.decode("ascii", "replace"))
         size = int(h[2])
-        head, pe, zipsig = read_blob(out, o, size)
+        head, pe, zipsig, found = read_blob(out, o, size)
         if magic_rule(head, pe):
             verdict[o] = b"magic"
+        elif found is not None:
+            verdict[o] = b"archive"
+            notes[o] = b"%s data at offset %d" % (found[0].encode(), found[1])
         elif zipsig:
             zipdata.append(o)
             sizes[o] = size
@@ -438,7 +579,6 @@ def shown(path):
                     for c in path)
 
 # Zip data the name and magic rules did not see: open it once the batch read is done.
-notes = {}
 for o in zipdata:
     reason = archive_reason(o, sizes[o])
     if reason is not None:
