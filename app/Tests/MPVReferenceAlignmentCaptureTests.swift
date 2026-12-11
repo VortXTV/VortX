@@ -48,6 +48,15 @@ import Libmpv
             try require(capture.input == "/private/var/tmp/vortx-capture-local.mkv", "\(fixtureCase.label): local input")
             try require(capture.trackID == 12 && capture.streamIndex == 17, "\(fixtureCase.label): actual command index")
             try require(capture.timestampOrigin == 100.0, "\(fixtureCase.label): origin")
+            if fixtureCase == .valid {
+                try require(capture.language == "eng" && capture.forced == false, "valid: reference language and forced flag")
+                let facts = MPVReferenceAlignmentCapture.referenceTrackFacts(handle, trackID: 12)
+                try require(facts.language == "eng" && facts.forced == false, "valid: remote reference facts by track id")
+                let other = MPVReferenceAlignmentCapture.referenceTrackFacts(handle, trackID: 99)
+                try require(other.language == nil && other.forced == nil, "valid: unknown track id has no facts")
+            } else {
+                try require(capture.language == nil && capture.forced == nil, "\(fixtureCase.label): absent facts stay unknown")
+            }
             guard let snapshot = MPVOwnedSubtitleTransport.snapshot(handle) else { throw Failure.check("\(fixtureCase.label): v2 snapshot") }
             try require(snapshot.referenceSID == 12 && snapshot.referenceCommandIndex == 17 && snapshot.referenceStreamIndex == 37,
                         "\(fixtureCase.label): separated reference identity")

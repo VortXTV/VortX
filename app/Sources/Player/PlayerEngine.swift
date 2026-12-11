@@ -247,6 +247,22 @@ protocol PlayerEngine: AnyObject {
     /// Equality alone does not authorize applying a result: final load, track and owner admission is required.
     var subtitleAlignmentRevision: UInt64? { get }
     func setSubDelay(_ seconds: Double)
+
+    // Subtitle timing seam (design 5.5, task A4). The defaults below fail closed: no events, no retained
+    // reference, a delay reset that reports failure, and no prepared mount or reselect.
+    /// Receives the automatic subtitle's mount and verdict events on the main actor. nil sends nothing.
+    var subtitleTimingSink: PlayerSubtitleTimingSink? { get set }
+    /// The reference the last automatic attempt of the current load was measured against.
+    var retainedSubtitleReference: PlayerSubtitleReferenceSnapshot? { get }
+    /// Writes the subtitle delay to exactly 0; true only once the player confirms the value.
+    func resetSubtitleDelay(completion: @escaping @MainActor @Sendable (Bool) -> Void)
+    /// Mounts and selects an app-prepared local subtitle file (a corrected or frame rate variant) for `mount`.
+    /// Never aligns and never selects an embedded track. Returns the request number, or nil when refused;
+    /// `completion` gets the mounted track id, or nil. The caller keeps `file` in place until the load ends.
+    func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64?
+    /// Selects again a file this player mounted for `id`, without mounting or aligning. False when unknown.
+    func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool
     func setAudioDelay(_ seconds: Double)
     func applySubtitleStyle()
 
@@ -327,6 +343,16 @@ extension PlayerEngine {
 
     /// Unsupported conformers must not accidentally grant automatic-alignment authority with a fixed zero.
     var subtitleAlignmentRevision: UInt64? { nil }
+
+    var subtitleTimingSink: PlayerSubtitleTimingSink? { get { nil } set { } }
+    var retainedSubtitleReference: PlayerSubtitleReferenceSnapshot? { nil }
+    func resetSubtitleDelay(completion: @escaping @MainActor @Sendable (Bool) -> Void) { completion(false) }
+    func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64? {
+        completion(nil)
+        return nil
+    }
+    func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool { false }
 
     /// Unsupported engines issue no automatic request; concrete MPV/AVKit conformers retire their own.
     func cancelAutomaticSubtitleAlignment(ifRequestGeneration request: UInt64) {}
