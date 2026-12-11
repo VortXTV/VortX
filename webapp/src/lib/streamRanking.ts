@@ -571,20 +571,37 @@ function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const LANGUAGE_MATCHERS: ReadonlyArray<readonly [string, ReadonlyArray<(t: string) => boolean>]> = LANGUAGE_TOKENS.map(
-  ([code, tokens]) => [
-    code,
-    tokens.map((token) => {
-      if (Array.from(token).length > 3) return (t: string) => t.includes(token);
-      const re = boundedPattern(escapeRegExp(token));
-      return (t: string) => re.test(t);
-    }),
-  ],
-);
+// Tokens in the table that name subtitles, not audio: Korean, French and Portuguese subtitles. The apps skip
+// them when they read audio (claimsAudioLanguage there), so the row does too.
+const SUBTITLE_CONTEXT_TOKENS: ReadonlySet<string> = new Set(["korsub", "vostfr", "legendado"]);
 
-/** The audio language codes a release advertises, sorted. */
-function languageCodesAdvertised(t: string): string[] {
-  return LANGUAGE_MATCHERS.filter(([, matchers]) => matchers.some((claims) => claims(t))).map(([code]) => code);
+const AUDIO_LANGUAGE_MATCHERS: ReadonlyArray<readonly [string, ReadonlyArray<(t: string) => boolean>]> =
+  LANGUAGE_TOKENS.map(([code, tokens]) => [
+    code,
+    tokens
+      .filter((token) => !SUBTITLE_CONTEXT_TOKENS.has(token))
+      .map((token) => {
+        if (Array.from(token).length > 3) return (t: string) => t.includes(token);
+        const re = boundedPattern(escapeRegExp(token));
+        return (t: string) => re.test(t);
+      }),
+  ]);
+
+// The first year or resolution in a release name. The title comes before it, the technical tags after.
+const TECHNICAL_TAGS_START_RE = /(?:19|20)\d{2}|2160p?|1080p?|720p?|480p?/;
+
+/** The text from the first year or resolution onward, where audio language tags live (technicalTags in the
+ *  apps). The whole text when there is no such marker. */
+function technicalTags(t: string): string {
+  const start = TECHNICAL_TAGS_START_RE.exec(t)?.index;
+  return start === undefined ? t : t.slice(start);
+}
+
+/** The audio language codes a row shows, sorted, read the way the apps read audio: only in the technical
+ *  tags, so a title word ("The English Patient") is not a language, and without the subtitle tags. */
+function audioLanguageCodes(t: string): string[] {
+  const tags = technicalTags(t);
+  return AUDIO_LANGUAGE_MATCHERS.filter(([, matchers]) => matchers.some((claims) => claims(tags))).map(([code]) => code);
 }
 
 const RANGE_TAGS: ReadonlySet<string> = new Set(["DV", "HDR10+", "HDR10", "HDR"]);
@@ -652,7 +669,7 @@ export function rowFacts(s: Stream, viewerLang = ""): SourceRowFacts {
 
   const size = sizeText(t);
   const seeders = isTorrent(s) ? displaySeedersIn(t) : null;
-  const languages = viewerLanguageFirst(languageCodesAdvertised(t), viewerLang);
+  const languages = viewerLanguageFirst(audioLanguageCodes(t), viewerLang);
   const facts = [
     ...tags.filter((tag) => CLASS_TAGS.has(tag)),
     ...tags.filter((tag) => CODEC_TAGS.has(tag)),

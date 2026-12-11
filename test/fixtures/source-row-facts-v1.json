@@ -3151,7 +3151,8 @@
       "addon": "Fixture",
       "platforms": [
         "apple",
-        "android"
+        "android",
+        "web"
       ],
       "note": "VOSTFR names French subtitles, not French audio",
       "stream": {
@@ -3209,7 +3210,8 @@
       "addon": "Fixture",
       "platforms": [
         "apple",
-        "android"
+        "android",
+        "web"
       ],
       "note": "legendado names Portuguese subtitles, not Portuguese audio",
       "stream": {
@@ -3267,7 +3269,8 @@
       "addon": "Fixture",
       "platforms": [
         "apple",
-        "android"
+        "android",
+        "web"
       ],
       "note": "KORSUB names Korean subtitles, not Korean audio",
       "stream": {
@@ -3325,7 +3328,8 @@
       "addon": "Fixture",
       "platforms": [
         "apple",
-        "android"
+        "android",
+        "web"
       ],
       "note": "a language word in the title, before the year, is not an audio claim",
       "stream": {
@@ -3383,7 +3387,8 @@
       "addon": "Fixture",
       "platforms": [
         "apple",
-        "android"
+        "android",
+        "web"
       ],
       "note": "the title word is skipped; the audio tag after the year still counts",
       "stream": {
