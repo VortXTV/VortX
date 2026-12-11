@@ -75,7 +75,8 @@ struct MoveSeedingNagView: View {
                     savingBackup = true
                     defer { savingBackup = false }
                     guard await sync.retryAccountRestore() else { setupFailed = true; return }
-                    if !sync.hasCompletedFirstSync { setupFailed = !(await sync.pushThisDevice()) }
+                    // A push queued behind an upload already running is not a failure.
+                    if !sync.hasCompletedFirstSync { setupFailed = await sync.pushThisDeviceForSyncNow() == .failed }
                     if sync.hasCompletedFirstSync { dismiss() }
                 }
             }
