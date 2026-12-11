@@ -282,45 +282,117 @@ require_grep "Android quality suite retains GitHub's maintained selector" \
     'apply: code-quality-selectors\.yml' "$REPO_ROOT/.github/codeql/java-quality.qls"
 
 # The traced Kotlin compile resolves every Gradle plugin and library before CodeQL extracts anything.
-# With an empty Gradle home each run fetched all of them from Maven Central, whose refusals of shared
-# CI traffic failed the java-kotlin analysis. The CodeQL lane therefore uses the same pinned
+# With an empty Gradle home each run fetched all of them from Maven Central, and a refused or failed
+# request there failed the java-kotlin analysis. The CodeQL lane therefore uses the same pinned
 # setup-gradle as the other Android lanes, before tracing starts, so main saves the Gradle home and
 # pull requests restore it. The traced compile skips the build cache so a restored home can never
 # turn the compile CodeQL extracts from into a cache hit.
-codeql_kotlin_job="$(awk '/^  analyze-java-kotlin:[[:space:]]*$/{active=1; print; next}
-    active && /^  [A-Za-z0-9_-]+:/{exit} active && !/^[[:space:]]*#/{print}' "$CODEQL_WF")"
-[[ -n "$codeql_kotlin_job" ]] || fail "codeql.yml has no analyze-java-kotlin job"
-codeql_kotlin_line() { printf '%s\n' "$codeql_kotlin_job" | grep -En -m1 -- "$1" | cut -d: -f1 || true; }
-gradle_setup_line="$(codeql_kotlin_line 'uses: gradle/actions/setup-gradle@')"
-codeql_init_line="$(codeql_kotlin_line 'uses: github/codeql-action/init@')"
-traced_compile_line="$(codeql_kotlin_line 'run: \./gradlew :app:compilePlayDebugKotlin ')"
-[[ -n "$codeql_init_line" && -n "$traced_compile_line" ]] \
-    || fail "CodeQL Kotlin lane lost its CodeQL init or traced compile step"
-[[ -n "$gradle_setup_line" ]] || fail "CodeQL Kotlin lane must set up Gradle so its Gradle home is cached"
-(( gradle_setup_line < codeql_init_line && codeql_init_line < traced_compile_line )) \
-    || fail "CodeQL Kotlin lane must set up Gradle before tracing starts and trace the compile after it"
-ok "CodeQL Kotlin lane sets up Gradle before it traces the Kotlin compile"
-gradle_setup_step="$(printf '%s\n' "$codeql_kotlin_job" | awk -v start="$gradle_setup_line" \
-    'NR > start && /^      - /{exit} NR >= start{print}')"
-require_absent "CodeQL Kotlin lane keeps the setup-gradle Gradle home cache on" \
-    'cache-disabled:[[:space:]]*true|cache-provider:[[:space:]]*external|cache-read-only:[[:space:]]*true' \
-    <(printf '%s\n' "$gradle_setup_step")
-codeql_gradle_pin="$(printf '%s\n' "$codeql_kotlin_job" | grep -Eo 'gradle/actions/setup-gradle@[^[:space:]]+' | sort -u || true)"
 lane_gradle_pins="$(cat "$ANDROID_CI_WF" "$RELEASE_WF" "$VALIDATION_WF" | grep -v '^[[:space:]]*#' |
     grep -Eo 'gradle/actions/setup-gradle@[^[:space:]]+' | sort -u || true)"
-[[ "$codeql_gradle_pin" =~ ^gradle/actions/setup-gradle@[0-9a-f]{40}$ ]] \
-    || fail "CodeQL Kotlin lane must pin setup-gradle to one immutable commit"
-[[ "$codeql_gradle_pin" = "$lane_gradle_pins" ]] \
-    || fail "CodeQL Kotlin lane must use the same setup-gradle pin as the Android lanes"
-ok "CodeQL Kotlin lane uses the Android lanes' pinned setup-gradle"
-traced_compile="$(printf '%s\n' "$codeql_kotlin_job" | sed -n "${traced_compile_line}p")"
-require_grep "CodeQL traces the Play Kotlin compile with the native engine flags" \
-    'run: \./gradlew :app:compilePlayDebugKotlin -Pvortx\.nativeEngine=true -Pvortx\.nativeResourceHost=true( |$)' \
-    <(printf '%s\n' "$traced_compile")
-require_grep "CodeQL traced Kotlin compile never reads the Gradle build cache" \
-    '[[:space:]]--no-build-cache([[:space:]]|$)' <(printf '%s\n' "$traced_compile")
-require_absent "CodeQL Kotlin lane never turns the Gradle build cache on" \
-    '[[:space:]]--build-cache([[:space:]]|$)' <(printf '%s\n' "$codeql_kotlin_job")
+first_line_matching() { grep -En -m1 -- "$1" | cut -d: -f1 || true; }
+check_codeql_kotlin_gradle_cache() {
+    local job setup_line init_line compile_line step_start setup_step cache_inputs pin compile
+    job="$(awk '/^  analyze-java-kotlin:[[:space:]]*$/{active=1; print; next}
+        active && /^  [A-Za-z0-9_-]+:/{exit} active && !/^[[:space:]]*#/{print}' "$1")"
+    [[ -n "$job" ]] || fail "codeql.yml has no analyze-java-kotlin job"
+    setup_line="$(first_line_matching 'uses: gradle/actions/setup-gradle@' <<<"$job")"
+    init_line="$(first_line_matching 'uses: github/codeql-action/init@' <<<"$job")"
+    compile_line="$(first_line_matching 'run: \./gradlew :app:compilePlayDebugKotlin ' <<<"$job")"
+    [[ -n "$init_line" && -n "$compile_line" ]] \
+        || fail "CodeQL Kotlin lane lost its CodeQL init or traced compile step"
+    [[ -n "$setup_line" ]] || fail "CodeQL Kotlin lane must set up Gradle so its Gradle home is cached"
+    [[ "$(grep -Ec 'uses: gradle/actions/setup-gradle@' <<<"$job")" = 1 ]] \
+        || fail "CodeQL Kotlin lane must set up Gradle exactly once"
+    (( setup_line < init_line && init_line < compile_line )) \
+        || fail "CodeQL Kotlin lane must set up Gradle before tracing starts and trace the compile after it"
+    ok "CodeQL Kotlin lane sets up Gradle once, before it traces the Kotlin compile"
+    # Read the whole setup step from its own '- ' line, so inputs written before 'uses:' count too.
+    step_start="$(awk -v at="$setup_line" 'NR <= at && /^      - /{start=NR} END{print start + 0}' <<<"$job")"
+    (( step_start > 0 )) || fail "CodeQL Kotlin lane setup-gradle step has no step start"
+    setup_step="$(awk -v start="$step_start" 'NR > start && /^      - /{exit} NR >= start{print}' <<<"$job")"
+    require_absent "CodeQL Kotlin lane always runs its Gradle setup" \
+        '^[[:space:]]+(- )?(if|continue-on-error)[[:space:]]*:' <(printf '%s\n' "$setup_step")
+    # A cache switch may only be written as false and the provider may only name this action's own
+    # caches, so neither a literal nor an expression can turn the Gradle home cache off.
+    cache_inputs="$(grep -E 'cache-(disabled|read-only|write-only|provider)[[:space:]]*:' <<<"$setup_step" |
+        grep -Ev "^[[:space:]]+cache-(disabled|read-only|write-only):[[:space:]]*[\"']?false[\"']?[[:space:]]*(#.*)?$" |
+        grep -Ev "^[[:space:]]+cache-provider:[[:space:]]*[\"']?(enhanced|basic)[\"']?[[:space:]]*(#.*)?$" || true)"
+    [[ -z "$cache_inputs" ]] || fail "CodeQL Kotlin lane keeps the setup-gradle Gradle home cache on"
+    ok "CodeQL Kotlin lane keeps the setup-gradle Gradle home cache on"
+    pin="$(grep -Eo 'gradle/actions/setup-gradle@[^[:space:]]+' <<<"$job" | sort -u || true)"
+    [[ "$pin" =~ ^gradle/actions/setup-gradle@[0-9a-f]{40}$ ]] \
+        || fail "CodeQL Kotlin lane must pin setup-gradle to one immutable commit"
+    [[ "$pin" = "$lane_gradle_pins" ]] \
+        || fail "CodeQL Kotlin lane must use the same setup-gradle pin as the Android lanes"
+    ok "CodeQL Kotlin lane uses the Android lanes' pinned setup-gradle"
+    compile="$(sed -n "${compile_line}p" <<<"$job")"
+    require_grep "CodeQL traces the Play Kotlin compile with the native engine flags" \
+        'run: \./gradlew :app:compilePlayDebugKotlin -Pvortx\.nativeEngine=true -Pvortx\.nativeResourceHost=true( |$)' \
+        <(printf '%s\n' "$compile")
+    require_grep "CodeQL traced Kotlin compile never reads the Gradle build cache" \
+        '[[:space:]]--no-build-cache([[:space:]]|$)' <(printf '%s\n' "$compile")
+    require_absent "CodeQL Kotlin lane never turns the Gradle build cache on" \
+        '[[:space:]]--build-cache([[:space:]]|$)|org\.gradle\.caching' <(printf '%s\n' "$job")
+}
+check_codeql_kotlin_gradle_cache "$CODEQL_WF"
+
+# Run the same check on edited copies of codeql.yml. Each way of skipping the Gradle setup, switching
+# its Gradle home cache off, or letting the build cache stand in for a traced compile must stay
+# rejected, each for its own reason, and the narrow 'cache-cleanup: never' fallback must stay allowed.
+codeql_cache_edit() {
+    local setup='      - name: Set up Gradle\n' uses='(        uses: gradle\/actions\/setup-gradle\@[^\n]*\n)'
+    case "$1" in
+        setup-removed) codeql_cache_reason='must set up Gradle so its Gradle home is cached'
+            codeql_cache_expression="s/${setup}        uses: [^\n]*\n//" ;;
+        setup-after-init) codeql_cache_reason='must set up Gradle before tracing starts'
+            codeql_cache_expression="s/(${setup}        uses: [^\n]*\n\n)(.*?)(      - name: Compile Android Kotlin for CodeQL\n)/\$2\$1\$3/s" ;;
+        setup-twice) codeql_cache_reason='must set up Gradle exactly once'
+            codeql_cache_expression="s/(        uses: (gradle\/actions\/setup-gradle\@[0-9a-f]+)[^\n]*\n)(.*?)(      - name: Compile Android Kotlin for CodeQL\n)/\$1\$3      - name: Set up Gradle again\n        uses: \$2\n        with:\n          cache-disabled: true\n\n\$4/s" ;;
+        setup-if-false) codeql_cache_reason='always runs its Gradle setup'
+            codeql_cache_expression="s/(${setup})/\$1        if: false\n/" ;;
+        setup-continue-on-error) codeql_cache_reason='always runs its Gradle setup'
+            codeql_cache_expression="s/(${setup})/\$1        continue-on-error: true\n/" ;;
+        cache-disabled-before-uses) codeql_cache_reason='keeps the setup-gradle Gradle home cache on'
+            codeql_cache_expression="s/(${setup})/\$1        with:\n          cache-disabled: true\n/" ;;
+        cache-disabled|cache-read-only|cache-write-only) codeql_cache_reason='keeps the setup-gradle Gradle home cache on'
+            codeql_cache_expression="s/${uses}/\$1        with:\n          $1: true\n/" ;;
+        cache-disabled-expression) codeql_cache_reason='keeps the setup-gradle Gradle home cache on'
+            codeql_cache_expression="s/${uses}/\$1        with:\n          cache-disabled: \\\${{ true }}\n/" ;;
+        cache-provider-external) codeql_cache_reason='keeps the setup-gradle Gradle home cache on'
+            codeql_cache_expression="s/${uses}/\$1        with:\n          cache-provider: external\n/" ;;
+        setup-tag-pin) codeql_cache_reason='must pin setup-gradle to one immutable commit'
+            codeql_cache_expression='s/(setup-gradle\@)[0-9a-f]{40}/${1}v6.4.1/' ;;
+        build-cache-read) codeql_cache_reason='traced Kotlin compile never reads the Gradle build cache'
+            codeql_cache_expression='s/(run: \.\/gradlew :app:compilePlayDebugKotlin [^\n]*) --no-build-cache/$1/' ;;
+        build-cache-on) codeql_cache_reason='never turns the Gradle build cache on'
+            codeql_cache_expression='s/(:app:testPlayDebugUnitTest)/$1 --build-cache/' ;;
+        build-cache-property) codeql_cache_reason='never turns the Gradle build cache on'
+            codeql_cache_expression='s/(run: \.\/gradlew :app:compilePlayDebugKotlin [^\n]*--no-build-cache)/$1 -Dorg.gradle.caching=true/' ;;
+        cleanup-never) codeql_cache_reason=''
+            codeql_cache_expression="s/${uses}/\$1        with:\n          cache-disabled: false\n          cache-cleanup: never\n/" ;;
+        *) fail "unknown codeql.yml edit $1" ;;
+    esac
+}
+codeql_cache_fixtures="$(mktemp -d)"
+trap 'rm -rf "$codeql_cache_fixtures"' EXIT
+codeql_cache_misses=''
+for codeql_cache_case in setup-removed setup-after-init setup-twice setup-if-false setup-continue-on-error \
+    cache-disabled-before-uses cache-disabled cache-read-only cache-write-only cache-disabled-expression \
+    cache-provider-external setup-tag-pin build-cache-read build-cache-on build-cache-property cleanup-never; do
+    codeql_cache_edit "$codeql_cache_case"
+    codeql_cache_fixture="$codeql_cache_fixtures/$codeql_cache_case.yml"
+    perl -0pe "$codeql_cache_expression" "$CODEQL_WF" > "$codeql_cache_fixture"
+    cmp -s "$CODEQL_WF" "$codeql_cache_fixture" && fail "codeql.yml edit $codeql_cache_case did not apply"
+    if codeql_cache_verdict="$( (check_codeql_kotlin_gradle_cache "$codeql_cache_fixture") 2>&1 >/dev/null )"; then
+        [[ -z "$codeql_cache_reason" ]] || codeql_cache_misses+=" $codeql_cache_case(accepted)"
+    elif [[ -z "$codeql_cache_reason" || "$codeql_cache_verdict" != *"$codeql_cache_reason"* ]]; then
+        codeql_cache_misses+=" $codeql_cache_case(${codeql_cache_verdict#FAIL: })"
+    fi
+done
+rm -rf "$codeql_cache_fixtures"
+trap - EXIT
+[[ -z "$codeql_cache_misses" ]] || fail "CodeQL Kotlin Gradle cache check misjudged:$codeql_cache_misses"
+ok "CodeQL Kotlin Gradle cache check rejects each skipped, disabled or cache-replaced setup for its own reason"
 
 # setup-android's default includes the removed standalone 'tools' package. Validate the actual
 # action block, not a matching comment elsewhere, in every SDK lane before any native build starts.
