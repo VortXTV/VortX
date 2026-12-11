@@ -156,8 +156,10 @@ const STEP_DELTAS: Readonly<Partial<Record<TimingCopyId, number>>> = Object.free
 });
 const ROW_DETAIL: Readonly<Partial<Record<TimingCopyId, string>>> = TIMING_COPY_DETAIL;
 const HAND_MAX_TENTHS = HAND_MAX_ABS_S * 10;
-/** Lines added at a time when the viewer moves past either end of the picker's list. */
+/** Lines added at a time when the viewer moves or scrolls past either end of the picker's list. */
 const LINE_LIST_PAGE = 40;
+/** How close to either end of the picker's list a scroll must come for lines to be added on that side. */
+const LINE_SCROLL_EDGE_PX = 48;
 
 function isCopyId(value: string): value is TimingCopyId {
   return Object.prototype.hasOwnProperty.call(TIMING_COPY, value);
@@ -265,7 +267,8 @@ export interface TimingSurfaces {
   click(action: string, value: string, byPointer: boolean): boolean;
   /** Escape: close the ear bar, or leave a Timing view for the menu's main list. False when neither is open. */
   escape(): boolean;
-  /** Past either end of the line picker's list: add lines on that side and move focus to the next one. */
+  /** Past either end of the line picker's list by keyboard: add lines on that side and move focus to the next
+   *  one. A scroll near either end (pointer and touch) adds lines the same way, without moving focus. */
   extendLines(direction: 1 | -1): boolean;
   earOpen(): boolean;
   moveEarFocus(direction: 1 | -1): boolean;
@@ -373,6 +376,43 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     }
     return { title: TIMING_COPY.T_LINE_TITLE, waiting: null, lines };
   }
+
+  /** The line picker's session while it lists lines, or null (another view, or still waiting for a pause). */
+  function listedLines(): LineSession | null {
+    return view === "line" && line !== null && line.tool.anchorMs !== null && options.snapshot() !== null ? line : null;
+  }
+
+  /** The session with LINE_LIST_PAGE more lines on one side, or null when that side is at the file's end. */
+  function growLines(session: LineSession, direction: 1 | -1): LineSession | null {
+    if (direction < 0 && session.start > 0) {
+      const start = Math.max(0, session.start - LINE_LIST_PAGE);
+      return { ...session, start, end: Math.min(session.end, start + LINE_LIST_MAX_CUES) };
+    }
+    if (direction > 0 && session.end < session.shown.length) {
+      const end = Math.min(session.shown.length, session.end + LINE_LIST_PAGE);
+      return { ...session, start: Math.max(session.start, end - LINE_LIST_MAX_CUES), end };
+    }
+    return null;
+  }
+
+  /** A scroll near either end of the listed lines adds lines on that side. Focus is left where it is (the menu's
+   *  redraw restores it without scrolling), and lines added above move the reading place down by their height,
+   *  so the list does not jump under the viewer's finger or pointer. */
+  const onMenuScroll = () => {
+    const session = listedLines();
+    if (!session) return;
+    const top = menu.scrollTop;
+    const height = menu.scrollHeight;
+    let grown = session;
+    if (top + menu.clientHeight >= height - LINE_SCROLL_EDGE_PX) grown = growLines(grown, 1) ?? grown;
+    if (top <= LINE_SCROLL_EDGE_PX) grown = growLines(grown, -1) ?? grown;
+    if (grown === session) return;
+    line = grown;
+    focusRequest = null;
+    options.renderMenu();
+    if (grown.start < session.start) menu.scrollTop = top + (menu.scrollHeight - height);
+  };
+  menu.addEventListener("scroll", onMenuScroll);
 
   function pauseForLine(): void {
     if (!line || line.tool.anchorMs !== null || video.paused) return;
@@ -639,20 +679,12 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
       return true;
     },
     extendLines(direction: 1 | -1): boolean {
-      const snapshot = options.snapshot();
-      const session = line;
-      if (view !== "line" || !session || session.tool.anchorMs === null || !snapshot) return false;
-      if (direction < 0 && session.start > 0) {
-        const start = Math.max(0, session.start - LINE_LIST_PAGE);
-        line = { ...session, start, end: Math.min(session.end, start + LINE_LIST_MAX_CUES) };
-        focusRequest = () => menuButton(TIMING_LINE_ACTION, String(session.start - 1));
-      } else if (direction > 0 && session.end < session.shown.length) {
-        const end = Math.min(session.shown.length, session.end + LINE_LIST_PAGE);
-        line = { ...session, start: Math.max(session.start, end - LINE_LIST_MAX_CUES), end };
-        focusRequest = () => menuButton(TIMING_LINE_ACTION, String(session.end));
-      } else {
-        return false;
-      }
+      const session = listedLines();
+      const grown = session ? growLines(session, direction) : null;
+      if (!session || !grown) return false;
+      line = grown;
+      const next = direction < 0 ? session.start - 1 : session.end;
+      focusRequest = () => menuButton(TIMING_LINE_ACTION, String(next));
       options.renderMenu();
       return true;
     },
@@ -682,6 +714,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
       if (status) status.textContent = next;
     },
     dispose(): void {
+      menu.removeEventListener("scroll", onMenuScroll);
       video.removeEventListener("pause", onPause);
       video.removeEventListener("play", onPlay);
       video.removeEventListener("seeking", onSeeking);

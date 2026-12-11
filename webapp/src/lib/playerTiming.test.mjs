@@ -381,6 +381,56 @@ test("past either end of the line list the arrows add lines, up to the file's la
   ui.dispose();
 });
 
+test("scrolling the line list near either end adds lines on that side, keeps the reading place, and never moves focus", () => {
+  const cues = Array.from({ length: 100 }, (_, index) => ({ startMs: index * 10_000, endMs: index * 10_000 + 2_000, text: `Line ${index}` }));
+  const ui = mount(cues);
+  // The menu as a browser lays it out: a header and one row per line, 30 px each, in a 300 px tall box.
+  const ROW = 30;
+  Object.defineProperty(ui.menu, "scrollHeight", { configurable: true, get: () => (ui.lines().length + 1) * ROW });
+  ui.menu.clientHeight = 300;
+  ui.menu.scrollTop = 0;
+  const scrollTo = (top) => { ui.menu.scrollTop = top; ui.menu.dispatchEvent(new FakeEvent("scroll")); };
+  const shown = () => ui.lines().map((line) => Number(line.dataset.value));
+
+  ui.openMenu();
+  scrollTo(0);
+  assert.ok(ui.row("R_LINE"), "scrolling the menu's main list adds nothing");
+  ui.video.currentTime = 500.3;
+  ui.row("R_LINE").click();
+  scrollTo(0);
+  assert.ok(ui.pauseControl(), "while the tool waits for a pause a scroll adds nothing");
+  ui.video.pause();
+  assert.deepEqual([shown()[0], shown().at(-1)], [42, 59], "the window around the pause");
+
+  // A pointer or touch viewer: focus is not in the list, and a scroll never pulls it there.
+  dom.document.body.focus();
+  scrollTo((ui.menu.scrollHeight - ui.menu.clientHeight) / 2);
+  assert.deepEqual([shown()[0], shown().at(-1)], [42, 59], "a scroll in the middle adds nothing");
+  const atEnd = ui.menu.scrollHeight - ui.menu.clientHeight;
+  scrollTo(atEnd);
+  assert.deepEqual([shown()[0], shown().at(-1)], [42, 99], "the next 40 lines are added after the end");
+  assert.equal(shown().length, 58);
+  assert.equal(dom.document.activeElement, dom.document.body, "focus stays where it was");
+  assert.equal(ui.menu.scrollTop, atEnd, "the lines already read stay where they were");
+  scrollTo(ui.menu.scrollHeight - ui.menu.clientHeight);
+  assert.equal(shown().at(-1), 99, "nothing past the file's last line");
+
+  // A keyboard viewer who scrolls: the focused line keeps focus, and the list does not jump.
+  ui.line(50).focus();
+  const before = ui.menu.scrollHeight;
+  scrollTo(10);
+  assert.deepEqual([shown()[0], shown().at(-1)], [2, 99], "the previous 40 lines are added before the start");
+  assert.equal(dom.document.activeElement, ui.line(50), "the focused line keeps focus");
+  assert.equal(ui.menu.scrollTop, 10 + (ui.menu.scrollHeight - before), "the reading place moves down by the rows added above it");
+  scrollTo(0);
+  assert.equal(shown()[0], 0, "and on to the file's first line");
+
+  dom.document.activeElement.dispatchEvent(keydown("Escape"));
+  scrollTo(0);
+  assert.ok(ui.row("R_LINE"), "back on the main list, a scroll adds nothing");
+  ui.dispose();
+});
+
 // A viewer's own subtitle file (design S6, task W6): "Add subtitle file" ends the subtitle list, whether or
 // not the source has subtitles, and opens a hidden file picker; a file picked there or dropped on the player
 // goes to the player as it is, and nothing is read here.

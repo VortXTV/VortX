@@ -111,12 +111,13 @@ function focusedItem(menu: HTMLElement): { action: string; value: string } | nul
   return { action: active.dataset.action, value: active.dataset.value ?? "" };
 }
 
-/** Focus the redrawn item that matches the one focused before the redraw. */
+/** Focus the redrawn item that matches the one focused before the redraw. It is where it was, so the menu is
+ *  not scrolled to it: a viewer who scrolled the menu away from the focused item keeps their place. */
 function refocus(menu: HTMLElement, item: { action: string; value: string } | null): void {
   if (!item) return;
   Array.from(menu.querySelectorAll<HTMLElement>("[data-action]"))
     .find((candidate) => candidate.dataset.action === item.action && (candidate.dataset.value ?? "") === item.value)
-    ?.focus();
+    ?.focus({ preventScroll: true });
 }
 
 /** mm:ss, or h:mm:ss past an hour. NaN/Infinity render as a stable placeholder. */
@@ -494,7 +495,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
 
   // Arrows inside the open surface: Up and Down through a menu's items (past either end of the line picker's
-  // list, more lines), Left and Right across the ear bar. Enter is the focused button's own activation.
+  // list, more lines; a pointer or touch viewer gets them by scrolling the list), Left and Right across the ear
+  // bar. Enter is the focused button's own activation.
   const navigateSurface = (e: KeyboardEvent): boolean => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
     if (timing.earOpen()) {
