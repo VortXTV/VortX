@@ -171,7 +171,9 @@ ARTIFACT_ENGINE_ARCHIVES="prelocalize.zip localized-objects.zip vortx-engine-*.z
 # Paths the artifacts probe never reports: one Python regular expression, searched against
 # the full path. Empty on purpose: nothing this repository tracks is a native binary, and the
 # one tracked archive (the Gradle wrapper jar) is in the artifact baseline by its exact blob,
-# so a changed jar is still reported. An entry needs the same review as a baseline entry.
+# so a changed jar is still reported. An entry needs the same review as a baseline entry. A
+# genuine file the probe refuses by chance takes the baseline route too: its exact blob and
+# path, in a reviewed commit, rather than a path here.
 ARTIFACT_ALLOWED_PATHS=""
 
 # The probe itself. Python because it has to read the first bytes of every blob in a stream of
