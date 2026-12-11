@@ -540,9 +540,32 @@ def v7_tar():
 # Header bytes of a native library, deflated by every archive below that holds it.
 ELF = b"\x7fELF\x02\x01\x01\x00" + bytes(4 << 10)
 LIB = b"lib/arm64-v8a/libvortx_ffi.so"
+def forge(data, target):
+    # Four bytes that, appended to data, make its CRC-32 equal target: walk the table back from the
+    # target to find the entries each step must use, then pick the bytes that select them.
+    import zlib
+    table = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = (c >> 1) ^ 0xEDB88320 if c & 1 else c >> 1
+        table.append(c)
+    top = {t >> 24: i for i, t in enumerate(table)}
+    want, steps = target ^ 0xFFFFFFFF, []
+    for _ in range(4):
+        i = top[want >> 24]
+        steps.insert(0, i)
+        want = ((want ^ table[i]) << 8) & 0xFFFFFFFF
+    state, out = zlib.crc32(data) ^ 0xFFFFFFFF, bytearray()
+    for i in steps:
+        out.append((state ^ i) & 0xFF)
+        state = (state >> 8) ^ table[(state ^ out[-1]) & 0xFF]
+    if zlib.crc32(data + out) != target:
+        sys.exit("mkbin: the CRC forge failed")
+    return bytes(out)
 def handzip(members, version=20, flags=0, method=8, local_name=True, directory=True,
             zip64=False, absolute=0, cd_size=None, central_method=8, stored=False,
-            descriptor=False, zip64_sizes=False, deferred=False):
+            descriptor=False, zip64_sizes=False, deferred=False, told=None):
     # Zip data built field by field, for shapes zipfile does not write. Bodies are deflated, or
     # kept as they are with stored=True. version, flags, method and local_name set the local
     # headers only, the directory keeps the real values unless central_method names another
@@ -554,7 +577,8 @@ def handzip(members, version=20, flags=0, method=8, local_name=True, directory=T
     # way a zip written to a stream is laid out. deferred, with descriptor, zeroes the CRC and
     # sizes in the directory as well, so the two headers agree and only the descriptor holds
     # them. zip64_sizes leaves the local sizes to a zip64 extra field, while the directory keeps
-    # the real 32-bit sizes.
+    # the real 32-bit sizes. told gives the CRC and size both headers record in place of the real
+    # ones.
     import zlib
     out, central = bytearray(), bytearray()
     for name, body in members:
@@ -563,22 +587,23 @@ def handzip(members, version=20, flags=0, method=8, local_name=True, directory=T
         else:
             packer = zlib.compressobj(9, zlib.DEFLATED, -15)
             data = packer.compress(body) + packer.flush()
-        crc, lname = zlib.crc32(body), (name if local_name else b"")
+        crc, size = told if told else (zlib.crc32(body), len(body))
+        lname = name if local_name else b""
         both = 0x08 if descriptor else 0
-        ccrc, ccsize, csize = (0, 0, 0) if deferred else (crc, len(data), len(body))
+        ccrc, cpacked, csize = (0, 0, 0) if deferred else (crc, len(data), size)
         central += struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, both, central_method, 0, 0x21,
-                               ccrc, ccsize, csize, len(name), 0, 0, 0, 0, 0,
+                               ccrc, cpacked, csize, len(name), 0, 0, 0, 0, 0,
                                absolute + len(out)) + name
-        lcrc, lcsize, lsize, extra = crc, len(data), len(body), b""
+        lcrc, lcsize, lsize, extra = crc, len(data), size, b""
         if descriptor:
             lcrc = lcsize = lsize = 0
         if zip64_sizes:
             lcsize = lsize = 0xFFFFFFFF
-            extra = struct.pack("<2H2Q", 1, 16, len(body), len(data))
+            extra = struct.pack("<2H2Q", 1, 16, size, len(data))
         out += struct.pack("<4s2B4HL2L2H", b"PK\x03\x04", version, 0, flags | both, method, 0, 0x21,
                            lcrc, lcsize, lsize, len(lname), len(extra)) + lname + extra + data
         if descriptor:
-            out += struct.pack("<4s3L", b"PK\x07\x08", crc, len(data), len(body))
+            out += struct.pack("<4s3L", b"PK\x07\x08", crc, len(data), size)
     if not directory:
         return bytes(out)
     count, cd_offset = len(members), absolute + len(out)
@@ -763,6 +788,21 @@ elif kind == "stubzip":
         z = build([("docs/readme.txt", b"hello\n"),
                    ("tools/setup.dat", b"PK\x07\x08" + handzip([(b"docs/a.bin", ELF)],
                                                                descriptor=True, deferred=True))])
+    # A member under an innocent name whose two headers agree on a size of 0 and a CRC of 0, while
+    # its body holds the library. zipfile stops at the size the headers give and reads nothing;
+    # unzip unpacks the whole body and writes the library, warning of a bad CRC (short,
+    # short-stored), or with no warning once four bytes appended to the body make its CRC 0
+    # (short-forged, short-forged-stored). The forged shape as a member of an otherwise benign
+    # archive (short-nested) counts as well.
+    elif how in ("short", "short-stored", "short-forged", "short-forged-stored"):
+        body = ELF + (forge(ELF, 0) if "forged" in how else b"")
+        kept = how.endswith("stored")
+        z = handzip([(b"docs/a.bin", body)], told=(0, 0), stored=kept, method=0 if kept else 8,
+                    central_method=0 if kept else 8)
+    elif how == "short-nested":
+        z = build([("docs/readme.txt", b"hello\n"),
+                   ("tools/setup.dat", STUB + handzip([(b"docs/a.bin", ELF + forge(ELF, 0))],
+                                                      told=(0, 0)))])
     else:
         sys.exit("mkbin: unknown stubzip shape " + how)
     prefix = {"spanned": b"PK\x07\x08", "la-marker": b"PK\x07\x08", "la-stored": b"PK\x07\x08",
@@ -1110,6 +1150,36 @@ note_expect "$deferred_out" tools \
 # shellcheck disable=SC2086
 push_refuses artdeferred main "a member whose headers both leave its sizes to a data descriptor" \
     archive $deferred_paths
+
+# A member whose two headers agree on a size smaller than its body. zipfile stops at that size and
+# reads nothing, while unzip unpacks the whole body and writes the library under an innocent name:
+# with a bad CRC warning when the CRC holds only for what zipfile reads (short, short-stored), and
+# with none once four bytes appended to the body make its CRC hold for the whole of it
+# (short-forged, short-forged-stored), also as a member of an otherwise benign archive
+# (short-nested). The probe reads every body whole, past the size its headers give, so zipfile
+# checks the CRC over all of it, and refuses a body that is not the size its headers give.
+SHORT_SHAPES="short short-stored short-forged short-forged-stored short-nested"
+new_repo artshort
+mkdir -p "$tmp/artshort/tools"
+short_paths=""
+for shape in $SHORT_SHAPES; do
+    mkbin stubzip "$tmp/artshort/tools/$shape.sh" "$shape"
+    short_paths="$short_paths tools/$shape.sh"
+done
+git -C "$tmp/artshort" add -A
+git -C "$tmp/artshort" commit --quiet -m "installers unzip unpacks in full"
+# shellcheck disable=SC2086
+probe_expect artshort archive $short_paths
+short_out="$(cd "$tmp/artshort" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+note_expect "$short_out" tools \
+    "short.sh:member docs/a.bin cannot be read (BadZipFile: Bad CRC-32" \
+    "short-stored.sh:member docs/a.bin cannot be read (BadZipFile: Bad CRC-32" \
+    "short-forged.sh:member docs/a.bin unpacks to 4108 bytes where its headers say 0" \
+    "short-forged-stored.sh:member docs/a.bin unpacks to 4108 bytes where its headers say 0" \
+    "short-nested.sh:member tools/setup.dat holds zip data (member docs/a.bin unpacks to 4108 bytes where its headers say 0"
+# shellcheck disable=SC2086
+push_refuses artshort main "a member whose headers agree on a size smaller than its body" \
+    archive $short_paths
 
 # A zip signature turns up in genuine compressed bytes by chance, about twice in every 2^32
 # bytes: in about 0.15 percent of 3 MB screenshots and 0.56 percent of 12 MB PNGs. The probe
