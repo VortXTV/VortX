@@ -2571,6 +2571,26 @@ final class VortXSyncManager: ObservableObject {
             }
         }
     }
+
+    /// The same wait with a limit. True once the exact operation has finished; false when the limit
+    /// ran out first or the caller was cancelled. Either way only this waiter goes: the operation
+    /// itself keeps running.
+    private func awaitSyncCompletion(_ operationID: UUID, upTo limit: Duration) async -> Bool {
+        await withTaskGroup(of: Void.self) { (group: inout TaskGroup<Void>) async -> Void in
+            group.addTask { () async -> Void in await self.awaitSyncCompletion(operationID) }
+            group.addTask { () async -> Void in try? await Task.sleep(for: limit) }
+            _ = await group.next()
+            group.cancelAll()
+        }
+        return activeSyncUp?.id != operationID && activeSyncDown?.id != operationID
+    }
+
+    /// The upload or receive this credential capture already runs, if any.
+    private func activeSyncOperation(for capture: CredentialScopeRegistry.Capture) -> UUID? {
+        if let upload = activeSyncUp, upload.capture == capture { return upload.id }
+        if let receive = activeSyncDown, receive.capture == capture { return receive.id }
+        return nil
+    }
     /// Last shared add-on ORDER applied from the account (Bug B). Persisted normalized transportUrls in the
     /// converged priority order. Read by ownedAddons(from:) as the ordering spine when a pulled doc does not
     /// itself carry addonOrder, so a device that hydrates after (but not during) an order change still lands
@@ -6942,12 +6962,67 @@ final class VortXSyncManager: ObservableObject {
         }
         return isCurrent(capture) && dataKey == capturedDataKey && !Task.isCancelled ? outcome : .failed
     }
-    /// Conflict resolution / "Sync now": push this device's profiles + settings to the account.
-    /// STAYS BEHIND THE #145 RESTORE GATE. Most callers are automatic, not user choices (the engine-driven
-    /// pushes in CoreBridge, the in-app add-on reorder, "Sync now" once rosterConflictWithAccount reports no
-    /// conflict), so on a reinstall this restores first and then pushes, which is the intended order. The
-    /// deliberate "Keep this device" button calls keepThisDeviceOverridingAccount() instead.
+    /// Push this device's profiles + settings to the account. STAYS BEHIND THE #145 RESTORE GATE. The
+    /// callers are automatic, not user choices (the engine-driven pushes in CoreBridge, the in-app add-on
+    /// reorder, the inline Sync now buttons), so on a reinstall this restores first and then pushes, which is
+    /// the intended order. False covers both "failed" and "queued behind an upload already running"; Settings
+    /// Sync now needs that difference and calls pushThisDeviceForSyncNow() instead. The deliberate "Keep this
+    /// device" button calls keepThisDeviceOverridingAccount().
     @discardableResult func pushThisDevice() async -> Bool { await syncUp() }
+
+    /// Settings Sync now, once rosterConflictWithAccount() found no conflict. An upload or receive this
+    /// account already runs is not a failure: wait for that exact operation, then upload this device and
+    /// acknowledge the generation it captured, as flushBackgroundSync does, so the worker does not repeat
+    /// it. The wait is bounded (Android's manual sync uses the same 20 seconds) because the Settings screen
+    /// holds its Back button for the whole action; at the limit the request stays queued and the outcome is
+    /// `.pending`, never `.failed`.
+    func pushThisDeviceForSyncNow(waitLimit: Duration = .seconds(20)) async -> ConflictResolutionOutcome {
+        let capture = credentialAuthority.capture()
+        let capturedDataKey = dataKey
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: waitLimit)
+        var waited = Duration.zero
+        var outcome = ConflictResolutionOutcome.failed
+        defer {
+            let seconds = Double(waited.components.seconds) + Double(waited.components.attoseconds) / 1e18
+            DiagnosticsLog.log("sync", "manual result=\(outcome) waited=\(String(format: "%.1f", seconds))")
+        }
+        var requestQueued = false
+        while isSignedIn, isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled {
+            if let operationID = activeSyncOperation(for: capture) {
+                let waitStarted = clock.now
+                let remaining = deadline - waitStarted
+                var finished = false
+                if remaining > .zero { finished = await awaitSyncCompletion(operationID, upTo: remaining) }
+                waited += clock.now - waitStarted
+                guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
+                if finished { continue }
+                // Still running at the limit: its worker uploads this request after it.
+                if !requestQueued { nativeMutationDidCommit(credentialCapture: capture) }
+                outcome = .pending
+                break
+            }
+            let generation = nativePushQueue.generation
+            var queued = false
+            let accepted = await syncUp(credentialCapture: capture, reportQueued: { () -> Void in queued = true })
+            guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
+            if accepted {
+                nativePushQueue.acknowledge(generation, accepted: true)
+                if !nativePushQueue.hasPendingPush { nativeDurablePushPending = false }
+                outcome = .completed
+                break
+            }
+            // Another operation took the slot while this upload was suspended before claiming it.
+            // syncUp already queued this request behind it; wait for that operation while time remains.
+            guard queued else { break }
+            requestQueued = true
+            if clock.now >= deadline {
+                outcome = .pending
+                break
+            }
+        }
+        return outcome
+    }
 
     /// The user saw the three-way conflict prompt (shown only after accountHasSyncData() positively READ the
     /// account's doc and reported .hasData) and explicitly chose to overwrite the account with this device.
