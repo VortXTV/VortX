@@ -260,6 +260,32 @@ class ExoPlayerEngineSubtitleContractTest {
         assertTrue(exo.contains("override val currentPositionMs: Long"))
     }
 
+    // Review focus 1: a step after a correction swaps one overlay file for another. The old one is retired only
+    // once the new file is parsed and admitted, and the new one is installed in the same step, so a failed or
+    // replaced swap leaves the old subtitle drawn and no frame goes without one.
+    @Test
+    fun `a prepared overlay swap retires the old subtitle only once the new one is ready`() {
+        val exo = exoSource()
+        val prepared = exo.between("override suspend fun mountPreparedSubtitle(", "private fun mountOverlay(")
+        val parse = prepared.indexOf("Media3AddonSubtitleParser.parse(srt")
+        val failed = prepared.indexOf("if (parsed == null) return PlayerSubtitleMountResult.FAILED")
+        val mount = prepared.indexOf("mountOverlay(request, parsed.presentation")
+        assertTrue("parsed and checked before the swap", parse in 0 until failed && failed < mount)
+        assertFalse(prepared.contains("retireOwnedSubtitle()"))
+        assertFalse("the swap is one step, never suspended", exo.contains("private suspend fun mountOverlay("))
+        val overlay = exo.between("private fun mountOverlay(", "private fun startOverlayAttempt(")
+        val retire = overlay.indexOf("retireOwnedSubtitle()")
+        val install = overlay.indexOf("ownedSubtitle = owned")
+        assertTrue(retire in 0 until install)
+        val refusals = Regex("""return PlayerExternalSubtitleSelectionResult\.(SUPERSEDED|FAILED)""")
+            .findAll(overlay.substring(0, retire)).map { it.groupValues[1] }.toSet()
+        assertEquals("every refusal comes before the old subtitle is retired", setOf("SUPERSEDED", "FAILED"), refusals)
+        val step = overlay.substring(retire, install)
+        listOf("return", "withContext", "delay(", "await", "runInterruptible", "launch").forEach {
+            assertFalse("nothing between retiring the old subtitle and installing the new one may $it", step.contains(it))
+        }
+    }
+
     private fun exoSource(): String = playerSource("ExoPlayerEngine.kt")
 
     private fun playerSource(name: String): String {
