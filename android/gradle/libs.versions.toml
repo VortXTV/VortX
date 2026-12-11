@@ -2,7 +2,7 @@
 # Coordinated stable candidate: AGP built-in Kotlin + matching Compose compiler plugin.
 # Gradle 9.9.4 is the first release that fixes GHSA-3cfg-jpcr-gfp3 and GHSA-586q-8676-p43g (both
 # critical). It is newer than KGP 2.4.21's fully-tested Gradle maximum (9.7.0; no released KGP is
-# tested past 9.8.1), and AGP 9.5.0 is newer than KGP's fully-tested AGP maximum (9.3.1), so the
+# tested past 9.8.1), and AGP 9.5.3 is newer than KGP's fully-tested AGP maximum (9.3.1), so the
 # hosted composition gate is required.
 # compileSdk 37 satisfies current Core/Lifecycle AAR metadata; targetSdk 36 / minSdk 26 stay fixed.
 # Media3 1.11.1 is already selected independently; this wave does not change it.
