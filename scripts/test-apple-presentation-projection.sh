@@ -71,7 +71,16 @@ const fixtureStubs = read('app/Tests/HomeContinueWatchingFixtureStubs.swift')
   .replace('var library: CoreLibrary?', 'var library: CoreLibrary?\n    var boardRows: [FixtureBoardRow] = []\n    var metaDetails: FixtureMetaDetails?')
   .replace('struct CoreLibState {', 'struct CoreLibState {\n    let flaggedWatched = 0\n    let timesWatched = 0')
   .replace('struct CoreCWItem {', 'struct CoreCWItem {\n    var genres: [String]? { nil }');
-const homeFixture = materialize(profiles, fixtureStubs);
+// Record diagnostics in RAM so the Home cache test can read exactly what a waiting placeholder logs.
+const inertDiagnostics = 'enum DiagnosticsLog { static func log(_ category: String, _ message: String) {} }';
+if (fixtureStubs.split(inertDiagnostics).length !== 2) throw new Error('Missing unique fixture DiagnosticsLog');
+const recordingStubs = fixtureStubs.replace(inertDiagnostics, `enum DiagnosticsLog {
+    private static let lock = NSLock()
+    private static var recorded: [String] = []
+    static var lines: [String] { lock.lock(); defer { lock.unlock() }; return recorded }
+    static func log(_ category: String, _ message: String) { lock.lock(); recorded.append("[" + category + "] " + message); lock.unlock() }
+}`);
+const homeFixture = materialize(profiles, recordingStubs);
 writeFileSync(`${dir}/HomeCacheFixtureStubs.swift`, homeFixture.source);
 writeFileSync(`${dir}/HomeCacheFixtureStubs.binding.json`, JSON.stringify(homeFixture.receipt, null, 2) + '\n');
 const refresh = block(root, 'private func refreshContinueWatchingPresentation(').replace('private ', '')

@@ -129,6 +129,7 @@ struct AppleHomePresentationCacheTests {
         expect(race.continueWatchingRenderSnapshot.items.count == 100,
                "receipt still admits a newly settled or retired producer using the committed source")
         waitingPlaceholderIsNeverReused(core: core, profiles: profiles, profileID: profileID, source: source)
+        waitingDiagnosticNamesOnlyTheReason(core: core, profiles: profiles, profileID: profileID, source: source)
         print("AppleHomePresentationCacheTests: \(checks) checks passed; production Home selection, card conversion, stale-intent guard and waiting placeholder recapture")
     }
 
@@ -161,6 +162,79 @@ struct AppleHomePresentationCacheTests {
         }
         expect(latched.isEmpty, "the settled row replaces the waiting placeholder on every publication path; still waiting after: "
             + latched.joined(separator: ", "))
+    }
+
+    /// Why the placeholder shows is logged by failed check and source kind only, once per change of
+    /// reason, so a refresh loop cannot flood the always-on log and no line carries an identifier.
+    static func waitingDiagnosticNamesOnlyTheReason(core: CoreBridge, profiles: ProfileStore, profileID: UUID, source: [CoreCWItem]) {
+        let settled = UserProfile(id: profileID, usesEngineHistory: true,
+            discovery: .init(continueWatchingSource: "local", continueWatchingWindow: "100"))
+        let outOfStep = UserProfile(id: profileID, usesEngineHistory: true,
+            discovery: .init(continueWatchingSource: "local", continueWatchingWindow: "20"))
+        let unsupported = "unsupported-fixture-source"
+        let identifiers = [profileID.uuidString, profileID.uuidString.lowercased(), "watch-", "Watch ",
+                           "fixture.invalid", CredentialScopeRegistry.shared.namespace, unsupported]
+        func waitingLines() -> [String] { DiagnosticsLog.lines.filter { $0.hasPrefix("[cw] ") } }
+        core.continueWatching = source
+        profiles.active = settled
+        let home = ProductionHomePresentation(core: core, profiles: profiles)
+        home.refreshContinueWatchingPresentation()
+        expect(home.continueWatchingRenderSnapshot.items.count == 100, "diagnostic fixture starts from a settled row")
+        let before = waitingLines().count
+        profiles.active = outOfStep
+        for path in 0..<3 {
+            home.refreshContinueWatchingPresentation()
+            publish(path, to: home, source: source)
+        }
+        var logged = Array(waitingLines().dropFirst(before))
+        expect(logged.count == 1 && logged.first?.contains("reason=profile_settings source=local") == true,
+               "repeated refreshes for one reason log one line naming the failed check and source kind")
+        UserDefaults.standard.set(unsupported, forKey: ContinueWatchingPreferences.sourceKey)
+        home.refreshContinueWatchingPresentation()
+        home.refreshContinueWatchingPresentation()
+        logged = Array(waitingLines().dropFirst(before))
+        expect(logged.count == 2 && logged.last?.contains("reason=unsupported_source") == true,
+               "a different failed check logs exactly one new line")
+        UserDefaults.standard.set("local", forKey: ContinueWatchingPreferences.sourceKey)
+        profiles.active = settled
+        home.refreshContinueWatchingPresentation()
+        expect(home.continueWatchingRenderSnapshot.items.count == 100, "the settled row returns and clears the waiting reason")
+        profiles.active = outOfStep
+        home.refreshContinueWatchingPresentation()
+        logged = Array(waitingLines().dropFirst(before))
+        expect(logged.count == 3 && logged.last?.contains("reason=profile_settings") == true,
+               "a new wait after the row settled logs its reason again")
+        // Local-only side reads (Top Shelf signer, download target checks) neither log nor clear Home's
+        // reason, so a side read that succeeds while Home waits cannot make each alternation log again.
+        profiles.active = settled
+        home.refreshContinueWatchingPresentation()
+        let sideBefore = waitingLines().count
+        profiles.active = outOfStep
+        let sideWaiting = HomeContinueWatchingSelection.current(core: core, profiles: profiles, localOnly: true)
+        expect(sideWaiting.awaitsProducer && waitingLines().count == sideBefore, "a waiting local-only side read logs nothing")
+        home.refreshContinueWatchingPresentation()
+        expect(waitingLines().count == sideBefore + 1, "Home's own waiting selection logs its reason")
+        profiles.active = settled
+        let side = HomeContinueWatchingSelection.current(core: core, profiles: profiles, localOnly: true)
+        profiles.active = outOfStep
+        home.refreshContinueWatchingPresentation()
+        expect(!side.awaitsProducer && side.selection.items.count == 100 && waitingLines().count == sideBefore + 1,
+               "a settled local-only side read does not clear Home's reason, so the same wait is not logged twice")
+        logged = Array(waitingLines().dropFirst(before))
+        let format = #"^\[cw\] Home Continue Watching is waiting: reason=[a-z_]+ source=(local|trakt|simkl)$"#
+        for line in logged {
+            expect(line.range(of: format, options: .regularExpression) != nil && !identifiers.contains { line.contains($0) },
+                   "the waiting diagnostic carries no profile, account, item or title identifier: " + line)
+        }
+        for reason in HomeContinueWatchingSelection.WaitingReason.allCases {
+            for kind in ContinueWatchingService.allCases {
+                let line = "[cw] " + HomeContinueWatchingSelection.waitingDiagnostic(reason, source: kind)
+                expect(line.range(of: format, options: .regularExpression) != nil,
+                       "every waiting reason formats as a reason-only line: " + line)
+            }
+        }
+        profiles.active = settled
+        home.refreshContinueWatchingPresentation()
     }
 
     static func showsWaiting(_ home: ProductionHomePresentation) -> Bool {
