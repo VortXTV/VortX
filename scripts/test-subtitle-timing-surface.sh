@@ -7,7 +7,10 @@
 #    app/Tests/SubtitleTimingToolCoordinatorTests.swift, run under a network-denying sandbox with a private
 #    defaults file inside this runner's temporary build folder.
 # 2. The source contract of both player surfaces (app/Tests/SubtitleTimingSurfaceContractTests.swift).
-# 3. The twins check (scripts/tests/test_subtitle_timing_twins.py).
+# 3. A viewer's own subtitle file (design S6, task A9): app/SourcesShared/ViewerSubtitleFile.swift with the
+#    real parser span of SubtitleCueRenderer.swift and the real local source, compiled with
+#    app/Tests/ViewerSubtitleFileTests.swift and run under the same network-denying sandbox.
+# 4. The twins check (scripts/tests/test_subtitle_timing_twins.py).
 # No app build, simulator, device, engine or network.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -60,6 +63,37 @@ SUBTITLE_TIMING_SURFACE_DEFAULTS="$PWD/$out/surface-defaults" \
 
 compile app/Tests/SubtitleTimingSurfaceContractTests.swift -o "$out/surface-contract"
 "$out/surface-contract"
+
+# The exact parser span the add-on file runner reads; no parser is reimplemented for the test.
+python3 - "$out/SubtitleParser.swift" <<'PY'
+from pathlib import Path
+import sys
+
+source = Path("app/Sources/Player/SubtitleCueRenderer.swift").read_bytes()
+start = b"enum SubtitleFileBudget {\n"
+end = b"\n/// Downloads external subtitle bytes"
+if source.count(start) != 1 or source.count(end) != 1:
+    raise SystemExit("Subtitle parser source fences changed")
+first = source.index(start)
+Path(sys.argv[1]).write_bytes(b"import Foundation\n\n" + source[first:source.index(end, first)] + b"\n")
+PY
+compile app/SourcesShared/AddonPairingProtocol.swift \
+  app/SourcesShared/VortXEdgeAuth.swift \
+  app/SourcesShared/SubtitleRequestMetadata.swift \
+  app/SourcesShared/AddonURLGuard.swift \
+  app/SourcesShared/SubtitleAddons.swift \
+  app/Tests/AddonSubtitleFileClientFixtures.swift \
+  "$out/SubtitleParser.swift" \
+  app/SourcesShared/AddonSubtitleFileClient.swift \
+  app/SourcesShared/PooledSubtitleSelectionPolicy.swift \
+  "$out/engine-double.swift" \
+  app/SourcesShared/SubtitleReferenceNativeQuery.swift \
+  app/SourcesShared/SubtitleTimingContract.swift \
+  app/SourcesShared/SubtitleTimingMath.swift \
+  app/SourcesShared/ViewerSubtitleFile.swift \
+  app/Tests/ViewerSubtitleFileTests.swift -o "$out/viewer-file-tests"
+mkdir -p "$out/tmp"
+TMPDIR="$PWD/$out/tmp" /usr/bin/sandbox-exec -f "$out/deny-network.sb" "$out/viewer-file-tests"
 
 python3 -m unittest scripts/tests/test_subtitle_timing_twins.py
 echo "subtitle timing surface: PASS"
