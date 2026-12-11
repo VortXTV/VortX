@@ -104,6 +104,7 @@ on:
       - "scripts/test-cw-service-selection.sh"
       - "scripts/test-home-cw-selection.sh"
       - "scripts/test-cw-worker-currentness.sh"
+      - "scripts/test-apple-presentation-projection.sh"
       - "scripts/test-series-sticky-ownership.sh"
       - "scripts/test-loopback-playback-assertion.sh"
       - "scripts/test-addon-stream-publication.sh"
@@ -265,6 +266,7 @@ on:
       - "scripts/test-cw-service-selection.sh"
       - "scripts/test-home-cw-selection.sh"
       - "scripts/test-cw-worker-currentness.sh"
+      - "scripts/test-apple-presentation-projection.sh"
       - "scripts/test-series-sticky-ownership.sh"
       - "scripts/test-loopback-playback-assertion.sh"
       - "scripts/test-addon-stream-publication.sh"
@@ -555,6 +557,8 @@ jobs:
       - run: bash scripts/test-home-cw-selection.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-cw-worker-currentness.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-apple-presentation-projection.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-series-sticky-ownership.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
