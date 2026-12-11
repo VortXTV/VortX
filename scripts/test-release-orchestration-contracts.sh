@@ -1254,6 +1254,8 @@ root = Path(sys.argv[1])
 LANES = (
     (".github/workflows/release-packaging-validation.yml", "apple-shell-packaging", "Select the pinned release Xcode"),
     (".github/workflows/source-contracts.yml", "apple-policies", "Select the pinned release Xcode"),
+    # The hosted beta checkers freeze this historical step name; it now runs the shared exact selection.
+    (".github/workflows/release-tvos.yml", "build-tvos", "Select the newest Xcode on the runner"),
 )
 TOOLCHAIN = re.compile(r"\b(?:swiftc|xcodebuild|xcrun)\b|test-native-watched-retry\.sh|test-native-migration-phase-a\.sh")
 for path, job, name in LANES:
@@ -1277,6 +1279,26 @@ for path, job, name in LANES:
         assert "sort -V" not in step and "xcode-select -p" not in step, f"{job}: no other Xcode selection"
     print(f"ok: {job} runs on xcode-27 and selects the pinned Xcode first after checkout")
 PY
+# The release build holds the toolchain and its products to the exact pin, not to a floor.
+show_toolchain="$(awk '/^      - name: Show toolchain$/ {step=1; print; next} step && /^      - / {exit} step {print}' "$APPLE_RELEASE_WF")"
+tvos_metadata="$(awk '/^      - name: Verify tvOS device artifact metadata \(fail closed\)$/ {step=1; print; next} step && /^      - / {exit} step {print}' "$APPLE_RELEASE_WF")"
+require_grep "release build requires exactly Xcode 27.2" '^          XCODE_REQUIRED="27\.2"$' <(printf '%s\n' "$show_toolchain")
+require_grep "release build requires exactly build 27B52" '^          XCODE_BUILD_REQUIRED="27B52"$' <(printf '%s\n' "$show_toolchain")
+require_grep "release build requires exactly tvOS SDK 27.2" '^          TVOS_SDK_REQUIRED="27\.2"$' <(printf '%s\n' "$show_toolchain")
+require_grep "release build compares the whole xcodebuild -version output" \
+    'if \[ "\$XCODE_INFO" != "Xcode \$XCODE_REQUIRED"' <(printf '%s\n' "$show_toolchain")
+require_grep "packaged tvOS executables carry exactly tvOS SDK 27.2" '^          TVOS_SDK_REQUIRED="27\.2"$' <(printf '%s\n' "$tvos_metadata")
+require_grep "packaged tvOS executables compare their SDK exactly" 'if \[ "\$sdk" != "\$TVOS_SDK_REQUIRED" \]' <(printf '%s\n' "$tvos_metadata")
+require_grep "packaged tvOS executables keep the 18.0 deployment floor" '^          EXPECTED_MINOS="18\.0"$' <(printf '%s\n' "$tvos_metadata")
+require_grep "packaged VortXTV loads MetalFX only weakly" \
+    '^          assert_metalfx_weak_only "VortXTV" "app/build/ci/Build/Products/Release-appletvos/VortXTV\.app"$' <(printf '%s\n' "$tvos_metadata")
+require_grep "packaged VortXTVLite loads MetalFX only weakly" \
+    'assert_metalfx_weak_only "VortXTVLite" "app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite\.app"$' <(printf '%s\n' "$tvos_metadata")
+require_grep "a strong MetalFX load fails the release" "grep -qvx 'LC_LOAD_WEAK_DYLIB'" <(printf '%s\n' "$tvos_metadata")
+for toolchain_step in "$show_toolchain" "$tvos_metadata"; do
+    require_absent "release toolchain checks keep no at-least floor" 'XCODE_FLOOR|TVOS_SDK_FLOOR|version_at_least' \
+        <(printf '%s\n' "$toolchain_step")
+done
 # No hosted Apple job keeps the Intel image: it tops out at Xcode 26.6, which cannot build AetherEngine 7.81.0.
 # grep exits 1 only when it read every workflow and found no match; a match (0) or a read error (2) fails.
 intel_runner_status=0

@@ -199,9 +199,10 @@ jobs:
     permissions:
       contents: write
     environment: engine-ci
-    # Pin the known-good arm64 lane explicitly. `macos-latest` is a moving alias, while macos-15
-    # tops out below the Xcode 26.6 / tvOS SDK 26.5 release floor enforced below.
-    runs-on: macos-26
+    # AetherEngine 7.81.0 needs Xcode 27, which only the arm64 xcode-27 image carries (macos-26 tops
+    # out at Xcode 26.6). The image default is Xcode 27.1 with the 27.0 tvOS and macOS SDKs, so the first
+    # step after checkout selects the one reviewed Xcode 27.2 (27B52) and its 27.2 SDKs or fails.
+    runs-on: xcode-27
     # Cold native SDK, simulator and four device-app builds took 168 to 203 minutes on Beta 15 and
     # 0.5.7. A new engine revision starts with no engine cache, and a re-run keeps this limit.
     timeout-minutes: 300
@@ -219,6 +220,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # First, before any step that runs swiftc or xcodebuild (the legacy archive recovery check below
+      # compiles Swift): the one reviewed Xcode, from this workflow revision's script, shared with Apple
+      # packaging and the source policies. Retain this historical step name: the hosted beta checkers
+      # (verify-ci-direct-beta.py, verify-ci-beta8-apple-hotfix.py) require it. It no longer picks the
+      # newest Xcode; it selects Xcode 27.2 (27B52) with the 27.2 SDKs by its real path or fails, so the
+      # disk cleanup below, which compares real paths, keeps it.
+      - name: Select the newest Xcode on the runner
+        run: bash scripts/select-release-xcode.sh
 
       # Retain this historical step name: coordinator resumes authenticate it in original runs.
       - name: Validate immutable Beta 1 source recovery
@@ -539,86 +549,33 @@ jobs:
           test -d vortx-core/crates     || { echo "::error::vortx-core engine crates/ missing after promote (vortx-core/crates)"; exit 1; }
           echo "engine fetched: vortx-core@$NATIVE_REVISION (promoted from monorepo subdir)"
 
-      - name: Select the newest Xcode on the runner
-        run: |
-          # Pick the newest Xcode whose toolchain ACTUALLY WORKS, then resolve it to its REAL path. A
-          # rotated runner image ships a newest-by-version entry (e.g. Xcode_26.3.0.app) that is a SYMLINK
-          # to a real bundle. `xcodebuild -version` works through the symlink at selection time, but the
-          # disk-free cleanup below then deletes the symlink's real TARGET (it only spared the symlink path
-          # by name), leaving Contents/Developer dangling, so the build dies with "missing DEVELOPER_DIR
-          # path" (the Beta-14 failure: same workflow passed on a runner with a real Xcode_26.6 and failed
-          # on one where 26.3.0 was a symlink). Fix: resolve the chosen app to its canonical directory and
-          # pin THAT, so DEVELOPER_DIR points at the real bundle and the cleanup compares real paths.
-          XCODE=""
-          for c in $(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -Vr); do
-            dev="$c/Contents/Developer"
-            xb="$dev/usr/bin/xcodebuild"
-            if [ -d "$dev" ] && [ -x "$xb" ] && DEVELOPER_DIR="$dev" "$xb" -version >/dev/null 2>&1; then
-              XCODE="$c"; break
-            fi
-            echo "Skipping $c (no working toolchain at $dev)"
-          done
-          if [ -z "$XCODE" ]; then XCODE="$(dirname "$(dirname "$(xcode-select -p)")")"; fi
-          # Canonicalize: if $XCODE is a symlink, follow it to the real .app so the cleanup can't orphan it.
-          XCODE_REAL="$(cd "$XCODE" && pwd -P)"
-          echo "Selected Xcode: $XCODE -> $XCODE_REAL ($("$XCODE_REAL/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -1))"
-          XCODE="$XCODE_REAL"
-          sudo xcode-select -s "$XCODE"
-          # Pin it for EVERY later step via DEVELOPER_DIR (xcodebuild honors it over the global
-          # xcode-select state), so a runner-image default flip or the disk-free cleanup can never
-          # drop the build onto /Library/Developer/CommandLineTools (the Beta-13 build-126 failure).
-          # SELECTED_XCODE guards the cleanup step so it can't delete the Xcode we just selected.
-          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
-          echo "SELECTED_XCODE=$XCODE" >> "$GITHUB_ENV"
-
       - name: Show toolchain
         id: toolchain
         run: |
           set -euo pipefail
-          # Release floor established by the known-launching Beta 3 lane. Image rotation may add or
-          # remove toolchains, so the runner label alone is not authority: reject any silent downgrade.
-          XCODE_FLOOR="26.6"
-          TVOS_SDK_FLOOR="26.5"
-
-          version_at_least() {
-            /usr/bin/awk -v actual="$1" -v floor="$2" 'BEGIN {
-              actual_count = split(actual, actual_parts, ".")
-              floor_count = split(floor, floor_parts, ".")
-              count = actual_count > floor_count ? actual_count : floor_count
-              for (i = 1; i <= count; i++) {
-                actual_part = i <= actual_count ? actual_parts[i] + 0 : 0
-                floor_part = i <= floor_count ? floor_parts[i] + 0 : 0
-                if (actual_part > floor_part) exit 0
-                if (actual_part < floor_part) exit 1
-              }
-              exit 0
-            }'
-          }
+          # The release toolchain is exact, not a floor: the Xcode, build and tvOS SDK that
+          # scripts/select-release-xcode.sh pins. Image rotation may add or remove toolchains, so the runner
+          # label alone is not authority: reject any other Xcode, older or newer.
+          XCODE_REQUIRED="27.2"
+          XCODE_BUILD_REQUIRED="27B52"
+          TVOS_SDK_REQUIRED="27.2"
 
           XCODE_INFO="$(xcodebuild -version)"
           XCODE_VERSION="$(printf '%s\n' "$XCODE_INFO" | /usr/bin/awk 'NR == 1 { print $2 }')"
+          XCODE_BUILD="$(printf '%s\n' "$XCODE_INFO" | /usr/bin/awk 'NR == 2 { print $3 }')"
           TVOS_SDK="$(xcrun --sdk appletvos --show-sdk-version)"
           printf '%s\n' "$XCODE_INFO"
           echo "tvOS SDK $TVOS_SDK"
 
-          VERSION_RE='^[0-9]+(\.[0-9]+)*$'
-          if ! [[ "$XCODE_VERSION" =~ $VERSION_RE ]]; then
-            echo "::error::could not parse selected Xcode version: '$XCODE_VERSION'"
+          if [ "$XCODE_INFO" != "Xcode $XCODE_REQUIRED"$'\n'"Build version $XCODE_BUILD_REQUIRED" ]; then
+            echo "::error::Xcode $XCODE_VERSION ($XCODE_BUILD) is not the reviewed Xcode $XCODE_REQUIRED ($XCODE_BUILD_REQUIRED)"
             exit 1
           fi
-          if ! [[ "$TVOS_SDK" =~ $VERSION_RE ]]; then
-            echo "::error::could not parse selected tvOS SDK version: '$TVOS_SDK'"
+          if [ "$TVOS_SDK" != "$TVOS_SDK_REQUIRED" ]; then
+            echo "::error::tvOS SDK $TVOS_SDK is not the reviewed tvOS SDK $TVOS_SDK_REQUIRED"
             exit 1
           fi
-          if ! version_at_least "$XCODE_VERSION" "$XCODE_FLOOR"; then
-            echo "::error::Xcode $XCODE_VERSION is below the release floor $XCODE_FLOOR"
-            exit 1
-          fi
-          if ! version_at_least "$TVOS_SDK" "$TVOS_SDK_FLOOR"; then
-            echo "::error::tvOS SDK $TVOS_SDK is below the release floor $TVOS_SDK_FLOOR"
-            exit 1
-          fi
-          echo "toolchain floor verified: Xcode $XCODE_VERSION >= $XCODE_FLOOR; tvOS SDK $TVOS_SDK >= $TVOS_SDK_FLOOR"
+          echo "toolchain verified: Xcode $XCODE_VERSION ($XCODE_BUILD); tvOS SDK $TVOS_SDK"
           echo "xcode_version=$(printf '%s\n' "$XCODE_INFO" | tr ' \n' '-')" >> "$GITHUB_OUTPUT"
           echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"
 
@@ -1492,22 +1449,8 @@ jobs:
         run: |
           set -euo pipefail
           EXPECTED_MINOS="18.0"
-          TVOS_SDK_FLOOR="26.5"
-
-          version_at_least() {
-            /usr/bin/awk -v actual="$1" -v floor="$2" 'BEGIN {
-              actual_count = split(actual, actual_parts, ".")
-              floor_count = split(floor, floor_parts, ".")
-              count = actual_count > floor_count ? actual_count : floor_count
-              for (i = 1; i <= count; i++) {
-                actual_part = i <= actual_count ? actual_parts[i] + 0 : 0
-                floor_part = i <= floor_count ? floor_parts[i] + 0 : 0
-                if (actual_part > floor_part) exit 0
-                if (actual_part < floor_part) exit 1
-              }
-              exit 0
-            }'
-          }
+          # Exactly the tvOS SDK of the reviewed Xcode 27.2 (27B52) that build-tvos selects.
+          TVOS_SDK_REQUIRED="27.2"
 
           assert_tvos_build_version() {
             label="$1"
@@ -1559,10 +1502,48 @@ jobs:
               echo "::error::$label SDK '$sdk' is malformed"
               return 1
             fi
-            if ! version_at_least "$sdk" "$TVOS_SDK_FLOOR"; then
-              echo "::error::$label SDK $sdk is below the release floor $TVOS_SDK_FLOOR"
+            if [ "$sdk" != "$TVOS_SDK_REQUIRED" ]; then
+              echo "::error::$label SDK $sdk is not the reviewed tvOS SDK $TVOS_SDK_REQUIRED"
               return 1
             fi
+          }
+
+          # AetherEngine #1253: Xcode 27.0 and 27.1 leave a strong MetalFX load in tvOS builds, which stops
+          # the app at launch where MetalFX is missing; Xcode 27.2 links it weakly. Every Mach-O in a shipped
+          # tvOS bundle (app, extensions and embedded frameworks such as VortXAetherKit) may load MetalFX
+          # only as LC_LOAD_WEAK_DYLIB.
+          assert_metalfx_weak_only() {
+            label="$1"
+            bundle="$2"
+            if [ ! -d "$bundle" ]; then
+              echo "::error::$label bundle is missing at $bundle"
+              return 1
+            fi
+            machos=0
+            weak=0
+            while IFS= read -r -d '' file; do
+              case "$(/usr/bin/file -b "$file")" in *Mach-O*) ;; *) continue ;; esac
+              machos=$((machos + 1))
+              if ! load_commands="$(otool -l "$file" 2>&1)"; then
+                echo "::error::$label ${file#"$bundle"/} is not a readable Mach-O: $load_commands"
+                return 1
+              fi
+              metalfx="$(printf '%s\n' "$load_commands" | /usr/bin/awk '
+                $1 == "cmd" { cmd = $2; next }
+                $1 == "name" && $2 ~ /\/MetalFX\.framework\// { print cmd }
+              ')"
+              [ -n "$metalfx" ] || continue
+              if grep -qvx 'LC_LOAD_WEAK_DYLIB' <<<"$metalfx"; then
+                echo "::error::$label ${file#"$bundle"/} loads MetalFX strongly ($(tr '\n' ' ' <<<"$metalfx"))"
+                return 1
+              fi
+              weak=$((weak + 1))
+            done < <(find "$bundle" -type f -print0)
+            if [ "$machos" -eq 0 ]; then
+              echo "::error::$label has no Mach-O files under $bundle"
+              return 1
+            fi
+            echo "$label MetalFX: $weak of $machos Mach-O files load it, all weakly"
           }
 
           assert_tvos_build_version \
@@ -1576,6 +1557,10 @@ jobs:
           assert_tvos_build_version \
             "VortXTopShelf" \
             "app/build/ci/Build/Products/Release-appletvos/VortXTV.app/PlugIns/VortXTopShelf.appex/VortXTopShelf"
+          assert_metalfx_weak_only "VortXTV" "app/build/ci/Build/Products/Release-appletvos/VortXTV.app"
+          if [ "$TVOS_TEST_ONLY" != "true" ]; then
+            assert_metalfx_weak_only "VortXTVLite" "app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite.app"
+          fi
           echo "tvOS artifact metadata verified for every built TV target"
 
       # Fail closed on unsafe symlinks in the SHIPPED bundles. These are the exact .app trees that
