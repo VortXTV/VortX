@@ -169,7 +169,14 @@ object StreamRanking {
         providerPenalty: ((String) -> Boolean)? = null,
         prefs: SourcePrefsSnapshot = installedReading,
         releases: UsenetReleaseMemory.Snapshot = installedReleases,
+        keepInstantSource: Boolean = false,
     ): StreamSource? {
+        if (keepInstantSource) {
+            // Same ranking inside each class, so the winner equals rankedCandidates' first row.
+            val (instant, _) = partitionPeerToPeer(groups)
+            return best(instant, continuity, binge, pin, sticky, providerPenalty, prefs, releases)
+                ?: best(groups, continuity, binge, pin, sticky, providerPenalty, prefs, releases)
+        }
         val filtered = applyUserFilters(groups, prefs)
         if (prefs.useAddonOrder) {
             if (pin != null) firstPinned(filtered, pin)?.let { return it }
@@ -203,7 +210,15 @@ object StreamRanking {
         providerPenalty: ((String) -> Boolean)? = null,
         prefs: SourcePrefsSnapshot = installedReading,
         releases: UsenetReleaseMemory.Snapshot = installedReleases,
+        keepInstantSource: Boolean = false,
     ): List<StreamSource> {
+        if (keepInstantSource) {
+            val (instant, peer) = partitionPeerToPeer(groups)
+            val seen = HashSet<String>()
+            return (rankedCandidates(instant, continuity, binge, pin, sticky, providerPenalty, prefs, releases) +
+                rankedCandidates(peer, continuity, binge, pin, sticky, providerPenalty, prefs, releases))
+                .filter { seen.add(handleOf(it)) }
+        }
         val filtered = applyUserFilters(groups, prefs)
         val pairs = playablePairs(filtered)
         val ordered: List<StreamSource> = if (prefs.useAddonOrder) {
@@ -419,6 +434,17 @@ object StreamRanking {
     }
 
     private data class PlayablePair(val addon: String, val stream: StreamSource)
+
+    /// The owner's source-class rule for automatic binge picks (`keepInstantSource`): the episode being watched
+    /// played from a non-P2P source, so every non-P2P row ranks ahead of every raw P2P torrent, above the pin and
+    /// in add-on-order mode too. A preference partition, never a filter: groups and their order are kept, and with
+    /// no non-P2P row the torrents rank exactly as before. Mirrors Apple's `instant` precedence key.
+    private fun partitionPeerToPeer(groups: List<StreamGroup>): Pair<List<StreamGroup>, List<StreamGroup>> {
+        fun keep(peer: Boolean) = groups.mapNotNull { group ->
+            group.streams.filter { isPeerToPeer(it) == peer }.takeIf { it.isNotEmpty() }?.let { group.copy(streams = it) }
+        }
+        return keep(peer = false) to keep(peer = true)
+    }
 
     // ---- Display helpers (labels the source UI renders) ----
 
@@ -704,6 +730,12 @@ object StreamRanking {
     /// Whether a source plays instantly (debrid-cached / direct), parsing the quality text for the caller.
     /// Mirrors Apple `isCachedSource`.
     fun isCachedSource(s: StreamSource): Boolean = isCached(s, qualityText(s))
+
+    /// A raw torrent that would play peer to peer: no add-on link, and not marked cached by the viewer's debrid
+    /// service (a confirmed-cached hash resolves through debrid at play time). Cached and uncached debrid
+    /// links, usenet, media servers and direct HTTP are never peer to peer. The binge source-class rule keys on
+    /// it. Mirrors Apple `isPeerToPeer`.
+    fun isPeerToPeer(s: StreamSource): Boolean = s.isTorrent && !isCachedSource(s)
 
     /// The resolution tier of the best CACHED (instant) playable source across the loaded groups, or 0 when
     /// nothing cached is loaded yet. The auto-failover uses this as the ceiling reference. Mirrors Apple

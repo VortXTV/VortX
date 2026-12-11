@@ -1438,6 +1438,7 @@ class DetailViewModel(
                                     sticky = sticky,
                                     providerPenalty = unhealthy,
                                     prefs = ctx.prefs,
+                                    keepInstantSource = ctx.keepInstantSource,
                                 )
                             }
                         } else {
@@ -1454,7 +1455,8 @@ class DetailViewModel(
                         DiagnosticsLog.log("binge", "next episode pick=${if (pick != null) "found" else "none"} " +
                             "resolution=${pick?.let(StreamRanking::knownResolution) ?: "-"} floor=${sticky?.resolution ?: "-"} " +
                             "floor_met=${pick?.let { StreamRanking.meetsQualityFloor(it, sticky?.resolution) } ?: "-"} " +
-                            "auto_advance=${hint != null}")
+                            "auto_advance=${hint != null} keep_instant=${ctx.keepInstantSource} " +
+                            "peer=${pick?.let(StreamRanking::isPeerToPeer) ?: "-"}")
                         when {
                             pick != null -> playAutomatically(pick, preserveAudioIntent = hint != null)
                             hint != null || episodeBudget != null -> _playback.value = Playback.Failed("No playable source for this episode.")
@@ -1510,7 +1512,23 @@ class DetailViewModel(
             contentId = contentId,
             titleMatch = titleMatchTarget(episodeId),
             titleMatchThreshold = sourcePrefs.titleMatchThreshold,
+            keepInstantSource = advanceHint != null && keepsInstantSource(),
         )
+
+    /// The binge source-class rule for this series: the episode being watched played from a non-P2P source, so
+    /// an automatic pick keeps raw P2P torrents behind every non-P2P row. Manual picks never read it.
+    private fun keepsInstantSource(): Boolean =
+        type == MediaType.SERIES && sourceSticky.preference(id)?.keepsInstantSource == true
+
+    /// Record the class of the playback that just published for this series (only a raw torrent the torrent
+    /// engine serves is peer to peer). An automatic pick moves the class only toward instant. True on a change.
+    private fun rememberWatchedClass(token: SeriesSourceSticky.WriteToken?, playable: Playable, explicit: Boolean): Boolean {
+        if (token == null || type != MediaType.SERIES) return false
+        val observed = SeriesSourceSticky.watchedClass(servedPeerToPeer = playable.isTorrent)
+        if (!sourceSticky.recordWatchedClass(token, observed, explicit)) return false
+        DiagnosticsLog.log("binge", "accepted continuity class=${observed.storageValue} manualSource=$explicit")
+        return true
+    }
 
     /// The opened movie or episode for the optional title-match filter; a channel or TV page has no single release.
     private fun titleMatchTarget(episodeId: String?): SourceTitleMatch.Target? {
@@ -1774,6 +1792,7 @@ class DetailViewModel(
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return
         if (freshPlayback) resetPlaybackAudioIntent()
         val stickyWrite = if (manualPick && type == MediaType.SERIES) sourceSticky.capture(id) else null
+        val classWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
         if (lastPlayedSource != null && handleOf(lastPlayedSource!!) != handleOf(source)) {
             sameSourceReresolved = false   // a different mount gets its own one re-resolve
         }
@@ -1834,6 +1853,10 @@ class DetailViewModel(
                 invalidateWarmNextSource()
                 sourceSticky.record(stickyWrite, source.addon, source.bingeGroup, StreamRanking.knownResolution(source))
             }
+            // A class change retires a warm ranked under the old class (phone or TV re-admits a fresh one).
+            if (nextPlayback is Playback.Ready && rememberWatchedClass(classWrite, nextPlayback.playable, explicit = manualPick)) {
+                invalidateWarmNextSource()
+            }
         }
     }
 
@@ -1884,6 +1907,7 @@ class DetailViewModel(
                     invalidateWarmNextSource()
                     lastPlayedSource = source
                     stickyWrite?.let { sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source)) }
+                    rememberWatchedClass(stickyWrite, resolved, explicit = true)
                 },
             )
         }
@@ -1974,6 +1998,7 @@ class DetailViewModel(
                 sticky = sourceSticky.preference(id),
                 providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
                 prefs = prefs,
+                keepInstantSource = keepsInstantSource(),
             ) ?: run {
                 restorePreviousTargetIfCurrent()
                 return@withEpisodeSwitchCancellationRollback Result.failure(
@@ -2023,6 +2048,7 @@ class DetailViewModel(
                         resumeRef = null
                         explicitManualEpisodeId = target.id
                         lastAcceptedEpisodeId = target.id
+                        rememberWatchedClass(sourceSticky.capture(id), resolved, explicit = false)
                     },
                     commitRejected = ::restorePreviousTargetIfCurrent,
                 )
@@ -2082,6 +2108,7 @@ class DetailViewModel(
                 resumeRef = null
                 explicitManualEpisodeId = target.id
                 lastAcceptedEpisodeId = target.id
+                rememberWatchedClass(sourceSticky.capture(id), prepared.playable, explicit = false)
             },
             rollback = {
                 installedRequest?.takeIf { sourceRequestFence.currentToken() === it }?.let {
@@ -2290,6 +2317,7 @@ class DetailViewModel(
         val ref = currentMediaRef()
         val episode = currentModelEpisode()
         val actionOwner = debridKeys.ownerToken()
+        val classWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
         playbackResolveJob?.cancel()
         val resolveLease = playbackResolveFence.begin(request, admission)
         playbackResolveJob = viewModelScope.launch {
@@ -2306,7 +2334,7 @@ class DetailViewModel(
                 retireRejectedPlaybackResolve(resolveLease)
                 return@launch
             }
-            publishPlaybackResolve(resolveLease, resolved.fold(
+            val nextPlayback = resolved.fold(
                 onSuccess = { playable ->
                     Playback.Ready(
                         playable.copy(
@@ -2322,7 +2350,11 @@ class DetailViewModel(
                     )
                 },
                 onFailure = { Playback.Failed(it.message ?: "Could not start this source.") },
-            ))
+            )
+            if (!publishPlaybackResolve(resolveLease, nextPlayback)) return@launch
+            if (nextPlayback is Playback.Ready && rememberWatchedClass(classWrite, nextPlayback.playable, explicit = false)) {
+                invalidateWarmNextSource()
+            }
         }
     }
 
@@ -2640,7 +2672,8 @@ class DetailViewModel(
         return preparedEpisodeSlot.prepare(ticket, target.id, preparation, choose = { groups ->
             StreamRanking.best(SourceListModel.displayGroups(groups, displayContext),
                 continuity = continuity, binge = binge, pin = pin, sticky = sticky,
-                providerPenalty = { it in unhealthy }, prefs = prefs)
+                providerPenalty = { it in unhealthy }, prefs = prefs,
+                keepInstantSource = sticky?.keepsInstantSource == true)
         })
     }
 
@@ -2738,6 +2771,8 @@ class DetailViewModel(
             sticky = if (type == MediaType.SERIES) sourceSticky.preference(id) else null,
             providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
             prefs = ctx.prefs,
+            // The automatic hop off a dead row keeps an instant series on instant rows while any remain.
+            keepInstantSource = keepsInstantSource(),
         )
         val next = ranked.firstOrNull { handleOf(it) !in failed } ?: return false
         playAutomatically(next, resumePositionMs, preserveAudioIntent = true)

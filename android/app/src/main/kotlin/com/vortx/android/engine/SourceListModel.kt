@@ -99,6 +99,8 @@ class SourceListModel(
         val contentId: String? = null, // canonical auxiliary target id
         val titleMatch: SourceTitleMatch.Target? = null, // the opened title, for the title-match filter (#172)
         val titleMatchThreshold: Int = 0, // SourcePreferencesStore.titleMatchThreshold; 0 = off
+        // An automatic binge advance from a non-P2P episode: raw P2P torrents rank behind every non-P2P row.
+        val keepInstantSource: Boolean = false,
     )
 
     // ---- Binding + input setters ----
@@ -355,6 +357,7 @@ class SourceListModel(
                 providerPenalty = { addon -> addon.trim().lowercase() in ctx.unhealthyAddons },
                 prefs = ctx.prefs,
                 releases = releases,
+                keepInstantSource = ctx.keepInstantSource,
             )
             val tiers = StreamRanking.tiers(ranked)
             val resolutionOptions = StreamRanking.resolutionOptions(ranked)
