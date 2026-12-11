@@ -399,7 +399,8 @@ die() { printf 'scan-proprietary-engine: %s\n' "$*" >&2; exit 2; }
 # Probe a list of commit-ish (stdin, one per line) for the proprietary top-level paths.
 #
 # One `git cat-file --batch-check` process handles the entire list, so the cost is one
-# process spawn plus an O(1) tree-entry lookup per commit per path. Measured on the VortX
+# process spawn plus an O(1) tree-entry lookup per commit per path. It reads tree entries
+# directly, so no attribute, encoding or file content can hide one. Measured on the VortX
 # repo: 1703 commits x 2 paths in 0.22s. Cheap enough that nobody is tempted to skip it,
 # which was an explicit design constraint: a guard people route around protects nothing.
 probe_paths() {
@@ -449,10 +450,18 @@ probe_paths() {
 # sweep reads blob contents, which is orders of magnitude more work than a tree-entry
 # lookup, and a renamed or relocated engine is visible at the tip by definition. Measured
 # on the VortX repo: 0.17s for the whole tree.
+#
+# Every blob is read as bytes, whatever .gitattributes says about it. A committed
+# .gitattributes can mark engine source binary, -diff or -text, and one NUL byte makes git
+# call a file binary; `git grep -I` would skip both. -a (--text) turns binary detection off,
+# so no attribute is ever consulted, and --no-textconv keeps a configured diff driver from
+# showing grep anything but the stored bytes. Never add -I here.
+GREP_ALL_BYTES="-a --no-textconv"
 probe_markers() {
     local commit="$1" rc out hits=""
 
-    out="$(git grep -l -F -e "$MARKER_SPDX" -e "$MARKER_HEADER" "$commit" -- . 2>/dev/null)"
+    # shellcheck disable=SC2086
+    out="$(git grep $GREP_ALL_BYTES -l -F -e "$MARKER_SPDX" -e "$MARKER_HEADER" "$commit" -- . 2>/dev/null)"
     rc=$?
     case "$rc" in
         0) hits="$hits$(printf '%s\n' "$out" | sed 's/^\([^:]*\):/MARKER   \1 /')"$'\n' ;;
@@ -462,7 +471,8 @@ probe_markers() {
 
     # Second pass rather than another -e on the first: this literal is only safe under the
     # manifest pathspec, and a shared invocation would silently unscope it.
-    out="$(git grep -l -F -e "$MARKER_MANIFEST" "$commit" -- "$MANIFEST_PATHSPEC" 2>/dev/null)"
+    # shellcheck disable=SC2086
+    out="$(git grep $GREP_ALL_BYTES -l -F -e "$MARKER_MANIFEST" "$commit" -- "$MANIFEST_PATHSPEC" 2>/dev/null)"
     rc=$?
     case "$rc" in
         0) hits="$hits$(printf '%s\n' "$out" | sed 's/^\([^:]*\):/MANIFEST \1 /')"$'\n' ;;
