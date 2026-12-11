@@ -76,11 +76,15 @@ object StreamRanking {
     fun releaseVerdict(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): UsenetReleaseMemory.Verdict? =
         if (!s.isUsenet || releases.isEmpty) null else releases.verdict(s.usenetUrls)
 
-    /// The row's plain label for what this device remembers: "Unavailable" or "Played fine".
+    /// The row labels for what this device remembers about a usenet release.
+    const val RELEASE_DEAD_LABEL = "Unavailable"
+    const val RELEASE_PLAYED_LABEL = "Played fine"
+
+    /// The row's plain label for what this device remembers: [RELEASE_DEAD_LABEL] or [RELEASE_PLAYED_LABEL].
     fun releaseLabel(s: StreamSource, releases: UsenetReleaseMemory.Snapshot = installedReleases): String? =
         when (releaseVerdict(s, releases)) {
-            UsenetReleaseMemory.Verdict.DEAD -> "Unavailable"
-            UsenetReleaseMemory.Verdict.PLAYED -> "Played fine"
+            UsenetReleaseMemory.Verdict.DEAD -> RELEASE_DEAD_LABEL
+            UsenetReleaseMemory.Verdict.PLAYED -> RELEASE_PLAYED_LABEL
             null -> null
         }
 

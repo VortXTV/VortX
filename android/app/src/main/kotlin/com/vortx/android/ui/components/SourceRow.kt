@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassRow
@@ -64,12 +65,7 @@ fun SourceRow(
             .vortxGlassRow()
             .semantics {
                 contentDescription = "$addon source, $title"
-                stateDescription = when {
-                    !enabled -> "Unavailable while another source is starting"
-                    cached -> "Cached"
-                    pinned -> "Pinned"
-                    else -> "Available"
-                }
+                stateDescription = sourceRowStateDescription(enabled, cached, pinned, release)
             }
             .then(
                 if (onLongClick != null) {
@@ -116,5 +112,29 @@ fun SourceRow(
                 )
             }
         }
+    }
+}
+
+/**
+ * What TalkBack says about a source row's state. The row's semantics replace its badge texts, so the release label
+ * the row shows is spoken here too: a known-dead release is "Unavailable on your providers" (never "Available"), and
+ * one that played is "Played fine". The waiting state does not say "Unavailable", so the two never read alike.
+ */
+internal fun sourceRowStateDescription(enabled: Boolean, cached: Boolean, pinned: Boolean, release: String?): String {
+    val state = when {
+        !enabled -> "Waiting for another source to start"
+        cached -> "Cached"
+        pinned -> "Pinned"
+        else -> null
+    }
+    val remembered = when (release) {
+        null -> null
+        StreamRanking.RELEASE_DEAD_LABEL -> "Unavailable on your providers"
+        else -> release
+    }
+    return when {
+        state == null -> remembered ?: "Available"
+        remembered == null -> state
+        else -> "$state, ${remembered.replaceFirstChar { it.lowercase() }}"
     }
 }
