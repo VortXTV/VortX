@@ -126,10 +126,12 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #    local header method, opens a file that starts with PK 07 08 or PK00, and searches forward
 #    for a directory header), so no test of the bytes around a signature can say that no reader
 #    extracts what follows it. The blob is reported as rule "archive" when a member name matches
-#    the name rules above, or a member starts with any of the header bytes above or with MZ, or
-#    holds RAR or 7z data anywhere, or holds a zip signature anywhere whose own zip data counts by
-#    these same rules (an installer packed inside an archive: each member is unpacked in memory
-#    and read whole, so deflate cannot hide it), and also, failing closed, when the list cannot
+#    the name rules above (as stored, and with backslashes read as slashes), or a member starts
+#    with any of the header bytes above or with MZ, or holds RAR or 7z data anywhere, or holds a
+#    zip signature anywhere whose own zip data counts by these same rules (an installer packed
+#    inside an archive: each member is unpacked in memory and read whole, so deflate cannot hide
+#    it; every member is read, a name that ends in a slash or a backslash included, because unzip
+#    writes a member named payload\ as a file), and also, failing closed, when the list cannot
 #    be read in full within the limits ARCHIVE_MAX_* below (no directory zipfile can find,
 #    corrupt, encrypted, too many members, too many bytes read or unpacked, too large, nested too
 #    deep), or when the blob holds zip data the list does not cover. zipfile looks for the
@@ -547,15 +549,20 @@ def zip_reason(data, depth, meter):
                 if at not in starts:
                     return "a local header at offset %d that no listed member starts at" % at
             for member in members:
-                name = member.filename.replace("\\", "/")
-                if name_rule(name):
+                # The name rules see the name as stored and with backslashes read as slashes:
+                # zipfile on a POSIX host keeps a backslash, unzip writes one as part of a file
+                # name when the archive says it came from a Unix host, and turns it into a
+                # directory separator otherwise.
+                name = member.filename
+                if name_rule(name) or name_rule(name.replace("\\", "/")):
                     return "member %s matches a name rule" % name
                 differs = local_header_mismatch(data, member)
                 if differs:
                     return ("member %s local header differs from the central directory (%s)"
                             % (name, differs))
-                if name.endswith("/"):
-                    continue
+                # Every member is read, whatever its name says: a name that ends in a slash or a
+                # backslash still carries bytes, and unzip writes a member named payload\ as a
+                # file holding them.
                 try:
                     body = read_member(archive, member, meter)
                 except OverflowError:
