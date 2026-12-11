@@ -3653,8 +3653,8 @@ def _() -> None:
                                               "        lastRemoteSpotlightOn = remoteSpotlightOn\n"))
     rejects(remote_observer_contract, changed(writer, "        installRemoteConfigObserver()\n", ""))
     rejects(remote_observer_contract, changed(writer, "            MainActor.assumeIsolated { () -> Void in\n"
-                                                      "                // Stays in this main-queue delivery turn, as the "
-                                                      "settings observer does.\n" + compare,
+                                                      "                // Stays in this main-queue delivery turn: a "
+                                                      "configuration is installed once, not in bursts.\n" + compare,
                                               "            Task { @MainActor in\n" + compare))
 
 
