@@ -156,5 +156,120 @@ else
     printf '%s\n' "$manifest_out" | sed 's/^/      /' >&2
 fi
 
+# --- 6. artifacts: native binaries and engine build output in pushed commits ----------
+# A compiled engine library carries no licence marker and no vortx-core/ path, so probes 1
+# and 2 cannot see it. The artifacts probe reads the name and the first bytes of every blob
+# a new commit adds or changes, and the hook runs it before, and regardless of, the override
+# variable. Every refusal case asserts that the output names ARTIFACT, so a refusal raised
+# by some other probe cannot pass for this one. The file contents are a few header bytes,
+# never a real library.
+ELF_BYTES='\177ELF\002\001\001\000'
+
+push_expect_artifact() { # <repo> <label> <override value, empty for none>
+    local name="$1" label="$2" override="$3" out rc
+    out="$(cd "$tmp/$name" \
+        && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC="$override" git push origin main 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT'; then
+        ok "artifacts: $label (exit $rc, ARTIFACT)"
+    else
+        bad "artifacts: $label: the push was not refused by the artifacts probe (exit $rc)"
+        printf '%s\n' "$out" | sed 's/^/      /' >&2
+    fi
+}
+
+new_repo artso
+printf '*.so\n*.a\n' > "$tmp/artso/.gitignore"
+mkdir -p "$tmp/artso/vortx-core-free"
+printf "$ELF_BYTES" > "$tmp/artso/vortx-core-free/libfoo.so"
+git -C "$tmp/artso" add .gitignore
+git -C "$tmp/artso" add -f vortx-core-free/libfoo.so
+git -C "$tmp/artso" commit --quiet -m "native library"
+push_expect_artifact artso "force-added .so is refused" ""
+
+new_repo arta
+printf '*.a\n' > "$tmp/arta/.gitignore"
+mkdir -p "$tmp/arta/lib"
+printf '!<arch>\n' > "$tmp/arta/lib/libbar.a"
+git -C "$tmp/arta" add .gitignore
+git -C "$tmp/arta" add -f lib/libbar.a
+git -C "$tmp/arta" commit --quiet -m "static library"
+push_expect_artifact arta "force-added .a is refused" ""
+
+new_repo artmacho
+mkdir -p "$tmp/artmacho/assets"
+printf '\317\372\355\376\014\000\000\001' > "$tmp/artmacho/assets/data.bin"
+git -C "$tmp/artmacho" add assets/data.bin
+git -C "$tmp/artmacho" commit --quiet -m "innocent asset"
+push_expect_artifact artmacho "Mach-O bytes under an innocent name are refused" ""
+
+new_repo artoverride
+mkdir -p "$tmp/artoverride/jniLibs/arm64-v8a"
+printf "$ELF_BYTES" > "$tmp/artoverride/jniLibs/arm64-v8a/libvortx_ffi.so"
+git -C "$tmp/artoverride" add jniLibs/arm64-v8a/libvortx_ffi.so
+git -C "$tmp/artoverride" commit --quiet -m "engine library"
+push_expect_artifact artoverride "override variable does not bypass" 1
+
+# Staged engine bytes live in ignored directories (the fetch script stages them there), so
+# an ordinary commit next to them must push cleanly. The direct scanner call proves the
+# probe ran and found nothing, rather than not running at all.
+new_repo artignored
+printf '*.so\n' > "$tmp/artignored/.gitignore"
+mkdir -p "$tmp/artignored/jniLibs/arm64-v8a"
+printf "$ELF_BYTES" > "$tmp/artignored/jniLibs/arm64-v8a/libvortx_ffi.so"
+printf '# notes\n' > "$tmp/artignored/NOTES.md"
+git -C "$tmp/artignored" add .gitignore NOTES.md
+git -C "$tmp/artignored" commit --quiet -m "notes beside a staged library"
+out="$(cd "$tmp/artignored" \
+    && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin main 2>&1)"
+rc=$?
+scan_out="$(cd "$tmp/artignored" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+scan_rc=$?
+if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qE 'PUSH BLOCKED|ARTIFACT|engine leak guard' \
+   && git -C "$tmp/artignored" check-ignore -q jniLibs/arm64-v8a/libvortx_ffi.so \
+   && [ "$scan_rc" -eq 0 ] && [ -z "$scan_out" ]; then
+    ok "artifacts: ignored staged binary stays silent (push exit 0, probe exit 0)"
+else
+    bad "artifacts: ignored staged binary: push exit $rc, probe exit $scan_rc"
+    printf '%s\n' "$out" "$scan_out" | sed 's/^/      /' >&2
+fi
+
+new_repo artserver
+mkdir -p "$tmp/artserver/tools"
+printf '#!/bin/sh\necho serve\n' > "$tmp/artserver/tools/vortx-streaming-server"
+git -C "$tmp/artserver" add tools/vortx-streaming-server
+git -C "$tmp/artserver" commit --quiet -m "server binary name"
+push_expect_artifact artserver "a file named vortx-streaming-server is refused" ""
+
+# A merge commit's own diff is empty to plain `git diff-tree`, so a binary that only the
+# merge resolution introduces (it is in neither parent) would pass unread. The probe reads
+# merges as combined diffs; this case pins that.
+new_repo artmerge
+printf '# base\n' > "$tmp/artmerge/README.md"
+git -C "$tmp/artmerge" add README.md
+git -C "$tmp/artmerge" commit --quiet -m "base"
+git -C "$tmp/artmerge" checkout --quiet -b side
+printf 'side\n' > "$tmp/artmerge/side.txt"
+git -C "$tmp/artmerge" add side.txt
+git -C "$tmp/artmerge" commit --quiet -m "side"
+git -C "$tmp/artmerge" checkout --quiet main
+printf 'main\n' > "$tmp/artmerge/main.txt"
+git -C "$tmp/artmerge" add main.txt
+git -C "$tmp/artmerge" commit --quiet -m "main"
+git -C "$tmp/artmerge" merge --quiet --no-ff --no-commit side >/dev/null 2>&1
+mkdir -p "$tmp/artmerge/assets"
+printf "$ELF_BYTES" > "$tmp/artmerge/assets/blob.dat"
+git -C "$tmp/artmerge" add assets/blob.dat
+git -C "$tmp/artmerge" commit --quiet -m "merge side"
+merge_out="$(cd "$tmp/artmerge" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+merge_rc=$?
+if [ "$merge_rc" -eq 1 ] && printf '%s' "$merge_out" | grep -q '^ARTIFACT .* assets/blob.dat [0-9a-f]* magic$'; then
+    ok "artifacts: a binary only the merge commit adds is refused (probe exit 1, magic)"
+else
+    bad "artifacts: merge-only binary: probe exit $merge_rc"
+    printf '%s\n' "$merge_out" | sed 's/^/      /' >&2
+fi
+push_expect_artifact artmerge "a merge that adds a binary is refused at push time" ""
+
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [ "$failures" -eq 0 ] || exit 1

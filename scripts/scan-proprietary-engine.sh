@@ -18,11 +18,19 @@
 #   scan-proprietary-engine.sh paths <commit-ish>...   # probe those commits
 #   scan-proprietary-engine.sh paths -                 # commit-ish list on stdin
 #   scan-proprietary-engine.sh markers <commit-ish>    # content-marker sweep of one tree
+#   scan-proprietary-engine.sh artifacts <commit-ish>... # native binaries those commits add
+#   scan-proprietary-engine.sh artifacts -             # commit-ish list on stdin
 #
 # OUTPUT  one violation per line, on stdout:
 #   PATH     <commit> <top-level-path> <tree-oid>
 #   MARKER   <commit> <file>
 #   MANIFEST <commit> <file>
+#   ARTIFACT <commit> <path> <blob-oid> <name|magic>
+#
+# An ARTIFACT path can contain spaces: read the commit as field 2 and the blob and rule as
+# the last two fields. Control bytes and backslashes in a path are written as \ooo octal.
+# The artifacts probe applies no baseline; callers filter its lines against
+# .github/engine-leak-artifact-baseline.txt by "<blob-oid> <path>".
 #
 # The trailing tree OID names the engine SNAPSHOT, not the commit that happens to carry
 # it. Many commits can carry the same snapshot, so the OID is what CI's baseline is keyed on:
@@ -65,6 +73,176 @@ MARKER_HEADER="VortX-Proprietary:"" CLOSED SOURCE"
 #    stremiox-core ever becomes real, list its crate names explicitly instead.
 MARKER_MANIFEST="name = \"vortx""-"
 MANIFEST_PATHSPEC='*Cargo.toml'
+
+# 4. Native binaries and engine build output (the artifacts probe). Probes 1 to 3 look for
+#    engine SOURCE. A compiled engine library carries no licence marker and sits under no
+#    vortx-core/ path, so it is invisible to them. This probe reads every blob a commit adds
+#    or changes and flags it when, compared case-insensitively:
+#      - the file name is libvortx_ffi.<anything> or exactly vortx-streaming-server;
+#      - any path component ends in .xcframework or is exactly engine-prelocalize;
+#      - the extension is one of ARTIFACT_EXTENSIONS, or the name contains ".so." (libx.so.1);
+#      - the blob starts with Mach-O (feedface feedfacf cefaedfe cffaedfe cafebabe), ELF
+#        (7f454c46) or ar ("!<arch>\n") header bytes, whatever the file is called.
+#    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
+#    is still seen. Submodule entries (gitlinks) are skipped: they carry no blob.
+ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
+
+# Paths the artifacts probe never reports: one Python regular expression, searched against
+# the full path. Empty on purpose, because nothing this repository tracks is a native binary.
+# An entry needs the same review as a baseline entry.
+ARTIFACT_ALLOWED_PATHS=""
+
+# The probe itself. Python because it has to read the first bytes of every blob in a stream of
+# blob contents, which the shell cannot do without one process per blob. One `git diff-tree
+# --stdin` and one `git cat-file --batch` serve the whole commit list, so the full history of
+# this repository reads in seconds. Kept inline so the installed copy of this file stays
+# self-contained (install-git-hooks.sh copies this one file).
+ARTIFACT_PROBE_PY='
+import re, subprocess, sys, threading
+
+def die(msg):
+    sys.stderr.write("scan-proprietary-engine: %s\n" % msg)
+    sys.exit(2)
+
+exts = set(sys.argv[1].split())
+allowed = re.compile(sys.argv[2]) if sys.argv[2] else None
+MAGIC = (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+         b"\xca\xfe\xba\xbe", b"\x7fELF", b"!<arch>\n")
+HEX = re.compile(rb"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+def git(args, data):
+    try:
+        p = subprocess.run(["git"] + args, input=data,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        die("cannot run git: %s" % e)
+    if p.returncode != 0:
+        die("git %s failed (rc=%d): %s" % (args[0], p.returncode,
+            p.stderr.decode("utf-8", "replace").strip()))
+    return p.stdout
+
+# An empty list is an error, not a clean result, exactly as in probe_paths.
+wanted = [w.strip() for w in sys.stdin.buffer.read().split(b"\n") if w.strip()]
+if not wanted:
+    die("no commit-ish arrived on stdin")
+
+# Every commit-ish must resolve to a commit, or the scan cannot vouch for it.
+answers = git(["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+              b"".join(w + b"^{commit}\n" for w in wanted)).splitlines()
+if len(answers) != len(wanted):
+    die("could not read every commit, refusing to report clean")
+commits, seen = [], set()
+for w, a in zip(wanted, answers):
+    f = a.split()
+    if len(f) != 2 or f[1] != b"commit" or not HEX.match(f[0]):
+        die("unresolvable commit-ish: %s" % w.decode("utf-8", "replace"))
+    if f[0] not in seen:
+        seen.add(f[0])
+        commits.append(f[0])
+
+# Raw combined diffs, NUL separated: "<commit>" then pairs of ":<modes> <oids> <status>" and
+# "<path>". N leading colons mean N parents: N+1 modes, then N+1 oids, the last being the
+# result. -c lists, for a merge, only paths that differ from every parent.
+raw = git(["diff-tree", "--stdin", "-r", "--root", "-c", "--no-renames",
+           "--diff-filter=AMT", "-z"], b"".join(c + b"\n" for c in commits))
+tokens = raw.split(b"\0")
+entries, cur, i = [], None, 0
+while i < len(tokens):
+    t = tokens[i]
+    if not t:
+        i += 1
+        continue
+    if not t.startswith(b":"):
+        if not HEX.match(t):
+            die("unexpected git diff-tree output")
+        cur, i = t, i + 1
+        continue
+    if cur is None or i + 1 >= len(tokens):
+        die("unexpected git diff-tree output")
+    n = len(t) - len(t.lstrip(b":"))
+    f = t[n:].split(b" ")
+    if len(f) < 2 * n + 3:
+        die("unexpected git diff-tree output")
+    mode, oid, path = f[n], f[2 * n + 1], tokens[i + 1]
+    i += 2
+    if mode == b"160000" or not oid.strip(b"0"):
+        continue
+    entries.append((cur, path, oid))
+
+def name_rule(path):
+    parts = path.lower().split("/")
+    base = parts[-1]
+    if base.startswith("libvortx_ffi.") or base == "vortx-streaming-server":
+        return True
+    if any(p.endswith(".xcframework") or p == "engine-prelocalize" for p in parts):
+        return True
+    if "." in base and base.rsplit(".", 1)[1] in exts:
+        return True
+    return ".so." in base
+
+hits, need, queued = [], [], set()
+for commit, path, oid in entries:
+    text = path.decode("utf-8", "surrogateescape")
+    if allowed is not None and allowed.search(text):
+        continue
+    if name_rule(text):
+        hits.append((commit, path, oid, b"name"))
+        continue
+    hits.append((commit, path, oid, None))
+    if oid not in queued:
+        queued.add(oid)
+        need.append(oid)
+
+# First bytes of each candidate blob, one cat-file process for all of them. A writer thread
+# feeds the oids so a large answer never deadlocks against a full input pipe.
+heads = {}
+if need:
+    p = subprocess.Popen(["git", "cat-file", "--batch"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def feed():
+        try:
+            for o in need:
+                p.stdin.write(o + b"\n")
+            p.stdin.close()
+        except OSError:
+            pass
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    out = p.stdout
+    for o in need:
+        h = out.readline().split()
+        if len(h) != 3 or h[0] != o or h[1] != b"blob":
+            die("could not read blob %s" % o.decode("ascii", "replace"))
+        size = int(h[2])
+        head = out.read(min(size, 8))
+        left = size - len(head)
+        if len(head) != min(size, 8):
+            die("short read on blob %s" % o.decode("ascii", "replace"))
+        while left > 0:
+            chunk = out.read(min(left, 1 << 20))
+            if not chunk:
+                die("short read on blob %s" % o.decode("ascii", "replace"))
+            left -= len(chunk)
+        if out.read(1) != b"\n":
+            die("unexpected git cat-file output")
+        heads[o] = head
+    writer.join()
+    if p.wait() != 0:
+        die("git cat-file failed")
+
+def shown(path):
+    return b"".join(b"\\%03o" % c if c < 0x20 or c == 0x7f or c == 0x5c else bytes([c])
+                    for c in path)
+
+w = sys.stdout.buffer
+for commit, path, oid, rule in hits:
+    if rule is None:
+        if not heads[oid].startswith(MAGIC):
+            continue
+        rule = b"magic"
+    w.write(b"ARTIFACT " + commit + b" " + shown(path) + b" " + oid + b" " + rule + b"\n")
+w.flush()
+'
 
 die() { printf 'scan-proprietary-engine: %s\n' "$*" >&2; exit 2; }
 
@@ -145,6 +323,13 @@ probe_markers() {
     printf '%s' "$hits" | awk 'NF'
 }
 
+# Probe a list of commit-ish (stdin, one per line) for native binaries and engine build output
+# among the blobs each commit adds or changes. Rules: see ARTIFACT_EXTENSIONS above.
+probe_artifacts() {
+    command -v python3 >/dev/null 2>&1 || die "python3 is required by the artifacts probe"
+    python3 -I -c "$ARTIFACT_PROBE_PY" "$ARTIFACT_EXTENSIONS" "$ARTIFACT_ALLOWED_PATHS"
+}
+
 mode="${1:-}"
 shift 2>/dev/null || true
 
@@ -167,8 +352,16 @@ case "$mode" in
         [ $# -eq 1 ] || die "usage: $0 markers <commit-ish>"
         violations="$(probe_markers "$1")"; rc=$?
         ;;
+    artifacts)
+        [ $# -gt 0 ] || die "usage: $0 artifacts <commit-ish>... | -"
+        if [ "$1" = "-" ]; then
+            violations="$(probe_artifacts)"; rc=$?
+        else
+            violations="$(printf '%s\n' "$@" | probe_artifacts)"; rc=$?
+        fi
+        ;;
     *)
-        die "usage: $0 {paths|markers} ..."
+        die "usage: $0 {paths|markers|artifacts} ..."
         ;;
 esac
 [ "$rc" -eq 0 ] || exit 2

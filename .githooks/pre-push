@@ -95,7 +95,44 @@ if [ -z "$tips" ]; then
     exit 0
 fi
 
-# --- 3. scan (local, no network) ------------------------------------------------------
+# --- 3. native binaries: every new commit, no override, no network --------------------
+# The artifacts probe flags compiled libraries, xcframeworks, engine-prelocalize output and
+# any blob that starts with Mach-O, ELF or ar header bytes, in the commits this push adds.
+# It runs before the visibility check and the override below, and neither can change its
+# answer: the override exists for engine source going to a remote of unknown visibility,
+# while a native binary belongs on no remote but the private engine repositories, which
+# step 1 has already let through.
+new_commits="$(printf '%s' "$commits" | awk 'NF' | sort -u)"
+if [ -n "$new_commits" ]; then
+    artifacts="$(printf '%s\n' "$new_commits" | "$SCANNER" artifacts -)"
+    case $? in
+        0) : ;;
+        1)
+            say ""
+            say "================================================================================"
+            say " PUSH BLOCKED  native binaries or engine build output in this push"
+            say "================================================================================"
+            say ""
+            say "  Destination : $remote_name  ->  $remote_url"
+            say ""
+            say "  Found (commit, path, blob, rule):"
+            printf '%s\n' "$artifacts" | sed 's/^/    /' >&2
+            say ""
+            say "  HOW TO PROCEED"
+            say "    Remove the file from every commit in this push (amend or rebase the local"
+            say "    commits; a later commit that deletes it does not help, because the blob"
+            say "    still travels with the earlier one), then push again. Built engine bytes"
+            say "    stay in ignored directories and never enter a commit."
+            say ""
+            say "  $OVERRIDE_VAR does not apply to this check."
+            say ""
+            exit 1
+            ;;
+        *) say "PUSH BLOCKED  engine leak guard: artifacts probe failed, refusing to guess"; exit 1 ;;
+    esac
+fi
+
+# --- 4. scan for engine source (local, no network) ------------------------------------
 tip_shas="$(printf '%s' "$tips" | awk 'NF {print $1}')"
 scan_input="$(printf '%s\n%s\n' "$tip_shas" "$commits" | awk 'NF' | sort -u)"
 
@@ -133,7 +170,7 @@ if [ -z "$findings" ]; then
     exit 0
 fi
 
-# --- 4. only now does destination visibility matter -----------------------------------
+# --- 5. only now does destination visibility matter -----------------------------------
 # Deferring the network call to here means a clean push never touches the network and
 # never waits on GitHub. A guard that adds latency to ordinary work gets switched off.
 visibility="public"
@@ -159,7 +196,7 @@ if [ "$visibility" = "private" ]; then
     exit 0
 fi
 
-# --- 5. refuse, and say exactly why ---------------------------------------------------
+# --- 6. refuse, and say exactly why ---------------------------------------------------
 say ""
 say "================================================================================"
 say " PUSH BLOCKED  proprietary VortX engine source would become public"

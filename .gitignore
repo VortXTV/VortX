@@ -101,5 +101,13 @@ vortx-images/
 core/target/
 **/target/
 
+# Engine source and engine bytes must never be tracked: a private engine checkout or its
+# unpacked source at the top level, Android cargo-ndk target directories, and the fetched
+# engine bundle cache. The engine leak guard refuses them even when force-added.
+/vortx-core/
+/_vortx_core_src/
+**/target-andx/
+/.engine-cache/
+
 # Compiled test-harness binaries (produced by .harness/run-suites.sh)
 .harness/bin/

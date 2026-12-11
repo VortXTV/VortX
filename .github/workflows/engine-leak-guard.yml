@@ -1,6 +1,7 @@
 name: Engine Leak Guard
 
-# Fails if any ref on this PUBLIC repository carries proprietary VortX engine source.
+# Fails if any ref on this PUBLIC repository carries proprietary VortX engine source, or a
+# native binary that is not in .github/engine-leak-artifact-baseline.txt.
 #
 # This is layer 2. Layer 1 is .githooks/pre-push, which prevents the push in the first
 # place. A hook is local: it is absent on a fresh clone until scripts/install-git-hooks.sh
@@ -76,6 +77,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
           PUSHED_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -uo pipefail
           scanner=scripts/scan-proprietary-engine.sh
@@ -110,8 +112,35 @@ jobs:
           [ "$rc" -le 1 ] || { echo "::error::marker sweep failed (rc=$rc)"; exit 1; }
           [ "$rc" -eq 0 ] || found=1
 
+          # Native binaries (the artifacts probe) in every commit this push added. With no
+          # usable `before` (a new ref, or a force push whose old tip is not in this clone),
+          # the added commits are those the default branch does not have. A hit is reported
+          # unless its blob and path are in the artifact baseline.
+          artifact_baseline=.github/engine-leak-artifact-baseline.txt
+          [ -r "$artifact_baseline" ] || { echo "::error::$artifact_baseline missing on this ref"; exit 1; }
+          if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
+             && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+            git rev-list "$AFTER" "^$BEFORE" > artifact-commits.txt \
+              || { echo "::error::could not list the pushed commits"; exit 1; }
+          else
+            git rev-list "$AFTER" --not "refs/remotes/origin/$DEFAULT_BRANCH" > artifact-commits.txt \
+              || { echo "::error::could not list the commits the default branch lacks"; exit 1; }
+          fi
+          printf '%s\n' "$AFTER" >> artifact-commits.txt
+          rc=0
+          "$scanner" artifacts - < artifact-commits.txt > artifact-hits.txt || rc=$?
+          [ "$rc" -le 1 ] || { echo "::error::artifacts probe failed (rc=$rc)"; exit 1; }
+          # "<blob-oid> <path>" keys; awk, not grep, so an empty baseline is not an error.
+          awk 'length($1) == 40 && $1 ~ /^[0-9a-f]+$/ { sub(/ # [^#]*$/, ""); print }' \
+              "$artifact_baseline" | sort -u > artifact-known.txt
+          awk 'FILENAME == ARGV[1] { known[$0] = 1; next }
+               { p = $0; sub(/^ARTIFACT [^ ]+ /, "", p); sub(/ [^ ]+ [^ ]+$/, "", p)
+                 if (!(($(NF - 1) " " p) in known)) print }' \
+              artifact-known.txt artifact-hits.txt > artifact-new.txt
+          if [ -s artifact-new.txt ]; then cat artifact-new.txt; found=1; fi
+
           if [ -n "$found" ]; then
-            echo "::error::Proprietary engine material is present on $PUSHED_REF of this PUBLIC repository. See the findings above. Engine source belongs on the private engine remote."
+            echo "::error::Proprietary engine material is present on $PUSHED_REF of this PUBLIC repository. See the findings above. Engine source belongs on the private engine remote, and native binaries belong in no commit here."
             exit 1
           fi
           printf 'clean: no proprietary engine material on %s\n' "$PUSHED_REF"
@@ -174,6 +203,50 @@ jobs:
             exit 1
           fi
           echo "clean: every engine snapshot present here was already public before the guard existed"
+
+      - name: Probe every reachable commit for native binaries
+        # The artifacts probe over the same full history: every blob any commit on any branch
+        # or tag added or changed. Hits whose blob and path are in the artifact baseline were
+        # public before the probe existed; anything else is a new disclosure.
+        run: |
+          set -uo pipefail
+          scanner=scripts/scan-proprietary-engine.sh
+          baseline=.github/engine-leak-artifact-baseline.txt
+          [ -x "$scanner" ] || { echo "::error::$scanner missing on the default branch"; exit 1; }
+          [ -r "$baseline" ] || { echo "::error::$baseline missing; refusing to sweep without it"; exit 1; }
+
+          git for-each-ref --format='%(objectname)' refs/remotes/origin refs/tags \
+              | sort -u > artifact-tips.txt
+          git rev-list --stdin < artifact-tips.txt | sort -u > artifact-commits.txt \
+              || { echo "::error::could not list the reachable commits"; exit 1; }
+          echo "reachable commits: $(wc -l < artifact-commits.txt)"
+
+          rc=0
+          "$scanner" artifacts - < artifact-commits.txt > artifact-hits.txt || rc=$?
+          [ "$rc" -le 1 ] || { echo "::error::artifacts probe failed (rc=$rc)"; exit 1; }
+
+          # "<blob-oid> <path>" keys; awk, not grep, so an empty baseline is not an error.
+          awk 'length($1) == 40 && $1 ~ /^[0-9a-f]+$/ { sub(/ # [^#]*$/, ""); print }' \
+              "$baseline" | sort -u > artifact-known.txt
+          awk 'FILENAME == ARGV[1] { known[$0] = 1; next }
+               { p = $0; sub(/^ARTIFACT [^ ]+ /, "", p); sub(/ [^ ]+ [^ ]+$/, "", p)
+                 if (!(($(NF - 1) " " p) in known)) print }' \
+              artifact-known.txt artifact-hits.txt > artifact-new.txt
+
+          echo "native-binary hits: $(wc -l < artifact-hits.txt)   baselined entries: $(wc -l < artifact-known.txt)"
+          if [ -s artifact-new.txt ]; then
+            echo "Native binaries that are NOT in the baseline (commit, path, blob, rule):"
+            sort -u artifact-new.txt
+            echo
+            awk '{print $2}' artifact-new.txt | sort -u > artifact-new-commits.txt
+            head -5 artifact-new-commits.txt | while read -r c; do
+              printf '  %s is reachable from:\n' "$c"
+              git for-each-ref --contains "$c" --format='    %(refname)' refs/remotes/origin refs/tags
+            done
+            echo "::error::Native binaries or engine build output are public on this repository and are not in $baseline. Deleting the ref does not unpublish the objects: treat this as a disclosure, then decide deliberately whether each blob joins the baseline."
+            exit 1
+          fi
+          echo "clean: every native binary present here is in the artifact baseline"
 
       - name: Marker sweep of the default branch
         run: |
