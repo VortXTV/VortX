@@ -95,8 +95,8 @@ enum SubtitleTimingEvent: Hashable, Sendable {
     case load
     case mount(SubtitleTimingMount)
     case verdict(attempt: Int, SubtitleAttemptResult)
-    /// A `resetDelay` effect was not confirmed. The coordinator skips a `startAttempt` that follows it in
-    /// the same effect list, runs the rest, then sends this event.
+    /// A `resetDelay` effect was not confirmed. The coordinator sends this as soon as the player answers, and
+    /// the machine's effects replace everything queued behind that reset in the same list (rule 1b).
     case delayResetFailed
     case communityShift(ms: Int64)
     case step(deltaSeconds: Double)
@@ -288,6 +288,18 @@ struct SubtitleTimingMachine: Sendable {
     /// The attempt or result in progress was asked for by "Back to automatic timing".
     private var automaticRequested = false
 
+    /// The list whose zero write a reset failure answers (rule 1b): what followed its `resetDelay`, the state
+    /// before it when it was "Use original timing", and whether it was "Back to automatic timing".
+    private struct OpenReset: Sendable {
+        let list: Int
+        let rest: [SubtitleTimingEffect]
+        let undo: SubtitleTimingState?
+        let fromBack: Bool
+    }
+
+    private var openReset: OpenReset?
+    private var lastResetList = 0
+
     init(context: SubtitleTimingContext) {
         self.context = context
     }
@@ -296,7 +308,34 @@ struct SubtitleTimingMachine: Sendable {
     /// `checking` after the attempt was cancelled ends that attempt with it.
     var pendingAttempt: Int? { liveAttempt }
 
+    /// The effect list whose zero write `delayResetFailed` still answers, counted from 1 per machine. A player
+    /// that confirms a reset later than the next event arrives fails only this list; an older list is stale.
+    var openResetList: Int? { openReset?.list }
+
     mutating func apply(_ event: SubtitleTimingEvent) -> [SubtitleTimingEffect] {
+        if event == .delayResetFailed { return delayResetFailed() }
+        if !keepsOpenReset(event) { openReset = nil }
+        let before = state
+        let effects = dispatch(event)
+        if let reset = effects.firstIndex(of: .resetDelay) {
+            lastResetList += 1
+            openReset = OpenReset(list: lastResetList, rest: Array(effects[(reset + 1)...]),
+                                  undo: event == .useOriginal ? before : nil, fromBack: event == .backToAutomatic)
+        }
+        return effects
+    }
+
+    /// A community shift, or a verdict that is not accepted, may arrive while the zero write waits; any other
+    /// event starts a new list, and a later reset failure no longer belongs to the old one.
+    private func keepsOpenReset(_ event: SubtitleTimingEvent) -> Bool {
+        switch event {
+        case .communityShift: true
+        case .verdict(let attempt, _): !(state == .checking && attempt == liveAttempt && activeMount != nil)
+        default: false
+        }
+    }
+
+    private mutating func dispatch(_ event: SubtitleTimingEvent) -> [SubtitleTimingEffect] {
         switch event {
         case .load: return endSubtitle(newLoad: true)
         case .subtitleOff: return endSubtitle(newLoad: false)
@@ -436,12 +475,31 @@ struct SubtitleTimingMachine: Sendable {
         return large && referenceCues < C.NO_FIT_MIN_REFERENCE_CUES
     }
 
-    /// Rule 1b: an unconfirmed zero write means no attempt runs; the raw file is (re)selected.
+    /// Rule 1b: the zero write of the open list was not confirmed. The answer replaces what followed the reset:
+    /// no attempt runs and nothing queued behind the reset writes or saves a timing; the subtitle is still
+    /// mounted. "Use original timing" is undone (nothing ran, the corrected file stays). A failed restore keeps
+    /// its rows (H1), and a state that already says this player cannot check, or a community shift that wrote a
+    /// known value over the unknown one, runs the rest as listed. Anything else ends in original(playerCannot).
     private mutating func delayResetFailed() -> Effects {
-        guard state == .checking, let mount = activeMount else { return [] }
+        guard let open = openReset else { return [] }
+        openReset = nil
+        if let before = open.undo {
+            state = before
+            return []
+        }
+        switch state {
+        case .original(.playerCannot), .original(.restoreFailed), .corrected(.community, _, _): return open.rest
+        default: break
+        }
         liveAttempt = nil
-        let raw: Effects = mount.kind.isExternal ? [.mountRaw(subtitleKey: mount.subtitleKey)] : []
-        return raw + enterOriginal(.playerCannot)
+        let mounts = open.rest.filter {
+            switch $0 {
+            case .mountRaw, .reselect: true
+            default: false
+            }
+        }
+        automaticRequested = open.fromBack && context.settingOn
+        return mounts + enterOriginal(.playerCannot)
     }
 
     // MARK: Rule 3 (community shift)

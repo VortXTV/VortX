@@ -427,8 +427,17 @@ enum SubtitleTimingStateTests {
 
     // MARK: Transitions
 
+    /// The list a reset failure answers (vectors conventions.stateMachine): opened by a list with resetDelay,
+    /// kept across a community shift and a verdict that is not accepted, closed by anything else.
+    private struct ResetOpener {
+        let event: SubtitleTimingEvent
+        let before: SubtitleTimingState
+        let rest: [SubtitleTimingEffect]
+    }
+
     @MainActor private static func replay(_ vector: TransitionVector) {
         var machine = SubtitleTimingMachine(context: vector.context.context)
+        var open: ResetOpener?
         for (index, step) in vector.steps.enumerated() {
             let label = "\(vector.id) step \(index + 1) \(step.event.type)"
             guard let event = makeEvent(step.event) else {
@@ -436,7 +445,20 @@ enum SubtitleTimingStateTests {
                 return
             }
             let before = machine.state
+            var accepted = false
+            if case .verdict(let attempt, _) = event { accepted = before == .checking && attempt == machine.pendingAttempt }
             let effects = machine.apply(event)
+            if event == .delayResetFailed {
+                checkResetFailure(label, open: open, before: before, after: machine.state, effects: effects,
+                                  attempt: machine.pendingAttempt)
+            }
+            var keepsOpen = false
+            if case .communityShift = event { keepsOpen = true }
+            if case .verdict = event, !accepted { keepsOpen = true }
+            if !keepsOpen { open = nil }
+            if let reset = effects.firstIndex(of: .resetDelay) {
+                open = ResetOpener(event: event, before: before, rest: Array(effects[(reset + 1)...]))
+            }
             let actual = effects.map(describe)
             let expected = step.effects.map(describe)
             check("\(label) effects \(actual) == \(expected)", actual == expected)
@@ -456,7 +478,8 @@ enum SubtitleTimingStateTests {
             check("\(label) H2: an automatic event saves and posts nothing", !effects.contains(where: isSaveOrPost))
         }
         switch event {
-        case .verdict, .communityShift, .delayResetFailed:
+        // A reset failure answers the viewer's or the mount's own list (checked in checkResetFailure).
+        case .verdict, .communityShift:
             if isProtected(before) {
                 check("\(label) H1: an automatic event leaves a hand timing alone", effects.isEmpty && after == before)
             }
@@ -481,6 +504,49 @@ enum SubtitleTimingStateTests {
         }
         if case .noFit = after, before != .noFit {
             check("\(label) only a rejection against a full reference is a no fit", isRejectedWithFullReference(event))
+        }
+    }
+
+    /// Rule 1b for every list that resets the delay: an unconfirmed zero write never leaves an attempt running and
+    /// never writes or saves a timing of its own. "Use original timing" is undone; a failed restore keeps its rows
+    /// (H1); otherwise the subtitle ends in original(playerCannot), or in a community shift that replaced the
+    /// unknown delay. With no such list open it changes nothing.
+    @MainActor private static func checkResetFailure(_ label: String, open: ResetOpener?, before: SubtitleTimingState,
+                                                     after: SubtitleTimingState, effects: [SubtitleTimingEffect],
+                                                     attempt: Int?) {
+        guard let open else {
+            check("\(label) a stale reset failure changes nothing", effects.isEmpty && after == before)
+            return
+        }
+        let ownWork = effects.contains {
+            switch $0 {
+            case .startAttempt, .save, .forget, .resetDelay: true
+            default: false
+            }
+        }
+        check("\(label) a reset failure starts, saves and resets nothing", !ownWork && attempt == nil)
+        let mounts = effects.filter {
+            switch $0 {
+            case .mountRaw, .reselect, .mountPrepared: true
+            default: false
+            }
+        }
+        check("\(label) a reset failure mounts only what its list was about to mount",
+              mounts.allSatisfy(open.rest.contains))
+        if open.event == .useOriginal {
+            check("\(label) Use original timing is undone", effects.isEmpty && after == open.before)
+        } else if before == .original(.restoreFailed) {
+            let writes = effects.contains {
+                switch $0 {
+                case .applyDelay: true
+                default: false
+                }
+            }
+            check("\(label) a failed restore keeps its rows", after == before && !writes)
+        } else {
+            var community = false
+            if case .corrected(.community, _, _) = after { community = true }
+            check("\(label) a reset failure ends in original(playerCannot)", after == .original(.playerCannot) || community)
         }
     }
 
