@@ -89,6 +89,25 @@ test("without a viewer language the advertised languages are only sorted", () =>
   assert.equal(ranking.rowFacts(c.stream, " EN ").factsLine, c.expect.factsLine);
 });
 
+test("with the audio language left on Original the row lists the browser's language first, as the apps use the device's", () => {
+  const c = byId("languages-viewer-first");
+  const real = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const browser = (language, languages) =>
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { language, languages } });
+  try {
+    browser("en-GB", ["en-GB", "de"]);
+    assert.equal(ranking.rowViewerLanguage(""), "en");
+    assert.equal(ranking.rowFacts(c.stream, ranking.rowViewerLanguage("")).factsLine, c.expect.factsLine);
+    assert.equal(ranking.rowViewerLanguage("de"), "de", "a chosen audio language still leads");
+    browser("", ["pt-BR"]);
+    assert.equal(ranking.rowViewerLanguage(""), "pt");
+    browser("", []);
+    assert.equal(ranking.rowViewerLanguage(""), "", "no language known: the codes stay sorted");
+  } finally {
+    Object.defineProperty(globalThis, "navigator", real);
+  }
+});
+
 test("seeder counts group thousands the same way on every platform", () => {
   assert.equal(ranking.seedersText(1), "1 seeder");
   assert.equal(ranking.seedersText(0), "0 seeders");

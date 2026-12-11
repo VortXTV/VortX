@@ -10,6 +10,7 @@ import {
   playbackFallbacks,
   rankedGroups,
   rowFacts,
+  rowViewerLanguage,
   spokenRowFacts,
   tiers,
   variantOptions,
@@ -543,7 +544,7 @@ function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts): 
 /** One source row: quality, add-on, TORRENT and cached pills, then range and audio (or a plain junk word),
  *  a quiet facts line, and the add-on's own name and description unchanged. */
 function streamRow(group: RankedGroup, stream: Stream, index: number): string {
-  const facts = rowFacts(stream, getSettings().audioLang ?? "");
+  const facts = rowFacts(stream, rowViewerLanguage(getSettings().audioLang ?? ""));
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";

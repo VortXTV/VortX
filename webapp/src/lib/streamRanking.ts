@@ -624,8 +624,20 @@ function viewerLanguageFirst(codes: string[], viewerLang: string): string[] {
   return [...codes.filter((code) => code === viewer), ...codes.filter((code) => code !== viewer)];
 }
 
-/** One parse of a stream into its row pills and facts. `viewerLang` is the audio language setting ("" when
- *  none), which leads the advertised language codes. */
+/** The language a row lists first: the audio language setting, or the browser's own language when that
+ *  setting is Original (""), the way the apps fall back to the device languages. "" when neither is known. */
+export function rowViewerLanguage(audioLang: string): string {
+  const browser = typeof navigator === "undefined" ? "" : navigator.language || navigator.languages?.[0] || "";
+  return languageSubtag(audioLang) || languageSubtag(browser);
+}
+
+/** "en-GB" and "pt_BR" read as "en" and "pt". */
+function languageSubtag(tag: string): string {
+  return tag.trim().toLowerCase().split(/[-_]/)[0] ?? "";
+}
+
+/** One parse of a stream into its row pills and facts. `viewerLang` (see rowViewerLanguage, "" when none)
+ *  leads the advertised language codes. */
 export function rowFacts(s: Stream, viewerLang = ""): SourceRowFacts {
   const t = rowText(s);
   const tags = flavorTagsIn(s, t);
