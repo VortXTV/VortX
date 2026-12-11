@@ -376,7 +376,7 @@ object StreamRanking {
     }
 
     /// The flavour tags WITHOUT the resolution label (Remux · HDR · Atmos · HEVC · Cached, plus a junk
-    /// class when the source ranks at the bottom), for the source row's detail line. Mirrors Apple
+    /// class when the name reads as a low-quality release), for the source row's detail line. Mirrors Apple
     /// `flavorTags`.
     fun flavorTags(source: StreamSource): List<String> {
         val t = qualityText(source)
@@ -393,13 +393,12 @@ object StreamRanking {
         channelTag(t)?.let { tags += it }
         codecTag(t)?.let { tags += it }
         // A media-server copy is direct-play from your own box, not a debrid cache: label it honestly
-        // ("Direct") and never as "Cached", and skip the junk class (it is the user's own file).
-        if (source.isMediaServer) {
-            tags += "Direct"
-        } else {
-            if (isCached(source, t)) tags += "Cached"
-            junkClass(t)?.let { tags += it }
-        }
+        // ("Direct") and never as "Cached".
+        if (source.isMediaServer) tags += "Direct"
+        else if (isCached(source, t)) tags += "Cached"
+        // The junk class names the file, so it shows on a media server copy too, as on Apple. Display only:
+        // the score still skips the junk penalty for a media server.
+        junkClass(t)?.let { tags += it }
         return tags
     }
 
@@ -495,9 +494,18 @@ object StreamRanking {
             qualityLabel = qualityLabel(source),
             size = sizeText(source),
             seeders = if (source.isTorrent) displaySeeders(source) else null,
-            languageCodes = languageCodesAdvertised(qualityText(source)),
+            languageCodes = audioLanguageCodes(qualityText(source)),
             viewerLanguage = prefs.audioLanguages.firstOrNull(),
         )
+
+    /// The audio language codes a row shows, read the way [languageScore] reads audio: only in the technical
+    /// tags after the year or resolution, so a title word ("The English Patient") is not a language, and
+    /// without the subtitle tags (VOSTFR, legendado, korsub). [languageCodesAdvertised] stays as it is for
+    /// the language index. Mirrors Apple `audioLanguageCodes`.
+    private fun audioLanguageCodes(text: String): List<String> {
+        val tags = technicalTags(text)
+        return langTokens.keys.filter { claimsAudioLanguage(tags, it) }.sorted()
+    }
 
     /// "1 seeder", "1,402 seeders": en-US grouping on every device so all platforms print the same text.
     fun seedersText(count: Int): String = SourceRowFacts.seedersText(count)
