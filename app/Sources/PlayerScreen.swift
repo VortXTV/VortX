@@ -11286,7 +11286,6 @@ struct PlayerScreen: View {
         lang: String,
         owner: PlayerSubtitleAlignmentOwner?,
         load: PlayerLoadToken,
-        revision: UInt64,
         player: any PlayerEngine,
         attempt: Int?,
         completion: @escaping (PlayerExternalSubtitleSelectionResult) -> Void
@@ -11294,6 +11293,13 @@ struct PlayerScreen: View {
         let alignmentOwner: PlayerSubtitleAlignmentOwner? = attempt == nil && player is AVPlayerEngineController
             ? nil : owner
         if attempt != nil || !(player is MPVMetalViewController) {
+            // The coordinator's own delay reset (and Back to automatic's reselect) run between the pick and this
+            // mount and move the alignment revision. The pick's fences are its player, load and presentation,
+            // which the caller checked, so each run is admitted at the revision the player has now.
+            guard let revision = player.subtitleAlignmentRevision else {
+                completion(.superseded)
+                return nil
+            }
             let request = player.selectLocalExternalSubtitleAutomatically(source,
                 title: title, lang: lang, owner: alignmentOwner,
                 expectedLoad: load, expectedRevision: revision, completion: completion)
@@ -11584,7 +11590,7 @@ struct PlayerScreen: View {
                         return
                     }
                     let request = self.mountTimedLocalSubtitle(source, subtitleKey: subtitleKey,
-                        title: sub.displayTitle, lang: sub.lang, owner: owner, load: load, revision: revision,
+                        title: sub.displayTitle, lang: sub.lang, owner: owner, load: load,
                         player: player, attempt: attempt) { result in
                         let firstRun = self.subtitleAlignmentPresentation?.id == presentation.id
                         let mayPublish = !cancellation.isCancelled
@@ -11801,7 +11807,7 @@ struct PlayerScreen: View {
                     return
                 }
                 let request = mountTimedLocalSubtitle(source, subtitleKey: subtitleKey, title: pooledLabel(sub),
-                    lang: sub.lang, owner: owner, load: load, revision: revision, player: player,
+                    lang: sub.lang, owner: owner, load: load, player: player,
                     attempt: attempt) { result in
                     let firstRun = subtitleAlignmentPresentation?.id == presentation.id
                     if firstRun {
@@ -11895,7 +11901,7 @@ struct PlayerScreen: View {
         invalidateSubtitleAlignmentPresentation()
         let target = playbackMutationTarget
         let owner = PlayerSubtitleAlignmentOwner.capture(core: core, target: target)
-        guard subtitleLoadingURL == nil, let revision = player.subtitleAlignmentRevision,
+        guard subtitleLoadingURL == nil, player.subtitleAlignmentRevision != nil,
               target.stillOwnsCurrentContext(core: core),
               !(player is MPVMetalViewController) || owner != nil else { return }
         userPickedSubtitle = true
@@ -11917,7 +11923,7 @@ struct PlayerScreen: View {
                 return
             }
             let request = mountTimedLocalSubtitle(file.source, subtitleKey: file.subtitleKey, title: file.title,
-                lang: "", owner: owner, load: load, revision: revision, player: player,
+                lang: "", owner: owner, load: load, player: player,
                 attempt: attempt) { result in
                 let firstRun = subtitleAlignmentPresentation?.id == presentation.id
                 if firstRun {

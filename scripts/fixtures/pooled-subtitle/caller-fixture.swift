@@ -440,6 +440,26 @@ extension PooledPicking {
         expect(timing.answers == [true] && harness.addedPooledIDs.contains(7) && harness.subtitleLoadingURL == nil,
             "the original file on screen keeps the pick and releases the loading row")
     }
+    // The coordinator writes the delay to zero (and Back to automatic reselects the original) before it runs the
+    // mount; on the real engines both retire alignment work and move the alignment revision. The pick's fences
+    // are its player, load and presentation, so each run is admitted at the revision the player has then.
+    do {
+        let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
+        let timing = harness.subtitleTiming
+        harness.selectPooledSubtitle(subtitle, auto: true)
+        await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
+        await settle { timing.picks.count == 1 }
+        player.subtitleAlignmentRevision = 7 // the coordinator's delay reset
+        timing.runMount(attempt: 1)
+        expect(player.localRequests.count == 1, "the first attempt mounts after the coordinator's own delay reset")
+        player.attemptMount(.aligned)
+        expect(timing.answers == [true], "the first attempt answers that it mounted")
+        player.subtitleAlignmentRevision = 11 // Back to automatic: delay reset and reselect of the original
+        timing.runMount(attempt: 2)
+        expect(player.localRequests.count == 1, "Back to automatic runs its attempt at the current revision")
+        player.attemptMount(.aligned)
+        expect(timing.answers == [true, true], "the second attempt answers that it mounted")
+    }
     // AVPlayer aligns on its own whenever it holds an owner and reports no verdict. Without an attempt it takes
     // the plain mount: no owner reaches it, so nothing is retimed behind a "could not check" status.
     do {
@@ -555,7 +575,7 @@ extension PooledPicking {
         expect(player.mounts == 1 && harness.addedPooledIDs.contains(7) && timing.answers == [false, true],
             "successor retains its own authority")
     }
-    print("PASS actual \(label) pool callers: timing route, Data ownership, raw fallback, timing off, AVPlayer owner, A-B-A, manual revision, engine, consent, cancellation")
+    print("PASS actual \(label) pool callers: timing route, Data ownership, raw fallback, timing off, reset revision, AVPlayer owner, A-B-A, manual revision, engine, consent, cancellation")
 }
 @main struct TestMain {
     @MainActor static func main() async {
