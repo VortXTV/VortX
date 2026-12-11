@@ -45,10 +45,9 @@ struct SourceRowBadge: View {
 
     @ViewBuilder private var label: some View {
         #if os(tvOS)
-        // A pill is never cut or wrapped; when the line is out of room the facts move, not the pills.
+        // The Apple TV badge line decides how each pill takes room (TVSourceRowBadgeLine): whole on a normal
+        // row, the add-on name truncating, and today's layout on a compact row.
         Text(verbatim: text).font(Theme.Typography.eyebrow).tracking(1)
-            .lineLimit(1)
-            .fixedSize()
             .padding(.horizontal, 10).padding(.vertical, 4)
         #else
         // The flow places whole pills at natural width rather than compressing sibling labels into

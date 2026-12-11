@@ -3,7 +3,9 @@
 # two production rows that place them (the Apple TV streamLabel method and iOSStreamLabel, extracted from the
 # detail views as written) per platform SDK (tvOS 18, iOS 16, macOS 14), with the real ranker and FlowLayout
 # and signature stubs for the theme and glass (app/Tests/SourceRowViewStubs.swift). Swift 6 with complete
-# strict concurrency, as the app targets build. No app build, device, network or account.
+# strict concurrency, as the app targets build. It first runs the source contract for the pill order, the row
+# modes, the Apple TV pill fit and the pill styles (app/Tests/SourceRowBadgeContractTests.swift), which a type
+# check cannot see. No app build, device, network or account.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p app/build
@@ -11,6 +13,7 @@ dir=$(mktemp -d app/build/source-row-views.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
 export CLANG_MODULE_CACHE_PATH="$dir/mc"
 export SWIFT_MODULE_CACHE_PATH="$dir/mc"
+/usr/bin/nice -n 15 swift app/Tests/SourceRowBadgeContractTests.swift "$PWD"
 node scripts/extract-ranking-cache-fixtures.cjs "$PWD" > "$dir/Fixtures.swift"
 node - "$dir" <<'NODE'
 const fs = require('node:fs');
