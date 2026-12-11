@@ -728,5 +728,324 @@ class NativeBeta15Contract(NativeBeta12Contract):
                         MODULE.protected_gate_proof("apple", self.pointer, self.tag, self.source, 1, job, log, work)
 
 
+class NativeBeta058Contract(NativeBeta12Contract):
+    """0.5.8 Beta 1: new engine pin, Build 303, AetherEngine 7.81.0 and the eleven class hosted JNI roster."""
+    tag = "v0.5.8-beta.1"
+    candidate = "v0.5.8-beta.1-candidate.1"
+    build = "303"
+    version = "0.5.8"
+    engine = "92acb3e9732a0b1be523042633934fdae41d5e1c"
+    preflight_mode = "beta058-1-candidate-preflight"
+    rejected_candidates = ("2", "9")
+
+    @classmethod
+    def project(cls, build=None, version=None):
+        return "name: VortX\ntargets:\n" + "".join(
+            f'  {name}:\n    settings:\n      base:\n        MARKETING_VERSION: "{version or cls.version}"\n'
+            f'        CURRENT_PROJECT_VERSION: "{build or cls.build}"\n' for name in NativeBeta11Contract.native_targets)
+
+    @classmethod
+    def gradle(cls, build=None, version=None):
+        return f'versionName = "{version or cls.version}"\nversionCode = {build or cls.build}\n'
+
+    def test_only_exact_protected_tag_candidate_and_build_are_admitted(self):
+        self.assertEqual(MODULE.build_tag(self.tag), self.candidate)
+        self.assertEqual(MODULE.expected_engine(self.tag), self.engine)
+        self.assertEqual(MODULE.NATIVE_058_ENGINE, self.engine)
+        self.assertEqual(MODULE.tag_version(self.tag), self.version)
+        self.assertEqual(MODULE.PROTECTED_RELEASES[self.tag], (self.candidate, self.build, self.preflight_mode))
+        self.assertEqual(MODULE.source_versions(self.project(), self.gradle(), self.version, self.tag), self.build)
+        for build, version, message in (("302", None, "exact cross-platform build"), ("304", None, "exact cross-platform build"),
+                                        (None, "0.5.7", "source version differs|must agree")):
+            with self.subTest(build=build, version=version), self.assertRaisesRegex(ValueError, message):
+                MODULE.source_versions(self.project(build, version), self.gradle(build, version), version or self.version, self.tag)
+        for tag in (self.candidate, "v0.5.8-beta.2", "v0.5.8-beta.2-candidate.1", "v0.5.8", "v0.5.9-beta.1",
+                    *(self.tag + "-candidate." + suffix for suffix in self.rejected_candidates)):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                MODULE.expected_engine(tag)
+        # Published betas keep authenticating against the engine they were built from.
+        for tag in (NativeBeta7Contract.tag, NativeBeta11Contract.tag, NativeBeta12Contract.tag, NativeBeta15Contract.tag):
+            self.assertEqual(MODULE.expected_engine(tag), MODULE.NATIVE_BETA7_ENGINE)
+        self.assertNotEqual(MODULE.NATIVE_BETA7_ENGINE, self.engine)
+
+    def test_release_tree_carries_build_303_on_every_pair(self):
+        # Before the candidate tag exists this reads HEAD; afterwards it reads the frozen candidate.
+        root = Path(__file__).resolve().parents[2]
+        exists = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{self.candidate}"],
+                                cwd=root, capture_output=True).returncode == 0
+        ref = self.candidate if exists else "HEAD"
+        project = subprocess.check_output(["git", "show", f"{ref}:app/project.yml"], cwd=root, text=True)
+        gradle = subprocess.check_output(["git", "show", f"{ref}:android/app/build.gradle.kts"], cwd=root, text=True)
+        self.assertEqual(MODULE.source_versions(project, gradle, self.version, self.tag), self.build)
+        self.assertEqual(len(MODULE.NATIVE_TAG_TARGETS[self.tag]), 6)
+
+    def test_dispatch_and_android_evidence_bind_only_the_exact_candidate(self):
+        receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.candidate,
+                   "sourceCommit": self.source, "workflowCommit": self.source, "runId": 5, "attempt": 1,
+                   "inputs": MODULE.APPLE_INPUTS}
+        MODULE.validate_dispatch(receipt, self.pointer, self.tag, self.source)
+        for ref in (self.tag, self.tag + "-candidate.2", NativeBeta15Contract.candidate):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "original typed Apple dispatch inputs"):
+                MODULE.validate_dispatch({**receipt, "ref": "refs/tags/" + ref}, self.pointer, self.tag, self.source)
+        evidence = [f"{name}: {value}" for name, value in (
+            ("release tag", self.candidate), ("release tag commit", self.source), ("source commit", self.source),
+            ("native engine source commit", self.engine), ("native engine Cargo features", "jni,server,resource-host"),
+            ("workflow run", "https://github.com/VortXTV/VortX/actions/runs/5"), ("workflow run attempt", "1"),
+            ("Android versionCode", self.build), ("Android versionName", self.version),
+        )]
+        MODULE.validate_android_evidence(evidence, self.pointer, self.tag, self.source, self.version, self.build)
+        for label, value in (("release tag", self.tag + "-candidate.2"), ("release tag", self.tag),
+                             ("native engine source commit", MODULE.NATIVE_BETA7_ENGINE), ("Android versionCode", "302")):
+            changed = [f"{label}: {value}" if line.startswith(label + ": ") else line for line in evidence]
+            with self.subTest(label=label, value=value), \
+                    self.assertRaisesRegex(ValueError, f"original Android evidence identity differs: {label}"):
+                MODULE.validate_android_evidence(changed, self.pointer, self.tag, self.source, self.version, self.build)
+
+    def test_every_required_and_forbidden_step_exists_once_in_the_actual_workflows(self):
+        root = Path(__file__).resolve().parents[2]
+        for lane in ("apple", "android"):
+            workflow, job = MODULE.LANES[lane][:2]
+            text = (root / ".github/workflows" / workflow).read_text()
+            section = re.split(r'\n  [A-Za-z0-9_-]+:\n', text.split("  " + job + ":\n", 1)[1], maxsplit=1)[0]
+            names = re.findall(r'^      - name: (.+)$', section, re.M)
+            required, skipped = MODULE.job_contract(lane, self.tag)
+            for name in required + skipped:
+                with self.subTest(lane=lane, name=name):
+                    self.assertEqual(names.count(name), 1)
+        apple, _ = MODULE.job_contract("apple", self.tag)
+        android, android_skipped = MODULE.job_contract("android", self.tag)
+        for name in ("Verify protected Beta 1 artifact-only dispatch", "Verify protected Apple legacy archive recovery",
+                     MODULE.BETA15_APPLE_UPDATE, MODULE.BETA15_APPLE_TRAILER, MODULE.BETA15_APPLE_SHORT_HISTORY,
+                     MODULE.BETA12_AETHER_RESOLVE, MODULE.BETA12_AETHER_VERIFY, MODULE.BETA12_AETHER_EVIDENCE):
+            self.assertIn(name, apple)
+        self.assertIn(MODULE.BETA13_ANDROID_BACKUP_CAS, android)
+        self.assertIn(MODULE.BETA14_ANDROID_REGRESSIONS, android)
+        self.assertIn(MODULE.ANDROID_DRAFT_STEP, android_skipped)
+        self.assertNotIn("Verify protected Beta 15 artifact-only dispatch", apple)
+
+    def test_protected_gates_run_for_the_exact_candidate_in_the_actual_workflows(self):
+        root = Path(__file__).resolve().parents[2]
+        def step(workflow, name):
+            text = (root / ".github/workflows" / workflow).read_text()
+            start = text.index(f"      - name: {name}\n")
+            end = text.find("\n      - ", start + 1)
+            return text[start:end]
+        ref = "refs/tags/" + self.candidate
+        for name in ("Verify protected Apple legacy archive recovery", MODULE.BETA15_APPLE_UPDATE,
+                     MODULE.BETA15_APPLE_TRAILER, MODULE.BETA15_APPLE_SHORT_HISTORY, MODULE.BETA12_AETHER_VERIFY,
+                     MODULE.BETA12_AETHER_EVIDENCE, "Final-sign macOS before native app acceptance"):
+            with self.subTest(name=name):
+                self.assertEqual(step("release-tvos.yml", name).count(ref), 1)
+        dispatch = step("release-tvos.yml", "Verify protected Beta 1 artifact-only dispatch")
+        self.assertIn(f'test "$GITHUB_REF" = {ref} &&', dispatch)
+        self.assertIn("refs/tags/v0.5.8-beta.1:*|*:v0.5.8-beta.1)", dispatch)
+        self.assertEqual(step("android-release.yml", MODULE.BETA13_ANDROID_BACKUP_CAS).count(ref), 1)
+        # The if-list plus the extended, JNI sync and TV exit suite conditions.
+        self.assertEqual(step("android-release.yml", MODULE.BETA14_ANDROID_REGRESSIONS).count(ref), 4)
+        self.assertEqual(MODULE.BETA058_ANDROID_SUITES,
+                         MODULE.BETA15_ANDROID_SUITES + ("com.vortx.android.player.PlayerTvExitContractTest",))
+        draft = step("android-release.yml", MODULE.ANDROID_DRAFT_STEP)
+        self.assertIn("!startsWith(github.ref, 'refs/tags/v0.5.8-beta.1-candidate.')", draft)
+        self.assertIn("!startsWith(inputs.release_tag, 'v0.5.8-beta.1-candidate.')", draft)
+
+    def test_update_playback_and_recovery_gates_cannot_be_skipped(self):
+        for lane, gate in (("apple", "Verify protected Beta 1 artifact-only dispatch"),
+                           ("apple", "Verify protected Apple legacy archive recovery"),
+                           ("apple", MODULE.BETA15_APPLE_UPDATE), ("apple", MODULE.BETA15_APPLE_TRAILER),
+                           ("apple", MODULE.BETA15_APPLE_SHORT_HISTORY), ("apple", MODULE.BETA12_LIVE_ABI),
+                           ("apple", MODULE.BETA12_AETHER_VERIFY), ("android", MODULE.BETA12_ANDROID_GATE),
+                           ("android", MODULE.BETA13_ANDROID_BACKUP_CAS), ("android", MODULE.BETA14_ANDROID_REGRESSIONS)):
+            with self.subTest(lane=lane, gate=gate):
+                original = NativeBeta7Contract.job(self, lane, self.tag)
+                MODULE.successful_job([original], lane, 5, 1, self.source, self.tag)
+                original["steps"] = [step for step in original["steps"] if step["name"] != gate]
+                with self.assertRaisesRegex(ValueError, gate):
+                    MODULE.successful_job([original], lane, 5, 1, self.source, self.tag)
+
+    def test_beta15_apple_tools_and_host_preference_marker_apply(self):
+        self.assertIn(self.tag, MODULE.BETA15_APPLE_TAGS)
+        NativeBeta15Contract.test_host_preference_marker_binds_to_live_abi_step_and_source(self)
+
+    def test_hosted_jni_roster_is_per_tag(self):
+        classes, subset, executed, real = MODULE.jni_tables(self.tag)
+        self.assertEqual((len(classes), executed, real), (11, 116, 61))
+        self.assertEqual(classes["com.vortx.android.sync.HouseholdOnlyBackupReconcileJniTest"], 6)
+        self.assertEqual(classes["com.vortx.android.sync.AppleShapedBackupReconcileJniTest"], 3)
+        self.assertEqual(subset["com.vortx.android.sync.NativeAccountSyncTest"], 13)
+        for tag in (NativeBeta12Contract.tag, NativeBeta15Contract.tag):
+            old_classes, _, old_executed, old_real = MODULE.jni_tables(tag)
+            self.assertEqual((len(old_classes), old_executed, old_real), (9, 107, 52))
+
+    def test_hosted_jni_roster_matches_the_release_host_script(self):
+        # The hosted gate's own expected roster is the source of truth for the checker table.
+        root = Path(__file__).resolve().parents[2]
+        script = (root / "scripts/test-android-native-sync-host.sh").read_text()
+        body = script.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        scope = {}
+        exec(compile(re.sub(r"^assert (os\.environ|pathlib\.Path\(os\.environ).*$", "", body.split(
+            "assert all(names <= expected", 1)[0], flags=re.M), "native-sync-host", "exec"), scope)
+        classes, subset, _, _ = MODULE.jni_tables(self.tag)
+        self.assertEqual({name: len(cases) for name, cases in scope["expected"].items()}, classes)
+        self.assertEqual({name: len(scope["jni_required"].get(name, ())) for name in classes},
+                         {name: subset.get(name, 0) for name in classes})
+
+    @staticmethod
+    def jni_contents(tag, source, classes, subset, engine):
+        contents, names, hashes = {}, {}, {}
+        for class_name, count in classes.items():
+            cases = "".join(f'<testcase name="case {index}" classname="{class_name}" time="0"/>' for index in range(count))
+            raw = (f'<?xml version="1.0" encoding="UTF-8"?><testsuite name="{class_name}" tests="{count}" '
+                   f'skipped="0" failures="0" errors="0">{cases}</testsuite>').encode()
+            contents[f"test-results/testPlayDebugUnitTest/TEST-{class_name}.xml"] = raw
+            hashes[f"TEST-{class_name}.xml"] = hashlib.sha256(raw).hexdigest()
+            names[class_name] = [f"case {index}" for index in range(subset.get(class_name, 0))]
+        host = {"schema": 1, "appSource": source, "engineSource": engine, "features": "jni,server,resource-host",
+                "toolchain": "nightly-2026-07-19", "hostTarget": "x86_64-unknown-linux-gnu",
+                "librarySha256": "1" * 64, "sourceInputsSha256": "2" * 64}
+        accepted = {**host, "postRuntimeLibrarySha256": "1" * 64, "postRuntimeSourceInputsSha256": "2" * 64,
+                    "testClasses": dict(classes), "executed": sum(classes.values()),
+                    "realJniCases": sum(len(value) for value in names.values()), "realJniCaseNames": names,
+                    "junitXmlSha256": hashes, "skipped": 0, "failures": 0, "errors": 0}
+        contents["reports/native-sync-host/host-jni.json"] = json.dumps(host).encode()
+        contents["reports/native-sync-host/host-jni-accepted.json"] = json.dumps(accepted).encode()
+        return contents
+
+    def test_android_gate_requires_the_eleven_class_roster_on_the_new_engine(self):
+        classes, subset, executed, real = MODULE.jni_tables(self.tag)
+        contents = self.jni_contents(self.tag, self.source, classes, subset, self.engine)
+        proof = MODULE.protected_android_gate(contents, self.tag, self.source)
+        self.assertEqual((proof["executed"], proof["realJniCases"], len(proof["junitXmlSha256"])), (116, 61, 11))
+        old_classes, old_subset, _, _ = MODULE.jni_tables(NativeBeta15Contract.tag)
+        previous = MODULE.NATIVE_BETA7_ENGINE
+        for label, changed, tag, message in (
+                ("old nine class roster", self.jni_contents(self.tag, self.source, old_classes, old_subset, self.engine),
+                 self.tag, "exact host JNI result"),
+                ("previous engine", self.jni_contents(self.tag, self.source, classes, subset, previous),
+                 self.tag, "host JNI identity"),
+                ("new roster under Beta 15", self.jni_contents(self.tag, self.source, classes, subset, previous),
+                 NativeBeta15Contract.tag, "exact host JNI result")):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, message):
+                MODULE.protected_android_gate(changed, tag, self.source)
+        MODULE.protected_android_gate(self.jni_contents(self.tag, self.source, old_classes, old_subset, previous),
+                                      NativeBeta15Contract.tag, self.source)
+
+    def test_android_marker_and_evidence_names_follow_the_tag_roster(self):
+        ordered = ("Build exact host JNI for native sync release tests", MODULE.BETA12_ANDROID_GATE,
+                   MODULE.BETA12_ANDROID_EVIDENCE, MODULE.BETA13_ANDROID_BACKUP_CAS, MODULE.BETA14_ANDROID_REGRESSIONS,
+                   "Build release APKs and Play bundle")
+        def stamp(second):
+            return f"2026-12-11T00:{second // 60:02d}:{second % 60:02d}Z"
+        steps = [{"name": name, "number": index + 1, "started_at": stamp(3 * index),
+                  "completed_at": stamp(3 * index + 2)} for index, name in enumerate(ordered)]
+        moment = {name: stamp(3 * index + 1) for index, name in enumerate(ordered)}
+        cas = f"{moment[MODULE.BETA13_ANDROID_BACKUP_CAS]} Verified protected Android backup CAS: 16 cases; XML SHA256 {'c' * 64}"
+        regression = moment[MODULE.BETA14_ANDROID_REGRESSIONS]
+        suites = [f"{regression} Verified protected Android regression: {suite} (2 cases); XML SHA256 {'d' * 64}"
+                  for suite in MODULE.BETA058_ANDROID_SUITES]
+        total = f"{regression} Verified protected Android account setup and release regressions: {2 * len(suites)} cases"
+        junit = moment[MODULE.BETA12_ANDROID_GATE] + " Verified exact JUnit XML: {} executed, {} real-JNI-required cases; zero skips/failures/errors"
+        captured = []
+        def gate_zip(name, names, *args):
+            captured.append(names)
+            return {}, {}
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(MODULE, "protected_gate_zip", side_effect=gate_zip), \
+                mock.patch.object(MODULE, "protected_android_gate", return_value={}):
+            log = Path(directory) / "android.log"
+            log.write_text("\n".join([junit.format(116, 61), cas, *suites, total]) + "\n")
+            result = MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
+                                                 {"steps": steps}, log, Path(directory))
+            self.assertEqual(result["accountRegressions"]["cases"], 2 * len(MODULE.BETA058_ANDROID_SUITES))
+            xml = {name for name in captured[0] if name.endswith(".xml")}
+            self.assertEqual(len(xml), 11)
+            self.assertIn("test-results/testPlayDebugUnitTest/TEST-com.vortx.android.sync.AppleShapedBackupReconcileJniTest.xml", xml)
+            for marker in (junit.format(107, 52), junit.format(116, 52)):
+                log.write_text("\n".join([marker, cas, *suites, total]) + "\n")
+                with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "log marker"):
+                    MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
+                                                {"steps": steps}, log, Path(directory))
+            # Beta 15's regression set lacks the TV exit contract, so its total cannot satisfy this tag.
+            short = [row for row in suites if "PlayerTvExitContractTest" not in row]
+            log.write_text("\n".join([junit.format(116, 61), cas, *short,
+                                      total.replace(f"{2 * len(suites)} cases", f"{2 * len(short)} cases")]) + "\n")
+            with self.assertRaisesRegex(ValueError, "log marker"):
+                MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
+                                            {"steps": steps}, log, Path(directory))
+
+    def test_aether_781_pins_match_the_protected_apple_verifier(self):
+        script = Path(__file__).resolve().parents[1] / "verify-protected-apple-aether.py"
+        spec = importlib.util.spec_from_file_location("protected_apple_aether_058", script)
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        reviewed = verifier.PACKAGES_BY_REF["refs/tags/" + self.candidate]
+        as_receipt = {key: {"version": version, "revision": revision, "location": url}
+                      for key, (_, url, version, revision) in reviewed.items()}
+        gated = set(verifier.TRAIT_GATED)
+        self.assertEqual(gated, {"libtruehd"})
+        self.assertEqual({key: value for key, value in as_receipt.items() if key not in gated}, MODULE.AETHER_781_PACKAGES)
+        self.assertEqual(as_receipt["libtruehd"], MODULE.AETHER_781_LIBTRUEHD)
+
+    def aether_contents(self, packages, trait_gated, tag):
+        identity = {"schemaVersion": 1, "sourceCommit": self.source, "workflowCommit": self.source,
+                    "ref": "refs/tags/" + MODULE.build_tag(tag), "runId": 5, "attempt": 1}
+        resolution = {**identity, "packageResolvedSha256": "1" * 64, "packages": packages}
+        if trait_gated is not None:
+            resolution["traitGatedPackages"] = trait_gated
+        raw_resolution = MODULE.canonical(resolution)
+        contents, natives = {"aether-resolved.json": raw_resolution}, {}
+        for key, (platform, variant) in MODULE.BETA12_AETHER_APPS.items():
+            prefix = "Contents/Frameworks/" if key == "macos" else "Frameworks/"
+            binaries = {name: {"path": prefix + name + ".framework/" + name,
+                               "architectures": ["arm64"] if name == "VortXAetherKit" else ["arm64", "x86_64"],
+                               "rawSha256": "2" * 64, "normalizedSha256": "3" * 64}
+                        for name in MODULE.BETA12_AETHER_BINARIES}
+            natives[key] = MODULE.canonical({"bundlePayload": {item["path"]: {"sha256": item["normalizedSha256"]}
+                                                               for item in binaries.values()}})
+            contents[f"aether-{key}.json"] = MODULE.canonical({**identity, "key": key, "architecture": "arm64",
+                "resolutionReceiptSha256": hashlib.sha256(raw_resolution).hexdigest(), "packageResolvedSha256": "1" * 64,
+                "nativeAppReceiptSha256": hashlib.sha256(natives[key]).hexdigest(), "aetherLinkMapSha256": "4" * 64,
+                "provider": {"platform": platform, "variant": variant, "libraryIdentifier": "fixture-arm64",
+                             "upstreamSha256": "5" * 64, "processedSha256": "6" * 64, "arm64Sha256": "7" * 64},
+                "binaries": binaries})
+        return contents, natives
+
+    def check_aether(self, packages, trait_gated, tag=None):
+        tag = tag or self.tag
+        contents, natives = self.aether_contents(packages, trait_gated, tag)
+        with tempfile.TemporaryDirectory() as temporary:
+            handoff = Path(temporary)
+            for key, raw in natives.items():
+                (handoff / f"native-{key}.json").write_bytes(raw)
+            return MODULE.protected_aether_gate(contents, self.pointer, tag, self.source, handoff)
+
+    def test_aether_sidecar_binds_every_original_native_receipt(self):
+        absent, pinned = MODULE.AETHER_781_PACKAGES, {**MODULE.AETHER_781_PACKAGES, "libtruehd": MODULE.AETHER_781_LIBTRUEHD}
+        for packages, trait_gated in ((absent, {"libtruehd": "absent"}), (pinned, {"libtruehd": "pinned"})):
+            with self.subTest(trait_gated=trait_gated):
+                proof = self.check_aether(packages, trait_gated)
+                self.assertEqual((proof["packages"], proof["traitGatedPackages"]), (packages, trait_gated))
+                self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
+        wrong_truehd = {**pinned, "libtruehd": {**MODULE.AETHER_781_LIBTRUEHD, "revision": "8" * 40}}
+        wrong_engine = {**absent, "aetherengine": {**absent["aetherengine"], "version": "7.80.0"}}
+        missing_ffmpeg = {key: value for key, value in absent.items() if key != "ffmpegbuild"}
+        for label, packages, trait_gated in (
+                ("7.53 receipt", MODULE.BETA12_AETHER_PACKAGES, None),
+                ("absent shape without trait record", absent, None),
+                ("pinned package recorded absent", pinned, {"libtruehd": "absent"}),
+                ("absent package recorded pinned", absent, {"libtruehd": "pinned"}),
+                ("unreviewed LibTrueHD commit", wrong_truehd, {"libtruehd": "pinned"}),
+                ("other AetherEngine version", wrong_engine, {"libtruehd": "absent"}),
+                ("missing FFmpegBuild", missing_ffmpeg, {"libtruehd": "absent"}),
+                ("unknown trait state", absent, {"libtruehd": "skipped"})):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, "resolution source or pins"):
+                self.check_aether(packages, trait_gated)
+        # Published betas still admit only their frozen 7.53 receipt, never a 7.81 one.
+        self.assertNotIn("traitGatedPackages", self.check_aether(MODULE.BETA12_AETHER_PACKAGES, None, NativeBeta15Contract.tag))
+        for packages, trait_gated in ((absent, {"libtruehd": "absent"}), (pinned, {"libtruehd": "pinned"})):
+            with self.subTest(beta15=trait_gated), self.assertRaisesRegex(ValueError, "resolution source or pins"):
+                self.check_aether(packages, trait_gated, NativeBeta15Contract.tag)
+        self.assertEqual(MODULE.aether_resolutions(NativeBeta15Contract.tag), ((MODULE.BETA12_AETHER_PACKAGES, None),))
+
+
 if __name__ == "__main__":
     unittest.main()
