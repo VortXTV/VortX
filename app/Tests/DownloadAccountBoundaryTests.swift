@@ -23,7 +23,9 @@
 //      not read who owns the device holds nothing back. Only while that owner is the one whose credentials
 //      are bound: between a change of credential owner and the boundary for it, nothing runs;
 //   7. a transfer the system finishes anyway completes only for an owner that may keep it. One whose account
-//      is away keeps no bytes and stays held for that account; one nobody here may keep ends.
+//      is away keeps no bytes and stays held for that account; one nobody here may keep ends. A launch that
+//      could not read who owns the device settles nothing: one nobody named keeps no bytes and waits, paused,
+//      for the boundary that names the owner.
 
 import Foundation
 
@@ -273,7 +275,15 @@ struct DownloadAccountBoundaryTests {
                "a launch that could not read who owns the device keeps a held transfer held, with nothing kept")
         expect(DownloadAccountBoundary.finish(mine, under: nil) == .complete
                 && DownloadAccountBoundary.finish(guest, under: nil) == .complete,
-               "and completes any other: its owner is most likely the one whose session it could not read")
+               "and completes an account's transfer, or the signed-out device's: its owner is most likely the one whose session it could not read")
+        expect(DownloadAccountBoundary.finish(unknown, under: nil) == .pause
+                && DownloadAccountBoundary.finish(keptUnknown, under: nil) == .pause,
+               "but one nobody named keeps nothing and waits for the boundary that names the owner: that launch settles nothing")
+        for owner in [DownloadAccountBoundary.Owner.signedOut, .noAccount, .account("account-a")] {
+            let items = [mine, heldMine, guest, heldGuest, theirs, unknown, keptUnknown]
+            expect(!items.contains { DownloadAccountBoundary.finish($0, under: owner) == .pause },
+                   "a boundary that names an owner settles every transfer the system finishes")
+        }
 
         // Nothing to do is nothing done.
         let settled = [

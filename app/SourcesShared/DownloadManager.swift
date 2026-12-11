@@ -1833,6 +1833,14 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     self.releaseNativeSource(id: id)
                     self.clearTask(id: id)
                     return
+                case .pause:
+                    // The launch could not read who owns the device, and nobody named this transfer: no bytes
+                    // are kept, and it waits, paused with its address, for the boundary that names the owner.
+                    if let dest, nativeStaging == nil { try? FileManager.default.removeItem(at: dest) }
+                    self.store.update(id: id) { $0.state = .paused }
+                    self.releaseNativeSource(id: id)
+                    self.clearTask(id: id)
+                    return
                 }
             }
             if let source = self.nativeSources[id], source.lease.isClosed || !source.owner.isCurrent {

@@ -177,14 +177,21 @@ enum DownloadAccountBoundary {
         case hold
         /// Nobody here may keep it: it ends, file included.
         case retire
+        /// Nobody named it and no boundary has named the owner yet: no bytes are kept, and it waits, paused,
+        /// for the boundary that does, which settles it.
+        case pause
     }
 
     /// A launch that could not read the saved session proves nothing about who owns the device: a held
-    /// transfer stays held, and any other completes, since its owner is most likely the one whose session
-    /// could not be read. Otherwise a transfer the owner may run completes; an account's transfer while
-    /// nobody is signed in is held for it, and anything else ends.
+    /// transfer stays held, and an account's transfer, or the signed-out device's, completes, since its owner
+    /// is most likely the one whose session could not be read. That launch settles nothing about one nobody
+    /// named, so it keeps no bytes and waits. Otherwise a transfer the owner may run completes; an account's
+    /// transfer while nobody is signed in is held for it, and anything else ends.
     static func finish(_ item: Item, under owner: Owner?) -> Finish {
-        guard let owner else { return item.isHeld ? .hold : .complete }
+        guard let owner else {
+            if item.isHeld { return .hold }
+            return item.ownerAccountID == nil && !item.queuedSignedOut ? .pause : .complete
+        }
         if mayTransfer(item, under: owner) { return .complete }
         switch owner {
         case .signedOut, .noAccount: return item.ownerAccountID == nil ? .retire : .hold

@@ -1221,6 +1221,46 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
               try unreadFinish.store.record(id: awayRecord.id)?.state == .paused && held(unreadFinish, awayRecord)
                 && !FileManager.default.fileExists(atPath: unreadFinish.store.fileURL(for: awayRecord).path))
 
+        // A transfer from before the update that the system kept running finishes during a launch that could not
+        // read the saved session. That launch settles nothing: nothing is kept and it waits, paused, with its
+        // address, for the boundary that names the owner. Another account signing in ends it, file and all.
+        let unreadLegacySaved = try await legacyIndex(signedIn: accountA)
+        VortXSyncManager.shared.launchDownloadOwner = nil
+        VortXSyncManager.shared.sign(in: nil)
+        let unreadLegacy = reset(); unreadLegacy.maxConcurrentDownloads = 0; unreadLegacy.store.records = unreadLegacySaved.records
+        unreadLegacy.settleLaunchBoundary()
+        let legacyTask = URLSessionDownloadTask(id: 41); legacyTask.taskDescription = unreadLegacySaved.running.localFilename
+        unreadLegacy.urlSession(unreadLegacy.backgroundSession, downloadTask: legacyTask, didFinishDownloadingTo: try bytes("legacy-finished.bin"))
+        await flush()
+        let legacyAfterFinish = unreadLegacy.store.record(id: unreadLegacySaved.running.id)
+        check("a transfer from before the update that the system finishes during a launch that could not read the saved session keeps no file",
+              legacyAfterFinish != nil && !FileManager.default.fileExists(atPath: unreadLegacy.store.fileURL(for: unreadLegacySaved.running).path))
+        check("and waits paused, unclaimed and not held, with its address, for the boundary that names the owner",
+              try legacyAfterFinish?.state == .paused && legacyAfterFinish?.ownerAccountID == nil && !held(unreadLegacy, unreadLegacySaved.running)
+                && legacyAfterFinish?.remoteURL == "https://invalid.example/legacy-running.mp4"
+                && unreadLegacy.taskForRecord[unreadLegacySaved.running.id] == nil && asked(unreadLegacy) == 0)
+        VortXSyncManager.shared.sign(in: accountB)
+        unreadLegacy.applyAccountBoundary(.account(accountID(accountB)))
+        check("another account signing in after that launch keeps none of it, file or record",
+              unreadLegacy.store.record(id: unreadLegacySaved.running.id) == nil
+                && !FileManager.default.fileExists(atPath: unreadLegacy.store.fileURL(for: unreadLegacySaved.running).path)
+                && asked(unreadLegacy) == 0)
+        // The account the next launch reads keeps it, and can start it again from its address.
+        VortXSyncManager.shared.launchDownloadOwner = .account(accountID(accountA))
+        VortXSyncManager.shared.sign(in: accountA)
+        let readAgain = reset(); readAgain.maxConcurrentDownloads = 2
+        readAgain.store.records = unreadLegacySaved.records.map { record in
+            guard record.id == unreadLegacySaved.running.id, let paused = legacyAfterFinish else { return record }
+            return paused
+        }
+        readAgain.settleLaunchBoundary()
+        readAgain.resume(id: unreadLegacySaved.running.id)
+        await flush()
+        check("the launch that reads its account claims it, and it starts again from its address",
+              readAgain.store.record(id: unreadLegacySaved.running.id)?.ownerAccountID == accountID(accountA)
+                && requested(readAgain).contains("legacy-running.mp4"))
+        VortXSyncManager.shared.launchDownloadOwner = nil
+
         // A launch that could not read the saved session names no owner. Until a boundary does, no account's
         // transfer, no held one and none whose owner is unknown starts or resumes; the signed-out device's own does.
         VortXSyncManager.shared.sign(in: accountA)

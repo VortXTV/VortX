@@ -231,8 +231,14 @@ check(ordered(finished, [
   'self.store.update(id: id) { $0.state = .paused; $0.heldForOwner = true }',
   'self.clearTask(id: id)',
   'return',
+  'case .pause:',
+  'if let dest, nativeStaging == nil { try? FileManager.default.removeItem(at: dest) }',
+  'self.store.update(id: id) { $0.state = .paused }',
+  'self.clearTask(id: id)',
+  'return',
   'if let source = self.nativeSources[id]',
-]), 'bytes the system finishes for a removed record, another account\'s record or one whose account is away are deleted before anything else reads them');
+]) && count(finished, 'case .') === 4,
+  'bytes the system finishes for a removed record, another account\'s record, one whose account is away, or one nobody named during a launch that could not read the owner are deleted before anything else reads them');
 const discard = slice(manager, '    private func discardUnrecordedFile(_ file: URL) {', '\n    }\n');
 check(ordered(discard, ['guard !store.records.contains(where: {', '$0.localFilename == file.lastPathComponent', 'try? FileManager.default.removeItem(at: file)']),
   'a finished file is deleted only when no record holds it');
