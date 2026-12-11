@@ -1,5 +1,6 @@
 package com.vortx.android.usenet
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -626,6 +627,37 @@ class UsenetOutcomeContractTest {
         assertTrue("nothing was saved, so the next launch owes the forget again", relaunched.engineForgetOwed)
     }
 
+    /** A device store whose debt commit fails while every other write lands, as a disk that fills between two commits. */
+    private class DebtCommitFails : UsenetReleaseMemory.Storage {
+        var value: String? = null
+        override fun read(): String? = value
+        override fun write(value: String?) { this.value = value }
+        override fun readForgetOwed(): String? = null
+        override fun writeForgetOwed(token: String?) {
+            check(token == null) { "The usenet release memory was not saved" }
+        }
+        var bookOwner: String? = null
+        override fun readBookOwner(): String? = bookOwner
+        override fun writeBookOwner(owner: String) { bookOwner = owner }
+    }
+
+    @Test fun `an owner is saved as the book's only once the forget it owes is on disk`() {
+        val storage = DebtCommitFails()
+        UsenetReleaseMemory.relaunchForTests()
+        val memory = UsenetReleaseMemory(storage, owner = { "contract" }) { now }
+        UsenetReleaseMemory.install(memory)
+        UsenetReleaseMemory.activateAccount("account-a")
+        UsenetReleaseMemory.activateAccount("account-b")
+        assertTrue("the debt is held in memory", memory.engineForgetOwed)
+        assertNull("no owner is saved as the book's while the forget it owes is not on disk", storage.bookOwner)
+        UsenetReleaseMemory.relaunchForTests()
+        val relaunched = UsenetReleaseMemory(storage, owner = { "contract" }) { now }
+        UsenetReleaseMemory.install(relaunched)
+        UsenetReleaseMemory.activateAccount("account-b")
+        assertTrue("the same owner at the next launch still owes the forget that was never saved",
+            relaunched.engineForgetOwed)
+    }
+
     /** Device preferences whose every commit fails, as a full or read-only disk does. */
     private class FailingPreferences : android.content.SharedPreferences {
         private val values = HashMap<String, Any?>()
@@ -682,5 +714,37 @@ class UsenetOutcomeContractTest {
         assertEquals("the engine is asked once to forget", 1, forgot)
         assertNull(memory.verdict(listOf(link)))
         assertNotEquals("every list asks the engine again", generation, memory.engineGeneration)
+    }
+
+    @Test fun `a forget cancelled on its way to the engine stays cancelled and pays nothing`() = runBlocking {
+        UsenetReleaseMemory.activateAccount(null)
+        val saved = Saved()
+        val memory = memory(saved)
+        UsenetReleaseMemory.install(memory)
+        // No lookups are installed yet: the boundary only owes the forget.
+        UsenetReleaseMemory.activateAccount("account-a")
+        assertTrue(memory.engineForgetOwed)
+        var asked = 0
+        val engine = object : UsenetOutcomeEngine {
+            override suspend fun lookUp(request: NativeNzbTransport.OutcomeLookup) = deadAnswer(request)
+            override fun isAvailable() = true
+            override suspend fun forget(): Boolean {
+                asked += 1
+                throw CancellationException("the call to the engine was cancelled")
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val lookups = UsenetOutcomeLookups(memory, engine, servers = { listOf("nntps://news.example:563/1") },
+            boundary = scope)
+        val link = "https://indexer.example/getnzb/played-by-this-owner.nzb?apikey=K"
+        memory.recordPlayed(listOf(link), null)
+
+        val atBoundary = checkNotNull(lookups.forgetAtAccountBoundary()).also { it.join() }
+        assertTrue("the boundary's forget, cancelled on its way to the engine, ends cancelled", atBoundary.isCancelled)
+        val fromSettings = lookups.forgetOnEngine(scope).also { it.join() }
+        assertTrue("the viewer's forget, cancelled on its way to the engine, ends cancelled", fromSettings.isCancelled)
+        assertEquals(2, asked)
+        assertTrue("a cancelled forget pays no debt, saved too", memory.engineForgetOwed && memory(saved).engineForgetOwed)
+        assertEquals("and forgets nothing on this device", UsenetReleaseMemory.Verdict.PLAYED, memory.verdict(listOf(link)))
     }
 }
