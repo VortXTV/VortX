@@ -1700,8 +1700,10 @@ class VortXSyncManager internal constructor(
     init {
         operations.snapshot { bindLibraryAccount(session?.account?.id) }
         AddonTombstones.activateAccount(session?.account?.id)
+        // A session store that could not be read names nobody: the last played source is not read or saved
+        // as the signed-out device's until a later read confirms the owner.
         AddonPrefsStore.activateAccount(session?.account?.id)
-        com.vortx.android.profile.LastStreamStore.activateAccount(session?.account?.id)
+        com.vortx.android.profile.LastStreamStore.activateAccount(session?.account?.id, confirmed = initialSessionLoad is SessionLoad.Available)
     }
 
     /**
@@ -1717,6 +1719,7 @@ class VortXSyncManager internal constructor(
             if (_sessionUiState.value != SessionUiState.UnknownOrUnavailable) {
                 com.vortx.android.player.PlaybackOwnerEpoch.transition {
                     providerRetryDrainAvailability = Any()
+                    com.vortx.android.profile.LastStreamStore.ownerUnknown()
                     publishSessionUiState(SessionUiState.UnknownOrUnavailable)
                 }
             }
@@ -1749,6 +1752,7 @@ class VortXSyncManager internal constructor(
         ) {
             com.vortx.android.player.PlaybackOwnerEpoch.transition {
                 providerRetryDrainAvailability = Any()
+                com.vortx.android.profile.LastStreamStore.ownerUnknown()
                 publishSessionUiState(SessionUiState.UnknownOrUnavailable)
             }
             return@serialized SessionOwnerSnapshot.UnknownOrUnavailable(sessionState.ownerEpoch)
