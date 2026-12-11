@@ -202,8 +202,9 @@ jobs:
     # Pin the known-good arm64 lane explicitly. `macos-latest` is a moving alias, while macos-15
     # tops out below the Xcode 26.6 / tvOS SDK 26.5 release floor enforced below.
     runs-on: macos-26
-    # Cold native SDK, simulator and four device-app builds can exceed 150 minutes.
-    timeout-minutes: 210
+    # Cold native SDK, simulator and four device-app builds took 168 to 203 minutes on Beta 15 and
+    # 0.5.7. A new engine revision starts with no engine cache, and a re-run keeps this limit.
+    timeout-minutes: 300
     env:
       # Non-dispatch events have no dispatch inputs. The dispatch input is kept for compatibility with the
       # release tooling; an explicit false is rejected before anything is fetched or built.
