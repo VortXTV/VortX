@@ -83,6 +83,9 @@ public final class AetherPlayerView: NSView {}
     public var activeVideoDecoder: String?, activeAudioDecoder: String?
     public var audioDelivery = AudioDelivery.pcm
     public var videoRoute = "synthetic"
+    /// 7.53.0: on by default; the master switch for background playback (iOS: Picture in Picture and
+    /// background audio; tvOS: Picture in Picture keepalive).
+    public var backgroundPlaybackEnabled = true
     private let seekSubject = PassthroughSubject<SeekEvent,Never>()
     public var seekEvents: AnyPublisher<SeekEvent,Never> { seekSubject.eraseToAnyPublisher() }
     public func send(_ event: SeekEvent) { seekSubject.send(event) }

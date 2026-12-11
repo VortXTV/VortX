@@ -136,6 +136,12 @@ public final class VortXAetherPlayer {
         get { Double(engine.volume) }
         set { engine.volume = Float(min(max(newValue, 0), 1)) }
     }
+    /// The app's background choice, handed to the engine as is. The engine starts with it on: its master
+    /// switch for Picture in Picture and background audio on iOS and the Picture in Picture keepalive on tvOS.
+    public var keepsPlayingInBackground: Bool {
+        get { engine.backgroundPlaybackEnabled }
+        set { engine.backgroundPlaybackEnabled = newValue }
+    }
 
     public var currentTime: Double { engine.currentTime }
     public var duration: Double { engine.duration }
