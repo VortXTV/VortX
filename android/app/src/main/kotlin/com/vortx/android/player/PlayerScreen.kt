@@ -2397,6 +2397,19 @@ fun PlayerScreen(
         }
     }
 
+    // Decoded-size admission of an automatic binge pick (Apple RC4), hosted outside this method (JVM size limit).
+    // The hop reuses the audio admission's automatic switch; a replacement carries no floor, so it is judged once.
+    BingeQualityAdmissionEffect(playbackSessionKey, outerPlaybackSessionId, currentPlayable, engine,
+        playerState.startupEvidence, playerExitRequested) { floor ->
+        val alternate = BingeQualityAdmission.alternate(sourceSwitchState.currentSource, sourceOptions, floor,
+            currentIsPeerToPeer = currentPlayable.isTorrent)
+        if (alternate == null || currentOnSwitchSource == null || sourceSwitchState.isSwitching) return@BingeQualityAdmissionEffect false
+        cancelAddonSubtitlePreparation()
+        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
+            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
+        } != null
+    }
+
     LaunchedEffect(playbackSessionKey, engine, trackSelectionPhases, addonSubtitles, playerState.audioTracks, playerState.subtitleTracks) {
         if (addonSubtitles.isEmpty() || !trackSelectionPhases.mayAttemptAddon(latestState.subtitleTracks.isNotEmpty())) {
             return@LaunchedEffect

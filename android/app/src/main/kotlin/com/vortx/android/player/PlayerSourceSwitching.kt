@@ -124,6 +124,10 @@ class PlayerSourceSwitchResolution internal constructor(
 ) {
     private enum class Ownership { PENDING, ADOPTED, DISCARDED }
     private val ownershipLock = Any()
+
+    /// True when the player's own admission (wrong audio, decoded size) chose this source, not the viewer.
+    /// Set by [completePlayerSourceSwitch] before the commit seam runs, so the producer can tell the two apart.
+    @Volatile internal var automaticSelection: Boolean = false
     private var ownership = Ownership.PENDING
     private var accepting = false
 
@@ -561,6 +565,7 @@ internal fun completePlayerSourceSwitch(
                     requestAccepted = true,
                 )
             } else {
+                resolution.automaticSelection = pending.automatic
                 val replacement = resolution.playable
                     .atSourceSwitchPosition(latestPositionMs)
                     .copy(userForcedSource = !pending.automatic || resolution.playable.userForcedSource)

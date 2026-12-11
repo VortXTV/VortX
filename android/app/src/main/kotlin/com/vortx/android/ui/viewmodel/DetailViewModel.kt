@@ -1460,7 +1460,8 @@ class DetailViewModel(
                             "auto_advance=${hint != null} keep_instant=${ctx.keepInstantSource} " +
                             "peer=${pick?.let(StreamRanking::isPeerToPeer) ?: "-"}")
                         when {
-                            pick != null -> playAutomatically(pick, preserveAudioIntent = hint != null)
+                            pick != null -> playAutomatically(pick, preserveAudioIntent = hint != null,
+                                bingeQualityFloor = if (hint != null) sticky?.resolution else null)
                             hint != null || episodeBudget != null -> _playback.value = Playback.Failed("No playable source for this episode.")
                         }
                     }
@@ -1769,14 +1770,14 @@ class DetailViewModel(
     }
 
     private fun playAutomatically(source: StreamSource, startPositionOverrideMs: Long? = null,
-                                  preserveAudioIntent: Boolean = false) {
+                                  preserveAudioIntent: Boolean = false, bingeQualityFloor: Int? = null) {
         val randomLease = randomEpisodePlayLease
         if (randomLease != null && !acceptsRandomEpisodePlayback(randomLease)) {
             retireRandomEpisodePlayback()
             return
         }
         play(source, manualPick = false, startPositionOverrideMs = startPositionOverrideMs,
-            freshPlayback = !preserveAudioIntent)
+            freshPlayback = !preserveAudioIntent, bingeQualityFloor = bingeQualityFloor)
     }
 
     private fun play(
@@ -1784,6 +1785,7 @@ class DetailViewModel(
         manualPick: Boolean,
         startPositionOverrideMs: Long?,
         freshPlayback: Boolean = true,
+        bingeQualityFloor: Int? = null,
     ) {
         if (!isRouteAdmissionCurrent()) {
             _playback.value = Playback.Failed("This Continue Watching request expired. Open the title again from Home.")
@@ -1842,6 +1844,7 @@ class DetailViewModel(
                             posterUrl = nowPlayingPoster(episode),
                             isLive = isLivePlayback(),
                             episodeTitle = episode?.title?.takeIf { it.isNotBlank() },
+                            bingeQualityFloor = bingeQualityFloor.takeUnless { manualPick },
                             ),
                         )
                     }
@@ -1889,7 +1892,8 @@ class DetailViewModel(
         }
         return result.mapOwnedPlayable { resolved ->
             if (resolved.url.isBlank()) throw IllegalStateException()
-            PlayerSourceSwitchResolution(
+            lateinit var resolution: PlayerSourceSwitchResolution
+            resolution = PlayerSourceSwitchResolution(
                 playable = resolved.copy(
                     mediaRef = ref,
                     watchPartyVideoId = episode?.id ?: id,
@@ -1904,14 +1908,18 @@ class DetailViewModel(
                         sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
                 },
                 commitAccepted = {
+                    // The player's own admission hop (wrong audio, decoded size) is not the viewer's choice:
+                    // it may not downgrade the remembered source class.
+                    val automatic = resolution.automaticSelection
                     // An accepted manual choice teaches a new release family. A previously
                     // published next-episode warm must not override that choice (phone or TV).
                     invalidateWarmNextSource()
                     lastPlayedSource = source
                     stickyWrite?.let { sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source)) }
-                    rememberWatchedClass(stickyWrite, resolved, explicit = true)
+                    rememberWatchedClass(stickyWrite, resolved, explicit = !automatic)
                 },
             )
+            resolution
         }
     }
 
@@ -2036,6 +2044,7 @@ class DetailViewModel(
                         posterUrl = nowPlayingPoster(target),
                         isLive = isLivePlayback(),
                         episodeTitle = target.title.takeIf { it.isNotBlank() },
+                        bingeQualityFloor = sourceSticky.preference(id)?.resolution,
                     ),
                     resolvedSource = source,
                     commitGate = sourceSwitchCommitGate,
@@ -2085,7 +2094,8 @@ class DetailViewModel(
                 mediaRef = buildMediaRef(type, id, target, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull()),
                 watchPartyVideoId = target.id,
                 expectedDurationMs = expectedRuntimeMs(), posterUrl = nowPlayingPoster(target),
-                isLive = isLivePlayback(), episodeTitle = target.title.takeIf { it.isNotBlank() }),
+                isLive = isLivePlayback(), episodeTitle = target.title.takeIf { it.isNotBlank() },
+                bingeQualityFloor = sourceSticky.preference(id)?.resolution),
             commitGate = sourceSwitchCommitGate,
             isCurrent = { preparedEpisodeSlot.accepts(claimed.ticket) },
             install = {
