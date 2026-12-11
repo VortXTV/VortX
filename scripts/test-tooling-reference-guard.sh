@@ -4,9 +4,10 @@
 # Commit metadata (message, author, committer, attribution trailers) is checked only on commits a
 # maintainer identity authored or committed, merge commits included; contributor commits reach main
 # exactly as they were written. Tracked file content and tracked paths stay checked for everyone, and
-# neither a committed .gitattributes entry nor a NUL byte can make a file's content skip the check. An
-# unusable range is an error, never clean. The --content-at mode reads content and paths from one
-# revision's whole tree and nothing else.
+# neither a committed .gitattributes entry, a NUL byte nor what a checkout writes to disk can make a
+# file's content skip the check: without --content-at the guard reads each file's index blob as well
+# as the file on disk. An unusable range is an error, never clean. The --content-at mode reads content
+# and paths from one revision's whole tree and nothing else.
 #
 # Every case builds its own throwaway repository with no global or system git config. The words the
 # guard looks for are assembled from fragments at runtime, so this file never carries one.
@@ -380,6 +381,69 @@ case_contributor_commit_with_a_tool_word_in_a_file_with_a_nul_byte_fails() {
   expect_hidden_content_refused "$dir" "$base" docs/setup.md
 }
 
+# expect_content_refused_everywhere DIR BASE PATH: the guard refuses PATH for the range BASE..HEAD,
+# for the run without arguments and for --content-at HEAD, with this git and with a git that has no
+# --attr-source.
+expect_content_refused_everywhere() {
+  local dir="$1" base="$2" path="$3" runner
+  for runner in run_guard run_guard_with_old_git; do
+    "$runner" "$dir" "$base..HEAD"
+    expect_refusal 1 "TOOLING REFERENCE in tracked files" "$path" || { echo "range scan, $runner"; return 1; }
+    "$runner" "$dir"
+    expect_refusal 1 "TOOLING REFERENCE in tracked files" "$path" || { echo "run without arguments, $runner"; return 1; }
+    "$runner" "$dir" --content-at HEAD
+    expect_refusal 1 "TOOLING REFERENCE in tracked files" "$path" || { echo "--content-at, $runner"; return 1; }
+  done
+}
+
+# A committed working-tree-encoding entry makes the checkout write the file in another encoding than
+# the blob that is published, so the file on disk no longer carries the word the blob does. The fresh
+# clone is what the pushed-ref job scans.
+case_contributor_commit_with_a_tool_word_in_a_file_checked_out_in_another_encoding_fails() {
+  local dir base blob clone repo
+  dir="$(new_repo encoding)"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  # The blob is plain UTF-8 text. It is staged as a blob so that adding it converts nothing.
+  blob="$(printf 'Set up with %s first.\n' "$word" | git -C "$dir" hash-object -w --stdin)"
+  git -C "$dir" update-index --add --cacheinfo "100644,$blob,docs/setup.md"
+  printf 'docs/setup.md working-tree-encoding=UTF-16\n' > "$dir/.gitattributes"
+  git -C "$dir" add .gitattributes
+  as "$CONTRIBUTOR" git -C "$dir" commit -q -m "Add setup notes"
+  git -C "$dir" checkout -q -- docs/setup.md
+  clone="$work/encoding-clone"
+  git clone -q "$dir" "$clone"
+  for repo in "$dir" "$clone"; do
+    [ -n "$(git -C "$repo" grep -lai -e "$word" HEAD -- docs/setup.md)" ] \
+      || { echo "fixture: the blob of docs/setup.md does not carry the word in $repo"; return 1; }
+    [ -z "$(git -C "$repo" grep -lai -e "$word" -- docs/setup.md)" ] \
+      || { echo "fixture: the checkout of docs/setup.md carries the word in $repo, so it hides nothing"; return 1; }
+    expect_content_refused_everywhere "$repo" "$base" docs/setup.md || { echo "in $repo"; return 1; }
+  done
+}
+
+# Two tracked paths that differ only in letter case are one file on a case-folding filesystem, and the
+# checkout keeps whichever it wrote last: here the clean one, so the file on disk does not carry the
+# word the other blob does. On a case-sensitive filesystem both files are on disk.
+case_contributor_commit_with_a_tool_word_in_a_path_that_collides_on_checkout_fails() {
+  local dir base clean hit clone
+  dir="$(new_repo collision)"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  clean="$(printf 'Plain notes.\n' | git -C "$dir" hash-object -w --stdin)"
+  hit="$(printf 'Built with %s.\n' "$word" | git -C "$dir" hash-object -w --stdin)"
+  git -C "$dir" update-index --add --cacheinfo "100644,$clean,docs/notes.md"
+  git -C "$dir" update-index --add --cacheinfo "100644,$hit,docs/Notes.md"
+  as "$CONTRIBUTOR" git -C "$dir" commit -q -m "Add notes"
+  clone="$work/collision-clone"
+  git clone -q "$dir" "$clone"
+  [ -n "$(git -C "$clone" grep -lai -e "$word" HEAD -- docs/Notes.md)" ] \
+    || { echo "fixture: the blob of docs/Notes.md does not carry the word"; return 1; }
+  if [ "$(git -C "$clone" config --bool core.ignorecase || true)" = true ]; then
+    [ -z "$(git -C "$clone" grep -lai -e "$word" -- docs)" ] \
+      || { echo "fixture: the case-folding checkout carries the word, so it hides nothing"; return 1; }
+  fi
+  expect_content_refused_everywhere "$clone" "$base" docs/Notes.md
+}
+
 case_content_at_reports_a_file_hit_at_a_given_tree_and_ignores_commit_metadata() {
   local dir base hit named clean
   dir="$(new_repo content-at)"
@@ -499,6 +563,8 @@ run_case "contributor commit adding a file containing a tool word fails" case_co
 run_case "contributor commit adding a path with a tool word fails" case_contributor_commit_adding_a_path_with_a_tool_word_fails
 run_case "contributor commit with a tool word in a file marked binary fails" case_contributor_commit_with_a_tool_word_in_a_file_marked_binary_fails
 run_case "contributor commit with a tool word in a file with a NUL byte fails" case_contributor_commit_with_a_tool_word_in_a_file_with_a_nul_byte_fails
+run_case "contributor commit with a tool word in a file checked out in another encoding fails" case_contributor_commit_with_a_tool_word_in_a_file_checked_out_in_another_encoding_fails
+run_case "contributor commit with a tool word in a path that collides on checkout fails" case_contributor_commit_with_a_tool_word_in_a_path_that_collides_on_checkout_fails
 run_case "an unusable range fails" case_an_unusable_range_fails
 run_case "--content-at reports a file hit at a given tree and ignores commit metadata" case_content_at_reports_a_file_hit_at_a_given_tree_and_ignores_commit_metadata
 run_case "--content-at from a subdirectory reads the whole tree" case_content_at_from_a_subdirectory_reads_the_whole_tree
