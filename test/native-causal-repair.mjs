@@ -9,6 +9,49 @@ import { join } from 'node:path';
 
 const run = promisify(execFile);
 const hash = value => createHash('sha256').update(value).digest('hex');
+// VortXSyncManager members extracted into the harness, the upload worker (requestSyncSoon) among them.
+const managerMarkers = [
+  '    private func dirtySettingsKey(', '    private var dirtySettings:', '    private var nativeDurablePushPending:', '    private var hasPendingPush:',
+  '    private func currentSyncableDomain(', '    private func refreshSettingsShadow(', '    private func noteLocalSettingsChange(',
+  '    private func observeDefaultsChange(', '    func nativeMutationDidCommit(', '    private func drainNativeMutationPush(', '    private func drainLocalRosterPush(',
+  '    func withRemoteApplySuppressed(', '    nonisolated static func suppressHousekeeping(', '    func requestSyncSoon(',
+  '    private func nativeGlobalEdits(', '    private func nativeGlobalValue(', '    private func nativeDirtySettingsForExport(', '    private func nativeDirtySettingIsExported(', '    private func nativePreferenceStampIsAttributed(',
+  '    private static var nativePreferenceProjectionKeys:',
+  '    private func clearPushedDirtySettings(', '    func syncUp(', '    private func finishSyncUp(', '    private func recoverInitialBackupWinner(',
+  // The worker waits for this account's upload or receive already in flight instead of colliding with it.
+  '    private func activeSyncOperation(', '    private func awaitSyncCompletion(_ operationID: UUID) async {',
+  '    private func mergeLocalIntoDoc(',
+  '    private func pushDerivedDoc(', '    private struct DerivedSyncDoc {', '    private func ensureNativeCheckpoint(',
+  '    private func freezePlaylistAckCandidate(', '    private func acknowledgeNativePlaylistCloudReceipts(',
+  '    private func isCurrentOwner(_ owner: NativePlaylistReceiptOwner)',
+  '    private struct NativePreferenceContext {', '    private func nativePreferenceContext(', '    nonisolated private static func makeNativePreferenceContext(',
+  '    nonisolated private static func nativePreferenceValue(', '    nonisolated private static func nativePreferenceSnapshot(',
+  '    func finishNativePreferenceIntents(', '    private func pendingNativePreferenceReceipts(', '    private func acknowledgeNativePreferenceCloud(',
+  '    private func replayNativePreferenceIntents(', '    private func mergedNativeProviderState(', '    private func mirrorNativeProviderKeys(',
+  '    private func acknowledgeNativeProviders(', '    private func persistMergedNativeProviders('
+];
+if (process.argv[2] === '--check-markers') {
+  // Needs no SDK. The worker is extracted whole, so each manager method it calls must be extracted
+  // too, or be supplied by the receive fixture this harness builds on.
+  const source = await readFile('app/SourcesShared/VortXSyncManager.swift', 'utf8');
+  const start = source.indexOf('\n    func requestSyncSoon(');
+  const end = source.indexOf('\n    }', start + 1);
+  assert(start >= 0 && end > start, 'the upload worker is extractable');
+  const worker = source.slice(start, end);
+  const managerMethod = name => new RegExp(`\\n    (?:[@\\w]+ )*func ${name}\\(`).test(source);
+  const called = new Set([...worker.matchAll(/(?<![\w.])(?:self\.)?(\w+)\(/g)].map(match => match[1]).filter(managerMethod));
+  const declares = text => [...text.matchAll(/func (\w+)\(/g)].map(match => match[1]);
+  const supplied = new Set([
+    ...declares(managerMarkers.join('\n')),
+    ...declares(await readFile('app/Tests/AppleSyncReceivePublicationPeer.swift', 'utf8')),
+    ...declares(await readFile('app/Tests/NativeCausalRepairHarness.swift.in', 'utf8')),
+    ...declares(await readFile('test/apple-sync-receive-publication.mjs', 'utf8')),
+  ]);
+  const missing = [...called].filter(name => !supplied.has(name));
+  assert.deepEqual(missing, [], `the upload worker calls manager methods the harness does not extract: ${missing.join(', ')}`);
+  console.log(`native causal repair: the upload worker's ${called.size} manager calls are all extracted or supplied`);
+  process.exit(0);
+}
 if (process.argv[2] === '--extract') {
   const output = process.argv[3];
   await mkdir(output, { recursive: true });
@@ -102,25 +145,7 @@ if (process.argv[2] === '--extract') {
   replace('"pendingPush": manager.hasPendingPush', '"pendingPush": manager.fixtureState()["pending"]!');
   replace('manager.dirtySettings[CatalogPrefsStore.widthKey] != nil',
     '(manager.fixtureState()["dirty"] as? [String])?.contains(CatalogPrefsStore.widthKey) == true');
-  const markers = [
-    '    private func dirtySettingsKey(', '    private var dirtySettings:', '    private var nativeDurablePushPending:', '    private var hasPendingPush:',
-    '    private func currentSyncableDomain(', '    private func refreshSettingsShadow(', '    private func noteLocalSettingsChange(',
-    '    private func observeDefaultsChange(', '    func nativeMutationDidCommit(', '    private func drainNativeMutationPush(', '    private func drainLocalRosterPush(',
-    '    func withRemoteApplySuppressed(', '    nonisolated static func suppressHousekeeping(', '    func requestSyncSoon(',
-    '    private func nativeGlobalEdits(', '    private func nativeGlobalValue(', '    private func nativeDirtySettingsForExport(', '    private func nativeDirtySettingIsExported(', '    private func nativePreferenceStampIsAttributed(',
-    '    private static var nativePreferenceProjectionKeys:',
-    '    private func clearPushedDirtySettings(', '    func syncUp(', '    private func finishSyncUp(', '    private func recoverInitialBackupWinner(',
-    '    private func mergeLocalIntoDoc(',
-    '    private func pushDerivedDoc(', '    private struct DerivedSyncDoc {', '    private func ensureNativeCheckpoint(',
-    '    private func freezePlaylistAckCandidate(', '    private func acknowledgeNativePlaylistCloudReceipts(',
-    '    private func isCurrentOwner(_ owner: NativePlaylistReceiptOwner)',
-    '    private struct NativePreferenceContext {', '    private func nativePreferenceContext(', '    nonisolated private static func makeNativePreferenceContext(',
-    '    nonisolated private static func nativePreferenceValue(', '    nonisolated private static func nativePreferenceSnapshot(',
-    '    func finishNativePreferenceIntents(', '    private func pendingNativePreferenceReceipts(', '    private func acknowledgeNativePreferenceCloud(',
-    '    private func replayNativePreferenceIntents(', '    private func mergedNativeProviderState(', '    private func mirrorNativeProviderKeys(',
-    '    private func acknowledgeNativeProviders(', '    private func persistMergedNativeProviders('
-  ];
-  combined += '\nextension VortXSyncManager {\n' + markers.map(marker => member(source, 'app/SourcesShared/VortXSyncManager.swift', marker)).join('\n') + '\n}\n';
+  combined += '\nextension VortXSyncManager {\n' + managerMarkers.map(marker => member(source, 'app/SourcesShared/VortXSyncManager.swift', marker)).join('\n') + '\n}\n';
   const core = await production('app/SourcesShared/CoreBridge.swift');
   const coreMarkers = ['    func settleResidentNativeSession(', '    func nativeWatchlistTargetIsCurrent(',
     '    @MainActor func nativePlaylistReceiptOwnerIsCurrent('];
