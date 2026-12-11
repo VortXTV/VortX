@@ -34,7 +34,8 @@ class SubtitleOriginalRequestWiringTest {
         val fetch = mount.indexOf("boundedSubtitleFile(source)")
         val boundary = mount.indexOf("synchronized(subtitleGenerationGate)")
         val finalOriginal = mount.indexOf("isSubtitleSelectionCurrentLocked(original)")
-        val command = mount.indexOf("mpv.command(arrayOf(\"sub-add\", local.absolutePath, \"select\"))")
+        // The final native mount asks the load's mount ledger first (task K4); the sub-add lives in MpvSubtitleMounts.
+        val command = mount.indexOf("subtitleMounts.mount(subtitlePort, key, SubtitleMountBase.Original, local.absolutePath,")
         assertTrue(fetch >= 0 && boundary > fetch && finalOriginal > boundary && command > finalOriginal)
         assertFalse(mount.contains("beginSubtitleSelection()"))
         assertFalse(mount.contains("cancelChildren()"))

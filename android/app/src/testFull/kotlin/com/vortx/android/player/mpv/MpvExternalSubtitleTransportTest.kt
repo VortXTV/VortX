@@ -2,6 +2,11 @@ package com.vortx.android.player.mpv
 
 import com.vortx.android.model.ExternalSubtitle
 import com.vortx.android.model.Playable
+import com.vortx.android.player.subtitles.SubtitleMountBase
+import com.vortx.android.player.subtitles.SubtitleMountLedger
+import com.vortx.android.player.subtitles.SubtitleTimingContract
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
@@ -199,5 +204,113 @@ class MpvExternalSubtitleTransportTest {
         assertTrue("deadline fired too early after ${elapsedMs}ms", elapsedMs >= 75L)
         assertTrue("deadline did not bound elapsed copy time: ${elapsedMs}ms", elapsedMs < 2_000L)
         assertFalse("timed-out content subtitle remained", target.exists())
+    }
+
+    /** A native player stand-in: sub-add appends a selected external track; sid selects a listed track. */
+    private class FakePort(var sid: Int? = 1) : MpvSubtitlePort {
+        val writes = mutableListOf<List<String>>()
+        private val tracks = mutableListOf(1 to "")
+        override fun command(args: Array<String>) {
+            writes += args.toList()
+            if (args[0] == "sub-add") {
+                val id = tracks.maxOf { it.first } + 1
+                tracks += id to args[1]
+                sid = id
+            }
+        }
+        override fun setProperty(name: String, value: String) {
+            writes += listOf(name, value)
+            if (name == "sid") sid = value.toIntOrNull()
+        }
+        override fun trackList(): String = JSONArray(tracks.map { (id, path) ->
+            JSONObject().put("id", id).put("type", "sub").put("external", path.isNotEmpty()).put("external-filename", path)
+        }).toString()
+        override fun sid(): Int? = sid
+    }
+
+    private val corrected = SubtitleMountBase.EngineCorrected
+
+    @Test
+    fun `a prepared mount only adds its file and is never aligned`() {
+        val port = FakePort()
+        val mounts = MpvSubtitleMounts(SubtitleMountLedger())
+        assertEquals(MpvSubtitleMounts.Result.Mounted(2), mounts.mount(port, "addon:A", corrected, "/cache/a.srt", 10) { true })
+        assertEquals(listOf(listOf("sub-add", "/cache/a.srt", "select"), listOf("sub-visibility", "yes")), port.writes)
+        port.writes.clear()
+        // The same variant in the same load is selected again; no second file is added.
+        assertEquals(MpvSubtitleMounts.Result.Reselected(2), mounts.mount(port, "addon:A", corrected, "/cache/b.srt", 10) {
+            throw AssertionError("a reselect must not admit a file")
+        })
+        assertEquals(listOf(listOf("sub-visibility", "yes")), port.writes)
+        val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
+        val prepared = mpv.substringAfter("override suspend fun mountPreparedSubtitle(").substringBefore("\n    override ")
+        assertTrue(prepared.contains("subtitleMounts.mount("))
+        listOf("alignMounted", "openSubtitleReference", "SubtitleAlignmentWork", "\"sid\"", "PROP_SID,").forEach {
+            assertFalse("prepared mount must not reach $it", prepared.contains(it))
+        }
+    }
+
+    @Test
+    fun `reselect writes only a track the app mounted`() {
+        val port = FakePort()
+        val mounts = MpvSubtitleMounts(SubtitleMountLedger())
+        assertEquals(null, mounts.reselect(port, "addon:A", SubtitleMountBase.Original))
+        assertEquals(emptyList<List<String>>(), port.writes)
+        mounts.mount(port, "addon:A", SubtitleMountBase.Original, "/cache/a.srt", 10) { true }
+        mounts.mount(port, "addon:A", corrected, "/cache/a2.srt", 10) { true }
+        port.writes.clear()
+        assertEquals(2, mounts.reselect(port, "addon:A", SubtitleMountBase.Original))
+        assertEquals(listOf(listOf("sid", "2"), listOf("sub-visibility", "yes")), port.writes)
+        port.writes.clear()
+        assertEquals(null, mounts.reselect(port, "addon:B", SubtitleMountBase.Original))
+        assertEquals(null, mounts.reselect(port, "addon:A", SubtitleMountBase.Ratio(com.vortx.android.player.subtitles.SubtitleFrameRatio.entries.first())))
+        assertEquals(emptyList<List<String>>(), port.writes)
+        val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
+        val reselect = mpv.substringAfter("override fun reselectMountedSubtitle(").substringBefore("\n    override ")
+        assertTrue(reselect.contains("subtitleMounts.reselect("))
+        assertFalse(reselect.contains("setPropertyString(PROP_SID"))
+    }
+
+    @Test
+    fun `the 49th distinct mount leaves the active subtitle selected`() {
+        val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
+        assertTrue(mpv.contains("MAX_RETAINED_SUBTITLE_FILES = SubtitleTimingContract.ANDROID_MPV_RETAINED_FILES"))
+        assertTrue(mpv.contains("MAX_RETAINED_SUBTITLE_BYTES = 32L * BYTES_PER_MIB"))
+        assertEquals(48, SubtitleTimingContract.ANDROID_MPV_RETAINED_FILES)
+        // Every native file mount in the player goes through the ledger first: the one sub-add is in the mounts.
+        assertFalse(mpv.contains("\"sub-add\""))
+        val mounts = File("src/full/kotlin/com/vortx/android/player/mpv/MpvSubtitleMounts.kt").readText()
+        assertEquals(1, Regex("\"sub-add\"").findAll(mounts).count())
+        assertTrue(mpv.contains("SubtitleMountLedger(MAX_RETAINED_SUBTITLE_FILES, MAX_RETAINED_SUBTITLE_BYTES)"))
+        val port = FakePort()
+        val bounded = MpvSubtitleMounts(SubtitleMountLedger(SubtitleTimingContract.ANDROID_MPV_RETAINED_FILES))
+        repeat(48) { assertTrue(bounded.mount(port, "addon:$it", SubtitleMountBase.Original, "/cache/$it.srt", 10) { true }
+            is MpvSubtitleMounts.Result.Mounted) }
+        val active = port.sid
+        port.writes.clear()
+        assertEquals(MpvSubtitleMounts.Result.Full, bounded.mount(port, "addon:48", SubtitleMountBase.Original, "/cache/48.srt", 10) {
+            throw AssertionError("a full ledger must not admit a file")
+        })
+        assertEquals(active, port.sid)
+        assertEquals(emptyList<List<String>>(), port.writes)
+        assertEquals(SubtitleMountLedger.MountKey("addon:47", SubtitleMountBase.Original), bounded.ledger.active)
+        // The player's own file bound refuses too, and then nothing reaches the native player either.
+        val refused = MpvSubtitleMounts(SubtitleMountLedger())
+        assertEquals(MpvSubtitleMounts.Result.Full, refused.mount(port, "addon:x", corrected, "/cache/x.srt", 10) { false })
+        assertEquals(emptyList<List<String>>(), port.writes)
+        assertEquals(0, refused.ledger.count)
+    }
+
+    @Test
+    fun `a mount the native player cannot confirm is not recorded`() {
+        val port = object : MpvSubtitlePort {
+            override fun command(args: Array<String>) = Unit
+            override fun setProperty(name: String, value: String) = Unit
+            override fun trackList(): String = "[]"
+            override fun sid(): Int? = 1
+        }
+        val mounts = MpvSubtitleMounts(SubtitleMountLedger())
+        assertEquals(MpvSubtitleMounts.Result.Failed, mounts.mount(port, "addon:A", corrected, "/cache/a.srt", 10) { true })
+        assertEquals(0, mounts.ledger.count)
     }
 }

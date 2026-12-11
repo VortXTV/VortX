@@ -41,7 +41,17 @@ import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.player.PlayerAddonSubtitleSource
 import com.vortx.android.player.PlayerSubtitleSelection
 import com.vortx.android.player.PlayerExternalSubtitleSelectionResult
+import com.vortx.android.player.PlayerSubtitleMountResult
+import com.vortx.android.player.PlayerSubtitleTimingEvent
+import com.vortx.android.player.SubtitleReferenceRetention
+import com.vortx.android.player.SubtitleReferenceSnapshot
+import com.vortx.android.player.SubtitleTimingEventGate
+import com.vortx.android.player.SubtitleTimingVerdict
 import com.vortx.android.player.subtitles.SubtitleAlignmentFile
+import com.vortx.android.player.subtitles.SubtitleMountBase
+import com.vortx.android.player.subtitles.SubtitleMountLedger
+import com.vortx.android.player.subtitles.SubtitleTimingContract
+import com.vortx.android.player.subtitles.SubtitleTimingMemory
 import com.vortx.android.player.SubtitleSelectionAuthority
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.VideoScaleMode
@@ -59,7 +69,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -228,6 +242,29 @@ class MpvPlayer private constructor(
     // It is metadata supplied before this gate; no filesystem call occurs while the gate is held.
     private val alignmentFiles = mutableListOf<File>()
     private var alignmentFileBytes = 0L
+
+    // Subtitle timing seam (design 5.5 and 5.7): one mount ledger, one event gate and one kept reference per
+    // load. The ledger is replaced under subtitleGenerationGate; every sub-add goes through subtitleMounts.
+    @Volatile private var subtitleMounts = MpvSubtitleMounts(newMountLedger())
+    private val timingEvents = MutableSharedFlow<PlayerSubtitleTimingEvent>(
+        extraBufferCapacity = 32, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val timingGate = SubtitleTimingEventGate { timingEvents.tryEmit(it) }
+    private val referenceRetention = SubtitleReferenceRetention()
+    private val subtitlePort = object : MpvSubtitlePort {
+        override fun command(args: Array<String>) { mpv.command(args) }
+        override fun setProperty(name: String, value: String) { mpv.setPropertyString(name, value) }
+        override fun trackList(): String? = mpv.getPropertyString(PROP_TRACK_LIST)
+        override fun sid(): Int? = mpv.getPropertyInt(PROP_SID)
+    }
+
+    private fun newMountLedger() = SubtitleMountLedger(MAX_RETAINED_SUBTITLE_FILES, MAX_RETAINED_SUBTITLE_BYTES)
+
+    /** The verdict sink and reference keeper for one automatic attempt of [request]. */
+    private fun timingReport(request: PlayerSubtitleSelection): (SubtitleTimingVerdict?) -> Unit =
+        { verdict -> if (verdict != null) timingGate.verdict(request, verdict) }
+
+    private fun referenceKeeper(request: PlayerSubtitleSelection): (SubtitleReferenceSnapshot) -> Unit =
+        { snapshot -> (request.sourceContext as? Long)?.let { referenceRetention.retain(snapshot, it) } }
     private class PreparedAddonSubtitle(
         val file: File,
         val byteCount: Long,
@@ -484,6 +521,9 @@ class MpvPlayer private constructor(
             if (!subtitleRetirements.beginSource(generation)) return
             val original = subtitleSelections.beginSource(generation) ?: return
             metadataLoadIdentity.begin(generation)
+            subtitleMounts = MpvSubtitleMounts(newMountLedger())
+            timingGate.reset()
+            referenceRetention.load(generation)
             startupSampleBudget = StartupSampleBudget(SystemClock.elapsedRealtime())
             startupSample = null
             sessionAudioPreset.loading()
@@ -768,7 +808,10 @@ class MpvPlayer private constructor(
         url: String,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String?,
     ): PlayerExternalSubtitleSelectionResult {
+        val mountKey = subtitleKey ?: SubtitleTimingMemory.addonSubtitleKey(url)
+            ?: return PlayerExternalSubtitleSelectionResult.FAILED
         val start = synchronized(subtitleGenerationGate) {
             if (!isSubtitleSelectionCurrentLocked(request)) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
             automaticSubtitleAlignment.begin(request)
@@ -778,6 +821,7 @@ class MpvPlayer private constructor(
         var result = PlayerExternalSubtitleSelectionResult.FAILED
         val opportunity = failureCoordinator.beginOpportunity()
         var mounted = false
+        var limited = false
         var owned: SubtitleAlignmentFile? = null
         var ownedBytes: ByteArray? = null
         try {
@@ -794,19 +838,25 @@ class MpvPlayer private constructor(
                 ownedBytes = bytes
                 currentCoroutineContext().ensureActive()
                 synchronized(subtitleGenerationGate) {
-                    if (!isSubtitleSelectionCurrentLocked(request) || !automaticSubtitleAlignment.isCurrent(attempt) ||
-                        !retainAlignmentFileLocked(file.file, bytes.size.toLong())) return@synchronized null
-                    mounted = true
-                    mpv.command(arrayOf("sub-add", file.file.absolutePath, "select"))
-                    mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
-                    uniqueMpvExternalSubtitleId(mpv.getPropertyString(PROP_TRACK_LIST), file.file.absolutePath,
-                        mpv.getPropertyInt(PROP_SID))
+                    if (!isSubtitleSelectionCurrentLocked(request) || !automaticSubtitleAlignment.isCurrent(attempt))
+                        return@synchronized null
+                    val mount = subtitleMounts.mount(subtitlePort, mountKey, SubtitleMountBase.Original,
+                        file.file.absolutePath, bytes.size.toLong()) {
+                        retainAlignmentFileLocked(file.file, bytes.size.toLong()).also { mounted = it }
+                    }
+                    mountedTrack(mount, request).also { limited = mount == MpvSubtitleMounts.Result.Full }
                 }
             }
             if (selectedId == null) {
                 result = when {
                     !isSubtitleSelectionCurrent(request) -> PlayerExternalSubtitleSelectionResult.SUPERSEDED
-                    !mounted && addExternalSubtitle(url, request) -> PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+                    limited -> PlayerExternalSubtitleSelectionResult.LIMIT
+                    !mounted && addExternalSubtitle(url, request) -> {
+                        // The raw file could not be frozen for checking; it is drawn as delivered.
+                        timingGate.mounted(request)
+                        timingGate.verdict(request, SubtitleTimingVerdict.PlayerCannot)
+                        PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+                    }
                     else -> PlayerExternalSubtitleSelectionResult.FAILED
                 }
                 return result
@@ -816,6 +866,9 @@ class MpvPlayer private constructor(
                 automaticSubtitleAlignment.alignMounted(attempt, originalBytes, language, selectedId,
                     cleanupScope = subtitleLoadScope,
                     current = { isSubtitleSelectionCurrent(request) },
+                    report = timingReport(request),
+                    retain = referenceKeeper(request),
+                    trackList = { mpv.getPropertyString(PROP_TRACK_LIST) },
                     openOriginal = {
                         synchronized(subtitleGenerationGate) {
                             if (!isSubtitleSelectionCurrentLocked(request) || !automaticSubtitleAlignment.isCurrent(attempt)) null
@@ -843,8 +896,11 @@ class MpvPlayer private constructor(
         source: PlayerAddonSubtitleSource,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String?,
     ): PlayerExternalSubtitleSelectionResult {
         if (!source.isCurrent()) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        val mountKey = subtitleKey ?: SubtitleTimingMemory.addonSubtitleKey(source.identityUrl)
+            ?: return PlayerExternalSubtitleSelectionResult.FAILED
         val start = synchronized(subtitleGenerationGate) {
             if (!isSubtitleSelectionCurrentLocked(request) || !source.isCurrent())
                 return PlayerExternalSubtitleSelectionResult.SUPERSEDED
@@ -856,6 +912,7 @@ class MpvPlayer private constructor(
         var result = PlayerExternalSubtitleSelectionResult.FAILED
         var preparedFile: File? = null
         var retained = false
+        var limited = false
         try {
             val prepared = withContext(Dispatchers.IO) {
                 currentCoroutineContext().ensureActive()
@@ -870,7 +927,9 @@ class MpvPlayer private constructor(
                     !source.isCurrent() || !snapshot.isCurrent()) return@withContext null
                 val alignment = try { snapshot.alignmentSrtBytes() }
                     catch (_: RuntimeException) { null }
-                val boundedAlignment = alignment?.takeIf { it.size in 1..SubtitleAlignmentFile.MAX_BYTES }
+                // The engine reads the canonical SRT of a WebVTT, ASS or decoded non-UTF-8 file too (task K4);
+                // it is exactly the file mounted below. Over the alignment size it is not eligible.
+                val boundedAlignment = (alignment ?: canonical).takeIf { it.size in 1..SubtitleAlignmentFile.MAX_BYTES }
                 currentCoroutineContext().ensureActive()
                 if (!isSubtitlePreparationCurrent(request) || !automaticSubtitleAlignment.isCurrent(attempt) ||
                     source.identityUrl != identity || !source.isCurrent() || !snapshot.isCurrent()) return@withContext null
@@ -897,18 +956,19 @@ class MpvPlayer private constructor(
             }
             val selectedId = synchronized(subtitleGenerationGate) {
                 if (!isSubtitleSelectionCurrentLocked(request) || !automaticSubtitleAlignment.isCurrent(attempt) ||
-                    !prepared.stillCurrent() ||
-                    !retainAlignmentFileLocked(prepared.file, prepared.byteCount)) return@synchronized null
-                retained = true
-                mpv.command(arrayOf("sub-add", prepared.file.absolutePath, "select"))
-                mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
-                uniqueMpvExternalSubtitleId(mpv.getPropertyString(PROP_TRACK_LIST), prepared.file.absolutePath,
-                    mpv.getPropertyInt(PROP_SID))
+                    !prepared.stillCurrent()) return@synchronized null
+                val mount = subtitleMounts.mount(subtitlePort, mountKey, SubtitleMountBase.Original,
+                    prepared.file.absolutePath, prepared.byteCount) {
+                    retainAlignmentFileLocked(prepared.file, prepared.byteCount).also { retained = it }
+                }
+                mountedTrack(mount, request).also { limited = mount == MpvSubtitleMounts.Result.Full }
             }
             if (selectedId == null) {
                 result = if (!isSubtitlePreparationCurrent(request) ||
                     !automaticSubtitleAlignment.isCurrent(attempt) || !prepared.stillCurrent()) {
                     PlayerExternalSubtitleSelectionResult.SUPERSEDED
+                } else if (limited) {
+                    PlayerExternalSubtitleSelectionResult.LIMIT
                 } else {
                     PlayerExternalSubtitleSelectionResult.FAILED
                 }
@@ -921,6 +981,7 @@ class MpvPlayer private constructor(
             }
             val originalSrt = prepared.alignmentBytes
             if (originalSrt == null) {
+                timingGate.verdict(request, SubtitleTimingVerdict.NotEligible)
                 result = PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
                 return result
             }
@@ -928,6 +989,9 @@ class MpvPlayer private constructor(
                 automaticSubtitleAlignment.alignMounted(attempt, originalSrt, language, selectedId,
                     cleanupScope = subtitleLoadScope,
                     current = { isSubtitlePreparationCurrent(request) && prepared.stillCurrent() },
+                    report = timingReport(request),
+                    retain = referenceKeeper(request),
+                    trackList = { mpv.getPropertyString(PROP_TRACK_LIST) },
                     openOriginal = {
                         synchronized(subtitleGenerationGate) {
                             if (!isSubtitleSelectionCurrentLocked(request) ||
@@ -947,6 +1011,59 @@ class MpvPlayer private constructor(
             if (!retained) preparedFile?.delete()
         }
     }
+
+    /** Call only under subtitleGenerationGate: the selected track of a raw mount, announced as mounted. */
+    private fun mountedTrack(mount: MpvSubtitleMounts.Result, request: PlayerSubtitleSelection): Int? {
+        val trackId = when (mount) {
+            is MpvSubtitleMounts.Result.Mounted -> mount.trackId
+            is MpvSubtitleMounts.Result.Reselected -> mount.trackId
+            MpvSubtitleMounts.Result.Full, MpvSubtitleMounts.Result.Failed -> return null
+        }
+        timingGate.mounted(request)
+        return trackId
+    }
+
+    /**
+     * A prepared timing variant (engine corrected or retimed) goes through the same canonical file path as an
+     * add-on subtitle, with no automatic attempt: it is the result of one. A variant already mounted in this load
+     * is selected again and writes no file.
+     */
+    override suspend fun mountPreparedSubtitle(
+        srt: ByteArray,
+        language: String,
+        request: PlayerSubtitleSelection,
+        subtitleKey: String,
+        base: SubtitleMountBase,
+    ): PlayerSubtitleMountResult {
+        synchronized(subtitleGenerationGate) {
+            if (!isSubtitleSelectionCurrentLocked(request)) return PlayerSubtitleMountResult.SUPERSEDED
+            if (subtitleMounts.reselect(subtitlePort, subtitleKey, base) != null) return PlayerSubtitleMountResult.RESELECTED
+        }
+        val file = withContext(Dispatchers.IO) { writeCanonicalAddonSubtitle(srt) } ?: return PlayerSubtitleMountResult.FAILED
+        var retained = false
+        try {
+            return synchronized(subtitleGenerationGate) {
+                if (!isSubtitleSelectionCurrentLocked(request)) return@synchronized PlayerSubtitleMountResult.SUPERSEDED
+                val byteCount = srt.size.toLong()
+                when (subtitleMounts.mount(subtitlePort, subtitleKey, base, file.absolutePath, byteCount) {
+                    retainAlignmentFileLocked(file, byteCount).also { retained = it }
+                }) {
+                    is MpvSubtitleMounts.Result.Mounted -> PlayerSubtitleMountResult.MOUNTED
+                    is MpvSubtitleMounts.Result.Reselected -> PlayerSubtitleMountResult.RESELECTED
+                    MpvSubtitleMounts.Result.Full -> PlayerSubtitleMountResult.FULL
+                    MpvSubtitleMounts.Result.Failed -> PlayerSubtitleMountResult.FAILED
+                }
+            }
+        } finally {
+            // A file admitted to native stays until teardown; only a never-admitted file is unlinked here.
+            if (!retained) file.delete()
+        }
+    }
+
+    override fun reselectMountedSubtitle(subtitleKey: String, base: SubtitleMountBase, request: PlayerSubtitleSelection): Boolean =
+        synchronized(subtitleGenerationGate) {
+            isSubtitleSelectionCurrentLocked(request) && subtitleMounts.reselect(subtitlePort, subtitleKey, base) != null
+        }
 
     /** Call only under subtitleGenerationGate. Pure metadata accounting; performs no filesystem work. */
     private fun retainAlignmentFileLocked(file: File, byteCount: Long): Boolean {
@@ -995,9 +1112,12 @@ class MpvPlayer private constructor(
                 // Final already-local command shares the same boundary as Off/manual revocation,
                 // source replacement and retirement. No host fetch/copy/cancel/destroy/join occurs
                 // under it. The local native command can still do file IO or wait on the MPV core.
-                mpv.command(arrayOf("sub-add", local.absolutePath, "select"))
-                // `select` makes the added file the primary; draw it even if an earlier Off hid subtitles.
-                mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
+                // The load's mount ledger is asked first: a file already mounted is selected again.
+                val key = SubtitleTimingMemory.addonSubtitleKey(source.url) ?: return@launch
+                if (subtitleMounts.mount(subtitlePort, key, SubtitleMountBase.Original, local.absolutePath,
+                        local.length()) { true } == MpvSubtitleMounts.Result.Full) {
+                    Log.w(TAG, "external subtitle skipped: no room in this load")
+                }
             }
         }
     }
@@ -1119,6 +1239,18 @@ class MpvPlayer private constructor(
             mpv.setPropertyString(PROP_SUB_DELAY, seconds.toString())
             true
         }
+
+    override val subtitleTimingEvents: SharedFlow<PlayerSubtitleTimingEvent> = timingEvents.asSharedFlow()
+
+    override val retainedSubtitleReference: SubtitleReferenceSnapshot?
+        get() = referenceRetention.snapshot(subtitleLoadGeneration.get())
+
+    /** Exactly 0, confirmed by reading it back; no selection is begun or revoked. */
+    override suspend fun resetSubtitleDelay(): Boolean = synchronized(subtitleGenerationGate) {
+        if (released.get()) return@synchronized false
+        mpv.setPropertyString(PROP_SUB_DELAY, "0")
+        mpv.getPropertyDouble(PROP_SUB_DELAY) == 0.0
+    }
 
     /// Select / clear the SECOND simultaneous subtitle track via mpv `secondary-sid`. A negative / null id
     /// clears it (`no`). Setting it makes mpv flag the second track `selected` in `track-list`, which
@@ -1593,6 +1725,8 @@ class MpvPlayer private constructor(
             subtitleRetirements.retire()
             subtitleLoadGeneration.incrementAndGet()
             metadataLoadIdentity.retire()
+            timingGate.reset()
+            referenceRetention.load(null)
             startupSample = null
             sessionAudioPreset.reset()
             pendingAudioOutputMode.clear()
@@ -1646,6 +1780,7 @@ class MpvPlayer private constructor(
         val selectedAudioID = mpv.getPropertyString("aid")?.toIntOrNull()
         val snapshot = parseMpvTrackSnapshot(mpv.getPropertyString(PROP_TRACK_LIST))
             ?.presentingPrimarySubtitle(mpv.getPropertyInt(PROP_SID), mpv.getPropertyString(PROP_SUB_VISIBILITY) != "no")
+            ?.hidingMountedVariants(subtitleMounts.ledger)
             ?: run {
             synchronized(subtitleGenerationGate) {
                 if (!released.get() && subtitleLoadGeneration.get() == generation) {
@@ -1854,7 +1989,7 @@ class MpvPlayer private constructor(
         private const val MEMORY_RECOVERY_HEALTHY_MS = 30_000L
         private const val MEMORY_RECOVERY_SAMPLE_MS = 1_000L
         private const val MAX_EXTERNAL_SUBTITLE_BYTES = 8L * BYTES_PER_MIB
-        private const val MAX_RETAINED_SUBTITLE_FILES = 16
+        private const val MAX_RETAINED_SUBTITLE_FILES = SubtitleTimingContract.ANDROID_MPV_RETAINED_FILES
         private const val MAX_RETAINED_SUBTITLE_BYTES = 32L * BYTES_PER_MIB
         private const val EXTERNAL_SUBTITLE_TIMEOUT_MS = 20_000
         private val SUBTITLE_EXTENSIONS = setOf("srt", "vtt", "ass", "ssa", "sub", "smi")

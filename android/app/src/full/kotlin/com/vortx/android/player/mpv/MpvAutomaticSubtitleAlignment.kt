@@ -2,12 +2,16 @@ package com.vortx.android.player.mpv
 
 import com.vortx.android.player.PlayerExternalSubtitleSelectionResult
 import com.vortx.android.player.PlayerSubtitleSelection
+import com.vortx.android.player.SubtitleAttemptEnd
+import com.vortx.android.player.SubtitleReferenceSnapshot
+import com.vortx.android.player.SubtitleTimingVerdict
 import com.vortx.android.player.mpv.seam.MpvReferenceReply
 import com.vortx.android.player.mpv.seam.MpvReferenceClose
 import com.vortx.android.player.mpv.seam.MpvReferenceRequest
 import com.vortx.android.player.mpv.seam.MpvReferenceSession
 import com.vortx.android.player.subtitles.ReferenceOutcome
 import com.vortx.android.player.subtitles.SubtitleAlignmentWork
+import com.vortx.android.player.subtitles.SubtitleReferenceFacts
 import com.vortx.android.player.subtitles.SubtitleReferenceQuery
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import org.json.JSONArray
 
@@ -85,6 +90,12 @@ internal class MpvAutomaticSubtitleAlignment(
         action
     }
 
+    /**
+     * Check the mounted subtitle against the reference and report exactly one verdict for it through [report]
+     * when the attempt ends (null when a newer request replaced it). [retain] keeps the reference that was read
+     * for this load; [trackList] lets the reference track's language and forced flag ride along. The whole
+     * attempt, reference read and query together, is bounded by [budgetMs].
+     */
     suspend fun alignMounted(
         attempt: Attempt,
         externalBytes: ByteArray,
@@ -93,7 +104,37 @@ internal class MpvAutomaticSubtitleAlignment(
         cleanupScope: CoroutineScope,
         current: () -> Boolean,
         openOriginal: () -> MpvReferenceSession?,
+        report: (SubtitleTimingVerdict?) -> Unit = {},
+        retain: (SubtitleReferenceSnapshot) -> Unit = {},
+        trackList: () -> String? = { null },
+        budgetMs: Long = SubtitleAlignmentWork.DEFAULT_BUDGET_MS,
     ): PlayerExternalSubtitleSelectionResult {
+        var recorded: SubtitleTimingVerdict? = null
+        var result = PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        try {
+            result = alignOnce(attempt, externalBytes, language, selectedNativeId, cleanupScope, current, openOriginal,
+                retain, trackList, budgetMs) { recorded = it }
+            return result
+        } finally {
+            report(SubtitleTimingVerdict.reported(recorded, mpvAttemptEnd(result)))
+        }
+    }
+
+    private suspend fun alignOnce(
+        attempt: Attempt,
+        externalBytes: ByteArray,
+        language: String,
+        selectedNativeId: Int,
+        cleanupScope: CoroutineScope,
+        current: () -> Boolean,
+        openOriginal: () -> MpvReferenceSession?,
+        retain: (SubtitleReferenceSnapshot) -> Unit,
+        trackList: () -> String?,
+        budgetMs: Long,
+        record: (SubtitleTimingVerdict) -> Unit,
+    ): PlayerExternalSubtitleSelectionResult {
+        val deadline = System.nanoTime() + budgetMs * 1_000_000
+        fun remainingMs() = maxOf(0L, (deadline - System.nanoTime()) / 1_000_000)
         var retainedPublication = false
         var effect: MpvReferenceSession? = null
         var ownerObserver: kotlinx.coroutines.Job? = null
@@ -111,15 +152,27 @@ internal class MpvAutomaticSubtitleAlignment(
                 ownerObserver = cleanupScope.launch(Dispatchers.IO) {
                     try { while (admitted()) delay(50L) } finally { prepareClose(attempt).invoke() }
                 }
-                if (!original.capture.primaryExternal || original.capture.primarySID != selectedNativeId.toLong())
+                if (!original.capture.primaryExternal || original.capture.primarySID != selectedNativeId.toLong()) {
+                    // What is drawn is not the file this attempt was asked to check.
+                    record(SubtitleTimingVerdict.PlayerCannot)
                     return@run PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+                }
                 if (!admitted()) return@run PlayerExternalSubtitleSelectionResult.SUPERSEDED
-                val read = await(original::read, attempt)
+                // A read that does not finish within the attempt budget leaves no reference (reported as such).
+                val read = withTimeoutOrNull(remainingMs()) { await(original::read, attempt) }
+                    ?: return@run PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
                 if (read !is MpvReferenceReply.Read) return@run failure(read, admitted())
                 if (!admitted()) return@run PlayerExternalSubtitleSelectionResult.SUPERSEDED
-                val file = (SubtitleAlignmentWork.align(externalBytes, read.receipt.cues.map {
-                    SubtitleReferenceQuery.Timing(it.startMs, it.endMs)
-                }) as? ReferenceOutcome.Aligned)?.aligned ?: return@run PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+                val timings = read.receipt.cues.map { SubtitleReferenceQuery.Timing(it.startMs, it.endMs) }
+                val (referenceLanguage, referenceForced) = mpvReferenceTrackFacts(trackList(), original.capture.referenceSID)
+                retain(SubtitleReferenceSnapshot(SubtitleReferenceSnapshot.Kind.EMBEDDED,
+                    SubtitleReferenceQuery.referenceWindowEndMs, timings,
+                    SubtitleReferenceFacts(timings.size, referenceLanguage, referenceForced)))
+                val outcome = SubtitleAlignmentWork.align(externalBytes, timings, referenceLanguage, referenceForced,
+                    budgetMs = remainingMs())
+                record(SubtitleTimingVerdict.of(outcome, SubtitleTimingVerdict.sentCues(externalBytes)))
+                val file = (outcome as? ReferenceOutcome.Aligned)?.aligned
+                if (file == null) return@run PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
                 if (!admitted()) return@run PlayerExternalSubtitleSelectionResult.SUPERSEDED
                 val payload = SubtitleReferenceQuery.payload(file, language)
                     ?: return@run PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
@@ -170,6 +223,14 @@ internal class MpvAutomaticSubtitleAlignment(
         reply == MpvReferenceReply.Unconfirmed -> PlayerExternalSubtitleSelectionResult.NEEDS_STOP
         else -> PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
     }
+}
+
+/** How an alignment result ended, for the one verdict it reports (design 5.5). */
+internal fun mpvAttemptEnd(result: PlayerExternalSubtitleSelectionResult): SubtitleAttemptEnd = when (result) {
+    PlayerExternalSubtitleSelectionResult.ALIGNED -> SubtitleAttemptEnd.APPLIED
+    PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT -> SubtitleAttemptEnd.ENDED
+    PlayerExternalSubtitleSelectionResult.SUPERSEDED, PlayerExternalSubtitleSelectionResult.LIMIT -> SubtitleAttemptEnd.SUPERSEDED
+    PlayerExternalSubtitleSelectionResult.NEEDS_STOP, PlayerExternalSubtitleSelectionResult.FAILED -> SubtitleAttemptEnd.STOPPED
 }
 
 /** Exact native visible-primary receipt. Duplicate paths/ids or missing fields fail closed. */

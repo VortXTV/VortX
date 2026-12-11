@@ -645,6 +645,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         url: String,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String?,
     ): PlayerExternalSubtitleSelectionResult {
         if (!isSubtitleSelectionCurrent(request)) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
         // Only the concrete SRT parser has proved authored-occurrence semantics. Other formats keep
@@ -726,6 +727,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         source: PlayerAddonSubtitleSource,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String?,
     ): PlayerExternalSubtitleSelectionResult {
         if (!isSubtitleSelectionCurrent(request) || !source.isCurrent())
             return PlayerExternalSubtitleSelectionResult.SUPERSEDED

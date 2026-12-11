@@ -125,11 +125,15 @@ interface PlayerEngine {
         selectSubtitleTrack(track?.takeIf { visible && it >= 0 }, request)
     fun addExternalSubtitle(url: String, request: PlayerSubtitleSelection): Boolean = false
 
-    /** Mount the requested file first; unsupported/unmatched alignment keeps that ordinary selection. */
+    /**
+     * Mount the requested file first; unsupported/unmatched alignment keeps that ordinary selection. [subtitleKey]
+     * is the timing key of the file (SubtitleTimingMemory); without one, players derive it from the address.
+     */
     suspend fun selectExternalSubtitleAutomatically(
         url: String,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String? = null,
     ): PlayerExternalSubtitleSelectionResult = if (addExternalSubtitle(url, request))
         PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT else PlayerExternalSubtitleSelectionResult.FAILED
     /** Already-fetched installed add-on bytes. Unsupported engines must never refetch the identity URL. */
@@ -137,6 +141,7 @@ interface PlayerEngine {
         source: PlayerAddonSubtitleSource,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String? = null,
     ): PlayerExternalSubtitleSelectionResult = PlayerExternalSubtitleSelectionResult.FAILED
 
     fun setSubtitleDelay(seconds: Double, request: PlayerSubtitleSelection): Boolean = false

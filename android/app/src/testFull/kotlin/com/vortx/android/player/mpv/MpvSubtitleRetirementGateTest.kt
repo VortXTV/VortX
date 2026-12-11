@@ -62,4 +62,25 @@ class MpvSubtitleRetirementGateTest {
         assertEquals(MpvSubtitleRetirementGate.Resolution.None, gate.onTerminal(1, "EOF"))
         assertFalse(gate.isUsable)
     }
+
+    /** Task K4: every way an alignment ends reports one verdict; a retirement that needs a stop reports it. */
+    @Test fun everyAlignmentEndingMapsToOneReportedVerdict() {
+        val ends = com.vortx.android.player.PlayerExternalSubtitleSelectionResult.entries.associateWith(::mpvAttemptEnd)
+        assertEquals(com.vortx.android.player.SubtitleAttemptEnd.APPLIED,
+            ends[com.vortx.android.player.PlayerExternalSubtitleSelectionResult.ALIGNED])
+        assertEquals(com.vortx.android.player.SubtitleAttemptEnd.ENDED,
+            ends[com.vortx.android.player.PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT])
+        assertEquals(com.vortx.android.player.SubtitleAttemptEnd.SUPERSEDED,
+            ends[com.vortx.android.player.PlayerExternalSubtitleSelectionResult.SUPERSEDED])
+        assertEquals(com.vortx.android.player.SubtitleAttemptEnd.STOPPED,
+            ends[com.vortx.android.player.PlayerExternalSubtitleSelectionResult.NEEDS_STOP])
+        assertEquals(com.vortx.android.player.SubtitleAttemptEnd.STOPPED,
+            ends[com.vortx.android.player.PlayerExternalSubtitleSelectionResult.FAILED])
+        assertEquals(com.vortx.android.player.SubtitleAttemptEnd.SUPERSEDED,
+            ends[com.vortx.android.player.PlayerExternalSubtitleSelectionResult.LIMIT])
+        val source = java.io.File("src/full/kotlin/com/vortx/android/player/mpv/MpvAutomaticSubtitleAlignment.kt").readText()
+        // No outcome is dropped any more: the old null shortcut to a plain selection is gone.
+        assertFalse(source.contains("as? ReferenceOutcome.Aligned)?.aligned ?: return@run"))
+        assertTrue(source.contains("SubtitleTimingVerdict.reported(recorded, mpvAttemptEnd(result))"))
+    }
 }

@@ -13,7 +13,8 @@ class SubtitleExactSelectionWiringTest {
         assertFalse(screen.contains("tracks.lastOrNull()?.let { engine.selectSubtitleTrack(it.id) }"))
         assertTrue(screen.contains("engine.selectExternalSubtitleAutomatically(sub.url, sub.lang, original)"))
         val mpv = source("full", "mpv/MpvPlayer.kt")
-        assertTrue(mpv.contains("mpv.command(arrayOf(\"sub-add\", local.absolutePath, \"select\"))"))
+        assertTrue(mpv.contains("subtitleMounts.mount(subtitlePort, key, SubtitleMountBase.Original, local.absolutePath,"))
+        assertTrue(source("full", "mpv/MpvSubtitleMounts.kt").contains("port.command(arrayOf(\"sub-add\", path, \"select\"))"))
         assertFalse(mpv.contains("subtitleCommandExecutor"))
         assertFalse(mpv.contains("private fun loadSource("))
     }
