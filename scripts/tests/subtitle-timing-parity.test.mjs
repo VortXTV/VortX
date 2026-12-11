@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 
 // Subtitle timing contract: one set of constants, viewer copy and behaviour vectors shared by the
 // Apple, Android and web apps. This runner checks that the two fixture files agree with themselves
 // and with the rules they encode. Each platform reads the same fixtures from its own tests; the
-// platform contract files named in the contract are compared here once they exist.
+// platform contract files named in the contract (and the surfaces that lost or keep strings) are read
+// here too, so the Apple, Android and web copies cannot drift from the fixtures or from each other.
 //
 // Every oracle below is small arithmetic written from the conventions block of the vectors file, so
 // a hand edit that breaks a vector fails here before any platform replays it.
@@ -732,4 +733,244 @@ test('every required vector of the transition table is present', () => {
   const allIds = Object.entries(vectors).filter(([, value]) => Array.isArray(value) && value[0]?.id)
     .flatMap(([, list]) => list.map(item => item.id));
   assert.equal(new Set(allIds).size, allIds.length, 'every vector id is unique');
+});
+
+// ---- Platform contract files (task 0.2): every lane's copy of the contract ---------------------------
+//
+// The Apple, Android and web apps each keep the constants, the frame rate table, the viewer copy and the
+// setting and saved-record keys in one contract file (and Android its copy in strings.xml). They are read
+// here as text, so this runner needs no compiler and no imports from the apps, and a value that drifts
+// on one app fails here even when that app's own tests are not run.
+
+const PLATFORM = contract.platformContractFiles;
+const SOURCE_KINDS = ['apple', 'android', 'web'];
+const COPY_IDS = Object.keys(copy);
+const DETAIL_IDS = COPY_IDS.filter(id => copy[id].detail !== undefined);
+const TIMING_STRING = /<string name="subtitle_timing_([a-z0-9_]+)">([^]*?)<\/string>/gu;
+
+function readPlatform(path) {
+  assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), `platform contract file missing: ${path}`);
+  return read(path);
+}
+
+// One escape decoder for Swift, Kotlin and TypeScript string literals: only the escapes these files use.
+function unescapeLiteral(raw) {
+  return raw.replace(/\\(u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|[nt"'\\$])/gu, (_, all, braced, plain) => {
+    if (braced || plain) return String.fromCodePoint(Number.parseInt(braced ?? plain, 16));
+    return { n: '\n', t: '\t' }[all] ?? all;
+  });
+}
+
+// What Android shows for a string resource: quoted spans keep their spaces, the rest collapses runs of
+// white space; backslash escapes and XML entities are decoded. A bare apostrophe or double quote outside
+// a quoted span does not compile, so it is reported instead of decoded.
+function androidResourceText(raw, where) {
+  const xml = raw.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/gu, (_, name) => {
+    if (name.startsWith('#x')) return String.fromCodePoint(Number.parseInt(name.slice(2), 16));
+    if (name.startsWith('#')) return String.fromCodePoint(Number.parseInt(name.slice(1), 10));
+    return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[name];
+  });
+  let out = '';
+  let quoted = false;
+  for (let index = 0; index < xml.length; index += 1) {
+    const char = xml[index];
+    if (char === '\\') {
+      const next = xml[index + 1];
+      out += { n: '\n', t: '\t' }[next] ?? next;
+      index += 1;
+    } else if (char === '"') {
+      quoted = !quoted;
+    } else if (!quoted && char === "'") {
+      assert.fail(`${where}: unescaped apostrophe outside quotes does not compile`);
+    } else if (!quoted && /\s/u.test(char)) {
+      if (!out.endsWith(' ')) out += ' ';
+    } else {
+      out += char;
+    }
+  }
+  assert.ok(!quoted, `${where}: unbalanced quote`);
+  return out.trim();
+}
+
+function numberLiteral(raw, where) {
+  const text = raw.trim();
+  if (text === 'true' || text === 'false') return text === 'true';
+  const number = Number(text.replace(/_/gu, '').replace(/[LlFf]$/u, ''));
+  assert.ok(Number.isFinite(number), `${where}: ${text} is not a number`);
+  return number;
+}
+
+const CONSTANT_DECLARATION = {
+  apple: name => new RegExp(`^\\s*static let ${name}(?:: [A-Za-z0-9]+)? = ([^\\n/]+?)\\s*$`, 'gmu'),
+  android: name => new RegExp(`^\\s*const val ${name}(?:: [A-Za-z0-9]+)? = ([^\\n/]+?)\\s*$`, 'gmu'),
+  web: name => new RegExp(`^export const ${name}(?:: [A-Za-z0-9]+)? = ([^\\n/]+?);\\s*$`, 'gmu'),
+};
+
+test('every platform contract file carries every constant with the contract value', () => {
+  for (const kind of SOURCE_KINDS) {
+    const text = readPlatform(PLATFORM[kind]);
+    for (const [name, value] of Object.entries(C)) {
+      const found = [...text.matchAll(CONSTANT_DECLARATION[kind](name))];
+      assert.equal(found.length, 1, `${PLATFORM[kind]} declares ${name} once`);
+      assert.equal(numberLiteral(found[0][1], `${PLATFORM[kind]} ${name}`), value, `${PLATFORM[kind]} ${name}`);
+    }
+  }
+});
+
+function appleCopy(text) {
+  const entries = new Map();
+  const declaration = /Copy\(\s*"([A-Z][A-Z0-9_]*)",\s*\.(\w+),\s*"((?:[^"\\\n]|\\.)*)"(?:,\s*detail:\s*"((?:[^"\\\n]|\\.)*)")?\s*\)/gu;
+  for (const [, id, role, raw, detail] of text.matchAll(declaration)) {
+    assert.ok(!entries.has(id), `apple declares ${id} twice`);
+    entries.set(id, { role, text: unescapeLiteral(raw), detail: detail === undefined ? undefined : unescapeLiteral(detail) });
+  }
+  return entries;
+}
+
+function androidCopy(text) {
+  const entries = new Map();
+  const declaration = /^\s*const val ((?:N|ST|R|I|B|H|T|S)_[A-Z0-9_]+) = "((?:[^"\\\n]|\\.)*)"\s*$/gmu;
+  for (const [, name, raw] of text.matchAll(declaration)) {
+    assert.ok(!entries.has(name), `android declares ${name} twice`);
+    entries.set(name, unescapeLiteral(raw));
+  }
+  return entries;
+}
+
+function androidStrings(text) {
+  const entries = new Map();
+  for (const [, name, raw] of text.matchAll(TIMING_STRING)) {
+    assert.ok(!entries.has(name), `strings.xml declares subtitle_timing_${name} twice`);
+    entries.set(name, androidResourceText(raw, `strings.xml subtitle_timing_${name}`));
+  }
+  return entries;
+}
+
+function webObject(text, name) {
+  const start = text.indexOf(`export const ${name} = Object.freeze({`);
+  assert.ok(start >= 0, `web declares ${name}`);
+  const end = text.indexOf('\n}', start);
+  assert.ok(end > start, `web ${name} is closed`);
+  const entries = new Map();
+  const member = /^\s*([A-Za-z][A-Za-z0-9_]*): "((?:[^"\\\n]|\\.)*)",?\s*$/gmu;
+  for (const [, key, raw] of text.slice(start, end).matchAll(member)) {
+    assert.ok(!entries.has(key), `web ${name} declares ${key} twice`);
+    entries.set(key, unescapeLiteral(raw));
+  }
+  return entries;
+}
+
+test('every platform carries the viewer copy word for word, by id, and no copy of its own', () => {
+  const apple = appleCopy(readPlatform(PLATFORM.apple));
+  assert.deepEqual([...apple.keys()].sort(), [...COPY_IDS].sort(), 'apple copy ids');
+  for (const id of COPY_IDS) {
+    assert.equal(apple.get(id).role, copy[id].role, `apple ${id} role`);
+    assert.equal(apple.get(id).text, copy[id].text, `apple ${id}`);
+    assert.equal(apple.get(id).detail, copy[id].detail, `apple ${id} detail`);
+  }
+
+  const android = androidCopy(readPlatform(PLATFORM.android));
+  const androidNames = [...COPY_IDS, ...DETAIL_IDS.map(id => `${id}_DETAIL`)];
+  assert.deepEqual([...android.keys()].sort(), androidNames.sort(), 'android copy constants');
+  for (const id of COPY_IDS) assert.equal(android.get(id), copy[id].text, `android ${id}`);
+  for (const id of DETAIL_IDS) assert.equal(android.get(`${id}_DETAIL`), copy[id].detail, `android ${id}_DETAIL`);
+
+  const resources = androidStrings(readPlatform(PLATFORM.androidStrings));
+  const resourceNames = androidNames.map(name => name.toLowerCase());
+  assert.deepEqual([...resources.keys()].sort(), resourceNames.sort(), 'strings.xml subtitle_timing_ names');
+  for (const id of COPY_IDS) assert.equal(resources.get(id.toLowerCase()), copy[id].text, `strings.xml ${id}`);
+  for (const id of DETAIL_IDS) {
+    assert.equal(resources.get(`${id.toLowerCase()}_detail`), copy[id].detail, `strings.xml ${id} detail`);
+  }
+
+  const webText = readPlatform(PLATFORM.web);
+  const web = webObject(webText, 'TIMING_COPY');
+  assert.deepEqual([...web.keys()].sort(), [...COPY_IDS].sort(), 'web copy ids');
+  for (const id of COPY_IDS) assert.equal(web.get(id), copy[id].text, `web ${id}`);
+  const webDetail = webObject(webText, 'TIMING_COPY_DETAIL');
+  assert.deepEqual([...webDetail.keys()].sort(), [...DETAIL_IDS].sort(), 'web detail ids');
+  for (const id of DETAIL_IDS) assert.equal(webDetail.get(id), copy[id].detail, `web ${id} detail`);
+});
+
+function switchCases(text, header, where) {
+  const start = text.indexOf(header);
+  assert.ok(start >= 0, `${where}: ${header}`);
+  const end = text.indexOf('\n    }', start);
+  assert.ok(end > start, `${where}: ${header} is closed`);
+  return new Map([...text.slice(start, end).matchAll(/case \.(\w+): ("(?:[^"\\]|\\.)*"|\d+)/gu)]
+    .map(([, id, value]) => [id, value.startsWith('"') ? unescapeLiteral(value.slice(1, -1)) : Number(value)]));
+}
+
+test('every platform lists the frame rate ratios in contract order with the same values and labels', () => {
+  const expected = ratios.map(({ id, label, numerator, denominator }) => ({ id, label, numerator, denominator }));
+
+  const appleText = readPlatform(PLATFORM.apple);
+  const enumStart = appleText.indexOf('enum SubtitleFrameRatio');
+  assert.ok(enumStart >= 0, 'apple declares SubtitleFrameRatio');
+  const appleBody = appleText.slice(enumStart);
+  const appleIds = [...appleBody.slice(0, appleBody.indexOf('var numerator')).matchAll(/^\s*case (\w+)\s*$/gmu)].map(match => match[1]);
+  const numerators = switchCases(appleBody, 'var numerator: Int64 {', 'apple');
+  const denominators = switchCases(appleBody, 'var denominator: Int64 {', 'apple');
+  const labels = switchCases(appleBody, 'var label: String {', 'apple');
+  assert.deepEqual(appleIds.map(id => ({ id, label: labels.get(id), numerator: numerators.get(id), denominator: denominators.get(id) })),
+    expected, 'apple ratios');
+
+  const androidText = readPlatform(PLATFORM.android);
+  const androidEntry = /^\s*R\w+\("(\w+)", "([^"]*)", (\d+)L?, (\d+)L?\)[,;]\s*$/gmu;
+  assert.deepEqual([...androidText.matchAll(androidEntry)]
+    .map(([, id, label, numerator, denominator]) => ({ id, label, numerator: Number(numerator), denominator: Number(denominator) })),
+  expected, 'android ratios');
+
+  const webText = readPlatform(PLATFORM.web);
+  const webEntry = /\{ id: "(\w+)", label: "([^"]*)", numerator: (\d+), denominator: (\d+) \}/gu;
+  assert.deepEqual([...webText.matchAll(webEntry)]
+    .map(([, id, label, numerator, denominator]) => ({ id, label, numerator: Number(numerator), denominator: Number(denominator) })),
+  expected, 'web ratios');
+});
+
+test('every platform names the same setting, remote gate and saved-record keys', () => {
+  const { setting, remoteGate, persistence } = contract;
+  const prefixes = Object.values(persistence.subtitleKeyPrefixes);
+  const literal = value => `"${value}"`;
+  const expectations = {
+    apple: [setting.nativeKey, remoteGate.name, persistence.nativeKeyPrefix, persistence.viewerFileIdentityHostSuffix, ...prefixes],
+    android: [setting.nativeKey, remoteGate.name, persistence.nativeKeyPrefix, persistence.legacyKeys.android, ...prefixes],
+    web: [setting.webField, persistence.webKey, ...prefixes],
+  };
+  for (const [kind, values] of Object.entries(expectations)) {
+    const text = readPlatform(PLATFORM[kind]);
+    for (const value of values) assert.ok(text.includes(literal(value)), `${PLATFORM[kind]} names ${value}`);
+  }
+});
+
+const ESCAPED_LONG_DASH_FORMS = /\\u\{?0*201[2-5]\}?|&#(?:x0*201[2-5]|821[0-3]);/iu;
+const MINUS_SIGN_FORMS = new RegExp(`${MINUS_SIGN}|\\\\u\\{?0*2212\\}?|&#(?:x0*2212|8722);`, 'iu');
+const EARLIER_STEP_LINE = /R_STEP_EARLIER_(COARSE|FINE)|subtitle_timing_r_step_earlier_(coarse|fine)/u;
+
+test('no long dash in any platform contract file; the minus sign only on the earlier step labels', () => {
+  for (const kind of [...SOURCE_KINDS, 'androidStrings']) {
+    let text = readPlatform(PLATFORM[kind]);
+    // strings.xml is shared with the rest of the Android app; the rule covers its subtitle timing strings.
+    if (kind === 'androidStrings') text = [...text.matchAll(TIMING_STRING)].map(match => match[0]).join('\n');
+    assert.ok(!LONG_DASHES.test(text), `${PLATFORM[kind]} contains a long dash`);
+    assert.ok(!ESCAPED_LONG_DASH_FORMS.test(text), `${PLATFORM[kind]} contains an escaped long dash`);
+    const minusLines = text.split('\n').filter(line => MINUS_SIGN_FORMS.test(line));
+    assert.equal(minusLines.length, 2, `${PLATFORM[kind]} uses the minus sign on the two earlier step labels`);
+    for (const line of minusLines) assert.match(line, EARLIER_STEP_LINE, `${PLATFORM[kind]} minus sign outside a step label`);
+  }
+});
+
+test('removed strings are gone from their files and the audio Sync rows are still there', () => {
+  for (const removed of contract.removedStrings) {
+    for (const path of removed.absentFrom) {
+      assert.ok(!readPlatform(path).includes(removed.text), `${path} still contains "${removed.text}"`);
+    }
+  }
+  for (const kept of contract.keptStrings) {
+    for (const path of kept.presentIn) {
+      const text = readPlatform(path);
+      const present = path.endsWith('.xml') ? text.includes(`>${kept.text}<`) : text.includes(`"${kept.text}"`);
+      assert.ok(present, `${path} lost the ${kept.context} "${kept.text}"`);
+    }
+  }
 });
