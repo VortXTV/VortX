@@ -88,17 +88,13 @@ struct MoveSeedingStatusTests {
         }
     }
 
+    /// Called right after syncNow(), which marks itself syncing before it returns. The wait for it to
+    /// finish is bounded by time, not by a count of yields, so a busy machine that schedules the
+    /// operation late cannot fail these checks.
     private static func settle(_ harness: SyncSettingsViewStatusHarness) async {
-        var started = false
-        for _ in 0..<100 {
-            await Task.yield()
-            if harness.syncing {
-                started = true
-                break
-            }
-        }
-        check("SyncSettingsView.syncNow starts its operation", started)
-        for _ in 0..<100 where harness.syncing {
+        check("SyncSettingsView.syncNow starts its operation", harness.syncing)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while harness.syncing, ContinuousClock.now < deadline {
             await Task.yield()
         }
         check("SyncSettingsView.syncNow finishes its operation", !harness.syncing)
