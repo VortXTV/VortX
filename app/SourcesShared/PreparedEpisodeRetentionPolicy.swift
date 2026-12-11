@@ -50,13 +50,87 @@ enum PreparedEpisodeRetentionPolicy {
             && !pendingTerminal
             && activeLoadMatches
     }
+
+    /// A refresh re-warms the value the viewer will advance into; it may renew that source's link and
+    /// transport but never change the source. A refreshed value naming any other source is refused, so a
+    /// refresh can never trade a debrid, usenet or direct link for a raw P2P torrent, or one release for
+    /// another (2026-12-12: a 75 percent refresh replaced a ready debrid link with a raw torrent that
+    /// decoded at 640x480).
+    static func admitsRefreshReplacement(
+        retained: PreparedSourceIdentity,
+        refreshed: PreparedSourceIdentity
+    ) -> Bool {
+        retained == refreshed
+    }
+}
+
+/// The source a prepared next-episode value streams from, independent of the link minted for it. A raw
+/// torrent is its info hash and file; a debrid-resolved torrent is its service, info hash and file; every
+/// other value (a direct or debrid add-on link, a usenet NZB, a media server) is the add-on row's own
+/// locator, falling back to the playback URL. A debrid-resolved torrent and the same hash streamed raw are
+/// different sources.
+struct PreparedSourceIdentity: Equatable, Sendable {
+    enum FileSelector: Equatable, Sendable {
+        case index(Int)
+        case providerFile(Int)
+        case unspecified
+    }
+
+    enum Kind: Equatable, Sendable {
+        case rawTorrent(infoHash: String, fileIdx: Int?)
+        case debrid(service: String, infoHash: String, file: FileSelector)
+        case link(String)
+    }
+
+    let kind: Kind
+
+    /// `sourceURL` is the add-on row's own locator (its `url`, else its first NZB link); `playbackURL` is the
+    /// link the value plays. A usenet reference carries no info hash, so it is keyed by its NZB link.
+    init(
+        sourceURL: String?,
+        infoHash: String?,
+        fileIdx: Int?,
+        debridService: String? = nil,
+        debridInfoHash: String? = nil,
+        debridFileIdx: Int? = nil,
+        debridFileId: Int? = nil,
+        playbackURL: String
+    ) {
+        if let debridService, let debridInfoHash, !debridInfoHash.isEmpty {
+            let file: FileSelector
+            if let debridFileIdx {
+                file = .index(debridFileIdx)
+            } else if let debridFileId {
+                file = .providerFile(debridFileId)
+            } else {
+                file = .unspecified
+            }
+            kind = .debrid(service: debridService, infoHash: debridInfoHash.lowercased(), file: file)
+        } else if debridService == nil, sourceURL == nil, let infoHash, !infoHash.isEmpty {
+            kind = .rawTorrent(infoHash: infoHash.lowercased(), fileIdx: fileIdx)
+        } else {
+            kind = .link(sourceURL ?? playbackURL)
+        }
+    }
+}
+
+/// Outcome rules for re-warming a retained next-episode value in place.
+enum PreparedEpisodeRewarmPolicy {
+    /// A definite HTTP error on the same-source re-warm proves the retained link dead, so the value is dropped
+    /// and the advance resolves cold. A timeout, a cancellation, a transport error or a server that ignored the
+    /// range (200) proves nothing, and the retained value is kept.
+    static func provesDeadLink(statusCode: Int?) -> Bool {
+        guard let statusCode else { return false }
+        return (400...599).contains(statusCode)
+    }
 }
 
 /// Bounded retry state for the retained next-episode preparation on iOS and macOS. The player calls
 /// `evaluate` on every accepted playback tick, but one active attempt, two delayed retries, and one final
 /// near-credits attempt are the only work it can admit for a target. A ready value may additionally be
-/// re-resolved once in the transport re-warm window and, after it expires, a bounded number of times; the
-/// old value stays ready while a re-resolve runs and is replaced only by a successful one.
+/// re-warmed in place once in the transport re-warm window and, after it expires, a bounded number of times;
+/// a re-warm keeps the same source, the old value stays ready while it runs, and only a successful one
+/// renews it.
 struct PreparedEpisodeAttemptPolicy: Equatable {
     struct Attempt: Equatable {
         let targetEpisodeID: String
@@ -207,6 +281,19 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     mutating func preparedValueExpired() {
         guard ready else { return }
         refreshDue = true
+    }
+
+    /// A same-source re-warm proved the retained link dead. The value is dropped and no further attempt runs
+    /// for this target, so the advance resolves cold instead of loading a dead link or re-selecting early.
+    mutating func retainedValueDied() {
+        activeAttempt = nil
+        ready = false
+        readyAt = nil
+        refreshDue = false
+        transportRewarmSettled = true
+        regularAttempts = Self.maxRegularAttempts
+        nearCreditsAttempted = true
+        nextRetryAt = nil
     }
 
     private mutating func refreshAttemptIfDue(

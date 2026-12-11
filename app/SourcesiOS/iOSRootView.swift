@@ -5095,6 +5095,8 @@ struct iOSPlayerLaunch: Identifiable {
     /// The same bounded E+1 preparation contract used by the detail player. nil remains correct for movies,
     /// downloads, and pasted links; a CW series launch supplies a per-launch owner below.
     var warmNextEpisode: ((NextEpisodePreparationRequest) async -> PlayerEpisodeStream?)? = nil
+    /// Same-source re-warm of the retained next-episode value, owned by the same per-launch preparer.
+    var rewarmNextEpisode: ((PlayerEpisodeStream, NextEpisodePreparationRequest) async -> PreparedEpisodeRewarm)? = nil
     /// Releases the per-launch preparation owner when this player is dismissed. Nil for non-series launches.
     var cancelNextEpisodePreparation: (() -> Void)? = nil
     /// A Continue-Watching launch carries the identity needed for one owned,
@@ -5139,6 +5141,7 @@ extension View {
                 episodes: item.episodes, loadEpisode: item.loadEpisode,
                 loadEpisodeWithMetadata: item.loadEpisodeWithMetadata,
                 warmNextEpisode: item.warmNextEpisode,
+                rewarmNextEpisode: item.rewarmNextEpisode,
                 // Feed the engine Player so Continue Watching updates live + watched time is tracked (the
                 // direct-resume / paste-a-link path was missing this, like the detail covers). It's keyed off
                 // the engine's loaded Player, so it runs regardless of `item.meta` and no-ops if none is loaded.
@@ -5380,6 +5383,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     var loadEpisode: ((String) async -> PlayerEpisodeStream?)? = nil
     var loadEpisodeWithMetadata: ((CoreVideo) async -> PlayerEpisodeStream?)? = nil
     var warmNextEpisode: ((NextEpisodePreparationRequest) async -> PlayerEpisodeStream?)? = nil
+    var rewarmNextEpisode: ((PlayerEpisodeStream, NextEpisodePreparationRequest) async -> PreparedEpisodeRewarm)? = nil
     var cancelNextEpisodePreparation: (() -> Void)? = nil
     var enginePlayerVideoId: String? = nil
     var launchSource: CoreStream? = nil
@@ -5459,7 +5463,8 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         // credential fence rejects a replacement account or profile before and after every async stage.
         let preparer = iOSNextEpisodePreparer()
         cancelNextEpisodePreparation = { preparer.cancel() }
-        warmNextEpisode = { request in
+        // Built fresh for every request, so its fence captures the account and add-on inventory of that moment.
+        func preparationContext() -> iOSNextEpisodePreparationContext {
             let expectedSources = account.streamSources
             let expectedAddonCapabilities = EpisodeSourceInventory(legacyAddons: account.addons)
             let valid = {
@@ -5469,7 +5474,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                     && EpisodeSourceInventory(legacyAddons: account.addons) == expectedAddonCapabilities
                     && (expectedTraktSession == nil || TraktAuth.storedSessionID == expectedTraktSession)
             }
-            let context = iOSNextEpisodePreparationContext(
+            return iOSNextEpisodePreparationContext(
                 seriesID: item.id, seriesName: entry.name, defaultSeason: season,
                 defaultVideoID: nil, poster: entry.poster, sources: expectedSources,
                 legacyAddons: account.addons,
@@ -5493,8 +5498,18 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                 },
                 isCurrent: valid
             )
-            guard valid() else { return nil }
+        }
+        warmNextEpisode = { (request: NextEpisodePreparationRequest) async -> PlayerEpisodeStream? in
+            let context = preparationContext()
+            guard context.isCurrent() else { return nil }
             return await preparer.warm(request, context: context)
+        }
+        // A refresh re-warms the retained value's own source; it never re-runs fetch or ranking.
+        rewarmNextEpisode = { (retained: PlayerEpisodeStream, request: NextEpisodePreparationRequest) async
+            -> PreparedEpisodeRewarm in
+            let context = preparationContext()
+            guard context.isCurrent() else { return .unconfirmed(failureStatus: nil) }
+            return await preparer.rewarm(retained, request: request, context: context)
         }
     }
     if hasEpisodicPhysicalIdentity {
@@ -5542,6 +5557,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                            episodes: episodes, loadEpisode: loadEpisode,
                            loadEpisodeWithMetadata: loadEpisodeWithMetadata,
                            warmNextEpisode: warmNextEpisode,
+                           rewarmNextEpisode: rewarmNextEpisode,
                            cancelNextEpisodePreparation: cancelNextEpisodePreparation,
                            resumeHoardContentID: resumeHoardContentID,
                            resumeHoardStreamID: resumeHoardContentID == nil ? nil : entry.videoId)

@@ -5921,6 +5921,13 @@ struct iOSEpisodeStreams: View {
                         ? { await loadEpisodeStream($0.id, refreshedVideo: $0) } : nil,
                     warmNextEpisode: launch.downloadedPlayback == nil
                         ? { await nextEpisodePreparer.warm($0, context: nextEpisodePreparationContext()) } : nil,
+                    // A refresh re-warms the retained value's own source; it never re-runs fetch or ranking.
+                    rewarmNextEpisode: launch.downloadedPlayback == nil
+                        ? { (retained: PlayerEpisodeStream, request: NextEpisodePreparationRequest) async
+                            -> PreparedEpisodeRewarm in
+                            await nextEpisodePreparer.rewarm(retained, request: request,
+                                                             context: nextEpisodePreparationContext())
+                        } : nil,
                     // Engine feed only: the ACCOUNT write lives in PlayerScreen.saveAccountProgress, keyed on
                     // curMeta, so a binge advance attributes progress to the CURRENT episode (capturing
                     // launch.meta here saved every advance's progress against the launch episode).

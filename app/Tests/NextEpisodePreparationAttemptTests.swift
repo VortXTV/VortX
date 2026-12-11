@@ -106,6 +106,11 @@ struct PlayerEpisodeStream: Sendable {
     let preparedRemux: VortXPreparedRemuxAttachment?
 }
 
+enum PreparedEpisodeRewarm: Sendable {
+    case refreshed(PlayerEpisodeStream)
+    case unconfirmed(failureStatus: Int?)
+}
+
 struct DebridEpisode: Sendable {
     let season: Int
     let episode: Int
@@ -601,6 +606,9 @@ enum AVPlayerEngineController {
 
 enum BoundedRangeWarmup {
     struct Result: Sendable {}
+    enum WarmupError: Error, Equatable {
+        case rangeNotHonored(statusCode: Int)
+    }
     static func fetch(_ request: URLRequest, limit: Int) async throws -> Result { .init() }
 }
 

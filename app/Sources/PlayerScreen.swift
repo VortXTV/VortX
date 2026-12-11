@@ -64,6 +64,42 @@ struct PlayerEpisodeStream {
     var preparedRemux: VortXPreparedRemuxAttachment? = nil
 }
 
+extension PlayerEpisodeStream {
+    /// The source this value streams from, independent of the link minted for it. A refresh may renew the
+    /// link of the retained value but never change this identity.
+    var preparedSourceIdentity: PreparedSourceIdentity {
+        PreparedSourceIdentity(
+            sourceURL: stream.url ?? stream.usenetURLs.first,
+            infoHash: stream.infoHash,
+            fileIdx: stream.fileIdx,
+            debridService: debridRef?.service.rawValue,
+            debridInfoHash: debridRef?.infoHash,
+            debridFileIdx: debridRef?.fileIdx,
+            debridFileId: debridRef?.fileId,
+            playbackURL: url.absoluteString
+        )
+    }
+}
+
+/// What a same-source re-warm of the retained next-episode value found (iOS and macOS).
+enum PreparedEpisodeRewarm {
+    /// The retained source answered again; the value carries its renewed link and transport.
+    case refreshed(PlayerEpisodeStream)
+    /// Nothing was proved. `failureStatus` is the HTTP status of a refused range warm; nil for a timeout, a
+    /// cancellation, a transport error or a source that could not be re-resolved.
+    case unconfirmed(failureStatus: Int?)
+
+    var refreshed: PlayerEpisodeStream? {
+        if case .refreshed(let value) = self { return value }
+        return nil
+    }
+
+    var failureStatus: Int? {
+        if case .unconfirmed(let status) = self { return status }
+        return nil
+    }
+}
+
 /// High-frequency playback position lives outside PlayerScreen's observed state. Only the small clock
 /// leaves below subscribe to these ticks, so engine time updates do not invalidate the full player hierarchy.
 private final class TimePosClock: ObservableObject {
@@ -1558,6 +1594,11 @@ struct PlayerScreen: View {
     /// `loadEpisode`: it must NOT touch the engine's meta/player slot (that would hijack the current
     /// episode's progress), it only warms network I/O. Series detail wires it; nil elsewhere is a no-op.
     var warmNextEpisode: ((NextEpisodePreparationRequest) async -> PlayerEpisodeStream?)? = nil
+    /// Same-source re-warm of the retained next-episode value. A refresh (the late transport window or the
+    /// thirty minute expiry) calls this instead of `warmNextEpisode`: it renews the link and transport of the
+    /// source the viewer will advance into and never re-runs add-on fetch or ranking. nil leaves a refresh
+    /// with nothing to do, so the retained value stays as it is.
+    var rewarmNextEpisode: ((PlayerEpisodeStream, NextEpisodePreparationRequest) async -> PreparedEpisodeRewarm)? = nil
     /// The session target is forwarded to presenters that feed the engine, so this legacy callback
     /// boundary cannot accidentally recapture whichever profile becomes active later.
     var onProgress: (Double, Double, PlaybackMutationTarget) -> Void = { _, _, _ in }
@@ -8729,8 +8770,9 @@ struct PlayerScreen: View {
 
     /// Prepare the next episode through a bounded retry policy. Playback ticks may call this repeatedly,
     /// but only one active attempt, two delayed retries, and one final credits attempt can be admitted. A
-    /// ready value is re-resolved once in the late re-warm window and refreshed once it is thirty minutes old;
-    /// the old value stays retained until a refresh succeeds.
+    /// ready value is re-warmed in place once in the late re-warm window and refreshed once it is thirty
+    /// minutes old. A refresh keeps the same source: the old value stays retained until a same-source re-warm
+    /// succeeds, and a definite HTTP error on that re-warm drops it so the advance resolves cold.
     private func warmNextIfNeeded() {
         guard downloadedPlayback == nil else { return }
         guard let warm = warmNextEpisode, canNextEpisode, let i = episodeIndex else { return }
@@ -8777,6 +8819,9 @@ struct PlayerScreen: View {
             // engine the retained value (or the advance that consumes it) streams from.
             retainedTorrentLease: preparedEpisode?.torrentPreparationLease
         )
+        // A refresh re-warms the value the viewer will advance into; it never selects a source again.
+        let retained = attempt.refreshesReadyValue ? preparedEpisode : nil
+        let rewarm = rewarmNextEpisode
         preparingEpisodeID = nextID
         DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N") refresh=\(attempt.refreshesReadyValue ? "Y" : "N")")
         nextEpisodePreparationTask = Task { @MainActor in
@@ -8786,8 +8831,22 @@ struct PlayerScreen: View {
                 }
                 return
             }
-            let result = await SeriesSourceSticky.$resolvingChoice.withValue(choice) {
-                await warm(request)
+            var rewarmOutcome: PreparedEpisodeRewarm?
+            let result: PlayerEpisodeStream?
+            if attempt.refreshesReadyValue {
+                // Same source only: a debrid value re-resolves its own ref, a raw torrent re-creates its own
+                // engine, and the same link gets the bounded warm. Add-on fetch and ranking never run here.
+                if let retained, let rewarm {
+                    rewarmOutcome = await SeriesSourceSticky.$resolvingChoice.withValue(choice) {
+                        () async -> PreparedEpisodeRewarm in
+                        await rewarm(retained, request)
+                    }
+                }
+                result = rewarmOutcome?.refreshed
+            } else {
+                result = await SeriesSourceSticky.$resolvingChoice.withValue(choice) {
+                    await warm(request)
+                }
             }
             guard sourceOwner.isCurrent, preparingEpisodeID == nextID,
                   PreparedEpisodeRetentionPolicy.ownsCompletion(
@@ -8811,11 +8870,35 @@ struct PlayerScreen: View {
                     returnedEpisodeID: $0.meta.videoId
                 )
             } ?? false
+            // A refresh may renew the retained value only with the same source. A refreshed value naming any
+            // other source completes as kept previous, so the retained value, its readiness time and the
+            // persisted Up next pick stay as they were, and the rejected branch retires the refresh lease.
+            var admitted = true
+            if attempt.refreshesReadyValue, accepted, let result {
+                admitted = false
+                if let current = preparedEpisode {
+                    admitted = PreparedEpisodeRetentionPolicy.admitsRefreshReplacement(
+                        retained: current.preparedSourceIdentity,
+                        refreshed: result.preparedSourceIdentity
+                    )
+                }
+                if !admitted {
+                    DiagnosticsLog.log("binge", "next prepare refresh rejected reason=identity target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence)")
+                }
+            }
             let completion = nextEpisodeAttemptPolicy.complete(
                 attempt,
-                succeeded: accepted,
+                succeeded: accepted && admitted,
                 now: ProcessInfo.processInfo.systemUptime
             )
+            if attempt.refreshesReadyValue, let status = rewarmOutcome?.failureStatus,
+               PreparedEpisodeRewarmPolicy.provesDeadLink(statusCode: status) {
+                // The retained link answered with a definite HTTP error. Drop it so the advance resolves cold
+                // instead of loading a dead link; no new preparation runs for this target.
+                nextEpisodeAttemptPolicy.retainedValueDied()
+                invalidatePreparedEpisode(reason: "rewarm dead link status=\(status)", resetAttemptPolicy: false)
+                return
+            }
             guard accepted, completion == .ready, let result else {
                 retirePreparedTorrentEngine(result?.torrentPreparationLease, reason: "rejected completion")
                 result?.preparedRemux?.abandon(reason: "rejected iOS preparation completion")
@@ -8922,7 +9005,11 @@ struct PlayerScreen: View {
         PreparedEpisodePickStore.remove(seriesID: key, profileID: ProfileStore.shared.activeID)
     }
 
-    private func invalidatePreparedEpisode(reason: String, keepPersistedPick: Bool = false) {
+    private func invalidatePreparedEpisode(
+        reason: String,
+        keepPersistedPick: Bool = false,
+        resetAttemptPolicy: Bool = true
+    ) {
         // Every in-session reason (source, audio, continuity, owner change) also retires the persisted pick.
         if !keepPersistedPick { removePersistedPreparedPick() }
         nextEpisodePreparationGeneration &+= 1
@@ -8936,7 +9023,8 @@ struct PlayerScreen: View {
         preparedEpisodeSourceOwner = nil
         preparedEpisodeChoice = nil
         warmedEpisodeID = nil
-        nextEpisodeAttemptPolicy.reset()
+        // A dead retained link keeps the policy's spent state, so the advance resolves cold.
+        if resetAttemptPolicy { nextEpisodeAttemptPolicy.reset() }
         DiagnosticsLog.log("binge", "next prepare invalidated reason=\(reason)")
     }
 
