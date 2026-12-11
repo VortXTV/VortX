@@ -130,13 +130,10 @@ jobs:
           rc=0
           "$scanner" artifacts - < artifact-commits.txt > artifact-hits.txt || rc=$?
           [ "$rc" -le 1 ] || { echo "::error::artifacts probe failed (rc=$rc)"; exit 1; }
-          # "<blob-oid> <path>" keys; awk, not grep, so an empty baseline is not an error.
-          awk 'length($1) == 40 && $1 ~ /^[0-9a-f]+$/ { sub(/ # [^#]*$/, ""); print }' \
-              "$artifact_baseline" | sort -u > artifact-known.txt
-          awk 'FILENAME == ARGV[1] { known[$0] = 1; next }
-               { p = $0; sub(/^ARTIFACT [^ ]+ /, "", p); sub(/ [^ ]+ [^ ]+$/, "", p)
-                 if (!(($(NF - 1) " " p) in known)) print }' \
-              artifact-known.txt artifact-hits.txt > artifact-new.txt
+          # Drops a hit only when that exact blob at that exact path is in the baseline.
+          rc=0
+          "$scanner" artifact-baseline "$artifact_baseline" < artifact-hits.txt > artifact-new.txt || rc=$?
+          [ "$rc" -le 1 ] || { echo "::error::artifact baseline filter failed (rc=$rc)"; exit 1; }
           if [ -s artifact-new.txt ]; then cat artifact-new.txt; found=1; fi
 
           if [ -n "$found" ]; then
@@ -225,15 +222,12 @@ jobs:
           "$scanner" artifacts - < artifact-commits.txt > artifact-hits.txt || rc=$?
           [ "$rc" -le 1 ] || { echo "::error::artifacts probe failed (rc=$rc)"; exit 1; }
 
-          # "<blob-oid> <path>" keys; awk, not grep, so an empty baseline is not an error.
-          awk 'length($1) == 40 && $1 ~ /^[0-9a-f]+$/ { sub(/ # [^#]*$/, ""); print }' \
-              "$baseline" | sort -u > artifact-known.txt
-          awk 'FILENAME == ARGV[1] { known[$0] = 1; next }
-               { p = $0; sub(/^ARTIFACT [^ ]+ /, "", p); sub(/ [^ ]+ [^ ]+$/, "", p)
-                 if (!(($(NF - 1) " " p) in known)) print }' \
-              artifact-known.txt artifact-hits.txt > artifact-new.txt
+          # Drops a hit only when that exact blob at that exact path is in the baseline.
+          rc=0
+          "$scanner" artifact-baseline "$baseline" < artifact-hits.txt > artifact-new.txt || rc=$?
+          [ "$rc" -le 1 ] || { echo "::error::artifact baseline filter failed (rc=$rc)"; exit 1; }
 
-          echo "native-binary hits: $(wc -l < artifact-hits.txt)   baselined entries: $(wc -l < artifact-known.txt)"
+          echo "native-binary hits: $(wc -l < artifact-hits.txt)   not in the baseline: $(wc -l < artifact-new.txt)"
           if [ -s artifact-new.txt ]; then
             echo "Native binaries that are NOT in the baseline (commit, path, blob, rule):"
             sort -u artifact-new.txt

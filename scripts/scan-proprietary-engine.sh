@@ -20,6 +20,8 @@
 #   scan-proprietary-engine.sh markers <commit-ish>    # content-marker sweep of one tree
 #   scan-proprietary-engine.sh artifacts <commit-ish>... # native binaries those commits add
 #   scan-proprietary-engine.sh artifacts -             # commit-ish list on stdin
+#   scan-proprietary-engine.sh artifact-baseline <file> < probe output
+#                                                       # the ARTIFACT lines <file> does not list
 #
 # OUTPUT  one violation per line, on stdout:
 #   PATH     <commit> <top-level-path> <tree-oid>
@@ -29,8 +31,10 @@
 #
 # An ARTIFACT path can contain spaces: read the commit as field 2 and the blob and rule as
 # the last two fields. Control bytes and backslashes in a path are written as \ooo octal.
-# The artifacts probe applies no baseline; callers filter its lines against
-# .github/engine-leak-artifact-baseline.txt by "<blob-oid> <path>".
+# The artifacts probe applies no baseline. Callers that need one pipe its output through the
+# artifact-baseline mode with .github/engine-leak-artifact-baseline.txt, which drops a line
+# only when that exact blob at that exact path is listed: a changed blob at a listed path, or
+# a listed blob at another path, is reported again.
 #
 # The trailing tree OID names the engine SNAPSHOT, not the commit that happens to carry
 # it. Many commits can carry the same snapshot, so the OID is what CI's baseline is keyed on:
@@ -477,6 +481,39 @@ probe_artifacts() {
         "$ARTIFACT_ARCHIVE_SUFFIXES" "$ARTIFACT_BUNDLE_SUFFIXES" "$ARTIFACT_ENGINE_ARCHIVES"
 }
 
+# Filter probe output (ARTIFACT lines on stdin) through an artifact baseline, printing the lines
+# whose "<blob-oid> <path>" the baseline does not list. A baseline line is "<blob-oid> <path>
+# # <reason>"; comment lines, and lines whose first field is not a blob id, list nothing, so a
+# malformed entry can only make the filter stricter. Input that is not probe output, or a
+# baseline that cannot be read, is an error: a filter that guesses would fail open.
+filter_artifact_baseline() {
+    local baseline="$1"
+    [ -f "$baseline" ] && [ -r "$baseline" ] || die "artifact baseline not readable: $baseline"
+    BASELINE="$baseline" awk '
+        FILENAME == ENVIRON["BASELINE"] {
+            if ($1 ~ /^[0-9a-f]+$/ && (length($1) == 40 || length($1) == 64)) {
+                key = $0
+                cut = index(key, " # ")
+                if (cut > 0) key = substr(key, 1, cut - 1)
+                sub(/[ 	]+$/, "", key)
+                known[key] = 1
+            }
+            next
+        }
+        NF == 0 { next }
+        $1 != "ARTIFACT" || NF < 5 {
+            printf "scan-proprietary-engine: not an ARTIFACT line: %s\n", $0 > "/dev/stderr"
+            bad = 1
+            exit
+        }
+        {
+            p = $0; sub(/^ARTIFACT [^ ]+ /, "", p); sub(/ [^ ]+ [^ ]+$/, "", p)
+            if (!(($(NF - 1) " " p) in known)) print
+        }
+        END { if (bad) exit 3 }
+    ' "$baseline" -
+}
+
 mode="${1:-}"
 shift 2>/dev/null || true
 
@@ -507,8 +544,12 @@ case "$mode" in
             violations="$(printf '%s\n' "$@" | probe_artifacts)"; rc=$?
         fi
         ;;
+    artifact-baseline)
+        [ $# -eq 1 ] || die "usage: $0 artifact-baseline <baseline-file> < probe output"
+        violations="$(filter_artifact_baseline "$1")"; rc=$?
+        ;;
     *)
-        die "usage: $0 {paths|markers|artifacts} ..."
+        die "usage: $0 {paths|markers|artifacts|artifact-baseline} ..."
         ;;
 esac
 [ "$rc" -eq 0 ] || exit 2
