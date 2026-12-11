@@ -147,7 +147,9 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #    leaves its CRC and sizes to a data descriptor (flag bit 3), whatever its two headers say:
 #    both can hold zeros, and libarchive reading from a pipe (curl | tar -xf -) takes such a
 #    member's size from its body, never from a header, so it writes what zipfile reads as empty.
-#    The reason goes to stderr.
+#    And every member body is read whole, past the size its headers give, where zipfile would
+#    stop: unzip unpacks the whole body and writes it, so a body that unpacks to any other size
+#    is refused, and so is one whose CRC holds only up to that size. The reason goes to stderr.
 #    Archives the name or magic rule already flags are not opened: they are refused whatever
 #    they hold.
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
@@ -203,7 +205,7 @@ ARTIFACT_ALLOWED_PATHS=""
 # this repository reads in seconds. Kept inline so the installed copy of this file stays
 # self-contained (install-git-hooks.sh copies this one file).
 ARTIFACT_PROBE_PY='
-import fnmatch, io, re, struct, subprocess, sys, threading
+import copy, fnmatch, io, re, struct, subprocess, sys, threading
 
 def die(msg):
     sys.stderr.write("scan-proprietary-engine: %s\n" % msg)
@@ -498,9 +500,14 @@ def local_header_mismatch(data, member):
     return None
 
 def read_member(archive, member, meter):
-    """The whole of one member, unpacked in memory, counted against the blob meter."""
+    """The whole of one member, unpacked in memory, counted against the blob meter. zipfile stops
+    at the size the headers give, while unzip unpacks the whole body and writes it, so the member
+    is read through a copy whose size cannot stop it: zipfile then checks the CRC over the whole
+    body, and the caller compares its length with that size."""
+    whole = copy.copy(member)
+    whole.file_size = ARCHIVE_MAX_UNPACKED + 1
     parts = []
-    with archive.open(member) as f:
+    with archive.open(whole) as f:
         while True:
             piece = f.read(1 << 16)
             if not piece:
@@ -589,6 +596,9 @@ def zip_reason(data, depth, meter):
                     raise
                 except Exception as e:
                     return "member %s cannot be read (%s: %s)" % (name, type(e).__name__, e)
+                if len(body) != member.file_size:
+                    return ("member %s unpacks to %d bytes where its headers say %d"
+                            % (name, len(body), member.file_size))
                 why = member_reason(body, depth, meter)
                 if why:
                     return "member %s %s" % (name, why)
