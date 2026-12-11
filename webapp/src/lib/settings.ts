@@ -256,6 +256,7 @@ export function applySettings(s: Settings = getSettings()): void {
   root.style.setProperty("--accent", accent.base);
   root.style.setProperty("--accent-bright", accent.bright);
   root.style.setProperty("--accent-soft", hexToRgba(accent.base, 0.18));
+  root.style.setProperty("--accent-tint", hexToRgba(accent.base, 0.22));
   root.style.setProperty("--on-accent", accent.onAccent);
   root.style.setProperty("--glow-accent", `0 0 18px ${hexToRgba(accent.base, 0.6)}`);
 

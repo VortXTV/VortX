@@ -1,0 +1,176 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+
+// The shared source row facts corpus run against the real web ranker. The Apple and Android runners read
+// the same file (test/fixtures/source-row-facts-v1.json), so all three print the same pills and facts.
+registerHooks({ resolve(specifier, context, next) {
+  if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+    const url = new URL(specifier + ".ts", context.parentURL);
+    if (existsSync(fileURLToPath(url))) return { url: url.href, shortCircuit: true };
+  }
+  return next(specifier, context);
+} });
+const ranking = await import("./streamRanking.ts");
+const fixture = JSON.parse(readFileSync(new URL("../../../test/fixtures/source-row-facts-v1.json", import.meta.url), "utf8"));
+const viewer = fixture.conventions.viewerAudioLanguages[0];
+const webCases = fixture.cases.filter((c) => c.platforms.includes("web"));
+const byId = (id) => fixture.cases.find((c) => c.id === id);
+
+/** Every web case whose reading differs from the fixture, as "id: got ... want ...". */
+function mismatches(read, want) {
+  const bad = [];
+  for (const c of webCases) {
+    const got = read(c.stream);
+    const expected = want(c.expect);
+    if (!isDeepStrictEqual(got, expected)) bad.push(`${c.id}: got ${JSON.stringify(got)} want ${JSON.stringify(expected)}`);
+  }
+  return bad;
+}
+
+function expectEveryCase(field, read, want) {
+  const bad = mismatches(read, want);
+  assert.equal(bad.length, 0, `${field} differs on ${bad.length} of ${webCases.length} cases:\n${bad.join("\n")}`);
+}
+
+test("the shared fixture is the version this runner reads", () => {
+  assert.equal(fixture.schemaVersion, 1);
+  assert.equal(fixture.conventions.factsSeparator, " · ");
+  assert.equal(webCases.length, 48);
+  assert.ok(!webCases.some((c) => c.stream.vortxProvider), "the web has no media server rows");
+});
+
+test("an unknown resolution reads Other, so the row draws no quality pill", () => {
+  expectEveryCase("qualityLabel", (s) => ranking.qualityLabel(s), (e) => e.qualityLabel);
+});
+
+test("the Watch text marks Dolby Vision with the display test and keeps Best for an unknown quality", () => {
+  // The Watch wording does not change on any platform, so the web keeps its leading "Best".
+  expectEveryCase("watchLabel", (s) => ranking.watchLabel(s), (e) => e.watchLabel.replace(/^Other/, "Best"));
+});
+
+test("flavour tags read DVHDR, BL+RPU, HDR10P, DTS-HD MA, DD5.1 and AVC, and a size is not a channel layout", () => {
+  expectEveryCase("flavorTags", (s) => ranking.flavorTags(s), (e) => e.flavorTags);
+});
+
+test("the row pills are the quality, then up to two ranges, then the audio or a plain junk word", () => {
+  expectEveryCase("quality pill", (s) => ranking.rowFacts(s, viewer).quality, (e) => e.qualityPill);
+  expectEveryCase("trailing pills", (s) => ranking.rowFacts(s, viewer).pills, (e) => e.trailingPills);
+});
+
+test("the facts line holds class, codec, size, seeders on torrents and the advertised languages, viewer first", () => {
+  expectEveryCase("facts", (s) => ranking.rowFacts(s, viewer).facts, (e) => e.facts);
+  expectEveryCase("factsLine", (s) => ranking.rowFacts(s, viewer).factsLine, (e) => e.factsLine);
+});
+
+test("the row shows CACHED only from the add-on's cache markers or a plain link", () => {
+  expectEveryCase("showsCached", (s) => ranking.rowFacts(s, viewer).showsCached, (e) => e.showsCached);
+});
+
+test("display seeders read seeds without a colon only before peers or leechers, capped at a million", () => {
+  expectEveryCase("displaySeeders", (s) => ranking.displaySeeders(s), (e) => e.displaySeeders);
+});
+
+test("the display Dolby Vision test ignores bare profile tokens", () => {
+  assert.equal(fixture.displayDolbyVision.length, 19);
+  const bad = fixture.displayDolbyVision
+    .filter((d) => ranking.isDolbyVisionDisplay(d.text) !== d.display)
+    .map((d) => `${JSON.stringify(d.text)}: want ${d.display} (${d.note})`);
+  assert.equal(bad.length, 0, bad.join("\n"));
+});
+
+test("without a viewer language the advertised languages are only sorted", () => {
+  const c = byId("languages-viewer-first");
+  assert.deepEqual(c.expect.languageCodes, ["en", "de"]);
+  assert.equal(ranking.rowFacts(c.stream, "").factsLine, "WEB · H.264 · 4.4 GB · 33 seeders · DE EN");
+  assert.equal(ranking.rowFacts(c.stream, " EN ").factsLine, c.expect.factsLine);
+});
+
+test("with the audio language left on Original the row lists the browser's language first, as the apps use the device's", () => {
+  const c = byId("languages-viewer-first");
+  const real = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const browser = (language, languages) =>
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: { language, languages } });
+  try {
+    browser("en-GB", ["en-GB", "de"]);
+    assert.equal(ranking.rowViewerLanguage(""), "en");
+    assert.equal(ranking.rowFacts(c.stream, ranking.rowViewerLanguage("")).factsLine, c.expect.factsLine);
+    assert.equal(ranking.rowViewerLanguage("de"), "de", "a chosen audio language still leads");
+    browser("", ["pt-BR"]);
+    assert.equal(ranking.rowViewerLanguage(""), "pt");
+    browser("", []);
+    assert.equal(ranking.rowViewerLanguage(""), "", "no language known: the codes stay sorted");
+  } finally {
+    Object.defineProperty(globalThis, "navigator", real);
+  }
+});
+
+test("seeder counts group thousands the same way on every platform", () => {
+  assert.equal(ranking.seedersText(1), "1 seeder");
+  assert.equal(ranking.seedersText(0), "0 seeders");
+  assert.equal(ranking.seedersText(1402), "1,402 seeders");
+  assert.equal(ranking.seedersText(12804), "12,804 seeders");
+  assert.equal(ranking.seedersText(1000000), "1,000,000 seeders");
+});
+
+test("a screen reader hears the formats spelled out, in the Apple rows' words", () => {
+  const spoken = (id) => ranking.spokenRowFacts(ranking.rowFacts(byId(id).stream, viewer));
+  // The same three literals the Apple runner checks (app/Tests/SourceRowFactsTests.swift).
+  assert.equal(spoken("sample-09-harborline-4k-seeds"),
+    "Dolby Vision, HDR10 plus, Dolby Atmos 5.1, web, HEVC, 18.4 gigabytes, 212 seeders, English, Spanish");
+  assert.equal(spoken("sample-11-harborline-4k-dts-hd-ma"),
+    "HDR10, DTS-HD Master Audio 7.1, Blu-ray, HEVC, 31.9 gigabytes, 87 seeders, Spanish");
+  assert.equal(spoken("sample-13-harborline-hdcam"), "cam, H.264, 1.4 gigabytes, 320 seeders");
+  assert.equal(spoken("sample-01-lantern-4k-remux"), "Dolby Vision, HDR10, Dolby Atmos 7.1, Remux, HEVC, 61.7 gigabytes");
+  const pill = (text) => ranking.spokenRowFacts({ quality: null, pills: [text], facts: [], factsLine: "", showsCached: false });
+  for (const [text, words] of [["DD+ 5.1", "Dolby Digital Plus 5.1"], ["DD 5.1", "Dolby Digital 5.1"],
+    ["TRUEHD 7.1", "Dolby TrueHD 7.1"], ["DTS-HD 5.1", "DTS-HD 5.1"], ["AAC", "AAC"], ["TELESYNC", "telesync"],
+    ["R5", "R5"], ["HDR", "HDR"]]) {
+    assert.equal(pill(text), words, text);
+  }
+});
+
+test("row pills and facts skip a leaked add-on template, while ranking and the filters read the text as before", () => {
+  // A broken add-on template can leak "{...}" into the stream text. The row's pills and facts leave it out.
+  const leaked = { url: "https://media.invalid/leak",
+    name: "Lantern {stream.audio == 'atmos' ? 'ATMOS' : ''} {cannot_apply_modifier_to_null(replace('2160p','4k'))}",
+    description: "Saltwater.Meridian.2026.720p.WEB-DL.x264.AAC.mkv\n1.2 GB" };
+  assert.deepEqual(ranking.rowFacts(leaked, viewer).pills, ["AAC"]);
+  assert.equal(ranking.rowFacts(leaked, viewer).factsLine, "WEB · H.264 · 1.2 GB");
+  // Ranking, the auto-pick and the Streams filters keep today's reading: braces count as plain punctuation.
+  const unbraced = { ...leaked, name: leaked.name.replace(/[{}]/g, " ") };
+  for (const read of [ranking.score, ranking.resolutionOf, ranking.isWebReady]) {
+    assert.deepEqual(read(leaked), read(unbraced), `${read.name} reads the braces as before`);
+  }
+  const groups = [{ transportUrl: "a", addonName: "A", streams: [{ url: "https://media.invalid/u", name: "Uncached ⏳ {instant}" }] }];
+  const kept = ranking.applyStreamFilters(groups, { hideWords: "", requireWords: "instant", safetyFilter: "off" });
+  assert.equal(kept[0].streams.length, 1, "a required word inside braces still matches");
+  // The facts read the name without its container, so a ".ts" file is not a TeleSync release.
+  assert.deepEqual(ranking.flavorTags({ infoHash: "ab", name: "Saltwater.Meridian.2026.x264.ts" }), ["H.264"]);
+  // Browsers cannot demux Matroska: the auto-pick must still see ".mkv" in the description.
+  assert.equal(ranking.isWebReady(leaked), false);
+});
+
+test("a change to the shared fixture alone still runs this runner, on pull requests and on main", () => {
+  // This runner is part of npm test in the source contracts workflow; the workflow runs only for listed paths.
+  const workflow = readFileSync(new URL("../../../.github/workflows/source-contracts.yml", import.meta.url), "utf8");
+  const lists = {};
+  let trigger = null;
+  let inPaths = false;
+  for (const line of workflow.split("\n")) {
+    if (/^jobs:/.test(line)) break;
+    const opened = /^  ([a-z_]+):/.exec(line);
+    if (opened) [trigger, inPaths] = [opened[1], false];
+    else if (/^    paths:\s*$/.test(line)) inPaths = true;
+    else if (/^    \S/.test(line)) inPaths = false;
+    const item = inPaths && /^ {6}- ["']?([^"']+)["']?\s*$/.exec(line);
+    if (item) (lists[trigger] ??= []).push(item[1]);
+  }
+  for (const name of ["pull_request", "push"]) {
+    assert.ok(lists[name]?.includes("webapp/**"), `${name} still lists the web app`);
+    assert.ok(lists[name].includes("test/fixtures/source-row-facts-v1.json"), `${name} lists the shared fixture`);
+  }
+});
