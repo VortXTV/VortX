@@ -681,7 +681,9 @@ class VortXAccountViewModel(private val sync: VortXSyncManager) : ViewModel() {
 
     // ---- Signed-in actions ----
 
-    /// Manual "Sync now": the documented recommended path (union both ways, then push).
+    /// Manual "Sync now": the documented recommended path (union both ways, then push). An upload this
+    /// account already has queued or sending is not a failure: Syncing stays up while the manager waits
+    /// for it, then the note says synced, still waiting, or couldn't sync.
     fun syncNow() {
         if (_syncing.value || _postAuthCompleting.value) return
         sync.pendingInteractiveProbeOwner()?.let { owner ->
@@ -696,9 +698,13 @@ class VortXAccountViewModel(private val sync: VortXSyncManager) : ViewModel() {
         val admit = sync.captureLocalLibraryMutationAdmission()
         viewModelScope.launch {
             try {
-                val pushed = sync.mergeBoth()
+                val outcome = sync.mergeBothForSyncNow()
                 admit?.invoke {
-                    _syncNotice.value = sync.syncProblem.value ?: if (pushed) "Synced." else SYNC_RETRY_NOTICE
+                    _syncNotice.value = sync.syncProblem.value ?: when (outcome) {
+                        VortXSyncManager.ManualSyncOutcome.COMPLETED -> "Synced."
+                        VortXSyncManager.ManualSyncOutcome.PENDING -> SYNC_WAITING_NOTICE
+                        VortXSyncManager.ManualSyncOutcome.FAILED -> SYNC_RETRY_NOTICE
+                    }
                     true
                 }
             } catch (cancel: CancellationException) { throw cancel }
@@ -766,6 +772,8 @@ class VortXAccountViewModel(private val sync: VortXSyncManager) : ViewModel() {
         const val AUTH_RETRY_NOTICE = "Could not complete this account action. Your saved data is preserved. Please try again."
         const val POST_AUTH_RETRY_NOTICE = "Signed in. Sync could not finish. Your saved data is preserved. Try Sync now again."
         const val SYNC_RETRY_NOTICE = "Couldn't sync right now. Your saved data is preserved. Try Sync now again."
+        /** The approved Apple text for a Sync now whose upload is still queued (SyncSettingsView, BackupExportView). */
+        const val SYNC_WAITING_NOTICE = "Your changes are still waiting to sync. Try again shortly."
         const val RECONCILE_RETRY_NOTICE = "Couldn't finish syncing. Your saved data is preserved. Choose an option to retry."
         const val MIN_PASSWORD_LENGTH = 8
         const val QR_POLL_INTERVAL_MS = 2_000L
