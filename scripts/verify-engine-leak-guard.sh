@@ -430,6 +430,7 @@ put_text() { # <repo> <path>...: plain text at each path, no header bytes of any
 ARCHIVE_NAMES="dist/app.zip dist/OTHER.ZIP libs/engine.aar out/app.apk out/app.aab out/VortX.ipa
 libs/engine.jar pkg/engine.tar pkg/engine.tgz pkg/engine.tar.gz pkg/engine.tar.xz
 pkg/engine.tar.zst pkg/engine.7z pkg/engine.xz pkg/engine.gz pkg/engine.zst
+pkg/engine.bz2 pkg/engine.TBZ2 pkg/engine.tar.bz2 pkg/engine.rar pkg/engine.lz4
 Frameworks/VortX.framework/VortX Symbols/VortX.app.dSYM/Contents/Info.plist
 build/prelocalize.zip build/localized-objects.zip build/vortx-engine-1.2.3.zip"
 new_repo artnames
@@ -442,11 +443,39 @@ probe_expect artnames name $ARCHIVE_NAMES
 push_expect_artifact artnames "archive and package names are refused at push time" ""
 
 # Header bytes the shell's printf cannot place: a PE image whose header sits at a chosen offset,
-# a tar archive, zip data behind a shell stub, and a small jar. Arguments: pe <out> <header
-# offset> <blob size> <signature>; tar <out>; stubzip <out> <shape>; jar <out> <version>.
+# a tar archive, zip data behind a shell stub, a small jar, and the compressed and archive formats
+# of the fmt kind. Arguments: pe <out> <header offset> <blob size> <signature>; tar <out>; stubzip
+# <out> <shape>; jar <out> <version>; fmt <out> <format>.
 MKBIN_PY='
-import io, sys
+import io, struct, sys
 kind, out = sys.argv[1], sys.argv[2]
+TEXT = b"plain text, nothing packed inside\n"
+STUB = b"#!/bin/sh\nexit 0\n"
+# Real frames of TEXT, as zstd --no-check, lz4 and lz4 -l write them, and the first header bytes
+# of a RAR 4, a RAR 5 and a 7z archive.
+ZSTD_FRAME = bytes.fromhex("28b52ffd2022110100706c61696e20746578742c206e6f7468696e67207061636b6564"
+                           "20696e736964650a")
+LZ4_FRAME = bytes.fromhex("04224d186440a722000080706c61696e20746578742c206e6f7468696e672070616"
+                          "36b656420696e736964650a00000000b3d241c7")
+LZ4_LEGACY = bytes.fromhex("02214c1824000000f013706c61696e20746578742c206e6f7468696e67207061636b"
+                           "656420696e736964650a")
+RAR4 = b"Rar!\x1a\x07\x00\xcf\x90\x73\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00"
+RAR5 = b"Rar!\x1a\x07\x01\x00\x33\x92\xb5\xe5\x0a\x01\x05\x06\x00\x05\x01\x01\x80\x80\x00"
+SEVENZ = b"7z\xbc\xaf\x27\x1c\x00\x04" + bytes(24)
+def v7_tar():
+    # A ustar archive with its magic, version and every later header field cleared, and the
+    # checksum written again: the pre-POSIX layout, which GNU tar and bsdtar still read.
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as t:
+        info = tarfile.TarInfo("lib/libvortx_ffi.so")
+        info.size = len(TEXT)
+        t.addfile(info, io.BytesIO(TEXT))
+    tar = bytearray(buf.getvalue())
+    tar[257:500] = bytes(243)
+    tar[148:156] = b" " * 8
+    tar[148:156] = b"%06o\0 " % sum(tar[:512])
+    return bytes(tar)
 if kind == "pe":
     at, size, sig = int(sys.argv[3], 0), int(sys.argv[4], 0), sys.argv[5].encode()
     data = bytearray(size)
@@ -515,9 +544,16 @@ elif kind == "stubzip":
         z = local_entries([("assets/data.bin", macho)]) + build([("docs/readme.txt", b"hello\n")])
     elif how == "loc-only":
         z = local_entries([("assets/data.bin", macho)])
+    elif how == "nested":
+        # A deflated member that is itself an installer: a stub, then zip data holding the
+        # library. Deflate hides the inner signatures from a read of the outer blob.
+        inner = STUB + bytes(build([("lib/arm64-v8a/libvortx_ffi.so", TEXT)]))
+        z = build([("tools/install.sh", inner)])
+    elif how == "nested-rar":
+        z = build([("tools/install.sh", STUB + RAR5)])
     else:
         sys.exit("mkbin: unknown stubzip shape " + how)
-    data = b"#!/bin/sh\nexit 0\n" + bytes(z)
+    data = STUB + bytes(z)
     if how == "trailing":
         data += b"x" * (70 << 10)
     if how == "straddle":
@@ -532,6 +568,31 @@ elif kind == "jar":
         z.writestr("org/gradle/wrapper/GradleWrapperMain.class",
                    b"\xca\xfe\xba\xbe" + sys.argv[3].encode())
     data = buf.getvalue()
+elif kind == "fmt":
+    import bz2
+    how = sys.argv[3]
+    formats = {
+        "bzip2": lambda: bz2.compress(TEXT),
+        # An empty stream first: bzip2 -d reads on into the next one.
+        "bzip2-empty-first": lambda: bz2.compress(b"") + bz2.compress(TEXT),
+        # Skippable frames, at both ends of their magic range, in front of a real frame. zstd
+        # and lz4 share the range and both skip the frame.
+        "zstd-skippable": lambda: struct.pack("<LL", 0x184D2A5F, 4) + b"skip" + ZSTD_FRAME,
+        "lz4-skippable": lambda: struct.pack("<LL", 0x184D2A50, 4) + b"skip" + LZ4_FRAME,
+        # The v0.7 frame magic, which zstd still decodes.
+        "zstd-legacy": lambda: b"\x27\xb5\x2f\xfd" + ZSTD_FRAME[4:],
+        "lz4": lambda: LZ4_FRAME,
+        "lz4-legacy": lambda: LZ4_LEGACY,
+        "rar4": lambda: RAR4,
+        "rar5": lambda: RAR5,
+        "v7-tar": v7_tar,
+        # unrar and 7-Zip find their archives behind a stub, the way self-extractors work.
+        "rar-stub": lambda: STUB + RAR5,
+        "7z-stub": lambda: STUB + SEVENZ,
+    }
+    if how not in formats:
+        sys.exit("mkbin: unknown fmt " + how)
+    data = formats[how]()
 else:
     sys.exit("mkbin: unknown kind " + kind)
 with open(out, "wb") as f:
@@ -598,8 +659,12 @@ probe_silent artmz "text starting MZ, an MZ blob without a PE header and notes q
 # directory does not list, which `zip -FF` recovers: a second archive before the last one
 # (two), a local entry outside the directory (orphan), local entries with no directory at all
 # (loc-only).
+#
+# An installer packed inside an installer counts as well: a deflated member that is itself a
+# stub followed by zip data holding the library (nested), or by RAR data (nested-rar). Deflate
+# hides the inner signatures from a read of the outer blob, so the probe has to read the member.
 ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large straddle
-trailing cd-stored two orphan loc-only"
+trailing cd-stored two orphan loc-only nested nested-rar"
 new_repo artzip
 mkdir -p "$tmp/artzip/tools"
 for shape in $ZIP_SHAPES text; do
@@ -618,7 +683,8 @@ for pair in "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
             "straddle.sh:libvortx_ffi.so" "trailing.sh:cannot be listed" \
             "cd-stored.sh:local header differs from the central directory (method)" \
             "two.sh:2 end-of-central-directory records" "orphan.sh:that no listed member starts at" \
-            "loc-only.sh:cannot be listed"; do
+            "loc-only.sh:cannot be listed" "nested.sh:member tools/install.sh holds zip data" \
+            "nested-rar.sh:member tools/install.sh holds RAR data"; do
     file="${pair%%:*}"
     reason="${pair#*:}"
     if printf '%s\n' "$zip_out" | grep -F "tools/$file" | grep -v '^ARTIFACT ' | grep -qF "$reason"; then
@@ -674,6 +740,35 @@ git -C "$tmp/artlfs" commit --quiet -m "pointers"
 probe_expect artlfs magic assets/newline.bin assets/space.bin assets/nbsp.bin \
     assets/wide-space.bin assets/git-media.bin
 push_expect_artifact artlfs "LFS pointers after white space or with the git-media version are refused at push time" ""
+
+# More compressed and archive formats under innocent names: bzip2 (BZh, a block size digit and
+# the block magic, or the end-of-stream magic of an empty stream that bzip2 -d reads past), zstd
+# and lz4 skippable frames in front of a real frame, the zstd v0.7 frame, lz4 frames and legacy
+# frames, RAR 4 and RAR 5, and a pre-POSIX (v7) tar with no ustar magic but a valid header
+# checksum. RAR and 7z data behind a stub counts too: unrar and 7-Zip find it there, the way
+# self-extractors work.
+FORMATS_MAGIC="bzip2 bzip2-empty-first zstd-skippable lz4-skippable zstd-legacy lz4 lz4-legacy
+rar4 rar5 v7-tar"
+FORMATS_STUB="rar-stub 7z-stub"
+new_repo artformats
+mkdir -p "$tmp/artformats/assets" "$tmp/artformats/tools"
+formats_magic=""
+for fmt in $FORMATS_MAGIC; do
+    mkbin fmt "$tmp/artformats/assets/$fmt.bin" "$fmt"
+    formats_magic="$formats_magic assets/$fmt.bin"
+done
+formats_stub=""
+for fmt in $FORMATS_STUB; do
+    mkbin fmt "$tmp/artformats/tools/$fmt.sh" "$fmt"
+    formats_stub="$formats_stub tools/$fmt.sh"
+done
+git -C "$tmp/artformats" add -A
+git -C "$tmp/artformats" commit --quiet -m "more packed assets"
+# shellcheck disable=SC2086
+probe_expect artformats magic $formats_magic
+# shellcheck disable=SC2086
+probe_expect artformats archive $formats_stub
+push_expect_artifact artformats "bzip2, zstd, lz4, RAR, v7 tar and stub-prefixed RAR and 7z data are refused at push time" ""
 
 # The artifact baseline lists blobs already public, as "<blob-oid> <path> # <reason>". CI filters
 # probe output through it with the scanner's artifact-baseline mode. The key is the exact blob
