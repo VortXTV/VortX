@@ -88,9 +88,92 @@ private typealias C = SubtitleTimingContract
     check(coordinator.state == .hand(Fixture.record(0.5, .none)), "the later step decides the timing")
 }
 
+@MainActor private func endPlaybackRemovesPreparedFiles() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    let file = coordinator.makeLocalFile(Data("1\n00:00:01,000 --> 00:00:02,000\nx\n".utf8), format: "srt")
+    mountAndShow(coordinator, player, key: Fixture.keyA, url: Fixture.urlA, prepares: true)
+    coordinator.didReceive(.verdict(url: Fixture.urlA, Fixture.rate(shiftMs: 1430)))
+    coordinator.nudge(0.3)
+    player.runJobs()
+    let prepared = player.preparedFiles
+    check(file.map { FileManager.default.fileExists(atPath: $0.path) } == true, "the viewer's own file is on the device")
+    check(prepared.count == 1 && prepared.allSatisfy { FileManager.default.fileExists(atPath: $0.path) },
+          "the engine's corrected file is on the device")
+    coordinator.endPlayback()
+    check(file.map { !FileManager.default.fileExists(atPath: $0.path) } == true, "closing the player removes the own file")
+    check(prepared.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) },
+          "closing the player removes the prepared timing files")
+}
+
+@MainActor private func endPlaybackDropsALateFile() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    mountAndShow(coordinator, player, key: Fixture.keyA, url: Fixture.urlA, prepares: true)
+    coordinator.didReceive(.verdict(url: Fixture.urlA, Fixture.rate(shiftMs: 1430)))
+    coordinator.nudge(0.3)
+    let folder = SubtitleTimingCoordinator.localFileFolder.path
+    let before = Set((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [])
+    coordinator.endPlayback()
+    player.runJobs()
+    check(player.prepared.isEmpty, "a file written after the player closed is never mounted")
+    let added = Set((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []).subtracting(before)
+    check(added.isEmpty, "a file written after the player closed does not stay on the device: \(added.sorted())")
+}
+
+@MainActor private func endPlaybackKeepsTheHandTiming() {
+    let defaults = freshDefaults()
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player, defaults: defaults)
+    mountAndShow(coordinator, player, key: Fixture.keyA, url: Fixture.urlA)
+    coordinator.didReceive(.verdict(url: Fixture.urlA, .noReference))
+    coordinator.nudge(0.3)
+    coordinator.endPlayback()
+    let next = FakePlayer()
+    let later = makeCoordinator(next, defaults: defaults)
+    mountAndShow(later, next, key: Fixture.keyA, url: Fixture.urlA)
+    check(later.status == C.ST_HAND.filled(d: "+0.3"), "the debounced hand timing is written when the player closes")
+}
+
+@MainActor private func leftoverFilesAreSweptOnCreation() {
+    let folder = SubtitleTimingCoordinator.localFileFolder
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let leftover = folder.appendingPathComponent("leftover-\(UUID().uuidString).srt")
+    check(FileManager.default.createFile(atPath: leftover.path, contents: Data("x".utf8)),
+          "a file an earlier run left behind exists")
+    try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)], ofItemAtPath: leftover.path)
+    let player = FakePlayer()
+    let live = makeCoordinator(player)
+    let current = live.makeLocalFile(Data("1\n00:00:01,000 --> 00:00:02,000\nx\n".utf8), format: "srt")
+    _ = makeCoordinator(FakePlayer())
+    check(!FileManager.default.fileExists(atPath: leftover.path), "a new coordinator removes files an earlier run left behind")
+    check(current.map { FileManager.default.fileExists(atPath: $0.path) } == true,
+          "a new coordinator keeps the files of a player still open in this run")
+    live.endPlayback()
+}
+
+@MainActor private func preparedFilesAreOwnerOnly() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    guard let file = coordinator.makeLocalFile(Data("1\n00:00:01,000 --> 00:00:02,000\nx\n".utf8), format: "srt") else {
+        check(false, "a prepared file is written")
+        return
+    }
+    let attributes = try? FileManager.default.attributesOfItem(atPath: file.path)
+    let mode = (attributes?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+    check(mode == 0o600, "a prepared file is readable by this app only (mode \(String(mode, radix: 8)))")
+    check(contents(file) == Data("1\n00:00:01,000 --> 00:00:02,000\nx\n".utf8), "a prepared file holds exactly its bytes")
+    coordinator.endPlayback()
+}
+
 @MainActor func runLifecycleCoordinatorTests() {
     group("an unconfirmed Use original timing changes nothing", unconfirmedUseOriginalChangesNothing)
     group("an unconfirmed reset with the setting off says this player cannot check", unconfirmedResetWithTheSettingOff)
     group("an unconfirmed Back to automatic reselects the original and starts nothing", unconfirmedBackToAutomatic)
     group("a reset failure after a later event keeps the pick's mount", staleResetFailureKeepsTheMount)
+    group("closing the player removes its subtitle files", endPlaybackRemovesPreparedFiles)
+    group("a file written after the player closed is removed", endPlaybackDropsALateFile)
+    group("closing the player writes the debounced hand timing", endPlaybackKeepsTheHandTiming)
+    group("files an earlier run left behind are removed", leftoverFilesAreSweptOnCreation)
+    group("prepared files are readable by this app only", preparedFilesAreOwnerOnly)
 }

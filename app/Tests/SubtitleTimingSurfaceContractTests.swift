@@ -253,7 +253,7 @@ private func surfaceContract(_ value: String) -> Bool {
     replacementContract(value) && pendingContract(value) && preservationContract(value) && handlerContract(value)
         && mountContract(value) && embeddedContract(value) && communityContract(value) && stepContract(value)
         && postContract(value) && pageContract(value) && scopeBuilderContract(value) && lateIdentityContract(value)
-        && value.contains("subtitleTiming.flush()")
+        && value.contains("subtitleTiming.flush()") && value.contains("subtitleTiming.endPlayback()")
         && value.contains("@StateObject private var subtitleTiming = SubtitleTimingCoordinator(")
         && value.contains("SubtitleTimingNoticeView(notice: subtitleTiming.notice)")
         && !value.contains("SubtitleOffsetMemory.savedOffset")

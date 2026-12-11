@@ -12378,7 +12378,7 @@ struct TVPlayerView: View {
         refindTask?.cancel(); refindTask = nil; refinding = false   // a settling re-find must not retry into a left player
         directResumeSourceTask?.cancel(); directResumeSourceTask = nil
         directResumeSourceGeneration = UUID()
-        subtitleTiming.flush()   // a debounced hand timing must survive the viewer pressing Back immediately
+        subtitleTiming.endPlayback()   // writes a debounced hand timing at once and removes the load's subtitle files
         invalidateEpisodeResolution()
         eofFrozenAtTerminal = false; terminalAdvanceDeadlineTask?.cancel(); terminalAdvanceDeadlineTask = nil
         invalidateNextEpisodePreparation(reason: "playback exit")

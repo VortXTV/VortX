@@ -107,7 +107,9 @@ compile "$out/engine-double.swift" \
   app/Tests/SubtitleTimingCoordinatorLifecycleTests.swift \
   app/Tests/SubtitleTimingSettingTests.swift \
   app/Tests/SubtitleCandidateFallbackTests.swift -o "$out/coordinator-tests"
-SUBTITLE_TIMING_SURFACE_DEFAULTS="$PWD/$out/surface-defaults" \
+# Prepared timing files go to a temporary folder inside this runner's build folder, never the user's own.
+mkdir -p "$out/coordinator-tmp"
+TMPDIR="$PWD/$out/coordinator-tmp" SUBTITLE_TIMING_SURFACE_DEFAULTS="$PWD/$out/surface-defaults" \
   /usr/bin/sandbox-exec -f "$out/deny-network.sb" "$out/coordinator-tests"
 
 compile app/Tests/SubtitleTimingSurfaceContractTests.swift -o "$out/surface-contract"

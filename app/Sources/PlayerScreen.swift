@@ -12999,7 +12999,7 @@ struct PlayerScreen: View {
             : admittedStopPosition(currentTime, owner: exitLoadToken))
         cancelTerminalFinalityRefresh()
         cancelDirectResumeInventoryRefresh()
-        subtitleTiming.flush()   // a debounced hand timing must survive the viewer leaving immediately
+        subtitleTiming.endPlayback()   // writes a debounced hand timing at once and removes the load's subtitle files
         invalidateEpisodeWorkForExit()
         // Dismissing/rewinding Continue Watching requires proven completion, not
         // a provisional duration or a scrub target that happens to exceed 90%.

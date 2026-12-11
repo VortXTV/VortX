@@ -42,10 +42,11 @@ COORDINATOR_MADE = ("@StateObject private var subtitleTiming = SubtitleTimingCoo
 CANDIDATES_GLUE = "    static func candidates(failedKey: String, language: String, addon: [AddonSubtitle],"
 
 # Calls every surface must make: binding the player, the load boundary, every mount, the player's events, the
-# community seed, the steps, the end of a subtitle, the Timing page and its rows, and the teardown flush.
+# community seed, the steps, the end of a subtitle, the Timing page and its rows, the background flush, and the
+# end of playback (which writes the hand timing and removes the load's subtitle files).
 REQUIRED_CALLS = {
     "bind", "didLoad", "didMount", "didReceive", "communityShiftArrived", "nudge", "subtitleEnded", "page",
-    "perform", "flush",
+    "perform", "flush", "endPlayback",
 }
 HANDLER = "private func subtitleTimingPort("
 # The remote moves the line picker's focus; touch and pointer pick a line directly.

@@ -75,16 +75,48 @@ extension SubtitleTimingCoordinator {
 
     // MARK: - Prepared files
 
-    /// Writes `data` to a new private temporary file; nil when it cannot. The text never leaves the device.
+    /// The private temporary folder prepared subtitles are written to.
+    nonisolated static var localFileFolder: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("vortx-subtitle-timing", isDirectory: true)
+    }
+
+    /// When this run first made a coordinator: a prepared file older than that was left by an earlier run.
+    nonisolated private static let firstCoordinator = Date()
+
+    /// Removes the prepared files an earlier run left behind (it crashed, or quit during its last title). Files
+    /// this run wrote stay with the load that owns them.
+    nonisolated static func removeLeftoverLocalFiles() {
+        let started = firstCoordinator
+        let manager = FileManager.default
+        let key = URLResourceKey.contentModificationDateKey
+        guard let files = try? manager.contentsOfDirectory(at: localFileFolder, includingPropertiesForKeys: [key]) else { return }
+        for file in files {
+            guard let modified = (try? file.resourceValues(forKeys: [key]))?.contentModificationDate,
+                  modified < started else { continue }
+            try? manager.removeItem(at: file)
+        }
+    }
+
+    /// Writes `data` to a new temporary file only this app can read (created exclusively, never through a
+    /// link); nil when it cannot. The text never leaves the device.
     nonisolated static func writeLocalFile(_ data: Data, format: String) -> URL? {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vortx-subtitle-timing", isDirectory: true)
+        let directory = localFileFolder
         let suffix = ["srt", "vtt", "ass"].contains(format) ? format : "srt"
         let file = directory.appendingPathComponent(UUID().uuidString + "." + suffix)
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: file, options: .atomic)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
         } catch {
+            return nil
+        }
+        let descriptor = file.path.withCString { open($0, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600) }
+        guard descriptor >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.close()
+        } catch {
+            try? FileManager.default.removeItem(at: file)
             return nil
         }
         return file

@@ -136,6 +136,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         machine = SubtitleTimingMachine(context: SubtitleTimingContext(
             settingOn: true, communityGate: false, playerCanCheck: false, delayAvailable: false, postsCommunity: false))
         status = machine.statusText
+        Self.removeLeftoverLocalFiles()
     }
 
     // MARK: - Surface calls
@@ -262,13 +263,22 @@ final class SubtitleTimingCoordinator: ObservableObject {
         send(.chooseRatio(ratio))
     }
 
-    /// Writes a debounced hand timing now (teardown, backgrounding).
+    /// Writes a debounced hand timing now (backgrounding).
     func flush() {
         saves.flush()
     }
 
+    /// The player closed: the debounced hand timing is written, work still in flight never lands, and the
+    /// load's subtitle files leave the device (design S6: a viewer's own file is not kept after the title).
+    func endPlayback() {
+        saves.flush()
+        dropWorkInFlight()
+        removeLocalFiles()
+    }
+
     /// Writes a prepared subtitle to a private temporary file, for a player that mounts local files only. The
-    /// files of a load are removed when the next load starts; the text never leaves the device.
+    /// files of a load are removed when the next load starts or the player closes; the text never leaves the
+    /// device.
     func makeLocalFile(_ data: Data, format: String) -> URL? {
         guard let file = Self.writeLocalFile(data, format: format) else { return nil }
         localFiles.append(file)
