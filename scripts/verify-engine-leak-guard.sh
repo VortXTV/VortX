@@ -443,9 +443,10 @@ probe_expect artnames name $ARCHIVE_NAMES
 push_expect_artifact artnames "archive and package names are refused at push time" ""
 
 # Header bytes the shell's printf cannot place: a PE image whose header sits at a chosen offset,
-# a tar archive, zip data behind a shell stub, a small jar, and the compressed and archive formats
-# of the fmt kind. Arguments: pe <out> <header offset> <blob size> <signature>; tar <out>; stubzip
-# <out> <shape>; jar <out> <version>; fmt <out> <format>.
+# a tar archive, zip data behind a shell stub, a small jar, the compressed and archive formats
+# of the fmt kind, and PNG images whose pixels hold zip signatures. Arguments: pe <out> <header
+# offset> <blob size> <signature>; tar <out>; stubzip <out> <shape>; jar <out> <version>; fmt
+# <out> <format>; png <out> <shape>.
 MKBIN_PY='
 import io, struct, sys
 kind, out = sys.argv[1], sys.argv[2]
@@ -551,9 +552,23 @@ elif kind == "stubzip":
         z = build([("tools/install.sh", inner)])
     elif how == "nested-rar":
         z = build([("tools/install.sh", STUB + RAR5)])
+    elif how == "local-straddle":
+        z = local_entries([("assets/data.bin", macho)])
+    elif how in ("eocd-straddle", "central-straddle"):
+        # The local header names a method no zip tool knows, so only the directory and its end
+        # record tell the probe this is zip data.
+        z = build([("assets/data.bin", macho)])
+        z[8:10] = (0x4b1d).to_bytes(2, "little")
     else:
         sys.exit("mkbin: unknown stubzip shape " + how)
     data = STUB + bytes(z)
+    # Pad the stub so a record crosses the 1 MiB mark, where the probe moves from one read to the
+    # next: a local header 10 bytes in, an end record 10 bytes in, a directory header 2 bytes in.
+    cross = {"local-straddle": (b"PK\x03\x04", 10), "eocd-straddle": (b"PK\x05\x06", 10),
+             "central-straddle": (b"PK\x01\x02", 2)}.get(how)
+    if cross:
+        at = len(STUB) + bytes(z).find(cross[0])
+        data = STUB + b"#" * ((1 << 20) - cross[1] - at) + bytes(z)
     if how == "trailing":
         data += b"x" * (70 << 10)
     if how == "straddle":
@@ -593,6 +608,47 @@ elif kind == "fmt":
     if how not in formats:
         sys.exit("mkbin: unknown fmt " + how)
     data = formats[how]()
+elif kind == "png":
+    # A real PNG: signature, IHDR, one IDAT and IEND, with valid CRCs. The IDAT stream is stored
+    # (zlib level 0), so the scanline bytes sit in the file as they are, the way bytes that
+    # happen to spell a zip signature sit in a real image. The payload replaces the first pixels.
+    import zipfile, zlib
+    how = sys.argv[3]
+    def local(version=20, flags=0, method=8, nlen=8):
+        return (b"PK\x03\x04" + struct.pack("<2B4HL2L2H", version, 0, flags, method, 0, 0, 0, 0, 0,
+                                             nlen, 0) + b"name.txt")
+    def eocd(cd_size, cd_offset):
+        return b"PK\x05\x06" + struct.pack("<4H2LH", 0, 0, 1, 1, cd_size, cd_offset, 0)
+    zipped = io.BytesIO()
+    with zipfile.ZipFile(zipped, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("lib/arm64-v8a/libvortx_ffi.so", TEXT)
+    payloads = {
+        # A local header with one implausible field each: a method no zip tool knows, a name
+        # that runs past the end of the blob, a version past 6.3, a reserved flag bit.
+        "local-method": local(method=0x4b1d), "local-method-large": local(method=0x4b1d),
+        "local-name": local(nlen=0xfff0), "local-version": local(version=200),
+        "local-flags": local(flags=0x8000),
+        # An end record whose directory does not fit before it, and one whose directory fits
+        # but does not start with a directory header.
+        "eocd-outside": eocd(0x100, 0x7fff0000), "eocd-nodir": eocd(40, 9),
+        # A real zip holding the library, inside the pixels.
+        "zip": zipped.getvalue(),
+    }
+    if how not in payloads:
+        sys.exit("mkbin: unknown png shape " + how)
+    width, rows = 1024, (5800 if how.endswith("-large") else 8)
+    base = bytes(x * 7 & 0xff for x in range(width * 3))
+    raw = bytearray()
+    for y in range(rows):
+        raw += b"\0" + base.translate(bytes((i + 3 * y) & 0xff for i in range(256)))
+    raw[1:1 + len(payloads[how])] = payloads[how]
+    def chunk(tag, body):
+        return (struct.pack(">L", len(body)) + tag + body
+                + struct.pack(">L", zlib.crc32(tag + body)))
+    data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2L5B", width, rows, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 0)) + chunk(b"IEND", b""))
+    if payloads[how] not in data:
+        sys.exit("mkbin: the png payload did not survive the IDAT stream")
 else:
     sys.exit("mkbin: unknown kind " + kind)
 with open(out, "wb") as f:
@@ -663,8 +719,14 @@ probe_silent artmz "text starting MZ, an MZ blob without a PE header and notes q
 # An installer packed inside an installer counts as well: a deflated member that is itself a
 # stub followed by zip data holding the library (nested), or by RAR data (nested-rar). Deflate
 # hides the inner signatures from a read of the outer blob, so the probe has to read the member.
+#
+# The probe opens zip data only where a plausible local header or end record sits, and decides
+# that while it streams the blob, so a record that crosses the 1 MiB read boundary must still be
+# seen whole: a local header (local-straddle), an end record whose local header is implausible
+# (eocd-straddle), and the directory header that end record points at (central-straddle).
 ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large straddle
-trailing cd-stored two orphan loc-only nested nested-rar"
+trailing cd-stored two orphan loc-only nested nested-rar local-straddle eocd-straddle
+central-straddle"
 new_repo artzip
 mkdir -p "$tmp/artzip/tools"
 for shape in $ZIP_SHAPES text; do
@@ -684,7 +746,10 @@ for pair in "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
             "cd-stored.sh:local header differs from the central directory (method)" \
             "two.sh:2 end-of-central-directory records" "orphan.sh:that no listed member starts at" \
             "loc-only.sh:cannot be listed" "nested.sh:member tools/install.sh holds zip data" \
-            "nested-rar.sh:member tools/install.sh holds RAR data"; do
+            "nested-rar.sh:member tools/install.sh holds RAR data" \
+            "local-straddle.sh:cannot be listed" \
+            "eocd-straddle.sh:local header differs from the central directory (method)" \
+            "central-straddle.sh:local header differs from the central directory (method)"; do
     file="${pair%%:*}"
     reason="${pair#*:}"
     if printf '%s\n' "$zip_out" | grep -F "tools/$file" | grep -v '^ARTIFACT ' | grep -qF "$reason"; then
@@ -721,6 +786,40 @@ git -C "$tmp/artzipmethod" add -A
 git -C "$tmp/artzipmethod" commit --quiet -m "notes"
 probe_expect artzipmethod archive docs/notes.txt
 push_expect_artifact artzipmethod "a member whose local header method differs from the directory is refused at push time" ""
+
+# A zip signature can turn up in a genuine image by chance: in a 12 MB PNG, PK\003\004 or
+# PK\005\006 at any offset comes up about once in 180 images. Such a hit counts only when it is
+# plausible zip data: a local header with a version up to 6.3, no reserved flag bit, a method zip
+# tools know and a name that fits in the blob, or an end record whose directory fits before it
+# and starts with a directory header. Each image below is a real PNG whose pixels carry a
+# signature with one implausible field, and must pass, the large one too, past the size the
+# probe opens. A real zip in the pixels is still refused.
+PNG_CHANCE="local-method local-name local-version local-flags eocd-outside eocd-nodir
+local-method-large"
+new_repo artpng
+mkdir -p "$tmp/artpng/screens"
+for shape in $PNG_CHANCE; do
+    mkbin png "$tmp/artpng/screens/$shape.png" "$shape"
+done
+git -C "$tmp/artpng" add -A
+git -C "$tmp/artpng" commit --quiet -m "screenshots"
+probe_silent artpng "PNG images holding implausible zip signatures by chance"
+out="$(cd "$tmp/artpng" && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin main 2>&1)"
+rc=$?
+if [ "$rc" -eq 0 ] && ! printf '%s' "$out" | grep -qE 'PUSH BLOCKED|ARTIFACT|engine leak guard'; then
+    ok "artifacts: PNG images holding implausible zip signatures push cleanly"
+else
+    bad "artifacts: PNG images holding implausible zip signatures: push exit $rc"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+fi
+
+new_repo artpngzip
+mkdir -p "$tmp/artpngzip/screens"
+mkbin png "$tmp/artpngzip/screens/shot.png" zip
+git -C "$tmp/artpngzip" add -A
+git -C "$tmp/artpngzip" commit --quiet -m "screenshot"
+probe_expect artpngzip archive screens/shot.png
+push_expect_artifact artpngzip "a real zip inside the pixels of a PNG is refused at push time" ""
 
 # Git LFS pointers the way git-lfs reads them. It decodes the first 1024 bytes of a blob after
 # trimming leading Unicode white space, wants git-media, hawser or git-lfs anywhere in them,
