@@ -24,6 +24,7 @@ enum GlassTierTests {
             roleCaps()
             liquidTints()
             tintFills()
+            ownedShadows()
             sourceContracts(root: root)
         }
         if failures.isEmpty {
@@ -178,6 +179,16 @@ enum GlassTierTests {
         }
     }
 
+    /// r2 L6 and 2.4: VortX draws a shadow or glow of its own only on the tiers whose shadow layer is ours.
+    /// Frost and Tint use our tokens; on Liquid the system glass draws the only shadow (no double shadows);
+    /// Solid (Effects Off, Reduce Transparency, Increase Contrast) draws none.
+    private static func ownedShadows() {
+        check(!VortXGlassGate.ownsShadow(.solid), "Solid draws no shadow of ours")
+        check(VortXGlassGate.ownsShadow(.tint), "Tint keeps our shadow tokens")
+        check(VortXGlassGate.ownsShadow(.frost), "Frost keeps our shadow tokens")
+        check(!VortXGlassGate.ownsShadow(.liquid), "on Liquid the system glass draws the only shadow")
+    }
+
     // MARK: Contrast (WCAG, sRGB)
 
     private static let scrimRGB = [VortXGlass.scrimRGB.r, VortXGlass.scrimRGB.g, VortXGlass.scrimRGB.b]
@@ -266,6 +277,51 @@ enum GlassTierTests {
               "Effects Off removes the profile atmosphere")
         check(!glass.contains("liquidFillScale"), "no VortX fill is stacked over the system glass")
         unassignedGlassStopsAtFrost(root: root, glass: glass)
+        buttonStyleShadows(theme: theme, glass: glass)
+    }
+
+    /// The shared button styles that wrap a glass preset add their own glow. They read the preset's tier and
+    /// create a shadow only through `glassOwnedShadow` with `ownsShadow` of that tier, so Effects Off, Reduce
+    /// Transparency and Increase Contrast leave no shadow and Liquid keeps the system glass's shadow alone.
+    /// Where the primary action's focus glow is not drawn, its focus shows as the outline instead.
+    private static func buttonStyleShadows(theme: String, glass: String) {
+        let styles: [(name: String, marker: String, preset: String, tier: String)] = [
+            ("PrimaryActionStyle", "private struct PrimaryActionContent: View", ".vortxGlassProminent(",
+             "VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false)"),
+            ("HeroPlayButtonStyle", "struct HeroPlayButtonStyle: ButtonStyle", ".vortxGlassProminent(",
+             "VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false)"),
+            ("RowFocusStyle", "private struct RowFocusContent: View", ".vortxGlassRow(",
+             "VortXGlassGate.effective(device: deviceTier, role: .content, hugsTightly: false)"),
+            ("CircleIconButtonStyle", "struct CircleIconButtonStyle: ButtonStyle", "",
+             "VortXGlassGate.effective(device: deviceTier, role: nil, hugsTightly: true)"),
+        ]
+        for style in styles {
+            guard let body = bodies(of: style.marker, in: theme).first else {
+                check(false, "\(style.name) is readable"); continue
+            }
+            check(style.preset.isEmpty || body.contains(style.preset), "\(style.name) wraps its glass preset")
+            check(!body.contains(".shadow("), "\(style.name) creates no shadow of its own outside glassOwnedShadow")
+            check(body.contains("@GlassDeviceTier private var deviceTier") && body.contains(style.tier),
+                  "\(style.name) reads its preset's tier")
+            check(body.contains(".glassOwnedShadow(") && body.contains("VortXGlassGate.ownsShadow("),
+                  "\(style.name) draws its glow only where VortX owns the shadow")
+        }
+        // The presets the styles mirror: the row is content and the disc is an un-roled tight surface.
+        let row = bodies(of: "func vortxGlassRow(focused: Bool)", in: glass).first ?? ""
+        check(row.contains("role: .content") && !row.contains("hugsTightly"), "vortxGlassRow is a content surface")
+        let disc = bodies(of: "func vortxGlassDisc<", in: glass).first ?? ""
+        check(disc.contains("hugsTightly: true") && !disc.contains("role:"), "vortxGlassDisc is an un-roled tight surface")
+        let discLabel = bodies(of: "struct CircleIconDisc: View", in: theme).first ?? ""
+        check(discLabel.contains(".vortxGlassDisc("), "CircleIconButtonStyle's label is the disc preset")
+
+        let helper = bodies(of: "func glassOwnedShadow(", in: theme).first ?? ""
+        check(helper.contains("if drawn") && helper.contains("shadow(color:"), "glassOwnedShadow creates the shadow only when drawn")
+        let primary = bodies(of: "private struct PrimaryActionContent: View", in: theme).first ?? ""
+        check(primary.contains("GlassFocusOutline(") && primary.contains("if !ownsShadow"),
+              "the primary action shows its focus as the outline where its glow is not drawn")
+        let outline = bodies(of: "struct GlassFocusOutline: View", in: theme).first ?? ""
+        check(outline.contains("accentBright") && outline.contains("increaseContrast ? 3 : 2") && outline.contains(".padding(-"),
+              "the focus outline is 2px accentBright outside the shape, 3px under Increase Contrast")
     }
 
     /// Only a surface that names a Liquid-capable role reaches the system glass. `vortxGlass` and the shared
@@ -357,26 +413,35 @@ enum GlassTierTests {
 
     // MARK: Render probe
 
+    private static func renderProbe(expectSolid: Bool) {
+        panelProbe(expectSolid: expectSolid)
+        heroPlayProbe(expectSolid: expectSolid)
+    }
+
+    private static func bitmap<V: View>(_ view: V) -> NSBitmapImageRep? {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1
+        guard let image = renderer.cgImage else { return nil }
+        return NSBitmapImageRep(cgImage: image)
+    }
+
+    private static func sample(_ bitmap: NSBitmapImageRep, _ x: Int, _ y: Int) -> [Int] {
+        guard let colour = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return [] }
+        return [colour.redComponent, colour.greenComponent, colour.blueComponent].map { Int(($0 * 255).rounded()) }
+    }
+
     /// Renders a real bar preset over a black and a white backdrop. Effects Off must give an opaque face
     /// (the same pixel over both) and no shadow (the band under the shape stays exactly the backdrop).
-    private static func renderProbe(expectSolid: Bool) {
+    private static func panelProbe(expectSolid: Bool) {
         func render(_ backdrop: Color) -> NSBitmapImageRep? {
-            let view = ZStack {
+            bitmap(ZStack {
                 backdrop
                 Color.clear.frame(width: 120, height: 48)
                     .vortxGlassPanel(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
-            .frame(width: 240, height: 160)
-            let renderer = ImageRenderer(content: view)
-            renderer.scale = 1
-            guard let image = renderer.cgImage else { return nil }
-            return NSBitmapImageRep(cgImage: image)
+            .frame(width: 240, height: 160))
         }
         guard let dark = render(.black), let bright = render(.white) else { return check(false, "render failed") }
-        func sample(_ bitmap: NSBitmapImageRep, _ x: Int, _ y: Int) -> [Int] {
-            guard let colour = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return [] }
-            return [colour.redComponent, colour.greenComponent, colour.blueComponent].map { Int(($0 * 255).rounded()) }
-        }
         // The shape spans x 60...180, y 56...104. The band 10pt below it is where a drop shadow lands.
         let faceDark = sample(dark, 120, 80), faceBright = sample(bright, 120, 80)
         let belowBright = sample(bright, 120, 114)
@@ -385,6 +450,52 @@ enum GlassTierTests {
             check(belowBright == [255, 255, 255], "Effects Off draws no shadow (\(belowBright) under the shape)")
         } else {
             check(belowBright != [255, 255, 255], "control: a glass panel does draw its shadow (\(belowBright))")
+        }
+    }
+
+    /// HeroPlayButtonStyle wraps the prominent preset in its own resting accent glow. Effects Off (Solid)
+    /// must leave no shadow under the button: the band under it stays exactly the white backdrop. On Frost
+    /// and Tint the glow stays. The control proves the band does catch a glow of that size when one is
+    /// drawn. ImageRenderer does not draw the system glass, so a glow around it would only be cast by the
+    /// label and the band says nothing on Liquid; there `ownsShadow` and the source contract cover it.
+    private static func heroPlayProbe(expectSolid: Bool) {
+        let width: CGFloat = 120, margin: CGFloat = 60
+        let button = Button(action: {}) { Text("Play") }
+            .buttonStyle(HeroPlayButtonStyle())
+            .frame(width: width)
+            .environmentObject(ThemeManager.shared)
+        guard let alone = bitmap(button), alone.pixelsHigh > 8 else { return check(false, "hero Play render failed") }
+        let height = CGFloat(alone.pixelsHigh)
+        func render<V: View>(_ content: V) -> NSBitmapImageRep? {
+            bitmap(ZStack { Color.white; content }.frame(width: width + 2 * margin, height: height + 2 * margin))
+        }
+        // The button spans y margin...margin + height. The glow (radius 22, y 10) lands in the band below it.
+        func band(_ bitmap: NSBitmapImageRep) -> [[Int]] {
+            let bottom = Int(margin + height)
+            return stride(from: bottom + 3, through: bottom + 24, by: 3).flatMap { y in
+                [Int(margin) + 12, Int(margin + width / 2), Int(margin + width) - 12].map { sample(bitmap, $0, y) }
+            }
+        }
+        let white = [255, 255, 255]
+        guard let hero = render(button) else { return check(false, "hero Play render failed") }
+        let heroBand = band(hero)
+        let device = VortXGlassGate.deviceTier(
+            glassChoice: UserDefaults.standard.string(forKey: VisualEffects.glassKey),
+            reducedForAuto: VisualEffects.reducedForAuto, reduceTransparency: false, increaseContrast: false,
+            hardware: VortXGlassGate.currentHardware, liquidOS: VortXGlassGate.liquidOS)
+        let tier = VortXGlassGate.effective(device: device, role: .primaryAction, hugsTightly: false)
+        if expectSolid {
+            check(tier == .solid, "Effects Off puts the hero Play button on Solid (got \(tier))")
+            check(heroBand.allSatisfy { $0 == white }, "Effects Off: the hero Play button draws no shadow (\(heroBand.filter { $0 != white }.prefix(3)))")
+            return
+        }
+        let reference = render(Color.clear.frame(width: width, height: height)
+            .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color.orange)
+                .shadow(color: Color.orange.opacity(0.30), radius: 22, y: 10)))
+        check(reference.map { band($0).contains { $0 != white } } == true,
+              "control: the band under the hero Play button catches a radius 22 glow when one is drawn")
+        if tier != .liquid {
+            check(heroBand.contains { $0 != white }, "\(tier): the hero Play button keeps its glow")
         }
     }
 

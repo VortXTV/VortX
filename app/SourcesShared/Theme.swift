@@ -241,6 +241,7 @@ private struct PrimaryActionContent: View {
     @Environment(\.isFocused) private var focused
     @ReducedMotion private var reduceMotion
     @EnvironmentObject private var theme: ThemeManager   // observe so a theme change repaints this style
+    @GlassDeviceTier private var deviceTier
     #if os(macOS)
     @State private var isHovered = false   // Mac drives the same brighten/scale/glow from pointer hover
     #endif
@@ -251,6 +252,10 @@ private struct PrimaryActionContent: View {
         #else
         let active = focused
         #endif
+        // The prominent preset's tier. The focus glow is ours only on Frost and Tint; on Solid and Liquid the
+        // focus shows as the outline (docs/DESIGN-SYSTEM.md "States") with the brighten and scale.
+        let ownsShadow = VortXGlassGate.ownsShadow(
+            VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false))
         let label = configuration.label
             .font(Theme.Typography.label)
             .foregroundStyle(Theme.Palette.onAccent)
@@ -258,11 +263,18 @@ private struct PrimaryActionContent: View {
             .padding(.vertical, Theme.Space.md)
             // Prominent ember GLASS (was a solid accent fill): translucent + Liquid-Glass on OS 26, still
             // ember-forward, still AA-legible (onAccent on a near-opaque accent tint). The focus brighten
-            // flows through the tint (accentBright on focus); the scale + glow below are preserved.
+            // flows through the tint (accentBright on focus); the scale below is kept, and the glow only
+            // where VortX owns the shadow.
             .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous),
                                  tint: active ? Theme.Palette.accentBright : Theme.Palette.accent)
+            .overlay {
+                if !ownsShadow {
+                    GlassFocusOutline(cornerRadius: Theme.Radius.control, increaseContrast: _deviceTier.increaseContrast)
+                        .opacity(focused ? 1 : 0)
+                }
+            }
             .scaleEffect(active && !reduceMotion ? 1.06 : (configuration.isPressed ? 0.97 : 1))
-            .shadow(color: Theme.Palette.accent.opacity(active ? 0.55 : 0), radius: 26, y: 12)
+            .glassOwnedShadow(ownsShadow, color: Theme.Palette.accent.opacity(active ? 0.55 : 0), radius: 26, y: 12)
             .animation(reduceMotion ? nil : Theme.Motion.focus, value: active)
         #if os(macOS)
         return label.onHover { isHovered = $0 }
@@ -286,6 +298,7 @@ private struct RowFocusContent: View {
     @Environment(\.isFocused) private var focused
     @ReducedMotion private var reduceMotion
     @EnvironmentObject private var theme: ThemeManager   // observe so a theme change repaints this style
+    @GlassDeviceTier private var deviceTier
     #if os(macOS)
     @State private var isHovered = false   // Mac drives the same fill/ring/lift from pointer hover
     #endif
@@ -296,17 +309,22 @@ private struct RowFocusContent: View {
         #else
         let active = focused
         #endif
+        // The row preset is a content surface (at most Frost). Its focus glow is ours on Frost and Tint; on
+        // Solid the 3px ring alone carries focus.
+        let ownsShadow = VortXGlassGate.ownsShadow(
+            VortXGlassGate.effective(device: deviceTier, role: .content, hugsTightly: false))
         let label = configuration.label
-            // Glass row fill (renders BELOW the ember ring / scale / lift-shadow below, which are kept
-            // byte-identical). `focused` lifts the fill alpha for the same brighten the old surface1 ->
-            // surface2 step gave; the `flat` shadow inside means it never fights the lift shadow here.
+            // Glass row fill (renders BELOW the ember ring / scale / lift-shadow below; the lift shadow
+            // only where VortX owns the shadow). `focused` lifts the fill alpha for the same brighten the
+            // old surface1 -> surface2 step gave; the `flat` shadow inside means it never fights the lift
+            // shadow here.
             .vortxGlassRow(focused: active)
             .overlay(
                 RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                     .strokeBorder(Theme.Palette.accent, lineWidth: active ? 3 : 0)
             )
             .scaleEffect(active && !reduceMotion ? 1.015 : (configuration.isPressed ? 0.99 : 1))
-            .shadow(color: active ? Theme.Palette.accent.opacity(0.28) : .clear, radius: 22, y: 10)
+            .glassOwnedShadow(ownsShadow, color: active ? Theme.Palette.accent.opacity(0.28) : .clear, radius: 22, y: 10)
             .animation(reduceMotion ? nil : Theme.Motion.focus, value: active)
         #if os(macOS)
         return label.onHover { isHovered = $0 }
@@ -373,6 +391,7 @@ struct CircleIconButtonStyle: ButtonStyle {
     private struct Content: View {
         let configuration: ButtonStyleConfiguration
         @ReducedMotion private var reduceMotion
+        @GlassDeviceTier private var deviceTier
         #if os(macOS)
         @State private var isHovered = false
         #endif
@@ -385,9 +404,12 @@ struct CircleIconButtonStyle: ButtonStyle {
             let scale: CGFloat = configuration.isPressed ? 0.92 : 1
             let shadowOpacity = 0.0
             #endif
+            // The disc preset is an un-roled tight surface (at most Frost): no hover glow on Solid.
+            let ownsShadow = VortXGlassGate.ownsShadow(
+                VortXGlassGate.effective(device: deviceTier, role: nil, hugsTightly: true))
             let label = configuration.label
                 .scaleEffect(scale)
-                .shadow(color: Theme.Palette.accent.opacity(shadowOpacity), radius: 14, y: 0)
+                .glassOwnedShadow(ownsShadow, color: Theme.Palette.accent.opacity(shadowOpacity), radius: 14)
                 .animation(reduceMotion ? nil : Theme.Motion.state, value: configuration.isPressed)
             #if os(macOS)
             return label.onHover { isHovered = $0 }
@@ -406,6 +428,7 @@ struct HeroPlayButtonStyle: ButtonStyle {
         let configuration: ButtonStyleConfiguration
         @ReducedMotion private var reduceMotion
         @EnvironmentObject private var theme: ThemeManager
+        @GlassDeviceTier private var deviceTier
         #if os(macOS)
         @State private var isHovered = false
         #endif
@@ -418,6 +441,10 @@ struct HeroPlayButtonStyle: ButtonStyle {
             let glassTint = Theme.Palette.accent
             let shadowOpacity = 0.30
             #endif
+            // The prominent preset's tier. The resting and hover glow are ours only on Frost and Tint: Solid
+            // draws no shadow, and on Liquid the system glass draws the only one.
+            let ownsShadow = VortXGlassGate.ownsShadow(
+                VortXGlassGate.effective(device: deviceTier, role: .primaryAction, hugsTightly: false))
             let label = configuration.label
                 .font(Theme.Typography.cardTitle.weight(.bold))
                 .foregroundStyle(Theme.Palette.onAccent)
@@ -425,11 +452,11 @@ struct HeroPlayButtonStyle: ButtonStyle {
                 .padding(.vertical, Theme.Space.md)
                 // Prominent ember GLASS hero CTA (was a solid accent fill): translucent + Liquid-Glass on
                 // OS 26, still ember-forward and AA-legible; the focus brighten flows through the tint, and
-                // the press scale + resting / focus glow below are preserved.
+                // the press scale below is kept, and the resting / hover glow only where VortX owns the shadow.
                 .vortxGlassProminent(in: RoundedRectangle(cornerRadius: Theme.Radius.hero, style: .continuous),
                                      tint: glassTint)
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
-                .shadow(color: Theme.Palette.accent.opacity(shadowOpacity), radius: 22, y: 10)
+                .glassOwnedShadow(ownsShadow, color: Theme.Palette.accent.opacity(shadowOpacity), radius: 22, y: 10)
                 .animation(reduceMotion ? nil : Theme.Motion.state, value: configuration.isPressed)
             #if os(macOS)
             return label.onHover { isHovered = $0 }
@@ -565,7 +592,36 @@ struct GlassChromeClusterModifier: ViewModifier {
     }
 }
 
+/// The focus outline a glass control shows on the tiers where it draws no focus glow (Solid and Liquid):
+/// 2px accentBright, 3pt outside the shape (docs/DESIGN-SYSTEM.md "States"), 3px under Increase Contrast
+/// (r2 7.2). It sits outside the shape, so it never doubles the glass rim.
+struct GlassFocusOutline: View {
+    let cornerRadius: CGFloat
+    let increaseContrast: Bool
+    private static let gap: CGFloat = 3
+
+    var body: some View {
+        let width: CGFloat = increaseContrast ? 3 : 2
+        let reach = Self.gap + width
+        RoundedRectangle(cornerRadius: cornerRadius + reach, style: .continuous)
+            .strokeBorder(Theme.Palette.accentBright, lineWidth: width)
+            .padding(-reach)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 extension View {
+    /// A button style's own shadow or glow around a glass preset, created only when `drawn`. Pass
+    /// `VortXGlassGate.ownsShadow` of the preset's tier: on Solid and Liquid no shadow modifier exists at all.
+    @ViewBuilder func glassOwnedShadow(_ drawn: Bool, color: Color, radius: CGFloat, y: CGFloat = 0) -> some View {
+        if drawn {
+            shadow(color: color, radius: radius, y: y)
+        } else {
+            self
+        }
+    }
+
     /// Swap a floating-chrome element's MATERIAL layer for Liquid Glass on the Liquid tier, keeping
     /// `fallback` (the element's current material / fill, already shaped) on Frost. Tint is a warm scrim
     /// without blur; Solid uses opaque surface1. `interactive` opts into the interactive glass variant.

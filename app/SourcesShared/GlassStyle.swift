@@ -779,6 +779,17 @@ enum VortXGlassGate {
         min(device, roleCap(role), hugsTightly ? .frost : .liquid)
     }
 
+    /// Whether VortX draws a shadow or glow of its own around a surface at this tier (r2 L6). Frost and Tint
+    /// use our shadow tokens. On Liquid the system glass draws the only shadow (no double shadows, r2 2.4),
+    /// and Solid (Effects Off, Reduce Transparency, Increase Contrast) draws none. The button styles that
+    /// wrap a preset ask this before they add their own glow.
+    static func ownsShadow(_ tier: VortXGlassTier) -> Bool {
+        switch tier {
+        case .frost, .tint: return true
+        case .solid, .liquid: return false
+        }
+    }
+
     /// Apple TV class from its model identifier (`AppleTV<major>,<minor>`).
     static func hardware(tvModelIdentifier: String?, constrained: Bool) -> VortXGlassHardware {
         if constrained { return .constrained }
