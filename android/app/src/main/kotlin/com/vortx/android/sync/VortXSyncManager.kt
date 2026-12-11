@@ -54,6 +54,7 @@ import java.net.URLEncoder
 import java.net.URL
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -5016,36 +5017,47 @@ class VortXSyncManager internal constructor(
      * worker and then finish. The wait is bounded at [TIMEOUT_MS] from the tap (the account choices use the
      * same limit, and Apple's Sync now uses 20 seconds too). At the limit the upload stays queued with its
      * worker and the outcome is PENDING, never FAILED. A failed attempt by that worker, a failed pull or
-     * upload of our own, or a session change is FAILED.
+     * upload of our own, or a session change is FAILED. Each call writes one reason-only "manual result"
+     * line: no account, token or data.
      */
     suspend fun mergeBothForSyncNow(): ManualSyncOutcome {
-        val deadline = uploadClockMs() + TIMEOUT_MS
-        val lease = captureSyncLease()?.takeUnless(::interactiveDecisionPending) ?: return ManualSyncOutcome.FAILED
+        val clock = uploadClockMs
+        val deadline = clock() + TIMEOUT_MS
+        var waitedMs = 0L
         var outcome = ManualSyncOutcome.FAILED
-        var pulled = false
-        for (round in 1..MANUAL_SYNC_ROUNDS) {
-            if (!isSyncLeaseCurrent(lease)) break
-            // After our pull, the worker that delivered its joined upload finishes the sync.
-            val step = if (!pulled) mergeBothStep(lease) else
-                if (retryPendingPushBeforePull(lease)) MergeBothStep.QUEUED_AFTER_PULL else MergeBothStep.MERGED
-            when (step) {
-                MergeBothStep.MERGED -> { outcome = ManualSyncOutcome.COMPLETED; break }
-                MergeBothStep.NOT_UPLOADED -> break
-                // NOT_RECEIVED counts when an edit landed while the pull ran: its upload goes first.
-                MergeBothStep.NOT_RECEIVED, MergeBothStep.QUEUED_BEFORE_PULL, MergeBothStep.QUEUED_AFTER_PULL -> Unit
+        try {
+            val lease = captureSyncLease()?.takeUnless(::interactiveDecisionPending) ?: return outcome
+            var pulled = false
+            for (round in 1..MANUAL_SYNC_ROUNDS) {
+                if (!isSyncLeaseCurrent(lease)) break
+                // After our pull, the worker that delivered its joined upload finishes the sync.
+                val step = if (!pulled) mergeBothStep(lease) else
+                    if (retryPendingPushBeforePull(lease)) MergeBothStep.QUEUED_AFTER_PULL else MergeBothStep.MERGED
+                when (step) {
+                    MergeBothStep.MERGED -> { outcome = ManualSyncOutcome.COMPLETED; break }
+                    MergeBothStep.NOT_UPLOADED -> break
+                    // NOT_RECEIVED counts when an edit landed while the pull ran: its upload goes first.
+                    MergeBothStep.NOT_RECEIVED, MergeBothStep.QUEUED_BEFORE_PULL, MergeBothStep.QUEUED_AFTER_PULL -> Unit
+                }
+                // Only an upload that a running worker owns is worth waiting for; anything else failed.
+                if (pendingState.queuedUpload(pendingOwner(lease)) == null) break
+                DiagnosticsLog.log("sync", "upload result=deferred reason=upload_in_flight")
+                pulled = pulled || step == MergeBothStep.QUEUED_AFTER_PULL
+                val waitStarted = clock()
+                val wait = awaitQueuedUpload(lease, deadline - waitStarted)
+                waitedMs += clock() - waitStarted
+                if (wait == QueuedUploadWait.FAILED) break
+                if (wait == QueuedUploadWait.TIMED_OUT || round == MANUAL_SYNC_ROUNDS) {
+                    outcome = ManualSyncOutcome.PENDING
+                    break
+                }
             }
-            // Only an upload that a running worker owns is worth waiting for; anything else failed.
-            if (pendingState.queuedUpload(pendingOwner(lease)) == null) break
-            pulled = pulled || step == MergeBothStep.QUEUED_AFTER_PULL
-            val wait = awaitQueuedUpload(lease, deadline - uploadClockMs())
-            if (wait == QueuedUploadWait.FAILED) break
-            if (wait == QueuedUploadWait.TIMED_OUT || round == MANUAL_SYNC_ROUNDS) {
-                outcome = ManualSyncOutcome.PENDING
-                break
-            }
+            if (!isSyncLeaseCurrent(lease)) outcome = ManualSyncOutcome.FAILED
+            return outcome
+        } finally {
+            val waited = String.format(Locale.US, "%.1f", waitedMs / 1_000.0)
+            DiagnosticsLog.log("sync", "manual result=${outcome.name.lowercase(Locale.US)} waited=$waited")
         }
-        if (!isSyncLeaseCurrent(lease)) outcome = ManualSyncOutcome.FAILED
-        return outcome
     }
 
     private enum class QueuedUploadWait { DELIVERED, TIMED_OUT, FAILED }

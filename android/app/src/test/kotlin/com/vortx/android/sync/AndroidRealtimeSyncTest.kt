@@ -943,6 +943,50 @@ class AndroidRealtimeSyncTest {
         } finally { model.viewModelScope.cancel(); f.close() }
     }
 
+    @Test fun `sync now writes one manual result line and names the deferral without identifiers`() = test {
+        val lines = mutableListOf<String>()
+        com.vortx.android.diagnostics.DiagnosticsLog.linesForTest = lines
+        try {
+            var from = 0
+            fun phase() = synchronized(lines) { lines.drop(from) }
+            fun manual() = phase().filter { it.startsWith("sync manual ") }
+            fun deferred() = phase().count { it == "sync upload result=deferred reason=upload_in_flight" }
+
+            val completed = Fixture(testScheduler)
+            val completedModel = VortXAccountViewModel(completed.manager)
+            try {
+                syncNowBehindHeldUpload(completed, completedModel, pullArmed = false)
+                advanceTimeBy(3_000); runCurrent()
+                requireNotNull(completed.putGate).complete(Unit); runCurrent()
+                assertEquals(listOf("sync manual result=completed waited=3.0"), manual())
+                assertEquals(1, deferred())
+            } finally { completedModel.viewModelScope.cancel(); completed.close() }
+
+            from = synchronized(lines) { lines.size }
+            val pending = Fixture(testScheduler)
+            val pendingModel = VortXAccountViewModel(pending.manager)
+            try {
+                syncNowBehindHeldUpload(pending, pendingModel, pullArmed = true)
+                advanceTimeBy(20_000); runCurrent()
+                assertEquals(listOf("sync manual result=pending waited=20.0"), manual())
+                assertEquals(1, deferred())
+            } finally { pendingModel.viewModelScope.cancel(); pending.close() }
+
+            from = synchronized(lines) { lines.size }
+            val failed = Fixture(testScheduler)
+            val failedModel = VortXAccountViewModel(failed.manager)
+            try {
+                failed.putFails = true
+                failedModel.syncNow(); runCurrent()
+                assertEquals(listOf("sync manual result=failed waited=0.0"), manual())
+                assertEquals(0, deferred())
+            } finally { failedModel.viewModelScope.cancel(); failed.close() }
+
+            val all = synchronized(lines) { lines.toList() }
+            assertTrue(all.none { it.contains(account.id) || it.contains(account.email) || it.contains("fixture-a") })
+        } finally { com.vortx.android.diagnostics.DiagnosticsLog.linesForTest = null }
+    }
+
     @Test fun `conditional idle poll skips export reopen decode and apply but newer document applies`() = test {
         val f = Fixture(testScheduler)
         try {
