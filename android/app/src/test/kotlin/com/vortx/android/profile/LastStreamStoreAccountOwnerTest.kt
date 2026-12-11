@@ -21,7 +21,9 @@ import org.junit.Test
  * keys. The owner profile id is the same fixed value in every account, so the profile key alone does not
  * keep two accounts on one device apart: a saved source is readable only by the owner that saved it. Until
  * the session manager confirms who owns the device, and while it cannot tell, nothing is read or written.
- * A source saved before owners were recorded belongs to the first owner confirmed after the update.
+ * A source saved before owners were recorded names nobody, so nobody can tell whose keys it was obtained
+ * with: it is offered to no owner, and the first time an owner is confirmed and the store reads it, it is
+ * deleted.
  */
 class LastStreamStoreAccountOwnerTest {
     private val context = RevisionContext()
@@ -97,40 +99,54 @@ class LastStreamStoreAccountOwnerTest {
         assertNull(store().load())
     }
 
-    @Test fun `a source saved before owners were recorded is the first confirmed owner's, which records itself on it`() {
-        saveWithoutOwner("tt0001")
-        LastStreamStore.activateAccount("account-a")
-        assertEquals("the first launch after the update keeps the saved account's direct resume", "tt0001", store().load()?.mediaId)
-        assertEquals("account-a", JSONObject(prefs.getString(ownerKey, null)!!).getString("owner"))
-        LastStreamStore.activateAccount(null)
-        assertNull("a signed-out device then reads nothing the account kept", store().load())
-        LastStreamStore.activateAccount("account-a")
-        assertEquals("tt0001", store().load()?.mediaId)
+    private val unrecordedOwnerKey = "stremiox.profiles.lastStreamUnrecordedOwner"
+
+    @Test fun `a source saved before owners were recorded is offered to nobody and is deleted`() {
+        // The account whose session is saved, the signed-out device, and an account signing in later.
+        for (owner in listOf("account-a", null, "account-b")) {
+            LastStreamStore.resetOwnerForTest()
+            saveWithoutOwner("tt0001")
+            LastStreamStore.activateAccount(owner)
+            val store = store()
+            assertNull("no owner reads a source that names nobody ($owner)", store.load())
+            assertFalse("it is deleted the first time the store sees it ($owner)", prefs.contains(ownerKey))
+            store.saveProgress("tt0001", positionMs = 120_000L, force = true)
+            assertFalse("a progress tick does not bring it back ($owner)", prefs.contains(ownerKey))
+            assertFalse("no owner is recorded for sources from before the update ($owner)", prefs.contains(unrecordedOwnerKey))
+        }
     }
 
-    @Test fun `a signed-out device that is the first confirmed owner keeps its source from before the update`() {
+    @Test fun `a source from before the update stays unread until an owner is confirmed, then is deleted`() {
         saveWithoutOwner("tt0001")
-        LastStreamStore.activateAccount(null)
-        assertEquals("tt0001", store().load()?.mediaId)
+        val early = store()
+        assertNull(early.load())
+        assertTrue("nothing is written, a deletion included, before an owner is confirmed", prefs.contains(ownerKey))
+        LastStreamStore.activateAccount(null, confirmed = false)
+        assertNull(store().load())
+        assertTrue("nor while the saved session cannot be read", prefs.contains(ownerKey))
+        LastStreamStore.activateAccount("account-a")
+        assertNull(store().load())
+        assertFalse(prefs.contains(ownerKey))
+        // Later owners and later processes find nothing.
         LastStreamStore.activateAccount("account-b")
-        assertNull("an account signing in later does not read the signed-out device's source", store().load())
+        assertNull(store().load())
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        assertNull(store().load())
     }
 
-    @Test fun `no later owner takes a source from before the update, also after a restart`() {
+    @Test fun `a source from before the update under another profile is deleted when that profile is read`() {
         saveWithoutOwner("tt0002", profileKey = "stremiox.profiles.lastStream.profile-two")
         LastStreamStore.activateAccount("account-a")
-        store()
-        LastStreamStore.activateAccount(null)
+        play(store(), "tt0001")
         profile = "profile-two"
-        assertNull("the source belongs to the first owner confirmed after the update", store().load())
-        LastStreamStore.activateAccount("account-b")
         assertNull(store().load())
-        // The next process confirms another owner first: the source is still the first owner's.
-        LastStreamStore.resetOwnerForTest()
-        LastStreamStore.activateAccount(null)
-        assertNull(store().load())
-        LastStreamStore.activateAccount("account-a")
-        assertEquals("tt0002", store().load()?.mediaId)
+        assertFalse(prefs.contains("stremiox.profiles.lastStream.profile-two"))
+        profile = UserProfile.OWNER_ID
+        assertEquals("the owner's own source stays", "tt0001", store().load()?.mediaId)
+        play(store(), "tt0003")
+        assertEquals("tt0003", store().load()?.mediaId)
+        assertFalse(prefs.contains(unrecordedOwnerKey))
     }
 
     @Test fun `before the session manager confirms an owner nothing is read or written`() {
