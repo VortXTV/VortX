@@ -2400,6 +2400,9 @@ struct PlayerScreen: View {
     /// True while the INITIAL source is a Continue-Watching resume (see startedFromResume). Cleared once the
     /// player switches to any other source, so only the first stored-link attempt gets resume-hop treatment.
     @State private var currentPlaybackIsResume = false
+    /// RC4: an automatic pick decoding far below the chosen resolution floor hops at most once per advance or
+    /// manual pick. Only those reset it; the hop itself never does.
+    @State private var qualityFloorHopUsed = false
     /// True once a resume has already re-selected its SAME source (re-resolved a fresh link for the same file)
     /// after a stale-link failure, so a second failure hops to a DIFFERENT source instead of looping on it.
     @State private var resumeSourceReresolved = false
@@ -3592,9 +3595,14 @@ struct PlayerScreen: View {
             handleRejectedEpisodicAsset(loadToken: loadToken)
             return false
         }
-        switch assetSanityAttempt.acceptIncompleteEvidence(owner: loadToken) {
+        let outcome = assetSanityAttempt.acceptIncompleteEvidence(owner: loadToken)
+        switch outcome {
         case .accepted, .settled(.accept):
             cancelAssetSanityObservationDeadline()
+            if latest == .accepted || outcome == .accepted,
+               hopIfBelowQualityFloor(loadToken: loadToken, metadata: nil) {
+                return false
+            }
             if pendingAdvance != nil {
                 recheckParkedAssetAfterTelemetry(loadToken: loadToken)
                 return pendingAdvance == nil && committedLoadToken == loadToken && hasStartedPlaying
@@ -3629,10 +3637,11 @@ struct PlayerScreen: View {
         guard loadToken == coordinator.player?.activeLoadToken,
               (loadToken == committedLoadToken ||
                (pendingAdvance?.issued == true && pendingAdvance?.loadToken == loadToken)) else { return false }
-        switch assetSanityAttempt.evaluate(
+        let outcome = assetSanityAttempt.evaluate(
             owner: loadToken,
             evidence: assetSanityEvidence(loadToken: loadToken, metadata: metadata)
-        ) {
+        )
+        switch outcome {
         case .stale:
             return false
         case .waiting, .settled(.wait):
@@ -3640,6 +3649,9 @@ struct PlayerScreen: View {
             return true
         case .accepted, .settled(.accept):
             cancelAssetSanityObservationDeadline()
+            if outcome == .accepted, hopIfBelowQualityFloor(loadToken: loadToken, metadata: metadata) {
+                return false
+            }
             if publishStartEffects, pendingAdvance == nil {
                 publishAssetSanityStartEffectsIfNeeded(
                     loadToken: loadToken, position: position
@@ -3668,6 +3680,44 @@ struct PlayerScreen: View {
         handleProperty(MPVProperty.timePos,
                        PlayerTimePositionEvent(seconds: assetSanityDeferredStartPosition, loadToken: loadToken),
                        loadToken: loadToken)
+    }
+
+    /// RC4: an automatic pick whose decoded picture sits two or more rungs below the chosen resolution floor
+    /// hops once per advance to the next candidate, at the accepted-frame transition. Fail open: a manual pick,
+    /// a Continue Watching resume, no floor, unknown dimensions, a used hop or no alternative keeps playing
+    /// what rendered. Returns true only when the hop replaced this file.
+    private func hopIfBelowQualityFloor(loadToken: PlayerLoadToken, metadata: PlaybackMeta?) -> Bool {
+        guard !qualityFloorHopUsed, loadToken == coordinator.player?.activeLoadToken else { return false }
+        let floor = seriesStickyKey.flatMap { SeriesSourceSticky.currentSnapshot(for: $0).resolution }
+        let evidence = assetSanityEvidence(loadToken: loadToken, metadata: metadata)
+        guard EpisodicAssetSanityPolicy.qualityVerdict(
+            evidence: evidence, floor: floor, automatic: !currentPickWasExplicit && !currentPlaybackIsResume
+        ) == .reject else { return false }
+        let hasAlternative = nextUntriedStream() != nil
+        let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
+            width: evidence.actualWidth, height: evidence.actualHeight
+        )
+        DiagnosticsLog.log("binge", "decoded quality below floor decoded=\(decoded) floor=\(floor ?? 0) alternative=\(hasAlternative)")
+        guard case .hop(let requestedResume) = EpisodicAssetSanityPolicy.recovery(
+            explicitPick: currentPickWasExplicit,
+            continueWatching: currentPlaybackIsResume,
+            hasAlternative: hasAlternative,
+            originalResumeSeconds: assetSanityRequestedResume
+        ) else { return false }
+        qualityFloorHopUsed = true
+        let viewerWasPaused = isPaused
+        // The replacement earns a fresh overall start cap (its load re-arms it); a refused hop keeps playing
+        // the rendered file, whose first frame retires the cap anyway.
+        recoveryDeadline?.cancel(); recoveryDeadline = nil
+        guard hopToNextSource(
+            reason: "decoded picture below the chosen quality",
+            resumeOverride: requestedResume,
+            allowBeyondFailureBudget: true
+        ) else { return false }
+        invalidateLocalTrickplayCapture()
+        assetSanityDeferredStartToken = nil
+        if viewerWasPaused { coordinator.player?.pause() }
+        return true
     }
 
     private func handleRejectedEpisodicAsset(loadToken: PlayerLoadToken) {
@@ -7997,6 +8047,7 @@ struct PlayerScreen: View {
         stallStableProgressTicks = 0
         localNNTPStallRecovery = .init()
         if userInitiated {
+            qualityFloorHopUsed = false
             sourceHops = 0; exhaustedURLs = []
             recoveryDeadline?.cancel(); recoveryDeadline = nil
             // A mount the viewer asked for (a manual pick, or the next episode) gets a fresh mid-play budget.

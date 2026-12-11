@@ -947,6 +947,36 @@ enum EpisodicAssetSanityPolicy {
         return .reject
     }
 
+    /// RC4: an automatic binge pick whose decoded picture sits two or more rungs below the chosen resolution
+    /// floor is rejected, whatever its label claimed (the incident's "1080p" torrent decoded 640x480). With a
+    /// 1080 floor that rejects 576 and below while 720 passes. Fail open: a manual pick, no floor, live,
+    /// trailers and unknown dimensions always pass. The caller routes a rejection through `recovery`.
+    static func qualityVerdict(evidence: Evidence, floor: Int?, automatic: Bool) -> Verdict {
+        guard automatic, let floor, floor > 0, !evidence.isLive, !evidence.isTrailer,
+              evidence.actualWidth > 0, evidence.actualHeight > 0 else { return .accept }
+        let lines = decodedResolutionClass(width: evidence.actualWidth, height: evidence.actualHeight)
+        // A few percent of crop (1916x796, 1276x534) still reaches its full rung.
+        return qualityStep(floor) - qualityStep(lines + lines / 20) >= 2 ? .reject : .accept
+    }
+
+    /// The decoded picture's line class: the larger of its height and the 16:9 height of its width, so a
+    /// 1920x800 scope file and a 1440x1080 4:3 file both count as 1080.
+    static func decodedResolutionClass(width: Int, height: Int) -> Int {
+        max(height, width * 9 / 16)
+    }
+
+    /// The resolution rungs, in lockstep with `StreamRanking.resolutionTierStep` (kept here so this policy
+    /// compiles alone): 4K and 2160 are 4, 1440 and 1080 are 3, 720 is 2, 480 to 719 is 1, below is 0.
+    static func qualityStep(_ lines: Int) -> Int {
+        switch lines {
+        case 2160...: return 4
+        case 1080...: return 3
+        case 720...: return 2
+        case 480...: return 1
+        default: return 0
+        }
+    }
+
     static func recovery(
         explicitPick: Bool,
         continueWatching: Bool,
