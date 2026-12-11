@@ -301,10 +301,10 @@ final class SubtitleTimingCoordinator: ObservableObject {
         }
     }
 
-    /// The detail a row shows: the current hand value on the step rows.
-    func detail(for row: SubtitleTimingRow) -> String {
-        guard row.stepSeconds != nil else { return row.copy.detail ?? "" }
-        return String(format: "%+.1fs", handSeconds)
+    /// A viewer's own file (design S6): N_FILE_ADDED once it is on screen, or its refusal. Other copy is ignored.
+    func viewerFileNotice(_ copy: SubtitleTimingContract.Copy) {
+        guard [C.N_FILE_ADDED, C.N_FILE_UNREADABLE, C.N_FILE_TOO_BIG].contains(copy) else { return }
+        show(SubtitleTimingLine(copy))
     }
 
     func perform(_ row: SubtitleTimingRow) {

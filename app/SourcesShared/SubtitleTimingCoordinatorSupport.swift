@@ -1,9 +1,9 @@
 import CryptoKit
 import Foundation
 
-// The stateless parts of the subtitle timing coordinator (design section 7, tasks A5 to A7): the subtitle keys
-// saved timings are filed under (design 5.9), the private temporary files prepared subtitles are written to,
-// and the production timer, clock and off-main workers the tests replace.
+// The small parts of the subtitle timing coordinator (design section 7, tasks A5 to A7): a step row's detail, the
+// subtitle keys saved timings are filed under (design 5.9), the private temporary files prepared subtitles are
+// written to, and the production timer, clock and off-main workers the tests replace.
 
 extension SubtitleTimingCoordinator {
     nonisolated private static let keyCharacters = CharacterSet(
@@ -31,6 +31,12 @@ extension SubtitleTimingCoordinator {
             let cues = work()
             await MainActor.run { done(cues) }
         }
+    }
+
+    /// The detail a row shows: the current hand value on the step rows.
+    func detail(for row: SubtitleTimingRow) -> String {
+        guard row.stepSeconds != nil else { return row.copy.detail ?? "" }
+        return String(format: "%+.1fs", handSeconds)
     }
 
     static let uptimeClock: SubtitleTimingClock = { Int64((ProcessInfo.processInfo.systemUptime * 1000).rounded()) }

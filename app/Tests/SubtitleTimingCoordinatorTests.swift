@@ -752,6 +752,33 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     check(SubtitleTimedCue(startSeconds: -1, endSeconds: 2, text: "x") == nil, "a cue before zero is refused")
 }
 
+/// A viewer's own file (design S6): its three notices show through the coordinator and other copy is ignored;
+/// an own file mounts like any external file, its tools work, and its hand value is never posted.
+@MainActor private func viewerFileNoticesAndNoPost() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    coordinator.viewerFileNotice(SubtitleTimingContract.N_FILE_UNREADABLE)
+    check(coordinator.notice?.id == SubtitleTimingContract.N_FILE_UNREADABLE.id, "an unreadable file says so")
+    coordinator.viewerFileNotice(SubtitleTimingContract.N_FILE_TOO_BIG)
+    check(coordinator.notice?.text == SubtitleTimingContract.N_FILE_TOO_BIG.text, "a file over the bound says so")
+    coordinator.viewerFileNotice(SubtitleTimingContract.N_CORRECTED)
+    check(coordinator.notice?.id == SubtitleTimingContract.N_FILE_TOO_BIG.id, "other copy is not a file notice")
+    coordinator.viewerFileNotice(SubtitleTimingContract.N_FILE_ADDED)
+    check(coordinator.notice?.text == "Subtitle file added", "an added file says so")
+    player.fireTimers(after: SubtitleTimingContract.NOTICE_SECONDS)
+    check(coordinator.notice == nil, "a file notice clears after its time")
+    let key = SubtitleTimingContract.SUBTITLE_KEY_FILE_PREFIX + "0123456789abcdef01234567"
+    let url = "https://0123456789abcdef01234567.file.invalid/"
+    coordinator.didMount(subtitleKey: key, kind: .file, url: url, mount: player.action(key))
+    coordinator.didReceive(.mounted(url: url))
+    check(coordinator.state == .checking, "an own file is checked like any external file")
+    coordinator.didReceive(.verdict(url: url, .noReference))
+    player.calls = []
+    coordinator.nudge(0.1)
+    check(player.calls.contains("applyDelay(0.1)"), "the hand steps move an own file")
+    check(!player.calls.contains { $0.hasPrefix("postCommunity") }, "an own file's hand value is never posted")
+}
+
 @main
 enum SubtitleTimingCoordinatorTests {
     @MainActor static func main() {
@@ -790,6 +817,7 @@ enum SubtitleTimingCoordinatorTests {
         group("the frame rate list offers Off and the six ratios", ratioListOffersOffAndTheSixRatios)
         group("prepared work of an older load never lands", preparedWorkOfAnOlderLoadNeverLands)
         group("parsed cues land on the millisecond grid", parsedCuesLandOnTheMillisecondGrid)
+        group("an own file's notices show and its hand value is never posted", viewerFileNoticesAndNoPost)
         runToolCoordinatorTests()
         for coordinator in made {
             coordinator.bind(.detached, player: nil)
