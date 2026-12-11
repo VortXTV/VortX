@@ -23,12 +23,37 @@ import Foundation
         precondition(P.precedes(pinned: false, priority: 2, rank: 1, offset: 1, meetsFloor: false,
                                otherPinned: false, otherPriority: 0, otherRank: 100_000, otherOffset: 0, otherMeetsFloor: true),
                      "the floor never moves the binge off the chosen add-on")
-        precondition(P.precedes(pinned: false, priority: 0, rank: 1, offset: 1, meetsFloor: true,
-                               otherPinned: false, otherPriority: 0, otherRank: 100_000, otherOffset: 0, otherMeetsFloor: false),
-                     "with the chosen add-on absent, a release at the chosen resolution still leads")
+        precondition(!P.precedes(pinned: false, priority: 0, rank: 1, offset: 1, meetsFloor: true,
+                                otherPinned: false, otherPriority: 0, otherRank: 100_000, otherOffset: 0, otherMeetsFloor: false),
+                     "with the chosen add-on absent, the label floor does not reorder: the source-type tier and cache order decide")
+        precondition(P.precedes(pinned: false, priority: 0, rank: 100_000, offset: 1, meetsFloor: false,
+                               otherPinned: false, otherPriority: 0, otherRank: 1, otherOffset: 0, otherMeetsFloor: true),
+                     "outside the chosen add-on a cached debrid row labelled below the floor beats a raw torrent labelled at it")
+        precondition(P.precedes(pinned: false, priority: 2, rank: 1, offset: 1, meetsFloor: true,
+                               otherPinned: false, otherPriority: 2, otherRank: 100_000, otherOffset: 0, otherMeetsFloor: false),
+                     "inside the chosen add-on the floor still orders its own rows")
         precondition(!P.precedes(pinned: false, priority: 3, rank: 1, offset: 1, meetsFloor: true,
                                 otherPinned: true, otherPriority: 0, otherRank: 1, otherOffset: 0, otherMeetsFloor: false),
                      "an explicit pin stays authoritative over the floor")
+        // Source class: after a non-P2P episode an automatic pick never takes a raw P2P torrent while any
+        // non-P2P row exists. Every row is instant unless the caller asked to keep the class, so the orders above hold.
+        precondition(P.precedes(pinned: false, priority: 0, rank: 1, offset: 1,
+                               otherPinned: false, otherPriority: 3, otherRank: 100_000, otherOffset: 0,
+                               instant: true, otherInstant: false),
+                     "an instant row beats the chosen add-on's own raw torrent after an instant episode")
+        precondition(P.precedes(pinned: false, priority: 0, rank: 1, offset: 1,
+                               otherPinned: true, otherPriority: 0, otherRank: 1, otherOffset: 0,
+                               instant: true, otherInstant: false),
+                     "a pinned raw torrent still yields to an instant row after an instant episode")
+        precondition(P.precedes(pinned: false, priority: 3, rank: 1, offset: 1,
+                               otherPinned: false, otherPriority: 0, otherRank: 100_000, otherOffset: 0,
+                               instant: false, otherInstant: false),
+                     "between raw torrents the chosen release still leads")
+        precondition(!P.precedes(pinned: false, priority: 0, rank: 1, offset: 1,
+                                otherPinned: false, otherPriority: 0, otherRank: 1, otherOffset: 0,
+                                languageCompatible: false, otherLanguageCompatible: true,
+                                instant: true, otherInstant: false),
+                     "the chosen audio language still comes first")
         precondition(P.meetsFloor(resolution: 1080, floor: 1080) && P.meetsFloor(resolution: 2160, floor: 1080)
                      && !P.meetsFloor(resolution: 720, floor: 1080) && P.meetsFloor(resolution: 480, floor: nil)
                      && P.meetsFloor(resolution: 0, floor: 0),
@@ -49,7 +74,22 @@ import Foundation
         precondition(!playPath.contains("SeriesSourceSticky.record(seriesKey: meta.id, addon: sourceAddon")
                      && !playPath.contains("SeriesSourceSticky.record(seriesKey: meta.id, addon: sourceOrigin?.addon"),
                      "launch cannot persist a source before accepted playback")
+        // Every automatic binge lane ranks with the watched source class: prepare, the cold advance, the
+        // preload, the episode panel and the Continue Watching resolver. Fresh picks and downloads never do.
+        let tvPlayer = try String(contentsOfFile: paths[0], encoding: .utf8)
+        precondition(tvPlayer.components(separatedBy: "keepInstantSource: choice?.keepsInstantSource == true").count == 3
+                     && tvPlayer.contains("keepInstantSource: keepInstantSource,"),
+                     "tvOS cold advance and preload keep the watched source class")
+        precondition(detail.contains("keepInstantSource: preserveChosenRelease && choice.keepsInstantSource")
+                     && detail.contains("keepInstantSource: choice.keepsInstantSource,"),
+                     "iOS Continue Watching resolver and detail advance keep the watched source class")
+        let preparer = try String(contentsOfFile: "app/SourcesiOS/iOSNextEpisodePreparer.swift", encoding: .utf8)
+        let panel = try String(contentsOfFile: "app/SourcesTV/TVEpisodePanel.swift", encoding: .utf8)
+        precondition(preparer.contains("keepInstantSource: choice.keepsInstantSource")
+                     && panel.contains("keepInstantSource: choice.keepsInstantSource"),
+                     "the next-episode preparer and the tvOS episode panel keep the watched source class")
         let batch = try String(contentsOfFile: paths[2], encoding: .utf8)
+        precondition(!batch.contains("keepInstantSource"), "downloads are not binge picks")
         precondition(batch.contains("sticky: job.sticky"))
         precondition(batch.contains("let downloadCandidates = candidates.filter { job.downloadOwner.allows($0) }"),
                      "batch candidates must retain the captured download owner")

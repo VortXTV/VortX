@@ -315,6 +315,8 @@ enum BingeSourceMemoryRaceContractTests {
         expect(nextEpisode([group("Debrid", [ep720, ep480])], floor: 1080).first?.id == ep720.id,
                "with nothing at the floor, the best remaining release in the chosen add-on plays")
         chosenAddonAnsweredKeepsTheBinge()
+        floorStaysInsideTheChosenAddon()
+        instantEpisodeNeverBingesOntoP2P()
 
         // Sanity on the fixtures themselves (proves the real CoreStream decode + classification we rely on).
         expect(cometDirect1080.playableURL != nil && !cometDirect1080.isTorrent && !cometDirect1080.isYouTubeTrailer,
@@ -516,6 +518,97 @@ enum BingeSourceMemoryRaceContractTests {
             let absent = StreamRanking.rankedCandidates(rivals, continuity: nil, sticky: chosen, stickyAuthoritative: false,
                 preserveChosenRelease: true, desiredAudioLanguage: "en", qualityFloor: 1080, debridCachedHashes: [cachedHash])
             expect(absent.count == 3, "owner rule: with the chosen add-on silent, every other add-on stays available")
+        }
+        SourcePreferences.stub = StubPrefs()
+    }
+
+    /// T9 (RC4 latent risk): the label floor reorders rows only inside the chosen add-on. With the chosen add-on
+    /// silent, a raw "1080p" torrent must not climb over a cached debrid 720p row on its label alone; the
+    /// source-type tier and cache order decide.
+    private static func floorStaysInsideTheChosenAddon() {
+        let debridHash = String(repeating: "d4", count: 20)
+        let debrid720 = stream(#"{"url":"https://debrid.invalid/b-720.mkv","infoHash":"\#(debridHash)","name":"[RD+] Show S01E05 720p WEB"}"#)
+        let raw1080 = stream(#"{"infoHash":"\#(String(repeating: "c3", count: 20))","fileIdx":4,"name":"Show S01E05 1080p WEB"}"#)
+        for addonOrder in [false, true] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            for groups in [[group("B", [debrid720]), group("C", [raw1080])], [group("C", [raw1080]), group("B", [debrid720])]] {
+                let absent = StreamRanking.rankedCandidates(groups, continuity: nil,
+                    sticky: (addon: Optional("A"), bingeGroup: nil), stickyAuthoritative: false,
+                    preserveChosenRelease: true, qualityFloor: 1080)
+                if !addonOrder {
+                    expect(absent.first?.id == debrid720.id,
+                           "T9: chosen add-on absent, a cached debrid 720p row beats a raw 1080p torrent despite the 1080 floor")
+                }
+                expect(absent.count == 2, "T9: the floor is a preference, both rows stay available, addonOrder=\(addonOrder)")
+                let chosenC = StreamRanking.rankedCandidates(groups, continuity: nil,
+                    sticky: (addon: Optional("C"), bingeGroup: nil), stickyAuthoritative: false,
+                    preserveChosenRelease: true, qualityFloor: 1080)
+                expect(chosenC.first?.id == raw1080.id,
+                       "T9: when C is the chosen add-on its row still leads, addonOrder=\(addonOrder)")
+            }
+        }
+        SourcePreferences.stub = StubPrefs()
+    }
+
+    /// Owner rule, source class: after an episode played from a non-P2P source (cached debrid, usenet, direct
+    /// HTTP), an automatic binge pick never takes a raw P2P torrent while any non-P2P row exists. It is a
+    /// preference partition, never a filter: with only torrents available a torrent is still picked.
+    private static func instantEpisodeNeverBingesOntoP2P() {
+        let debridHash = String(repeating: "d4", count: 20)
+        let rawHash = String(repeating: "c3", count: 20)
+        let debrid720 = stream(#"{"url":"https://debrid.invalid/b-720.mkv","infoHash":"\#(debridHash)","name":"[RD+] Show S01E05 720p WEB"}"#)
+        let raw1080 = stream(#"{"infoHash":"\#(rawHash)","fileIdx":4,"name":"Show S01E05 1080p WEB"}"#)
+        let raw720 = stream(#"{"infoHash":"\#(String(repeating: "e5", count: 20))","fileIdx":4,"name":"Show S01E05 720p WEB"}"#)
+        let usenet720 = stream(#"{"url":"https://nzb.invalid/get/5","name":"Usenet Show S01E05 720p WEB"}"#)
+        let direct480 = stream(#"{"url":"https://cdn.invalid/s01e05-480.mkv","name":"Show S01E05 480p WEB"}"#)
+        expect(StreamRanking.isPeerToPeer(raw1080) && !StreamRanking.isPeerToPeer(debrid720)
+               && !StreamRanking.isPeerToPeer(usenet720) && !StreamRanking.isPeerToPeer(direct480),
+               "source class: only a raw torrent is peer to peer; debrid, usenet and direct HTTP are not")
+        expect(!StreamRanking.isPeerToPeer(raw1080, debridCachedHashes: [rawHash]),
+               "source class: a raw torrent the viewer's debrid service holds cached is not peer to peer")
+        func rank(_ groups: [CoreStreamSourceGroup], chosen: String?, keep: Bool,
+                  cached: Set<String> = []) -> [CoreStream] {
+            StreamRanking.rankedCandidates(groups, continuity: "show 1080p web",
+                sticky: (addon: chosen, bingeGroup: nil), stickyAuthoritative: false, preserveChosenRelease: true,
+                qualityFloor: 1080, keepInstantSource: keep, debridCachedHashes: cached)
+        }
+        func pick(_ groups: [CoreStreamSourceGroup], chosen: String?, keep: Bool,
+                  cached: Set<String> = []) -> CoreStream? {
+            StreamRanking.best(groups, continuity: "show 1080p web", sticky: (addon: chosen, bingeGroup: nil),
+                stickyAuthoritative: false, preserveChosenRelease: true, qualityFloor: 1080,
+                keepInstantSource: keep, debridCachedHashes: cached)
+        }
+        for addonOrder in [false, true] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            for incident in [[group("B", [debrid720]), group("C", [raw1080])], [group("C", [raw1080]), group("B", [debrid720])]] {
+                expect(rank(incident, chosen: "A", keep: true).first?.id == debrid720.id,
+                       "incident shape: chosen add-on absent, watched debrid, the debrid 720p row wins over a raw 1080p torrent, addonOrder=\(addonOrder)")
+                expect(pick(incident, chosen: "A", keep: true)?.id == debrid720.id,
+                       "incident shape: the advance picks the same debrid row, addonOrder=\(addonOrder)")
+                expect(rank(incident, chosen: "C", keep: true).first?.id == debrid720.id,
+                       "source class beats the chosen add-on: its raw torrent yields to another add-on's debrid row, addonOrder=\(addonOrder)")
+                expect(rank(incident, chosen: "C", keep: false).first?.id == raw1080.id,
+                       "watched P2P (or no class): the chosen add-on's raw torrent still leads, addonOrder=\(addonOrder)")
+                expect(rank(incident, chosen: "C", keep: true).last?.id == raw1080.id,
+                       "the raw torrent stays reachable for the failure ladder, addonOrder=\(addonOrder)")
+                let pinned = StreamRanking.rankedCandidates(incident, continuity: nil, pin: ResolvedPin(addon: "C"),
+                    sticky: (addon: Optional("C"), bingeGroup: nil), stickyAuthoritative: false,
+                    preserveChosenRelease: true, qualityFloor: 1080, keepInstantSource: true)
+                expect(pinned.first?.id == debrid720.id,
+                       "a pinned add-on's raw torrent still yields to a non-P2P row after a non-P2P episode, addonOrder=\(addonOrder)")
+            }
+            let torrentsOnly = [group("C", [raw1080]), group("D", [raw720])]
+            expect(rank(torrentsOnly, chosen: "A", keep: true).count == 2
+                   && pick(torrentsOnly, chosen: "A", keep: true).map { $0.isTorrent } == true,
+                   "with only torrents available a torrent may still be picked, addonOrder=\(addonOrder)")
+            expect(rank([group("C", [raw1080]), group("U", [usenet720])], chosen: "C", keep: true).first?.id == usenet720.id,
+                   "usenet counts as non-P2P, addonOrder=\(addonOrder)")
+            expect(rank([group("C", [raw1080]), group("H", [direct480])], chosen: "C", keep: true).first?.id == direct480.id,
+                   "direct HTTP counts as non-P2P, addonOrder=\(addonOrder)")
+            expect(rank([group("C", [raw1080]), group("B", [debrid720])], chosen: "C", keep: true, cached: [rawHash]).first?.id == raw1080.id,
+                   "a raw torrent the debrid service holds cached keeps the chosen add-on in front, addonOrder=\(addonOrder)")
         }
         SourcePreferences.stub = StubPrefs()
     }

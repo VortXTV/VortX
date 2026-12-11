@@ -98,6 +98,58 @@ import Foundation
         let decoded = try JSONDecoder().decode(SeriesSourceSticky.Choice.self, from: old)
         precondition(decoded.addon == "legacy" && decoded.audioLanguage == nil,
                      "old source-only preferences remain decodable")
+        precondition(decoded.watchedClass == nil, "old preferences decode with no watched source class")
+
+        // Owner rule, source class: the class of the episode being watched is recorded at its accepted first
+        // frame and feeds automatic ranking. Only a raw torrent served peer to peer is P2P.
+        typealias W = SeriesSourceSticky.WatchedClass
+        precondition(SeriesSourceSticky.watchedClass(isTorrent: false, debridResolved: false, servedByTorrentEngine: false) == .instant,
+                     "debrid links, usenet, media servers and direct HTTP are instant")
+        precondition(SeriesSourceSticky.watchedClass(isTorrent: true, debridResolved: true, servedByTorrentEngine: false) == .instant,
+                     "a raw torrent the debrid service resolved is instant")
+        precondition(SeriesSourceSticky.watchedClass(isTorrent: true, debridResolved: false, servedByTorrentEngine: false) == .peerToPeer)
+        precondition(SeriesSourceSticky.watchedClass(isTorrent: false, debridResolved: false, servedByTorrentEngine: true) == .peerToPeer,
+                     "the local torrent engine serving the file is P2P whatever the row looked like")
+        for existing in [nil, W.instant, W.peerToPeer] {
+            for observed in [W.instant, W.peerToPeer] {
+                for explicit in [false, true] {
+                    let expected = existing != observed && (explicit || existing == nil || observed == .instant)
+                    precondition(SeriesSourceSticky.shouldRecordWatchedClass(observed, existing: existing, explicit: explicit) == expected,
+                                 "an automatic pick never moves an instant series to P2P; a viewer's pick or a first record does")
+                }
+            }
+        }
+        let classSeries = "fixture-class-series"
+        precondition(SeriesSourceSticky.snapshot(for: classSeries).watchedClass == nil
+                     && !SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource, "no record keeps no class")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .instant, explicit: false),
+                     "the first accepted frame records the class")
+        let instantChoice = SeriesSourceSticky.snapshot(for: classSeries)
+        precondition(instantChoice.watchedClass == .instant && instantChoice.keepsInstantSource
+                     && instantChoice.addon == nil && instantChoice.bingeGroup == nil,
+                     "the class alone never teaches a source")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .instant, explicit: false)
+                     && SeriesSourceSticky.admits(instantChoice), "an unchanged class writes nothing and keeps the prepared pick")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .peerToPeer, explicit: false)
+                     && SeriesSourceSticky.admits(instantChoice), "one forced torrent episode cannot teach the binge to leave instant sources")
+        SeriesSourceSticky.record(seriesKey: classSeries, addon: "Torrent add-on", bingeGroup: nil, resolution: 1080)
+        SeriesSourceSticky.recordAudio(seriesKey: classSeries, language: "eng")
+        precondition(SeriesSourceSticky.currentSnapshot(for: classSeries).watchedClass == .instant,
+                     "a manual re-pick and an audio change keep the class until the pick's own first frame")
+        let beforeManualTorrent = SeriesSourceSticky.currentSnapshot(for: classSeries)
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .peerToPeer, explicit: true),
+                     "the viewer's own torrent pick records P2P")
+        precondition(!SeriesSourceSticky.admits(beforeManualTorrent) && !SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource,
+                     "a class change retires a pick prepared under the old class")
+        let savedClass = try JSONDecoder().decode([String: SeriesSourceSticky.Choice].self,
+            from: UserDefaults.standard.data(forKey: "stremiox.seriesSourceSticky.\(profileA.uuidString)")!)
+        precondition(savedClass[classSeries]?.watchedClass == .peerToPeer && savedClass[classSeries]?.addon == "Torrent add-on"
+                     && savedClass[classSeries]?.resolution == 1080 && savedClass[classSeries]?.audioLanguage == "en",
+                     "the class persists in this owner turn beside the remembered pick")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: classSeries, watchedClass: .instant, explicit: false)
+                     && SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource,
+                     "an automatic instant episode moves the series back to instant")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: "", watchedClass: .instant, explicit: true))
 
         // Exercise the production asynchronous admission gate with a resolver that deliberately ignores
         // cancellation. The user changes audio while E2 is suspended; E2 is restarted immediately, not E3
@@ -154,6 +206,15 @@ import Foundation
                          "inventory timeout must not act on a replacement episode")
             precondition(!source.contains("if explicit { incomingEpisodeChoice = nil }"))
             precondition(!source.contains("rememberSeriesAudio(selectedSubtitle"))
+            precondition(source.contains("rememberWatchedSourceClass(seriesKey: key)\n        refreshTracks()"),
+                         "the watched source class is recorded at the accepted first frame")
+            let watched = source.components(separatedBy: "private func rememberWatchedSourceClass").last!
+                .components(separatedBy: "private func").first!
+            precondition(watched.contains("guard downloadedPlayback == nil else { return }")
+                         && watched.contains("debridResolved: curDebridRef != nil")
+                         && watched.contains("servedByTorrentEngine: currentTorrentHash != nil")
+                         && watched.contains("explicit: currentPickWasExplicit) else { return }"),
+                         "the class comes from the rendered file, and only the viewer's own pick may record P2P over instant")
         }
         precondition(player.contains("initialSourceAddon"))
         precondition(player.contains("preparedEpisodeChoice == seriesStickyKey.map"))
