@@ -115,9 +115,24 @@ jobs:
           # Native binaries (the artifacts probe) in every commit this push added. With no
           # usable `before` (a new ref, or a force push whose old tip is not in this clone),
           # the added commits are those the default branch does not have. A hit is reported
-          # unless its blob and path are in the artifact baseline.
-          artifact_baseline=.github/engine-leak-artifact-baseline.txt
-          [ -r "$artifact_baseline" ] || { echo "::error::$artifact_baseline missing on this ref"; exit 1; }
+          # unless its blob and path are in the artifact baseline as the DEFAULT BRANCH holds
+          # it, the copy the pre-push hook reads too, never as this ref holds it: a push made
+          # without the hook must not quiet this alarm by listing its own file, and a file a
+          # reviewed commit listed on the default branch passes here without a rebase. No
+          # baseline on the default branch: every hit counts.
+          baseline_path=.github/engine-leak-artifact-baseline.txt
+          artifact_baseline=default-branch-artifact-baseline.txt
+          default_commit="$(git rev-parse -q --verify "refs/remotes/origin/$DEFAULT_BRANCH^{commit}")" \
+            || { echo "::error::cannot resolve the default branch $DEFAULT_BRANCH"; exit 1; }
+          entry="$(git ls-tree "$default_commit" -- "$baseline_path")" \
+            || { echo "::error::cannot read $baseline_path on $DEFAULT_BRANCH"; exit 1; }
+          case "$entry" in
+            "") : > "$artifact_baseline" ;;
+            "100644 blob "*|"100755 blob "*)
+              git show --no-textconv "$default_commit:$baseline_path" > "$artifact_baseline" \
+                || { echo "::error::cannot read $baseline_path on $DEFAULT_BRANCH"; exit 1; } ;;
+            *) echo "::error::$baseline_path on $DEFAULT_BRANCH is not a regular file"; exit 1 ;;
+          esac
           if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] \
              && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
             git rev-list "$AFTER" "^$BEFORE" > artifact-commits.txt \
