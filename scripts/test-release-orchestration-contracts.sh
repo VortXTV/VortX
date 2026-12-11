@@ -1254,6 +1254,8 @@ root = Path(sys.argv[1])
 LANES = (
     (".github/workflows/release-packaging-validation.yml", "apple-shell-packaging", "Select the pinned release Xcode"),
     (".github/workflows/source-contracts.yml", "apple-policies", "Select the pinned release Xcode"),
+    # Dispatch only, but it compiles current app sources with swiftc too.
+    (".github/workflows/source-contracts.yml", "apple-hotfix-checks", "Select the pinned release Xcode"),
     # The hosted beta checkers freeze this historical step name; it now runs the shared exact selection.
     (".github/workflows/release-tvos.yml", "build-tvos", "Select the newest Xcode on the runner"),
 )

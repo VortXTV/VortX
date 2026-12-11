@@ -640,12 +640,17 @@ jobs:
 
   apple-hotfix-checks:
     if: github.event_name == 'workflow_dispatch' && inputs.apple_hotfix_checks && !inputs.native_media_candidates
-    runs-on: macos-26
+    # Its regressions compile current app sources with swiftc: the same arm64 xcode-27 image and exact Xcode as
+    # apple-policies, never the image default.
+    runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # First, before any step that runs swiftc or xcodebuild: the same exact Xcode the release build uses.
+      - name: Select the pinned release Xcode
+        run: bash scripts/select-release-xcode.sh
       - name: Ensure focused test prerequisites
         shell: bash
         # Pinned release binary, SHA-256 verified; the script says why Homebrew is not used.

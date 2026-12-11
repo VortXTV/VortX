@@ -2,9 +2,9 @@
 # Select the one reviewed Xcode that every Apple lane building the app uses, or fail closed.
 #
 # Shared by release-tvos.yml (build-tvos), release-packaging-validation.yml (apple-shell-packaging) and
-# source-contracts.yml (apple-policies). Each job runs it as the first step after checkout, before any step
-# that calls swiftc or xcodebuild, so no step ever falls back to the runner image default (Xcode 27.1 on the
-# xcode-27 image, whose tvOS and macOS SDKs are 27.0).
+# source-contracts.yml (apple-policies, apple-hotfix-checks). Each job runs it as the first step after checkout,
+# before any step that calls swiftc or xcodebuild, so no step ever falls back to the runner image default (Xcode
+# 27.1 on the xcode-27 image, whose tvOS and macOS SDKs are 27.0).
 #
 # The pin is exact on purpose. Xcode 27.2 build 27B52 ships the 27.2 SDKs that AetherEngine 7.81.0 is built
 # against: its tvOS SDK leaves MetalFX weakly linked (AetherEngine #1253) and AetherEngine 7.53.0 does not
