@@ -386,6 +386,22 @@ class ProducerReceiptTests(unittest.TestCase):
 
 ROSTER = sorted([f"dovi_fixture_{index:02d}" for index in range(24)] + ["dovi_rpu_set_polynomial_mapping"])
 LINE_COMMENTED = b"\n// int32_t dovi_line_comment(void);\n"
+BLOCK_COMMENTED = b"\n/* int32_t dovi_block(void);\n */\n"
+
+
+class ApiRosterCommentTests(unittest.TestCase):
+    def test_commented_declarations_of_either_style_never_count(self):
+        commented = b"\n// int32_t dovi_line_comment(void);\n/* int32_t dovi_block_comment(void); */\n"
+        with self.subTest(case="whole roster with both comment styles"):
+            self.assertEqual(ROSTER, provider.api_symbols(header(ROSTER) + commented + BLOCK_COMMENTED))
+        # 24 real names, the new LibDovi 2.2.0 function among them, so only the commented 25th could make up
+        # the count.
+        real = [name for name in ROSTER if name != "dovi_fixture_00"]
+        self.assertEqual(len(real), 24)
+        self.assertIn("dovi_rpu_set_polynomial_mapping", real)
+        for label, extra in (("line comment", LINE_COMMENTED), ("multi-line block comment", BLOCK_COMMENTED)):
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, "C API roster changed"):
+                provider.api_symbols(header(real) + extra)
 
 
 class RosterAndReceiptWiringTests(unittest.TestCase):
