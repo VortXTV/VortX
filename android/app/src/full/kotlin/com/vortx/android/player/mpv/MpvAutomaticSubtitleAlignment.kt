@@ -13,6 +13,7 @@ import com.vortx.android.player.subtitles.ReferenceOutcome
 import com.vortx.android.player.subtitles.SubtitleAlignmentWork
 import com.vortx.android.player.subtitles.SubtitleReferenceFacts
 import com.vortx.android.player.subtitles.SubtitleReferenceQuery
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -115,6 +116,14 @@ internal class MpvAutomaticSubtitleAlignment(
             result = alignOnce(attempt, externalBytes, language, selectedNativeId, cleanupScope, current, openOriginal,
                 retain, trackList, budgetMs) { recorded = it }
             return result
+        } catch (failure: Throwable) {
+            // Any thrown error from the reference transport ends a still-current attempt as "could not check"
+            // (design 5.5), so the page does not wait in Checking. A cancelled or replaced attempt reports nothing.
+            if (failure !is CancellationException && current()) {
+                recorded = SubtitleTimingVerdict.EngineUnavailable
+                result = PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+            }
+            throw failure
         } finally {
             report(SubtitleTimingVerdict.reported(recorded, mpvAttemptEnd(result)))
         }
