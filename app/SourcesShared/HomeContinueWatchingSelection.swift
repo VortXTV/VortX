@@ -75,6 +75,9 @@ enum HomeContinueWatchingSelection {
         let selection: TraktPlaybackShadow.ContinueWatchingSelection
         let context: Context
         var nextEpisodes: [TraktNextEpisodeOffer] = []
+        /// The empty "Waiting for this profile's..." placeholder. Its captured context can turn current
+        /// once the profile settles, so a presenter selects again instead of reusing it as accepted data.
+        var awaitsProducer = false
         var intent: Intent { Intent(context: context, source: selection.source,
                                     traktSessionID: selection.sessionID, simklSessionID: selection.simklSessionID) }
     }
@@ -186,7 +189,65 @@ enum HomeContinueWatchingSelection {
             usesEngineHistory: profiles.activeUsesEngineHistory, nativeTarget: nil)
         var selection = TraktPlaybackShadow.ContinueWatchingSelection(items: [], source: .local, sessionID: nil)
         selection.status = "Waiting for this profile's acknowledged account and Continue Watching settings…"
-        return Snapshot(selection: selection, context: context)
+        return Snapshot(selection: selection, context: context, awaitsProducer: true)
+    }
+
+    /// The first admission check a waiting placeholder failed. Diagnostics only: the guards in
+    /// `Context.isCurrent` and `current(...)` remain the sole authority over what Home may show.
+    enum WaitingReason: String, CaseIterable, Sendable {
+        case profileMismatch = "profile_mismatch"
+        case storageMode = "storage_mode"
+        case unsupportedSource = "unsupported_source"
+        case preferencesChanged = "preferences_changed"
+        case preferencesEpoch = "preferences_epoch"
+        case profileSettings = "profile_settings"
+        case nativeTarget = "native_target"
+        case credentialScope = "credential_scope"
+        case legacyTarget = "legacy_target"
+        case providerCapability = "provider_capability"
+        case providerSession = "provider_session"
+        case transient = "transient"
+    }
+
+    /// One reason-only line. No profile, account, item, title, session or stored setting value enters it.
+    static func waitingDiagnostic(_ reason: WaitingReason, source: ContinueWatchingService) -> String {
+        "Home Continue Watching is waiting: reason=" + reason.rawValue + " source=" + source.rawValue
+    }
+
+    /// Names the first failed check of `Context.isCurrent(core:profiles:)`, or nil when the captured
+    /// context still passes and the failure was a provider owner or session check.
+    @MainActor static func waitingReason(for context: Context, core: CoreBridge, profiles: ProfileStore) -> WaitingReason? {
+        guard let active = profiles.active, profiles.activeID == active.id, active.id == context.profileID,
+              active.usesEngineHistory == context.usesEngineHistory,
+              let selection = ProfileSelectionRead.snapshot(), let profile = selection.activeProfile,
+              selection.activeID == profile.id, profile.id == context.profileID,
+              profile.usesEngineHistory == context.usesEngineHistory else { return .profileMismatch }
+        guard core.usesNativeProfileState == context.usesNativeProfileState else { return .storageMode }
+        guard context.preferences.isSupported else { return .unsupportedSource }
+        guard context.preferences == ContinueWatchingPreferences.current() else { return .preferencesChanged }
+        guard context.preferenceEpoch == ContinueWatchingPreferences.selectionEpoch else { return .preferencesEpoch }
+        if context.usesNativeProfileState {
+            guard let nativeTarget = context.nativeTarget else { return .nativeTarget }
+            guard context.preferences == ContinueWatchingPreferences.value(source: profile.continueWatchingSource,
+                                                                           window: profile.continueWatchingWindow) else { return .profileSettings }
+            guard nativeTarget.stillOwnsCurrentContext(core: core) else { return .nativeTarget }
+        } else {
+            guard let credential = context.legacyCredential,
+                  CredentialScopeRegistry.shared.isCurrent(credential) else { return .credentialScope }
+            guard let legacyTarget = context.legacyTarget,
+                  legacyTarget.stillOwnsCurrentContext(core: core) else { return .legacyTarget }
+        }
+        return nil
+    }
+
+    /// The reason Home's own selection last logged. Logging happens only when it changes, so a refresh
+    /// loop on one cause cannot flood the always-on log; a settled selection clears it.
+    @MainActor private static var loggedWaitingReason: WaitingReason?
+
+    @MainActor private static func noteWaiting(_ reason: WaitingReason?, source: ContinueWatchingService) {
+        guard reason != loggedWaitingReason else { return }
+        loggedWaitingReason = reason
+        if let reason { DiagnosticsLog.log("cw", waitingDiagnostic(reason, source: source)) }
     }
 
     @MainActor static func current(
@@ -209,8 +270,18 @@ enum HomeContinueWatchingSelection {
         var unavailable = TraktPlaybackShadow.ContinueWatchingSelection(items: [], source: .local, sessionID: nil)
         unavailable.status = "Waiting for this profile's acknowledged account and Continue Watching settings…"
         if !context.preferences.isSupported { unavailable.status = "This Continue Watching source is unsupported. Choose Local / VortX, Trakt, or SIMKL in Settings." }
+        let waiting = Snapshot(selection: unavailable, context: context, awaitsProducer: true)
+        // Local-only side reads (Top Shelf signer, download target checks) neither log nor clear the
+        // reason, so they cannot interleave with Home's own selection and log on every alternation.
+        func wait(_ fallback: WaitingReason) -> Snapshot {
+            if !localOnly {
+                noteWaiting(waitingReason(for: context, core: core, profiles: profiles) ?? fallback,
+                            source: context.preferences.source)
+            }
+            return waiting
+        }
         guard context.isCurrent(core: core, profiles: profiles) else {
-            return Snapshot(selection: unavailable, context: context)
+            return wait(.transient)
         }
 
         // One original provider read admission for this synchronous presentation assembly.
@@ -226,7 +297,7 @@ enum HomeContinueWatchingSelection {
             if requested != .local { selection.status = "This profile uses Local / VortX history. A service rail needs this profile's own account." }
         } else if requested == .trakt {
             guard let owner = providerOwner,
-                  context.isCurrent(owner: owner) else { return Snapshot(selection: unavailable, context: context) }
+                  context.isCurrent(owner: owner) else { return wait(.providerCapability) }
             selection = (shadow ?? .shared).continueWatchingSelection(
                 fallback: localItems,
                 libraryItems: core.library?.catalog ?? [],
@@ -242,7 +313,7 @@ enum HomeContinueWatchingSelection {
             if !SIMKLAuth.isConfigured { selection.status = "SIMKL is unavailable in this build." }
             else if let session = SIMKLAuth.storedSessionID {
                 guard let owner = providerOwner,
-                      context.isCurrent(owner: owner) else { return Snapshot(selection: unavailable, context: context) }
+                      context.isCurrent(owner: owner) else { return wait(.providerCapability) }
                 let state = SIMKLContinueWatchingShadow.shared.snapshot(context: context, session: session, owner: owner)
                 selection.simklSessionID = session
                 selection.items = state.items.map {
@@ -262,16 +333,16 @@ enum HomeContinueWatchingSelection {
         selection.items = ContinueWatchingPreferences.bounded(selection.items, window: context.preferences.window, now: Date(),
             activity: { $0.state.lastWatched }, identity: { $0.type + "|" + $0.id })
         guard context.isCurrent(core: core, profiles: profiles) else {
-            return Snapshot(selection: unavailable, context: context)
+            return wait(.transient)
         }
         if selection.source == .trakt, let sessionID = selection.sessionID {
             guard TraktAuth.storedSessionID == sessionID else {
-                return Snapshot(selection: unavailable, context: context)
+                return wait(.providerSession)
             }
         }
         if selection.source == .simkl, let sessionID = selection.simklSessionID {
             guard SIMKLAuth.storedSessionID == sessionID else {
-                return Snapshot(selection: unavailable, context: context)
+                return wait(.providerSession)
             }
         }
         var result = Snapshot(selection: selection, context: context)
@@ -280,7 +351,7 @@ enum HomeContinueWatchingSelection {
                 intent: result.intent, owner: owner, paused: selection.items, now: Date())
         }
         if selection.source != .local, let owner = providerOwner, !context.isCurrent(owner: owner) {
-            return Snapshot(selection: unavailable, context: context)
+            return wait(.providerCapability)
         }
         guard result.intent.isCurrent(core: core, profiles: profiles) else {
             // A deliberately unavailable/disconnected service has no action capability, but its
@@ -296,10 +367,12 @@ enum HomeContinueWatchingSelection {
                selection.sessionID == nil, selection.simklSessionID == nil,
                context.isCurrent(core: core, profiles: profiles) {
                 // Construct only the inert presentation: no actionable offers survive this path.
+                if !localOnly { noteWaiting(nil, source: context.preferences.source) }
                 return Snapshot(selection: selection, context: context)
             }
-            return Snapshot(selection: unavailable, context: context)
+            return wait(.providerSession)
         }
+        if !localOnly { noteWaiting(nil, source: context.preferences.source) }
         return result
     }
 
