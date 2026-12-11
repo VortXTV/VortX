@@ -95,6 +95,34 @@ class SubtitleTimingMachineTest {
         }
     }
 
+    /**
+     * Task K4: every adapter outcome, through the player seam's verdict, reaches no fit only as a rejection
+     * against a full reference, and no verdict mounts or checks anything else.
+     */
+    @Test fun adapterOutcomesReachNoFitOnlyThroughAFullRejection() {
+        val job = "7C7456B1-7B5A-45C9-8630-66CF5D708E20"
+        fun aligned(offsetMs: Long, cues: Int) = ReferenceOutcome.Aligned(SubtitleReferenceQuery.Aligned(job, byteArrayOf(1),
+            listOf(SubtitleReferenceQuery.RetimedCue(1000 + offsetMs, 2000 + offsetMs, "x")),
+            SubtitleReferenceQuery.Correction(offsetMs, 0, 900, 9, 10)), SubtitleReferenceFacts(cues))
+        val sent = listOf(TimedCue(1000, 2000, ""))
+        val verdicts = listOf(
+            aligned(800, 40), aligned(9_000, 20), aligned(9_000, 40),
+            ReferenceOutcome.Rejected(SubtitleReferenceFacts(40)), ReferenceOutcome.Rejected(SubtitleReferenceFacts(20)),
+            ReferenceOutcome.Rejected(SubtitleReferenceFacts(39)), ReferenceOutcome.Rejected(SubtitleReferenceFacts(1_024)),
+            ReferenceOutcome.InvalidInput, ReferenceOutcome.EngineUnavailable,
+        ).map { com.vortx.android.player.SubtitleTimingVerdict.of(it, sent) } + listOf(
+            com.vortx.android.player.SubtitleTimingVerdict.NoReference, com.vortx.android.player.SubtitleTimingVerdict.PlayerCannot,
+        )
+        val noFit = verdicts.filter { verdict ->
+            val machine = SubtitleTimingMachine(context = LIBMPV)
+            machine.apply(mount("addon:A"))
+            val effects = machine.apply(SubtitleTimingEvent.Verdict(1, verdict.result))
+            assertTrue("$verdict: ${effects}", effects.none { it is StartAttempt || it is MountRaw || it is MountPrepared })
+            machine.state == SubtitleTimingState.NoFit
+        }
+        assertEquals(listOf(40, 1_024), noFit.map { (it as com.vortx.android.player.SubtitleTimingVerdict.Rejected).facts.cueCount })
+    }
+
     @Test fun savedRecordsTheMachineCannotRebuildFailClosed() {
         val unknownRatio = SubtitleTimingRecord(3, SubtitleTimingBaseKind.RATIO, "r30_25", 0, false)
         val missingRatio = SubtitleTimingRecord(3, SubtitleTimingBaseKind.RATIO, null, 0, false)

@@ -22,7 +22,7 @@ data class SubtitleReferenceFacts(val cueCount: Int, val language: String? = nul
  * The four adapter outcomes (design 5.5). Only [Rejected] says the engine looked and found that the pair does
  * not line up; [InvalidInput] and [EngineUnavailable] never claim anything about the subtitle.
  */
-internal sealed interface ReferenceOutcome {
+sealed interface ReferenceOutcome {
     data class Aligned(val aligned: SubtitleReferenceQuery.Aligned, val facts: SubtitleReferenceFacts) : ReferenceOutcome
 
     data class Rejected(val facts: SubtitleReferenceFacts) : ReferenceOutcome
@@ -42,7 +42,7 @@ internal sealed interface ReferenceOutcome {
  * Transport for the additive pure native query. Call only from the bounded subtitle worker.
  * An ephemeral empty runtime confers no player, track, account or saved-profile authority.
  */
-internal object SubtitleReferenceQuery {
+object SubtitleReferenceQuery {
     const val scoringWindowStartMs = 0L
     const val scoringWindowEndMs = 900_000L
     const val referenceWindowEndMs = 1_080_000L

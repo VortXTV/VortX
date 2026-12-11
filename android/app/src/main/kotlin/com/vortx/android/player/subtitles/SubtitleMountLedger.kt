@@ -93,6 +93,10 @@ class SubtitleMountLedger(
         active = key
     }
 
+    /** Every track the app mounted in this load and the (subtitle, base) it holds. */
+    @Synchronized
+    fun trackKeys(): Map<Int, MountKey> = mounted.entries.associate { (key, value) -> value.trackId to key }
+
     /** True for every track the app mounted, original base included, so none of them adds a list row. */
     @Synchronized
     fun isVariant(trackId: Int): Boolean = mounted.values.any { it.trackId == trackId }

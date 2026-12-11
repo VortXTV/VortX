@@ -2,6 +2,8 @@ package com.vortx.android.player
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import com.vortx.android.player.subtitles.SubtitleMountBase
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /// The engine-agnostic seam the Compose chrome drives. Both players (libmpv and ExoPlayer) implement
@@ -138,6 +140,34 @@ interface PlayerEngine {
     ): PlayerExternalSubtitleSelectionResult = PlayerExternalSubtitleSelectionResult.FAILED
 
     fun setSubtitleDelay(seconds: Double, request: PlayerSubtitleSelection): Boolean = false
+
+    /**
+     * Subtitle timing (design 5.5): [PlayerSubtitleTimingEvent.Mounted] when a picked subtitle is drawn as
+     * delivered, then at most one [PlayerSubtitleTimingEvent.Verdict] for the same request. Players without
+     * automatic timing never emit.
+     */
+    val subtitleTimingEvents: SharedFlow<PlayerSubtitleTimingEvent> get() = NO_SUBTITLE_TIMING_EVENTS
+
+    /** The reference read for the current load, or null. Held for the candidate check; never sent anywhere. */
+    val retainedSubtitleReference: SubtitleReferenceSnapshot? get() = null
+
+    /** Write the subtitle delay to exactly 0 and report whether the player confirmed it. */
+    suspend fun resetSubtitleDelay(): Boolean = false
+
+    /**
+     * Mount a prepared timing variant of [subtitleKey] with no automatic attempt, or select it again when this
+     * load already holds it. The mount ledger decides; a full ledger mounts nothing and changes nothing.
+     */
+    suspend fun mountPreparedSubtitle(
+        srt: ByteArray,
+        language: String,
+        request: PlayerSubtitleSelection,
+        subtitleKey: String,
+        base: SubtitleMountBase,
+    ): PlayerSubtitleMountResult = PlayerSubtitleMountResult.FAILED
+
+    /** Select again a variant this load already mounted. Writes only a track the app itself mounted. */
+    fun reselectMountedSubtitle(subtitleKey: String, base: SubtitleMountBase, request: PlayerSubtitleSelection): Boolean = false
 
     /// Mount and select the exact additional external subtitle file. Re-selecting a mounted file
     /// must not depend on inventory growth or its order. Subtitle timing is a separate command.
@@ -416,6 +446,9 @@ internal fun freshPlayerStateForLoad(): PlayerState = PlayerState(isBuffering = 
 
 /** A result describes this exact selection, never a claim about another source/engine or device. */
 enum class PlayerExternalSubtitleSelectionResult {
-    ALIGNED, SELECTED_WITHOUT_ALIGNMENT, SUPERSEDED, NEEDS_STOP, FAILED;
+    ALIGNED, SELECTED_WITHOUT_ALIGNMENT, SUPERSEDED, NEEDS_STOP, FAILED,
+
+    /** No room in this load (N_SUB_LIMIT): nothing was mounted and the active subtitle is unchanged. */
+    LIMIT;
     val selected: Boolean get() = this == ALIGNED || this == SELECTED_WITHOUT_ALIGNMENT
 }
