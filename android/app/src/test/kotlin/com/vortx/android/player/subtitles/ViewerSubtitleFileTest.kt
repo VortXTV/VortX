@@ -252,8 +252,8 @@ class ViewerSubtitleFileTest {
     }
 
     @Test fun readingStopsOneByteOverTheBound() {
-        var served = 0
         val endless = object : InputStream() {
+            var served = 0
             override fun read(): Int { served += 1; return 'a'.code }
             override fun read(b: ByteArray, off: Int, len: Int): Int {
                 java.util.Arrays.fill(b, off, off + len, 'a'.code.toByte())
@@ -262,7 +262,7 @@ class ViewerSubtitleFileTest {
             }
         }
         assertNull(ViewerSubtitleFile.readCapped(endless, maxBytes = 1_000))
-        assertTrue("read $served bytes", served <= 1_001 + 8_192)
+        assertTrue("read ${endless.served} bytes", endless.served <= 1_001 + 8_192)
         val exact = ByteArray(1_000) { 'b'.code.toByte() }
         assertArrayEquals(exact, ViewerSubtitleFile.readCapped(ByteArrayInputStream(exact), maxBytes = 1_000))
         assertArrayEquals(ByteArray(0), ViewerSubtitleFile.readCapped(ByteArrayInputStream(ByteArray(0)), maxBytes = 1_000))

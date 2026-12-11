@@ -134,6 +134,26 @@ class SubtitleTimingToolsTest {
         assertNull(empty.nearest)
     }
 
+    @Test fun theListWindowEdgeCasesKeepTheirOutputs() {
+        val every10s = (0 until 40).map { TimedCue(it * 10_000L, it * 10_000L + 2_000, "line $it") }
+        fun window(cues: List<TimedCue>, around: Long) = SubtitleLineIndex.window(cues, around, handSeconds = 0.0)
+        fun later(cues: List<TimedCue>, byMs: Long) = cues.map { it.copy(startMs = it.startMs + byMs, endMs = it.endMs + byMs) }
+        // An empty list: nothing listed and nothing to focus.
+        assertEquals(SubtitleTimingMath.LineWindow(0, 0, null), window(emptyList(), 0))
+        // One line far from the pause: that line alone.
+        assertEquals(SubtitleTimingMath.LineWindow(0, 1, 0), window(listOf(TimedCue(0, 1_000, "only")), 5_000_000))
+        // No line in the window: the nearest line alone, at either end of the list.
+        assertEquals(SubtitleTimingMath.LineWindow(39, 40, 39), window(every10s, 2_000_000))
+        assertEquals(SubtitleTimingMath.LineWindow(0, 1, 0), window(later(every10s, 1_000_000), 0))
+        // Lines before and after the window: the window itself.
+        assertEquals(SubtitleTimingMath.LineWindow(11, 30, 20), window(every10s, 200_000))
+        // A window holding more lines than the list may show is cut to LINE_LIST_MAX_CUES from its first line.
+        val dense = (0 until LINE_LIST_MAX_CUES + 5).map { TimedCue(it.toLong(), it + 1L, "dense $it") }
+        assertEquals(SubtitleTimingMath.LineWindow(0, LINE_LIST_MAX_CUES, 5_750), window(dense, 6_000))
+        val afterEarlyLines = List(5) { TimedCue(0, 1, "early $it") } + later(dense, 1_000_000)
+        assertEquals(SubtitleTimingMath.LineWindow(5, 5 + LINE_LIST_MAX_CUES, 5 + 5_750), window(afterEarlyLines, 1_006_000))
+    }
+
     @Test fun aSecondAnchorFarEnoughAwayMeasuresATableRatioAndTheHandThatLinesItUp() {
         // Lines authored for 25 fps played back at 23.976 fps: every video moment is cue time x 1001/960.
         val ratio = SubtitleFrameRatio.R25_23976

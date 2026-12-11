@@ -200,7 +200,7 @@ object SubtitleTimingMath {
         var end = 0
         var nearest: Int? = null
         var nearestDistance = Long.MAX_VALUE
-        cues.forEachIndexed { index, cue ->
+        for ((index, cue) in cues.withIndex()) {
             val shown = cue.startMs + handMs
             if (abs(shown - aroundShownMs) <= LINE_WINDOW_S * 1000) {
                 if (start < 0) start = index

@@ -92,6 +92,34 @@ class SubtitleTimingMathTest {
         assertEquals(id, SubtitleTimingMath.LineWindow(expected.getInt("start"), expected.getInt("end"), nearest), actual)
     }
 
+    @Test fun lineWindowEdgeCasesKeepTheirOutputs() {
+        val every10s = (0 until 40).map { TimedCue(it * 10_000L, it * 10_000L + 2_000, "line $it") }
+        fun window(cues: List<TimedCue>, around: Long, hand: Double = 0.0) = SubtitleTimingMath.lineWindow(cues, around, hand)
+        // An empty list has no range and no nearest line.
+        assertEquals(SubtitleTimingMath.LineWindow(0, 0, null), window(emptyList(), 0))
+        // No line within the window: an empty range at 0, and the nearest line still named.
+        assertEquals(SubtitleTimingMath.LineWindow(0, 0, 39), window(every10s, 2_000_000))
+        assertEquals(SubtitleTimingMath.LineWindow(0, 0, 0), window(listOf(TimedCue(0, 1_000, "only")), 5_000_000))
+        // Lines before and after the window stay out of it: 110 s to 290 s around a pause at 200 s.
+        assertEquals(SubtitleTimingMath.LineWindow(11, 30, 20), window(every10s, 200_000))
+        // A single line inside the window.
+        assertEquals(SubtitleTimingMath.LineWindow(0, 1, 0), window(listOf(TimedCue(100_000, 101_000, "one")), 100_000))
+        // The window edge is inclusive: exactly 90 s away is in, one millisecond further is out.
+        val edge = listOf(TimedCue(9_999, 10_500, "out"), TimedCue(10_000, 10_500, "in"))
+        assertEquals(SubtitleTimingMath.LineWindow(1, 2, 1), window(edge, 100_000))
+        // The earlier line wins a tie: both are 250 ms from the pause less the reaction allowance.
+        val tie = listOf(TimedCue(0, 100, "a"), TimedCue(500, 600, "b"))
+        assertEquals(SubtitleTimingMath.LineWindow(0, 2, 0), window(tie, 500))
+        // The hand value moves every shown start, either way; a value that is not finite counts as none.
+        assertEquals(SubtitleTimingMath.LineWindow(11, 29, 20), window(every10s, 200_000, 1.5))
+        assertEquals(SubtitleTimingMath.LineWindow(12, 30, 20), window(every10s, 200_000, -5.0))
+        assertEquals(SubtitleTimingMath.LineWindow(11, 30, 20), window(every10s, 200_000, Double.NaN))
+        assertEquals(SubtitleTimingMath.LineWindow(11, 30, 20), window(every10s, 200_000, Double.POSITIVE_INFINITY))
+        // Out of order lines: the range runs from the first line inside to the last one inside.
+        val unordered = listOf(TimedCue(100_000, 101_000, "in"), TimedCue(1_000_000, 1_001_000, "out"), TimedCue(150_000, 151_000, "in"))
+        assertEquals(SubtitleTimingMath.LineWindow(0, 3, 0), window(unordered, 120_000))
+    }
+
     @Test fun outOfRangeInputsAreRefusedInsteadOfOverflowing() {
         val huge = listOf(TimedCue(Long.MAX_VALUE / 2, Long.MAX_VALUE / 2 + 1, "far"))
         SubtitleFrameRatio.entries.forEach { assertNull(it.id, SubtitleTimingMath.retimed(huge, it)) }

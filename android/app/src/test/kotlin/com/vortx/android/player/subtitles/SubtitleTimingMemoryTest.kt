@@ -449,11 +449,11 @@ private class MemoryPreferences(initial: Map<String, Any?> = emptyMap()) : Share
     override fun getFloat(key: String?, defValue: Float): Float = values[key] as? Float ?: defValue
     override fun getBoolean(key: String?, defValue: Boolean): Boolean = values[key] as? Boolean ?: defValue
     override fun contains(key: String?): Boolean = values.containsKey(key)
-    override fun edit(): SharedPreferences.Editor = Editor()
+    override fun edit(): SharedPreferences.Editor = MemoryPreferencesEditor()
     override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
     override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
 
-    private inner class Editor : SharedPreferences.Editor {
+    private inner class MemoryPreferencesEditor : SharedPreferences.Editor {
         private val updates = linkedMapOf<String, Any?>()
         private val removals = linkedSetOf<String>()
         private var clearAll = false

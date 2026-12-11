@@ -105,11 +105,11 @@ private class SettingPreferences : SharedPreferences {
     override fun getFloat(key: String?, defValue: Float): Float = values[key] as? Float ?: defValue
     override fun getBoolean(key: String?, defValue: Boolean): Boolean = values[key] as? Boolean ?: defValue
     override fun contains(key: String?): Boolean = values.containsKey(key)
-    override fun edit(): SharedPreferences.Editor = Editor()
+    override fun edit(): SharedPreferences.Editor = SettingPreferencesEditor()
     override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
     override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
 
-    private inner class Editor : SharedPreferences.Editor {
+    private inner class SettingPreferencesEditor : SharedPreferences.Editor {
         private val updates = linkedMapOf<String, Any?>()
         override fun putString(key: String, value: String?) = apply { updates[key] = value }
         override fun putStringSet(key: String, values: MutableSet<String>?) = apply { updates[key] = values?.toSet() }
