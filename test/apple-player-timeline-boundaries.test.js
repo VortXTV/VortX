@@ -86,7 +86,9 @@ test("the entire bottom bar terminates metadata at concrete rendering boundaries
     assert(!factory.includes("PlayerClockSlider("));
     assert(!factory.includes(".overlay"));
     for (const binding of ["clock: timePosClock", "scrubbing: $scrubbing", "scrubTarget: $scrubTarget",
-        "chapterFractions: chapterFractions", "skipSegments: skipSegments", "hoverPreviewTime: hoverPreviewTime"]) {
+        "chapterFractions: chapterFractions", "skipSegments: skipSegments",
+        // Hover, the buffered edge and preview frames reach the timeline as observed leaf objects, not values.
+        "hover: seekHoverPreview", "buffer: bufferClock", "thumbnails: scrubThumbnails"]) {
         assert(factory.includes(binding), `retained timeline input: ${binding}`);
     }
     for (const operation of ["issueSeek(to: target, reason: \"scrub\")", "reportSeek(target)",

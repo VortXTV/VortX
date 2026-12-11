@@ -339,6 +339,7 @@ xcrun swiftc -sdk "$SDK_PATH" \
   app/Sources/Player/VortXRemuxReadFailurePolicy.swift \
   app/Sources/Player/VortXRemuxReadRetryPolicy.swift \
   app/Sources/Player/StreamRequestHeaderPolicy.swift \
+  app/Sources/Player/VortXRemuxSourceIndexCache.swift \
   app/Sources/Player/AudioTranscodePolicy.swift \
   app/Sources/Player/VortXAudioTranscoder.swift \
   app/SourcesShared/VortXEngineProtocol.swift \

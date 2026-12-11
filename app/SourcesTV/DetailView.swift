@@ -3445,6 +3445,7 @@ struct CoreStreamList: View {
         mediaServers.invalidateCache()
         sourceIndex.clearResults()
         sourceList.beginRefresh()
+        sourcesOwner = NativeDownloadOwner()
         performRefindLoad?()
     }
 
@@ -3487,6 +3488,10 @@ struct CoreStreamList: View {
     /// so the CoreBridge revision storm during source search costs it nothing (the earlier
     /// DetailRankMemo cached only the rank and still re-assembled + re-signed per body eval).
     @StateObject private var sourceList = SourceListModel()
+    /// The account owner of the device when this list's sources were requested. The listed addresses and
+    /// headers were resolved for it, so Download best belongs to it and starts nothing once another owner
+    /// took the device.
+    @State private var sourcesOwner = NativeDownloadOwner()
 
     /// Source-page row graph. The row handler is the only move-command owner inside CoreStreamList: it moves
     /// secondary -> primary locally, lower -> the nearest available row, and delegates primary -> top to the
@@ -3820,7 +3825,8 @@ struct CoreStreamList: View {
                     }
                     if actionRows.showsDownload, let best {
                         downloadChip(ready: watchReady) {
-                            let owner = NativeDownloadOwner()
+                            let owner = sourcesOwner
+                            guard owner.ownsDevice else { return }
                             requestDownload { Task { await downloadBest(best, owner: owner) } }
                         }
                     }
@@ -4014,6 +4020,7 @@ struct CoreStreamList: View {
         // Auxiliary contributors carry the exact title/episode token. Each owner clears the old publication
         // before loading a replacement, and SourceListModel checks the same token again before merging.
         .onAppear {
+            sourcesOwner = NativeDownloadOwner()
             sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,
                             mediaServers: mediaServers, debridCache: debridCache)
             AuxiliarySourcePipeline.refresh(
@@ -4025,6 +4032,7 @@ struct CoreStreamList: View {
             refreshSourceIndex()
         }
         .onChange(of: mediaServerTarget, initial: false) { _, _ in
+            sourcesOwner = NativeDownloadOwner()
             AuxiliarySourcePipeline.refresh(
                 target: auxiliaryTarget, torBox: torboxSearch, sourceIndex: sourceIndex,
                 isSignedIn: VortXSyncManager.shared.isSignedIn
@@ -4762,7 +4770,13 @@ struct CoreStreamList: View {
             isExplicitChoice: explicit || explicitSourceChoice, resolverOnlyEligible: resolverOnly)
         let ref: DebridPlaybackRef?
         if explicit, stream.isUsenet {
-            switch await DebridCoordinator.shared.resolveExplicitUsenetPlayback(for: stream, episode: targetHint) {
+            let started = ProcessInfo.processInfo.systemUptime
+            DiagnosticsLog.log("usenet", "explicit play begin surface=tv \(UsenetPlaybackDiagnostics.routes(stream))")
+            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
+                for: stream, episode: targetHint, titleID: meta?.libraryId,
+                torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+            DiagnosticsLog.log("usenet", "explicit play surface=tv \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
+            switch result {
             case .ready(let resolved): ref = resolved
             case .unsupported(let message), .failed(let message):
                 sourcePlaybackMessage = message

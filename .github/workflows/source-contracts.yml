@@ -39,6 +39,13 @@ on:
       - "scripts/tests/test_aether_dovi_provider.py"
       - "test/fixtures/source-title-match.json"
       - "scripts/test-apple-player-timeline.sh"
+      - "scripts/test-apple-player-body-churn.mjs"
+      - "scripts/test-player-tick-state.sh"
+      - "scripts/test-playback-progress-hold.sh"
+      - "scripts/test-mac-quit-upload.sh"
+      - "scripts/test-main-thread-hang-watchdog.sh"
+      - "scripts/test-featured-hero-playback-quiet.sh"
+      - "scripts/test-mac-shell-quiet.sh"
       - "scripts/test-issue240-playback-failures.sh"
       - "scripts/test-source-continuity-and-seek-intent.sh"
       - "scripts/test-hls-seek-producer-gate.sh"
@@ -82,13 +89,19 @@ on:
       - "scripts/test-addon-stream-publication.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
+      - "scripts/test-series-subtitle-continuity.sh"
       - "scripts/test-ranking-cache-concurrency.sh"
       - "test/mpv-bounded-child.mjs"
       - "test/cw-worker-currentness.mjs"
       - "test/cw-profile-fixture.cjs"
       - "test/xperience-harness-inputs.cjs"
       - "scripts/test-episode-source-isolation.sh"
+      - "scripts/test-addon-first-open.sh"
+      - "scripts/check-addon-first-open-recovery.cjs"
       - "scripts/test-next-preparation-attempt.sh"
+      - "scripts/test-prepared-episode-retention.sh"
+      - "scripts/test-device-playback-memory.sh"
+      - "scripts/test-download-account-boundary.sh"
       - "test/apple-player-timeline-boundaries.test.js"
       - "test/apple-session-renewal/**"
       - "test/native-callback-generation.mjs"
@@ -117,8 +130,11 @@ on:
       - "scripts/verify-android-release-version.sh"
       - "scripts/tests/test_android_release_version.py"
       - "scripts/tests/test_tv_hidden_up_reveal.py"
+      - "scripts/tests/test_player_controls_auto_hide_delay.py"
+      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerScreen.kt"
       - "workers/vortx-appcast/**"
       - "android/**/*.gradle.kts"
+      - "android/gradle.properties"
       - ".github/workflows/**"
   push:
     branches: [main]
@@ -160,6 +176,13 @@ on:
       - "scripts/tests/test_aether_dovi_provider.py"
       - "test/fixtures/source-title-match.json"
       - "scripts/test-apple-player-timeline.sh"
+      - "scripts/test-apple-player-body-churn.mjs"
+      - "scripts/test-player-tick-state.sh"
+      - "scripts/test-playback-progress-hold.sh"
+      - "scripts/test-mac-quit-upload.sh"
+      - "scripts/test-main-thread-hang-watchdog.sh"
+      - "scripts/test-featured-hero-playback-quiet.sh"
+      - "scripts/test-mac-shell-quiet.sh"
       - "scripts/test-issue240-playback-failures.sh"
       - "scripts/test-source-continuity-and-seek-intent.sh"
       - "scripts/test-hls-seek-producer-gate.sh"
@@ -203,13 +226,19 @@ on:
       - "scripts/test-addon-stream-publication.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
+      - "scripts/test-series-subtitle-continuity.sh"
       - "scripts/test-ranking-cache-concurrency.sh"
       - "test/mpv-bounded-child.mjs"
       - "test/cw-worker-currentness.mjs"
       - "test/cw-profile-fixture.cjs"
       - "test/xperience-harness-inputs.cjs"
       - "scripts/test-episode-source-isolation.sh"
+      - "scripts/test-addon-first-open.sh"
+      - "scripts/check-addon-first-open-recovery.cjs"
       - "scripts/test-next-preparation-attempt.sh"
+      - "scripts/test-prepared-episode-retention.sh"
+      - "scripts/test-device-playback-memory.sh"
+      - "scripts/test-download-account-boundary.sh"
       - "test/apple-player-timeline-boundaries.test.js"
       - "test/apple-session-renewal/**"
       - "test/native-callback-generation.mjs"
@@ -238,8 +267,11 @@ on:
       - "scripts/verify-android-release-version.sh"
       - "scripts/tests/test_android_release_version.py"
       - "scripts/tests/test_tv_hidden_up_reveal.py"
+      - "scripts/tests/test_player_controls_auto_hide_delay.py"
+      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerScreen.kt"
       - "workers/vortx-appcast/**"
       - "android/**/*.gradle.kts"
+      - "android/gradle.properties"
       - ".github/workflows/**"
   workflow_dispatch:
     inputs:
@@ -334,10 +366,18 @@ jobs:
         timeout-minutes: 2
       - run: bash scripts/test-episode-source-isolation.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-addon-first-open.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - name: Fetch immutable public next-episode cancellation baseline
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
         run: git fetch --no-tags --depth=1 origin f9c45518ba6b8d779343c076da9f0dbcda129a30
       - run: bash scripts/test-next-preparation-attempt.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-prepared-episode-retention.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-device-playback-memory.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-download-account-boundary.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 scripts/tests/test_native_builder_startup.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
@@ -350,6 +390,7 @@ jobs:
       - run: python3 scripts/tests/test_android_release_version.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 scripts/tests/test_tv_hidden_up_reveal.py
+      - run: python3 scripts/tests/test_player_controls_auto_hide_delay.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: node --test workers/vortx-appcast/test/index.test.mjs
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
@@ -464,6 +505,8 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-binge-language-continuity.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-series-subtitle-continuity.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 scripts/tests/test_embed_aether_permissions.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-aether-playback-boundary.sh
@@ -473,6 +516,20 @@ jobs:
       - run: node test/native-callback-generation.mjs
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-apple-player-timeline.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: node scripts/test-apple-player-body-churn.mjs
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-player-tick-state.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-playback-progress-hold.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-mac-quit-upload.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-main-thread-hang-watchdog.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: /bin/zsh scripts/test-featured-hero-playback-quiet.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: /bin/zsh scripts/test-mac-shell-quiet.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: swift app/Tests/MacSettingsShellContractTests.swift
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

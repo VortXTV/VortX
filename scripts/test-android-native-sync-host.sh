@@ -28,6 +28,8 @@ nice -n 15 ./gradlew :app:testPlayDebugUnitTest \
   --tests com.vortx.android.engine.NativeRawHostPreferencesTest \
   --tests com.vortx.android.engine.DetachedAccountFileKernelJniTest \
   --tests com.vortx.android.sync.AccountBackupRepairJniTest \
+  --tests com.vortx.android.sync.HouseholdOnlyBackupReconcileJniTest \
+  --tests com.vortx.android.sync.AppleShapedBackupReconcileJniTest \
   --no-daemon --max-workers=1 --no-parallel --no-build-cache --no-configuration-cache --stacktrace
 # Exact methods, not a stale aggregate count. No executed receipt is written before XML validation.
 python3 - <<'PY'
@@ -137,6 +139,19 @@ expected = {
     "com.vortx.android.sync.AccountBackupRepairJniTest": {
         "actualConversionAndSelectedNativeReimportKeepSourceAndParentalPolicy",
     },
+    "com.vortx.android.sync.HouseholdOnlyBackupReconcileJniTest": {
+        "household only backup merge both publishes owner roster and keeps household bytes",
+        "household only backup use account data publishes owner roster and keeps household bytes",
+        "household only backup keep this device publishes owner roster and keeps household bytes",
+        "household only backup on a pre keystore2 device certifies local absence from the alias fallback",
+        "dashboard backup emptied of its last channel adopts owner roster",
+        "an unrecognized backup is refused with a specific notice instead of the generic retry",
+    },
+    "com.vortx.android.sync.AppleShapedBackupReconcileJniTest": {
+        "pre native apple account adopts on a fresh android device for every choice",
+        "natively upgraded apple account opens on a second fresh android device",
+        "fresh apple account seed opens on a fresh android device",
+    },
     "com.vortx.android.engine.NativeRawHostPreferencesTest": {
         "ordinary edit preserves original import tokens and unknown local metadata",
         "cold raw capture and checkpoint replacement never use a serialized observation",
@@ -187,6 +202,8 @@ jni_required = {
     "com.vortx.android.engine.NativeRepositoryMutationJniTest": set(expected["com.vortx.android.engine.NativeRepositoryMutationJniTest"]),
     "com.vortx.android.engine.DetachedAccountFileKernelJniTest": set(expected["com.vortx.android.engine.DetachedAccountFileKernelJniTest"]),
     "com.vortx.android.sync.AccountBackupRepairJniTest": set(expected["com.vortx.android.sync.AccountBackupRepairJniTest"]),
+    "com.vortx.android.sync.HouseholdOnlyBackupReconcileJniTest": set(expected["com.vortx.android.sync.HouseholdOnlyBackupReconcileJniTest"]),
+    "com.vortx.android.sync.AppleShapedBackupReconcileJniTest": set(expected["com.vortx.android.sync.AppleShapedBackupReconcileJniTest"]),
 }
 assert all(names <= expected[name] for name, names in jni_required.items())
 files = sorted(root.glob("TEST-*.xml"))

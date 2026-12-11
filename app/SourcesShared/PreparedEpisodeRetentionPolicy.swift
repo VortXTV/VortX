@@ -54,18 +54,23 @@ enum PreparedEpisodeRetentionPolicy {
 
 /// Bounded retry state for the retained next-episode preparation on iOS and macOS. The player calls
 /// `evaluate` on every accepted playback tick, but one active attempt, two delayed retries, and one final
-/// near-credits attempt are the only work it can admit for a target.
+/// near-credits attempt are the only work it can admit for a target. A ready value may additionally be
+/// re-resolved once in the transport re-warm window and, after it expires, a bounded number of times; the
+/// old value stays ready while a re-resolve runs and is replaced only by a successful one.
 struct PreparedEpisodeAttemptPolicy: Equatable {
     struct Attempt: Equatable {
         let targetEpisodeID: String
         let sequence: Int
         let nearCredits: Bool
+        /// True for a re-warm or freshness refresh of a value that is already ready.
+        let refreshesReadyValue: Bool
         let deadline: TimeInterval
 
         func preparationRequest(
             protectedTorrentHash: String?,
             preparedRemuxGeneration: UInt64 = 0,
-            prepareLocalAVPlayerRemux: Bool = false
+            prepareLocalAVPlayerRemux: Bool = false,
+            retainedTorrentLease: PreparedTorrentEngineLease? = nil
         ) -> NextEpisodePreparationRequest {
             NextEpisodePreparationRequest(
                 episodeID: targetEpisodeID,
@@ -74,7 +79,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
                 nearCredits: nearCredits,
                 protectedTorrentHash: protectedTorrentHash,
                 preparedRemuxGeneration: preparedRemuxGeneration,
-                prepareLocalAVPlayerRemux: prepareLocalAVPlayerRemux
+                prepareLocalAVPlayerRemux: prepareLocalAVPlayerRemux,
+                retainedTorrentLease: refreshesReadyValue ? retainedTorrentLease : nil
             )
         }
     }
@@ -84,14 +90,27 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         case retryScheduled
         case exhausted
         case stale
+        /// A re-warm or refresh failed; the previously ready value is still the retained value.
+        case keptPrevious
     }
 
     static let maxRegularAttempts = 3
     static let retryDelays: [TimeInterval] = [20, 60]
-    static let halfwayFraction = 0.5
-    static let durationlessStartSeconds = 120.0
+    /// Same gate as the tvOS `NextEpisodePreloadPolicy`: forty percent, or ninety seconds when durationless.
+    static let halfwayFraction = 0.4
+    static let durationlessStartSeconds = 90.0
     static let nearCreditsRemainingSeconds = 100.0
     static let durationlessNearCreditsSeconds = 300.0
+    /// Same window as the tvOS transport warm: the last quarter or the last three minutes.
+    static let transportRewarmFraction = 0.75
+    static let transportRewarmRemainingSeconds = 180.0
+    static let durationlessTransportRewarmSeconds = 240.0
+    /// A value that became ready this recently is already fresh for the re-warm window.
+    static let transportRewarmMinimumAge: TimeInterval = 120
+    /// A prepared value older than this is never consumed; the player refreshes it or falls back.
+    static let preparedValueMaxAge: TimeInterval = 30 * 60
+    static let refreshRetryDelay: TimeInterval = 120
+    static let maxRefreshFailures = 2
 
     private(set) var targetEpisodeID: String?
     private(set) var activeAttempt: Attempt?
@@ -99,6 +118,11 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     private(set) var nearCreditsAttempted = false
     private(set) var nextRetryAt: TimeInterval?
     private(set) var ready = false
+    /// Policy-clock time the retained value became ready (uptime, the same clock as `now`).
+    private(set) var readyAt: TimeInterval?
+    private(set) var transportRewarmSettled = false
+    private(set) var refreshDue = false
+    private(set) var refreshFailures = 0
     private var nextSequence = 0
 
     static func isCommitted(position: Double, duration: Double) -> Bool {
@@ -113,6 +137,27 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
             : position >= durationlessNearCreditsSeconds
     }
 
+    /// Mirrors `NextEpisodePreloadPolicy.isTransportWarmEligible`. No scheduling side effects.
+    static func isTransportRewarmEligible(position: Double, duration: Double) -> Bool {
+        guard position.isFinite, duration.isFinite, position >= 0, duration >= 0 else {
+            return false
+        }
+        if duration > 0 {
+            return position / duration >= transportRewarmFraction
+                || duration - position <= transportRewarmRemainingSeconds
+        }
+        return position >= durationlessTransportRewarmSeconds
+    }
+
+    /// Wall-clock freshness for consuming a prepared value. Uptime stops while a Mac sleeps, so the age
+    /// that decides whether a link may still be used is measured on the wall clock; a clock that moved
+    /// backwards cannot prove anything and reads as stale.
+    static func preparedValueIsFresh(preparedAt: Date?, now: Date) -> Bool {
+        guard let preparedAt else { return false }
+        let age = now.timeIntervalSince(preparedAt)
+        return age >= 0 && age <= preparedValueMaxAge
+    }
+
     static func shouldRearmAfterSourceSwitch(
         hasPendingAdvance: Bool,
         isEpisodePlayback: Bool,
@@ -124,40 +169,78 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
             && isCommitted(position: position, duration: duration)
     }
 
+    /// `advanceInFlightTo` names the episode an advance is loading. While any advance is in flight the
+    /// player's current identity still names the outgoing episode, so the requested target is either the
+    /// episode already loading or derived from stale inputs; neither may launch work or spend budget.
     mutating func evaluate(
         targetEpisodeID requestedTarget: String,
         position: Double,
         duration: Double,
-        now: TimeInterval
+        now: TimeInterval,
+        advanceInFlightTo: String? = nil
     ) -> Attempt? {
+        guard advanceInFlightTo == nil else { return nil }
         if targetEpisodeID != requestedTarget { reset(for: requestedTarget) }
-        guard !ready,
-              activeAttempt == nil,
+        guard activeAttempt == nil,
               Self.isCommitted(position: position, duration: duration) else { return nil }
+        if ready {
+            return refreshAttemptIfDue(
+                target: requestedTarget, position: position, duration: duration, now: now
+            )
+        }
 
         if regularAttempts < Self.maxRegularAttempts {
             if let nextRetryAt, now < nextRetryAt { return nil }
             regularAttempts += 1
-            nextSequence += 1
-            let attempt = Attempt(
-                targetEpisodeID: requestedTarget,
-                sequence: nextSequence,
-                nearCredits: false,
-                deadline: now + NextEpisodePreparationBudget.attemptTimeout
-            )
-            activeAttempt = attempt
             self.nextRetryAt = nil
-            return attempt
+            return launch(target: requestedTarget, nearCredits: false, refresh: false, now: now)
         }
 
         guard !nearCreditsAttempted,
               Self.isNearCredits(position: position, duration: duration) else { return nil }
         nearCreditsAttempted = true
+        return launch(target: requestedTarget, nearCredits: true, refresh: false, now: now)
+    }
+
+    /// The consumer found the ready value older than `preparedValueMaxAge`. The next evaluation re-resolves
+    /// it (bounded by `maxRefreshFailures`); until then the consumer's own freshness check rejects it.
+    mutating func preparedValueExpired() {
+        guard ready else { return }
+        refreshDue = true
+    }
+
+    private mutating func refreshAttemptIfDue(
+        target: String,
+        position: Double,
+        duration: Double,
+        now: TimeInterval
+    ) -> Attempt? {
+        if let nextRetryAt, now < nextRetryAt { return nil }
+        if !transportRewarmSettled, Self.isTransportRewarmEligible(position: position, duration: duration) {
+            // The first in-window evaluation decides: a value that became ready moments ago is already the
+            // fresh transport this window wants, so it is never resolved twice in a row.
+            transportRewarmSettled = true
+            if let readyAt, now - readyAt < Self.transportRewarmMinimumAge {
+                return nil
+            }
+            return launch(target: target, nearCredits: false, refresh: true, now: now)
+        }
+        guard refreshDue, refreshFailures < Self.maxRefreshFailures else { return nil }
+        return launch(target: target, nearCredits: false, refresh: true, now: now)
+    }
+
+    private mutating func launch(
+        target: String,
+        nearCredits: Bool,
+        refresh: Bool,
+        now: TimeInterval
+    ) -> Attempt {
         nextSequence += 1
         let attempt = Attempt(
-            targetEpisodeID: requestedTarget,
+            targetEpisodeID: target,
             sequence: nextSequence,
-            nearCredits: true,
+            nearCredits: nearCredits,
+            refreshesReadyValue: refresh,
             deadline: now + NextEpisodePreparationBudget.attemptTimeout
         )
         activeAttempt = attempt
@@ -172,8 +255,23 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         guard activeAttempt == attempt,
               targetEpisodeID == attempt.targetEpisodeID else { return .stale }
         activeAttempt = nil
+        if attempt.refreshesReadyValue {
+            if succeeded {
+                readyAt = now
+                refreshDue = false
+                refreshFailures = 0
+                nextRetryAt = nil
+                return .ready
+            }
+            if refreshDue {
+                refreshFailures += 1
+                nextRetryAt = now + Self.refreshRetryDelay
+            }
+            return .keptPrevious
+        }
         if succeeded {
             ready = true
+            readyAt = now
             nextRetryAt = nil
             return .ready
         }
@@ -193,6 +291,10 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         nearCreditsAttempted = false
         nextRetryAt = nil
         ready = false
+        readyAt = nil
+        transportRewarmSettled = false
+        refreshDue = false
+        refreshFailures = 0
         nextSequence = 0
     }
 
@@ -271,12 +373,27 @@ final class PreparedTorrentEngineLease: @unchecked Sendable {
         }
     }
 
+    /// True when retiring this lease must not remove its engine: the current episode plays from it (season
+    /// pack), or this is a refresh lease on the engine the retained value streams from while that retained
+    /// lease is still live (retained, or adopted by the advance that consumed it). Once the retained lease
+    /// is abandoned (invalidated, or replaced by this lease) this lease is the engine's last owner.
     var protectsPlayingEngine: Bool {
-        request.protectedTorrentHash?.caseInsensitiveCompare(hash) == .orderedSame
+        if request.protectedTorrentHash?.caseInsensitiveCompare(hash) == .orderedSame { return true }
+        guard let retained = request.retainedTorrentLease,
+              retained !== self,
+              retained.hash == hash else { return false }
+        return retained.currentDisposition != .abandoned
     }
 
     var currentDisposition: Disposition {
         lock.withLock { disposition }
+    }
+}
+
+/// A lease is an ownership receipt, so two leases are the same only when they are the same receipt.
+extension PreparedTorrentEngineLease: Equatable {
+    static func == (lhs: PreparedTorrentEngineLease, rhs: PreparedTorrentEngineLease) -> Bool {
+        lhs === rhs
     }
 }
 

@@ -58,6 +58,12 @@ actor FixtureCloudResolver {
     func isWaiting(nzbURL: String, knownHash: String?) -> Bool { existingJob && responseError == .notReady }
     /// Whether the last cloud resolve was allowed to start a new provider download.
     var lastAllowCreate: Bool?
+    /// The account's one fallback download per NZB. Shared like the real ledger, so a rebuilt coordinator
+    /// sees an earlier claim.
+    private var fallbackClaims: Set<String> = []
+    func claimFallbackCreate(nzbURL: String, knownHash: String?) -> Bool {
+        fallbackClaims.insert(knownHash ?? nzbURL).inserted
+    }
     func gateOutput(_ gate: FixtureWarmGate?) { outputGate = gate }
     func resolve(nzbUrl: String, knownHash: String?, fileMustInclude: String?, fileIdx: Int?, episode: DebridEpisode?,
                  allowCreate: Bool = true,
@@ -96,8 +102,15 @@ struct FixtureStream: Sendable {
     var url: URL? { nil }
     var usenetKnownHash: String? { nil }
 }
+final class FixtureProbeLines: @unchecked Sendable {
+    static let shared = FixtureProbeLines()
+    private let lock = NSLock()
+    private var lines: [String] = []
+    func append(_ line: String) { lock.withLock { lines.append(line) } }
+    var snapshot: [String] { lock.withLock { lines } }
+}
 enum DebridProbe {
-    static func log(_ category: String, _ text: String) {}
+    static func log(_ category: String, _ text: String) { FixtureProbeLines.shared.append(category + " " + text) }
     static func h8(_ text: String) -> String { "fixture" }
     static func since(_ start: Date) -> Int { 0 }
     static func usenetFailure(_ error: Error) -> String { UsenetNodeClient.failureReason(error) }

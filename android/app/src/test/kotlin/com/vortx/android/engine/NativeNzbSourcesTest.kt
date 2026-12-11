@@ -934,6 +934,37 @@ class NativeNzbSourcesTest {
         }
     }
 
+    @Test fun onlyATappedSourceCarriesTheUsenetFallbackPermissionToTheResolver() = runBlocking {
+        val permissions = CopyOnWriteArrayList<Boolean>()
+        val resolver = object : NativePlaybackResolver {
+            override suspend fun resolve(source: StreamSource, episode: Episode?): Playable = error("Captured authority required")
+            override suspend fun resolve(source: StreamSource, episode: Episode?, isCurrent: () -> Boolean,
+                playbackIsCurrent: () -> Boolean, permitsUsenetFallbackCreate: Boolean): Playable {
+                permissions += permitsUsenetFallbackCreate
+                return Playable(source.url!!, source.title)
+            }
+        }
+        open().use { session ->
+            val repo = NativeCatalogRepository(playbackResolver = resolver, sessionProvider = { session })
+            val first = Episode("tt123456:1:1", "First", 1, 1)
+            val source = repo.streams(MediaType.SERIES, "tt123456", first.id).getOrThrow().first().streams.first()
+            // Automatic picks, in-player switches and downloads resolve through the plain entry.
+            repo.resolve(source, first).getOrThrow()
+            // The viewer tapped this source in the list.
+            repo.resolveExplicitPick(source, first).getOrThrow()
+            // Next-episode preparation is never a tap.
+            val preparation = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt123456", Episode("tt123456:1:2", "Second", 1, 2)))
+            preparation.updates().collect {}
+            preparation.resolve(preparation.groups.first().streams.first()).getOrThrow()
+            preparation.close()
+            assertEquals(listOf(false, true, false), permissions.toList())
+        }
+        // A resolver without a cloud leg needs no change: the permission overload falls back to the plain resolve.
+        val plain = NativePlaybackResolver { stream, _ -> Playable(stream.url!!, "Fixture") }
+        val direct = StreamSource(id = "fixture", addon = "Fixture", title = "Fixture", url = "https://fixture.invalid/video")
+        assertEquals("https://fixture.invalid/video", plain.resolve(direct, null, { true }, { true }, true).url)
+    }
+
     @Test fun handedOffPlaybackAuthorityOutlivesResolveJobSourceRefreshAndPrewarmButNotItsOwner() = runBlocking {
         for (profileChange in listOf(true, false)) {
             val captured = CompletableDeferred<Pair<() -> Boolean, () -> Boolean>>()

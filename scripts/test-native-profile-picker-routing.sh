@@ -14,6 +14,9 @@ printf 'Retained synthetic picker test output: %s\n' "$picker_test_dir"
 
 ruby - "$picker_repo_root" "$picker_template" "$picker_test_dir" "$picker_script_dir/test-native-profile-picker-routing.sh" <<'RUBY'
 require 'digest'
+# The Swift sources are UTF-8. Read them as such whatever locale the runner exports, so the
+# pattern scans below see valid text instead of raising on the first non-ASCII byte.
+Encoding.default_external = Encoding::UTF_8
 root, template_path, out, runner_path = ARGV
 source_path = File.join(root, 'app/SourcesShared/ProfilesView.swift')
 source = File.read(source_path)

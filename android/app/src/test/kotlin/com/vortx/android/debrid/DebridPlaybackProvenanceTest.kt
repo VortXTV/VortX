@@ -109,6 +109,53 @@ class DebridPlaybackProvenanceTest {
             "This Usenet source is still preparing in TorBox.",
             usenetPlaybackFailure(DebridResolver.DebridException.NotReady).message,
         )
+        // An own-provider failure names its actual cause, not a generic or TorBox message.
+        val refused = com.vortx.android.usenet.NativeNzbTransport.Unavailable("nzb_indexer_error_code_501")
+        assertEquals(com.vortx.android.usenet.UsenetFailureMessages.forLocalReason("nzb_indexer_error_code_501"),
+            usenetPlaybackFailure(refused).message)
+        val bare = com.vortx.android.usenet.NativeNzbTransport.Unavailable()
+        assertTrue(bare === usenetPlaybackFailure(bare))
+    }
+
+    @Test
+    fun coordinatorClaimsOneTorBoxDownloadPerAccountAndNzb() {
+        val coordinator = source("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
+        assertTrue(coordinator.contains("UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)"))
+        val ledger = com.vortx.android.usenet.UsenetFallbackCreates
+        assertTrue(ledger.claim("owner-test-a", "key-a", "nzb-test"))
+        assertFalse(ledger.claim("owner-test-a", "key-a", "nzb-test"))
+        assertTrue("another TorBox key is another account", ledger.claim("owner-test-a", "key-b", "nzb-test"))
+        assertTrue(ledger.claim("owner-test-b", "key-a", "nzb-test"))
+    }
+
+    @Test
+    fun onlyATappedSourceMayClaimTheTorBoxFallbackDownload() {
+        fun flat(path: String) = source(path).replace(Regex("\\s+"), " ")
+        // The coordinator's one entry serves taps, automatic picks, its own cached races and next-episode
+        // preparation. Only a tap may spend the one TorBox download an account gets per NZB.
+        val coordinator = flat("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
+        assertTrue("the permission is off unless a caller grants it",
+            coordinator.contains("permitsUsenetFallbackCreate: Boolean = false, ): DebridPlaybackRef? {"))
+        assertTrue("without the permission the claim is never attempted", coordinator.contains(
+            "claimFallbackCreate = { url -> permitsUsenetFallbackCreate && UsenetFallbackCreates.claim("))
+        assertFalse("the coordinator never grants the permission itself",
+            coordinator.contains("permitsUsenetFallbackCreate = true"))
+        val resolver = flat("src/main/kotlin/com/vortx/android/engine/NativePlaybackResolver.kt")
+        assertTrue("the platform resolver hands the caller's permission to the coordinator, never its own",
+            resolver.contains("playbackLifetimeIsCurrent = playbackIsCurrent, permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)"))
+        assertFalse(resolver.contains("permitsUsenetFallbackCreate = true"))
+        val repository = flat("src/main/kotlin/com/vortx/android/engine/NativeCatalogRepository.kt")
+        assertEquals("the repository grants the permission from the tapped-source entry only", 1,
+            Regex("permitsUsenetFallbackCreate = true").findAll(repository).count())
+        assertTrue(repository.contains("override suspend fun resolveExplicitPick(source: StreamSource, episode: Episode?)"))
+        // The detail page's source row is the tap. Automatic play, episode advance, play-best, downloads and
+        // in-player switches keep the plain entry.
+        val viewModel = flat("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt")
+        assertEquals(1, Regex("resolveExplicitPick\\(").findAll(viewModel).count())
+        assertTrue(viewModel.contains("if (explicitPick) repo.resolveExplicitPick(source, episode) else repo.resolve(source, episode)"))
+        assertEquals("only the tapped play passes its manual flag on", 1,
+            Regex("explicitPick = ").findAll(viewModel).count())
+        assertTrue(viewModel.contains("resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)"))
     }
 
     @Test

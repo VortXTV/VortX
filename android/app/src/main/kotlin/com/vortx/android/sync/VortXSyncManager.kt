@@ -1360,7 +1360,30 @@ class VortXSyncManager internal constructor(
     private fun clearNativeAccountUnavailable(lease: SyncSessionLease, gateway: NativeAccountGateway) {
         publishIfSyncLeaseCurrent(lease) {
             if (nativeGateway === gateway && _syncProblem.value == NATIVE_ACCOUNT_UNAVAILABLE) _syncProblem.value = null
+            // A completed native sync also ends an earlier failed-sync notice and its log dedupe.
+            if (nativeGateway === gateway) nativeSyncFailure = null
+            if (nativeGateway === gateway && _syncProblem.value == NATIVE_ACCOUNT_SYNC_FAILED) _syncProblem.value = null
         }
+    }
+
+    // Last logged failed native sync signature: a constant stage and an exception class name only.
+    @Volatile private var nativeSyncFailure: String? = null
+
+    /** Names the failed native sync stage and exception class once per distinct failure. The
+     * exception message is never read: it can carry account values. Only a document this device
+     * cannot open raises the account notice; a lost race, a superseded request, cancellation and
+     * connectivity are logged and stay silent. Upgrade, sign-in and linkage notices win. */
+    private fun noteNativeSyncFailure(lease: SyncSessionLease, stage: String, error: Exception) {
+        val signature = "stage=$stage error=${error.javaClass.simpleName.ifEmpty { "Exception" }}"
+        var firstNotice = false
+        publishIfSyncLeaseCurrent(lease) {
+            if (!requiresUpgrade(lease) && !backupWritesRequireSignIn(lease) && _syncProblem.value != NATIVE_ACCOUNT_UNAVAILABLE) {
+                firstNotice = nativeSyncFailure != signature
+                nativeSyncFailure = signature
+                if (NativeSyncFailureNotice.isGenuine(stage, error)) _syncProblem.value = NATIVE_ACCOUNT_SYNC_FAILED
+            }
+        }
+        if (firstNotice) DiagnosticsLog.log("native-account", "sync result=failed $signature")
     }
 
     /** IO scope for the debounced auto-push (requestSyncSoon) and background catch-up pulls. */
@@ -1677,7 +1700,10 @@ class VortXSyncManager internal constructor(
     init {
         operations.snapshot { bindLibraryAccount(session?.account?.id) }
         AddonTombstones.activateAccount(session?.account?.id)
+        // A session store that could not be read names nobody: the last played source is not read or saved
+        // as the signed-out device's until a later read confirms the owner.
         AddonPrefsStore.activateAccount(session?.account?.id)
+        com.vortx.android.profile.LastStreamStore.activateAccount(session?.account?.id, confirmed = initialSessionLoad is SessionLoad.Available)
     }
 
     /**
@@ -1693,6 +1719,7 @@ class VortXSyncManager internal constructor(
             if (_sessionUiState.value != SessionUiState.UnknownOrUnavailable) {
                 com.vortx.android.player.PlaybackOwnerEpoch.transition {
                     providerRetryDrainAvailability = Any()
+                    com.vortx.android.profile.LastStreamStore.ownerUnknown()
                     publishSessionUiState(SessionUiState.UnknownOrUnavailable)
                 }
             }
@@ -1717,6 +1744,7 @@ class VortXSyncManager internal constructor(
             bindLibraryAccount(persisted?.account?.id)
             AddonTombstones.activateAccount(persisted?.account?.id)
             AddonPrefsStore.activateAccount(persisted?.account?.id)
+            com.vortx.android.profile.LastStreamStore.activateAccount(persisted?.account?.id)
             _account.value = persisted?.account
         } else if (
             !sessionTruthMatches(live, persisted) ||
@@ -1724,6 +1752,7 @@ class VortXSyncManager internal constructor(
         ) {
             com.vortx.android.player.PlaybackOwnerEpoch.transition {
                 providerRetryDrainAvailability = Any()
+                com.vortx.android.profile.LastStreamStore.ownerUnknown()
                 publishSessionUiState(SessionUiState.UnknownOrUnavailable)
             }
             return@serialized SessionOwnerSnapshot.UnknownOrUnavailable(sessionState.ownerEpoch)
@@ -2437,6 +2466,7 @@ class VortXSyncManager internal constructor(
                 bindLibraryAccount(null)
                 AddonTombstones.activateAccount(null)
                 AddonPrefsStore.activateAccount(null)
+                com.vortx.android.profile.LastStreamStore.activateAccount(null)
                 _account.value = null
                 publishSessionUiState(SessionUiState.SignedOut)
                 nativeGateway?.retire()
@@ -2474,6 +2504,7 @@ class VortXSyncManager internal constructor(
         bindLibraryAccount(testSession.account.id)
         AddonTombstones.activateAccount(testSession.account.id)
         AddonPrefsStore.activateAccount(testSession.account.id)
+        com.vortx.android.profile.LastStreamStore.activateAccount(testSession.account.id)
         _account.value = testSession.account
         publishSessionUiState(SessionUiState.SignedIn(testSession.account))
         syncState.setLastVersion(testSession.account.id, highWaterVersion)
@@ -2638,6 +2669,7 @@ class VortXSyncManager internal constructor(
             _account.value = session.account
             AddonTombstones.activateAccount(session.account.id)
             AddonPrefsStore.activateAccount(session.account.id)
+            com.vortx.android.profile.LastStreamStore.activateAccount(session.account.id)
         }
     }
 
@@ -3732,7 +3764,7 @@ class VortXSyncManager internal constructor(
             }
         } }
             catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-            catch (_: Exception) { false }
+            catch (error: Exception) { noteNativeSyncFailure(lease, "sync_up", error); false }
     }
 
     private suspend fun nativeSyncDown(
@@ -3808,7 +3840,7 @@ class VortXSyncManager internal constructor(
             isSyncLeaseCurrent(lease) && nativeGateway === gateway && publicationCurrent()
         } }
             catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-            catch (_: Exception) { false }
+            catch (error: Exception) { noteNativeSyncFailure(lease, "account_apply", error); false }
             finally { capturedRead.retire() }
         if (!applied) return restoreFailed("account_apply")
         val appliedMount = gateway.currentMountToken(account)
@@ -4442,7 +4474,7 @@ class VortXSyncManager internal constructor(
             }
         } }
             catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-            catch (_: Exception) { false }
+            catch (error: Exception) { if (publicationCurrent()) noteNativeSyncFailure(lease, "sync_down", error); false }
     }
 
     /** Remove only add-ons with an effective tombstone; repository skips protected engine stubs. */
@@ -5025,6 +5057,7 @@ class VortXSyncManager internal constructor(
                         bindLibraryAccount(account.id)
                         AddonTombstones.activateAccount(account.id)
                         AddonPrefsStore.activateAccount(account.id)
+                        com.vortx.android.profile.LastStreamStore.activateAccount(account.id)
                         _account.value = account
                         publishSessionUiState(SessionUiState.SignedIn(account))
                         completion?.record(capturePickerCompletionOwner())
@@ -5482,6 +5515,8 @@ class VortXSyncManager internal constructor(
         private const val BACKUP_SIGN_IN_REQUIRED = "Sign in to this VortX account again to resume sync. Your saved data and pending changes are preserved."
         private const val NATIVE_ACCOUNT_UNAVAILABLE =
             "The native engine is unavailable or incompatible. Your saved data and pending changes are preserved. Update VortX or export diagnostics, then retry sync."
+        private const val NATIVE_ACCOUNT_SYNC_FAILED =
+            "This account's synced data couldn't open on this device. Your saved data and pending changes are preserved. Export diagnostics, then retry sync."
 
         /**
          * The v2 sync-document WRITE gate, held FALSE. Matches Apple `VortXSyncManager.writeSyncDocV2`

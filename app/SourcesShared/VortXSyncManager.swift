@@ -1447,11 +1447,14 @@ final class VortXSyncManager: ObservableObject {
                   removals?["byProfile"] == nil || (removals?["byProfile"] as? [String: Any])?.isEmpty == true else { return nil }
 
             let website = original["vortx"] as? [String: Any] ?? [:]
+            // The dashboard also writes inert account siblings with no profile claim: a household
+            // key copy and the Stremio import link. Removing the only API key of a new account leaves {}.
             let hasWebsiteChannel = original["addons"] is [Any] || original["apiKeys"] is [String: Any]
                 || original["addonOrder"] is [Any] || original["removedAddons"] is [String: Any]
                 || original["webAddonRemovals"] is [Any] || website["deletedAddons"] is [Any]
                 || website["deletedAddonsTs"] is [String: Any] || progress?["owner"] is [Any]
-                || removals?["owner"] is [Any]
+                || removals?["owner"] is [Any] || original["household"] is [String: Any]
+                || original["stremio"] is [String: Any] || exact.fields.isEmpty
             guard hasWebsiteChannel, revision >= 0 else { return nil }
             // Bind the sealed local witness to this exact authenticated cloud revision and
             // original bytes. Even a crash between remote acceptance and local ACK cannot
@@ -3141,6 +3144,14 @@ final class VortXSyncManager: ObservableObject {
                 self.accountRestoreState = .idle
                 self.accountReconnectFailureCapture = nil
                 self.backupUploadReconnectFailureCapture = nil
+                // The next account lands on the same owner profile id. Nothing this account resolved may
+                // wait there for it, so the purge belongs to this publication and not to the sign-out entry.
+                // What the signed-out device remembers from here on is recorded as its own.
+                DevicePlaybackMemory.purgeForSignOut()
+                // The same holds for a transfer this account left running or waiting: resuming it would
+                // request the address this account resolved. It is held for this account, which starts it
+                // again by signing in here; another account ends it. Finished downloads stay on the device.
+                DownloadManager.shared.applyAccountBoundary(.signedOut)
                 self.token = nil
                 self.account = nil
                 self.dataKey = nil
@@ -3487,8 +3498,14 @@ final class VortXSyncManager: ObservableObject {
         let persisted: String
         switch Keychain.confirmedString(kcAccount) {
         case .failure:
+            // An unreadable Keychain proves nothing about who owns this device, so nothing is forgotten.
             return
         case .missing:
+            // No account owns this device. A sign-out whose saved session was deleted but whose
+            // completion never published before the app quit must not leave its memory for a guest;
+            // what the signed-out device remembered itself stays.
+            DevicePlaybackMemory.reconcile(savedAccountID: nil)
+            reconcileDownloadsAtLaunch(.noAccount)
             return
         case let .value(value):
             persisted = value
@@ -3501,8 +3518,14 @@ final class VortXSyncManager: ObservableObject {
             // An invalid persisted owner cannot safely select a credential namespace. Drop only this
             // unusable VortX session; leave unrelated signed-out provider state untouched.
             _ = Keychain.set(nil, for: kcAccount)
+            DevicePlaybackMemory.reconcile(savedAccountID: nil)
+            reconcileDownloadsAtLaunch(.noAccount)
             return
         }
+        // The saved session is the durable owner. An adoption that saved this account and was cut short
+        // before it claimed the memory leaves another account's entries here; they go before the bind.
+        DevicePlaybackMemory.reconcile(savedAccountID: p.account.id)
+        reconcileDownloadsAtLaunch(.account(p.account.id))
         let intent = RestoredSessionIntent(persisted: p, dataKey: dk, scope: scope)
         let fence = currentCredentialOwnerIntent()
         if let boundCapture = bindCredentialOwner(scope),
@@ -3511,6 +3534,23 @@ final class VortXSyncManager: ObservableObject {
         }
         logCredentialOwnerAcquisitionDenied("restore", attempt: 1)
         scheduleRestoreCredentialOwnerRetry(intent, fence: fence, startingAt: 2)
+    }
+
+    /// The owner the saved session named at launch, for the downloads on this device: its account, or none.
+    /// Nil before the launch read it and when the saved session could not be read, which proves nothing.
+    private(set) var launchDownloadOwner: DownloadAccountBoundary.Owner?
+
+    /// `restore()` runs inside this manager's initializer, and the download manager must not be created
+    /// from there. The owner is kept in the turn that reads it, and the download manager applies it before
+    /// it first starts, resumes or reconnects a transfer, so a transfer another owner left is never
+    /// started first. When nothing does that, the next main turn applies it, only when this device holds
+    /// a download at all.
+    private func reconcileDownloadsAtLaunch(_ owner: DownloadAccountBoundary.Owner) {
+        launchDownloadOwner = owner
+        Task { @MainActor in
+            guard !DownloadStore.shared.records.isEmpty else { return }
+            DownloadManager.shared.settleLaunchBoundary()
+        }
     }
 
     func signOut() {
@@ -3626,9 +3666,28 @@ final class VortXSyncManager: ObservableObject {
                 if self.requiresSameAccountReauthentication(for: operation.credential) {
                     guard self.isSignedIn, self.account?.id == id, self.dataKey == dataKey else { return .failure }
                 }
-                return self.persist(token: token, account: candidateAccount, dataKey: dataKey)
+                // Another account adopting this device must not inherit what the previous owner left on
+                // it, whether that owner signed out here, lost its saved session or is being replaced in
+                // place. The decision sits ahead of the durable save: once the new session is saved, no
+                // later guard, crash or quit may leave it next to the previous owner's memory. The account
+                // the memory already belongs to keeps it.
+                DevicePlaybackMemory.purgeForAdoption(adoptingAccountID: candidateAccount.id)
+                // The same holds for the downloads from before the update that the boundary for this account
+                // will end: they are recorded as owned by nobody known first, so the next launch, which reads
+                // this account once it is saved, ends them too if the process stops before that boundary.
+                DownloadManager.shared.prepareAccountBoundary(.account(candidateAccount.id))
+                let saved = self.persist(token: token, account: candidateAccount, dataKey: dataKey)
+                if saved == .success { DevicePlaybackMemory.claim(accountID: candidateAccount.id) }
+                return saved
             }
         ) else { return false }
+        // The new session is saved and the device's credentials belong to this account, so the downloads
+        // do too, before any guard below can return: an unfinished transfer another account queued ends
+        // here, and this account keeps its own and starts again what its sign-out held. A crash before this
+        // line is left to the launch reconcile, which reads this saved owner: it ends another account's
+        // transfers, and those from before the update, which the step before the save recorded as owned by
+        // nobody known.
+        DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))
         guard operation.generation == authOperationGeneration,
               isCurrent(adoptedCapture) else { return false }
         guard establishCredentialOwner(adoptedCapture) else { return false }
@@ -6940,6 +6999,24 @@ final class VortXSyncManager: ObservableObject {
     }
     #endif
 
+    #if os(macOS)
+    /// Quitting the Mac app (MacAppDelegate): held or pending work should use the deferred-quit wait.
+    var quitUploadIsDue: Bool {
+        MacQuitUploadPolicy.uploadIsDue(signedIn: isSignedIn, pendingPush: hasPendingPush,
+                                        playbackHeld: nativePushQueue.holdsPlayback)
+    }
+
+    /// Quitting the Mac app: the flush the other platforms run on background. A playing player's hold
+    /// does not apply. Returns once the upload was sent, refused or failed; the caller bounds the wait
+    /// (`MacQuitUploadPolicy.uploadBound`), and whatever was not sent stays queued for the next launch.
+    func uploadForQuit() async {
+        // Queues ahead of the push below, which therefore waits for it.
+        CoreBridge.shared.flushNativeProgress()
+        let capture = credentialAuthority.capture()
+        await flushBackgroundSync(capture: capture, dataKey: dataKey)
+    }
+    #endif
+
     private func flushBackgroundSync(capture: CredentialScopeRegistry.Capture, dataKey capturedDataKey: Data?) async {
         guard isSignedIn, isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { return }
         // Preserve the queued request when an older snapshot already owns the upload slot.
@@ -7200,7 +7277,7 @@ final class VortXSyncManager: ObservableObject {
         if pendingSyncCapture != capture {
             pendingSync?.cancel()
             pendingSync = nil
-            nativePushQueue = .init()
+            nativePushQueue = nativePushQueue.resetKeepingPlaybackHolds()
         }
         nativePushQueue.request(progressOnly: progressOnly)
         nativeDurablePushPending = true
@@ -7230,10 +7307,15 @@ final class VortXSyncManager: ObservableObject {
             }
             var failureBackoff: TimeInterval?
             while self.isSignedIn, self.isCurrent(capture), !Task.isCancelled {
+                // A playing player holds progress-only work while the app is in the foreground; its pause or
+                // close starts a new worker. Backgrounded (audio, Picture in Picture), realtimeActive is false
+                // and the ordinary progress windows run, because that pause may never get to flush.
+                if self.nativePushQueue.waitsForPlayback(at: Date(), foreground: self.realtimeActive) { return }
                 guard let delay = self.nativePushQueue.nextUploadDelay(now: Date(), failureBackoff: failureBackoff) else { return }
                 self.pendingSyncAwaitsProgressWindow = !self.nativePushQueue.hasUrgentPush
                 do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) } catch { return }
                 guard self.isCurrent(capture), self.pendingSyncID == workerID else { return }
+                if self.nativePushQueue.waitsForPlayback(at: Date(), foreground: self.realtimeActive) { return }
                 // Newer progress moves a quiet window later; wait out the remainder first.
                 if failureBackoff == nil, let remaining = self.nativePushQueue.nextUploadDelay(now: Date(), failureBackoff: nil),
                    remaining > 0.05, !self.nativePushQueue.hasUrgentPush { continue }
@@ -7253,6 +7335,36 @@ final class VortXSyncManager: ObservableObject {
                 if !self.realtimeActive { return }
             }
         }
+    }
+
+    /// A playing player holds progress-only uploads while the app is in the foreground: each one pulls,
+    /// merges and re-encrypts the whole account on the main actor, which hitched playback every
+    /// `progressMaxWait`. Real edits still upload, and so does backgrounded playback (the upload worker).
+    func holdPlaybackProgressUploads(owner: UUID) {
+        nativePushQueue.holdForPlayback(owner: owner)
+    }
+
+    /// Pause or close: the progress held through playback uploads after `settle`
+    /// (`PushQueue.playbackPauseSettle` for a pause, `PushQueue.playbackReleaseSettle` for a close).
+    func releasePlaybackProgressUploads(owner: UUID, settle: TimeInterval) {
+        guard nativePushQueue.releasePlayback(owner: owner, settle: settle) else { return }
+        // A worker still sleeping on the old progress window would wait it out; the flush replaces it.
+        // An executing upload is never cancelled (it clears this flag before uploading).
+        if pendingSync != nil, pendingSyncAwaitsProgressWindow {
+            pendingSync?.cancel()
+            pendingSync = nil
+            pendingSyncID = nil
+            pendingSyncAwaitsProgressWindow = false
+        }
+        #if canImport(UIKit) && !os(macOS)
+        // Playback that pauses or closes in the background (lock screen, Picture in Picture): the process can
+        // be suspended seconds later, before any settle elapses, so upload now under a background task.
+        if UIApplication.shared.applicationState == .background {
+            syncUpOnBackground()
+            return
+        }
+        #endif
+        requestSyncSoon(progressOnly: true)
     }
 
     /// Run a SYNCHRONOUS block of UserDefaults writes that should NOT arm an auto-push: applying a remote

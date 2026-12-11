@@ -22,6 +22,8 @@ allprojects {
                 "com.vortx.android.engine.NativeRawHostPreferencesTest": 22L,
                 "com.vortx.android.engine.DetachedAccountFileKernelJniTest": 1L,
                 "com.vortx.android.sync.AccountBackupRepairJniTest": 1L,
+                "com.vortx.android.sync.HouseholdOnlyBackupReconcileJniTest": 6L,
+                "com.vortx.android.sync.AppleShapedBackupReconcileJniTest": 3L,
             ]
             def expectedTotal = expected.values().sum()
             def observed = [:].withDefault { 0L }

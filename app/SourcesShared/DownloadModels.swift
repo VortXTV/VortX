@@ -268,11 +268,33 @@ struct DownloadRecord: Codable, Identifiable, Hashable {
 
     /// `behaviorHints.proxyHeaders.request` the source declared, applied to the download request, since
     /// some CDNs 403 without a specific Referer / User-Agent (the player applies the same headers).
-    let headers: [String: String]?
+    /// Forgotten at the next account boundary once the download is finished.
+    var headers: [String: String]?
 
     /// The resolved remote URL the download fetched (debrid/direct https, or the loopback torrent URL).
-    /// Kept for diagnostics / a future re-download; playback never uses it once `state == .completed`.
-    let remoteURL: String
+    /// Playback never uses it once `state == .completed`, so a finished download forgets it at the next
+    /// account boundary (see `DownloadAccountBoundary`).
+    var remoteURL: String
+
+    /// The account that queued this download: an unfinished transfer does not outlive that account's
+    /// ownership of the device. Nil when no account was signed in (then `queuedSignedOut` is set), and for
+    /// an index written before this field (Codable-compatible).
+    var ownerAccountID: String? = nil
+
+    /// Set when the download was queued while no account was signed in. Every download queued since owners
+    /// are recorded names its account or carries this mark, so a record with neither was written before:
+    /// nobody knows who queued it, and an account boundary ends it while it is unfinished.
+    var queuedSignedOut: Bool? = nil
+
+    /// Set when a launch with no saved session found an unfinished record with neither an owner nor the
+    /// signed-out mark: a build that recorded no owners wrote it, possibly for an account that signed out
+    /// there. It runs while nobody is signed in, and no account ever takes it (see `DownloadAccountBoundary`).
+    var ownerUnknown: Bool? = nil
+
+    /// Set when an account boundary stopped this transfer because its account signed out. It stays paused,
+    /// and nothing starts it, until that account owns the device again, which starts it again; another
+    /// account taking the device ends it (see `DownloadAccountBoundary`).
+    var heldForOwner: Bool? = nil
 
     /// On-disk filename (`<id>.<ext>`), relative to the Downloads directory. The full `URL` is rebuilt
     /// from the current container path so a relocated container can't strand the file. Unused for an HLS

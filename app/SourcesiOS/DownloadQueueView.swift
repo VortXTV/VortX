@@ -257,7 +257,9 @@ struct DownloadQueueView: View {
                 return [String(localized: "Waiting"), record.qualityText, record.retryNote].compactMap { $0 }
             case .paused:
                 let pct = Int(record.fractionComplete * 100)
-                return [record.errorText ?? String(localized: "Paused at \(pct)%"), record.retryNote].compactMap { $0 }
+                // Held for the account that started it: resume waits for that account, so say so.
+                return [record.heldForOwner == true ? DownloadManager.heldForAccountNote : (record.errorText ?? String(localized: "Paused at \(pct)%")),
+                        record.retryNote].compactMap { $0 }
             case .failed:
                 return [record.errorText ?? String(localized: "Failed"), record.retryNote].compactMap { $0 }
             case .completed:

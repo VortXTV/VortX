@@ -64,6 +64,7 @@ run producer-lead-policy \
 run player-live-contract \
   app/Sources/Player/DVPlaybackPolicy.swift \
   app/Sources/Player/VortXRemuxBuffer.swift \
+  app/Sources/Player/VortXHostedResponse.swift \
   app/Sources/Player/PlayerStallPolicy.swift \
   app/Sources/Player/VortXHLSSeekAnchorState.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \

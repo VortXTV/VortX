@@ -251,6 +251,9 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private var publishedIdentity: OutputIdentity?
     private var pendingSignature: Signature?
     private var settlementDeadlineExpired = false
+    /// The page target whose undispatched episode Load this model already re-issued. Once per target: a
+    /// re-issue makes a new request, so a per-request budget alone could not stop a refusal loop.
+    private var undispatchedReissueIdentity: OutputIdentity?
     private var settlementDeadlineTask: Task<Void, Never>?
     private let settlementMaximumWait: TimeInterval
 
@@ -426,8 +429,6 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let sticky: (addon: String?, bingeGroup: String?)? = ctx.streamId != nil && !ctx.metaId.isEmpty
             ? SeriesSourceSticky.preference(for: ctx.metaId)
             : nil
-        // Capture-free and lock-guarded inside, so it is safe to call from the detached rank.
-        let providerPenalty: @Sendable (String) -> Bool = { ProviderHealth.penaltyActive(addonName: $0) }
 
         guard let signature = currentPlaybackSignature(context: ctx) else { return }
         guard signature != publishedSignature, signature != pendingSignature else { return }
@@ -439,6 +440,17 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
 
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
+        // An own indexer that refused an NZB for this title today ranks below the other indexers' rows, through
+        // the same demotion as a just-failed provider. Snapshotted here; empty (and free) when nothing refused.
+        let refusedHosts: Set<String> = ctx.metaId.isEmpty ? [] : UsenetIndexerRefusals.shared.refusedHosts(titleID: ctx.metaId)
+        let refusedIndexers: Set<String> = refusedHosts.isEmpty ? [] : UsenetIndexerRefusals.refusedIndexerNames(
+            in: raw.filter { $0.id.hasPrefix(UsenetIndexerRefusals.indexerGroupPrefix) }
+                .map { (id: $0.id, addon: $0.addon, nzbURLs: $0.streams.flatMap(\.usenetURLs)) },
+            refusedHosts: refusedHosts)
+        // Capture-free and lock-guarded inside, so it is safe to call from the detached rank.
+        let providerPenalty: @Sendable (String) -> Bool = {
+            ProviderHealth.penaltyActive(addonName: $0) || refusedIndexers.contains($0.lowercased())
+        }
         let target = ctx.auxiliaryTarget
         let torboxAuthorization = SourceIndexIdentity.mergeAuthorization(
             published: torbox.publishedTarget,
@@ -468,13 +480,21 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let rawProgress = ctx.streamId.map { core.streamLoadProgress(forStreamId: $0) }
             ?? core.streamLoadProgress()
         let rawSettlement = core.streamContributorSettlement(metaId: ctx.metaId, streamId: ctx.streamId)
+        if rawSettlement == .notDispatched, let streamId = ctx.streamId,
+           undispatchedReissueIdentity != outputIdentity(for: ctx) {
+            // The page's one-shot Load for this episode was never admitted. Re-issue it once, off this
+            // rebuild turn, instead of letting the list settle empty at the deadline.
+            undispatchedReissueIdentity = outputIdentity(for: ctx)
+            let metaId = ctx.metaId
+            Task { @MainActor [weak core] in core?.reissueUndispatchedMetaLoad(metaId: metaId, streamId: streamId) }
+        }
         let auxiliarySettlement = [
             torbox.settlementState(for: target),
             singularity.settlementState(for: target),
             mediaServers.settlementState(for: mediaTarget),
             jsProvider?.settlementState(for: target) ?? .inactive,
         ]
-        let hasPendingContributor = ([rawSettlement] + auxiliarySettlement).contains(.pending)
+        let hasPendingContributor = ([rawSettlement] + auxiliarySettlement).contains(where: \.isUnsettled)
         if SourceSettlementPolicy.shouldRearmDeadline(
             previous: publishedSettlement,
             hasPendingContributor: hasPendingContributor,
@@ -603,7 +623,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                     let pending = auxiliarySettlement.filter { $0 == .pending }.count
                     VXProbe.log(
                         "sources",
-                        "settlement meta=\(metaToken) decision=\(String(describing: settlement)) raw=\(rawProgress.loaded)/\(rawProgress.total) auxiliaryPending=\(pending) gen=\(gen)"
+                        "settlement meta=\(metaToken) decision=\(String(describing: settlement)) raw=\(rawProgress.loaded)/\(rawProgress.total) rawState=\(rawSettlement.rawValue) auxiliaryPending=\(pending) gen=\(gen)"
                     )
                 }
                 publicationOwner.publishedSettlement = settlement

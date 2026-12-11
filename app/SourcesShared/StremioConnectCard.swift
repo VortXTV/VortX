@@ -11,6 +11,8 @@ import SwiftUI
 struct StremioConnectCard: View {
     @EnvironmentObject private var account: StremioAccount
     @EnvironmentObject private var core: CoreBridge
+    /// Stremio imports into the VortX account, so the card needs to know whether one is signed in.
+    @ObservedObject private var sync = VortXSyncManager.shared
 
     /// Reveals the shared QR/code panel inline while a connect is in flight.
     @State private var connecting = false
@@ -48,8 +50,13 @@ struct StremioConnectCard: View {
                     .disabled(importTask != nil)
                 Button("Disconnect") { disconnect() }
                     .buttonStyle(ChipButtonStyle(selected: false))
+            } else if !sync.isSignedIn {
+                // Without a VortX account there is nothing to import into, and the connection could
+                // only fail after the user finished signing in to Stremio (#304).
+                Text("Sign in to your VortX account first. Connecting Stremio then imports your Stremio add-ons, library and history into it.")
+                    .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
             } else {
-                Text("Bring your Stremio add-ons and library into VortX. This is optional and separate from your VortX account.")
+                Text("Bring your Stremio add-ons, library and history into your VortX account. Connecting Stremio is optional.")
                     .font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                 Button("Connect Stremio") { connecting = true }
                     .buttonStyle(PrimaryActionStyle())

@@ -44,9 +44,18 @@ static void *watchdog(void *opaque) {
     int64_t previous_bytes = 0;
     int opened_seen = 0;
     int stream_info_seen = 0;
+    int latch_seen = 0;
     while (!VortXRemuxInputProbeIsCancelled(fixture->probe)) {
         VortXRemuxInputProbeSnapshot snapshot;
         VortXRemuxInputProbeSnapshotRead(fixture->probe, &snapshot);
+        /* The producer stores every receipt before it drops the latch. A watchdog that sees the drop must see
+         * them too, or it would read "no progress, nothing in flight" for the poll that ends a slow open. */
+        if (latch_seen && snapshot.open_in_flight == 0
+            && (snapshot.input_bytes_read != iterations || snapshot.opened == 0 || snapshot.stream_info_done == 0)) {
+            fail(fixture, "latch drop observed before the receipts stored ahead of it");
+            return NULL;
+        }
+        latch_seen |= snapshot.open_in_flight != 0;
         if (snapshot.input_bytes_read < previous_bytes) {
             fail(fixture, "input byte receipt regressed");
             return NULL;

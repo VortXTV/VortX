@@ -49,7 +49,7 @@ else
       'func recordBreakerFailure(_ error: Error, provider: String, sourceID: String, phase: ProviderCircuitBreaker.Phase) async {}' \
       'func currentAuthorityCapture() -> CredentialScopeRegistry.Capture? { CredentialScopeRegistry.shared.capture() }' \
       'var latestCredentialRevision: UInt64 { 0 }' \
-      'var lastLocalUsenetFailure: [String: String] = [:]' \
+      'var lastLocalUsenetFailure: [String: String] = [:]' 'var usenetCloudCreateWithheld: Set<String> = []' \
       'func isCurrent(_ capture: CredentialScopeRegistry.Capture, revision: UInt64) -> Bool { CredentialScopeRegistry.shared.isCurrent(capture) }' \
       'func runProvider<T: Sendable>(capture: CredentialScopeRegistry.Capture, revision: UInt64, operation: @Sendable () async throws -> T) async throws -> T { do { return try await operation() } catch { await failureGate?.wait(); throw error } }'
     if [[ -n $warm_baseline ]]; then
@@ -77,7 +77,7 @@ else
       sed -n '/    private func resolvePlaybackRef(/,/        let selectionEpisode = episode.map/p' app/SourcesShared/DebridResolver.swift | sed '$d'
       printf '%s\n' 'let selectionEpisode = episode; let nzb = stream.usenetURLs[0]' \
         'if true {' 'var nativeFallbackOwner: UsenetLocalResolver.NativeOwner?'
-      sed -n '/            let ownsNativeAttempt = !(confirmedUsenetURLs?.contains(nzb) ?? false)/,/            let usenetRevision = latestCredentialRevision/p' \
+      sed -n '/            let ownsNativeAttempt = !TorBoxUsenetCacheGate.isCached(nzb, /,/            let usenetRevision = latestCredentialRevision/p' \
         app/SourcesShared/DebridResolver.swift \
         | sed '/^[[:space:]]*#else$/,/^[[:space:]]*#endif$/d; /^[[:space:]]*#if/d; /^[[:space:]]*#endif/d'
       rg -Fq 'if resumingCloudJob { nativeFallbackOwner = nativeOwner }' app/SourcesShared/DebridResolver.swift
@@ -89,14 +89,15 @@ else
       printf '%s\n' '}' 'return nil' '} catch { return nil }' '}' '}'
     else
       # Actual local result/error and cloud fallback, including the inherited-owner worker.
-      sed -n '/            let torBoxHasItCached = confirmedUsenetURLs/,/        \/\/ Raw torrent only:/p' \
-        app/SourcesShared/DebridResolver.swift | sed '$d; /^[[:space:]]*#endif/d; s/UsenetProviderStore.loadEnabledServers(ownerCapture: usenetCapture)/savedServers/'
+      sed -n '/            let torBoxHasItCached = TorBoxUsenetCacheGate.isCached(nzb, /,/        \/\/ Raw torrent only:/p' \
+        app/SourcesShared/DebridResolver.swift | sed '$d; /^[[:space:]]*#endif/d; /^[[:space:]]*#if !VORTX_NO_EMBEDDED_SERVER$/d; s/UsenetProviderStore.loadEnabledServers(ownerCapture: usenetCapture)/savedServers/'
       printf '%s\n' 'return nil' '}' '}'
     fi
   } > "$nzb_operation_dir/resolver.swift"
   additional_sources=("$nzb_operation_dir/resolver.swift" app/Tests/AppleNZBOwnerFixture.swift
     app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/UsenetProviderConfiguration.swift
-    app/SourcesShared/UsenetRoutingPolicy.swift)
+    app/SourcesShared/UsenetRoutingPolicy.swift app/SourcesShared/UsenetIndexerRefusals.swift
+    app/SourcesShared/UsenetPlaybackDiagnostics.swift)
 fi
 {
   printf '%s\n' 'import Foundation' '@MainActor final class PlaybackHooks {'
@@ -146,8 +147,10 @@ if [[ $# -eq 0 && -z $warm_baseline && -z $fallback_baseline ]]; then
   for marker in 'enum UsenetLocalResolver {' 'enum TorBoxUsenetCacheGate {' 'func resolvedPlaybackRef(' 'func recoverUsenetPlayback(' 'nativeUsenetLease: local.nativeLease'; do
     rg -Fq "$marker" "$nzb_operation_dir/resolver.swift"
   done
-  rg -Fq 'let ownsNativeAttempt = !(confirmedUsenetURLs?.contains(nzb) ?? false)' "$nzb_operation_dir/resolver.swift"
-  [[ $(rg -Fc 'let torBoxHasItCached = confirmedUsenetURLs?.contains(nzb) ?? false' "$nzb_operation_dir/resolver.swift") == 1 ]]
+  rg -Fq 'let ownsNativeAttempt = !TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)' "$nzb_operation_dir/resolver.swift"
+  [[ $(rg -Fc 'let torBoxHasItCached = TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)' "$nzb_operation_dir/resolver.swift") == 1 ]]
+  rg -Fq 'claimFallbackCreate(nzbURL: nzb' "$nzb_operation_dir/resolver.swift"
+  rg -Fq 'usenetCloudCreateWithheld.insert(nzb)' "$nzb_operation_dir/resolver.swift"
   [[ $(rg -Fc 'let resolverAtCapture = torboxUsenet' "$nzb_operation_dir/resolver.swift") == 1 ]]
   rg -Fq 'return { oldLease, newLease in' "$nzb_operation_dir/hooks.swift"
   rg -Fq 'oldLease?.close()' "$nzb_operation_dir/hooks.swift"

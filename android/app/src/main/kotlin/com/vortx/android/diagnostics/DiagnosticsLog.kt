@@ -124,6 +124,17 @@ object DiagnosticsLog {
                     "The encrypted account backup could not be applied"
                 event == "native-account] restore result=failed stage=local_apply" ->
                     "Account data could not open on this device"
+                event == "native-account] restore result=failed stage=backup_admission" ->
+                    "The account backup could not be admitted on this device"
+                event == "native-account] restore result=failed stage=account_create" ->
+                    "A new account backup could not be created"
+                // The exception class after the stage is a retained argument and is never copied.
+                event.startsWith("native-account] sync result=failed stage=account_apply ") ->
+                    "Synced account data could not be applied on this device"
+                event.startsWith("native-account] sync result=failed stage=sync_up ") ->
+                    "Account sync upload stopped on an error"
+                event.startsWith("native-account] sync result=failed stage=sync_down ") ->
+                    "Account sync download stopped on an error"
                 event == "native-account] restore result=ready stage=account_apply" ->
                     "Account restore completed"
                 event == "sync] upload result=accepted" -> "Backup upload accepted"

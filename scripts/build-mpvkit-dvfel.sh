@@ -81,6 +81,8 @@
 #                                     cleanup. Installed as 0005; no mpv version/audio policy bump.
 #   scripts/mpv-http-seek-interrupt.patch interrupts obsolete HTTP I/O for an accepted seek
 #                                     and reopens only that source at its exact byte offset (0006).
+#   scripts/mpv-avfoundation-feed-backoff.patch backs off MPV's AVFoundation audio feed while mpv
+#                                     has no samples instead of re-entering it at once (0020).
 # LittleCMS is also built from exact official RC source and assembled as a local target.
 # Every other unlisted library retains the MPVKit 1.0.0 wrapper pin.
 #
@@ -360,7 +362,7 @@ else
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     case "$line" in
-      '?? Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch'|'?? Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch') ;;
+      '?? Sources/BuildScripts/patch/FFmpeg/0005-finite-reference-reader.patch'|'?? Sources/BuildScripts/patch/libmpv/0019-finite-reference-reader.patch'|'?? Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch') ;;
       '?? Sources/BuildScripts/crypto-release-sources.py'|'?? Sources/BuildScripts/crypto-chain-gate.py'|'?? Sources/BuildScripts/subtitle-release-sources.py'|'?? Sources/BuildScripts/dovi-source-build.py'|'?? Sources/BuildScripts/dovi-source-map.json'|'?? Sources/BuildScripts/dovi-source-policy.json')
         helper_path="${line#?? }"
         [ -f "$MPVKIT_DIR/$helper_path" ] && [ ! -L "$MPVKIT_DIR/$helper_path" ] ||
@@ -483,6 +485,18 @@ for generated in "$GENERATED_READER_FFMPEG_PATCH" "$GENERATED_READER_MPV_PATCH";
   fi
 done
 
+# Apple-only audio output fix (Android does not build ao_avfoundation): park the AVFoundation
+# data request while mpv has no samples instead of letting the renderer re-enter feed() at once.
+FEED_BACKOFF_PATCH="$REPO/scripts/mpv-avfoundation-feed-backoff.patch"
+FEED_BACKOFF_HASH="$(shasum -a 256 "$FEED_BACKOFF_PATCH")"
+[ "${FEED_BACKOFF_HASH%% *}" = "0b75d155c046e83ebed37e056aee3b4f6d4a1c4e0e21c398251439b88de36784" ] || fail "MPV AVFoundation feed-backoff patch differs"
+GENERATED_FEED_BACKOFF_PATCH="$MPVKIT_DIR/Sources/BuildScripts/patch/libmpv/0020-avfoundation-feed-backoff.patch"
+[ ! -L "$GENERATED_FEED_BACKOFF_PATCH" ] || fail "generated avfoundation feed-backoff patch must not be a symlink"
+if [ -e "$GENERATED_FEED_BACKOFF_PATCH" ]; then
+  cmp -s "$FEED_BACKOFF_PATCH" "$GENERATED_FEED_BACKOFF_PATCH" ||
+    fail "existing generated avfoundation feed-backoff patch differs: $GENERATED_FEED_BACKOFF_PATCH"
+fi
+
 if [ "$PREFLIGHT_ONLY" = "1" ]; then
   echo "build-mpvkit-dvfel: preflight-only checkout and patch validation passed"
   exit 0
@@ -559,6 +573,7 @@ copy_exact "$SENT_MPV_PATCH" "$GENERATED_SENT_MPV_PATCH"
 copy_exact "$PREFIX_PATCH" "$GENERATED_PREFIX_PATCH"
 copy_exact "$TRANSPORT_MPV_PATCH" "$GENERATED_TRANSPORT_MPV_PATCH"
 copy_exact "$READER_MPV_PATCH" "$GENERATED_READER_MPV_PATCH"
+copy_exact "$FEED_BACKOFF_PATCH" "$GENERATED_FEED_BACKOFF_PATCH"
 
 # FFmpeg has its own sorted sequence. The finite-reader delta follows the earlier
 # evidence producers; it must be built with the matching MPV source family below.
@@ -635,6 +650,9 @@ printf '%s  %s\n' \
   5deae68bf3c680aa4898ca6c8e0c0e76aa4628bffa693d0ae2d6dd287d9a5e64 "$MPV_OBSERVATION_SOURCE/demux/reference_mkv_sparse_worker.c" \
   fa5f8e163d9368b30db6a9c7f0c69ed36e91d6a23ca409b7ba468c7d2282751c "$MPV_OBSERVATION_SOURCE/stream/vortx_reference_sparse.h" | shasum -a 256 -c - ||
   fail "MPV finite-reader source family differs from the reviewed composition"
+printf '%s  %s\n' 67ccb0aea7796085396afd56bf611df9859fb1a65f90221e2ab950fd6e33fb2d \
+  "$MPV_OBSERVATION_SOURCE/audio/out/ao_avfoundation.m" | shasum -a 256 -c - ||
+  fail "MPV AVFoundation audio output differs from the reviewed feed-backoff composition"
 for private_header in "$FFMPEG_RESPONSE_SOURCE/libavformat/vortx_http_request.h" "$MPV_OBSERVATION_SOURCE/stream/vortx_http_request.h"; do
   [ -f "$private_header" ] && [ ! -L "$private_header" ] || fail "private sent-request header must be a regular source file"
   printf '%s  %s\n' d7730cc3492f6eaf6f6f1134fa50331c13e251fb1ddab8e577e1b912b8679dc9 "$private_header" | shasum -a 256 -c - || fail "private sent-request header differs"

@@ -151,6 +151,33 @@ class NativeNzbTransportTest {
         }
     }
 
+    @Test fun `engine failure codes reach the route as enumerated reasons and nothing else`() = runBlocking {
+        Fixture().use { fixture ->
+            for ((body, reason) in listOf(
+                Pair("""{"error":"nzb_indexer_error","indexerCode":501}""", "nzb_indexer_error_code_501"),
+                Pair("""{"error":"nzb_indexer_error","indexerCode":true}""", "nzb_indexer_error"),
+                Pair("""{"error":"nzb_indexer_error","indexerCode":99}""", "nzb_indexer_error"),
+                Pair("""{"error":"nzb_segment_gap"}""", "nzb_segment_gap"),
+                Pair("""{"error":"provider_timeout"}""", "provider_timeout"),
+                Pair("""{"error":"https://one.invalid/nzb?token=SECRET"}""", "unknown"),
+                Pair("""not json""", "unknown"),
+            )) {
+                fixture.handle = { exchange ->
+                    when (exchange.requestURI.path) {
+                        "/nzb/capabilities" -> exchange.reply(200, CAPABILITIES)
+                        "/nzb/create" -> exchange.reply(502, body)
+                        else -> exchange.reply(204)
+                    }
+                }
+                try { fixture.transport().create(mirrors, servers, 3_000) { true }; fail("Failed create accepted") }
+                catch (error: NativeNzbTransport.Unavailable) {
+                    assertEquals(body, reason, error.reason)
+                    assertFalse(error.message.orEmpty().contains("SECRET"))
+                }
+            }
+        }
+    }
+
     @Test fun `unsupported artifact sends no credentials and redirects are never followed`() = runBlocking {
         Fixture().use { redirected -> Fixture().use { fixture ->
             var leaked = false

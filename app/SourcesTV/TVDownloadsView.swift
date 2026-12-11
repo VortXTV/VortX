@@ -173,7 +173,8 @@ struct TVDownloadsView: View {
                 let pct = Int(record.fractionComplete * 100)
                 return [String(localized: "Downloading \(pct)%")]
             case .paused:
-                return [String(localized: "Paused")]
+                // Held for the account that started it: resume waits for that account, so say so.
+                return [record.heldForOwner == true ? DownloadManager.heldForAccountNote : String(localized: "Paused")]
             case .failed:
                 return [record.errorText ?? String(localized: "Failed")]
             case .queued:

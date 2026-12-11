@@ -70,6 +70,24 @@ private final class TimePosClock: ObservableObject {
     @Published var position: Double = 0
 }
 
+/// The buffered-ahead edge for the seek bar's grey band. mpv reports it about twice a second; like
+/// TimePosClock it lives outside PlayerScreen's observed state and only the band leaves draw it.
+private final class PlaybackBufferClock: ObservableObject {
+    @Published private(set) var bufferedTime: Double = 0
+
+    func update(_ seconds: Double) {
+        guard seconds != bufferedTime else { return }
+        bufferedTime = seconds
+    }
+}
+
+/// Where the pointer hovers over the seek bar (macOS). Every pointer move rewrites it, so only the
+/// preview overlay leaf observes it; PlayerScreen holds it without observing.
+private final class SeekHoverPreview: ObservableObject {
+    @Published var time: Double?
+    @Published var ratio: CGFloat?
+}
+
 private struct PlayerTimeLabel: View {
     @ObservedObject var clock: TimePosClock
     var opacity: Double = 1
@@ -145,8 +163,8 @@ private struct PlayerStyledSeekSlider: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var gestureActive = false
     @State private var dragActive = false
+    @ObservedObject var buffer: PlaybackBufferClock
     let duration: Double
-    let bufferedTime: Double
     let width: CGFloat
     let accent: Color
     let animated: Bool
@@ -158,7 +176,7 @@ private struct PlayerStyledSeekSlider: View {
     var progress: Double { PlayerSeekInteractionPolicy.fraction(position, duration: duration) }
     var artwork: SeekBarTrack {
         SeekBarTrack(style: selectedStyle, progress: progress, accent: accent,
-                     buffered: scrubbing ? 0 : PlayerSeekInteractionPolicy.fraction(bufferedTime, duration: duration),
+                     buffered: scrubbing ? 0 : PlayerSeekInteractionPolicy.fraction(buffer.bufferedTime, duration: duration),
                      animated: PlayerSeekInteractionPolicy.animates(requested: animated, scrubbing: scrubbing, reduceMotion: reduceMotion))
     }
 
@@ -225,8 +243,8 @@ private struct PlayerStyledSeekSlider: View {
 
 private struct PlayerBufferedBand: View {
     @ObservedObject var clock: TimePosClock
+    @ObservedObject var buffer: PlaybackBufferClock
     let duration: Double
-    let bufferedTime: Double
     let trackWidth: CGFloat
     let sliderInset: CGFloat
     let height: CGFloat
@@ -234,7 +252,7 @@ private struct PlayerBufferedBand: View {
     var body: some View {
         if duration > 0 {
             let head = min(1, max(0, clock.position / duration))
-            let ahead = min(1, max(0, bufferedTime / duration))
+            let ahead = min(1, max(0, buffer.bufferedTime / duration))
             if ahead > head {
                 let sx = sliderInset + CGFloat(head) * trackWidth
                 let width = CGFloat(ahead - head) * trackWidth
@@ -256,7 +274,7 @@ private struct PlayerSeekSliderSurface: View {
     @Binding var scrubbing: Bool
     @Binding var scrubTarget: Double
     let duration: Double
-    let bufferedTime: Double
+    let buffer: PlaybackBufferClock
     let size: CGSize
     let chapterFractions: [Double]
     let accent: Color
@@ -271,7 +289,7 @@ private struct PlayerSeekSliderSurface: View {
     var body: some View {
         #if os(iOS) || os(macOS)
         PlayerStyledSeekSlider(clock: clock, scrubbing: $scrubbing, scrubTarget: $scrubTarget,
-                               duration: duration, bufferedTime: bufferedTime, width: size.width,
+                               buffer: buffer, duration: duration, width: size.width,
                                accent: accent, animated: animated,
                                onScrubChanged: onScrubChanged, onEditingChanged: onEditingChanged)
 #if os(macOS)
@@ -297,7 +315,7 @@ private struct PlayerSeekSliderSurface: View {
             .tint(accent)
             .overlay {
                 if !scrubbing {
-                    PlayerBufferedBand(clock: clock, duration: duration, bufferedTime: bufferedTime,
+                    PlayerBufferedBand(clock: clock, buffer: buffer, duration: duration,
                                        trackWidth: trackWidth, sliderInset: sliderInset, height: size.height)
                 }
             }
@@ -389,7 +407,7 @@ private struct PlayerSeekTimelineTrack: View {
     @Binding var scrubbing: Bool
     @Binding var scrubTarget: Double
     let duration: Double
-    let bufferedTime: Double
+    let buffer: PlaybackBufferClock
     let size: CGSize
     let chapterFractions: [Double]
     let accent: Color
@@ -398,7 +416,8 @@ private struct PlayerSeekTimelineTrack: View {
     let showSkipEditor: Bool
     let skipEditStart: Double
     let skipEditEnd: Double
-    let hoverPreviewTime: Double?
+    let hover: SeekHoverPreview
+    let thumbnails: ScrubThumbnailsStore
     let onScrubChanged: (Double) -> Void
     let onEditingChanged: (Bool) -> Void
     let onHoverPreviewChanged: (Double?) -> Void
@@ -406,7 +425,7 @@ private struct PlayerSeekTimelineTrack: View {
 
     var body: some View {
         PlayerSeekSliderSurface(clock: clock, scrubbing: $scrubbing, scrubTarget: $scrubTarget,
-                                duration: duration, bufferedTime: bufferedTime, size: size,
+                                duration: duration, buffer: buffer, size: size,
                                 chapterFractions: chapterFractions, accent: accent, animated: animated, onScrubChanged: onScrubChanged,
                                 onEditingChanged: onEditingChanged, onHoverPreviewChanged: onHoverPreviewChanged)
             #if !os(tvOS)
@@ -417,10 +436,60 @@ private struct PlayerSeekTimelineTrack: View {
             }
             #endif
             .overlay(alignment: .bottomLeading) {
-                if scrubbing || hoverPreviewTime != nil {
-                    preview(hoverPreviewTime ?? scrubTarget, size.width)
-                }
+                PlayerSeekPreviewOverlay(hover: hover, thumbnails: thumbnails, scrubbing: scrubbing,
+                                         scrubTarget: scrubTarget, width: size.width, preview: preview)
             }
+    }
+}
+
+/// Previous/next chapter in the skip editor. Which chapters exist depends on the playback position, so
+/// this leaf follows the clock itself instead of re-rendering the player body on every tick.
+private struct PlayerChapterStepButtons: View {
+    @ObservedObject var clock: TimePosClock
+    let boundaries: [Double]
+    let seek: (Double, String) -> Void
+
+    var body: some View {
+        let previous = boundaries.last(where: { $0 < clock.position - 1.0 })
+        let next = boundaries.first(where: { $0 > clock.position + 0.5 })
+        HStack(spacing: 2) {
+            Button {
+                if let previous { seek(previous, "chapter-previous") }
+            } label: {
+                Image(systemName: "backward.end.fill").font(.caption)
+                    .foregroundStyle(previous != nil ? .white : .white.opacity(0.3))
+                    .padding(4)
+            }
+            .buttonStyle(.plain).disabled(previous == nil)
+            .skipDBTooltip("Previous chapter")
+            Button {
+                if let next { seek(next, "chapter-next") }
+            } label: {
+                Image(systemName: "forward.end.fill").font(.caption)
+                    .foregroundStyle(next != nil ? .white : .white.opacity(0.3))
+                    .padding(4)
+            }
+            .buttonStyle(.plain).disabled(next == nil)
+            .skipDBTooltip("Next chapter")
+        }
+        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+/// The trickplay bubble above the seek bar: the only view that follows hover moves and newly decoded
+/// preview frames, so neither re-renders the bottom bar or the player body.
+private struct PlayerSeekPreviewOverlay: View {
+    @ObservedObject var hover: SeekHoverPreview
+    @ObservedObject var thumbnails: ScrubThumbnailsStore
+    let scrubbing: Bool
+    let scrubTarget: Double
+    let width: CGFloat
+    let preview: (Double, CGFloat) -> AnyView
+
+    var body: some View {
+        if scrubbing || hover.time != nil {
+            preview(hover.time ?? scrubTarget, width)
+        }
     }
 }
 
@@ -496,9 +565,18 @@ private struct PlayerControlSurfaceModifier<S: InsettableShape>: ViewModifier {
             } else {
                 if #available(iOS 26.0, macOS 26.0, *) {
                     // Clear Liquid Glass tinted with the profile accent, so the edges and refraction carry it.
+                    // macOS keeps the same glass without the interactive variant: its pointer tracking ran a
+                    // per-frame interaction update on the main thread for every visible control during
+                    // playback. The pressed state still reads through `active` and the button style.
+                    #if os(macOS)
+                    shape.fill(.clear)
+                        .glassEffect(.clear.tint(Theme.Palette.playerGlassAccent.opacity(active ? 0.45 : 0.30)), in: shape)
+                        .environment(\.colorScheme, .dark)
+                    #else
                     shape.fill(.clear)
                         .glassEffect(.clear.tint(Theme.Palette.playerGlassAccent.opacity(active ? 0.45 : 0.30)).interactive(), in: shape)
                         .environment(\.colorScheme, .dark)
+                    #endif
                 } else {
                     shape.fill(.ultraThinMaterial)
                         .environment(\.colorScheme, .dark)
@@ -684,8 +762,11 @@ private struct PlayerBottomTimeline: View {
     let clock: TimePosClock
     let durationText: String
     let endsAtText: String?
-    let hasThumbnail: Bool
+    /// Observed here (not by PlayerScreen) so a decoded preview frame only re-renders the timeline.
+    @ObservedObject var thumbnails: ScrubThumbnailsStore
     let track: (CGSize) -> PlayerSeekTimelineTrack
+
+    private var hasThumbnail: Bool { thumbnails.image != nil }
 
     var body: some View {
         #if os(iOS)
@@ -1643,10 +1724,20 @@ struct PlayerScreen: View {
     ]
 
     @StateObject private var coordinator = MPVMetalPlayerView.Coordinator()
-    @StateObject private var scrubThumbnails = ScrubThumbnailsStore()
+    /// Held, not observed: hovering or scrubbing publishes preview frames several times per pointer move,
+    /// and only the timeline and its preview overlay leaf render them.
+    @State private var scrubThumbnails = ScrubThumbnailsStore()
     @State private var localTrickplayCaptureBreaker = TrickplayLocalCaptureBreaker()
-    @State private var hoverPreviewTime: Double?
-    @State private var hoverPreviewRatio: CGFloat?
+    /// Seek-bar pointer hover. Only PlayerSeekPreviewOverlay observes it.
+    @State private var seekHoverPreview = SeekHoverPreview()
+    private var hoverPreviewTime: Double? {
+        get { seekHoverPreview.time }
+        nonmutating set { seekHoverPreview.time = newValue }
+    }
+    private var hoverPreviewRatio: CGFloat? {
+        get { seekHoverPreview.ratio }
+        nonmutating set { seekHoverPreview.ratio = newValue }
+    }
     @State private var lastLocalTrickplayCapture = -1000.0
     @State private var localTrickplayCaptureInFlight = false
     @State private var localTrickplayCaptureGeneration: UInt64 = 0
@@ -1681,7 +1772,10 @@ struct PlayerScreen: View {
     @State private var appliedSize = false
     @State private var appliedInitialResume = false   // the launch-offset seek runs once; switches use nudgeResume
     @State private var markedWatched = false           // ~90%/EOF watched marker fires once per title (mirrors tvOS)
-    @State private var watchedDwell = WatchedPlaybackDwell<PlayerLoadToken>()
+    private var watchedDwell: WatchedPlaybackDwell<PlayerLoadToken> {
+        get { tickLedger.watchedDwell }
+        nonmutating set { tickLedger.watchedDwell = newValue }
+    }
     @State private var autoAddedThisPlayback = false    // D8/D9: the ~60s auto-add + watch-ping fires once per playback
     @AppStorage("stremiox.autoAddLibrary") private var autoAddLibrary = true   // "Auto-add watched to Library" (default ON)
     @State private var buffering = true
@@ -1689,11 +1783,24 @@ struct PlayerScreen: View {
     @State private var timePosClock = TimePosClock()
     private var currentTime: Double {
         get { timePosClock.position }
-        nonmutating set { timePosClock.position = newValue }
+        nonmutating set {
+            timePosClock.position = newValue
+            refreshUpNextRemaining()
+        }
     }
     @State private var duration = 0.0
-    @State private var completionEvidence = PlaybackCompletionEvidence<PlayerLoadToken>()
-    @State private var bufferedTime = 0.0   // buffered-ahead edge (seconds) for the YouTube-style grey scrubber band
+    private var completionEvidence: PlaybackCompletionEvidence<PlayerLoadToken> {
+        get { tickLedger.completionEvidence }
+        nonmutating set { tickLedger.completionEvidence = newValue }
+    }
+    /// Buffered-ahead edge (seconds) for the YouTube-style grey scrubber band. Only the band leaves observe it.
+    @State private var bufferClock = PlaybackBufferClock()
+    private var bufferedTime: Double {
+        get { bufferClock.bufferedTime }
+        nonmutating set { bufferClock.update(newValue) }
+    }
+    /// The Up Next countdown second, written only when it changes (see PlayerTickPresentation).
+    @State private var upNextRemainingSeconds: Int?
     /// This screen's identity in FullscreenPlaybackGate, so a repeated onAppear counts it once.
     @State private var playbackGateToken = UUID()
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
@@ -1762,6 +1869,20 @@ struct PlayerScreen: View {
         var lastPointerPresence = -Double.infinity
     }
     @State private var controlsHideClock = ControlsHideClock()
+    /// How long the control bar stays up after the last touch, key or pointer move while playback runs.
+    /// The same wait on every device.
+    private static let controlsAutoHideSeconds: TimeInterval = 3
+    /// Values written on every engine tick that no view renders. A plain reference, like ControlsHideClock:
+    /// recording a tick must not invalidate this entire player. Value types and semantics are unchanged.
+    private final class PlayerTickLedger {
+        var completionEvidence = PlaybackCompletionEvidence<PlayerLoadToken>()
+        var watchedDwell = WatchedPlaybackDwell<PlayerLoadToken>()
+        var lastRawTimePos: Double = -1
+        var lastRawTimePosOwner: PlayerLoadToken?
+        var lastRawTimePosMountGeneration: UInt64 = 0
+        var autoSkipCountdown = AutoSkipCountdownState()
+    }
+    @State private var tickLedger = PlayerTickLedger()
     // Sleep timer (#5): pause playback after a set time, or stop at the end of the current episode.
     @State private var sleepMinutes: Int? = nil        // nil = off (unless sleepAtEpisodeEnd)
     @State private var sleepAtEpisodeEnd = false        // stop at episode end instead of auto-advancing
@@ -1792,6 +1913,10 @@ struct PlayerScreen: View {
     private static let idleWatchTimeout: TimeInterval = 4 * 60 * 60   // 4h of no interaction -> "Still watching?"
     private static let idleAutoAdvanceLimit = 4                       // 4 back-to-back auto-advances, zero input -> same
     @State private var showExternalChooser = false   // "Play in another app" sheet
+    /// Installed external players, looked up once per chooser opening. The dialog builders run on every
+    /// body evaluation, and each lookup is a LaunchServices query per known player.
+    private final class ExternalPlayerTargetCache { var targets: [ExternalPlayer.Target]? }
+    @State private var externalPlayerTargets = ExternalPlayerTargetCache()
     #if !os(tvOS)
     // Skip-segment editor state (iOS/Mac only). Submits keyless to skip.vortx.tv; also to skipdb.tv
     // when the user has a community key. The editor is available for any tt####### title.
@@ -1864,16 +1989,30 @@ struct PlayerScreen: View {
     @State private var retiredResumePersistenceFloor: DeferredResumeSeekReconciliationPolicy.RetiredPersistenceFloor?
     /// Latest provenance-accepted engine tick, recorded before presentation gates. The deferred-resume watchdog
     /// must reconcile against the real engine position, never the optimistic resume target shown in the UI.
-    @State private var lastRawTimePos: Double = -1
-    @State private var lastRawTimePosOwner: PlayerLoadToken?
-    @State private var lastRawTimePosMountGeneration: UInt64 = 0
+    private var lastRawTimePos: Double {
+        get { tickLedger.lastRawTimePos }
+        nonmutating set { tickLedger.lastRawTimePos = newValue }
+    }
+    private var lastRawTimePosOwner: PlayerLoadToken? {
+        get { tickLedger.lastRawTimePosOwner }
+        nonmutating set { tickLedger.lastRawTimePosOwner = newValue }
+    }
+    private var lastRawTimePosMountGeneration: UInt64 {
+        get { tickLedger.lastRawTimePosMountGeneration }
+        nonmutating set { tickLedger.lastRawTimePosMountGeneration = newValue }
+    }
     @State private var warmedEpisodeID: String?      // next-episode source already warmed this episode (F6 preload)
     @State private var preparingEpisodeID: String?
     @State private var preparedEpisode: PlayerEpisodeStream?
+    /// Wall-clock time the retained value was prepared; consumption rejects it after thirty minutes.
+    @State private var preparedEpisodeReadyAt: Date?
     @State private var preparedEpisodeSourceOwner: EpisodeSourceOwner?
     @State private var isolatedEpisodeSources: [String: [CoreStreamSourceGroup]] = [:]
     @State private var isolatedEpisodeSourceOwner: EpisodeSourceOwner?
     @State private var episodeSourceHydrationTask: Task<Void, Never>?
+    /// Alternate-source hydration parked by an issued advance until the incoming file's first frame (or its
+    /// first load failure), so the add-on fan-out does not compete with the cold open.
+    @State private var deferredEpisodeSourceHydration: (meta: PlaybackMeta, owner: EpisodeSourceOwner)?
     @State private var episodeSourceHydrationGeneration = UUID()
     @State private var nextEpisodePreparationTask: Task<Void, Never>?
     @State private var nextEpisodePreparationGeneration = 0
@@ -1882,7 +2021,9 @@ struct PlayerScreen: View {
     @State private var showWatchParty = false
     @State private var watchPartyOwnerGeneration = UUID()
     @State private var watchPartyPanelModel: WatchPartyPanelModel?
-    @ObservedObject private var watchPartyAuthOwner = VortXSyncManager.shared
+    /// Not observed: its sign-in publishers are subscribed explicitly (.onReceive), and observing the whole
+    /// manager re-rendered this player on every sync status write during playback.
+    private var watchPartyAuthOwner: VortXSyncManager { VortXSyncManager.shared }
     @State private var grabbedFrame: GrabbedFrame?   // a captured still, pending the share sheet (#24 frame grab)
     // Current-episode tracking for in-place episode switching: seeded from the launch values, updated on
     // every Next/Prev/list switch so progress, the watched marker, Continue-Watching, skip timestamps,
@@ -2292,7 +2433,17 @@ struct PlayerScreen: View {
     @State private var upNextSuppressed = false           // user tapped Watch Credits: hide the band + don't auto-advance this episode
     @State private var apiSkipCandidates: [SegmentCandidate] = []
     @State private var currentSkip: SkipSegment?
-    @State private var autoSkipCountdown = AutoSkipCountdownState()
+    /// The authoritative countdown lives in the tick ledger: `advance` writes its position on every tick.
+    /// Body reads the rendered copy, which changes only when something visible does.
+    @State private var autoSkipCountdownShown = AutoSkipCountdownState()
+    private var autoSkipCountdown: AutoSkipCountdownState {
+        get { tickLedger.autoSkipCountdown }
+        nonmutating set {
+            tickLedger.autoSkipCountdown = newValue
+            let shown = newValue.renderedState
+            if shown != autoSkipCountdownShown { autoSkipCountdownShown = shown }
+        }
+    }
     @State private var autoSkipDelaySeconds = AutoSkipSettings.delaySeconds()
     @State private var skipFetchOwner: SkipLookupRequestOwner<PlayerLoadToken>?
     @State private var skipFetchAttempt: UUID?
@@ -2359,6 +2510,8 @@ struct PlayerScreen: View {
         .onValueChange(of: allEpisodeRefs) { _ in
             consumePendingManualEpisodeNavigationIfReady()
         }
+        // Position writes refresh the countdown themselves; a new or cleared duration must too.
+        .onValueChange(of: duration) { _ in refreshUpNextRemaining() }
         .onValueChange(of: sourceSwitchGeneration) { _ in
             fetchSkipTimestamps()
             cancelDirectResumeInventoryRefresh()
@@ -2619,6 +2772,10 @@ struct PlayerScreen: View {
                   audioSidecar: mpvSurfacePlayback.audioSidecar,
                   isDolbyVision: mpvSurfacePlayback.isDolbyVision)
             .live(mpvSurfacePlayback.live)
+            // Open a resumed start at its origin instead of at zero plus a post-first-frame seek (~4 s on
+            // a resumed 4K start). Same origin the asset-sanity attempt records for this mount, so the
+            // duration handler sees an owned origin and skips the deferred libmpv resume seek.
+            .startOrigin(hasStartedPlaying ? nil : (avSurfaceResumeOrigin ?? resumeSeconds))
             .initiallyPaused(enginePauseForSurface(engine: .libmpv))
             .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
             .ignoresSafeArea()
@@ -2685,7 +2842,7 @@ struct PlayerScreen: View {
             // Suppressed while locked: the pill is a tap-to-seek affordance, and the whole point of the
             // lock is that no stray tap can move playback.
             if hasStartedPlaying, let seg = currentSkip,
-               !autoSkipCountdown.isSuppressed(for: seg),
+               !autoSkipCountdownShown.isSuppressed(for: seg),
                PlayerSkipChromePolicy.showsPrompt(controlsVisible: controlsVisible,
                                                  sharesChrome: skipSharesChrome),
                !isLocked, panel == nil, !loadFailed, !stillWatchingPrompt,
@@ -2818,6 +2975,8 @@ struct PlayerScreen: View {
             // the (possibly huge) meta_details payload while the covered detail page is not visible. Cleared
             // in onDisappear. Depth-counted, so a trailer-over-detail then a real player stays active.
             core.setPlayerActive(true)
+            // Progress-only sync uploads wait while this player plays; pause and close flush them.
+            VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken)
             if let downloadedPlayback {
                 #if os(macOS)
                 // A rejected new mount must still unwind the original fullscreen owner correctly.
@@ -2950,6 +3109,8 @@ struct PlayerScreen: View {
             invalidateLocalTrickplayCapture()
             cancelAssetSanityObservationDeadline()
             core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
+            VortXSyncManager.shared.releasePlaybackProgressUploads(
+                owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
             hideTask?.cancel(); hideTask = nil; loadTimeout?.cancel(); autoRetryTask?.cancel()
             stallWatchdog?.cancel(); recoveryDeadline?.cancel(); skipFetchTask?.cancel()
             cancelPostFrameResumeSeekWatchdog()
@@ -3008,7 +3169,7 @@ struct PlayerScreen: View {
         #endif
         .confirmationDialog("Play in another app", isPresented: $showExternalChooser,
                             titleVisibility: .visible) {
-            ForEach(ExternalPlayer.installed) { target in
+            ForEach(externalChooserTargets) { target in
                 Button(target.name) {
                     let externalHandoffURL = curURL ?? url
                     let externalHandoffSessionID = playbackSessionID
@@ -3847,12 +4008,14 @@ struct PlayerScreen: View {
                     // Halfway through a series episode, prepare and retain the NEXT episode's exact settled
                     // source. Auto-advance consumes that generation-owned value without a cold re-rank, then
                     // advances CoreBridge's episode identity before issuing the already selected stream.
-                    // Past the halfway mark when the duration is known, or after ~2 min of playback when it
-                    // ISN'T: many debrid MKVs never emit mpv's `duration`, so the duration>60 trigger alone
-                    // never fired for them and the next episode never pre-heated (the "next episode cold-starts"
-                    // case). The attempt policy bounds retries and reserves one final credits recovery.
+                    // Past forty percent when the duration is known, or after 90 s of playback when it ISN'T
+                    // (the tvOS gate): many debrid MKVs never emit mpv's `duration`, so the duration>60 trigger
+                    // alone never fired for them and the next episode never pre-heated (the "next episode
+                    // cold-starts" case). The attempt policy bounds retries, re-warms once late in the
+                    // episode, refreshes an expired value, and reserves one final credits recovery.
                     if assetSanityAccepted, !effectivelyLive,
-                       ((duration > 60 && d / duration >= 0.5) || (duration <= 0 && d >= 120)) {
+                       ((duration > 60 && d / duration >= PreparedEpisodeAttemptPolicy.halfwayFraction)
+                        || (duration <= 0 && d >= PreparedEpisodeAttemptPolicy.durationlessStartSeconds)) {
                         warmNextIfNeeded()
                     }
                 }
@@ -3966,6 +4129,12 @@ struct PlayerScreen: View {
                 if b { localNNTPStallRecovery.suspend() }
                 // The engine writes position ticks at most every 30 s; make the latest one durable on pause.
                 if b { core.flushNativeProgress() }
+                // A pause uploads the progress held while playing once it has lasted the pause settle;
+                // playing again holds it once more, so a short pause uploads nothing.
+                if b {
+                    VortXSyncManager.shared.releasePlaybackProgressUploads(
+                        owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
+                } else { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: playbackGateToken) }
                 #if os(iOS) || os(macOS)
                 if b {
                     suspendAVReplacementFirstFrameDeadline()
@@ -4256,10 +4425,22 @@ struct PlayerScreen: View {
         }
     }
 
+    /// The chooser's installed players: none while it is closed, one LaunchServices pass per opening.
+    private var externalChooserTargets: [ExternalPlayer.Target] {
+        guard showExternalChooser else {
+            externalPlayerTargets.targets = nil   // look again next time: a player may be installed meanwhile
+            return []
+        }
+        if let cached = externalPlayerTargets.targets { return cached }
+        let installed = ExternalPlayer.installed
+        externalPlayerTargets.targets = installed
+        return installed
+    }
+
     /// Helper text for the "Play in another app" sheet, names installed players, or nudges the
     /// user to install one (in the Simulator none are installed, so this shows the install hint).
     private var externalChooserMessage: String {
-        let names = ExternalPlayer.installed.map(\.name)
+        let names = externalChooserTargets.map(\.name)
         if names.isEmpty {
             return "Send this stream elsewhere. Install Infuse or VLC to play directly from here."
         }
@@ -5335,6 +5516,8 @@ struct PlayerScreen: View {
             return
         }
         srcProbe("handleLoadFailure ENTER msg=\(msg.isEmpty ? "-" : msg)")
+        // A prepared advance that fails before its first frame needs alternates for the failover hop below.
+        startDeferredEpisodeSourceHydration(for: pendingAdvance?.meta.videoId)
         loadErrorMsg = msg
         loadTimeout?.cancel()
         if curIsTorrent {
@@ -8275,10 +8458,15 @@ struct PlayerScreen: View {
     /// sit through the credits. nil hides the band. The EOF handler does the actual advance at 0.
     private var upNextRemaining: Int? {
         guard hasStartedPlaying, !loadFailed, canNextEpisode, !upNextSuppressed,
-              !skipEditActive, duration > 60, currentTime > 0 else { return nil }
-        let remaining = duration - currentTime
-        guard remaining > 0, remaining <= 20 else { return nil }
-        return Int(remaining.rounded(.up))
+              !skipEditActive else { return nil }
+        return upNextRemainingSeconds
+    }
+
+    /// Body renders the Up Next countdown from this whole-second state, never from the raw clock, so a
+    /// playback tick re-renders the player only when the visible second changes (the last 20 s).
+    private func refreshUpNextRemaining() {
+        let stretch = PlayerTickPresentation.upNextRemainingSeconds(duration: duration, position: timePosClock.position)
+        if upNextRemainingSeconds != stretch { upNextRemainingSeconds = stretch }
     }
     /// The label of the episode that plays next, for the Up Next band.
     private var nextEpisodeLabel: String? {
@@ -8298,7 +8486,9 @@ struct PlayerScreen: View {
     /// Watch Credits. Shown bottom-trailing in the final stretch; touch/click, so no focus wiring needed.
     private var upNextBand: some View {
         let interactionMediaID = autoSkipMediaIdentity
-        let interactionEpoch = autoSkipCountdown.epoch
+        // Read through the rendered copy: this band can show with no skip prompt, and a new epoch must
+        // re-render it so its buttons capture the current one.
+        let interactionEpoch = autoSkipCountdownShown.epoch
         return HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("UP NEXT").font(.caption2.weight(.bold)).tracking(1).foregroundStyle(.white.opacity(0.7))
@@ -8487,22 +8677,50 @@ struct PlayerScreen: View {
     private func goToNextEpisode() { requestManualEpisodeNavigation(.next) }
     private func goToPrevEpisode() { requestManualEpisodeNavigation(.previous) }
 
+    /// The episode an in-flight advance is loading, from the moment `goToEpisode` takes the retained value
+    /// until the incoming file's first frame commits it. `curMeta` still names the outgoing episode for that
+    /// whole window, so next-episode preparation must not run from it.
+    private var episodeAdvanceInFlightTarget: String? {
+        if let pending = pendingAdvance { return pending.meta.videoId }
+        // The resolution owner outlives a successful admission, so it is not itself an in-flight signal.
+        if switchingEpisode || episodeResolveGeneration != nil {
+            return episodeResolutionTargetVideoID ?? curMeta?.videoId ?? ""
+        }
+        return nil
+    }
+
     /// Prepare the next episode through a bounded retry policy. Playback ticks may call this repeatedly,
-    /// but only one active attempt, two delayed retries, and one final credits attempt can be admitted.
+    /// but only one active attempt, two delayed retries, and one final credits attempt can be admitted. A
+    /// ready value is re-resolved once in the late re-warm window and refreshed once it is thirty minutes old;
+    /// the old value stays retained until a refresh succeeds.
     private func warmNextIfNeeded() {
         guard downloadedPlayback == nil else { return }
         guard let warm = warmNextEpisode, canNextEpisode, let i = episodeIndex else { return }
-        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
-        guard sourceOwner.isCurrent else { return }
         let nextID = allEpisodeRefs[i + 1].id
-        guard warmedEpisodeID != nextID, preparingEpisodeID != nextID else { return }
+        guard preparingEpisodeID != nextID else { return }
+        // This runs on every accepted tick past the prepare gate. The attempt policy decides on a copy
+        // first: the source owner below snapshots every installed add-on manifest, so it is built only
+        // when the policy would launch an attempt or change its own state.
+        var evaluated = nextEpisodeAttemptPolicy
+        if warmedEpisodeID == nextID,
+           !PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
+            preparedAt: preparedEpisodeReadyAt, now: Date()
+           ) {
+            evaluated.preparedValueExpired()
+        }
         let now = ProcessInfo.processInfo.systemUptime
-        guard let attempt = nextEpisodeAttemptPolicy.evaluate(
+        let attempt = evaluated.evaluate(
             targetEpisodeID: nextID,
             position: currentTime,
             duration: duration,
-            now: now
-        ) else { return }
+            now: now,
+            advanceInFlightTo: episodeAdvanceInFlightTarget
+        )
+        guard attempt != nil || evaluated != nextEpisodeAttemptPolicy else { return }
+        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        guard sourceOwner.isCurrent else { return }
+        nextEpisodeAttemptPolicy = evaluated
+        guard let attempt else { return }
         let originID = curMeta?.videoId
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         let generation = nextEpisodePreparationGeneration
@@ -8516,10 +8734,13 @@ struct PlayerScreen: View {
             protectedTorrentHash: currentTorrentHash,
             preparedRemuxGeneration: UInt64(max(0, generation)),
             prepareLocalAVPlayerRemux: coordinator.player is AVPlayerEngineController
-                && mountIsOnDevice
+                && mountIsOnDevice,
+            // A refresh that ranks the same raw torrent again must not let its own cleanup remove the
+            // engine the retained value (or the advance that consumes it) streams from.
+            retainedTorrentLease: preparedEpisode?.torrentPreparationLease
         )
         preparingEpisodeID = nextID
-        DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N")")
+        DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N") refresh=\(attempt.refreshesReadyValue ? "Y" : "N")")
         nextEpisodePreparationTask = Task { @MainActor in
             guard sourceOwner.isCurrent, SeriesSourceSticky.admits(choice) else {
                 if generation == nextEpisodePreparationGeneration, preparingEpisodeID == nextID {
@@ -8563,15 +8784,22 @@ struct PlayerScreen: View {
                 DiagnosticsLog.log("binge", "next prepare empty target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) outcome=\(String(describing: completion))")
                 return
             }
-            if preparedEpisode?.torrentPreparationLease !== result.torrentPreparationLease {
-                retirePreparedTorrentEngine(
-                    preparedEpisode?.torrentPreparationLease,
-                    reason: "replacement prepared value"
-                )
+            if let previousLease = preparedEpisode?.torrentPreparationLease,
+               previousLease !== result.torrentPreparationLease {
+                if let refreshedLease = result.torrentPreparationLease,
+                   refreshedLease.hash.caseInsensitiveCompare(previousLease.hash) == .orderedSame {
+                    // A refresh of the same raw torrent re-created the same engine under its new lease.
+                    // Retire only the old receipt; removing the engine would strand the refreshed value.
+                    previousLease.abandon()
+                } else {
+                    retirePreparedTorrentEngine(previousLease, reason: "replacement prepared value")
+                }
             }
             preparedEpisode?.preparedRemux?.abandon(reason: "replacement prepared episode")
             warmedEpisodeID = nextID
             preparedEpisode = result
+            preparedEpisodeReadyAt = Date()
+            persistPreparedPick(result, originVideoID: originID, choice: choice)
             preparedEpisodeSourceOwner = sourceOwner
             preparedEpisodeChoice = choice
             DiagnosticsLog.log("binge", "next prepare ready target=\(VXProbeRedaction.identityToken(nextID)) host=\(result.url.host ?? "-") generation=\(generation)")
@@ -8583,7 +8811,16 @@ struct PlayerScreen: View {
 
     private func takePreparedEpisode(for videoID: String) -> PlayerEpisodeStream? {
         let choiceIsCurrent = preparedEpisodeChoice == seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
-        let result = choiceIsCurrent && preparedEpisodeSourceOwner?.isCurrent == true && PreparedEpisodeRetentionPolicy.consumes(
+        // A value prepared long ago (the player sat paused, or the Mac slept) carries a link and a ranking
+        // that may no longer hold. Past thirty minutes it is never consumed; the cold resolver runs instead.
+        let fresh = PreparedEpisodeAttemptPolicy.preparedValueIsFresh(
+            preparedAt: preparedEpisodeReadyAt, now: Date()
+        )
+        if preparedEpisode != nil, !fresh {
+            let age = preparedEpisodeReadyAt.map { Int(Date().timeIntervalSince($0)) } ?? -1
+            DiagnosticsLog.log("binge", "next prepare stale target=\(VXProbeRedaction.identityToken(videoID)) age=\(age)s; resolving cold")
+        }
+        let result = fresh && choiceIsCurrent && preparedEpisodeSourceOwner?.isCurrent == true && PreparedEpisodeRetentionPolicy.consumes(
             requestedEpisodeID: videoID,
             preparedEpisodeID: preparedEpisode?.meta.videoId
         ) ? preparedEpisode : nil
@@ -8599,17 +8836,57 @@ struct PlayerScreen: View {
         nextEpisodePreparationTask = nil
         preparingEpisodeID = nil
         preparedEpisode = nil
+        preparedEpisodeReadyAt = nil
         preparedEpisodeSourceOwner = nil
         preparedEpisodeChoice = nil
         warmedEpisodeID = nil
         nextEpisodeAttemptPolicy.reset()
         if result != nil {
+            // Consumed in session. If this advance never plays, Up next resolves cold rather than retrying it.
+            removePersistedPreparedPick()
             DiagnosticsLog.log("binge", "next prepare consumed target=\(VXProbeRedaction.identityToken(videoID))")
         }
         return result
     }
 
-    private func invalidatePreparedEpisode(reason: String) {
+    /// Keep the ready value for Continue Watching "Up next" after this player exits (iOS and macOS). Only a
+    /// remote link with its own episode identity is kept, device-local and per profile.
+    private func persistPreparedPick(
+        _ prepared: PlayerEpisodeStream,
+        originVideoID: String?,
+        choice: SeriesSourceSticky.Snapshot?
+    ) {
+        guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let originVideoID, let choice, choice.seriesKey == prepared.meta.libraryId,
+              !prepared.url.isFileURL else { return }
+        let ref = prepared.debridRef
+        let rawTorrent = ref == nil && prepared.stream.isTorrent
+        PreparedEpisodePickStore.record(PreparedEpisodePick(
+            seriesID: prepared.meta.libraryId, originVideoID: originVideoID,
+            videoID: prepared.meta.videoId, url: prepared.url.absoluteString, title: prepared.title,
+            name: prepared.meta.name, type: prepared.meta.type,
+            season: prepared.meta.season, episode: prepared.meta.episode, poster: prepared.meta.poster,
+            qualityText: StreamRanking.signature(prepared.stream),
+            bingeGroup: prepared.stream.behaviorHints?.bingeGroup,
+            headers: prepared.stream.requestHeaders, torrent: rawTorrent,
+            infoHash: rawTorrent ? prepared.stream.infoHash : ref?.infoHash,
+            fileIdx: rawTorrent ? prepared.stream.fileIdx : ref?.fileIdx,
+            debridService: ref?.service.rawValue, debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
+            preparedAt: Date(),
+            stickyAddon: choice.addon, stickyBingeGroup: choice.bingeGroup,
+            stickyAudioLanguage: choice.audioLanguage, stickyResolution: choice.resolution
+        ), profileID: ProfileStore.shared.activeID)
+    }
+
+    private func removePersistedPreparedPick() {
+        guard let key = seriesStickyKey, !playbackExited,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        PreparedEpisodePickStore.remove(seriesID: key, profileID: ProfileStore.shared.activeID)
+    }
+
+    private func invalidatePreparedEpisode(reason: String, keepPersistedPick: Bool = false) {
+        // Every in-session reason (source, audio, continuity, owner change) also retires the persisted pick.
+        if !keepPersistedPick { removePersistedPreparedPick() }
         nextEpisodePreparationGeneration &+= 1
         nextEpisodePreparationTask?.cancel()
         nextEpisodePreparationTask = nil
@@ -8617,6 +8894,7 @@ struct PlayerScreen: View {
         retirePreparedTorrentEngine(preparedEpisode?.torrentPreparationLease, reason: reason)
         preparedEpisode?.preparedRemux?.abandon(reason: reason)
         preparedEpisode = nil
+        preparedEpisodeReadyAt = nil
         preparedEpisodeSourceOwner = nil
         preparedEpisodeChoice = nil
         warmedEpisodeID = nil
@@ -8740,7 +9018,8 @@ struct PlayerScreen: View {
         failedEpisodeResolutionID = nil
         switchingEpisode = false
         coordinator.player?.invalidateLoadToken()
-        invalidatePreparedEpisode(reason: "player exit")
+        // Exit keeps the persisted pick: it is what Continue Watching "Up next" starts directly.
+        invalidatePreparedEpisode(reason: "player exit", keepPersistedPick: true)
     }
 
     private func currentEpisodeSourceSnapshot() -> EpisodeSourceSnapshot {
@@ -9071,7 +9350,9 @@ struct PlayerScreen: View {
                 let fallback = [CoreStreamSourceGroup(id: es.engineAddonBase ?? "prepared",
                     addon: choice?.addon ?? "", streams: [es.stream])]
                 retainEpisodeSources(sourceReceipt.groups ?? fallback, videoID: es.meta.videoId, owner: sourceOwner)
-                if sourceReceipt.groups == nil { hydrateEpisodeSources(es.meta, owner: sourceOwner) }
+                // Prepared admission has no alternates yet. Collect them after the first frame (or at the first
+                // load failure, where failover needs them) instead of racing the incoming file's cold open.
+                deferredEpisodeSourceHydration = sourceReceipt.groups == nil ? (meta: es.meta, owner: sourceOwner) : nil
             }
             if issued, resumeAfterLanguageRetry {
                 resumeAfterLanguageRetry = false
@@ -9138,6 +9419,7 @@ struct PlayerScreen: View {
             srcProbe("binge COMMIT MISMATCH: pending url \(u.lastPathComponent) != curURL \(curURL?.lastPathComponent ?? "nil")")
         }
         srcProbe("binge advance committed at first frame -> \(pending.meta.videoId) (label/selector/store now agree)")
+        startDeferredEpisodeSourceHydration(for: pending.meta.videoId)
         return true
     }
 
@@ -9363,6 +9645,12 @@ struct PlayerScreen: View {
                 playbackDeadlineClock.setPaused(true, now: ProcessInfo.processInfo.systemUptime)
                 isPaused = true
                 coordinator.player?.pause()
+                // isPaused is already true, so the pause handler sees no change. Make the local position
+                // durable and release the progress-upload hold here, or the receiver's progress would wait
+                // for this player to close.
+                core.flushNativeProgress()
+                VortXSyncManager.shared.releasePlaybackProgressUploads(
+                    owner: playbackGateToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
                 hideTask?.cancel(); hideTask = nil
             }, progress: { position, remoteDuration in
                 guard isCurrent(), remoteDuration > 0 else { return }
@@ -9731,13 +10019,13 @@ struct PlayerScreen: View {
 
     private var bottomTimeline: PlayerBottomTimeline {
         PlayerBottomTimeline(clock: timePosClock, durationText: timeString(duration),
-                             endsAtText: endsAtClock, hasThumbnail: scrubThumbnails.image != nil) { size in
+                             endsAtText: endsAtClock, thumbnails: scrubThumbnails) { size in
             PlayerSeekTimelineTrack(
                 clock: timePosClock,
                 scrubbing: $scrubbing,
                 scrubTarget: $scrubTarget,
                 duration: duration,
-                bufferedTime: bufferedTime,
+                buffer: bufferClock,
                 size: size,
                 chapterFractions: chapterFractions,
                 accent: Theme.Palette.accent,
@@ -9746,7 +10034,8 @@ struct PlayerScreen: View {
                 showSkipEditor: skipEditorTimelineValues.visible,
                 skipEditStart: skipEditorTimelineValues.start,
                 skipEditEnd: skipEditorTimelineValues.end,
-                hoverPreviewTime: hoverPreviewTime,
+                hover: seekHoverPreview,
+                thumbnails: scrubThumbnails,
                 onScrubChanged: { scrubThumbnails.show(time: $0) },
                 onEditingChanged: { editing in
                     if editing { watchedDwell.reset() }
@@ -9885,30 +10174,10 @@ struct PlayerScreen: View {
                 .fixedSize()
 
                 if hasChapters {
-                    let boundaries = chapterFractions.map { $0 * duration }
-                    let prevCh = boundaries.last(where: { $0 < currentTime - 1.0 })
-                    let nextCh = boundaries.first(where: { $0 > currentTime + 0.5 })
-                    HStack(spacing: 2) {
-                        Button {
-                            if let t = prevCh { issueSeek(to: t, reason: "chapter-previous") }
-                        } label: {
-                            Image(systemName: "backward.end.fill").font(.caption)
-                                .foregroundStyle(prevCh != nil ? .white : .white.opacity(0.3))
-                                .padding(4)
-                        }
-                        .buttonStyle(.plain).disabled(prevCh == nil)
-                        .skipDBTooltip("Previous chapter")
-                        Button {
-                            if let t = nextCh { issueSeek(to: t, reason: "chapter-next") }
-                        } label: {
-                            Image(systemName: "forward.end.fill").font(.caption)
-                                .foregroundStyle(nextCh != nil ? .white : .white.opacity(0.3))
-                                .padding(4)
-                        }
-                        .buttonStyle(.plain).disabled(nextCh == nil)
-                        .skipDBTooltip("Next chapter")
+                    PlayerChapterStepButtons(clock: timePosClock,
+                                             boundaries: chapterFractions.map { $0 * duration }) { target, reason in
+                        issueSeek(to: target, reason: reason)
                     }
-                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                 }
             }
         )
@@ -10282,9 +10551,9 @@ struct PlayerScreen: View {
 
     private func autoSkipRemaining(for segment: SkipSegment) -> Double? {
         guard autoSkipDelaySeconds > 0,
-              !autoSkipCountdown.isSuppressed(for: segment),
-              autoSkipCountdown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
-        return max(0, autoSkipDelaySeconds - autoSkipCountdown.accruedPlaybackSeconds)
+              !autoSkipCountdownShown.isSuppressed(for: segment),
+              autoSkipCountdownShown.activeSegment == AutoSkipSegmentKey(segment: segment) else { return nil }
+        return max(0, autoSkipDelaySeconds - autoSkipCountdownShown.accruedPlaybackSeconds)
     }
 
     private func skipImmediately(_ segment: SkipSegment) {
@@ -10314,6 +10583,8 @@ struct PlayerScreen: View {
 
     private var skipSharesChrome: Bool {
         #if os(macOS)
+        // A fixed layout fact: pointer movement reveals the Mac chrome, so Skip stays up beside it and
+        // PlayerSkipChromePolicy lifts it above the bar. The prompt shows with the chrome hidden either way.
         return true
         #else
         return false
@@ -10322,6 +10593,7 @@ struct PlayerScreen: View {
 
     private func skipPill(_ segment: SkipSegment) -> some View {
         let interactionMediaID = autoSkipMediaIdentity
+        // The ledger and rendered epochs are equal; body already depends on the rendered copy here.
         let interactionEpoch = autoSkipCountdown.epoch
         return VStack {
             Spacer()
@@ -10688,13 +10960,43 @@ struct PlayerScreen: View {
         } else {
             VXProbe.log("subs", "selected embedded track \(id)")
         }
+        rememberSeriesSubtitle(off: id < 0, track: subtitleTracks.first(where: { $0.id == id }), kind: .embedded)
         coordinator.player?.setSubtitleTrack(id)
     }
 
     private func selectPrimaryPooledSubtitle(_ sub: SubtitlePoolClient.PooledSubtitle) {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
+        SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .community, forced: false)
         selectPooledSubtitle(sub)
+    }
+
+    /// The series key for the per-profile subtitle memory, nil once this playback no longer owns the active
+    /// profile: the store is read through the ACTIVE profile, so a player that outlived a profile or account
+    /// switch would otherwise record its pick for, or follow the choice of, another profile.
+    private var seriesSubtitleMemoryKey: String? {
+        guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return seriesStickyKey
+    }
+
+    /// The viewer's explicit primary subtitle pick for this show, so the next episode follows it. Series only,
+    /// like the source memory; automatic selections never reach this.
+    private func rememberSeriesSubtitle(off: Bool, track: MPVTrack?, kind: SeriesSubtitleChoice.Kind) {
+        guard let series = seriesSubtitleMemoryKey else { return }
+        if off {
+            SeriesSubtitleMemory.recordOff(seriesKey: series)
+        } else {
+            SeriesSubtitleMemory.recordOn(seriesKey: series, language: track?.lang, kind: kind,
+                                          forced: track.map { $0.forced || $0.title.lowercased().contains("forced") } ?? false)
+        }
+    }
+
+    /// Per-series subtitle memory for this show; movies keep the global policy.
+    private func subtitleLoadDecision(_ preferences: TrackPreferences) -> SubtitleLoadDecision {
+        SeriesSubtitleContinuity.decide(
+            audio: audioTracks, subtitles: subtitleTracks, preferences: preferences,
+            memory: seriesSubtitleMemoryKey.flatMap { SeriesSubtitleMemory.choice(for: $0) },
+            preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
     }
 
     private func togglePreferredSubtitle() -> Bool {
@@ -10709,6 +11011,7 @@ struct PlayerScreen: View {
         // Promoting the current secondary would clear it on both dual-track engines.
         let secondaryID = player.secondarySubtitleID
         let primaryCandidates = tracks.filter { $0.id != secondaryID }
+        let heldHiddenID = player.hiddenPrimarySubtitleID
         let availableAddon = addonSubs.filter { !addedSubURLs.contains($0.url) || isAetherEngineActive }
         let availablePooled = MoatConsent.contributeAndConsume && VortXSyncManager.shared.isSignedIn
             ? pooledSubs.filter { $0.contentKey == communityContentKey &&
@@ -10720,8 +11023,10 @@ struct PlayerScreen: View {
                 selectPrimarySubtitleTrack(-1)
                 return true
             }
-            let loaded = TrackSelector.preferredSelectableSubtitle(
-                in: primaryCandidates, language: language, rejectTerms: preferences.rejectTerms)
+            // The held hidden track turns on with a visibility switch; any other track would write `sid`.
+            let loaded = SeriesSubtitleContinuity.toggleOnTrack(
+                primaryCandidates, language: language, rejectTerms: preferences.rejectTerms,
+                heldHiddenID: heldHiddenID)
             let addon = TrackSelector.preferredSubtitle(in: availableAddon, languages: [language], language: \.lang)
             if let addon, TrackPreferences.prefersAddonSubtitles || loaded == nil {
                 selectAddonSubtitle(addon)
@@ -10755,20 +11060,27 @@ struct PlayerScreen: View {
         // add-on fetch off, missing the exact case the feature exists for. wantsExternalSubtitle already keeps
         // a real chain match (returns false) and respects the off / forced-only policies.
         let prefs = TrackPreferences.current
-        guard TrackSelector.wantsExternalSubtitle(audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
-                                                  preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles) else {
+        // The series memory overrides the policy here too: a remembered Off never fetches, and a remembered
+        // language this file lacks is fetched in exactly that language even where the policy would veto it.
+        guard let languages = SeriesSubtitleContinuity.externalLanguages(
+            subtitleLoadDecision(prefs).external,
+            policyWants: {
+                TrackSelector.wantsExternalSubtitle(audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
+                                                    preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
+            },
+            policyLanguages: prefs.subtitleLanguages) else {
             autoAddonSubTried = true
             return
         }
         // Tier 1 - installed subtitle add-ons. Walk the preference chain in priority order (same tolerant
         // language match the embedded selector uses, so "tur"/"tr-TR" still hit a "tr" preference).
-        let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: prefs.subtitleLanguages, language: \.lang)
+        let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
         if let sub = pick {
             selectAddonSubtitle(sub, automatic: true)
             return
         }
         // Tier 2 - community-pooled subtitles, when no add-on had the chain language. Same tolerant match.
-        let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: prefs.subtitleLanguages, language: \.lang)
+        let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: languages, language: \.lang)
         if let sub = pooledPick {
             autoAddonSubTried = true
             VXProbe.log("subs", "subs selected \(langName(sub.lang)) (community auto)")
@@ -11027,7 +11339,12 @@ struct PlayerScreen: View {
             }
             return
         }
-        if automatic { autoAddonSubTried = true } else { userPickedSubtitle = true }
+        if automatic {
+            autoAddonSubTried = true
+        } else {
+            userPickedSubtitle = true
+            SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
+        }
         let video = curMeta?.videoId
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url,
             selectsRequestedFile: true)
@@ -11122,6 +11439,7 @@ struct PlayerScreen: View {
         }
         let video = curMeta?.videoId
         userPickedSubtitle = true
+        SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url)
         subtitlePresentationEpoch = presentation.id
         subtitleAlignmentPresentation = presentation
@@ -12181,6 +12499,14 @@ struct PlayerScreen: View {
         isolatedEpisodeSourceOwner = owner
     }
 
+    /// Run the hydration an advance parked at issue, only for the episode it was parked for.
+    private func startDeferredEpisodeSourceHydration(for videoID: String?) {
+        guard let deferred = deferredEpisodeSourceHydration else { return }
+        deferredEpisodeSourceHydration = nil
+        guard let videoID, deferred.meta.videoId == videoID else { return }
+        hydrateEpisodeSources(deferred.meta, owner: deferred.owner)
+    }
+
     /// This task is deliberately separate from episode admission: prepared media issues first. A late
     /// completion can only enrich the same mounted/pending video and media generation, never another panel.
     private func hydrateEpisodeSources(_ target: PlaybackMeta, owner: EpisodeSourceOwner) {
@@ -12667,11 +12993,12 @@ struct PlayerScreen: View {
 
     /// Auto-pick the audio + subtitle track from the user's language preferences, once tracks are known.
     private func autoSelectTracks(applyAutomaticSelections: Bool = true) {
-        let pick = TrackPreferences.$audioLanguagesOverride.withValue(
+        let preferences = TrackPreferences.$audioLanguagesOverride.withValue(
             incomingEpisodeChoice?.audioLanguage.map { [$0] } ?? TrackPreferences.audioLanguagesOverride
         ) {
-            TrackSelector.select(audio: audioTracks, subtitles: subtitleTracks, preferences: TrackPreferences.current)
+            TrackPreferences.current
         }
+        let pick = TrackSelector.select(audio: audioTracks, subtitles: subtitleTracks, preferences: preferences)
         let remuxOwnsInitialAudio =
             (coordinator.player as? AVPlayerEngineController)?.isRemuxMounted == true
         let automaticAudio = TrackSelector.automaticAudioSelection(
@@ -12722,8 +13049,13 @@ struct PlayerScreen: View {
             }
             // else: an explicit pick with no snapshot to restore; leave the engine's current selection, never
             // auto-override it.
-        } else if applyAutomaticSelections, let s = pick.subtitle {
-            coordinator.player?.setSubtitleTrack(s)   // -1 = off
+        } else if applyAutomaticSelections {
+            // Decided once, as the track list arrives and before the forward cache fills. The series memory (the
+            // viewer's last explicit On/Off for this show) wins over the global policy; libmpv holds the chosen
+            // track selected and only switches visibility, so a later On never reselects a demuxer stream.
+            let decision = subtitleLoadDecision(preferences)
+            coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)
+            DiagnosticsLog.log("subs", "load decision source=\(decision.source.rawValue) track=\(decision.track) visible=\(decision.visible) external=\(decision.external)")
         }
         let audioSelectionLog = remuxOwnsInitialAudio
             ? "preselected" : (automaticAudio.map(String.init) ?? "none")
@@ -13023,7 +13355,7 @@ struct PlayerScreen: View {
     private func refreshControlsAutoHide() {
         hideTask?.cancel(); hideTask = nil
         guard controlsVisible, controlsAutoHideEligible else { return }
-        controlsHideClock.deadline = ProcessInfo.processInfo.systemUptime + 4
+        controlsHideClock.deadline = ProcessInfo.processInfo.systemUptime + Self.controlsAutoHideSeconds
         startControlsHideIfNeeded()
     }
 
@@ -13040,14 +13372,14 @@ struct PlayerScreen: View {
         noteInteraction()            // actual input re-arms the idle guard; engine changes do not
         guard !isLocked, !playbackExited else { return }
         controlsVisible = true
-        controlsHideClock.deadline = ProcessInfo.processInfo.systemUptime + 4
+        controlsHideClock.deadline = ProcessInfo.processInfo.systemUptime + Self.controlsAutoHideSeconds
         startControlsHideIfNeeded()
     }
 
     private func macPointerMoved() {
         guard !isLocked, !playbackExited else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        controlsHideClock.deadline = now + 4
+        controlsHideClock.deadline = now + Self.controlsAutoHideSeconds
         if !controlsVisible { controlsVisible = true }
         // Presence affects the parent's idle guard; sample it at most once a second, while every
         // pointer event extends the non-observed hide deadline without causing a body refresh.
@@ -13070,6 +13402,9 @@ struct PlayerScreen: View {
                 guard controlsAutoHideEligible else { hideTask = nil; return }
                 if ProcessInfo.processInfo.systemUptime < controlsHideClock.deadline { continue }
                 withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = false }
+                #if os(macOS)
+                MacPlayerPointer.hideWithChrome()
+                #endif
                 hideTask = nil
                 return
             }

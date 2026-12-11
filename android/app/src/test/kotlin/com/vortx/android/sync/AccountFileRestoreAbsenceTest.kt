@@ -5,6 +5,7 @@ import com.vortx.android.engine.VortxAccountScope
 import com.vortx.android.engine.VortxEncryptedCheckpointStore
 import com.vortx.android.engine.boundedCompleteRestoreAliases
 import com.vortx.android.engine.readVettedNamedCheckpointKey
+import com.vortx.android.engine.readWebsiteRosterCheckpointKey
 import com.vortx.android.engine.supportsCompleteRestoreAliasInventory
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.security.CredentialBackend
@@ -178,6 +179,35 @@ class AccountFileRestoreAbsenceTest {
             inspect(31, provider, service, { SecretKeySpec(ByteArray(32), "HmacSHA256") }))
         assertEquals(AccountFileLocalPresence.PRESENT, inspect(31, provider, service, { key }))
         assertEquals(AccountFileLocalPresence.ABSENT, inspect(31, provider, service, { null }))
+        assertTrue(directory.listFiles()!!.isEmpty())
+    }
+
+    @Test fun websiteRosterPreKeystore2ProvidersAnswerFromTheAliasTable() = withDirectory { directory ->
+        val store = store(directory)
+        val legacy = "android.security.keystore.AndroidKeyStoreProvider"
+        val legacySpi = "android.security.keystore.AndroidKeyStoreSpi"
+        var directReads = 0
+        fun inspect(sdk: Int, providerClass: String?, spi: String?, direct: () -> java.security.Key?,
+                    alias: () -> Boolean) = store.inspectWebsiteRosterAbsence(target) {
+            readWebsiteRosterCheckpointKey(sdk, providerClass, spi, directGetKey = { directReads++; direct() }, aliasPresent = alias)
+        }
+        // Android 8-11 and OEM providers: an absent alias is absent without trusting a null key read.
+        for (sdk in listOf(26, 30, 34)) for ((providerClass, spi) in listOf(legacy to legacySpi, null to null)) {
+            assertEquals(AccountFileLocalPresence.ABSENT, inspect(sdk, providerClass, spi, { error("not read") }, { false }))
+        }
+        assertEquals(0, directReads)
+        assertEquals(AccountFileLocalPresence.PRESENT, inspect(30, legacy, legacySpi, { key }, { true }))
+        assertEquals(AccountFileLocalPresence.UNAVAILABLE, inspect(30, legacy, legacySpi, { null }, { true }))
+        assertEquals(AccountFileLocalPresence.UNAVAILABLE,
+            inspect(30, legacy, legacySpi, { SecretKeySpec(ByteArray(32), "HmacSHA256") }, { true }))
+        assertEquals(AccountFileLocalPresence.UNAVAILABLE,
+            inspect(30, legacy, legacySpi, { null }, { throw java.security.KeyStoreException("synthetic") }))
+        // Keystore2 keeps the vetted direct lookup: a direct lookup error is never retried by alias.
+        val keystore2 = "android.security.keystore2.AndroidKeyStoreProvider"
+        val keystore2Spi = "android.security.keystore2.AndroidKeyStoreSpi"
+        assertEquals(AccountFileLocalPresence.UNAVAILABLE, inspect(31, keystore2, keystore2Spi,
+            { throw java.security.UnrecoverableKeyException("synthetic") }, { error("not consulted") }))
+        assertEquals(AccountFileLocalPresence.ABSENT, inspect(31, keystore2, keystore2Spi, { null }, { false }))
         assertTrue(directory.listFiles()!!.isEmpty())
     }
 

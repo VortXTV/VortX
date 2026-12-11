@@ -1143,6 +1143,9 @@ struct iOSHomeView: View {
     var onNavigationDepthChanged: ((Int) -> Void)? = nil
     @Environment(\.scenePhase) private var scenePhase
     @VisibleCore private var core   // not observed while the player covers it (EngineObservation.swift)
+    /// A fullscreen player covers Home (macOS keeps it mounted at opacity 0 under the root overlay): the
+    /// playback-time refresh handlers below hold, and one catch-up runs when the player closes.
+    @ObservedObject private var playbackGate = FullscreenPlaybackGate.shared
     @EnvironmentObject private var account: StremioAccount
     @EnvironmentObject private var vortxSync: VortXSyncManager   // VortX-primary front door: a VortX sign-in unlocks the tabs even with no Stremio account connected
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
@@ -1793,20 +1796,28 @@ struct iOSHomeView: View {
         // Board publications refresh resident metadata once; history observers below compare
         // at most thirty exact visible entries, including interior progress and artwork changes.
         // ProfileStore.cwItems itself is unbounded and is evaluated only at its watch publication.
+        // Every playback-time source below (progress saves, history receipts, scrobble shadows, library adds,
+        // the player's own meta load) holds while a fullscreen player covers Home: each one wrote Home state
+        // and, on Mac, re-laid out the whole hidden window behind the video. `catchUpAfterPlayback` folds
+        // them into one pass when the player closes.
         .onReceive(core.$boardRows.dropFirst()) { _ in
+            guard !playbackGate.playerActive else { return }
             DispatchQueue.main.async {
                 refreshContinueWatchingPresentation(selectionChanged: false)
                 if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
             }
         }
         .onReceive(core.metaDetailsPublisher.dropFirst()) { _ in
+            guard !playbackGate.playerActive else { return }
             DispatchQueue.main.async { refreshContinueWatchingPresentation(selectionChanged: false) }
         }
         .onReceive(core.$continueWatching.dropFirst()) { items in
+            guard !playbackGate.playerActive else { return }
             guard core.usesNativeProfileState || profiles.activeUsesEngineHistory else { return }
             refreshContinueWatchingPresentation(localItems: items)
         }
         .onValueChange(of: homeHistoryKey) { _ in
+            guard !playbackGate.playerActive else { return }
             guard core.usesNativeProfileState || profiles.activeUsesEngineHistory else { return }
             if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }; refreshTopPicks()
         }
@@ -1814,15 +1825,31 @@ struct iOSHomeView: View {
         // durable history-receipt revision instead; the former `core.changedFields.contains("continue_watching_preview")`
         // check was only a latest-event hint and is intentionally replaced by the durable receipt below.
         .onValueChange(of: core.lastAcceptedHistoryReceipt?.revision) { _ in
+            guard !playbackGate.playerActive else { return }
             guard core.lastAcceptedHistoryReceipt != nil else { return }
             refreshContinueWatchingAfterHistoryReceipt()
             refreshTopPicks()
         }
+        .onValueChange(of: playbackGate.playerActive) { active in
+            if !active { catchUpAfterPlayback() }
+        }
+    }
+
+    /// The one refresh owed when a fullscreen player closes: everything the held playback-time handlers would
+    /// have done (overlay history, Continue Watching, the hero pool, recommendations, Upcoming) in a single
+    /// pass, so the viewer comes back to current rows without Home having churned behind the video.
+    private func catchUpAfterPlayback() {
+        _ = refreshOverlayHistoryProjection()
+        refreshContinueWatchingPresentation()
+        if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
+        refreshTopPicks()
+        refreshReleaseCalendar()
     }
 
     private var homeAccountObservers: some View {
         homeHistoryObservers
         .onReceive(profiles.$watch) { watch in
+            guard !playbackGate.playerActive else { return }
             let profileID = profiles.activeID
             DispatchQueue.main.async {
                 guard profiles.activeID == profileID, profiles.watch == watch,
@@ -1863,20 +1890,27 @@ struct iOSHomeView: View {
             refreshContinueWatchingPresentation()
         }
         .onReceive(NotificationCenter.default.publisher(for: SIMKLContinueWatchingShadow.changedNote)) { _ in
+            guard !playbackGate.playerActive else { return }
             refreshContinueWatchingPresentation()
         }
         .onReceive(NotificationCenter.default.publisher(for: TraktHomeNextEpisodeProducer.changedNote)) { _ in
+            guard !playbackGate.playerActive else { return }
             refreshContinueWatchingPresentation()
         }
         .onReceive(NotificationCenter.default.publisher(for: TraktPlaybackShadow.changedNote)) { _ in
+            guard !playbackGate.playerActive else { return }
             refreshContinueWatchingPresentation()
             if isActive { hero.seed(heroCandidates, reduceMotion: reduceMotion) }
             refreshTopPicks()
         }
         // Library membership drives both Top Picks (its seed set includes the library) and Upcoming Episodes.
         // Library membership remains independently keyed from the bounded visible CW observer.
-        .onValueChange(of: core.library?.catalog.count ?? 0) { _ in refreshTopPicks(); refreshReleaseCalendar() }
+        .onValueChange(of: core.library?.catalog.count ?? 0) { _ in
+            guard !playbackGate.playerActive else { return }
+            refreshTopPicks(); refreshReleaseCalendar()
+        }
         .onReceive(core.$library.dropFirst()) { _ in
+            guard !playbackGate.playerActive else { return }
             DispatchQueue.main.async {
                 refreshContinueWatchingPresentation(selectionChanged: continueWatchingSnapshot.selection.source.isPrivate)
             }
@@ -3633,7 +3667,9 @@ struct DownloadsView: View {
                 let pct = Int(record.fractionComplete * 100)
                 return [String(localized: "Downloading \(pct)%"), record.retryNote].compactMap { $0 }
             case .paused:
-                return [record.errorText ?? String(localized: "Paused"), record.retryNote].compactMap { $0 }
+                // Held for the account that started it: resume waits for that account, so say so.
+                return [record.heldForOwner == true ? DownloadManager.heldForAccountNote : (record.errorText ?? String(localized: "Paused")),
+                        record.retryNote].compactMap { $0 }
             case .failed:
                 // Keep the honest retry note alongside the failure, so a doubly-failed batch episode reads
                 // "Failed · Retried with next-best source", not a bare "Failed" that hides the auto-swap (#119).
@@ -5128,6 +5164,40 @@ extension View {
     }
 }
 
+/// The successor a player prepared before exiting, in the remembered-link shape the direct resume plays.
+/// Nil (with one diagnostics line) keeps the Up next detail-page path.
+@MainActor
+private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) -> LastStreamStore.Entry? {
+    let pick = PreparedEpisodePickStore.pick(for: item.id, profileID: pid)
+    let sticky = SeriesSourceSticky.currentSnapshot(for: item.id)
+    let decision = PreparedEpisodePickPolicy.upNextDecision(
+        pick: pick, seriesID: item.id,
+        finishedVideoID: item.cwVideoId ?? LastStreamStore.entry(for: item.id, profileID: pid)?.videoId,
+        stickyMatches: pick.map {
+            $0.stickyAddon == sticky.addon && $0.stickyBingeGroup == sticky.bingeGroup
+                && $0.stickyAudioLanguage == sticky.audioLanguage && $0.stickyResolution == sticky.resolution
+        } ?? false,
+        torrentsDisabled: PlaybackSettings.torrentsDisabled,
+        now: Date()
+    )
+    guard decision == .startDirectly, let pick else {
+        if case .fallback(let reason) = decision {
+            LastStreamStore.logResume("upNext:\(reason)", libraryId: item.id, profileID: pid)
+        }
+        return nil
+    }
+    LastStreamStore.logResume("upNextPrepared", libraryId: item.id, profileID: pid)
+    return LastStreamStore.Entry(
+        videoId: pick.videoID, url: pick.url, title: pick.title,
+        season: pick.season, episode: pick.episode, name: pick.name,
+        poster: pick.poster, type: pick.type, qualityText: pick.qualityText,
+        bingeGroup: pick.bingeGroup, torrent: pick.torrent, savedAt: pick.preparedAt,
+        headers: pick.headers, debridService: pick.debridService, infoHash: pick.infoHash,
+        debridFileId: pick.debridFileId, debridTorrentId: pick.debridTorrentId,
+        fileIdx: pick.fileIdx, linkSavedAt: pick.debridService != nil ? pick.preparedAt : nil
+    )
+}
+
 /// Resume the EXACT link a Continue-Watching title last played, straight into the player, instead of
 /// routing through the detail page and re-resolving sources, the touch/Mac twin of the tvOS
 /// `CoreContinueWatchingRow.directResume`. Returns nil (caller then opens detail) when no remembered
@@ -5143,11 +5213,17 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
             || TraktAuth.storedSessionID == expectedTraktSession else { return nil }
     let pid = ProfileStore.shared.activeID
     let accountBoundary = account.credentialBoundaryGeneration
-    // Up next: the remembered link is the finished episode. Detail picks the next one.
+    // Up next: the remembered link is the finished episode. A pick the player prepared for its successor
+    // starts directly; without a valid one, detail picks the next episode as before.
+    var startsPreparedUpNext = false
+    let remembered: LastStreamStore.Entry?
     if item.cwUpNext {
-        LastStreamStore.logResume("upNext", libraryId: item.id, profileID: pid); return nil
+        guard let upNext = iOSPreparedUpNextEntry(for: item, profileID: pid) else { return nil }
+        remembered = upNext
+        startsPreparedUpNext = true
+    } else {
+        remembered = LastStreamStore.entry(for: item.id, profileID: pid)
     }
-    let remembered = LastStreamStore.entry(for: item.id, profileID: pid)
     let rememberedURL = remembered.flatMap { URL(string: $0.url) }
     if expectedTraktSession == nil, ConnectivityMonitor.shared.hasConfirmedOfflinePath,
        remembered == nil || rememberedURL?.isFileURL == false,
@@ -5198,7 +5274,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
         videoID: entry.videoId
     )
     let usesSeriesLifecycle = EpisodePlaybackIdentity.usesSeriesLifecycle(type: entry.type)
-    if hasEpisodicPhysicalIdentity, let cwVideo = item.cwVideoId, cwVideo != entry.videoId {
+    if !startsPreparedUpNext, hasEpisodicPhysicalIdentity, let cwVideo = item.cwVideoId, cwVideo != entry.videoId {
         LastStreamStore.logResume("episodeMoved:\(cwVideo)|\(entry.videoId)", libraryId: item.id, profileID: pid); return nil
     }
     LastStreamStore.logResume("hit", libraryId: item.id, profileID: pid)

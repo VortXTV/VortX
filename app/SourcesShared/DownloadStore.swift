@@ -398,6 +398,23 @@ final class DownloadStore: ObservableObject {
         persist()
     }
 
+    /// Mutate several records and persist the index once: an account boundary changes many records at a
+    /// time, and each single update writes the whole index. Ids that are gone are skipped.
+    func update(ids: [UUID], _ mutate: (inout DownloadRecord) -> Void) {
+        var next = records
+        var changed = false
+        for id in ids {
+            guard let idx = next.firstIndex(where: { $0.id == id }) else { continue }
+            var copy = pendingProgressRecords.removeValue(forKey: id) ?? next[idx]
+            mutate(&copy)
+            next[idx] = copy
+            changed = true
+        }
+        guard changed else { return }
+        records = next
+        persist()
+    }
+
     private func scheduleProgressPublish() {
         guard progressPublishTask == nil else { return }
         progressPublishTask = Task { @MainActor [weak self] in

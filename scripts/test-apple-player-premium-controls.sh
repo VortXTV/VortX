@@ -20,6 +20,13 @@ function slice(source, start, end) {
   return source.slice(a, b);
 }
 
+// The seek leaves observe gesture state through the shared value-change helper, and the chapter
+// step buttons in the timeline slice carry the production tooltip, whose modifier is nested in
+// PlayerScreen. Only that modifier is extracted; the namespace around it is a fixture.
+const valueChange = fs.readFileSync('app/SourcesShared/ValueChangeObservation.swift', 'utf8');
+const tooltip = 'enum PlayerScreen {\n'
+  + slice(player, '    fileprivate struct SkipDBHoverTooltip: ViewModifier {', '\n    /// Submit the edited segment.')
+  + '\n}\n' + slice(player, 'extension View {\n    func skipDBTooltip(', '\n#endif');
 const seekLeaves = slice(player, 'private final class TimePosClock:', 'private struct PlayerBufferedBand:');
 const seekSurface = slice(player, 'private struct PlayerBufferedBand:', '#if !os(tvOS)\nprivate struct PlayerSkipTimelineBands');
 const skipMarkers = slice(player, '#if !os(tvOS)\nprivate struct PlayerSkipTimelineBands', '/// GeometryReader returns this named');
@@ -44,12 +51,14 @@ if (!controlChrome.includes('.frame(minHeight: 44)')) {
 
 const output = [
   playerGlassFixture,
+  valueChange,
   seekLeaves,
   seekSurface,
   skipMarkers,
   timelineTrack,
   bottomTimeline,
   controlChrome,
+  tooltip,
   seekStyleRenderer,
   test,
 ].join('\n');
@@ -57,7 +66,7 @@ fs.writeFileSync(process.argv[2] + '/premium-controls.swift',
   output.replace(/\b(?:fileprivate|private) (?=(?:final )?(?:class|struct|enum|func|var|let))/g, ''));
 NODE
 
-nice -n 15 xcrun swiftc -Onone -j 1 -num-threads 1 -target "$(uname -m)-apple-macosx14.0" -parse-as-library \
+nice -n 15 xcrun swiftc -Onone -j 1 -num-threads 1 -swift-version 6 -target "$(uname -m)-apple-macosx14.0" -parse-as-library \
   "$premium_test_dir/premium-controls.swift" \
   -o "$premium_test_dir/premium-controls"
 nice -n 15 "$premium_test_dir/premium-controls" "$premium_test_dir"
