@@ -283,6 +283,13 @@ class VortXAccountViewModel(private val sync: VortXSyncManager) : ViewModel() {
         viewModelScope.launch {
             sync.syncProblem.collect { problem -> _syncNotice.value = problem }
         }
+        viewModelScope.launch {
+            // Apple Settings retires its note when lastSyncAt moves and nothing is left to sync. The waiting
+            // note goes the same way once the held upload lands; failures and sync problems stay.
+            sync.uploadReceipts.collect {
+                if (_syncNotice.value == SYNC_WAITING_NOTICE && sync.synchronizationIsComplete()) _syncNotice.value = null
+            }
+        }
     }
 
     fun onModeChange(mode: VortXAccountMode) {

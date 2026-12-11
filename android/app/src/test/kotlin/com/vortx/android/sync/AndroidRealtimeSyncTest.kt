@@ -877,10 +877,11 @@ class AndroidRealtimeSyncTest {
                 assertTrue(f.dirty()); assertEquals(1, f.puts)
 
                 // The held upload was never cancelled: it still lands and clears the pending marker.
+                // Like Apple's Settings, the landed upload with nothing left pending retires the waiting note.
                 requireNotNull(f.putGate).complete(Unit); runCurrent()
                 assertFalse(f.dirty())
                 assertTrue(f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("local-library"))
-                assertEquals(syncWaitingNotice, model.syncNotice.value)
+                assertNull(model.syncNotice.value)
             } finally { model.viewModelScope.cancel(); f.close() }
         }
     }

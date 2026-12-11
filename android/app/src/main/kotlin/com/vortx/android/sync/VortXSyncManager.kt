@@ -868,6 +868,10 @@ internal class DurablePendingSyncState(
         cancelled
     }
 
+    /** True while [accountId] still owes an upload: a live attempt, or a dirty or unreadable marker. */
+    fun hasPendingUpload(accountId: String): Boolean =
+        inspectFileRestorePending(accountId) != AccountFileLocalPresence.ABSENT
+
     fun inspectFileRestorePending(accountId: String): AccountFileLocalPresence = synchronized(lock) {
         val observed = truthByAccount[accountId]
         when {
@@ -1317,6 +1321,19 @@ class VortXSyncManager internal constructor(
     private val _syncProblem = MutableStateFlow<String?>(null)
     /** Writer/engine incompatibility, surfaced by the existing account status line. */
     val syncProblem: StateFlow<String?> = _syncProblem.asStateFlow()
+    private val _uploadReceipts = MutableStateFlow(0L)
+    /**
+     * Counts pending uploads the server accepted that also cleared their durable marker: the moment Apple's
+     * `lastSyncAt` moves for an upload. Settings reads it with [synchronizationIsComplete] to retire its
+     * "still waiting to sync" note once the held upload lands.
+     */
+    internal val uploadReceipts: StateFlow<Long> = _uploadReceipts.asStateFlow()
+
+    /** Apple `synchronizationIsComplete`: signed in, nothing left to upload, and no sync problem showing. */
+    internal fun synchronizationIsComplete(): Boolean {
+        val lease = captureSyncLease() ?: return false
+        return _syncProblem.value == null && !pendingState.hasPendingUpload(lease.accountId)
+    }
     // Protected by the session coordinator. An interactive sign-in owns the first backup decision.
     private var interactiveSetupSession: Session? = null
     private var claimedReconcileOwner: PickerAccountSnapshot? = null
@@ -4704,7 +4721,7 @@ class VortXSyncManager internal constructor(
                                 job = runningJob,
                                 isCurrentSnapshot = { isSyncLeaseCurrentSnapshot(lease) },
                                 expectedEditGeneration = editGeneration,
-                            )
+                            ).also { completed -> if (completed) _uploadReceipts.update { it + 1 } }
                     }
                 },
                 resetDelay = { acceptedWithNewEdits.also { acceptedWithNewEdits = false } },
