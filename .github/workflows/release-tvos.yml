@@ -1104,6 +1104,9 @@ jobs:
         # AetherEngine adds two Swift packages and its FFmpeg to this cold simulator build; 20 minutes was
         # spent on package resolution plus compilation before the launch could run.
         timeout-minutes: 40
+        env:
+          # The exact tvOS SDK the toolchain step verified; the simulator runtime must equal it.
+          TVOS_SDK: ${{ steps.toolchain.outputs.tvos_sdk }}
         run: |
           set -euo pipefail
           BUNDLE_ID="com.stremiox.tv"
@@ -1145,13 +1148,20 @@ jobs:
             }'
           }
 
+          VERSION_RE='^[0-9]+(\.[0-9]+)*$'
+          if ! [[ "${TVOS_SDK:-}" =~ $VERSION_RE ]]; then
+            echo "::error::the toolchain step reported no tvOS SDK version"
+            exit 1
+          fi
+          # Boot the runtime that equals the verified SDK, not merely the newest one the image carries.
           SIM_ROW="$(
-            xcrun simctl list devices available -j | jq -r '
+            xcrun simctl list devices available -j | jq -r --arg sdk "$TVOS_SDK" '
               [
                 .devices
                 | to_entries[]
                 | select(.key | test("SimRuntime\\.tvOS-[0-9-]+$"))
                 | (.key | capture("tvOS-(?<version>[0-9-]+)$").version | gsub("-"; ".")) as $runtime
+                | select($runtime == $sdk)
                 | .value[]
                 | select(.isAvailable == true)
                 | { runtime: $runtime, udid: .udid, name: .name }
@@ -1162,11 +1172,10 @@ jobs:
             '
           )"
           if [ -z "$SIM_ROW" ]; then
-            echo "::error::no available tvOS simulator device is installed"
+            echo "::error::no tvOS $TVOS_SDK simulator runtime"
             exit 1
           fi
           IFS=$'\t' read -r SIM_UDID SIM_RUNTIME SIM_NAME <<< "$SIM_ROW"
-          VERSION_RE='^[0-9]+(\.[0-9]+)*$'
           if ! [[ "$SIM_RUNTIME" =~ $VERSION_RE ]] || ! version_at_least "$SIM_RUNTIME" "18.0"; then
             echo "::error::selected simulator runtime '$SIM_RUNTIME' is below the app floor 18.0 or malformed"
             exit 1

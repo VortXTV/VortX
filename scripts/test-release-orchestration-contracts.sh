@@ -1299,6 +1299,80 @@ for toolchain_step in "$show_toolchain" "$tvos_metadata"; do
     require_absent "release toolchain checks keep no at-least floor" 'XCODE_FLOOR|TVOS_SDK_FLOOR|version_at_least' \
         <(printf '%s\n' "$toolchain_step")
 done
+# The tvOS launch smoke boots the simulator runtime that equals the exact tvOS SDK the toolchain step verified,
+# never merely the newest one installed, and still refuses a runtime below the 18.0 app floor. Only the
+# device selection runs here, with simctl replaced by a fixture: never the step's cleanup trap, which deletes
+# simulator runtimes.
+python3 - "$APPLE_RELEASE_WF" <<'PY'
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+workflow = Path(sys.argv[1]).read_text()
+build = re.search(r"^  build-tvos:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow, re.M | re.S).group(1)
+
+
+def step(name):
+    match = re.search(r"^      - name: " + re.escape(name) + r"\n(.*?)(?=^      - |\Z)", build, re.M | re.S)
+    assert match, f"missing build-tvos step: {name}"
+    return match.group(1)
+
+
+SMOKE = "Smoke-test tvOS launch in a simulator (fail closed)"
+environment, body = step(SMOKE).split("        run: |\n", 1)
+script = "\n".join(line[10:] if line.startswith("          ") else line for line in body.splitlines()) + "\n"
+END = 'echo "selected tvOS $SIM_RUNTIME simulator: $SIM_NAME ($SIM_UDID)"\n'
+selection = script[script.index("version_at_least() {"):script.index(END) + len(END)]
+assert not re.search(r"\b(?:rm|sudo|trap|xcodebuild)\b", selection), "the selection fragment must stay side effect free"
+assert 'version_at_least "$SIM_RUNTIME" "18.0"' in selection, "the 18.0 app floor check stays"
+
+
+def runtime(version):
+    return "com.apple.CoreSimulator.SimRuntime.tvOS-" + version.replace(".", "-")
+
+
+def device(udid, available=True):
+    return {"udid": udid, "name": "Apple TV " + udid, "isAvailable": available}
+
+
+def select(devices, sdk):
+    with tempfile.TemporaryDirectory() as temporary:
+        tools = Path(temporary)
+        (tools / "devices.json").write_text(json.dumps({"devices": devices}))
+        xcrun = tools / "xcrun"
+        xcrun.write_text('#!/bin/bash\n[ "$*" = "simctl list devices available -j" ] || exit 97\n'
+                         'cat "$(dirname "$0")/devices.json"\n')
+        xcrun.chmod(0o755)
+        return subprocess.run(["bash", "-c", "set -euo pipefail\n" + selection],
+                              env={"PATH": f"{tools}:/usr/bin:/bin", "TVOS_SDK": sdk},
+                              capture_output=True, text=True, timeout=60)
+
+
+installed = {runtime("26.0"): [device("OLDER")], runtime("27.2"): [device("EXACT")],
+             runtime("28.0"): [device("NEWER")], "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [device("PHONE")]}
+result = select(installed, "27.2")
+assert result.returncode == 0, result.stdout + result.stderr
+assert "selected tvOS 27.2 simulator: Apple TV EXACT (EXACT)" in result.stdout, result.stdout
+missing = {key: value for key, value in installed.items() if key != runtime("27.2")}
+for devices in (missing, {**installed, runtime("27.2"): []}, {**installed, runtime("27.2"): [device("EXACT", False)]}):
+    result = select(devices, "27.2")
+    assert result.returncode != 0, result.stdout
+    assert "::error::no tvOS 27.2 simulator runtime" in result.stdout, result.stdout + result.stderr
+result = select(installed, "")
+assert result.returncode != 0 and "::error::" in result.stdout, "an empty toolchain SDK output must fail"
+result = select({runtime("17.4"): [device("FLOOR")]}, "17.4")
+assert result.returncode != 0 and "below the app floor 18.0" in result.stdout, result.stdout + result.stderr
+# The SDK comes from the toolchain step, which verified it, and that step runs first.
+assert "\n          TVOS_SDK: ${{ steps.toolchain.outputs.tvos_sdk }}\n" in environment, "smoke must read the verified SDK"
+toolchain = step("Show toolchain")
+assert toolchain.startswith("        id: toolchain\n"), "the toolchain step keeps its id"
+assert '\n          echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"\n' in toolchain, "the toolchain step outputs its SDK"
+assert build.index("      - name: Show toolchain\n") < build.index(f"      - name: {SMOKE}\n")
+print("ok: tvOS launch smoke boots the runtime equal to the verified tvOS SDK, never the newest, above the 18.0 floor")
+PY
 # No hosted Apple job keeps the Intel image: it tops out at Xcode 26.6, which cannot build AetherEngine 7.81.0.
 # grep exits 1 only when it read every workflow and found no match; a match (0) or a read error (2) fails.
 intel_runner_status=0
