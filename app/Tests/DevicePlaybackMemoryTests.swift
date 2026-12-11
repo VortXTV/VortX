@@ -188,15 +188,38 @@ struct DevicePlaybackMemoryTests {
         final class EngineForgets: @unchecked Sendable {
             let lock = NSLock()
             var count = 0
-            func add() { lock.withLock { count += 1 } }
+            var owedWhenAsked = 0
+            var confirms = true
+            func add(owed: Bool) { lock.withLock { count += 1; if owed { owedWhenAsked += 1 } } }
             var current: Int { lock.withLock { count } }
+            var owed: Int { lock.withLock { owedWhenAsked } }
+            var confirming: Bool {
+                get { lock.withLock { confirms } }
+                set { lock.withLock { confirms = newValue } }
+            }
         }
         let engineForgets = EngineForgets()
-        UsenetReleaseMemory.installEngineForget { engineForgets.add(); return true }
+        UsenetReleaseMemory.installEngineForget {
+            // A quit right now must still owe the forget: the purge saves it before the engine is asked.
+            engineForgets.add(owed: UsenetReleaseMemory(defaults: .standard).engineForgetOwed)
+            return engineForgets.confirming
+        }
         DevicePlaybackMemory.purge(defaults: defaults)
         for _ in 0..<200 where engineForgets.current == 0 { try? await Task.sleep(for: .milliseconds(10)) }
         expect(engineForgets.current == 1,
                "the account purge asks the local engine to forget its device-wide book of releases")
+        expect(engineForgets.owed == 1, "the account purge saves the engine forget as owed before it asks the engine")
+        for _ in 0..<200 where UsenetReleaseMemory.shared.engineForgetOwed { try? await Task.sleep(for: .milliseconds(10)) }
+        expect(!UsenetReleaseMemory.shared.engineForgetOwed && !UsenetReleaseMemory(defaults: defaults).engineForgetOwed,
+               "a forget the engine confirmed is owed no more, after a restart too")
+        engineForgets.confirming = false
+        DevicePlaybackMemory.purge(defaults: defaults)
+        for _ in 0..<200 where engineForgets.current == 1 { try? await Task.sleep(for: .milliseconds(10)) }
+        DevicePlaybackMemory.purge(defaults: defaults)
+        for _ in 0..<200 where engineForgets.current == 2 { try? await Task.sleep(for: .milliseconds(10)) }
+        expect(engineForgets.current == 3 && UsenetReleaseMemory(defaults: defaults).engineForgetOwed,
+               "a forget no engine took survives the next purge and a restart")
+        engineForgets.confirming = true
         for (name, profile) in [("the owner profile", owner), ("another profile", second)] {
             expect(LastStreamStore.entry(for: "tt0001", profileID: profile) == nil
                     && LastStreamStore.entry(for: "tt0002", profileID: profile) == nil,

@@ -324,13 +324,29 @@ enum UsenetNodeClient {
 
     /// Asks the local engine to forget every release it remembers. True once the engine answered 204.
     static func forgetReleaseOutcomes(base: String, session: URLSession) async -> Bool {
-        guard let origin = NativeTransportPolicy.localControlBase(base),
-              await advertisesReleaseOutcomes(origin: origin, session: session) == true else { return false }
+        await releaseOutcomesForget(base: base, session: session) == .forgot
+    }
+
+    /// How a forget went: the engine forgot (204), it does not advertise release outcomes (it keeps no book this
+    /// app reads, and is never asked), or no answer.
+    enum OutcomeForgetResult: Sendable, Equatable {
+        case forgot
+        case notAdvertised
+        case failed
+    }
+
+    static func releaseOutcomesForget(base: String, session: URLSession) async -> OutcomeForgetResult {
+        guard let origin = NativeTransportPolicy.localControlBase(base) else { return .failed }
+        switch await advertisesReleaseOutcomes(origin: origin, session: session) {
+        case false?: return .notAdvertised
+        case nil: return .failed
+        case true?: break
+        }
         var request = URLRequest(url: origin.appendingPathComponent(String(forgetReleaseOutcomesPath.dropFirst())))
         request.httpMethod = "POST"
         request.timeoutInterval = 4
-        guard let (_, response) = try? await session.data(for: request, delegate: NoRedirects()) else { return false }
-        return (response as? HTTPURLResponse)?.statusCode == 204
+        guard let (_, response) = try? await session.data(for: request, delegate: NoRedirects()) else { return .failed }
+        return (response as? HTTPURLResponse)?.statusCode == 204 ? .forgot : .failed
     }
 
     /// nil when the engine could not be asked.

@@ -20,8 +20,9 @@ import Foundation
 /// link nor its host is ever written. Dead verdicts are cleared when a usenet provider is added or changed
 /// (a new provider may carry what the old ones lost), and the whole memory goes at an account boundary with
 /// the rest of the device playback memory, the engine's own device-wide book with it
-/// (`forgetAtAccountBoundary`). Thread-safe; reads never block on disk, and no thread ever waits on a save
-/// while holding the memory's lock (see `scheduleSave`).
+/// (`forgetAtAccountBoundary`). That forget is owed, and saved, before the engine is asked, and stays owed
+/// across a quit until an engine confirms it; meanwhile nothing the engine answers is taken. Thread-safe; reads
+/// never block on disk, and no thread ever waits on a save while holding the memory's lock (see `scheduleSave`).
 final class UsenetReleaseMemory: @unchecked Sendable {
     enum Verdict: String, Codable, Sendable {
         case dead, played
@@ -29,6 +30,12 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     static let shared = UsenetReleaseMemory(defaults: .standard)
     static let storeKey = "vortx.usenetReleaseMemory.v1"
+    /// The engine forget owed since the last account boundary: that boundary's token, saved before the engine is
+    /// asked. Owed while it differs from `engineForgetPaidKey`. Neither key is ever purged with the memory.
+    static let engineForgetOwedKey = "vortx.usenetReleaseMemory.engineForgetOwed"
+    /// The newest owed token an engine confirmed forgetting. A separate key, so a confirmation saved late never
+    /// erases a newer boundary's debt: at worst the next launch asks the engine to forget once more.
+    static let engineForgetPaidKey = "vortx.usenetReleaseMemory.engineForgetPaid"
     /// Posted after every change, from the thread that made it.
     static let didChange = Notification.Name("vortx.usenetReleaseMemory.didChange")
     static let deadLifetime: TimeInterval = 30 * 86_400
@@ -85,8 +92,9 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         var generation = 0
         /// Whether the engine last asked marks releases missing on every provider (it advertises outcomes).
         var marksMissing = false
-        /// An account boundary found no engine to forget its book: the next lookup asks it to forget first.
-        var forgetOwed = false
+        /// The token of the account boundary whose forget no engine confirmed yet (saved too), nil when none is
+        /// owed. While it is owed no engine answer is taken, and a lookup asks the engine to forget first.
+        var forgetOwed: String?
     }
 
     /// A captured, immutable view for ranking work off the main thread.
@@ -109,8 +117,8 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// Guards `state` and `changes` only. Never held across a UserDefaults call (see `scheduleSave`).
     private let lock = NSLock()
     private var state: State
-    /// Never saved. Guarded by `lock`.
-    private var engine = Engine()
+    /// Never saved, except the owed forget (`engineForgetOwedKey`). Guarded by `lock`.
+    private var engine: Engine
     private var changes = 0
     /// Saves run here, one at a time and in order, outside `lock`.
     private let saver = DispatchQueue(label: "vortx.usenetReleaseMemory.save", qos: .utility)
@@ -120,6 +128,7 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     init(defaults: UserDefaults) {
         self.defaults = defaults
         state = Self.load(defaults)
+        engine = Engine(forgetOwed: Self.loadForgetOwed(defaults))
     }
 
     var revision: Int { lock.withLock { changes } }
@@ -191,36 +200,68 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     }
 
     /// The account boundary. This device's marks go, and the engine's device-wide book with them, so the next
-    /// account never reads what the previous one played or lost. The engine is asked off the main thread; once
-    /// it forgot, what the open lists learned from it meanwhile is dropped too, and they ask again.
+    /// account never reads what the previous one played or lost. The forget is owed (and saved) before anything
+    /// else, so a quit before the engine takes it still owes it at the next launch, and every answer the engine
+    /// gave is dropped. The engine is then asked off the main thread; until one confirms, nothing it answers is
+    /// taken and every lookup asks it to forget first (`UsenetReleaseOutcomes.ask`).
     func forgetAtAccountBoundary() {
-        forgetAll()
+        oweEngineForget()
         guard let forget = Self.engineForgetHook.current else { return }
-        Task.detached(priority: .utility) { [self] in await forgetEngine(forget) }
+        Task.detached(priority: .utility) { [self] in await payEngineForget(forget) }
     }
 
     /// `forgetAtAccountBoundary` with the engine call given, awaited (tests).
     func forgetAtAccountBoundary(engineForget: @escaping EngineForget) async {
-        forgetAll()
-        await forgetEngine(engineForget)
+        oweEngineForget()
+        await payEngineForget(engineForget)
     }
 
-    private func forgetEngine(_ forget: EngineForget) async {
-        if await forget() {
-            engineForgetPaid()
-            dropEngineAnswers()
-        } else {
-            lock.withLock { engine.forgetOwed = true }
+    /// Saves the debt first, outside `lock` (see `scheduleSave`), then holds it with every engine answer dropped,
+    /// then forgets this device's marks.
+    private func oweEngineForget() {
+        let token = UUID().uuidString
+        defaults.set(token, forKey: Self.engineForgetOwedKey)
+        changeEngine { engine in
+            engine.forgetOwed = token
+            engine.answers.removeAll()
+            engine.stale.removeAll()
+            engine.generation &+= 1
         }
+        mutate { state in state = State() }
     }
 
-    /// The previous account's book may still be in the engine (no engine ran at the account boundary). Until it
-    /// forgot, nothing it answers is taken (`UsenetReleaseOutcomes.ask`).
-    var engineForgetOwed: Bool { lock.withLock { engine.forgetOwed } }
+    /// Asks the engine to forget the book owed now. The debt is read before the engine is asked, so only a forget
+    /// asked after that boundary can pay it.
+    private func payEngineForget(_ forget: EngineForget) async {
+        guard let owed = owedEngineForget, await forget() else { return }
+        engineForgot(paying: owed)
+    }
 
-    /// The engine forgot the book owed since the last account boundary.
-    func engineForgetPaid() {
-        lock.withLock { engine.forgetOwed = false }
+    /// The previous account's book may still be in the engine. Until an engine confirms it forgot, nothing it
+    /// answers is taken (`applyEngineAnswers`), and a lookup asks it to forget first (`UsenetReleaseOutcomes.ask`).
+    var engineForgetOwed: Bool { lock.withLock { engine.forgetOwed != nil } }
+
+    /// The debt owed now, nil when none. Read it before asking the engine to forget, and pass it to
+    /// `engineForgot(paying:)` once the engine confirmed.
+    var owedEngineForget: String? { lock.withLock { engine.forgetOwed } }
+
+    /// An engine confirmed a forget asked after `owed` was read. That debt is paid unless a newer account boundary
+    /// owes another; the first confirmation clears it and saves that, any later one changes nothing. Returns
+    /// whether nothing is owed now.
+    @discardableResult
+    func engineForgot(paying owed: String) -> Bool {
+        let (cleared, settled): (Bool, Bool) = lock.withLock {
+            guard engine.forgetOwed == owed else { return (false, engine.forgetOwed == nil) }
+            engine.forgetOwed = nil
+            changes &+= 1
+            return (true, true)
+        }
+        guard cleared else { return settled }
+        // Outside `lock` (see `scheduleSave`). A quit before this line owes the forget once more at the next launch.
+        defaults.set(owed, forKey: Self.engineForgetPaidKey)
+        // The lists rebuild, and a lookup that found the forget owed asks again.
+        NotificationCenter.default.post(name: Self.didChange, object: nil)
+        return true
     }
 
     /// The settings note: what this device remembers. Missing releases are promised only where the local engine
@@ -241,14 +282,16 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     // MARK: Engine answers (in memory only)
 
-    /// Take the engine's answers for listed links. A link answered again replaces its earlier answer. With
-    /// `generation`, the answers are taken only while no forget or provider change came after the lookup was
-    /// asked (`engineGeneration` when it was), so an answer about the previous account's book is dropped. A link
-    /// the engine names another post for than this device tied it to is no longer tied to that post.
+    /// Take the engine's answers for listed links. A link answered again replaces its earlier answer. Nothing is
+    /// taken while a forget is owed (the answers may come from the previous account's book). With `generation`,
+    /// the answers are taken only while no forget or provider change came after the lookup was asked
+    /// (`engineGeneration` when it was), so an answer about the previous account's book is dropped. A link the
+    /// engine names another post for than this device tied it to is no longer tied to that post.
     func applyEngineAnswers(_ answers: [EngineAnswer], generation: Int? = nil) {
         var current = true
         changeEngine { engine in
-            if let generation, generation != engine.generation {
+            let asked = generation ?? engine.generation
+            guard engine.forgetOwed == nil, asked == engine.generation else {
                 current = false
                 return
             }
@@ -517,6 +560,14 @@ final class UsenetReleaseMemory: @unchecked Sendable {
             next.links = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
         }
         return next
+    }
+
+    /// The saved debt: owed while the owed token differs from the paid one. A value this build cannot read is
+    /// owed too, under a fixed token, so a damaged value costs one more forget rather than taking a stale book.
+    private static func loadForgetOwed(_ defaults: UserDefaults) -> String? {
+        guard let saved = defaults.object(forKey: engineForgetOwedKey) else { return nil }
+        let owed = saved as? String ?? "unreadable"
+        return owed == defaults.string(forKey: engineForgetPaidKey) ? nil : owed
     }
 
     /// Reads the saved memory entry by entry: one entry this build cannot read (an unknown verdict, a damaged

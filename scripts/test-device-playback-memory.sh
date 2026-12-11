@@ -165,6 +165,12 @@ check(ownerKey !== '' && localKeys.includes(`"${ownerKey}"`), 'settings sync kee
 const releaseKey = literal('app/SourcesShared/UsenetReleaseMemory.swift', 'static let storeKey');
 check(releaseKey !== '' && localKeys.includes(`"${releaseKey}"`),
   'settings sync keeps the remembered usenet releases on the device');
+// The engine forget owed since this device's last account boundary is a statement about this device's engine:
+// a copy from another device could pay or bring back a debt that is not its own.
+for (const declaration of ['static let engineForgetOwedKey', 'static let engineForgetPaidKey']) {
+  const debtKey = literal('app/SourcesShared/UsenetReleaseMemory.swift', declaration);
+  check(debtKey !== '' && localKeys.includes(`"${debtKey}"`), `settings sync keeps ${debtKey} on the device`);
+}
 const coordinator = read('app/SourcesShared/InfuseReturnCoordinator.swift');
 check(coordinator.includes('\n    private static let storeKey = InfuseReturnPolicy.storeKey\n')
   && !coordinator.includes(`"${handoffKey}"`)

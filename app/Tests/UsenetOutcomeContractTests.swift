@@ -25,16 +25,19 @@ private final class OutcomeEngine: URLProtocol, @unchecked Sendable {
         var lookupBody = Data()
         /// Answer each listed link instead of a fixed body: dead for a link naming "dead", nothing otherwise.
         var byLink = false
+        var forgetStatus = 204
         var bodies: [String: [Data]] = [:]
         var sawOrigin = false
     }
     private static let state = State()
-    static func serve(capabilities: Data, lookupStatus: Int, lookupBody: Data, byLink: Bool = false) {
+    static func serve(capabilities: Data, lookupStatus: Int, lookupBody: Data, byLink: Bool = false,
+                      forgetStatus: Int = 204) {
         state.lock.withLock {
             state.capabilities = capabilities
             state.lookupStatus = lookupStatus
             state.lookupBody = lookupBody
             state.byLink = byLink
+            state.forgetStatus = forgetStatus
             state.bodies = [:]
             state.sawOrigin = false
         }
@@ -81,7 +84,7 @@ private final class OutcomeEngine: URLProtocol, @unchecked Sendable {
             case "/nzb/capabilities": return (200, Self.state.capabilities)
             case "/nzb/outcomes" where Self.state.byLink: return (200, Self.answer(byLink: body))
             case "/nzb/outcomes": return (Self.state.lookupStatus, Self.state.lookupBody)
-            case "/nzb/outcomes/forget": return (204, Data())
+            case "/nzb/outcomes/forget": return (Self.state.forgetStatus, Data())
             default: return (404, Data())
             }
         }
@@ -460,7 +463,9 @@ private enum UsenetOutcomeContractTests {
     }
 
     /// The account boundary forgets this device's memory and asks the running engine to forget its device-wide
-    /// book, so the next account never reads what the previous one played or lost.
+    /// book, so the next account never reads what the previous one played or lost. The forget is owed, and saved,
+    /// before the engine is asked. Until an engine confirms it, every lookup asks the engine to forget first and
+    /// nothing the engine answers is taken, across a quit and across a second account change.
     static func accountBoundary(_ fixture: [String: Any]) async {
         let suite = "usenet-release-memory-tests"
         let defaults = UserDefaults(suiteName: suite)!
@@ -473,6 +478,7 @@ private enum UsenetOutcomeContractTests {
             var current: Int { lock.withLock { value } }
         }
         let forgot = Count()
+        let owedWhenAsked = Count()
         let memory = UsenetReleaseMemory(defaults: defaults)
         let link = "https://indexer.example/getnzb/previous-account.nzb?apikey=K"
         let now = Date(timeIntervalSince1970: 1_796_990_060)
@@ -480,27 +486,136 @@ private enum UsenetOutcomeContractTests {
         memory.applyEngineAnswers([.init(nzbURL: link, postHash: fixtureHash, verdict: .dead, at: 1_796_990_000,
                                          expires: 1_799_582_000)])
         let generation = memory.engineGeneration
-        await memory.forgetAtAccountBoundary(engineForget: { forgot.add(); return true })
+        let confirming: UsenetReleaseMemory.EngineForget = {
+            // A quit right now must still owe the forget: it is saved before the engine is asked.
+            if UsenetReleaseMemory(defaults: UserDefaults(suiteName: suite)!).engineForgetOwed { owedWhenAsked.add() }
+            forgot.add()
+            return true
+        }
+        await memory.forgetAtAccountBoundary(engineForget: confirming)
         check(forgot.current == 1, "the account boundary asks the engine to forget its book")
+        check(owedWhenAsked.current == 1, "the forget is saved as owed before the engine is asked")
         check(memory.verdict(forNZBURLs: [link], now: now) == nil && memory.recordCount == 0,
               "the account boundary forgets this device's marks and the engine's answers")
         check(memory.engineGeneration != generation, "every open list asks the engine again")
+        check(!memory.engineForgetOwed && !UsenetReleaseMemory(defaults: defaults).engineForgetOwed,
+              "a forget the engine confirmed is owed no more, after a restart too")
 
-        // No engine ran at the boundary: the forget is owed, and the next lookup pays it before it asks.
-        await memory.forgetAtAccountBoundary(engineForget: { false })
-        check(memory.engineForgetOwed, "a forget the engine could not take is owed")
+        // A quit or crash after the boundary, before any engine took the forget. This runner installs no engine
+        // forget, so the boundary asks none.
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [OutcomeEngine.self]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        OutcomeEngine.serve(capabilities: json(fixture["capabilities"] ?? [:]), lookupStatus: 200, lookupBody: Data(),
-                            byLink: true)
+        let base = "http://127.0.0.1:45680"
+        let servers = ["nntps://news.example:563/1"]
+        let capabilities = json(fixture["capabilities"] ?? [:])
         let dead = "https://indexer.example/getnzb/dead-after-boundary.nzb?apikey=K"
-        _ = await UsenetReleaseOutcomes.ask(nzbURLs: [dead], base: "http://127.0.0.1:45680",
-                                            servers: ["nntps://news.example:563/1"], memory: memory, session: session,
-                                            generation: memory.engineGeneration)
-        check(OutcomeEngine.sent("/nzb/outcomes/forget").count == 1 && !memory.engineForgetOwed,
-              "the next lookup asks the engine to forget the previous account's book first")
-        check(memory.verdict(forNZBURLs: [dead], now: now) == .dead, "and then takes the engine's answer")
+        let own = "https://indexer.example/getnzb/played-by-this-owner.nzb?apikey=K"
+        memory.forgetAtAccountBoundary()
+        await memory.savesWritten()
+        let relaunched = UsenetReleaseMemory(defaults: defaults)
+        check(relaunched.engineForgetOwed, "a quit after the account boundary still owes the forget at the next launch")
+        relaunched.applyEngineAnswers([.init(nzbURL: dead, postHash: fixtureHash, verdict: .dead, at: 1_796_990_000,
+                                             expires: 1_799_582_000)], generation: relaunched.engineGeneration)
+        check(relaunched.verdict(forNZBURLs: [dead], now: now) == nil,
+              "while the forget is owed nothing the engine answers is taken")
+        relaunched.recordPlayed(nzbURLs: [own], postHash: nil, now: now)
+        check(relaunched.verdict(forNZBURLs: [own], now: now) == .played, "the current owner's own marks still read")
+
+        // No engine runs, then one that refuses the forget, then one that takes it.
+        final class Box: @unchecked Sendable { var base: String? }
+        let engine = Box()
+        let engineBase: @MainActor () -> String? = { engine.base }
+        let savedServers: @Sendable () -> [String] = { servers }
+        let lookups = UsenetReleaseLookups(memory: relaunched, endpoint: engineBase, servers: savedServers,
+                                           session: session)
+        OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true)
+        lookups.ask(nzbURLs: [dead], list: "after the boundary")
+        await lookups.settled()
+        check(OutcomeEngine.sent("/nzb/outcomes/forget").isEmpty && OutcomeEngine.askedLinks().isEmpty
+                && relaunched.engineForgetOwed,
+              "with no engine running nothing is asked and the forget stays owed")
+        engine.base = base
+        OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true,
+                            forgetStatus: 500)
+        lookups.ask(nzbURLs: [dead], list: "after the boundary")
+        await lookups.settled()
+        check(OutcomeEngine.sent("/nzb/outcomes/forget").count == 1 && OutcomeEngine.askedLinks().isEmpty,
+              "a lookup asks the engine to forget first, and asks nothing when it does not")
+        check(relaunched.engineForgetOwed && UsenetReleaseMemory(defaults: defaults).engineForgetOwed
+                && relaunched.verdict(forNZBURLs: [dead], now: now) == nil,
+              "a failed forget keeps the debt, saved too, and nothing is taken")
+        OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true)
+        lookups.ask(nzbURLs: [dead], list: "after the boundary")
+        await lookups.settled()
+        check(OutcomeEngine.sent("/nzb/outcomes/forget").count == 1 && OutcomeEngine.askedLinks() == [[dead]],
+              "once an engine runs, the lookup asks it to forget the previous account's book first, then asks")
+        check(!relaunched.engineForgetOwed && !UsenetReleaseMemory(defaults: defaults).engineForgetOwed,
+              "the confirmed forget clears the debt, saved too")
+        check(relaunched.verdict(forNZBURLs: [dead], now: now) == .dead, "and then the engine's answer is taken")
+
+        // An engine without release outcomes keeps no book this app reads: it is never asked to forget, and the
+        // debt waits for an engine that has them.
+        relaunched.forgetAtAccountBoundary()
+        OutcomeEngine.serve(capabilities: json(["releaseOutcomes": ["version": 1]]), lookupStatus: 200,
+                            lookupBody: Data(), byLink: true)
+        let older = await UsenetReleaseOutcomes.ask(nzbURLs: [dead], base: base, servers: servers, memory: relaunched,
+                                                    session: session, generation: relaunched.engineGeneration)
+        check(older == .notAdvertised && OutcomeEngine.sent("/nzb/outcomes/forget").isEmpty
+                && OutcomeEngine.askedLinks().isEmpty && relaunched.engineForgetOwed,
+              "an engine without release outcomes is not asked to forget, and the forget stays owed")
+
+        // A lookup that starts while the boundary's forget is still running.
+        let (firstAsked, noteFirstAsked) = AsyncStream<Void>.makeStream()
+        let (firstRelease, releaseFirst) = AsyncStream<Void>.makeStream()
+        let slowFirst: UsenetReleaseMemory.EngineForget = {
+            noteFirstAsked.yield()
+            for await _ in firstRelease { break }
+            return true
+        }
+        let first = Task { await relaunched.forgetAtAccountBoundary(engineForget: slowFirst) }
+        for await _ in firstAsked { break }
+        OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true,
+                            forgetStatus: 500)
+        let during = await UsenetReleaseOutcomes.ask(nzbURLs: [dead], base: base, servers: servers, memory: relaunched,
+                                                     session: session, generation: relaunched.engineGeneration)
+        check(during == .failed && OutcomeEngine.askedLinks().isEmpty
+                && relaunched.verdict(forNZBURLs: [dead], now: now) == nil,
+              "a lookup that starts while the forget runs asks and takes nothing until a forget is confirmed")
+
+        // A second account change while the first one's forget still runs, and no engine takes its own.
+        await relaunched.forgetAtAccountBoundary(engineForget: { false })
+        releaseFirst.yield()
+        await first.value
+        check(relaunched.engineForgetOwed && UsenetReleaseMemory(defaults: defaults).engineForgetOwed,
+              "the first of two quick account changes confirming its forget does not pay the second one's")
+
+        // A lookup pays the debt while the boundary's own forget runs. The boundary's confirmation after that
+        // changes nothing: the debt is cleared once.
+        let (thirdAsked, noteThirdAsked) = AsyncStream<Void>.makeStream()
+        let (thirdRelease, releaseThird) = AsyncStream<Void>.makeStream()
+        let slowThird: UsenetReleaseMemory.EngineForget = {
+            noteThirdAsked.yield()
+            for await _ in thirdRelease { break }
+            return true
+        }
+        let third = Task { await relaunched.forgetAtAccountBoundary(engineForget: slowThird) }
+        for await _ in thirdAsked { break }
+        OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true)
+        _ = await UsenetReleaseOutcomes.ask(nzbURLs: [dead], base: base, servers: servers, memory: relaunched,
+                                            session: session, generation: relaunched.engineGeneration)
+        check(OutcomeEngine.sent("/nzb/outcomes/forget").count == 1 && !relaunched.engineForgetOwed
+                && relaunched.verdict(forNZBURLs: [dead], now: now) == .dead,
+              "a lookup during the boundary's forget pays the debt itself, then asks and takes the answer")
+        let settled = relaunched.revision
+        releaseThird.yield()
+        await third.value
+        check(relaunched.revision == settled && !relaunched.engineForgetOwed
+                && relaunched.verdict(forNZBURLs: [dead], now: now) == .dead,
+              "the boundary's own confirmation after that changes nothing: the debt is cleared once")
+        check(!UsenetReleaseMemory(defaults: defaults).engineForgetOwed, "and it stays cleared after a restart")
+        await relaunched.savesWritten()
+        await memory.savesWritten()
     }
 }
