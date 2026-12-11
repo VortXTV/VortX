@@ -517,7 +517,15 @@ jobs:
               fi
               echo "LibTrueHD: not resolved (TrueHDObjectAudio trait off)" ;;
             1)
-              test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" rev-parse HEAD)" = 75d2090039f09a52ac7bcc81e78fb2dafb1371af
+              # Owner and revision come from the lock first, so a wrong pin is named before its checkout is read.
+              jq -e '[.pins[] | select(.identity == "libtruehd") | (.location | sub("\\.git$"; ""))] ==
+                ["https://github.com/superuser404notfound/LibTrueHD"]' "$LOCK" >/dev/null ||
+                { echo "::error::LibTrueHD is pinned to another repository than the reviewed https://github.com/superuser404notfound/LibTrueHD"; exit 1; }
+              jq -e '[.pins[] | select(.identity == "libtruehd") | .state.revision] ==
+                ["75d2090039f09a52ac7bcc81e78fb2dafb1371af"]' "$LOCK" >/dev/null ||
+                { echo "::error::LibTrueHD is pinned at another revision than the reviewed 3.2.1 commit 75d2090039f09a52ac7bcc81e78fb2dafb1371af"; exit 1; }
+              test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" rev-parse HEAD)" = 75d2090039f09a52ac7bcc81e78fb2dafb1371af ||
+                { echo "::error::LibTrueHD checkout is missing or not at the reviewed 3.2.1 commit 75d2090039f09a52ac7bcc81e78fb2dafb1371af"; exit 1; }
               echo "LibTrueHD: resolved at the reviewed 3.2.1 commit" ;;
             *) echo "::error::ambiguous SwiftPM pins for LibTrueHD"; exit 1 ;;
           esac

@@ -619,6 +619,9 @@ class PackagingLaneResolve(unittest.TestCase):
             with self.subTest(case=label):
                 result = self.run_step(**case)
                 self.assertNotEqual(result.returncode, 0, label)
+                self.assertIn("LibTrueHD", result.stdout + result.stderr)
+                # A named annotation, not just a failed test command.
+                self.assertRegex(result.stdout, r"(?m)^::error::[^\n]*LibTrueHD")
 
     def test_every_linked_package_stays_mandatory_and_exact(self):
         for key, (name, location, version, revision) in MANDATORY_PINS.items():
