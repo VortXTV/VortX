@@ -761,7 +761,7 @@ enum VortXCacheShedPolicy {
 
     static let unavailableDiskCacheState = "Automatic RAM-bounded buffer"
     static let unavailableDiskCacheAccessibilityHint =
-        "Disk cache sizes are unavailable until this MPVKit build confirms payload offload. Playback uses an automatic RAM-bounded buffer. Your saved cache size is preserved for a future supported build."
+        "Disk cache sizes are unavailable in this version of VortX Player, so playback uses an automatic RAM-bounded buffer. Your saved cache size is kept for a later version that supports it."
 
     /// Whether setup may arm mpv's disk-cache options. Muted preview players never participate even after a
     /// future capability confirmation.
