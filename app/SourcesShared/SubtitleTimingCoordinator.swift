@@ -758,13 +758,14 @@ final class SubtitleTimingCoordinator: ObservableObject {
     }
 
     /// `ATTEMPT_BUDGET_S` from mount to verdict, on every player (design 5.7): an expired attempt is cancelled
-    /// and counts as no reference.
+    /// and counts as engine unavailable, so the status says the subtitle could not be checked (design 5.5,
+    /// decision 10, the same outcome Android reports).
     private func budgetExpired(_ attempt: Int) {
         guard liveAttempt?.number == attempt, machine.state == .checking else { return }
         liveAttempt = nil
         port.cancelAttempt()
         if case .mount(_, _, let waitingAttempt, _)? = waiting, waitingAttempt == attempt { waiting = nil }
-        send(.verdict(attempt: attempt, .noReference))
+        send(.verdict(attempt: attempt, .engineUnavailable))
     }
 
     private func show(_ line: SubtitleTimingNotice) {

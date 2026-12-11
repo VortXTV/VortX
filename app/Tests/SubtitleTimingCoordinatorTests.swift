@@ -368,10 +368,13 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     check(player.timers.contains { $0.seconds == SubtitleTimingContract.ATTEMPT_BUDGET_S }, "the attempt has a budget")
     player.calls = []
     player.fireTimers(after: SubtitleTimingContract.ATTEMPT_BUDGET_S)
-    check(coordinator.state == .original(.noReference), "an expired budget ends in original(noReference)")
+    check(coordinator.state == .original(.engineUnavailable),
+          "an expired budget ends in original(engineUnavailable), the could-not-check status")
+    check(coordinator.status == SubtitleTimingContract.ST_ORIGINAL_UNCHECKED.text,
+          "an expired budget says the subtitle could not be checked")
     check(player.calls.contains("cancelAttempt"), "an expired budget cancels the player's attempt")
     coordinator.didReceive(.verdict(url: Fixture.urlA, Fixture.corrected(shiftMs: 2000)))
-    check(coordinator.state == .original(.noReference), "a verdict after the budget changes nothing")
+    check(coordinator.state == .original(.engineUnavailable), "a verdict after the budget changes nothing")
 }
 
 @MainActor private func noticeClearsAfterItsTime() {
