@@ -1715,6 +1715,65 @@
       }
     },
     {
+      "id": "f5-channels-without-format-no-audio-pill",
+      "addon": "Fixture",
+      "platforms": [
+        "apple",
+        "android",
+        "web"
+      ],
+      "stream": {
+        "infoHash": "0000000000000000000000000000000000000071",
+        "name": "Saltwater.Meridian.2026.720p.WEB-DL.5.1.H.264"
+      },
+      "expect": {
+        "qualityLabel": "720p",
+        "qualityPill": "720p",
+        "rangePills": [],
+        "audioPill": null,
+        "junkWord": null,
+        "trailingPills": [],
+        "showsCached": false,
+        "facts": [
+          "WEB",
+          "H.264"
+        ],
+        "factsLine": "WEB · H.264",
+        "displaySeeders": null,
+        "rankingSeeders": null,
+        "languageCodes": [],
+        "flavorTags": [
+          "WEB",
+          "5.1",
+          "H.264"
+        ],
+        "sourceDetail": {
+          "tags": "720p · WEB · 5.1 · H.264",
+          "size": null
+        },
+        "watchLabel": "720p · WEB",
+        "cacheReason": null,
+        "filters": {
+          "apple": {
+            "ranges": [
+              "Unknown"
+            ],
+            "codecs": [
+              "H.264"
+            ]
+          },
+          "android": {
+            "ranges": [
+              "UNKNOWN"
+            ],
+            "codecs": [
+              "AVC"
+            ]
+          }
+        }
+      }
+    },
+    {
       "id": "f3-f6-dts-hd-ma-avc",
       "addon": "Fixture",
       "platforms": [

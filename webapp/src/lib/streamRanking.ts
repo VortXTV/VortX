@@ -638,7 +638,8 @@ export function rowFacts(s: Stream, viewerLang = ""): SourceRowFacts {
   const junkWord = tags.map((tag) => JUNK_WORDS.get(tag)).find((word) => word !== undefined) ?? null;
   const format = tags.find((tag) => AUDIO_TAGS.has(tag));
   const channels = tags.find((tag) => CHANNEL_TAGS.has(tag));
-  const audioPill = [format?.toUpperCase(), channels].filter((part) => part).join(" ");
+  // The audio pill names a format, with its channels when known; channels alone draw no pill.
+  const audioPill = format ? [format.toUpperCase(), channels].filter((part) => part).join(" ") : "";
   const lastPill = junkWord ?? audioPill;
   const pills = [...tags.filter((tag) => RANGE_TAGS.has(tag)).slice(0, MAX_RANGE_PILLS), ...(lastPill ? [lastPill] : [])];
 

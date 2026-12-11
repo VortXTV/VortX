@@ -39,7 +39,7 @@ function expectEveryCase(field, read, want) {
 test("the shared fixture is the version this runner reads", () => {
   assert.equal(fixture.schemaVersion, 1);
   assert.equal(fixture.conventions.factsSeparator, " · ");
-  assert.equal(webCases.length, 47);
+  assert.equal(webCases.length, 48);
   assert.ok(!webCases.some((c) => c.stream.vortxProvider), "the web has no media server rows");
 });
 
