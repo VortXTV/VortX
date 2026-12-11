@@ -284,10 +284,12 @@ class VortXAccountViewModel(private val sync: VortXSyncManager) : ViewModel() {
             sync.syncProblem.collect { problem -> _syncNotice.value = problem }
         }
         viewModelScope.launch {
-            // Apple Settings retires its note when lastSyncAt moves and nothing is left to sync. The waiting
-            // note goes the same way once the held upload lands; failures and sync problems stay.
+            // Apple Settings retires its note when lastSyncAt moves and nothing is left to sync. Sync now's
+            // waiting and retry notes go the same way once an upload lands; sync problems stay.
             sync.uploadReceipts.collect {
-                if (_syncNotice.value == SYNC_WAITING_NOTICE && sync.synchronizationIsComplete()) _syncNotice.value = null
+                val note = _syncNotice.value
+                if ((note == SYNC_WAITING_NOTICE || note == SYNC_RETRY_NOTICE) && sync.synchronizationIsComplete())
+                    _syncNotice.value = null
             }
         }
     }
@@ -709,7 +711,10 @@ class VortXAccountViewModel(private val sync: VortXSyncManager) : ViewModel() {
                 admit?.invoke {
                     _syncNotice.value = sync.syncProblem.value ?: when (outcome) {
                         VortXSyncManager.ManualSyncOutcome.COMPLETED -> "Synced."
-                        VortXSyncManager.ManualSyncOutcome.PENDING -> SYNC_WAITING_NOTICE
+                        // An upload that landed before this note, leaving nothing to sync, already spent the
+                        // receipt that retires it, so the waiting note would stay.
+                        VortXSyncManager.ManualSyncOutcome.PENDING ->
+                            SYNC_WAITING_NOTICE.takeUnless { sync.synchronizationIsComplete() }
                         VortXSyncManager.ManualSyncOutcome.FAILED -> SYNC_RETRY_NOTICE
                     }
                     true

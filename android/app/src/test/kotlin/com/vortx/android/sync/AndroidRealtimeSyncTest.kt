@@ -187,6 +187,8 @@ class AndroidRealtimeSyncTest {
         var getFails = false
         var getFailureStatus = 500
         var beforePut: (() -> Unit)? = null
+        /** Runs as each GET is counted, before [getGate]. */
+        var beforeGet: (() -> Unit)? = null
         /** Holds every PUT, after it is counted, until the test completes it. */
         var putGate: CompletableDeferred<Unit>? = null
         var getGate: CompletableDeferred<Unit>? = null
@@ -212,7 +214,7 @@ class AndroidRealtimeSyncTest {
         }
         suspend fun backupRequest(method: String, body: JSONObject?): Pair<Int, JSONObject?> =
             if (method == "GET") {
-                gets++; getGate?.await()
+                gets++; beforeGet?.invoke(); getGate?.await()
                 if (getFails) getFailureStatus to null else 200 to JSONObject().put("version", version).put("document",
                     VortXCrypto.sealDocument(key, cloud.toString().toByteArray(), account.id, version, true))
             } else {
@@ -881,6 +883,41 @@ class AndroidRealtimeSyncTest {
             assertEquals(syncRetryNotice, model.syncNotice.value)
             // The change stays saved on this device and queued for the worker's next try.
             assertTrue(f.dirty()); assertEquals(1, f.puts)
+
+            // Like Apple's Settings, an upload that later lands with nothing left pending retires the note.
+            f.putFails = false
+            advanceTimeBy(70_000); runCurrent()
+            assertFalse(f.dirty()); assertEquals(2, f.puts)
+            assertNull(model.syncNotice.value)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now does not keep the waiting note when the last upload it waited for leaves nothing pending`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            // Round one waits for the worker's upload in flight. An edit lands during round two's pull (GET 2),
+            // which Sync now sends at once (GET 3, PUT 2). Another lands during round three's pull (GET 4), held
+            // until that edit's worker wakes and starts sending it, so the last round waits for that upload.
+            f.beforeGet = {
+                if (f.gets == 2) f.edit("during-pull-2")
+                if (f.gets == 4) { f.edit("during-pull-4"); f.getGate = CompletableDeferred() }
+            }
+            syncNowBehindHeldUpload(f, model)
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertEquals(4, f.gets); assertEquals(2, f.puts)
+            advanceTimeBy(2_501); runCurrent()
+            assertTrue(model.syncing.value)
+            requireNotNull(f.getGate).complete(Unit); runCurrent()
+
+            // Out of rounds before a pull of its own landed, Sync now reports pending. That upload's receipt
+            // arrived before the note was written and nothing is left to upload, so a waiting note would
+            // stay until some later upload.
+            assertFalse(model.syncing.value)
+            assertEquals(3, f.puts); assertFalse(f.dirty())
+            val facts = f.cloud.getJSONObject("nativeSync").getJSONObject("facts")
+            assertTrue(facts.getBoolean("during-pull-2") && facts.getBoolean("during-pull-4"))
+            assertNull(model.syncNotice.value)
         } finally { model.viewModelScope.cancel(); f.close() }
     }
 
