@@ -2695,6 +2695,7 @@ struct TVPlayerView: View {
                     duration: duration
                    ) {
                     warmNextIfReady()
+                    keepPreparedTorrentWarmIfDue()
                 }
             }
         case MPVProperty.seekable:
@@ -11585,6 +11586,10 @@ struct TVPlayerView: View {
         let preparedResumeOrigin: Double
         let choice: SeriesSourceSticky.Snapshot?
         var preparedRemux: VortXPreparedRemuxAttachment?
+        /// A raw torrent whose head warm was admitted (fast and complete enough to keep).
+        var torrentWarmed = false
+        /// Its one near-credits keep warm has been issued.
+        var torrentKeptWarm = false
     }
 
     private struct PreloadResolution: Sendable {
@@ -12209,6 +12214,12 @@ struct TVPlayerView: View {
                         return
                     }
                     DiagnosticsLog.log("binge", "preload torrent warm admitted target=\(id) bytes=\(warmedBytes) elapsedMs=\(elapsedMs)")
+                    await MainActor.run { () -> Void in
+                        guard target.generation == preloadGeneration,
+                              preloaded?.episodeID == target.episodeID,
+                              preloaded?.generation == target.generation else { return }
+                        preloaded?.torrentWarmed = true
+                    }
                 }
                 // This transport phase deliberately sits outside the source-selection deadline. It may queue
                 // behind the current episode's one producer until the credits, but it creates no AVPlayerItem
@@ -12287,6 +12298,66 @@ struct TVPlayerView: View {
                         preloadNextIfNeeded()
                     }
                 }
+            }
+        }
+    }
+
+    /// A prepared raw torrent's engine holds no demand once its warm read ends, so its peers idle until the
+    /// advance opens it. Once inside the near-credits window, read the held pick's head again and a bounded
+    /// tail, so the peers are connected and the end-of-file container reads are on disk (2026-12-12: a
+    /// prepared torrent sat 24.6 s in open). Best effort: the reads are logged and never change the value.
+    private func keepPreparedTorrentWarmIfDue() {
+        guard let pre = preloaded,
+              PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: pre.torrentWarmed,
+                alreadyKeptWarm: pre.torrentKeptWarm,
+                position: currentTime,
+                duration: duration
+              ),
+              preloadTorrentLease?.canStartRangeWarmup == true else { return }
+        let target = NextEpisodePreloadPolicy.Target(
+            episodeID: pre.episodeID, generation: preloadGeneration
+        )
+        guard pre.generation == target.generation, preloadPolicy.isReady(for: target) else { return }
+        preloaded?.torrentKeptWarm = true
+        let headBytes = Self.nextEpisodeLibmpvWarmPrefixBytes
+        var headRequest = URLRequest(url: pre.url)
+        headRequest.setValue("bytes=0-\(headBytes - 1)", forHTTPHeaderField: "Range")
+        for (name, value) in pre.stream.requestHeaders ?? [:] where name.lowercased() != "range" {
+            headRequest.setValue(value, forHTTPHeaderField: name)
+        }
+        headRequest.timeoutInterval = 60
+        let request = headRequest
+        let id = VXProbeRedaction.identityToken(pre.episodeID)
+        warmNextTask?.cancel()
+        warmNextTask = Task(priority: .utility) { () async -> Void in
+            let headStarted = ProcessInfo.processInfo.systemUptime
+            let head = try? await BoundedRangeWarmup.fetch(request, limit: headBytes)
+            let headMs = Int(((ProcessInfo.processInfo.systemUptime - headStarted) * 1_000).rounded())
+            guard !Task.isCancelled else { return }
+            let headOutcome: String
+            var tailOutcome = "skipped"
+            var tailMs = 0
+            if let head {
+                headOutcome = "\(head.byteCount)"
+                if let tail = PreparedTorrentAdmissionPolicy.keepWarmTailRange(
+                    totalLength: head.totalLength, headBytes: head.byteCount
+                ) {
+                    let tailStarted = ProcessInfo.processInfo.systemUptime
+                    let tailRead = try? await BoundedRangeWarmup.fetch(request, range: tail)
+                    tailMs = Int(((ProcessInfo.processInfo.systemUptime - tailStarted) * 1_000).rounded())
+                    guard !Task.isCancelled else { return }
+                    if let tailRead { tailOutcome = "\(tailRead.byteCount)" } else { tailOutcome = "failed" }
+                }
+            } else {
+                headOutcome = "failed"
+            }
+            DiagnosticsLog.log("binge", "preload keep warm target=\(id) headBytes=\(headOutcome) headMs=\(headMs) tailBytes=\(tailOutcome) tailMs=\(tailMs)")
+            await MainActor.run { () -> Void in
+                guard target.generation == preloadGeneration,
+                      preloaded?.episodeID == target.episodeID,
+                      preloaded?.generation == target.generation else { return }
+                warmNextTask = nil
             }
         }
     }

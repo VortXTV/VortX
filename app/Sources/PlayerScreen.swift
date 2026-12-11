@@ -81,6 +81,12 @@ extension PlayerEpisodeStream {
             playbackURL: url.absoluteString
         )
     }
+
+    /// A raw P2P torrent streamed through the local engine: no debrid ref and no add-on link, only a hash. Its
+    /// engine holds no demand between warm reads, so a retained one is kept warm near the credits.
+    var isRawTorrent: Bool {
+        debridRef == nil && stream.url == nil && stream.infoHash?.isEmpty == false
+    }
 }
 
 /// What a same-source re-warm of the retained next-episode value found (iOS and macOS).
@@ -8796,7 +8802,8 @@ struct PlayerScreen: View {
             position: currentTime,
             duration: duration,
             now: now,
-            advanceInFlightTo: episodeAdvanceInFlightTarget
+            advanceInFlightTo: episodeAdvanceInFlightTarget,
+            retainedIsRawTorrent: preparedEpisode?.meta.videoId == nextID && preparedEpisode?.isRawTorrent == true
         )
         guard attempt != nil || evaluated != nextEpisodeAttemptPolicy else { return }
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)

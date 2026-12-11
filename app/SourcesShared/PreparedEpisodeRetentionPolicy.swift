@@ -128,9 +128,9 @@ enum PreparedEpisodeRewarmPolicy {
 /// Bounded retry state for the retained next-episode preparation on iOS and macOS. The player calls
 /// `evaluate` on every accepted playback tick, but one active attempt, two delayed retries, and one final
 /// near-credits attempt are the only work it can admit for a target. A ready value may additionally be
-/// re-warmed in place once in the transport re-warm window and, after it expires, a bounded number of times;
-/// a re-warm keeps the same source, the old value stays ready while it runs, and only a successful one
-/// renews it.
+/// re-warmed in place once in the transport re-warm window, once more inside the near-credits window when it
+/// is a raw torrent, and, after it expires, a bounded number of times; a re-warm keeps the same source, the old
+/// value stays ready while it runs, and only a successful one renews it.
 struct PreparedEpisodeAttemptPolicy: Equatable {
     struct Attempt: Equatable {
         let targetEpisodeID: String
@@ -195,6 +195,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     /// Policy-clock time the retained value became ready (uptime, the same clock as `now`).
     private(set) var readyAt: TimeInterval?
     private(set) var transportRewarmSettled = false
+    /// The near-credits keep warm of a retained raw torrent has run (or can no longer run) for this target.
+    private(set) var torrentKeepWarmSettled = false
     private(set) var refreshDue = false
     private(set) var refreshFailures = 0
     private var nextSequence = 0
@@ -246,12 +248,15 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     /// `advanceInFlightTo` names the episode an advance is loading. While any advance is in flight the
     /// player's current identity still names the outgoing episode, so the requested target is either the
     /// episode already loading or derived from stale inputs; neither may launch work or spend budget.
+    /// `retainedIsRawTorrent` says the ready value streams from a raw P2P torrent, which earns it one keep
+    /// warm inside the near-credits window.
     mutating func evaluate(
         targetEpisodeID requestedTarget: String,
         position: Double,
         duration: Double,
         now: TimeInterval,
-        advanceInFlightTo: String? = nil
+        advanceInFlightTo: String? = nil,
+        retainedIsRawTorrent: Bool = false
     ) -> Attempt? {
         guard advanceInFlightTo == nil else { return nil }
         if targetEpisodeID != requestedTarget { reset(for: requestedTarget) }
@@ -259,7 +264,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
               Self.isCommitted(position: position, duration: duration) else { return nil }
         if ready {
             return refreshAttemptIfDue(
-                target: requestedTarget, position: position, duration: duration, now: now
+                target: requestedTarget, position: position, duration: duration, now: now,
+                retainedIsRawTorrent: retainedIsRawTorrent
             )
         }
 
@@ -291,6 +297,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         readyAt = nil
         refreshDue = false
         transportRewarmSettled = true
+        torrentKeepWarmSettled = true
         regularAttempts = Self.maxRegularAttempts
         nearCreditsAttempted = true
         nextRetryAt = nil
@@ -300,9 +307,16 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         target: String,
         position: Double,
         duration: Double,
-        now: TimeInterval
+        now: TimeInterval,
+        retainedIsRawTorrent: Bool
     ) -> Attempt? {
         if let nextRetryAt, now < nextRetryAt { return nil }
+        // A raw torrent's engine holds no demand once a warm read ends, so its peers idle until the advance
+        // opens it. One same-source re-warm inside the near-credits window reads the head again and a bounded
+        // tail (`nearCredits` tells the preparer), close enough to the advance to matter (2026-12-12: a
+        // prepared torrent sat 24.6 s in open).
+        let keepsTorrentWarm = retainedIsRawTorrent && !torrentKeepWarmSettled
+            && Self.isNearCredits(position: position, duration: duration)
         if !transportRewarmSettled, Self.isTransportRewarmEligible(position: position, duration: duration) {
             // The first in-window evaluation decides: a value that became ready moments ago is already the
             // fresh transport this window wants, so it is never resolved twice in a row.
@@ -310,7 +324,13 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
             if let readyAt, now - readyAt < Self.transportRewarmMinimumAge {
                 return nil
             }
-            return launch(target: target, nearCredits: false, refresh: true, now: now)
+            // Reached first inside the credits (a seek), this one re-warm is also the keep warm.
+            if keepsTorrentWarm { torrentKeepWarmSettled = true }
+            return launch(target: target, nearCredits: keepsTorrentWarm, refresh: true, now: now)
+        }
+        if keepsTorrentWarm {
+            torrentKeepWarmSettled = true
+            return launch(target: target, nearCredits: true, refresh: true, now: now)
         }
         guard refreshDue, refreshFailures < Self.maxRefreshFailures else { return nil }
         return launch(target: target, nearCredits: false, refresh: true, now: now)
@@ -380,6 +400,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         ready = false
         readyAt = nil
         transportRewarmSettled = false
+        torrentKeepWarmSettled = false
         refreshDue = false
         refreshFailures = 0
         nextSequence = 0
@@ -500,6 +521,33 @@ enum PreparedTorrentAdmissionPolicy {
     /// The head a prepared raw torrent warms on iOS and macOS, and the longest that read may take.
     static let warmHeadBytes = 8 * 1_024 * 1_024
     static let warmHeadMaxSeconds: TimeInterval = 6
+
+    /// The bounded end-of-file read of the near-credits keep warm.
+    static let keepWarmTailBytes = 4 * 1_024 * 1_024
+
+    /// The byte range the keep warm reads after re-reading the head: the last `tailBytes` of the file, never
+    /// bytes the head already covered. nil when the size is unknown or the head covered the whole file.
+    static func keepWarmTailRange(
+        totalLength: Int?,
+        headBytes: Int,
+        tailBytes: Int = keepWarmTailBytes
+    ) -> ClosedRange<Int>? {
+        guard let totalLength, headBytes >= 0, tailBytes > 0, totalLength > headBytes else { return nil }
+        return max(headBytes, totalLength - tailBytes)...(totalLength - 1)
+    }
+
+    /// tvOS: whether the prepared raw torrent whose head warm was admitted gets its one keep warm now, inside
+    /// the same near-credits window as the iOS and macOS attempt policy.
+    static func keepsWarmNow(
+        warmedRawTorrent: Bool,
+        alreadyKeptWarm: Bool,
+        position: Double,
+        duration: Double
+    ) -> Bool {
+        guard warmedRawTorrent, !alreadyKeptWarm,
+              position.isFinite, duration.isFinite, position >= 0, duration >= 0 else { return false }
+        return PreparedEpisodeAttemptPolicy.isNearCredits(position: position, duration: duration)
+    }
 
     /// Whether a bounded head warm proves a raw torrent fast enough to keep as the prepared next episode. A
     /// swarm that delivers less than 8 MiB in 6 s, or a head that came back short of `requestedBytes`, would

@@ -85,6 +85,8 @@ enum PreparedTorrentAdmissionPolicy {
     static func admitsWarm(rawTorrent: Bool, bytes: Int, elapsed: TimeInterval) -> Bool {
         !rawTorrent || bytes > 0
     }
+
+    static func keepWarmTailRange(totalLength: Int?, headBytes: Int) -> ClosedRange<Int>? { nil }
 }
 
 final class VortXPreparedRemuxAttachment: @unchecked Sendable {
@@ -630,11 +632,13 @@ enum AVPlayerEngineController {
 enum BoundedRangeWarmup {
     struct Result: Sendable {
         var byteCount = 0
+        var totalLength: Int? = nil
     }
     enum WarmupError: Error, Equatable {
         case rangeNotHonored(statusCode: Int)
     }
     static func fetch(_ request: URLRequest, limit: Int) async throws -> Result { .init() }
+    static func fetch(_ request: URLRequest, range: ClosedRange<Int>) async throws -> Result { .init() }
 }
 
 func prepareWarmTorrentEngine(_ stream: CoreStream,

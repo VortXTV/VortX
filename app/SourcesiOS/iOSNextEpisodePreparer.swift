@@ -26,7 +26,7 @@ struct iOSNextEpisodePreparationContext {
 
 /// What one bounded range warm of a retained next-episode link proved.
 private enum RetainedRangeWarm: Sendable {
-    case warmed
+    case warmed(BoundedRangeWarmup.Result)
     /// The server answered with a status that is not a range response (a 4xx or 5xx is a dead link).
     case refused(statusCode: Int)
     /// A timeout, a cancellation or a transport error.
@@ -104,7 +104,8 @@ final class iOSNextEpisodePreparer: ObservableObject {
     /// debrid value re-resolves its own stream as the only candidate (and is never downgraded to the swarm
     /// behind it), a raw torrent re-creates its own engine under the refresh lease (the player's same-hash
     /// handoff keeps that engine), and the same link then gets the transport tail of `prepare`. A refused
-    /// range warm reports its HTTP status so the player can drop a dead link; a timeout proves nothing.
+    /// range warm reports its HTTP status so the player can drop a dead link; a timeout proves nothing. The
+    /// near-credits keep warm of a raw torrent (`request.nearCredits`) also reads a bounded tail after the head.
     func rewarm(_ retained: PlayerEpisodeStream,
                 request: NextEpisodePreparationRequest,
                 context: iOSNextEpisodePreparationContext) async -> PreparedEpisodeRewarm {
@@ -160,21 +161,25 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let snapshot = mediaRequest
         var attachment: VortXPreparedRemuxAttachment?
         if VortXPreparedRemuxCallerPolicy.transportWarmPath(preparedMode: remuxMode) == .prefixRange {
+            let headStarted = ProcessInfo.processInfo.systemUptime
             let warm: RetainedRangeWarm? = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
                 () async -> RetainedRangeWarm in
                 do {
-                    _ = try await BoundedRangeWarmup.fetch(snapshot, limit: 8 * 1_024 * 1_024)
-                    return .warmed
+                    return .warmed(try await BoundedRangeWarmup.fetch(snapshot, limit: 8 * 1_024 * 1_024))
                 } catch BoundedRangeWarmup.WarmupError.rangeNotHonored(let statusCode) {
                     return .refused(statusCode: statusCode)
                 } catch {
                     return .unconfirmed
                 }
             }
+            let headElapsed = ProcessInfo.processInfo.systemUptime - headStarted
             guard admitted() else { return unconfirmed }
             switch warm {
-            case .warmed?:
-                break
+            case .warmed(let head)?:
+                if rawTorrent, request.nearCredits {
+                    await keepTorrentTailWarm(after: head, headElapsed: headElapsed, of: snapshot, request: request)
+                    guard admitted() else { return unconfirmed }
+                }
             case .refused(let statusCode)?:
                 return .unconfirmed(failureStatus: statusCode)
             case .unconfirmed?, nil:
@@ -197,6 +202,30 @@ final class iOSNextEpisodePreparer: ObservableObject {
             resume: retained.resume, debridRef: ref, engineAddonBase: retained.engineAddonBase,
             preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
             supplyingAddon: retained.supplyingAddon))
+    }
+
+    /// The near-credits keep warm of a retained raw torrent: after the head, one bounded read of the file's
+    /// tail, so its peers are connected and the end-of-file container reads are on disk when the advance opens
+    /// it. Best effort: the tail read never decides whether the retained value is kept.
+    private func keepTorrentTailWarm(after head: BoundedRangeWarmup.Result, headElapsed: TimeInterval,
+                                     of headRequest: URLRequest,
+                                     request: NextEpisodePreparationRequest) async {
+        let tailRequest = headRequest
+        let tailOutcome: String
+        var tailElapsed: TimeInterval = 0
+        if let tail = PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: head.totalLength,
+                                                                      headBytes: head.byteCount) {
+            let tailStarted = ProcessInfo.processInfo.systemUptime
+            let tailBytes: Int? = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
+                () async -> Int? in
+                (try? await BoundedRangeWarmup.fetch(tailRequest, range: tail))?.byteCount
+            } ?? nil
+            tailElapsed = ProcessInfo.processInfo.systemUptime - tailStarted
+            if let tailBytes { tailOutcome = "\(tailBytes)" } else { tailOutcome = "failed" }
+        } else {
+            tailOutcome = "skipped"
+        }
+        DiagnosticsLog.log("binge", "next prepare keep warm target=\(VXProbeRedaction.identityToken(request.episodeID)) attempt=\(request.attemptSequence) headBytes=\(head.byteCount) headMs=\(Int((headElapsed * 1_000).rounded())) tailBytes=\(tailOutcome) tailMs=\(Int((tailElapsed * 1_000).rounded()))")
     }
 
     private func prepare(_ request: NextEpisodePreparationRequest,
