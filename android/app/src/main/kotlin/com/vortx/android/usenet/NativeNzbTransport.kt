@@ -2,6 +2,7 @@ package com.vortx.android.usenet
 
 import com.vortx.android.diagnostics.DiagnosticsLog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +16,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -28,6 +30,7 @@ import java.io.IOException
 import java.net.Proxy
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
@@ -219,12 +222,17 @@ internal class NativeNzbTransport(
         }
     }
 
-    /** Cancels precisely this request, including unknown/pending creates; never stops the shared server. */
+    /**
+     * Cancels precisely this request, including unknown/pending creates; never stops the shared server. Every
+     * operation not closed yet is known to the process ([retireAllOperations]), and so is every cancel still on
+     * its way to the engine ([settleOperationCancels]).
+     */
     private inner class Operation(private val base: String, val id: String,
         playbackIsCurrent: () -> Boolean) : AutoCloseable {
         private val closed = AtomicBoolean(false)
         private val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         init {
+            liveOperations += this
             lifetime.launch {
                 while (isActive) {
                     delay(100)
@@ -234,24 +242,34 @@ internal class NativeNzbTransport(
         }
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
+            liveOperations -= this
             lifetime.cancel()
-            cancel(attempt = 0)
+            // Known before the cancel is sent, so an account boundary that closed this operation waits for it.
+            val taken = CompletableDeferred<Unit>()
+            cancelsInFlight += taken
+            taken.invokeOnCompletion { cancelsInFlight -= taken }
+            cancel(attempt = 0, taken)
         }
-        private fun cancel(attempt: Int) {
+        private fun cancel(attempt: Int, taken: CompletableDeferred<Unit>) {
             val call = client.newCall(Request.Builder().url("$base/nzb/operations/$id/cancel")
                 .post(ByteArray(0).toRequestBody(null)).build())
             call.timeout().timeout(5, TimeUnit.SECONDS)
             // Idempotent UUID tombstone allows bounded retries, including response-loss after successful cancel.
             // No global server stop and no provider credentials in this request or its diagnostics.
-            runCatching {
+            val sent = runCatching {
                 call.enqueue(object : Callback {
-                    override fun onFailure(call: Call, e: IOException) { if (attempt < 2) cancel(attempt + 1) }
+                    override fun onFailure(call: Call, e: IOException) = retry(attempt, taken)
                     override fun onResponse(call: Call, response: Response) {
                         val accepted = response.use { it.code == 204 }
-                        if (!accepted && attempt < 2) cancel(attempt + 1)
+                        if (accepted) taken.complete(Unit) else retry(attempt, taken)
                     }
                 })
             }
+            if (sent.isFailure) taken.complete(Unit)
+        }
+        /** The third try that fails gives up: the engine's forget still keeps nothing this operation finds. */
+        private fun retry(attempt: Int, taken: CompletableDeferred<Unit>) {
+            if (attempt < 2) cancel(attempt + 1, taken) else taken.complete(Unit)
         }
         override fun toString(): String = "NativeNzbOperation(<local lease>)"
     }
@@ -297,6 +315,29 @@ internal class NativeNzbTransport(
 
     companion object {
         private val engineCode = Regex("[a-z0-9_]{1,48}")
+
+        /** Every operation of this process not closed yet, whichever transport made it. */
+        private val liveOperations: MutableSet<AutoCloseable> = ConcurrentHashMap.newKeySet()
+        /** Every cancel still on its way to the engine: done once the engine took it or the third try failed. */
+        private val cancelsInFlight: MutableSet<CompletableDeferred<Unit>> = ConcurrentHashMap.newKeySet()
+        /** Three tries of five seconds each, and a little more. */
+        private const val CANCEL_SETTLE_MS = 16_000L
+
+        /**
+         * The account boundary: closes every operation of this process, a stream being played and a create still
+         * being prepared alike, so nothing the previous owner started keeps running.
+         */
+        fun retireAllOperations() {
+            for (operation in liveOperations.toList()) runCatching { operation.close() }
+        }
+
+        /**
+         * Returns once the engine took every cancel sent so far, or each gave up. The account boundary waits for
+         * this before it asks the engine to forget.
+         */
+        suspend fun settleOperationCancels() {
+            withTimeoutOrNull(CANCEL_SETTLE_MS) { for (taken in cancelsInFlight.toList()) taken.await() }
+        }
 
         /**
          * The engine's failure code from a create answer: its enumerated `error`, with the indexer's Newznab code

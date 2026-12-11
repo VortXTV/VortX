@@ -302,6 +302,8 @@ class VortXApplication : Application(), SingletonImageLoader.Factory {
             override fun isAvailable(): Boolean = com.vortx.android.engine.VortxServer.baseUrlOrNull() != null
             override suspend fun forget(): Boolean =
                 com.vortx.android.engine.VortxServer.baseUrlOrNull()?.let { transport.forgetReleaseOutcomes(it) } == true
+            override fun retireOperations() = com.vortx.android.usenet.NativeNzbTransport.retireAllOperations()
+            override suspend fun settleOperations() = com.vortx.android.usenet.NativeNzbTransport.settleOperationCancels()
         }
         val servers: () -> List<String> = {
             val read = providers.snapshot() as? com.vortx.android.usenet.UsenetProviderRead.Available

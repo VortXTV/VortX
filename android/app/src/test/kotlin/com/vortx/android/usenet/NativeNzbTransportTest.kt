@@ -229,6 +229,49 @@ class NativeNzbTransportTest {
         } }
     }
 
+    @Test fun `the account boundary closes every create and stream, and waits until the engine took each cancel`() =
+        runBlocking {
+            Fixture().use { fixture ->
+                val created = CopyOnWriteArrayList<String>()
+                val held = CompletableDeferred<String>()
+                val releaseCreate = CountDownLatch(1)
+                val answerCancels = CountDownLatch(1)
+                val canceled = CopyOnWriteArrayList<String>()
+                fixture.handle = { exchange ->
+                    when {
+                        exchange.requestURI.path == "/nzb/capabilities" -> exchange.reply(200, CAPABILITIES)
+                        exchange.requestURI.path == "/nzb/create" -> {
+                            val id = JSONObject(exchange.requestBody.bufferedReader().readText()).getString("operationId")
+                            created += id
+                            if (created.size == 2) { held.complete(id); releaseCreate.await(4, TimeUnit.SECONDS) }
+                            runCatching { exchange.reply(200, """{"key":"${"d".repeat(32)}"}""") }
+                        }
+                        exchange.requestURI.path.endsWith("/cancel") -> {
+                            answerCancels.await(4, TimeUnit.SECONDS)
+                            canceled += exchange.requestURI.path.split('/')[3]
+                            exchange.reply(204)
+                        }
+                        else -> error("Unexpected route")
+                    }
+                }
+                val transport = fixture.transport()
+                val playing = transport.create(mirrors, servers, 3_000) { true }
+                val preparing = async(Dispatchers.IO) { runCatching { transport.create(mirrors, servers, 5_000) { true } } }
+                val preparingId = withTimeout(2_000) { held.await() }
+                NativeNzbTransport.retireAllOperations()
+                val settling = async(Dispatchers.IO) { NativeNzbTransport.settleOperationCancels() }
+                kotlinx.coroutines.delay(300)
+                assertFalse("the boundary waits while a cancel is still on its way", settling.isCompleted)
+                answerCancels.countDown()
+                withTimeout(5_000) { settling.await() }
+                assertEquals("the stream and the create still being prepared were both cancelled when the wait ended",
+                    setOf(created.first(), preparingId), canceled.toSet())
+                releaseCreate.countDown()
+                preparing.await().getOrNull()?.lease?.close()
+                playing.lease.close()
+            }
+        }
+
     @Test fun `cancellation before key retires precreated ID while successor remains independent`() = runBlocking {
         Fixture().use { fixture ->
             val started = CompletableDeferred<String>()

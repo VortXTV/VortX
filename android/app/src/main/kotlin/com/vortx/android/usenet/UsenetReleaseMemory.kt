@@ -488,6 +488,9 @@ class UsenetReleaseMemory(
             val memory = synchronized(ownerLock) {
                 val previous = activeOwnerName
                 if (next == previous) return
+                // Every create and stream of the previous owner ends before the forget is owed, and the engine is
+                // asked to forget only once it took their cancels ([UsenetOutcomeLookups]).
+                UsenetOutcomeLookups.installed()?.retireOperations()
                 activeOwnerName = next
                 val current = installed
                 if (current != null) owed = current.adoptOwner(next, changed = false)

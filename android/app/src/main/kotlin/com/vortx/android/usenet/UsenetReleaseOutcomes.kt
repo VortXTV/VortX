@@ -36,6 +36,12 @@ internal fun interface UsenetOutcomeEngine {
     /** Asks the engine to forget every release it remembers; true when it did. */
     suspend fun forget(): Boolean = false
 
+    /** The account boundary: closes every create and stream of this process before anything else changes. */
+    fun retireOperations() = Unit
+
+    /** Returns once the engine took every cancel those closes sent, or each gave up. */
+    suspend fun settleOperations() = Unit
+
     sealed interface Answer {
         /** No local engine runs, or it gave no usable answer: nothing was learned. */
         data object Unreachable : Answer
@@ -166,6 +172,14 @@ internal class UsenetOutcomeLookups(
     }
 
     /**
+     * The account boundary ([UsenetReleaseMemory.activateAccount]), before it owes the forget: every create and
+     * stream of the previous owner is closed, so none of them is still running when the engine forgets.
+     */
+    fun retireOperations() {
+        runCatching { engine.retireOperations() }
+    }
+
+    /**
      * The account boundary ([UsenetReleaseMemory.activateAccount], which owed the forget first): the engine
      * forgets its device-wide book, so the next owner never reads what the previous one played or lost. Until an
      * engine confirms, the forget stays owed (saved too) and the next lookup asks for it first.
@@ -173,13 +187,26 @@ internal class UsenetOutcomeLookups(
     fun forgetAtAccountBoundary(): Job? = boundary?.launch(Dispatchers.IO) { payEngineForget() }
 
     /**
-     * Asks the engine to forget the book owed now. The debt is read before the engine is asked, so only a forget
-     * asked after that account boundary pays it. Returns whether nothing is owed now.
+     * Asks the engine to forget the book owed now, once it took the cancels of the creates and streams the
+     * boundary closed. The debt is read before that wait and before the engine is asked, so only a forget asked
+     * after that account boundary, and after its cancels, pays it. Returns whether nothing is owed now.
      */
     private suspend fun payEngineForget(): Boolean {
         val owed = memory.owedEngineForget ?: return true
+        settleOperations()
         // A newer account boundary may owe another forget: that one stays owed.
         return askEngineToForget() && memory.engineForgot(owed)
+    }
+
+    /** A failed wait still lets the forget go: the engine keeps nothing a create or stream from before it finds. */
+    private suspend fun settleOperations() {
+        try {
+            engine.settleOperations()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            Unit
+        }
     }
 
     /** True once the engine confirmed it forgot. A cancelled caller stays cancelled. */

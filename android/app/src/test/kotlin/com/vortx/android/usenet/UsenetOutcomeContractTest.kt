@@ -493,6 +493,59 @@ class UsenetOutcomeContractTest {
             assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(dead)))
         }
 
+    @Test fun `the boundary closes the previous owner's operations, and the engine forgets only once it took their cancels`() =
+        runBlocking {
+            UsenetReleaseMemory.activateAccount(null)
+            val memory = memory()
+            val steps = java.util.Collections.synchronizedList(ArrayList<String>())
+            val cancelsTaken = CompletableDeferred<Unit>().also { it.complete(Unit) }
+            var gate = cancelsTaken
+            val engine = object : UsenetOutcomeEngine {
+                override suspend fun lookUp(request: NativeNzbTransport.OutcomeLookup) = deadAnswer(request)
+                override fun isAvailable() = true
+                override fun retireOperations() { steps += if (memory.engineForgetOwed) "retire after owing" else "retire" }
+                override suspend fun settleOperations() {
+                    steps += "settle"
+                    gate.await()
+                    steps += "settled"
+                }
+                override suspend fun forget(): Boolean { steps += "forget"; return true }
+            }
+            val boundary = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val lookups = UsenetOutcomeLookups(memory, engine, servers = { listOf("nntps://news.example:563/1") },
+                boundary = boundary)
+            UsenetReleaseMemory.install(memory)
+            UsenetOutcomeLookups.install(lookups)
+            UsenetReleaseMemory.activateAccount("account-a")
+            settle(boundary)
+            assertFalse(memory.engineForgetOwed)
+            steps.clear()
+            gate = CompletableDeferred()
+            suspend fun waitForSettles(count: Int) = checkNotNull(withTimeoutOrNull(5_000) {
+                while (synchronized(steps) { steps.count { it == "settle" } } < count) kotlinx.coroutines.delay(10)
+            }) { "settle $count" }
+
+            UsenetReleaseMemory.activateAccount("account-b")
+            waitForSettles(1)
+            assertEquals("the boundary closes every operation before it owes the forget, then waits for their cancels",
+                listOf("retire", "settle"), synchronized(steps) { steps.toList() })
+            assertTrue(memory.engineForgetOwed)
+            val dead = "https://indexer.example/getnzb/dead-after-boundary.nzb?apikey=K"
+            val lookup = lookups.ask(listOf(dead), "while the cancels are on their way", this)
+            waitForSettles(2)
+            assertFalse("nothing asks the engine to forget while a cancel is still on its way",
+                synchronized(steps) { "forget" in steps })
+            assertTrue(memory.engineForgetOwed)
+            gate.complete(Unit)
+            settle(boundary)
+            lookup?.join()
+            val done = synchronized(steps) { steps.toList() }
+            assertTrue("once the engine took every cancel it is asked to forget: $done",
+                done.indexOf("settled") in 0 until done.indexOf("forget"))
+            assertFalse("and the debt is paid", memory.engineForgetOwed)
+            assertEquals(UsenetReleaseMemory.Verdict.DEAD, memory.verdict(listOf(dead)))
+        }
+
     /** The first run of the app: [account] signs in, and an engine confirms the forget that owed. */
     private fun firstRun(saved: Saved, account: String?) {
         UsenetReleaseMemory.relaunchForTests()
