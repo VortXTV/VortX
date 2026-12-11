@@ -488,12 +488,16 @@ class SubtitleTimingMachine(
     private fun corrected(result: SubtitleTimingEvent.VerdictResult.Corrected, fromBack: Boolean): List<SubtitleTimingEffect> {
         val summary = result.summary
         val key = subtitleKey ?: return emptyList()
-        // Thin-reference bar: a large shift needs a full reference, otherwise the result is dropped.
-        if (abs(summary.shiftMs) > AUTO_LARGE_SHIFT_MS && result.referenceCues < NO_FIT_MIN_REFERENCE_CUES) {
+        // Thin-reference bar: a large shift needs a full reference, otherwise the result is dropped. A correction
+        // the app could not measure is never known to be small, so a thin reference cannot vouch for it either.
+        val large = !summary.measured || abs(summary.shiftMs) > AUTO_LARGE_SHIFT_MS
+        if (large && result.referenceCues < NO_FIT_MIN_REFERENCE_CUES) {
             return listOf(Reselect(key, SubtitleMountBase.Original)) +
                 enterOriginal(SubtitleTimingOriginalReason.NO_REFERENCE, fromBack)
         }
-        if (abs(summary.ratePpm) >= RATE_NEGLIGIBLE_PPM) {
+        // Unmeasured against a full reference: the engine file stays, shown with the copy that names no number,
+        // never as in time, and a later step keeps the file rather than folding a shift nobody measured.
+        if (!summary.measured || abs(summary.ratePpm) >= RATE_NEGLIGIBLE_PPM) {
             state = CorrectedRate(summary.shiftMs)
             return listOf(notice(SubtitleTimingNotice.N_CORRECTED_RATE))
         }

@@ -188,7 +188,8 @@ object SubtitleCandidateFallback {
             SubtitleTimingVerdict.NotEligible -> "notEligible" to null
         }
         val corrected = verdict as? SubtitleTimingVerdict.Corrected
-        val thinBarDropped = corrected != null && abs(corrected.summary.shiftMs) > AUTO_LARGE_SHIFT_MS &&
+        val thinBarDropped = corrected != null &&
+            (!corrected.summary.measured || abs(corrected.summary.shiftMs) > AUTO_LARGE_SHIFT_MS) &&
             corrected.facts.cueCount < NO_FIT_MIN_REFERENCE_CUES
         return "timing verdict outcome=$outcome ${factsText(facts)} subLang=${languageText(subtitleLanguage)} " +
             "confidence=${corrected?.summary?.confidence ?: "-"} thinBarDropped=$thinBarDropped"

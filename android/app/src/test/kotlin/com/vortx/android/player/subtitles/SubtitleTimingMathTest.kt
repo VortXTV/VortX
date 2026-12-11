@@ -72,11 +72,15 @@ class SubtitleTimingMathTest {
         val expected = vector.getJSONObject("expected")
         assertEquals("$id foldable", expected.getBoolean("foldable"), actual.foldable)
         assertEquals("$id confidence", expected.getInt("confidence"), actual.confidence)
-        // Unequal counts and an empty list pin only foldable and confidence.
+        // Unequal counts and an empty list pin only foldable and confidence: nothing was measured, so this app
+        // keeps no number at all and never borrows the engine's own offset or rate (design decision 2).
         if (expected.has("shiftMs")) {
+            assertTrue("$id measured", actual.measured)
             assertEquals("$id shiftMs", expected.getLong("shiftMs"), actual.shiftMs)
             assertEquals("$id ratePpm", expected.getInt("ratePpm"), actual.ratePpm)
             assertEquals("$id spreadMs", expected.getLong("spreadMs"), actual.spreadMs)
+        } else {
+            assertEquals("$id unmeasured", SubtitleCorrectionSummary.unmeasured(expected.getInt("confidence")), actual)
         }
     }
 
@@ -98,8 +102,7 @@ class SubtitleTimingMathTest {
         val sent = listOf(TimedCue(0, 1_000, "a"), TimedCue(Long.MAX_VALUE / 2, Long.MAX_VALUE / 2 + 1, "b"))
         val returned = listOf(SubtitleReferenceQuery.RetimedCue(0, 1_000, "a"), SubtitleReferenceQuery.RetimedCue(Long.MIN_VALUE / 2, 1, "b"))
         val summary = SubtitleTimingMath.observedCorrection(sent, returned, 900)
-        assertEquals(false, summary.foldable)
-        assertEquals(900, summary.confidence)
+        assertEquals(SubtitleCorrectionSummary.unmeasured(900), summary)
     }
 
     private fun each(group: String, check: (JSONObject, String) -> Unit) {

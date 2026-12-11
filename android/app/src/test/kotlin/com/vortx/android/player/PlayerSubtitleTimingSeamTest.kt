@@ -52,14 +52,50 @@ class PlayerSubtitleTimingSeamTest {
         assertEquals(SubtitleCorrectionSummary(1000, 0, 0, true, 900), corrected.summary)
         assertEquals(facts, corrected.facts)
         assertEquals("1\n00:00:01,000 --> 00:00:02,000\nx\n\n", String(corrected.correctedSrt))
-        // Unpairable lists: the engine's own figures stand in and the correction never folds.
+        // Unpairable lists (unequal counts, or a file that was not strict SRT): nothing was measured, so the summary
+        // carries no number at all. The engine's own offset and rate never stand in (design decision 2).
+        val unmeasured = SubtitleCorrectionSummary.unmeasured(900)
+        assertFalse(unmeasured.measured)
+        assertEquals(SubtitleCorrectionSummary(0, 0, 0, false, 900, measured = false), unmeasured)
         val unpaired = SubtitleTimingVerdict.of(aligned(returned(2000, 5000), offsetMs = 61_000, driftPpm = 40_000), sent(1000))
-        assertEquals(SubtitleCorrectionSummary(61_000, 40_000, 0, false, 900), (unpaired as SubtitleTimingVerdict.Corrected).summary)
-        assertEquals(SubtitleCorrectionSummary(61_000, 40_000, 0, false, 900),
-            (SubtitleTimingVerdict.of(aligned(returned(2000), 61_000, 40_000), emptyList()) as SubtitleTimingVerdict.Corrected).summary)
+        assertEquals(unmeasured, (unpaired as SubtitleTimingVerdict.Corrected).summary)
+        val notStrict = SubtitleTimingVerdict.of(aligned(returned(2000), 61_000, 40_000), emptyList())
+        assertEquals(unmeasured, (notStrict as SubtitleTimingVerdict.Corrected).summary)
+        assertTrue(corrected.summary.measured)
         assertEquals(SubtitleTimingVerdict.Rejected(facts), SubtitleTimingVerdict.of(ReferenceOutcome.Rejected(facts), sent(1)))
         assertEquals(SubtitleTimingVerdict.NotEligible, SubtitleTimingVerdict.of(ReferenceOutcome.InvalidInput, sent(1)))
         assertEquals(SubtitleTimingVerdict.EngineUnavailable, SubtitleTimingVerdict.of(ReferenceOutcome.EngineUnavailable, sent(1)))
+    }
+
+    // Anti-goal (design 3): no notice or status line names a number the app did not measure. An unmeasured
+    // correction against a full reference shows the copy with no number and never folds into a hand value; against
+    // a thin reference nothing proves the shift is small, so it is dropped like the thin-reference bar.
+    @Test fun aCorrectionTheAppCouldNotMeasureNeverShowsANumber() {
+        val libmpv = com.vortx.android.player.subtitles.SubtitleTimingContext(
+            settingOn = true, communityGate = true, playerCanCheck = true, delayAvailable = true)
+        for (referenceCues in listOf(200, 40, 39, 8)) {
+            val unpaired = SubtitleTimingVerdict.of(aligned(returned(2000, 5000), offsetMs = 61_000, driftPpm = 40_000),
+                sent(1000)) as SubtitleTimingVerdict.Corrected
+            val machine = com.vortx.android.player.subtitles.SubtitleTimingMachine(context = libmpv)
+            machine.apply(com.vortx.android.player.subtitles.SubtitleTimingEvent.Mount(
+                "addon:A", com.vortx.android.player.subtitles.SubtitleKind.ADDON, eligible = true, record = null))
+            val effects = machine.apply(com.vortx.android.player.subtitles.SubtitleTimingEvent.Verdict(
+                machine.liveAttempt ?: 1, VerdictResult.Corrected(unpaired.summary, referenceCues)))
+            val where = "reference $referenceCues"
+            val shown = effects.filterIsInstance<com.vortx.android.player.subtitles.SubtitleTimingEffect.ShowNotice>().map { it.text } +
+                machine.status
+            shown.forEach { text ->
+                assertNull("$where ${text.entry.id}", text.d)
+                assertFalse("$where ${text.render()}", text.render().any(Char::isDigit))
+            }
+            assertNotEquals(where, com.vortx.android.player.subtitles.SubtitleTimingStatus.ST_IN_TIME, machine.status.entry)
+            if (referenceCues >= com.vortx.android.player.subtitles.SubtitleTimingContract.NO_FIT_MIN_REFERENCE_CUES) {
+                assertEquals(where, com.vortx.android.player.subtitles.SubtitleTimingState.CorrectedRate(0), machine.state)
+            } else {
+                assertEquals(where, com.vortx.android.player.subtitles.SubtitleTimingState.Original(
+                    com.vortx.android.player.subtitles.SubtitleTimingOriginalReason.NO_REFERENCE), machine.state)
+            }
+        }
     }
 
     @Test fun theCorrectedFileIsOwnedAndComparedByContent() {

@@ -411,6 +411,11 @@ class SubtitleCandidateFallbackTest {
         val line = port.lines.single()
         assertTrue(line, line.contains("outcome=corrected refCues=12 refLang=en refForced=true subLang=en confidence=910 thinBarDropped=true"))
         assertTrue(mounted.host.ui.value.fits.isEmpty())
+        // A correction the app could not measure is dropped against a thin reference too, and logged so.
+        val unmeasured = SubtitleTimingVerdict.Corrected(SubtitleCorrectionSummary.unmeasured(910), srt, thin)
+        assertTrue(SubtitleCandidateFallback.verdictLine(unmeasured, "en").endsWith("thinBarDropped=true"))
+        val full = SubtitleTimingVerdict.Corrected(SubtitleCorrectionSummary.unmeasured(910), srt, SubtitleReferenceFacts(200, "eng", false))
+        assertTrue(SubtitleCandidateFallback.verdictLine(full, "en").endsWith("thinBarDropped=false"))
     }
 
     @Test fun theScreenFeedsTheCheckFromTheKeptReferenceAndGatedSourcesOnly() {

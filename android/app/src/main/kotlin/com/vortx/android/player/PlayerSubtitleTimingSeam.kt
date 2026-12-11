@@ -94,18 +94,14 @@ sealed interface SubtitleTimingVerdict {
     companion object {
         /**
          * The verdict for an adapter outcome. [sent] are the cues of the subtitle as it was sent; the shift is
-         * measured from them and the returned cues. When the two lists cannot be paired the engine's own offset
-         * and rate stand in and the correction never folds, so the thin-reference bar still sees the real shift.
+         * measured from them and the returned cues (design decision 2). When the two lists cannot be paired
+         * nothing is measured and the summary carries no number: the engine's own offset and rate never stand in,
+         * so no notice, status line or bar ever reads a figure the app did not observe.
          */
         internal fun of(outcome: ReferenceOutcome, sent: List<TimedCue>): SubtitleTimingVerdict = when (outcome) {
             is ReferenceOutcome.Aligned -> {
                 val file = outcome.aligned
-                val summary = if (sent.isNotEmpty() && sent.size == file.cues.size) {
-                    SubtitleTimingMath.observedCorrection(sent, file.cues, file.confidence)
-                } else {
-                    SubtitleCorrectionSummary(file.offsetMs, file.driftPpm, 0, foldable = false, confidence = file.confidence)
-                }
-                Corrected(summary, file.srt, outcome.facts)
+                Corrected(SubtitleTimingMath.observedCorrection(sent, file.cues, file.confidence), file.srt, outcome.facts)
             }
             is ReferenceOutcome.Rejected -> Rejected(outcome.facts)
             ReferenceOutcome.InvalidInput -> NotEligible

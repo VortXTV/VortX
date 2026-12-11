@@ -13,12 +13,12 @@
     "ratio": "An anchor is {videoMs, cueMs}: the moment the line started in the video and its start in the original file. The reaction allowance cancels between two anchors. No ratio when |second.videoMs - first.videoMs| < ANCHOR_MIN_GAP_S x 1000, or the cue gap is zero or runs the other way. measuredPpm = ((videoGap / cueGap) - 1) x 1e6. Candidates are no ratio (0 ppm) and the six table ratios; the nearest wins, no ratio wins a tie, and a table ratio is returned only when it is the nearest and within RATIO_SNAP_PPM. Including no ratio as a candidate stops a drift-free pair from snapping to 24 and 23.976, which sit about 1000 ppm either side of it. Implementations may use floating point, so no vector sits within 1 ppm of a tie or of the snap limit.",
     "retime": "One mapping for both edges, as the engine retime does, so cues that touch keep touching: startMs = floor(startMs x numerator / denominator), endMs = max(floor(endMs x numerator / denominator), new startMs + 1); the guard only fires for a 1 ms cue. Text, order and count unchanged. Integer arithmetic (or a double, which is exact here: every product is below 2^53). The whole list is refused (null) when an input cue has startMs < 0 or endMs <= startMs, or any retimed endMs > CUE_TIMELINE_MAX_MS. An empty list stays empty.",
     "srt": "Plain SRT: for each cue, its 1-based index, a newline, HH:MM:SS,mmm --> HH:MM:SS,mmm (hours at least two digits, more past 99), a newline, the text, two newlines. UTF-8, LF line ends. Null for an empty list or any cue with startMs < 0, endMs <= startMs or endMs > CUE_TIMELINE_MAX_MS.",
-    "observedCorrection": "Cues are paired by index. Unequal counts or an empty list: foldable false and confidence passed through; the other fields are not pinned. shiftMs = the lower median of returned.startMs - sent.startMs (index floor((n - 1) / 2) of the sorted shifts). ratePpm = floor(((returned[last].startMs - returned[0].startMs) - span) x 1e6 / span + 0.5) with span = sent[last].startMs - sent[0].startMs, 0 when n < 2 or span is 0. spreadMs = the largest |shift - shiftMs|. foldable = |ratePpm| < RATE_NEGLIGIBLE_PPM and spreadMs <= FOLD_MAX_SPREAD_MS. confidence is passed through.",
+    "observedCorrection": "Cues are paired by index. Unequal counts or an empty list: nothing is measured (measured false), foldable false and confidence passed through; the other fields are not pinned, and no platform may fill them from the engine's own offset or rate or show them (design decision 2). shiftMs = the lower median of returned.startMs - sent.startMs (index floor((n - 1) / 2) of the sorted shifts). ratePpm = floor(((returned[last].startMs - returned[0].startMs) - span) x 1e6 / span + 0.5) with span = sent[last].startMs - sent[0].startMs, 0 when n < 2 or span is 0. spreadMs = the largest |shift - shiftMs|. foldable = |ratePpm| < RATE_NEGLIGIBLE_PPM and spreadMs <= FOLD_MAX_SPREAD_MS. confidence is passed through.",
     "lineWindow": "Shown start = startMs + hand tenths x 100. The window is the contiguous index range [start, end) of cues whose shown start is within LINE_WINDOW_S x 1000 of aroundShownMs, inclusive; [0, 0) when none. nearest is the index whose shown start is closest to aroundShownMs - LINE_REACTION_MS, the earlier index on a tie, null for an empty list.",
     "mountLedger": "request(subtitleKey, base, bytes): reselect with the recorded track id when the pair is recorded (it never counts, and makes that pair active); full when the recorded count has reached maxFiles or recorded bytes plus bytes exceed maxBytes (the active pair is unchanged); add otherwise. record(subtitleKey, base, trackId, bytes) is called after a successful mount and makes the pair active. isVariant(trackId) is true for every recorded track, original base included, so app mounts never add rows to the player track list. Base is original, engineCorrected or ratio:<id>.",
     "timingPage": "statusRows then rows, in order. An embedded track on a player with no hand delay shows ST_FIXED and ST_FIXED_HINT and no rows. Otherwise the status line of the state, then R_BACK_AUTO (setting on) or R_REMOVE_HAND (setting off) in hand and original(restoreFailed); R_USE_ORIGINAL in corrected and correctedRate; the four step rows when a delay is available; R_LINE for an external subtitle with a delay; R_TAP when a delay is available; R_RATIO for an external subtitle.",
     "transitions": "Each vector starts a fresh machine for a new load in state original(none) with the given context. Each step applies one event and lists the ordered effects, the state after it and its status line. Effects run in order; a later effect starts only after the one before it completed. Attempt ids count from 1 per machine. A verdict whose attempt is not the live one, or that arrives outside checking, changes nothing. The record field updated is a clock value and is left out.",
-    "stateMachine": "Rule 1 (mount): always cancelAttempt first. A saved record with base none or ratio restores it (mountRaw or mountPrepared(ratio), then applyDelay of the saved value, written even when equal) with no reset and no attempt. A saved record with base automatic gives resetDelay, mountRaw, N_RESTORE_FAILED and original(restoreFailed). With no record: resetDelay, mountRaw (an embedded track is selected by the viewer, so it has no mountRaw), then startAttempt and checking, or original with the first reason that applies of settingOff, playerCannot, notEligible. delayResetFailed after such a mount drops the attempt, mounts the raw file and gives original(playerCannot). Rule 2 (verdict): see adapterOutcomeToVerdict; a corrected verdict whose |shiftMs| exceeds AUTO_LARGE_SHIFT_MS against fewer than NO_FIT_MIN_REFERENCE_CUES reference timings is dropped with reselect(original) and gives original(noReference); otherwise |ratePpm| < RATE_NEGLIGIBLE_PPM gives corrected(reference) else correctedRate. rejected with at least NO_FIT_MIN_REFERENCE_CUES gives noFit, with fewer original(noReference). Rule 3 (community): the shift is remembered for the load and shown, as applyDelay of the measured value and N_COMMUNITY, only when the state is original(noReference | playerCannot | engineUnavailable), the setting and the gate are on, and no community shift was shown yet in this load; it is checked again whenever such a state is entered. Rule 4 (viewer step, tool delta, ratio choice): from original (not restoreFailed), checking (cancelAttempt first), noFit: hand = step, base none. From original(restoreFailed): hand = step, base none, folded false. From hand: hand + step, base and fold unchanged. From corrected(community) or a foldable corrected(reference): hand = toTenths(shiftMs) + step, base none, folded true (foldable reference also reselects the raw mount first). From correctedRate or a corrected(reference) that is not foldable: mountPrepared(engineCorrected), then the step as the hand value, base automatic. A result past HAND_MAX_ABS_S is refused (a tool shows N_TOO_FAR). Every accepted change saves the record; postCommunity follows only on platforms that post, for base none, folded false, and never for an own file; a tool adds N_HAND. A frame rate choice never posts: choosing a ratio gives base ratio, and Off keeps a value the viewer set against the retimed file, so it is saved but not posted (a later step on the original file posts as usual). A community shift that arrives in any other state is remembered for the load and applied when one of the three original reasons is next entered. useOriginal (corrected or correctedRate only): resetDelay, reselect(original), hand 0. Rule 5 (backToAutomatic, hand or original(restoreFailed) only): forget, resetDelay, reselect(original) for an external subtitle; setting off ends in original(settingOff); otherwise startAttempt and checking, or original with N_NO_AUTO when nothing can run (a community shift, when it applies, shows N_COMMUNITY instead). Back-to-automatic attempts that end in original also show N_NO_AUTO. Rule 6: load and subtitleOff cancel and return to original(none)."
+    "stateMachine": "Rule 1 (mount): always cancelAttempt first. A saved record with base none or ratio restores it (mountRaw or mountPrepared(ratio), then applyDelay of the saved value, written even when equal) with no reset and no attempt. A saved record with base automatic gives resetDelay, mountRaw, N_RESTORE_FAILED and original(restoreFailed). With no record: resetDelay, mountRaw (an embedded track is selected by the viewer, so it has no mountRaw), then startAttempt and checking, or original with the first reason that applies of settingOff, playerCannot, notEligible. delayResetFailed after such a mount drops the attempt, mounts the raw file and gives original(playerCannot). Rule 2 (verdict): see adapterOutcomeToVerdict; a corrected verdict whose |shiftMs| exceeds AUTO_LARGE_SHIFT_MS against fewer than NO_FIT_MIN_REFERENCE_CUES reference timings is dropped with reselect(original) and gives original(noReference); otherwise |ratePpm| < RATE_NEGLIGIBLE_PPM gives corrected(reference) else correctedRate. A corrected verdict whose summary has measured false (the app could not pair the cues it sent with those that came back) names no number: against fewer than NO_FIT_MIN_REFERENCE_CUES reference timings nothing proves its shift is small, so it is dropped like the thin-reference bar; otherwise it gives correctedRate with shiftMs 0 (no number in N_CORRECTED_RATE or ST_CORRECTED_RATE, never ST_IN_TIME, and a later step keeps the engine file rather than folding). rejected with at least NO_FIT_MIN_REFERENCE_CUES gives noFit, with fewer original(noReference). Rule 3 (community): the shift is remembered for the load and shown, as applyDelay of the measured value and N_COMMUNITY, only when the state is original(noReference | playerCannot | engineUnavailable), the setting and the gate are on, and no community shift was shown yet in this load; it is checked again whenever such a state is entered. Rule 4 (viewer step, tool delta, ratio choice): from original (not restoreFailed), checking (cancelAttempt first), noFit: hand = step, base none. From original(restoreFailed): hand = step, base none, folded false. From hand: hand + step, base and fold unchanged. From corrected(community) or a foldable corrected(reference): hand = toTenths(shiftMs) + step, base none, folded true (foldable reference also reselects the raw mount first). From correctedRate or a corrected(reference) that is not foldable: mountPrepared(engineCorrected), then the step as the hand value, base automatic. A result past HAND_MAX_ABS_S is refused (a tool shows N_TOO_FAR). Every accepted change saves the record; postCommunity follows only on platforms that post, for base none, folded false, and never for an own file; a tool adds N_HAND. A frame rate choice never posts: choosing a ratio gives base ratio, and Off keeps a value the viewer set against the retimed file, so it is saved but not posted (a later step on the original file posts as usual). A community shift that arrives in any other state is remembered for the load and applied when one of the three original reasons is next entered. useOriginal (corrected or correctedRate only): resetDelay, reselect(original), hand 0. Rule 5 (backToAutomatic, hand or original(restoreFailed) only): forget, resetDelay, reselect(original) for an external subtitle; setting off ends in original(settingOff); otherwise startAttempt and checking, or original with N_NO_AUTO when nothing can run (a community shift, when it applies, shows N_COMMUNITY instead). Back-to-automatic attempts that end in original also show N_NO_AUTO. Rule 6: load and subtitleOff cancel and return to original(none)."
   },
   "vocabulary": {
     "events": [
@@ -3942,6 +3942,85 @@
           "statusText": "Community timing: +0.6 s"
         }
       ]
+    },
+    {
+      "id": "T89_unmeasured_correction_full_reference",
+      "covers": ["outcome.unmeasured"],
+      "context": {"settingOn":true,"communityGate":true,"playerCanCheck":true,"delayAvailable":true,"postsCommunity":true},
+      "note": "The app could not pair the cues it sent with those that came back, so nothing was measured: no number is shown, ST_IN_TIME is never claimed, and a step keeps the engine file instead of folding.",
+      "steps": [
+        {
+          "event": {
+            "type": "mount",
+            "subtitleKey": "addon:A",
+            "kind": "addon",
+            "eligible": true,
+            "record": null
+          },
+          "effects": [{"effect":"cancelAttempt"},{"effect":"resetDelay"},{"effect":"mountRaw","subtitleKey":"addon:A"},{"effect":"startAttempt","subtitleKey":"addon:A","attempt":1}],
+          "state": {"kind":"checking"},
+          "status": "ST_CHECKING",
+          "statusText": "Checking timing..."
+        },
+        {
+          "event": {
+            "type": "verdict",
+            "attempt": 1,
+            "verdict": "corrected",
+            "referenceCues": 200,
+            "summary": {"shiftMs":0,"ratePpm":0,"spreadMs":0,"foldable":false,"confidence":900,"measured":false}
+          },
+          "effects": [{"effect":"showNotice","id":"N_CORRECTED_RATE","text":"Subtitle timing and frame rate corrected"}],
+          "state": {"kind":"correctedRate","shiftMs":0},
+          "status": "ST_CORRECTED_RATE",
+          "statusText": "Corrected for timing and frame rate"
+        },
+        {
+          "event": {"type":"step","deltaSeconds":0.5},
+          "effects": [
+            {"effect":"mountPrepared","subtitleKey":"addon:A","base":"engineCorrected"},
+            {"effect":"applyDelay","seconds":0.5},
+            {"effect":"save","subtitleKey":"addon:A","record":{"handSeconds":0.5,"baseKind":"automatic","ratioId":null,"baseShiftMs":0,"folded":false}}
+          ],
+          "state": {"kind":"hand","handSeconds":0.5,"baseKind":"automatic","ratioId":null,"baseShiftMs":0,"folded":false},
+          "status": "ST_HAND_ON_AUTO",
+          "statusText": "Your timing: +0.5 s plus automatic"
+        }
+      ]
+    },
+    {
+      "id": "T90_unmeasured_correction_thin_reference",
+      "covers": ["outcome.unmeasured","outcome.thinReferenceDrop"],
+      "context": {"settingOn":true,"communityGate":true,"playerCanCheck":true,"delayAvailable":true,"postsCommunity":true},
+      "note": "Nothing proves an unmeasured correction is small, so a thin reference cannot vouch for it: dropped like the thin-reference bar.",
+      "steps": [
+        {
+          "event": {
+            "type": "mount",
+            "subtitleKey": "addon:A",
+            "kind": "addon",
+            "eligible": true,
+            "record": null
+          },
+          "effects": [{"effect":"cancelAttempt"},{"effect":"resetDelay"},{"effect":"mountRaw","subtitleKey":"addon:A"},{"effect":"startAttempt","subtitleKey":"addon:A","attempt":1}],
+          "state": {"kind":"checking"},
+          "status": "ST_CHECKING",
+          "statusText": "Checking timing..."
+        },
+        {
+          "event": {
+            "type": "verdict",
+            "attempt": 1,
+            "verdict": "corrected",
+            "referenceCues": 39,
+            "summary": {"shiftMs":0,"ratePpm":0,"spreadMs":0,"foldable":false,"confidence":900,"measured":false}
+          },
+          "effects": [{"effect":"reselect","subtitleKey":"addon:A","base":"original"}],
+          "state": {"kind":"original","reason":"noReference"},
+          "status": "ST_ORIGINAL_NOREF",
+          "statusText": "Original timing: cannot check this video"
+        }
+      ]
     }
   ],
   "requiredCoverage": [
@@ -3980,6 +4059,7 @@
     "outcome.playerCannot",
     "outcome.rejected",
     "outcome.thinReferenceDrop",
+    "outcome.unmeasured",
     "ratio.choose",
     "ratio.off",
     "ratio.restore",

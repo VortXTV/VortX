@@ -17,8 +17,9 @@ data class TimedCue(val startMs: Long, val endMs: Long, val text: String)
 
 /**
  * What a reference correction did, measured by the app from the cues it sent and the cues that came back
- * (design 5.1), never from the engine's own offset and drift figures. When the two lists cannot be paired,
- * only [foldable] (false) and [confidence] carry meaning.
+ * (design 5.1), never from the engine's own offset and drift figures. When the two lists cannot be paired
+ * nothing is measured: [measured] is false, the summary carries no number and never folds, and only
+ * [confidence] carries meaning.
  */
 data class SubtitleCorrectionSummary(
     val shiftMs: Long,
@@ -26,7 +27,19 @@ data class SubtitleCorrectionSummary(
     val spreadMs: Long,
     val foldable: Boolean,
     val confidence: Int,
-)
+    val measured: Boolean = true,
+) {
+    init {
+        require(measured || (shiftMs == 0L && ratePpm == 0 && spreadMs == 0L && !foldable)) {
+            "An unmeasured correction carries no number"
+        }
+    }
+
+    companion object {
+        /** A correction the app could not measure (design decision 2): no shift, no rate, never folded. */
+        fun unmeasured(confidence: Int) = SubtitleCorrectionSummary(0, 0, 0, foldable = false, confidence = confidence, measured = false)
+    }
+}
 
 /**
  * Pure subtitle timing arithmetic shared by every player: the two hand tools, the two-anchor frame rate
@@ -160,7 +173,7 @@ object SubtitleTimingMath {
     ): SubtitleCorrectionSummary {
         val inTimeline = sent.all { it.startMs in 0..CUE_TIMELINE_MAX_MS } && returned.all { it.startMs in 0..CUE_TIMELINE_MAX_MS }
         if (sent.isEmpty() || sent.size != returned.size || !inTimeline) {
-            return SubtitleCorrectionSummary(0, 0, 0, foldable = false, confidence = confidence)
+            return SubtitleCorrectionSummary.unmeasured(confidence)
         }
         val shifts = sent.indices.map { returned[it].startMs - sent[it].startMs }
         val shiftMs = shifts.sorted()[(shifts.size - 1) / 2]

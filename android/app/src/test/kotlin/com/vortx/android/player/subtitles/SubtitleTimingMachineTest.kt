@@ -338,6 +338,14 @@ class SubtitleTimingMachineTest {
             assertTrue(trace, result is VerdictResult.Rejected && result.referenceCues >= SubtitleTimingContract.NO_FIT_MIN_REFERENCE_CUES)
         }
         if (after is SubtitleTimingState.Hand) assertTrue(trace, abs(after.tenths) <= SubtitleTimingContract.HAND_MAX_ABS_S * 10)
+        // Decision 2: an accepted correction the app could not measure names no number and is never shown as a
+        // plain shift. (A stale verdict changes nothing and is checked above.)
+        val unmeasured = ((event as? SubtitleTimingEvent.Verdict)?.result as? VerdictResult.Corrected)?.summary?.measured == false
+        if (unmeasured && before == SubtitleTimingState.Checking && after != SubtitleTimingState.Checking) {
+            assertTrue(trace, effects.filterIsInstance<ShowNotice>()
+                .none { it.text.d != null && it.text.entry != SubtitleTimingNotice.N_COMMUNITY })
+            assertFalse(trace, after is SubtitleTimingState.Corrected && after.source == SubtitleTimingSource.REFERENCE)
+        }
         if (event is SubtitleTimingEvent.Load || event is SubtitleTimingEvent.SubtitleOff) {
             assertEquals(trace, listOf(CancelAttempt), effects)
             assertEquals(trace, SubtitleTimingState.Original(SubtitleTimingOriginalReason.NONE), after)
@@ -396,7 +404,7 @@ class SubtitleTimingMachineTest {
     private fun verdict(json: JSONObject): VerdictResult = when (val verdict = json.getString("verdict")) {
         "corrected" -> json.getJSONObject("summary").let {
             VerdictResult.Corrected(SubtitleCorrectionSummary(it.getLong("shiftMs"), it.getInt("ratePpm"), it.getLong("spreadMs"),
-                it.getBoolean("foldable"), it.getInt("confidence")), json.getInt("referenceCues"))
+                it.getBoolean("foldable"), it.getInt("confidence"), it.optBoolean("measured", true)), json.getInt("referenceCues"))
         }
         "rejected" -> VerdictResult.Rejected(json.getInt("referenceCues"))
         "noReference" -> VerdictResult.NoReference
@@ -531,6 +539,8 @@ class SubtitleTimingMachineTest {
             live(VerdictResult.Corrected(summary(9_000), 20)),
             live(VerdictResult.Corrected(summary(430, 42_708, 400, false), 200)),
             live(VerdictResult.Corrected(summary(700, 40, 400, false), 200)),
+            live(VerdictResult.Corrected(SubtitleCorrectionSummary.unmeasured(900), 200)),
+            live(VerdictResult.Corrected(SubtitleCorrectionSummary.unmeasured(900), 20)),
             live(VerdictResult.Rejected(40)),
             live(VerdictResult.Rejected(39)),
             live(VerdictResult.NoReference),
