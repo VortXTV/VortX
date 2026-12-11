@@ -135,6 +135,8 @@ private enum UsenetOutcomeContractTests {
     static var failures = 0
     static func check(_ condition: Bool, _ name: String) {
         if condition { print("PASS: \(name)") } else { failures += 1; print("FAIL: \(name)") }
+        // Written out at once: a hang or a crash after this check still shows every line before it.
+        fflush(nil)
     }
 
     /// Waits for the next signal on `stream` for at most `seconds`. Without one it records a named FAIL and moves
@@ -641,7 +643,7 @@ private enum UsenetOutcomeContractTests {
             return true
         }
         let first = Task { await relaunched.forgetAtAccountBoundary(engineForget: slowFirst) }
-        for await _ in firstAsked { break }
+        await signal(firstAsked, "the first account change asks the engine to forget")
         OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true,
                             forgetStatus: 500)
         let during = await UsenetReleaseOutcomes.ask(nzbURLs: [dead], base: base, servers: servers, memory: relaunched,
@@ -667,7 +669,7 @@ private enum UsenetOutcomeContractTests {
             return true
         }
         let third = Task { await relaunched.forgetAtAccountBoundary(engineForget: slowThird) }
-        for await _ in thirdAsked { break }
+        await signal(thirdAsked, "the third account change asks the engine to forget")
         OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true)
         _ = await UsenetReleaseOutcomes.ask(nzbURLs: [dead], base: base, servers: servers, memory: relaunched,
                                             session: session, generation: relaunched.engineGeneration)
@@ -700,11 +702,10 @@ private enum UsenetOutcomeContractTests {
             steps.add("forget")
             return true
         }
-        var waits = settling.makeAsyncIterator()
         let ordered = Task {
             await relaunched.forgetAtAccountBoundary(engineForget: recording, retire: retire, settle: settle)
         }
-        _ = await waits.next()
+        await signal(settling, "the account boundary waits for the cancels of the operations it closed")
         check(steps.all == ["retire", "settle"] && relaunched.engineForgetOwed,
               "the account boundary closes every operation before it owes the forget, then waits for their cancels")
         OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true)
@@ -712,7 +713,7 @@ private enum UsenetOutcomeContractTests {
             await UsenetReleaseOutcomes.ask(nzbURLs: [dead], base: base, servers: servers, memory: relaunched,
                                             session: session, generation: relaunched.engineGeneration, settle: settle)
         }
-        _ = await waits.next()
+        await signal(settling, "a lookup that finds the forget owed waits for the same cancels")
         check(OutcomeEngine.sent("/nzb/outcomes/forget").isEmpty && !steps.all.contains("forget")
                 && relaunched.engineForgetOwed,
               "nothing asks the engine to forget while a cancel of the previous owner is still on its way")
