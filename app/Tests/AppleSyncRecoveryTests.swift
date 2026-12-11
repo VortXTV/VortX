@@ -230,7 +230,7 @@ private typealias VortXSyncManager = Manager
         DiagnosticsLog.lines = []
         let busyUpload = Manager()
         let launchUpload = busyUpload.occupyUpload()
-        let tap = Task { await busyUpload.pushThisDeviceForSyncNow() }
+        let tap = Task { () async -> Manager.ConflictResolutionOutcome in await busyUpload.pushThisDeviceForSyncNow() }
         await settle { busyUpload.waits == 1 || busyUpload.queuedWrites > 0 }
         expect(busyUpload.waits == 1 && busyUpload.writes == 0 && busyUpload.queuedWrites == 0
                && DiagnosticsLog.manualLines.isEmpty,
@@ -247,7 +247,7 @@ private typealias VortXSyncManager = Manager
         DiagnosticsLog.lines = []
         let busyReceive = Manager()
         let routineReceive = busyReceive.occupyReceive()
-        let receiveTap = Task { await busyReceive.pushThisDeviceForSyncNow() }
+        let receiveTap = Task { () async -> Manager.ConflictResolutionOutcome in await busyReceive.pushThisDeviceForSyncNow() }
         await waitForJoin(busyReceive)
         expect(busyReceive.writes == 0, "Sync now does not collide with this account's receive")
         expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=receive_in_flight"],
@@ -271,7 +271,7 @@ private typealias VortXSyncManager = Manager
         DiagnosticsLog.lines = []
         let lostRace = Manager()
         lostRace.beforeUpload = { () -> Void in lostRace.beforeUpload = nil; lostRace.occupyUpload() }
-        let racing = Task { await lostRace.pushThisDeviceForSyncNow() }
+        let racing = Task { () async -> Manager.ConflictResolutionOutcome in await lostRace.pushThisDeviceForSyncNow() }
         await waitForJoin(lostRace)
         expect(lostRace.queuedWrites == 1 && lostRace.writes == 0, "losing the slot race queues once and keeps waiting")
         expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
@@ -289,7 +289,7 @@ private typealias VortXSyncManager = Manager
 
         let replaced = Manager()
         let oldUpload = replaced.occupyUpload()
-        let oldTap = Task { await replaced.pushThisDeviceForSyncNow() }
+        let oldTap = Task { () async -> Manager.ConflictResolutionOutcome in await replaced.pushThisDeviceForSyncNow() }
         await waitForJoin(replaced)
         replaced.credentialAuthority.generation += 1
         replaced.releaseUpload(oldUpload)
@@ -299,7 +299,7 @@ private typealias VortXSyncManager = Manager
 
         let rekeyed = Manager()
         let rekeyedUpload = rekeyed.occupyUpload()
-        let rekeyedTap = Task { await rekeyed.pushThisDeviceForSyncNow() }
+        let rekeyedTap = Task { () async -> Manager.ConflictResolutionOutcome in await rekeyed.pushThisDeviceForSyncNow() }
         await waitForJoin(rekeyed)
         rekeyed.dataKey = Data([2])
         rekeyed.releaseUpload(rekeyedUpload)
@@ -308,7 +308,7 @@ private typealias VortXSyncManager = Manager
 
         let leaving = Manager()
         let leftRunning = leaving.occupyUpload()
-        let leavingTap = Task { await leaving.pushThisDeviceForSyncNow() }
+        let leavingTap = Task { () async -> Manager.ConflictResolutionOutcome in await leaving.pushThisDeviceForSyncNow() }
         await waitForJoin(leaving)
         leavingTap.cancel()
         let leftOutcome = await leavingTap.value
@@ -387,7 +387,7 @@ private typealias VortXSyncManager = Manager
         let waitingWorker = colliding.pendingSync!
         await settle { FixtureSleep.sleepers == 1 }
         colliding.holdUploads = 1
-        let manualSecond = Task { await colliding.pushThisDeviceForSyncNow() }
+        let manualSecond = Task { () async -> Manager.ConflictResolutionOutcome in await colliding.pushThisDeviceForSyncNow() }
         await settle { colliding.heldUploads == 1 }
         let generationDuringManual = colliding.nativePushQueue.generation
         FixtureSleep.wakeAll()
@@ -412,7 +412,7 @@ private typealias VortXSyncManager = Manager
         FixtureSleep.wakeAll()
         await settle { incident.heldUploads == 1 }
         incident.nativeMutationDidCommit(credentialCapture: launch)
-        let syncNow = Task { await incident.pushThisDeviceForSyncNow() }
+        let syncNow = Task { () async -> Manager.ConflictResolutionOutcome in await incident.pushThisDeviceForSyncNow() }
         await settle { incident.waits == 1 }
         expect(incident.waits == 1 && incident.uploadsStarted == 1
                && DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
