@@ -21,8 +21,8 @@
 # rebase, cherry-pick or amend carries us as committer and is checked; the landing flow uses merge
 # commits and never rebases. The merge commit the owner makes carries a maintainer identity, so a
 # pull request title that trips the pattern still fails, and the owner edits the merge message.
-# Tracked paths and the tracked files git reads as text stay checked for everyone (`git grep -I`
-# skips a file git classifies as binary).
+# Tracked paths and the content of every tracked file stay checked for everyone, whatever a committed
+# .gitattributes or a NUL byte makes git classify the file as.
 #
 # USAGE
 #   tooling-reference-guard.sh [<range>]         tracked content and paths of the checkout, the
@@ -100,14 +100,25 @@ if git grep -lIiP 'claude' -- . >/dev/null 2>&1 || [ $? -le 1 ]; then
 else
     GREP_ARGS=(-E -e "$PATTERN_NOB")
 fi
+# Every file is searched as text (-a). This scan used -I, which skips whatever git classifies as
+# binary, and whoever commits a file decides that: a committed .gitattributes `binary` or `-diff`
+# entry, or one NUL byte, hid the whole file from this check. Attributes are also read from the empty
+# tree where this git has --attr-source, so nothing committed in .gitattributes is consulted while
+# scanning; a git without it runs the same -a scan, which does not ask attributes whether a file is
+# binary.
+SCAN_GIT=(git)
+EMPTY_TREE="$(git hash-object -t tree /dev/null 2>/dev/null || true)"
+if [ -n "$EMPTY_TREE" ] && git --attr-source="$EMPTY_TREE" check-attr diff -- probe >/dev/null 2>&1; then
+    SCAN_GIT=(git --attr-source="$EMPTY_TREE")
+fi
 # Files whose content matches, outside ALLOWED_PATHS. Reads the CONTENT_AT tree when set, else the
 # checkout. git grep exits 1 for no match; anything above that is an error, never a clean result.
 rc=0
 if [ -n "$CONTENT_AT" ]; then
-    RAW="$(git grep -lIi "${GREP_ARGS[@]}" "$CONTENT_AT" -- 2>/dev/null)" || rc=$?
+    RAW="$("${SCAN_GIT[@]}" grep -lai "${GREP_ARGS[@]}" "$CONTENT_AT" -- 2>/dev/null)" || rc=$?
     RAW="$(printf '%s\n' "$RAW" | sed "s|^$CONTENT_AT:||")"
 else
-    RAW="$(git grep -lIi "${GREP_ARGS[@]}" -- . 2>/dev/null)" || rc=$?
+    RAW="$("${SCAN_GIT[@]}" grep -lai "${GREP_ARGS[@]}" -- . 2>/dev/null)" || rc=$?
 fi
 [ "$rc" -le 1 ] || { say "tooling-reference guard: git grep failed (exit $rc); refusing to report clean"; exit 2; }
 HITS="$(printf '%s\n' "$RAW" | grep -v '^$' | grep -vE "$ALLOWED_PATHS" || true)"
@@ -185,7 +196,7 @@ if [ -z "$CONTENT_AT" ]; then
 fi
 
 if [ "$SKIPPED" -gt 0 ]; then
-    echo "commit metadata: $SKIPPED contributor commit(s) left as written; tracked paths and text files are still checked"
+    echo "commit metadata: $SKIPPED contributor commit(s) left as written; tracked paths and file content are still checked"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
