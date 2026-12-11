@@ -7,6 +7,19 @@ struct SubtitleTimedCue: Hashable, Sendable {
     let text: String
 }
 
+extension SubtitleTimedCue {
+    /// A parsed cue in seconds, put on the millisecond grid the prepared native file uses (start rounded down,
+    /// end rounded up). Nil off the clock, before zero, empty, or past the cue timeline.
+    init?(startSeconds: Double, endSeconds: Double, text: String) {
+        guard startSeconds.isFinite, endSeconds.isFinite, startSeconds >= 0, endSeconds > startSeconds,
+              endSeconds * 1000 <= Double(SubtitleTimingContract.CUE_TIMELINE_MAX_MS) else { return nil }
+        let start = Int64((startSeconds * 1000).rounded(.down))
+        let end = Int64((endSeconds * 1000).rounded(.up))
+        guard end > start else { return nil }
+        self.init(startMs: start, endMs: end, text: text)
+    }
+}
+
 /// A line tool anchor: when the line started in the video, and its start in the original file.
 struct SubtitleAnchor: Hashable, Sendable {
     let videoMs: Int64

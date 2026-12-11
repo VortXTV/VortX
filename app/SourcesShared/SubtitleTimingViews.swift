@@ -33,3 +33,27 @@ enum SubtitleTimingGates {
         RemoteConfig.snapshot.isFeatureOn("subtitleSync", default: RemoteConfigDefaults.featureSubtitleSync)
     }
 }
+
+extension PlayerLocalSubtitleSource {
+    /// This pick's cues for the frame rate fix (design 5.7), read off the main actor from the bytes the pick
+    /// already holds and only while it still owns them. Nothing is fetched again and the text stays on the
+    /// device. ASS styling is flattened to text, as the renderer reads it.
+    var subtitleTimingCues: SubtitleTimingCueSource {
+        let source = self
+        let cues: SubtitleTimingCueSource = {
+            guard source.permitsUse() else { return nil }
+            let parsed = SubtitleCueRenderer.parse(data: source.data)
+            guard !parsed.isEmpty else { return nil }
+            var timed: [SubtitleTimedCue] = []
+            timed.reserveCapacity(parsed.count)
+            for cue in parsed {
+                guard let next = SubtitleTimedCue(startSeconds: cue.start, endSeconds: cue.end, text: cue.text) else {
+                    return nil
+                }
+                timed.append(next)
+            }
+            return source.permitsUse() ? timed : nil
+        }
+        return cues
+    }
+}

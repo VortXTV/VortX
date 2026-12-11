@@ -9091,12 +9091,31 @@ struct TVPlayerView: View {
             player.setSubDelay(0)
             return true
         }
+        let adoptOriginal: @MainActor (String, SubtitleMountID) -> Void = { url, id in
+            player.adoptMountedSubtitle(url: url, as: id)
+        }
         let postCommunity: @MainActor (Double) -> Void = { seconds in
             captureSubOffset(seconds)
         }
         return SubtitleTimingPlayerPort(canCheck: canCheck, postsCommunity: true, delayAvailable: delayAvailable,
                                         cancelAttempt: cancelAttempt, resetDelay: resetDelay, applyDelay: applyDelay,
-                                        reselect: reselect, postCommunity: postCommunity)
+                                        reselect: reselect, adoptOriginal: adoptOriginal, postCommunity: postCommunity)
+    }
+
+    /// Mounts the current pick's prepared timing files (its engine corrected file, a frame rate fix) for the
+    /// timing coordinator. libmpv only: elsewhere nil, so the frame rate fix is not offered and a saved one is
+    /// not restored. Every mount keeps the pick's own fences: the same player, load and presentation.
+    private func subtitleTimingPreparedMount(player: any PlayerEngine, title: String, lang: String,
+                                             permits: @escaping @MainActor () -> Bool) -> SubtitleTimingPreparedMountAction? {
+        guard player is MPVMetalViewController else { return nil }
+        let prepare: SubtitleTimingPreparedMountAction = { file, id, done in
+            guard player === coordinator.player, permits() else {
+                done(nil)
+                return
+            }
+            _ = player.mountPreparedLocalSubtitle(file, mount: id, title: title, lang: lang, completion: done)
+        }
+        return prepare
     }
 
     /// Puts a prepared external subtitle on screen for the timing coordinator. With an attempt number the
@@ -9163,6 +9182,12 @@ struct TVPlayerView: View {
                                   detail: subtitleTiming.detail(for: row)) {
                 if let step = row.stepSeconds { adjustSubDelay(step) } else { subtitleTiming.perform(row) }
             })
+            // The frame rate list opens under its row: Off, then the six ratios (design 5.10, R_RATIO).
+            guard row == .ratio else { continue }
+            for choice in subtitleTiming.ratioChoices() {
+                rows.append(OptionRow(accessibilityID: "timing.\(choice.id)", label: choice.label,
+                                      isSelected: choice.selected) { subtitleTiming.chooseRatio(choice.ratio) })
+            }
         }
         return rows
     }
@@ -9395,8 +9420,14 @@ struct TVPlayerView: View {
                     }
                 }
                 let mounted: @MainActor () -> Void = { self.releaseSubtitleLoading(marker) }
+                let permits: @MainActor () -> Bool = {
+                    self.permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
+                }
+                let prepare = self.subtitleTimingPreparedMount(player: player, title: sub.displayTitle, lang: sub.lang,
+                                                               permits: permits)
                 self.subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .addon,
-                    url: source.identityURL.absoluteString, mount: mount, onMounted: mounted)
+                    url: source.identityURL.absoluteString, mount: mount, onMounted: mounted,
+                    prepare: prepare, cues: source.subtitleTimingCues)
             }
     }
 
@@ -9595,8 +9626,13 @@ struct TVPlayerView: View {
                 }
             }
             let mounted: @MainActor () -> Void = { releaseSubtitleLoading(marker) }
+            let permits: @MainActor () -> Bool = {
+                permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
+            }
+            let prepare = subtitleTimingPreparedMount(player: player, title: pooledLabel(sub), lang: sub.lang,
+                                                      permits: permits)
             subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .pool, url: source.identityURL.absoluteString,
-                                    mount: mount, onMounted: mounted)
+                                    mount: mount, onMounted: mounted, prepare: prepare, cues: source.subtitleTimingCues)
         }
     }
 

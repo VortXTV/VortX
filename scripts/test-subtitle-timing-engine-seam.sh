@@ -82,12 +82,14 @@ for (const member of [
   'func resetSubtitleDelay(completion: @escaping @MainActor @Sendable (Bool) -> Void)',
   'func mountPreparedLocalSubtitle(',
   'func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool',
+  'func adoptMountedSubtitle(url: String, as id: SubtitleMountID)',
 ]) expect(`protocol declares ${member}`, protocol.includes(member));
 const defaults = engine.slice(engine.indexOf('extension PlayerEngine {'));
 for (const fallback of [
   'var subtitleTimingSink: PlayerSubtitleTimingSink? { get { nil } set { } }',
   'var retainedSubtitleReference: PlayerSubtitleReferenceSnapshot? { nil }',
   'func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool { false }',
+  'func adoptMountedSubtitle(url: String, as id: SubtitleMountID) {}',
 ]) expect(`failing default ${fallback}`, defaults.includes(fallback));
 const resetDefault = body(defaults, '    func resetSubtitleDelay(completion: @escaping @MainActor @Sendable (Bool) -> Void)');
 expect('default delay reset reports failure', resetDefault.includes('completion(false)') && !resetDefault.includes('completion(true)'));
@@ -141,6 +143,19 @@ const reselect = body(mpv, '    func reselectMountedSubtitle(_ id: SubtitleMount
 expect('reselect selects only a track the controller mounted', reselect.includes('mountedSubtitleTracks[id]'));
 expect('reselect never starts alignment', !reselect.includes('prepareOriginalSubtitleAlignment')
   && !reselect.includes('alignExternalSubtitle'));
+
+// Task A6: the automatic path's raw track is kept by URL before the mounted announcement, so the coordinator can
+// adopt it as the pick's original; adoption only records a known track and never selects or mounts anything.
+const keptAt = automatic.indexOf('self.automaticSubtitleTracks[url] = Int(exactly: receipt.trackID)');
+expect('the automatic raw track is kept before its mounted announcement', keptAt >= 0 && keptAt < mountedAt);
+const adopt = body(mpv, '    func adoptMountedSubtitle(url: String, as id: SubtitleMountID)');
+expect('adoption records only a track the automatic path mounted',
+  adopt.includes('automaticSubtitleTracks[url]') && adopt.includes('mountedSubtitleTracks[id] = track'));
+for (const forbidden of ['setSubtitleTrack(', 'MPVProperty.sid', '"sid"', 'mountLocalExternalSubtitle(', 'setSubDelay(']) {
+  expect(`adoption never reaches ${forbidden}`, !adopt.includes(forbidden));
+}
+expect('a new load forgets the automatic raw tracks',
+  body(mpv, '    private func resetSubtitleTimingSeam()').includes('automaticSubtitleTracks = [:]'));
 
 const reset = body(mpv, '    func resetSubtitleDelay(completion: @escaping @MainActor @Sendable (Bool) -> Void)');
 const writeAt = reset.indexOf('setString("sub-delay", "0", handle: handle)');

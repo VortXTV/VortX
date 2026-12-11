@@ -2,9 +2,11 @@ import Combine
 import CryptoKit
 import Foundation
 
-// The subtitle timing coordinator (design section 7, task A5). It owns the state machine, the saved hand
-// timings and the per-mount bookkeeping, and turns the machine's effects into player calls strictly in order:
-// an effect starts only after the one before it has completed (design 5.3). The two player surfaces stay
+// The subtitle timing coordinator (design section 7, tasks A5 and A6). It owns the state machine, the saved
+// hand timings, the mount ledger and the per-mount bookkeeping, and turns the machine's effects into player
+// calls strictly in order: an effect starts only after the one before it has completed (design 5.3). Prepared
+// timing files (the engine's corrected file, the frame rate fix) are written off the main actor and mounted
+// through the ledger, one file per subtitle and base per load (design 5.7). The two player surfaces stay
 // wiring: each builds one effect handler (`SubtitleTimingPlayerPort`) for its current player, hands every
 // subtitle mount, community seed and viewer step to the coordinator, and reads the Timing page from it.
 //
@@ -22,6 +24,41 @@ typealias SubtitleTimingMountAction = @MainActor (_ attempt: Int?, _ done: @esca
 /// Runs `fire` once after `seconds`. Injected so tests decide when time passes.
 typealias SubtitleTimingTimer = @MainActor (_ seconds: Double, _ fire: @escaping @MainActor @Sendable () -> Void) -> Void
 
+/// The player's answer to a prepared mount: the mounted track id, or nil when it refused the file.
+typealias SubtitleTimingTrackDone = @MainActor @Sendable (Int?) -> Void
+
+/// Mounts and selects a prepared timing file of the current pick (its engine corrected file or a frame rate
+/// fix) as `id`, never aligning it. The surface keeps the pick's own fences; a refusal answers nil.
+typealias SubtitleTimingPreparedMountAction = @MainActor (_ file: URL, _ id: SubtitleMountID,
+                                                          _ done: @escaping SubtitleTimingTrackDone) -> Void
+
+/// The current pick's cues, read from its own file, for the frame rate fix. Runs off the main actor; nil when
+/// the file cannot be read or the pick no longer owns its bytes.
+typealias SubtitleTimingCueSource = @Sendable () -> [SubtitleTimedCue]?
+
+/// A prepared timing file written for the current load.
+struct SubtitleTimingPreparedFile: Sendable {
+    let url: URL
+    let bytes: Int
+}
+
+/// Runs `work` off the main actor and hands its result back on it. Injected so tests decide when work runs.
+typealias SubtitleTimingWorker = @MainActor (_ work: @escaping @Sendable () -> SubtitleTimingPreparedFile?,
+                                             _ done: @escaping @MainActor @Sendable (SubtitleTimingPreparedFile?) -> Void) -> Void
+
+/// One row of the frame rate list under R_RATIO: Off or one ratio.
+struct SubtitleTimingRatioChoice: Hashable, Sendable {
+    let ratio: SubtitleFrameRatio?
+    let label: String
+    let selected: Bool
+
+    /// A stable row id: R_RATIO_OFF, or R_RATIO and the ratio.
+    var id: String {
+        guard let ratio else { return SubtitleTimingContract.R_RATIO_OFF.id }
+        return SubtitleTimingContract.R_RATIO.id + "." + ratio.rawValue
+    }
+}
+
 /// The player calls the coordinator makes. A surface builds one for its current player; it is the only place
 /// that surface writes the player's subtitle delay.
 struct SubtitleTimingPlayerPort {
@@ -37,6 +74,9 @@ struct SubtitleTimingPlayerPort {
     var applyDelay: @MainActor (Double) -> Void
     /// Selects again a file already mounted for this subtitle in this load; false when the player has none.
     var reselect: @MainActor (SubtitleMountID) -> Bool
+    /// The automatic path's raw file of `url` is on screen: the player keeps its track as `id` (the pick's
+    /// original) so a later return from a prepared file selects it again.
+    var adoptOriginal: @MainActor (_ url: String, _ id: SubtitleMountID) -> Void
     var postCommunity: @MainActor (Double) -> Void
 
     /// No player: nothing can be shown, so nothing is written, every reset fails and nothing is posted.
@@ -46,10 +86,11 @@ struct SubtitleTimingPlayerPort {
         let resetDelay: @MainActor (@escaping SubtitleTimingDone) -> Void = { done in done(false) }
         let applyDelay: @MainActor (Double) -> Void = { _ in }
         let reselect: @MainActor (SubtitleMountID) -> Bool = { _ in false }
+        let adoptOriginal: @MainActor (String, SubtitleMountID) -> Void = { _, _ in }
         let postCommunity: @MainActor (Double) -> Void = { _ in }
         return SubtitleTimingPlayerPort(canCheck: false, postsCommunity: false, delayAvailable: delayAvailable,
                                         cancelAttempt: cancelAttempt, resetDelay: resetDelay, applyDelay: applyDelay,
-                                        reselect: reselect, postCommunity: postCommunity)
+                                        reselect: reselect, adoptOriginal: adoptOriginal, postCommunity: postCommunity)
     }
 }
 
@@ -79,9 +120,10 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     /// A debounced hand timing is written this long after the last step (one write per burst of presses).
     static let saveDelaySeconds: Double = 1
-    /// The rows this build can act on. The line tool, the ear tool and the frame rate fix arrive with their tasks.
-    private static let actionableRows: Set<SubtitleTimingRow> = Set([.backToAutomatic, .removeHand, .useOriginal]
-        + SubtitleTimingRow.steps)
+    /// The rows this build can act on. The line tool and the ear tool arrive with their tasks; the frame rate
+    /// fix needs a player that mounts prepared files.
+    private static let actionableRows: Set<SubtitleTimingRow> = Set([.backToAutomatic, .removeHand, .useOriginal,
+                                                                     .ratio] + SubtitleTimingRow.steps)
     nonisolated private static let keyCharacters = CharacterSet(
         charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:-_.")
     nonisolated private static let languageCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-")
@@ -93,23 +135,37 @@ final class SubtitleTimingCoordinator: ObservableObject {
         }
     }
 
+    /// Parsing, retiming and writing a prepared file never run on the main actor (design 5.7).
+    static let detachedWorker: SubtitleTimingWorker = { work, done in
+        Task.detached(priority: .userInitiated) {
+            let file = work()
+            await MainActor.run { done(file) }
+        }
+    }
+
     private let settingOn: @MainActor () -> Bool
     private let communityGate: @MainActor () -> Bool
     private let defaults: UserDefaults
     private let timer: SubtitleTimingTimer
+    private let worker: SubtitleTimingWorker
+    private let emptyLedger: SubtitleMountLedger
     private var machine: SubtitleTimingMachine
     private var port = SubtitleTimingPlayerPort.detached
     private var player: ObjectIdentifier?
     private var scope: SubtitleTimingScope?
     private var profile: String?
 
-    /// The subtitle the machine's current mount belongs to, and how to put its file on screen.
+    /// The subtitle the machine's current mount belongs to, how to put its file and its prepared timing files
+    /// on screen, and the engine's corrected file for it once a verdict brought one.
     private struct Mounting {
         let subtitleKey: String
         let url: String?
         let action: SubtitleTimingMountAction?
         let onMounted: (@MainActor () -> Void)?
+        let prepare: SubtitleTimingPreparedMountAction?
+        let cues: SubtitleTimingCueSource?
         var rawOnScreen = false
+        var correctedFile: Data?
     }
 
     private struct LiveAttempt: Equatable {
@@ -122,11 +178,16 @@ final class SubtitleTimingCoordinator: ObservableObject {
     private struct Batch {
         var effects: [SubtitleTimingEffect]
         var resetFailed = false
+        /// The machine before a viewer change, put back when the change's prepared file cannot be shown.
+        var undo: SubtitleTimingMachine?
+        /// The pick of a mount event, offered again without prepared files when its saved ratio cannot be shown.
+        var restoring: SubtitleTimingMount?
     }
 
     private enum Waiting {
         case reset(ticket: Int)
         case mount(ticket: Int, url: String?, attempt: Int?, standalone: Bool)
+        case prepared(ticket: Int)
     }
 
     private struct PendingSave {
@@ -146,15 +207,28 @@ final class SubtitleTimingCoordinator: ObservableObject {
     private var pendingSave: PendingSave?
     /// Prepared subtitle files written for the current load; removed when the next load starts.
     private var localFiles: [URL] = []
+    /// One mounted prepared file per (subtitle, base) in this load (design 5.7).
+    private var ledger: SubtitleMountLedger
+    /// N_SUB_LIMIT is said once per load.
+    private var limitShown = false
+    /// The frame rate list under R_RATIO is open.
+    private var ratioListOpen = false
+    /// Advances with every load and player, so a track mounted for an older one is never recorded.
+    private var loadGeneration = 0
 
     init(settingOn: @escaping @MainActor () -> Bool = { true },
          communityGate: @escaping @MainActor () -> Bool = { true },
          defaults: UserDefaults = .standard,
-         timer: @escaping SubtitleTimingTimer = SubtitleTimingCoordinator.sleepingTimer) {
+         timer: @escaping SubtitleTimingTimer = SubtitleTimingCoordinator.sleepingTimer,
+         worker: @escaping SubtitleTimingWorker = SubtitleTimingCoordinator.detachedWorker,
+         ledger: SubtitleMountLedger = SubtitleMountLedger()) {
         self.settingOn = settingOn
         self.communityGate = communityGate
         self.defaults = defaults
         self.timer = timer
+        self.worker = worker
+        self.emptyLedger = ledger
+        self.ledger = ledger
         machine = SubtitleTimingMachine(context: SubtitleTimingContext(
             settingOn: true, communityGate: false, playerCanCheck: false, delayAvailable: false, postsCommunity: false))
         status = machine.statusText
@@ -169,6 +243,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         guard id != self.player else { return }
         self.player = id
         dropWorkInFlight()
+        startLedger()
         mounting?.rawOnScreen = false
         publish()
     }
@@ -178,10 +253,19 @@ final class SubtitleTimingCoordinator: ObservableObject {
     func didLoad(scope: SubtitleTimingScope?, profile: String?, resetsDelay: Bool) {
         flushSave()
         removeLocalFiles()
+        startLedger()
+        limitShown = false
         self.scope = scope
         self.profile = profile
         mounting = nil
+        ratioListOpen = false
         send(.load, extra: resetsDelay ? [.resetDelay] : [])
+    }
+
+    /// The player releases its files only at teardown, so the ledger lives as long as one load on one player.
+    private func startLedger() {
+        ledger = emptyLedger
+        loadGeneration &+= 1
     }
 
     /// A late identity fill: sets the scope and profile once when the load had none, changing no timing.
@@ -192,23 +276,35 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     /// A subtitle was picked and its file is ready (rule 1). `url` names it in the player's events; `mount`
     /// puts it on screen; `onMounted` runs once the file is on screen (the list releases its loading row).
+    /// `prepare` mounts its prepared timing files and `cues` reads its cues for the frame rate fix; without
+    /// both the fix is not offered and a saved one cannot be restored.
     func didMount(subtitleKey: String, kind: SubtitleMountKind, url: String?, eligible: Bool = true,
-                  mount: SubtitleTimingMountAction?, onMounted: (@MainActor () -> Void)? = nil) {
+                  mount: SubtitleTimingMountAction?, onMounted: (@MainActor () -> Void)? = nil,
+                  prepare: SubtitleTimingPreparedMountAction? = nil, cues: SubtitleTimingCueSource? = nil) {
         flushSave()
-        mounting = Mounting(subtitleKey: subtitleKey, url: url, action: mount, onMounted: onMounted)
+        ratioListOpen = false
+        mounting = Mounting(subtitleKey: subtitleKey, url: url, action: mount, onMounted: onMounted,
+                            prepare: prepare, cues: cues)
         let record = savedRecord(for: subtitleKey)
-        send(.mount(SubtitleTimingMount(subtitleKey: subtitleKey, kind: kind, eligible: eligible, record: record)))
+        var timingMount = SubtitleTimingMount(subtitleKey: subtitleKey, kind: kind, eligible: eligible, record: record)
+        timingMount.preparesFiles = prepare != nil && cues != nil
+        send(.mount(timingMount))
     }
 
     /// The player's mounted and verdict events. Events of another file or of a superseded attempt change nothing.
     func didReceive(_ event: PlayerSubtitleTimingEvent) {
         switch event {
         case .mounted(let url):
+            if let current = mounting, current.url == url {
+                port.adoptOriginal(url, SubtitleMountID(subtitleKey: current.subtitleKey, base: .original))
+            }
             guard case .mount(let current, let waitingURL, _, _)? = waiting, waitingURL == url else { return }
             mountFinished(true, ticket: current)
         case .verdict(let url, let verdict):
             guard let live = liveAttempt, live.url == url else { return }
             liveAttempt = nil
+            // The engine's corrected file is what a later hand change on a correction it cannot fold mounts.
+            if case .corrected(_, let file, _) = verdict, mounting?.url == url { mounting?.correctedFile = file }
             send(.verdict(attempt: live.number, verdict.attemptResult))
         }
     }
@@ -236,7 +332,14 @@ final class SubtitleTimingCoordinator: ObservableObject {
     /// Subtitles off, or the subtitle left the screen (rule 6).
     func subtitleEnded() {
         mounting = nil
+        ratioListOpen = false
         send(.subtitleOff)
+    }
+
+    /// A choice from the frame rate list: a ratio, or nil for Off (rule 4). The list closes.
+    func chooseRatio(_ ratio: SubtitleFrameRatio?) {
+        ratioListOpen = false
+        send(.chooseRatio(ratio))
     }
 
     /// Writes a debounced hand timing now (teardown, backgrounding).
@@ -247,6 +350,12 @@ final class SubtitleTimingCoordinator: ObservableObject {
     /// Writes a prepared subtitle to a private temporary file, for a player that mounts local files only. The
     /// files of a load are removed when the next load starts; the text never leaves the device.
     func makeLocalFile(_ data: Data, format: String) -> URL? {
+        guard let file = Self.writeLocalFile(data, format: format) else { return nil }
+        localFiles.append(file)
+        return file
+    }
+
+    nonisolated private static func writeLocalFile(_ data: Data, format: String) -> URL? {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("vortx-subtitle-timing", isDirectory: true)
         let suffix = ["srt", "vtt", "ass"].contains(format) ? format : "srt"
@@ -257,8 +366,12 @@ final class SubtitleTimingCoordinator: ObservableObject {
         } catch {
             return nil
         }
-        localFiles.append(file)
         return file
+    }
+
+    nonisolated private static func writePreparedFile(_ data: Data) -> SubtitleTimingPreparedFile? {
+        guard !data.isEmpty, let url = writeLocalFile(data, format: "srt") else { return nil }
+        return SubtitleTimingPreparedFile(url: url, bytes: data.count)
     }
 
     private func removeLocalFiles() {
@@ -282,9 +395,21 @@ final class SubtitleTimingCoordinator: ObservableObject {
         let external = kind?.isExternal ?? false
         let lines = machine.statusRows(delayAvailable: delay, externalActive: external)
         guard kind != nil else { return (lines, []) }
+        let prepares = machine.activeMount?.preparesFiles ?? false
         let rows = machine.rows(settingOn: settingOn(), delayAvailable: delay, externalActive: external)
-            .filter { Self.actionableRows.contains($0) }
+            .filter { Self.actionableRows.contains($0) && ($0 != .ratio || prepares) }
         return (lines, rows)
+    }
+
+    /// The frame rate list under R_RATIO while it is open: Off, then the six ratios, the active one selected.
+    func ratioChoices() -> [SubtitleTimingRatioChoice] {
+        guard ratioListOpen, page().rows.contains(.ratio) else { return [] }
+        var active: SubtitleFrameRatio?
+        if case .hand(let record) = machine.state, record.baseKind == .ratio { active = record.ratio }
+        let off = SubtitleTimingRatioChoice(ratio: nil, label: C.R_RATIO_OFF.text, selected: active == nil)
+        return [off] + SubtitleFrameRatio.allCases.map {
+            SubtitleTimingRatioChoice(ratio: $0, label: $0.label, selected: $0 == active)
+        }
     }
 
     /// The detail a row shows: the current hand value on the step rows.
@@ -297,6 +422,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         switch row {
         case .backToAutomatic, .removeHand: useAutomatic()
         case .useOriginal: useOriginal()
+        case .ratio: ratioListOpen.toggle()
         default:
             if let step = row.stepSeconds { nudge(step) }
         }
@@ -330,12 +456,21 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     private func send(_ event: SubtitleTimingEvent, extra: [SubtitleTimingEffect] = []) {
         refreshContext(for: event)
+        let before = machine
         let effects = machine.apply(event) + extra
         switch event {
         case .load, .mount, .subtitleOff: supersede()
         default: break
         }
-        if !effects.isEmpty { batches.append(Batch(effects: effects)) }
+        if !effects.isEmpty {
+            var batch = Batch(effects: effects)
+            switch event {
+            case .step, .toolDelta, .chooseRatio: batch.undo = before
+            case .mount(let mount): batch.restoring = mount
+            default: break
+            }
+            batches.append(batch)
+        }
         pump()
         publish()
     }
@@ -409,10 +544,8 @@ final class SubtitleTimingCoordinator: ObservableObject {
             port.applyDelay(seconds)
         case .mountRaw(let subtitleKey):
             mountRaw(subtitleKey)
-        case .mountPrepared:
-            // Prepared mounts (engine corrected, frame rate) arrive with task A6; until then the following delay
-            // write is shown on the original file, as before this wave.
-            break
+        case .mountPrepared(let subtitleKey, let base):
+            mountPrepared(subtitleKey, base: base)
         case .reselect(let id):
             _ = port.reselect(id)
         case .startAttempt(let subtitleKey, let attempt):
@@ -452,6 +585,127 @@ final class SubtitleTimingCoordinator: ObservableObject {
             timer(C.ATTEMPT_BUDGET_S) { [weak self] in self?.budgetExpired(attempt) }
         }
         action(attempt) { [weak self] mounted in self?.mountFinished(mounted, ticket: current) }
+    }
+
+    /// Puts a prepared timing file of the current pick on screen through the ledger (design 5.7): a file
+    /// already mounted in this load is selected again, a new one is written off the main actor and then
+    /// mounted. The pick's own file goes first, once, so its mount runs the pick's own bookkeeping. The effects
+    /// after this one (the delay write) wait until the player has the file on screen.
+    private func mountPrepared(_ subtitleKey: String, base: SubtitlePreparedBase) {
+        guard let current = mounting, current.subtitleKey == subtitleKey else {
+            // The pick this change was for has left the screen.
+            if !batches.isEmpty { batches[0].effects.removeAll() }
+            return
+        }
+        if !current.rawOnScreen, let action = current.action {
+            batches[0].effects.insert(.mountPrepared(subtitleKey: subtitleKey, base), at: 0)
+            launch(action, url: current.url, attempt: nil, standalone: false)
+            return
+        }
+        let id = SubtitleMountID(subtitleKey: subtitleKey, base: base.mountBase)
+        switch ledger.request(subtitleKey: subtitleKey, base: id.base, bytes: 0) {
+        case .reselect:
+            if !port.reselect(id) { preparedFailed(full: false) }
+        case .full:
+            preparedFailed(full: true)
+        case .add:
+            guard current.prepare != nil, let build = preparedFileBuilder(base, for: current) else {
+                preparedFailed(full: false)
+                return
+            }
+            let ticket = nextTicket()
+            let generation = loadGeneration
+            waiting = .prepared(ticket: ticket)
+            let written: @MainActor @Sendable (SubtitleTimingPreparedFile?) -> Void = { [weak self] file in
+                self?.preparedFileWritten(file, id: id, ticket: ticket, generation: generation)
+            }
+            worker(build, written)
+        }
+    }
+
+    /// The work that writes a prepared file: the verdict's corrected file as it came, or the pick's own cues
+    /// retimed by a frame ratio. Nil when there is nothing to write.
+    private func preparedFileBuilder(_ base: SubtitlePreparedBase,
+                                     for current: Mounting) -> (@Sendable () -> SubtitleTimingPreparedFile?)? {
+        switch base {
+        case .engineCorrected:
+            guard let data = current.correctedFile else { return nil }
+            let build: @Sendable () -> SubtitleTimingPreparedFile? = { Self.writePreparedFile(data) }
+            return build
+        case .ratio(let ratio):
+            guard let cues = current.cues else { return nil }
+            let build: @Sendable () -> SubtitleTimingPreparedFile? = {
+                guard let original = cues(), let retimed = SubtitleTimingMath.retimed(original, by: ratio),
+                      let data = SubtitleTimingMath.srt(retimed) else { return nil }
+                return Self.writePreparedFile(data)
+            }
+            return build
+        }
+    }
+
+    private func preparedFileWritten(_ file: SubtitleTimingPreparedFile?, id: SubtitleMountID, ticket finished: Int,
+                                     generation: Int) {
+        guard case .prepared(let current)? = waiting, current == finished else {
+            // A newer pick, load or player superseded this file: it is never mounted.
+            if let file { try? FileManager.default.removeItem(at: file.url) }
+            return
+        }
+        guard let file else {
+            waiting = nil
+            preparedFailed(full: false)
+            pump()
+            return
+        }
+        localFiles.append(file.url)
+        let decision = ledger.request(subtitleKey: id.subtitleKey, base: id.base, bytes: file.bytes)
+        guard decision == .add, let prepare = mounting?.prepare else {
+            waiting = nil
+            // Only the file's own size can fill the ledger here; nothing else changed since the first ask.
+            preparedFailed(full: decision == .full)
+            pump()
+            return
+        }
+        let mounted: SubtitleTimingTrackDone = { [weak self] track in
+            self?.preparedMounted(track, id: id, bytes: file.bytes, ticket: finished, generation: generation)
+        }
+        prepare(file.url, id, mounted)
+    }
+
+    private func preparedMounted(_ track: Int?, id: SubtitleMountID, bytes: Int, ticket finished: Int, generation: Int) {
+        // A file the player mounted stays until the load ends, so the ledger keeps it even when a newer pick
+        // superseded the change that asked for it.
+        if let track, generation == loadGeneration { ledger.record(id: track, for: id, bytes: bytes) }
+        guard case .prepared(let current)? = waiting, current == finished else { return }
+        waiting = nil
+        // Past the pick's own fences, a player refuses a prepared file when its subtitle file budget is spent.
+        if track == nil { preparedFailed(full: true) }
+        pump()
+    }
+
+    /// A prepared file that cannot be shown (design 5.7): the change that asked for it does not happen, and a
+    /// spent budget is said once per load.
+    private func preparedFailed(full: Bool) {
+        if full, !limitShown {
+            limitShown = true
+            show(SubtitleTimingLine(C.N_SUB_LIMIT))
+        }
+        guard !batches.isEmpty else { return }
+        let failed = batches.removeFirst()
+        if let undo = failed.undo {
+            // A viewer change: the subtitle and its timing stay exactly as they were. Changes queued after it
+            // were made from the state it left, so they go with it.
+            batches.removeAll()
+            machine = undo
+            if undo.state == .checking, let attempt = undo.pendingAttempt {
+                // The change cancelled the attempt on its way; that attempt ends unchecked.
+                followUp(.verdict(attempt: attempt, .engineUnavailable))
+            }
+        } else if var mount = failed.restoring {
+            // A saved frame rate fix this load cannot show: a restore failure on the pick's own file (H3).
+            batches.removeAll()
+            mount.preparesFiles = false
+            followUp(.mount(mount))
+        }
     }
 
     private func resetFinished(_ confirmed: Bool, ticket finished: Int) {

@@ -37,6 +37,9 @@ struct SubtitleTimingMount: Hashable, Sendable {
     let eligible: Bool
     /// The saved hand record for this release and subtitle key, if one exists.
     let record: SubtitleTimingRecord?
+    /// The player can mount prepared files for this subtitle (the frame rate fix); without them a saved ratio
+    /// cannot be shown and the fix is not offered.
+    var preparesFiles = true
 }
 
 /// A saved hand timing (design 5.9). The memory layer adds its own clock when it stores the record.
@@ -289,6 +292,10 @@ struct SubtitleTimingMachine: Sendable {
         self.context = context
     }
 
+    /// The attempt this machine is waiting for, if any. A coordinator that undoes a change made during
+    /// `checking` after the attempt was cancelled ends that attempt with it.
+    var pendingAttempt: Int? { liveAttempt }
+
     mutating func apply(_ event: SubtitleTimingEvent) -> [SubtitleTimingEffect] {
         switch event {
         case .load: return endSubtitle(newLoad: true)
@@ -329,7 +336,7 @@ struct SubtitleTimingMachine: Sendable {
         guard let saved = mount.record else {
             return effects + [.resetDelay] + raw + attemptOrOriginal()
         }
-        guard let record = restorable(saved, kind: mount.kind) else {
+        guard let record = restorable(saved, mount: mount) else {
             state = .original(.restoreFailed)
             return effects + [.resetDelay] + raw + [.showNotice(SubtitleTimingLine(C.N_RESTORE_FAILED))]
         }
@@ -343,15 +350,16 @@ struct SubtitleTimingMachine: Sendable {
     }
 
     /// The saved record on the grid when this load can show it, nil when it cannot (H3: a base
-    /// `automatic` is never rebuilt; an unknown ratio, a ratio on an embedded track, a value off the hand
-    /// bound, or a nonzero value on a player with no delay cannot be shown either).
-    private func restorable(_ record: SubtitleTimingRecord, kind: SubtitleMountKind) -> SubtitleTimingRecord? {
+    /// `automatic` is never rebuilt; an unknown ratio, a ratio on an embedded track or on a player without
+    /// prepared files, a value off the hand bound, or a nonzero value on a player with no delay cannot be shown
+    /// either).
+    private func restorable(_ record: SubtitleTimingRecord, mount: SubtitleTimingMount) -> SubtitleTimingRecord? {
         guard let tenths = record.handTenths, tenths.magnitude <= UInt64(Self.handBoundTenths),
               tenths == 0 || context.delayAvailable else { return nil }
         switch record.baseKind {
         case .automatic: return nil
         case .ratio:
-            guard kind.isExternal, record.ratio != nil else { return nil }
+            guard mount.kind.isExternal, mount.preparesFiles, record.ratio != nil else { return nil }
         case .none: break
         }
         return Self.record(tenths: tenths, base: record.baseKind, ratioId: record.baseKind == .ratio ? record.ratioId : nil,
@@ -502,7 +510,7 @@ struct SubtitleTimingMachine: Sendable {
     }
 
     private mutating func chooseRatio(_ ratio: SubtitleFrameRatio?) -> Effects {
-        guard let mount = activeMount, mount.kind.isExternal else { return [] }
+        guard let mount = activeMount, mount.kind.isExternal, mount.preparesFiles else { return [] }
         guard let ratio else { return ratioOff(mount) }
         if case .hand(let current) = state, current.baseKind == .ratio, current.ratio == ratio { return [] }
         guard let start = ratioStart(for: mount) else { return [] }

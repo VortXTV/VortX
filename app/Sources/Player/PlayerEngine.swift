@@ -263,6 +263,9 @@ protocol PlayerEngine: AnyObject {
         completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64?
     /// Selects again a file this player mounted for `id`, without mounting or aligning. False when unknown.
     func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool
+    /// The automatic path's raw file of `url` is on screen: keep its track as `id`, so a return from a prepared
+    /// file selects it again through `reselectMountedSubtitle`. Nothing when this player mounted no such file.
+    func adoptMountedSubtitle(url: String, as id: SubtitleMountID)
     func setAudioDelay(_ seconds: Double)
     func applySubtitleStyle()
 
@@ -353,6 +356,7 @@ extension PlayerEngine {
         return nil
     }
     func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool { false }
+    func adoptMountedSubtitle(url: String, as id: SubtitleMountID) {}
 
     /// Unsupported engines issue no automatic request; concrete MPV/AVKit conformers retire their own.
     func cancelAutomaticSubtitleAlignment(ifRequestGeneration request: UInt64) {}

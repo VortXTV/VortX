@@ -5194,6 +5194,7 @@ final class MPVMetalViewController: PlatformViewController {
                     await MainActor.run { [weak self] in
                         guard let self else { finish.finish(.superseded); return }
                         // The raw subtitle is drawn: announce it before its automatic attempt starts.
+                        self.automaticSubtitleTracks[url] = Int(exactly: receipt.trackID)
                         self.emitSubtitleTiming(self.subtitleTimingGate.mounted(url: url, request: original.request))
                         let verdictSlot = MPVSubtitleTimingVerdictSlot()
                         // Continue the SAME original operation. Calling public alignExternalSubtitle
@@ -5943,6 +5944,8 @@ final class MPVMetalViewController: PlatformViewController {
     private var mountedSubtitleTracks: [SubtitleMountID: Int] = [:]
     /// Their track ids, hidden from the subtitle list: the viewer sees one row per subtitle.
     private var preparedSubtitleTrackIDs: Set<Int> = []
+    /// The automatic path's raw files on screen in the current load, by identity URL, until adopted as a mount.
+    private var automaticSubtitleTracks: [String: Int] = [:]
     private var preparedSubtitleMountRequest: UInt64 = 0
 
     var retainedSubtitleReference: PlayerSubtitleReferenceSnapshot? {
@@ -5955,6 +5958,7 @@ final class MPVMetalViewController: PlatformViewController {
         subtitleReferenceRetention.load(nil)
         mountedSubtitleTracks = [:]
         preparedSubtitleTrackIDs = []
+        automaticSubtitleTracks = [:]
     }
 
     private func emitSubtitleTiming(_ event: PlayerSubtitleTimingEvent?) {
@@ -6059,6 +6063,11 @@ final class MPVMetalViewController: PlatformViewController {
         guard let track = mountedSubtitleTracks[id] else { return false }
         setSubtitleTrack(track, visible: true)
         return true
+    }
+
+    func adoptMountedSubtitle(url: String, as id: SubtitleMountID) {
+        guard let track = automaticSubtitleTracks[url] else { return }
+        mountedSubtitleTracks[id] = track
     }
 
     private func hidingPreparedSubtitleTracks(_ tracks: [MPVTrack]) -> [MPVTrack] {
