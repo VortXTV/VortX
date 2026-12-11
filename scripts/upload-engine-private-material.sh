@@ -11,25 +11,41 @@
 #
 #   --retain-dir DIR           builds prelocalize.zip (every *.a under DIR) and localized-objects.zip
 #                              (every vortx_ffi_localized*.o under DIR, left out when there is none),
-#                              both with paths relative to DIR. DIR must hold at least one archive.
+#                              both with paths relative to DIR. Only regular files inside DIR count: a
+#                              symlink is neither followed nor stored, and an unreadable directory fails
+#                              the run. DIR must hold at least one archive.
 #   --daemon-unstripped FILE   attaches the unstripped daemon as it is.
 #   --extra FILE               attaches FILE as it is (app dSYM zips, link maps). Repeatable.
 #   --purge                    empties DIR after a successful upload, and only then. Needs --retain-dir.
+#                              Refused before any gh call when the path reaches DIR through a symlink,
+#                              when DIR is / or is or holds the home dir, and when DIR holds a file whose
+#                              bytes would not be uploaded (neither zipped above nor attached by path), so
+#                              a forgotten --daemon-unstripped never deletes the only copy.
 #
 # Requires GH_TOKEN, a token that can write releases in REPO; without it the script exits 1 before any
-# gh call, so a run never falls back to some other stored credential. Before anything is created it
-# refuses an asset at or above VORTX_VAULT_MAX_ASSET_BYTES (default 2147483648, the release asset
-# limit), two assets with the same name, and a TAG that already has a release in REPO. Then it makes
-# exactly one `gh release create`. The caller owns tag uniqueness: every caller's tag ends in
-# -run<run_id>-a<run_attempt>, so a rerun never collides with retained material.
+# gh call, so a run never falls back to some other stored credential. Every gh call goes to github.com:
+# GH_HOST, the enterprise tokens and the debug settings are dropped and the repository is named as
+# github.com/OWNER/REPO, so no inherited setting sends the token or the material elsewhere or into the
+# log. Before anything is created it refuses an asset at or above VORTX_VAULT_MAX_ASSET_BYTES (default
+# 2147483648, the release asset limit), two assets with the same name, an asset path gh would read as a
+# label or a pattern, a REPO whose visibility is not private, and a TAG that already has a release in
+# REPO. Then it makes exactly one `gh release create`. The caller owns tag uniqueness: every caller's tag
+# ends in -run<run_id>-a<run_attempt>, so a rerun never collides with retained material.
 #
 # On success stdout is exactly `vault upload: <repo> <tag> <n> assets`. Nothing else reaches stdout,
 # so no name from the retain dir does either; diagnostics go to stderr. Archives built here are removed
 # from the runner on every outcome.
 set -euo pipefail
 
+# A relative path resolves against the working directory, never against a CDPATH entry.
+unset CDPATH
+# GH_HOST picks the host for `-R OWNER/REPO` and `gh api`, the enterprise tokens authenticate other
+# hosts, and the debug settings log the HTTP traffic, upload bodies included, to the job log.
+unset GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_DEBUG DEBUG
+
 DEFAULT_MAX_ASSET_BYTES=2147483648
 NOTES='private engine debug material'
+HOST=github.com
 
 fail() {
   printf 'upload-engine-private-material: %s\n' "$*" >&2
@@ -91,12 +107,22 @@ max_bytes="${VORTX_VAULT_MAX_ASSET_BYTES:-$DEFAULT_MAX_ASSET_BYTES}"
 retain_physical=""
 if [ -n "$retain_dir" ]; then
   [ -d "$retain_dir" ] || fail "retain dir is not a directory: $retain_dir"
-  retain_physical="$(cd "$retain_dir" && pwd -P)" || fail "cannot resolve the retain dir: $retain_dir"
+  retain_physical="$(cd -P -- "$retain_dir" && pwd -P)" || fail "cannot resolve the retain dir: $retain_dir"
   if [ "$purge" = 1 ]; then
-    # Purging through a link would empty whatever it points at, and a root or home dir is never a retain dir.
+    # Purging through a link would empty whatever it points at. The path as given must name the directory
+    # itself: no symlinked component, and no '.' or '..' that walks through one.
     [ ! -L "${retain_dir%/}" ] || fail "refusing to purge a symlinked retain dir: $retain_dir"
-    case "$retain_physical" in
-      / | "${HOME:-/}") fail "refusing to purge $retain_physical" ;;
+    retain_logical="$(cd -L -- "$retain_dir" && pwd -L)" || fail "cannot resolve the retain dir: $retain_dir"
+    [ "$retain_logical" = "$retain_physical" ] ||
+      fail "refusing to purge a retain dir reached through a symlink: $retain_dir"
+    # A root dir, or one that is or holds the home dir, is never a retain dir.
+    [ "$retain_physical" != / ] || fail "refusing to purge /"
+    home_physical=""
+    if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+      home_physical="$(cd -P -- "$HOME" && pwd -P)" || fail "cannot resolve the home directory"
+    fi
+    case "$home_physical/" in
+      "$retain_physical"/*) fail "refusing to purge $retain_physical: it is or holds the home directory" ;;
     esac
   fi
 fi
@@ -115,44 +141,63 @@ trap 'rm -rf "$stage"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# zip_matching ROOT OUT PATTERN: zip every regular file under ROOT whose name matches PATTERN, with paths
-# relative to ROOT, and print how many. Symlinks are neither followed nor stored. Writes OUT only when
-# something matched. An unreadable directory fails instead of being skipped.
-zip_matching() {
+# archive_retain ROOT STAGE ATTACHED...: one walk of ROOT. Zips every regular *.a into STAGE/prelocalize.zip
+# and every regular vortx_ffi_localized*.o into STAGE/localized-objects.zip, with paths relative to ROOT,
+# writing a zip only when something matched. Prints three counts: archives, objects, and the files left,
+# those that are neither zipped, nor a symlink, nor one of the ATTACHED paths (what --purge would delete
+# without uploading). A symlink is neither followed nor stored, so nothing outside ROOT is read, and an
+# unreadable directory fails instead of being skipped.
+archive_retain() {
   python3 -I -c '
 import fnmatch, os, sys, zipfile
 
-root, out, pattern = sys.argv[1:4]
+root, stage = sys.argv[1:3]
+attached = {os.path.realpath(path) for path in sys.argv[3:]}
 
 def refuse(error):
     raise error
 
-found = []
+archives, objects, left = [], [], 0
 for base, dirs, files in os.walk(root, onerror=refuse):
     dirs.sort()
-    for name in files:
+    for name in sorted(files):
         path = os.path.join(base, name)
-        if fnmatch.fnmatchcase(name, pattern) and os.path.isfile(path) and not os.path.islink(path):
-            found.append(os.path.relpath(path, root))
-found.sort()
-if found:
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
-        for relative in found:
-            archive.write(os.path.join(root, relative), relative)
-print(len(found))
-' "$1" "$2" "$3"
+        if os.path.islink(path):
+            continue
+        relative = os.path.relpath(path, root)
+        if os.path.isfile(path) and fnmatch.fnmatchcase(name, "*.a"):
+            archives.append(relative)
+        elif os.path.isfile(path) and fnmatch.fnmatchcase(name, "vortx_ffi_localized*.o"):
+            objects.append(relative)
+        elif os.path.realpath(path) not in attached:
+            left += 1
+
+for found, out in ((archives, "prelocalize.zip"), (objects, "localized-objects.zip")):
+    if found:
+        with zipfile.ZipFile(os.path.join(stage, out), "w", zipfile.ZIP_DEFLATED) as archive:
+            for relative in found:
+                archive.write(os.path.join(root, relative), relative)
+print(len(archives), len(objects), left)
+' "$@"
 }
 
 assets=()
 if [ -n "$retain_dir" ]; then
   command -v python3 >/dev/null 2>&1 || fail "python3 not found on PATH"
-  count="$(zip_matching "$retain_physical" "$stage/prelocalize.zip" '*.a')" ||
-    fail "could not archive the prelocalize archives"
-  [ "$count" -gt 0 ] || fail "the retain dir holds no prelocalize archive (*.a): $retain_dir"
+  attached=()
+  [ -z "$daemon" ] || attached+=("$daemon")
+  attached+=(${extras[@]+"${extras[@]}"})
+  counts="$(archive_retain "$retain_physical" "$stage" ${attached[@]+"${attached[@]}"})" ||
+    fail "could not archive the retain dir: $retain_dir"
+  [[ "$counts" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || fail "could not archive the retain dir: $retain_dir"
+  read -r archive_count object_count left_count <<< "$counts"
+  [ "$archive_count" -gt 0 ] || fail "the retain dir holds no prelocalize archive (*.a): $retain_dir"
+  if [ "$purge" = 1 ] && [ "$left_count" -gt 0 ]; then
+    fail "refusing to purge: $left_count file(s) in the retain dir would be deleted without being uploaded;" \
+      "attach them with --daemon-unstripped or --extra, or drop --purge"
+  fi
   assets+=("$stage/prelocalize.zip")
-  count="$(zip_matching "$retain_physical" "$stage/localized-objects.zip" 'vortx_ffi_localized*.o')" ||
-    fail "could not archive the localized objects"
-  [ "$count" -eq 0 ] || assets+=("$stage/localized-objects.zip")
+  [ "$object_count" -eq 0 ] || assets+=("$stage/localized-objects.zip")
 fi
 [ -z "$daemon" ] || assets+=("$daemon")
 assets+=(${extras[@]+"${extras[@]}"})
@@ -163,6 +208,11 @@ for asset in "${assets[@]}"; do
   name="$(basename "$asset")"
   # gh reads text after '#' as a display label, and GitHub rewrites other characters in asset names.
   [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "asset name not allowed: $name"
+  # gh splits the whole argument at its first '#' and takes file patterns, so a '#' or a pattern character
+  # anywhere in the path would upload some other file, or none, under another name.
+  case "$asset" in
+    *'#'* | *'*'* | *'?'* | *'['* | *'\'*) fail "asset path not allowed: $asset" ;;
+  esac
   case "$names" in
     *" $name "*) fail "duplicate asset name: $name" ;;
   esac
@@ -173,11 +223,15 @@ for asset in "${assets[@]}"; do
 done
 
 export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1
-if gh release view -R "$repo" -- "$tag" >/dev/null 2>&1; then
+# The material carries every engine symbol, so a public or internal repository never gets it.
+visibility="$(gh api --hostname "$HOST" "repos/$repo" --jq .visibility)" ||
+  fail "cannot read the visibility of $repo"
+[ "$visibility" = private ] || fail "vault repository is not private: $repo ($visibility)"
+if gh release view -R "$HOST/$repo" -- "$tag" >/dev/null 2>&1; then
   fail "vault release exists: $tag"
 fi
 # gh prints the release URL on stdout; keep it on stderr so stdout stays the one vault line.
-gh release create -R "$repo" --prerelease --title "$tag" --notes "$NOTES" -- "$tag" "${assets[@]}" >&2 ||
+gh release create -R "$HOST/$repo" --prerelease --title "$tag" --notes "$NOTES" -- "$tag" "${assets[@]}" >&2 ||
   fail "vault upload failed: $repo $tag"
 
 if [ "$purge" = 1 ]; then
