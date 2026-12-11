@@ -571,11 +571,6 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     /// Whether this record was queued by an account other than the one the last boundary named.
-    private func queuedByAnotherAccount(_ record: DownloadRecord) -> Bool {
-        guard case .account(let account)? = boundaryOwner, let queuedBy = record.ownerAccountID else { return false }
-        return queuedBy != account
-    }
-
     /// Delete a finished transfer's file when no record holds it: its record was removed while the system
     /// finished the transfer outside this process.
     private func discardUnrecordedFile(_ file: URL) {
@@ -1751,11 +1746,25 @@ extension DownloadManager: URLSessionDownloadDelegate {
                 if let dest, nativeStaging == nil { self.discardUnrecordedFile(dest) }
                 return
             }
-            if let record = self.store.record(id: id), self.queuedByAnotherAccount(record) {
-                // Found again by its file name, but another account queued it: it ends here, file included.
-                self.cancel(id: id)
-                if let dest, nativeStaging == nil { self.discardUnrecordedFile(dest) }
-                return
+            if let record = self.store.record(id: id) {
+                switch DownloadAccountBoundary.finish(self.boundaryItem(record), under: self.boundaryOwner) {
+                case .complete:
+                    break
+                case .retire:
+                    // Found again by its file name, but the owner of the device may not keep it: another
+                    // account queued it, or nobody can say who did. It ends here, file included.
+                    self.cancel(id: id)
+                    if let dest, nativeStaging == nil { self.discardUnrecordedFile(dest) }
+                    return
+                case .hold:
+                    // Its account is away: no bytes are kept on the device, and the record stays held for that
+                    // account, which starts it again when it signs in.
+                    if let dest, nativeStaging == nil { try? FileManager.default.removeItem(at: dest) }
+                    self.store.update(id: id) { $0.state = .paused; $0.heldForOwner = true }
+                    self.releaseNativeSource(id: id)
+                    self.clearTask(id: id)
+                    return
+                }
             }
             if let source = self.nativeSources[id], source.lease.isClosed || !source.owner.isCurrent {
                 self.failNativeSource(id: id)

@@ -108,7 +108,7 @@ enum AppleNativeDownloadLeaseTests {
                            "private func parkMacDownload(", "private func finishMacExternalTask(",
                            "func settleLaunchBoundary(", "func applyAccountBoundary(", "private func forgetAddress(",
                            "private func boundaryItem(", "private func mayTransfer(", "private func awaitsReconnection(", "private func admitAfterBoundary(",
-                           "private func queuedByAnotherAccount(", "private func discardUnrecordedFile(",
+                           "private func discardUnrecordedFile(",
                            "private func retryDownloadsAwaitingUnlock("] {
                 source += try function(manager, marker) + "\n"
             }
@@ -1054,6 +1054,36 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         await flush()
         check("the device owner's own transfer still completes with its file",
               finishing.store.record(id: ownLate.id)?.state == .completed && FileManager.default.fileExists(atPath: finishing.store.fileURL(for: ownLate).path))
+
+        // A transfer of the account that signed out, which the system finishes anyway: a background task that
+        // ended as the sign-out stopped it, found again by its file name.
+        VortXSyncManager.shared.sign(in: accountA)
+        let away = reset(); away.applyAccountBoundary(.account(accountID(accountA)))
+        let awayRecord = await queue(away, "away-finished")
+        VortXSyncManager.shared.sign(in: nil)
+        away.applyAccountBoundary(.signedOut)
+        let awayTask = URLSessionDownloadTask(id: 903); awayTask.taskDescription = awayRecord.localFilename
+        away.urlSession(away.backgroundSession, downloadTask: awayTask, didFinishDownloadingTo: try bytes("away-finished.bin"))
+        await flush()
+        check("while its account is away, a transfer the system finished keeps no file on the device",
+              !FileManager.default.fileExists(atPath: away.store.fileURL(for: awayRecord).path))
+        check("and stays paused and held for that account, with its address",
+              try away.store.record(id: awayRecord.id)?.state == .paused && held(away, awayRecord)
+                && away.store.record(id: awayRecord.id)?.remoteURL == "https://invalid.example/away-finished.mp4")
+        let askedWhileAway = asked(away)
+        VortXSyncManager.shared.sign(in: accountA)
+        away.applyAccountBoundary(.account(accountID(accountA)))
+        check("the account signing in again starts it again",
+              away.taskForRecord[awayRecord.id]?.started == true && requested(away, after: askedWhileAway).contains("away-finished.mp4"))
+        // The same after a launch that could not read the saved session: a held transfer stays held.
+        let unreadFinish = reset(); unreadFinish.store.records = away.store.records
+        unreadFinish.store.update(id: awayRecord.id) { $0.state = .paused; $0.heldForOwner = true; $0.taskIdentifier = nil }
+        let unreadTask = URLSessionDownloadTask(id: 904); unreadTask.taskDescription = awayRecord.localFilename
+        unreadFinish.urlSession(unreadFinish.backgroundSession, downloadTask: unreadTask, didFinishDownloadingTo: try bytes("unread-finished.bin"))
+        await flush()
+        check("a launch that could not read the saved session keeps a held transfer the system finished held, with no file",
+              try unreadFinish.store.record(id: awayRecord.id)?.state == .paused && held(unreadFinish, awayRecord)
+                && !FileManager.default.fileExists(atPath: unreadFinish.store.fileURL(for: awayRecord).path))
 
         // A launch that could not read the saved session names no owner. Until a boundary does, no account's
         // transfer, no held one and none whose owner is unknown starts or resumes; the signed-out device's own does.

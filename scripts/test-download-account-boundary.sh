@@ -198,18 +198,23 @@ check(ordered(finished, [
   'guard let id = self.recoverRecordID(for: downloadTask, on: session, filename: taskFilename) else {',
   'if let dest, nativeStaging == nil { self.discardUnrecordedFile(dest) }',
   'return',
-  'if let record = self.store.record(id: id), self.queuedByAnotherAccount(record) {',
+  'if let record = self.store.record(id: id) {',
+  'switch DownloadAccountBoundary.finish(self.boundaryItem(record), under: self.boundaryOwner) {',
+  'case .complete:',
+  'case .retire:',
   'self.cancel(id: id)',
   'if let dest, nativeStaging == nil { self.discardUnrecordedFile(dest) }',
   'return',
+  'case .hold:',
+  'if let dest, nativeStaging == nil { try? FileManager.default.removeItem(at: dest) }',
+  'self.store.update(id: id) { $0.state = .paused; $0.heldForOwner = true }',
+  'self.clearTask(id: id)',
+  'return',
   'if let source = self.nativeSources[id]',
-]), 'bytes the system finishes for a removed record, or for another account\'s record, are deleted before anything else reads them');
+]), 'bytes the system finishes for a removed record, another account\'s record or one whose account is away are deleted before anything else reads them');
 const discard = slice(manager, '    private func discardUnrecordedFile(_ file: URL) {', '\n    }\n');
 check(ordered(discard, ['guard !store.records.contains(where: {', '$0.localFilename == file.lastPathComponent', 'try? FileManager.default.removeItem(at: file)']),
   'a finished file is deleted only when no record holds it');
-const another = slice(manager, '    private func queuedByAnotherAccount(_ record: DownloadRecord) -> Bool {', '\n    }\n');
-check(ordered(another, ['guard case .account(let account)? = boundaryOwner, let queuedBy = record.ownerAccountID else { return false }', 'return queuedBy != account']),
-  'another account\'s record is one the account that owns the device did not queue');
 const forget = slice(manager, '    private func forgetAddress(id: UUID) {', '\n    }\n');
 check(ordered(forget, ['$0.headers = nil', 'if $0.remoteURL != Self.nativeSourceMarker { $0.remoteURL = "" }']),
   'forgetting an address drops the request headers and the resolved address, and keeps the marker that holds none');

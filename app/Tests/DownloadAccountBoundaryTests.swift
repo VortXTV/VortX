@@ -17,7 +17,9 @@
 //      saved session and the account signs in. A launch with no saved session keeps it as owned by nobody
 //      known: the signed-out device runs it, and no account ever takes it. Any other boundary ends it;
 //   6. only the owner a boundary named may start, resume or reconnect a transfer, and a launch that could
-//      not read who owns the device holds nothing back.
+//      not read who owns the device holds nothing back;
+//   7. a transfer the system finishes anyway completes only for an owner that may keep it. One whose account
+//      is away keeps no bytes and stays held for that account; one nobody here may keep ends.
 
 import Foundation
 
@@ -208,6 +210,32 @@ struct DownloadAccountBoundaryTests {
                "a launch that could not read who owns the device still runs what the signed-out device queued")
         expect(![mine, theirs, unknown, heldMine, heldGuest].contains { DownloadAccountBoundary.mayTransfer($0, under: nil) },
                "a launch that could not read who owns the device runs no account's transfer, no held one and none whose owner is unknown")
+
+        // 7. A transfer the system finishes anyway: a background task that ended outside this process, or
+        //    one that finished as a boundary stopped it.
+        for owner in [DownloadAccountBoundary.Owner.signedOut, .noAccount] {
+            expect(DownloadAccountBoundary.finish(heldMine, under: owner) == .hold
+                    && DownloadAccountBoundary.finish(mine, under: owner) == .hold,
+                   "while nobody is signed in, an account's transfer that finishes keeps nothing on the device and stays held for that account")
+            expect(DownloadAccountBoundary.finish(guest, under: owner) == .complete
+                    && DownloadAccountBoundary.finish(keptUnknown, under: owner) == .complete,
+                   "while nobody is signed in, the signed-out device's own transfer completes")
+            expect(DownloadAccountBoundary.finish(unknown, under: owner) == .retire,
+                   "while nobody is signed in, a transfer nobody can name and nobody kept ends with its file")
+        }
+        expect(DownloadAccountBoundary.finish(mine, under: .account("account-a")) == .complete
+                && DownloadAccountBoundary.finish(heldMine, under: .account("account-a")) == .complete
+                && DownloadAccountBoundary.finish(guest, under: .account("account-a")) == .complete,
+               "the account that owns the device keeps its own transfer and the one the signed-out device gave it")
+        expect(DownloadAccountBoundary.finish(theirs, under: .account("account-a")) == .retire
+                && DownloadAccountBoundary.finish(keptUnknown, under: .account("account-a")) == .retire,
+               "another account's transfer, or one nobody can name, ends with its file")
+        expect(DownloadAccountBoundary.finish(heldMine, under: nil) == .hold
+                && DownloadAccountBoundary.finish(heldGuest, under: nil) == .hold,
+               "a launch that could not read who owns the device keeps a held transfer held, with nothing kept")
+        expect(DownloadAccountBoundary.finish(mine, under: nil) == .complete
+                && DownloadAccountBoundary.finish(guest, under: nil) == .complete,
+               "and completes any other: its owner is most likely the one whose session it could not read")
 
         // Nothing to do is nothing done.
         let settled = [

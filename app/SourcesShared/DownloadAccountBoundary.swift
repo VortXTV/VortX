@@ -143,6 +143,31 @@ enum DownloadAccountBoundary {
         return queuedBy == account
     }
 
+    /// What a transfer the system finished anyway becomes: a background task that ended outside this process,
+    /// or one that finished as a boundary stopped it.
+    enum Finish: Equatable, Sendable {
+        /// The owner of the device may keep it: it completes with its file.
+        case complete
+        /// Its account is away: no bytes are kept on the device, and it stays held for that account, which
+        /// starts it again when it signs in.
+        case hold
+        /// Nobody here may keep it: it ends, file included.
+        case retire
+    }
+
+    /// A launch that could not read the saved session proves nothing about who owns the device: a held
+    /// transfer stays held, and any other completes, since its owner is most likely the one whose session
+    /// could not be read. Otherwise a transfer the owner may run completes; an account's transfer while
+    /// nobody is signed in is held for it, and anything else ends.
+    static func finish(_ item: Item, under owner: Owner?) -> Finish {
+        guard let owner else { return item.isHeld ? .hold : .complete }
+        if mayTransfer(item, under: owner) { return .complete }
+        switch owner {
+        case .signedOut, .noAccount: return item.ownerAccountID == nil ? .retire : .hold
+        case .account: return .retire
+        }
+    }
+
     /// Whether this boundary names the first owner this process learns. `launchOwner` is the owner the saved
     /// session named at launch, nil when the launch could not read it; `previous` is the owner the last
     /// boundary named, nil before any. A boundary that replaces the launch owner before it was applied is
