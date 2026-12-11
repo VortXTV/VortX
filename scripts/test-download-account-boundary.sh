@@ -142,8 +142,8 @@ check(ordered(apply, [
   'if case .account(let account) = owner {',
   'store.update(ids: plan.claim) { $0.ownerAccountID = account; $0.queuedSignedOut = nil }',
   'store.update(ids: plan.keepUnknown) { $0.ownerUnknown = true }',
-  'store.update(ids: plan.resumeHeld) { $0.heldForOwner = nil }',
-  'for id in plan.resumeHeld where store.record(id: id)?.state == .paused { resume(id: id) }',
+  'if DownloadAccountBoundary.isCredentialOwner(owner, credentialAccountID: credentialOwnerAccountID) {',
+  'resumeHeld(plan.resumeHeld)',
 ]) && count(apply, 'store.update(id:') === 1,
   'the download manager names the new owner first, takes every ending or held transfer out of the queue, then holds, retires, forgets, claims and restarts exactly what the policy planned, writing the index once for each kind of change');
 // The process can stop after any write. What a boundary ends of the records nobody named is recorded as owned
@@ -160,7 +160,7 @@ check(ordered(disown, ['store.update(ids: ids) {', '$0.ownerUnknown = true', '$0
   && count(disown, 'store.') === 1,
   'disowning records a transfer as owned by nobody known and forgets its address and headers in one write');
 const firstWrite = apply.indexOf('disown(plan.disown)');
-check(firstWrite >= 0 && ['store.update(', 'pause(id: id)', 'cancel(id: id)', 'forgetAddress(', 'resume(id: id)']
+check(firstWrite >= 0 && ['store.update(', 'pause(id: id)', 'cancel(id: id)', 'forgetAddress(', 'resumeHeld(']
     .every(later => apply.indexOf(later) > firstWrite),
   'a boundary disowns what it ends of the records nobody named before any other write, pause, removal or restart');
 const prepare = slice(manager, '    func prepareAccountBoundary(_ owner: DownloadAccountBoundary.Owner) {', '\n    }\n');
@@ -190,7 +190,7 @@ check(ordered(apply, [
   'if ownerChanged { admitAfterBoundary(leavesSystemTask: false, admissionAsked: true) }',
   'boundaryHoldsAdmission = true',
   'store.update(ids: (plan.retire + plan.hold).filter { store.record(id: $0)?.state == .queued }) {',
-  'for id in plan.resumeHeld where store.record(id: id)?.state == .paused { resume(id: id) }',
+  'resumeHeld(plan.resumeHeld)',
   'boundaryHoldsAdmission = false',
   'let admissionAsked = boundaryDeferredAdmission || ownerChanged',
   'admitAfterBoundary(leavesSystemTask: leavesSystemTask, admissionAsked: admissionAsked)',
@@ -205,8 +205,8 @@ check(ordered(admit, [
 ]), 'the admission after a boundary waits for the reconnection pass to adopt what the system kept running');
 check(manager.includes('    private func fillAvailableSlots() {\n        settleLaunchBoundary()\n        guard !boundaryHoldsAdmission else {\n            boundaryDeferredAdmission = true\n            return\n        }\n        guard schedulerCoordinator.beginDrain() else { return }\n'),
   'while a boundary applies, a freed slot starts nothing and the boundary admits once when it is done');
-check(count(manager, 'boundaryHoldsAdmission = ') === 3 && count(manager, 'boundaryDeferredAdmission = ') === 3,
-  'only the boundary holds admission, and it always releases it');
+check(count(manager, 'boundaryHoldsAdmission = ') === 5 && count(manager, 'boundaryDeferredAdmission = ') === 4,
+  'only a boundary, and the credential owner agreeing with it again, hold admission, and each releases it');
 const awaits = slice(manager, '    private func awaitsReconnection(_ record: DownloadRecord) -> Bool {', '\n    }\n');
 check(ordered(awaits, ['guard record.state == .downloading, taskForRecord[record.id] == nil else { return false }', 'return true']),
   'a record the system still runs with no task in this process waits for the reconnection pass');
@@ -284,9 +284,19 @@ check(managerInit.includes(ownerObserver)
 const ownerChange = slice(manager, '    private func credentialOwnerDidChange() {', '\n    }\n');
 check(ordered(ownerChange, [
   'guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return }',
+  'if let boundaryOwner {',
+  'boundaryHoldsAdmission = true',
+  'resumeHeld(boundaryPlan(for: boundaryOwner).resumeHeld)',
+  'boundaryHoldsAdmission = false',
+  'boundaryDeferredAdmission = false',
   'retryDownloadsAwaitingUnlock()',
   'admitAfterBoundary(leavesSystemTask: false, admissionAsked: true)',
-]), 'once the credential owner is the owner the last boundary named again, what waited for it starts');
+]), 'once the credential owner is the owner the last boundary named again, what waited for it starts, held transfers included');
+// A boundary clears the held mark only when the transfer can start again: with its account's credentials bound.
+const resumeHeld = slice(manager, '    private func resumeHeld(_ ids: [UUID]) {', '\n    }\n');
+check(ordered(resumeHeld, ['store.update(ids: ids) { $0.heldForOwner = nil }', 'for id in ids where store.record(id: id)?.state == .paused { resume(id: id) }'])
+  && count(manager, 'resumeHeld(') === 3 && count(manager, '$0.heldForOwner = nil') === 1,
+  'a held transfer loses its mark only where it starts again, at a boundary or a bind that names its account with its credentials bound');
 const start = slice(manager, '    private func startQueued(_ record: DownloadRecord) -> DownloadStartDisposition {', '\n    }\n');
 check(ordered(start, ['guard record.state == .queued else { return .deferred }', 'guard mayTransfer(record) else { return .deferred }', 'URL(string: record.remoteURL)']),
   'the one task starter starts nothing the owner of the device may not run, before it reads an address');

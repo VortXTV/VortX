@@ -109,7 +109,7 @@ enum AppleNativeDownloadLeaseTests {
                            "func settleLaunchBoundary(", "func applyAccountBoundary(", "func prepareAccountBoundary(",
                            "private func boundaryPlan(", "private func disown(", "private func forgetAddress(",
                            "private func boundaryItem(", "private func mayTransfer(", "private func awaitsReconnection(", "private func admitAfterBoundary(",
-                           "private var credentialOwnerAccountID:", "private func credentialOwnerDidChange(",
+                           "private var credentialOwnerAccountID:", "private func credentialOwnerDidChange(", "private func resumeHeld(",
                            "private func discardUnrecordedFile(",
                            "private func retryDownloadsAwaitingUnlock("] {
                 source += try function(manager, marker) + "\n"
@@ -1392,6 +1392,36 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("once the credentials bind to the account the boundary named, what waited starts",
               restored.taskForRecord[restoredQueued.id]?.started == true && restored.taskForRecord[restoredParked.id]?.started == true
                 && !restored.awaitingUnlockRetry.contains(restoredParked.id) && Set(requested(restored)) == ["restored-queued.mp4", "restored-parked.mp4"])
+        VortXSyncManager.shared.launchDownloadOwner = nil
+        // The same launch with a transfer its account's sign-out held. The launch boundary names the account, but
+        // a held transfer starts again only with that account's credentials bound: until then it stays held, with
+        // its line, and the bind starts it again from its address.
+        VortXSyncManager.shared.sign(in: accountA)
+        let heldSource = reset(); heldSource.maxConcurrentDownloads = 0; heldSource.applyAccountBoundary(.account(accountID(accountA)))
+        let heldRow = await queue(heldSource, "retry-held")
+        VortXSyncManager.shared.sign(in: nil)
+        heldSource.applyAccountBoundary(.signedOut)
+        let heldIndex = heldSource.store.records
+        VortXSyncManager.shared.launchDownloadOwner = .account(accountID(accountA))
+        let heldRestored = reset(); heldRestored.maxConcurrentDownloads = 2; heldRestored.store.records = heldIndex
+        heldRestored.settleLaunchBoundary()
+        heldRestored.fillAvailableSlots()
+        heldRestored.resume(id: heldRow.id)
+        let heldAtLaunch = try held(heldRestored, heldRow)
+        check("a launch whose saved account's credentials are not bound yet keeps what its sign-out held held, with its line, and requests nothing",
+              heldAtLaunch && heldRestored.store.record(id: heldRow.id)?.state == .paused && asked(heldRestored) == 0)
+        VortXSyncManager.shared.sign(in: accountB)
+        heldRestored.credentialOwnerDidChange()
+        await flush()
+        let heldForOther = try held(heldRestored, heldRow)
+        check("a change of credential owner to another account leaves it held and requests nothing",
+              heldForOther && heldRestored.taskForRecord[heldRow.id] == nil && asked(heldRestored) == 0)
+        VortXSyncManager.shared.sign(in: accountA)
+        heldRestored.credentialOwnerDidChange()
+        await flush()
+        let heldAfterBind = try held(heldRestored, heldRow)
+        check("once the credentials bind to that account, the held download starts again from its address and is held no more",
+              !heldAfterBind && heldRestored.taskForRecord[heldRow.id]?.started == true && requested(heldRestored) == ["retry-held.mp4"])
         VortXSyncManager.shared.launchDownloadOwner = nil
         print("Native download fixture: \(failures) failures")
         exit(failures == 0 ? 0 : 1)

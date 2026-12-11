@@ -539,9 +539,11 @@ final class DownloadManager: NSObject, ObservableObject {
             store.update(ids: plan.claim) { $0.ownerAccountID = account; $0.queuedSignedOut = nil }
         }
         store.update(ids: plan.keepUnknown) { $0.ownerUnknown = true }
-        store.update(ids: plan.resumeHeld) { $0.heldForOwner = nil }
-        // One that failed while held (a native source that closed) keeps its own retry state.
-        for id in plan.resumeHeld where store.record(id: id)?.state == .paused { resume(id: id) }
+        // A held transfer starts again only with its account's credentials bound, as when a restored session's
+        // bind waits for a retry. Until then it stays held, with its line, and the bind starts it again.
+        if DownloadAccountBoundary.isCredentialOwner(owner, credentialAccountID: credentialOwnerAccountID) {
+            resumeHeld(plan.resumeHeld)
+        }
         boundaryHoldsAdmission = false
         let admissionAsked = boundaryDeferredAdmission || ownerChanged
         boundaryDeferredAdmission = false
@@ -640,11 +642,27 @@ final class DownloadManager: NSObject, ObservableObject {
 
     /// The credential owner changed. Once it is the owner the last boundary named again, as when a restored
     /// session's credentials bind on a retry after the launch boundary named that account, what waited for it
-    /// starts: the retry after an unlock, and the queue. Before that, nothing changes.
+    /// starts: what that boundary left held for the account, the retry after an unlock, and the queue. Before
+    /// that, nothing changes.
     private func credentialOwnerDidChange() {
         guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return }
+        if let boundaryOwner {
+            // Restarted like at the boundary: no slot is filled until the one admission below.
+            boundaryHoldsAdmission = true
+            resumeHeld(boundaryPlan(for: boundaryOwner).resumeHeld)
+            boundaryHoldsAdmission = false
+            boundaryDeferredAdmission = false
+        }
         retryDownloadsAwaitingUnlock()
         admitAfterBoundary(leavesSystemTask: false, admissionAsked: true)
+    }
+
+    /// What a boundary held for the account that owns the device again starts again: the held mark goes, and
+    /// each one still paused resumes. One that failed while held (a native source that closed) keeps its own
+    /// retry state.
+    private func resumeHeld(_ ids: [UUID]) {
+        store.update(ids: ids) { $0.heldForOwner = nil }
+        for id in ids where store.record(id: id)?.state == .paused { resume(id: id) }
     }
 
     private func forgetAddress(ids: [UUID]) {
