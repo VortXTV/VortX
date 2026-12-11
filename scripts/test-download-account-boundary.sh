@@ -243,6 +243,31 @@ check(manager.includes('    private var boundaryOwner: DownloadAccountBoundary.O
 const may = slice(manager, '    private func mayTransfer(_ record: DownloadRecord) -> Bool {', '\n    }\n');
 check(may.includes('DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner)'),
   'whether a transfer may run is the policy\'s answer for that owner');
+// An account binds its credentials before the boundary for it applies, and an adoption can stop in between.
+// Every start path asks first whether the owner the last boundary named is the credential owner now.
+check(ordered(may, [
+  'guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return false }',
+  'return DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner)',
+]), 'nothing starts, resumes or retries while the owner the last boundary named is not the credential owner');
+const credentialAccount = slice(manager, '    private var credentialOwnerAccountID: String? {', '\n    }\n');
+check(ordered(credentialAccount, [
+  'switch CredentialScopeRegistry.shared.capture().scope {',
+  'case .signedOutDevice: return nil',
+  'case .account(let id): return id.uuidString.lowercased()',
+]), 'the credential owner is compared as a boundary names it: no account for the signed-out device, else its lower-case id');
+const managerInit = slice(manager, '    override init() {', '\n    }\n');
+const ownerObserver = 'NotificationCenter.default.addObserver(forName: VortXSyncManager.credentialScopeDidChangeNote,';
+check(managerInit.includes(ownerObserver)
+  && managerInit.indexOf(ownerObserver) < managerInit.indexOf('#if canImport(UIKit)')
+  && ordered(managerInit.slice(managerInit.indexOf(ownerObserver)), ['queue: .main) { [weak self] _ in', 'Task { @MainActor in self?.credentialOwnerDidChange() }'])
+  && count(manager, 'credentialOwnerDidChange()') === 2,
+  'every change of credential owner reaches the download manager on every platform, on a later main turn');
+const ownerChange = slice(manager, '    private func credentialOwnerDidChange() {', '\n    }\n');
+check(ordered(ownerChange, [
+  'guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return }',
+  'retryDownloadsAwaitingUnlock()',
+  'admitAfterBoundary(leavesSystemTask: false, admissionAsked: true)',
+]), 'once the credential owner is the owner the last boundary named again, what waited for it starts');
 const start = slice(manager, '    private func startQueued(_ record: DownloadRecord) -> DownloadStartDisposition {', '\n    }\n');
 check(ordered(start, ['guard record.state == .queued else { return .deferred }', 'guard mayTransfer(record) else { return .deferred }', 'URL(string: record.remoteURL)']),
   'the one task starter starts nothing the owner of the device may not run, before it reads an address');

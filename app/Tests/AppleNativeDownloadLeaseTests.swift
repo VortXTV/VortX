@@ -108,6 +108,7 @@ enum AppleNativeDownloadLeaseTests {
                            "private func parkMacDownload(", "private func finishMacExternalTask(",
                            "func settleLaunchBoundary(", "func applyAccountBoundary(", "private func forgetAddress(",
                            "private func boundaryItem(", "private func mayTransfer(", "private func awaitsReconnection(", "private func admitAfterBoundary(",
+                           "private var credentialOwnerAccountID:", "private func credentialOwnerDidChange(",
                            "private func discardUnrecordedFile(",
                            "private func retryDownloadsAwaitingUnlock("] {
                 source += try function(manager, marker) + "\n"
@@ -1249,6 +1250,75 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("and the next retry after an unlock resumes the parked one",
               saving.taskForRecord[parked.id]?.started == true && saving.store.record(id: parked.id)?.state == .downloading
                 && !saving.awaitingUnlockRetry.contains(parked.id) && requested(saving) == ["unread-self-heal.mp4", "unread-parked.mp4"])
+
+        // An account taking the device binds its credentials before the boundary for it applies, and the
+        // adoption can stop in between. While the credential owner is not the owner the last boundary named,
+        // nothing starts, resumes or retries after an unlock, for either account: everything waits as it was.
+        VortXSyncManager.shared.sign(in: accountA)
+        let racing = reset(); racing.maxConcurrentDownloads = 0; racing.applyAccountBoundary(.account(accountID(accountA)))
+        let racingQueued = await queue(racing, "racing-queued")
+        let racingPaused = await queue(racing, "racing-paused")
+        racing.store.update(id: racingPaused.id) { $0.state = .paused }
+        let racingParked = await queue(racing, "racing-parked")
+        racing.store.update(id: racingParked.id) { $0.state = .paused; $0.errorText = "racing-parked-line" }
+        racing.awaitingUnlockRetry.insert(racingParked.id)
+        VortXSyncManager.shared.sign(in: accountB)
+        let racingOwn = await queue(racing, "racing-own")
+        racing.maxConcurrentDownloads = 4
+        racing.fillAvailableSlots()
+        racing.resume(id: racingPaused.id)
+        racing.retryDownloadsAwaitingUnlock()
+        check("while another account's credentials are bound before the boundary for it applies, no transfer starts, resumes or retries",
+              [racingQueued, racingPaused, racingParked, racingOwn].allSatisfy { racing.taskForRecord[$0.id] == nil } && asked(racing) == 0)
+        check("and every one waits as it was, the parked one with its line and its retry",
+              racing.store.record(id: racingQueued.id)?.state == .queued && racing.store.record(id: racingPaused.id)?.state == .paused
+                && racing.store.record(id: racingParked.id)?.errorText == "racing-parked-line" && racing.awaitingUnlockRetry.contains(racingParked.id))
+        racing.applyAccountBoundary(.account(accountID(accountB)))
+        check("the boundary for the account that took the device ends the other account's transfers and starts its own",
+              [racingQueued, racingPaused, racingParked].allSatisfy { racing.store.record(id: $0.id) == nil }
+                && racing.taskForRecord[racingOwn.id]?.started == true && requested(racing) == ["racing-own.mp4"])
+        // The same while an account's credentials are bound over the signed-out device before its boundary.
+        VortXSyncManager.shared.sign(in: nil)
+        let guestRace = reset(); guestRace.maxConcurrentDownloads = 0; guestRace.applyAccountBoundary(.signedOut)
+        let guestRaceQueued = await queue(guestRace, "guest-race")
+        VortXSyncManager.shared.sign(in: accountA)
+        guestRace.maxConcurrentDownloads = 2
+        guestRace.fillAvailableSlots()
+        check("an account's credentials bound before the boundary for it applies start none of the signed-out device's transfers",
+              guestRace.taskForRecord[guestRaceQueued.id] == nil && asked(guestRace) == 0)
+        guestRace.applyAccountBoundary(.account(accountID(accountA)))
+        check("the boundary for that account gives it the signed-out device's transfer, which then starts",
+              guestRace.store.record(id: guestRaceQueued.id)?.ownerAccountID == accountID(accountA)
+                && guestRace.taskForRecord[guestRaceQueued.id]?.started == true && requested(guestRace) == ["guest-race.mp4"])
+        // A launch whose saved account's credentials bind only on a later retry: the launch boundary names the
+        // account before the credential owner does, so its transfers wait.
+        VortXSyncManager.shared.sign(in: accountA)
+        let restoredSource = reset(); restoredSource.maxConcurrentDownloads = 0; restoredSource.applyAccountBoundary(.account(accountID(accountA)))
+        let restoredQueued = await queue(restoredSource, "restored-queued")
+        let restoredParked = await queue(restoredSource, "restored-parked")
+        restoredSource.store.update(id: restoredParked.id) { $0.state = .paused; $0.errorText = "restored-parked-line" }
+        let restoredIndex = restoredSource.store.records
+        VortXSyncManager.shared.sign(in: nil)
+        VortXSyncManager.shared.launchDownloadOwner = .account(accountID(accountA))
+        let restored = reset(); restored.store.records = restoredIndex
+        restored.settleLaunchBoundary()
+        restored.fillAvailableSlots()
+        check("a launch whose saved account's credentials are not bound yet starts none of its transfers",
+              restored.taskForRecord[restoredQueued.id] == nil && restored.store.record(id: restoredQueued.id)?.state == .queued && asked(restored) == 0)
+        // Every change of credential owner is announced. One to another owner starts nothing; once the
+        // credentials bind to the owner the boundary named, what waited starts, the retry after an unlock too.
+        restored.awaitingUnlockRetry.insert(restoredParked.id)
+        VortXSyncManager.shared.sign(in: accountB)
+        restored.credentialOwnerDidChange()
+        check("a change of credential owner to another account starts nothing",
+              restored.taskForRecord[restoredQueued.id] == nil && restored.taskForRecord[restoredParked.id] == nil
+                && restored.awaitingUnlockRetry.contains(restoredParked.id) && asked(restored) == 0)
+        VortXSyncManager.shared.sign(in: accountA)
+        restored.credentialOwnerDidChange()
+        check("once the credentials bind to the account the boundary named, what waited starts",
+              restored.taskForRecord[restoredQueued.id]?.started == true && restored.taskForRecord[restoredParked.id]?.started == true
+                && !restored.awaitingUnlockRetry.contains(restoredParked.id) && Set(requested(restored)) == ["restored-queued.mp4", "restored-parked.mp4"])
+        VortXSyncManager.shared.launchDownloadOwner = nil
         print("Native download fixture: \(failures) failures")
         exit(failures == 0 ? 0 : 1)
         #endif

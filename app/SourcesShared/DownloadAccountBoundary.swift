@@ -146,6 +146,18 @@ enum DownloadAccountBoundary {
         return queuedBy == account
     }
 
+    /// Whether `owner`, the owner the last boundary named, is the owner whose credentials are bound now.
+    /// `credentialAccountID` is that account's id, nil for the signed-out device. An account binds its
+    /// credentials before the boundary for it applies, and a sign-out binds the signed-out device first, so
+    /// for a while the two differ, also for good when an adoption stops in between. Nothing starts, resumes
+    /// or reconnects then, for either owner: everything waits as it is until a boundary names the credential
+    /// owner. A sign-out, a launch with no saved session and one that could not read it are the signed-out
+    /// device's.
+    static func isCredentialOwner(_ owner: Owner?, credentialAccountID: String?) -> Bool {
+        guard case .account(let account)? = owner else { return credentialAccountID == nil }
+        return credentialAccountID == account
+    }
+
     /// What a transfer the system finished anyway becomes: a background task that ended outside this process,
     /// or one that finished as a boundary stopped it.
     enum Finish: Equatable, Sendable {

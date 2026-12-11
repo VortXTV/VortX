@@ -18,7 +18,8 @@
 //      no account ever takes it. A launch that could not read the saved session settles nothing, and no
 //      account signing in after it takes such a record, the same account included. Any other boundary ends it;
 //   6. only the owner a boundary named may start, resume or reconnect a transfer, and a launch that could
-//      not read who owns the device holds nothing back;
+//      not read who owns the device holds nothing back. Only while that owner is the one whose credentials
+//      are bound: between a change of credential owner and the boundary for it, nothing runs;
 //   7. a transfer the system finishes anyway completes only for an owner that may keep it. One whose account
 //      is away keeps no bytes and stays held for that account; one nobody here may keep ends.
 
@@ -225,6 +226,19 @@ struct DownloadAccountBoundaryTests {
                "a launch that could not read who owns the device still runs what the signed-out device queued")
         expect(![mine, theirs, unknown, heldMine, heldGuest].contains { DownloadAccountBoundary.mayTransfer($0, under: nil) },
                "a launch that could not read who owns the device runs no account's transfer, no held one and none whose owner is unknown")
+        // The owner the last boundary named and the owner whose credentials are bound now. An account binds its
+        // credentials before the boundary for it applies, and a sign-out binds the signed-out device first, so
+        // for a while they differ; nothing runs until they agree again.
+        expect(DownloadAccountBoundary.isCredentialOwner(accountA, credentialAccountID: "account-a"),
+               "an account's boundary is the credential owner while that account's credentials are bound")
+        expect(!DownloadAccountBoundary.isCredentialOwner(accountA, credentialAccountID: "account-b")
+                && !DownloadAccountBoundary.isCredentialOwner(accountA, credentialAccountID: nil),
+               "it is not while another account's or the signed-out device's credentials are bound")
+        let signedOutBoundaries: [DownloadAccountBoundary.Owner?] = [.signedOut, .noAccount, nil]
+        expect(signedOutBoundaries.allSatisfy { DownloadAccountBoundary.isCredentialOwner($0, credentialAccountID: nil) },
+               "a sign-out, a launch with no saved session and one that could not read it are the credential owner while the signed-out device's credentials are bound")
+        expect(!signedOutBoundaries.contains { DownloadAccountBoundary.isCredentialOwner($0, credentialAccountID: "account-a") },
+               "none of them is while an account's credentials are bound")
 
         // 7. A transfer the system finishes anyway: a background task that ended outside this process, or
         //    one that finished as a boundary stopped it.

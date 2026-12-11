@@ -304,6 +304,14 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         queueOrder = (UserDefaults.standard.array(forKey: Self.queueOrderDefaultsKey) as? [String])?
             .compactMap(UUID.init) ?? []
+        // A transfer waits while the credential owner is not the owner the last boundary named. Every change of
+        // credential owner is announced, so what waited starts once they agree again. Handled on a later main
+        // turn: the session manager announces one while it initializes, and admitting reads it, so that waits
+        // until it has.
+        NotificationCenter.default.addObserver(forName: VortXSyncManager.credentialScopeDidChangeNote,
+                                               object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.credentialOwnerDidChange() }
+        }
         #if canImport(UIKit)
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification,
@@ -586,9 +594,29 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     /// Whether this record's transfer may start or resume while the device has the owner the last boundary
-    /// named. Another account's transfer, and one held while its account is away, may not.
+    /// named. Another account's transfer, and one held while its account is away, may not. Nothing may while
+    /// that owner is not the one whose credentials are bound: between a change of credential owner and the
+    /// boundary for it, and after an adoption that stopped in between, everything waits as it is.
     private func mayTransfer(_ record: DownloadRecord) -> Bool {
-        DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner)
+        guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return false }
+        return DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner)
+    }
+
+    /// The account whose credentials are bound now, as a boundary names it; nil for the signed-out device.
+    private var credentialOwnerAccountID: String? {
+        switch CredentialScopeRegistry.shared.capture().scope {
+        case .signedOutDevice: return nil
+        case .account(let id): return id.uuidString.lowercased()
+        }
+    }
+
+    /// The credential owner changed. Once it is the owner the last boundary named again, as when a restored
+    /// session's credentials bind on a retry after the launch boundary named that account, what waited for it
+    /// starts: the retry after an unlock, and the queue. Before that, nothing changes.
+    private func credentialOwnerDidChange() {
+        guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return }
+        retryDownloadsAwaitingUnlock()
+        admitAfterBoundary(leavesSystemTask: false, admissionAsked: true)
     }
 
     private func forgetAddress(ids: [UUID]) {
