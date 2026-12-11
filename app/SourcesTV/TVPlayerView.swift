@@ -9172,6 +9172,8 @@ struct TVPlayerView: View {
     /// Puts a prepared external subtitle on screen for the timing coordinator. With an attempt number the
     /// player mounts the original file, reports it mounted, then runs the automatic attempt. Without one,
     /// libmpv mounts the original file and never aligns; the other players have one local mount and take it.
+    /// Without an attempt nothing may retime the file: AVPlayer aligns on its own whenever it holds an owner
+    /// and reports no verdict, so it is handed none. Aether never aligns and keeps its owner for its renderer.
     private func mountTimedLocalSubtitle(
         _ source: PlayerLocalSubtitleSource,
         subtitleKey: String,
@@ -9184,9 +9186,11 @@ struct TVPlayerView: View {
         attempt: Int?,
         completion: @escaping (PlayerExternalSubtitleSelectionResult) -> Void
     ) -> UInt64? {
+        let alignmentOwner: PlayerSubtitleAlignmentOwner? = attempt == nil && player is AVPlayerEngineController
+            ? nil : owner
         if attempt != nil || !(player is MPVMetalViewController) {
             let request = player.selectLocalExternalSubtitleAutomatically(source,
-                title: title, lang: lang, owner: owner,
+                title: title, lang: lang, owner: alignmentOwner,
                 expectedLoad: load, expectedRevision: revision, completion: completion)
             subtitleTimingAttemptRequest = attempt == nil ? nil : request
             return request

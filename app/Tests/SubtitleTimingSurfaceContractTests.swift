@@ -152,10 +152,14 @@ private func mountContract(_ value: String) -> Bool {
     ]) && manualPooled.contains("selectAutomaticPooledSubtitle(")
         && !manualPooled.contains("addExternalSubtitle(")
         && containsInOrder(mounter, [
+            "let alignmentOwner: PlayerSubtitleAlignmentOwner? = attempt == nil && player is AVPlayerEngineController",
+            "? nil : owner",
             "if attempt != nil || !(player is MPVMetalViewController)",
             "selectLocalExternalSubtitleAutomatically(",
+            "lang: lang, owner: alignmentOwner,",
             "mountPreparedLocalSubtitle(",
         ])
+        && !mounter.contains("owner: owner,")
         && !addon.contains("restoreSubtitleTimingOffsetIfReady") && !pooled.contains("restoreSubtitleTimingOffsetIfReady")
         && !value.contains("private func alignAddonSubtitle")
 }
@@ -351,6 +355,10 @@ enum SubtitleTimingSurfaceContractTests {
             requireRejectedMutant("14 \(surfaceName) older-store-restore", original: surface) {
                 insertAfter($0, marker: "private func selectAddonSubtitle(",
                             insertion: " /* SubtitleOffsetMemory.savedOffset */")
+            }
+            requireRejectedMutant("15 \(surfaceName) attempt-less-select-aligns", original: surface) {
+                replaceFirstAfter($0, marker: "private func mountTimedLocalSubtitle(",
+                                  old: "lang: lang, owner: alignmentOwner,", with: "lang: lang, owner: owner,")
             }
         }
 

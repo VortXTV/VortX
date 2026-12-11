@@ -213,6 +213,32 @@ enum SubtitlePoolClient {
         mounts += 1; request.completion(result)
     }
 }
+/// The AVPlayer engine aligns a local subtitle on its own whenever it is handed an owner, and reports no
+/// verdict for it. This double records whether an owner arrived and what the caller asked for.
+@MainActor final class AVPlayerEngineController: PlayerEngine {
+    var activeLoadToken: PlayerLoadToken? = .init()
+    var subtitleAlignmentRevision: UInt64? = 1
+    var ownersSeen: [Bool] = []
+    var preparedMounts = 0
+    var manualAdds = 0
+    func addExternalSubtitle(url: String, title: String, lang: String, completion: ((Bool) -> Void)?) {
+        manualAdds += 1; completion?(false)
+    }
+    func selectLocalExternalSubtitleAutomatically(_ source: PlayerLocalSubtitleSource,
+        title: String, lang: String, owner: PlayerSubtitleAlignmentOwner?,
+        expectedLoad: PlayerLoadToken, expectedRevision: UInt64,
+        completion: @escaping (PlayerExternalSubtitleSelectionResult) -> Void) -> UInt64? {
+        ownersSeen.append(owner != nil)
+        completion(owner == nil ? .selectedWithoutAlignment : .aligned)
+        return UInt64(ownersSeen.count)
+    }
+    func cancelAutomaticSubtitleAlignment(ifRequestGeneration: UInt64) {}
+    func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64? {
+        preparedMounts += 1
+        return nil
+    }
+}
 @MainActor final class Coordinator { var player: (any PlayerEngine)? = MPVMetalViewController() }
 @MainActor class HarnessState {
     let coordinator = Coordinator()
@@ -414,6 +440,24 @@ extension PooledPicking {
         expect(timing.answers == [true] && harness.addedPooledIDs.contains(7) && harness.subtitleLoadingURL == nil,
             "the original file on screen keeps the pick and releases the loading row")
     }
+    // AVPlayer aligns on its own whenever it holds an owner and reports no verdict. Without an attempt it takes
+    // the plain mount: no owner reaches it, so nothing is retimed behind a "could not check" status.
+    do {
+        let harness = make(); let player = AVPlayerEngineController()
+        harness.coordinator.player = player
+        let timing = harness.subtitleTiming
+        harness.selectPooledSubtitle(subtitle, auto: true)
+        await settle { TestTransport.pending.count == 1 }; TestTransport.finish(body)
+        await settle { timing.picks.count == 1 }; timing.runMount(attempt: nil)
+        expect(player.ownersSeen == [false] && player.preparedMounts == 0 && player.manualAdds == 0,
+            "without an attempt AVPlayer is never handed an owner")
+        expect(timing.answers == [true] && harness.addedPooledIDs.contains(7)
+            && harness.subtitleTimingAttemptRequest == nil,
+            "the plain mount keeps the pick and holds no attempt request")
+        timing.runMount(attempt: 1)
+        expect(player.ownersSeen == [false, true] && harness.subtitleTimingAttemptRequest == 2,
+            "only an attempt hands AVPlayer its owner")
+    }
     // Every original caller admission is exercised across a real async suspension.
     for mutation in 0..<8 {
         let harness = make(); let player = harness.coordinator.player as! MPVMetalViewController
@@ -511,7 +555,7 @@ extension PooledPicking {
         expect(player.mounts == 1 && harness.addedPooledIDs.contains(7) && timing.answers == [false, true],
             "successor retains its own authority")
     }
-    print("PASS actual \(label) pool callers: timing route, Data ownership, raw fallback, timing off, A-B-A, manual revision, engine, consent, cancellation")
+    print("PASS actual \(label) pool callers: timing route, Data ownership, raw fallback, timing off, AVPlayer owner, A-B-A, manual revision, engine, consent, cancellation")
 }
 @main struct TestMain {
     @MainActor static func main() async {
