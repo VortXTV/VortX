@@ -136,6 +136,12 @@ class SubtitleTimingMachineTest {
                 ShowNotice(SubtitleTimingText(SubtitleTimingNotice.N_RESTORE_FAILED))), effects)
             assertEquals(SubtitleTimingState.Original(SubtitleTimingOriginalReason.RESTORE_FAILED), machine.state)
         }
+        // A known ratio on a mount whose player cannot show prepared files for it cannot be rebuilt either (H3).
+        val known = SubtitleTimingRecord(3, SubtitleTimingBaseKind.RATIO, SubtitleFrameRatio.R24_25.id, 0, false)
+        val withoutFiles = SubtitleTimingMachine(context = LIBMPV)
+        assertEquals(listOf(CancelAttempt, ResetDelay, MountRaw("addon:A"), ShowNotice(SubtitleTimingText(SubtitleTimingNotice.N_RESTORE_FAILED))),
+            withoutFiles.apply(SubtitleTimingEvent.Mount("addon:A", SubtitleKind.ADDON, true, known, preparesFiles = false)))
+        assertEquals(SubtitleTimingState.Original(SubtitleTimingOriginalReason.RESTORE_FAILED), withoutFiles.state)
         // A frame rate choice made on a player with no delay is saved at zero and comes back on that player.
         val noDelay = SubtitleTimingMachine(context = LIBMPV.copy(delayAvailable = false))
         noDelay.apply(mount("addon:A"))

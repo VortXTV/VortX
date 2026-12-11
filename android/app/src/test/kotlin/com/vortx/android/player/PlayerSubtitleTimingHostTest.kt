@@ -8,6 +8,7 @@ import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleReferenceFacts
 import com.vortx.android.player.subtitles.SubtitleTimingBaseKind
 import com.vortx.android.player.subtitles.SubtitleTimingNotice
+import com.vortx.android.player.subtitles.SubtitleTimingOriginalReason
 import com.vortx.android.player.subtitles.SubtitleTimingRecord
 import com.vortx.android.player.subtitles.SubtitleTimingRow
 import com.vortx.android.player.subtitles.SubtitleTimingSession
@@ -494,6 +495,31 @@ class PlayerSubtitleTimingHostTest {
         val size = SubtitleTimingMath.srt(checkNotNull(SubtitleTimingMath.retimed(lines(1_000, 600_000), SubtitleFrameRatio.R24_25)))?.size
         assertTrue(port.calls.toString(), port.calls.contains("prepared addon:a ratio:r24_25 $size"))
         assertFalse(port.calls.contains("raw"))
+    }
+
+    @Test fun aSavedFrameRateFixThatThePlayerCannotShowIsARestoreFailureOnTheOriginalFile() = runBlocking {
+        // Design H3, as on Apple: the pick is mounted again without prepared files, so it ends in original
+        // (restore failed) on the original file with the delay reset. The saved delay is never written and the
+        // record is kept.
+        for (refusal in listOf(PlayerSubtitleMountResult.FULL, PlayerSubtitleMountResult.FAILED)) {
+            val port = FakePort().apply {
+                original = lines(1_000, 600_000)
+                preparedResult = refusal
+            }
+            val (host, session) = host(port)
+            val record = SubtitleTimingRecord(3, SubtitleTimingBaseKind.RATIO, SubtitleFrameRatio.R24_25.id, 0, folded = false)
+            host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = record, request = null) { port.calls += "raw" }
+            val size = SubtitleTimingMath.srt(checkNotNull(SubtitleTimingMath.retimed(lines(1_000, 600_000), SubtitleFrameRatio.R24_25)))?.size
+            assertEquals("$refusal", listOf("prepared addon:a ratio:r24_25 $size", "reset", "raw"), port.calls)
+            assertTrue("$refusal", port.saved.isEmpty())
+            assertEquals("$refusal", SubtitleTimingState.Original(SubtitleTimingOriginalReason.RESTORE_FAILED), session.timingState)
+            val ui = host.ui.value
+            assertEquals("$refusal", SubtitleTimingStatus.ST_RESTORE_FAILED, ui.statusRows.first().entry)
+            assertEquals("$refusal", SubtitleTimingNotice.N_RESTORE_FAILED, ui.notice?.entry)
+            assertNull("$refusal", ui.ratio)
+            assertEquals("$refusal", 0.0, ui.handSeconds, 0.0)
+            assertEquals("$refusal", "addon:a", ui.activeKey)
+        }
     }
 
     @Test fun aLinePickedAtAPauseSetsTheHandValueAndResumesOnlyAfterTheToolsOwnPause() = runBlocking {

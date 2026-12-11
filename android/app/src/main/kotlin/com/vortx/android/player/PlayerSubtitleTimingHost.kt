@@ -278,13 +278,23 @@ internal class PlayerSubtitleTimingHost(
         closeTools()
         if (keptLines?.first != key) keptLines = null
         if (ratioFile?.key != key) ratioFile = null
-        val effects = session.timing(SubtitleTimingEvent.Mount(key, kind, eligible, record)) { admit() && port.admits() }
+        val event = SubtitleTimingEvent.Mount(key, kind, eligible, record)
+        val effects = session.timing(event) { admit() && port.admits() }
         val token = request ?: Any()
         mountToken = token
         // Bound before the raw mount runs: the player may report on the request before the mount returns.
         attempt = effects.filterIsInstance<SubtitleTimingEffect.StartAttempt>().lastOrNull()
             ?.let { start -> request?.let { start.attempt to it } }
-        if (kind.isExternal) perform(effects, raw, token, bound = attempt != null) else perform(effects, token = token, pick = raw)
+        // H3: a saved frame rate fix whose prepared file the player cannot show is mounted again without prepared
+        // files, so it ends in original (restore failed) on the original file, as on Apple.
+        val withoutPrepared: () -> List<SubtitleTimingEffect> = {
+            session.timing(event.copy(preparesFiles = false)) { admit() && port.admits() }
+        }
+        if (kind.isExternal) {
+            perform(effects, raw, token, bound = attempt != null, withoutPrepared = withoutPrepared)
+        } else {
+            perform(effects, token = token, pick = raw)
+        }
     }
 
     /**
@@ -604,7 +614,8 @@ internal class PlayerSubtitleTimingHost(
      * replaced while it waited, and [bound] says the mount's request already carries the attempt. [pick] selects
      * a track of the video itself: once, right after the zero write was tried, or right after the cancel when the
      * mount restores a hand value and resets nothing (the same place as an external subtitle's raw mount).
-     * [undo] puts a viewer change back when the player cannot show the prepared file it mounts.
+     * [undo] puts a viewer change back when the player cannot show the prepared file it mounts, and
+     * [withoutPrepared] mounts a restoring pick again without prepared files in that case.
      */
     private suspend fun perform(
         effects: List<SubtitleTimingEffect>,
@@ -613,6 +624,7 @@ internal class PlayerSubtitleTimingHost(
         bound: Boolean = false,
         pick: (suspend () -> Unit)? = null,
         undo: Undo? = null,
+        withoutPrepared: (() -> List<SubtitleTimingEffect>)? = null,
     ) {
         var pending = effects
         var rawDone = false
@@ -636,15 +648,12 @@ internal class PlayerSubtitleTimingHost(
                     rawDone = true
                     raw()
                 }
-                is SubtitleTimingEffect.MountPrepared -> when (mountPrepared(effect, if (rawDone) null else raw)) {
-                    Prepared.SHOWN -> Unit
-                    Prepared.RAW -> rawDone = true
-                    // The change does not happen: no delay, save or post queued behind the file runs, and the
-                    // timing (with the attempt it would have cancelled) is put back unless a newer event moved on.
-                    Prepared.REFUSED -> if (undo != null) {
-                        pending = emptyList()
-                        if (session.restoreTiming(undo.timing)) attempt = undo.attempt
-                    }
+                is SubtitleTimingEffect.MountPrepared -> if (!mountPrepared(effect)) {
+                    // Nothing queued behind the file runs: no delay, save or post. A restoring pick is mounted
+                    // again without prepared files (H3); a viewer change does not happen, and the timing (with the
+                    // attempt it would have cancelled) is put back unless a newer event moved on.
+                    pending = withoutPrepared?.invoke() ?: emptyList()
+                    if (undo != null && session.restoreTiming(undo.timing)) attempt = undo.attempt
                 }
                 is SubtitleTimingEffect.Reselect -> reselect(effect, attemptFollows = pending.any { it is SubtitleTimingEffect.StartAttempt })
                 is SubtitleTimingEffect.StartAttempt -> if (!rawDone || !bound) pending = startAttempt(effect) + pending
@@ -687,11 +696,10 @@ internal class PlayerSubtitleTimingHost(
     }
 
     /**
-     * Mounts a prepared variant. In a mount with no file for it (no kept lines for a frame rate fix) the original
-     * file is mounted in its place so the subtitle is still on screen; elsewhere a file the player cannot show is
-     * refused, and a spent subtitle budget says so once per load.
+     * Mounts a prepared variant; false when the player cannot show it (no file for it, such as no kept lines for
+     * a frame rate fix, a failed mount, or a spent subtitle budget, which says so once per load).
      */
-    private suspend fun mountPrepared(effect: SubtitleTimingEffect.MountPrepared, raw: (suspend () -> Unit)?): Prepared {
+    private suspend fun mountPrepared(effect: SubtitleTimingEffect.MountPrepared): Boolean {
         val key = effect.subtitleKey
         val srt = when (val base = effect.base) {
             SubtitleMountBase.EngineCorrected -> corrected?.takeIf { it.first == key }?.second
@@ -700,17 +708,12 @@ internal class PlayerSubtitleTimingHost(
             SubtitleMountBase.Original -> null
         }
         return when (port.mountPrepared(effect.subtitleKey, effect.base, srt)) {
-            PlayerSubtitleMountResult.MOUNTED, PlayerSubtitleMountResult.RESELECTED, PlayerSubtitleMountResult.SUPERSEDED -> Prepared.SHOWN
+            PlayerSubtitleMountResult.MOUNTED, PlayerSubtitleMountResult.RESELECTED, PlayerSubtitleMountResult.SUPERSEDED -> true
             PlayerSubtitleMountResult.FULL -> {
                 showLimit()
-                Prepared.REFUSED
+                false
             }
-            PlayerSubtitleMountResult.FAILED -> if (raw != null) {
-                raw()
-                Prepared.RAW
-            } else {
-                Prepared.REFUSED
-            }
+            PlayerSubtitleMountResult.FAILED -> false
         }
     }
 
@@ -771,9 +774,6 @@ internal class PlayerSubtitleTimingHost(
     private class ShownLines(val base: ShownBase, val tenths: Long, val shown: List<TimedCue>, val original: List<TimedCue>?)
 
     private class RatioFile(val key: String, val ratio: SubtitleFrameRatio, val srt: ByteArray)
-
-    /** What a prepared file decided: shown, the original file mounted in its place, or not shown at all. */
-    private enum class Prepared { SHOWN, RAW, REFUSED }
 
     /** A viewer change's way back: the timing before it and the attempt it may cancel. */
     private class Undo(val timing: SubtitleTimingMachine.Snapshot, val attempt: Pair<Int, PlayerSubtitleSelection>?)

@@ -223,12 +223,17 @@ sealed interface SubtitleTimingEvent {
     /** A new load (source, episode, profile or account change, or teardown). */
     data object Load : SubtitleTimingEvent
 
-    /** A subtitle was picked; [record] is its saved hand timing, [eligible] whether the engine may check it. */
+    /**
+     * A subtitle was picked; [record] is its saved hand timing, [eligible] whether the engine may check it.
+     * [preparesFiles] is false when the player cannot show a prepared file for it, so a saved frame rate fix
+     * cannot be shown (H3).
+     */
     data class Mount(
         val subtitleKey: String,
         val kind: SubtitleKind,
         val eligible: Boolean,
         val record: SubtitleTimingRecord?,
+        val preparesFiles: Boolean = true,
     ) : SubtitleTimingEvent
 
     data class Verdict(val attempt: Int, val result: VerdictResult) : SubtitleTimingEvent
@@ -468,7 +473,7 @@ class SubtitleTimingMachine(
         val raw = if (event.kind.isExternal) MountRaw(event.subtitleKey) else null
         val record = event.record ?: return listOf(CancelAttempt, ResetDelay) + listOfNotNull(raw) +
             startOrOriginal(fromBackToAutomatic = false)
-        val restored = restorable(record, event.kind)
+        val restored = restorable(record, event.kind, event.preparesFiles)
         if (restored == null) {
             state = Original(SubtitleTimingOriginalReason.RESTORE_FAILED)
             return listOf(CancelAttempt, ResetDelay) + listOfNotNull(raw) +
@@ -482,15 +487,16 @@ class SubtitleTimingMachine(
 
     /**
      * The hand state a saved record rebuilds, or null when this wave cannot rebuild it (rule 1a, H3). A player
-     * with no delay can rebuild only a zero hand value, such as a frame rate choice made on that player.
+     * with no delay can rebuild only a zero hand value, such as a frame rate choice made on that player, and a
+     * frame rate fix needs a player that can show its prepared file.
      */
-    private fun restorable(record: SubtitleTimingRecord, kind: SubtitleKind): Hand? {
+    private fun restorable(record: SubtitleTimingRecord, kind: SubtitleKind, preparesFiles: Boolean): Hand? {
         val delayFits = context.delayAvailable || record.handTenths == 0L
         if (!delayFits || abs(record.handTenths) > HAND_BOUND_TENTHS) return null
         return when (record.baseKind) {
             SubtitleTimingBaseKind.NONE -> Hand(record.handTenths, record.baseKind, null, record.baseShiftMs, record.folded)
             SubtitleTimingBaseKind.RATIO -> record.ratioId?.let(SubtitleFrameRatio::fromId)
-                ?.takeIf { kind.isExternal }
+                ?.takeIf { kind.isExternal && preparesFiles }
                 ?.let { Hand(record.handTenths, record.baseKind, it, record.baseShiftMs, record.folded) }
             SubtitleTimingBaseKind.AUTOMATIC -> null
         }
