@@ -112,8 +112,13 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #    does not cover. zipfile looks for the directory only in the last 64 KiB, while unzip reads
 #    further back, so a directory zipfile cannot find is refused rather than passed. A second
 #    end-of-central-directory record, or a local header that no listed member starts at, is
-#    refused too: `zip -FF` recovers those entries. The reason goes to stderr. Archives the
-#    name or magic rule already flags are not opened: they are refused whatever they hold.
+#    refused too: `zip -FF` recovers those entries. So is a member whose local header differs
+#    from its directory entry in method, flags, CRC, sizes or name: zipfile reads a member with
+#    the directory's method, unzip and bsdtar with the local header's. A local header that
+#    leaves its CRC and sizes to a data descriptor, or its sizes to a zip64 field, differs too
+#    and is refused: failing closed costs nothing where no history blob holds zip data behind
+#    a stub. The reason goes to stderr. Archives the name or magic rule already flags are not
+#    opened: they are refused whatever they hold.
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
 #    is still seen. Submodule entries (gitlinks) are skipped: they carry no blob.
 ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
@@ -136,7 +141,7 @@ ARTIFACT_ALLOWED_PATHS=""
 # this repository reads in seconds. Kept inline so the installed copy of this file stays
 # self-contained (install-git-hooks.sh copies this one file).
 ARTIFACT_PROBE_PY='
-import fnmatch, io, re, subprocess, sys, threading
+import fnmatch, io, re, struct, subprocess, sys, threading
 
 def die(msg):
     sys.stderr.write("scan-proprietary-engine: %s\n" % msg)
@@ -164,6 +169,7 @@ CHUNK = 1 << 20
 EOCD = b"PK\x05\x06"    # end-of-central-directory record
 LOCAL = b"PK\x03\x04"   # local file header
 ZIP_SIGNATURES = (EOCD, LOCAL)
+LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")    # the fixed 30 bytes, as zipfile reads them
 ARCHIVE_MAX_BYTES = 16 << 20    # larger zip data is not opened, and counts
 ARCHIVE_MAX_MEMBERS = 4096      # a longer member list counts
 ARCHIVE_MAX_READ = 8 << 20      # bytes read from one archive while listing and reading members
@@ -309,6 +315,28 @@ class Budget(io.BytesIO):
         b[:len(data)] = data
         return len(data)
 
+def local_header_mismatch(data, member):
+    """The first field in which the local header of this member differs from its central
+    directory entry, or None when they agree. zipfile reads a member with the method in the
+    directory, unzip and bsdtar with the method in the local header, so only a member whose
+    two headers agree reads the same to all of them. header_offset already counts any stub in
+    front of the archive."""
+    at = member.header_offset
+    fixed = data[at:at + LOCAL_HEADER.size] if at >= 0 else b""
+    if len(fixed) != LOCAL_HEADER.size:
+        return "no local header"
+    sig, _, _, flags, method, _, _, crc, csize, usize, nlen, _ = LOCAL_HEADER.unpack(fixed)
+    name = data[at + LOCAL_HEADER.size:at + LOCAL_HEADER.size + nlen]
+    listed = member.orig_filename.encode("utf-8" if member.flag_bits & 0x800 else "cp437")
+    for field, local, central in (("signature", sig, LOCAL), ("flags", flags, member.flag_bits),
+                                  ("method", method, member.compress_type),
+                                  ("CRC", crc, member.CRC),
+                                  ("compressed size", csize, member.compress_size),
+                                  ("size", usize, member.file_size), ("name", name, listed)):
+        if local != central:
+            return field
+    return None
+
 def archive_reason(oid, size):
     """Why this zip data counts as an artifact, or None when every member was read and none
     matched. The blob is read from git into memory; nothing is extracted to disk."""
@@ -340,6 +368,10 @@ def archive_reason(oid, size):
                 name = member.filename.replace("\\", "/")
                 if name_rule(name):
                     return "member %s matches a name rule" % name
+                differs = local_header_mismatch(data, member)
+                if differs:
+                    return ("member %s local header differs from the central directory (%s)"
+                            % (name, differs))
                 if name.endswith("/"):
                     continue
                 try:
