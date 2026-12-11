@@ -73,6 +73,18 @@ function scopedKey(base: string): string {
   return scope ? `${base}.${scope}` : base;
 }
 
+/** The active profile's key for device-local data under `base` (the scopedKey scheme), or null while that
+ *  profile's data is unavailable here: a blocked account, or an account profile that is missing, pending, PIN
+ *  locked or a kids profile (the same rule as recent searches). */
+export function profileLocalKey(base: string): string | null {
+  if (nativeBlockedScope) return null;
+  if (nativeProjection) {
+    const profile = nativeProfile();
+    if (!profile || profile.pending || profile.locked || profile.kids) return null;
+  }
+  return scopedKey(base);
+}
+
 // The installed-add-on store. The web client has no account engine (that is the native app's job), so
 // it keeps the list of installed add-on transport URLs in localStorage and resolves their manifests
 // on boot. Cinemeta is always present so Home and Detail work out of the box; the user adds stream

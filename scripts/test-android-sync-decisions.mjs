@@ -28,6 +28,12 @@ const profileKeys = manager.match(/        private val NATIVE_PROFILE_SETTING_KE
 const settingTypes = backup.match(/    val SYNCABLE_SETTING_TYPES:[^]*?\n    \)/)?.[0];
 const settingEnum = backup.match(/    enum class SettingType[^\n]*/)?.[0];
 assert(profileKeys && settingTypes && settingEnum, "Expected current production setting ownership definitions");
+// Automatic subtitle timing (subtitle timing design 5.9) is one account-wide bool beside its sibling track keys:
+// it rides doc.settings as BOOL and is never a native profile mirror, so a local edit owns its own upload.
+const autoSubtitleTiming = "stremiox.tracks.autoSubtitleTiming";
+assert(settingTypes.includes(`"${autoSubtitleTiming}" to SettingType.BOOL,`), "Automatic subtitle timing must sync as a bool");
+assert(!profileKeys.includes(`"${autoSubtitleTiming}"`), "Automatic subtitle timing is account-wide, not a profile mirror");
+console.log("PASS automatic subtitle timing is an account-wide synced bool");
 assert(use.includes(": Boolean") && reconcile.includes("() -> Boolean"), "Manager and VM must retain real outcome types");
 assert(![note, use, merge].some(text => text.includes("BuildConfig.NATIVE_ENGINE_ENABLED") || text.includes("onComparisonReceiveCompleted")),
     "This lane checks native-only decisions, not the retired comparison implementation");
@@ -115,6 +121,10 @@ fun main() = runBlocking {
         val m = FixtureManager(); m.settings = mapOf("vortx.player.matchFrameRate" to true); m.changed()
         check(m.armed == 1 && m.recordEditSeen && "vortx.player.matchFrameRate" in m.dirty)
         m.changed(); check(m.armed == 1)
+    }
+    case("automatic subtitle timing edit owns native upload") {
+        val m = FixtureManager(); m.settings = mapOf("stremiox.tracks.autoSubtitleTiming" to false); m.changed()
+        check(m.armed == 1 && m.recordEditSeen && "stremiox.tracks.autoSubtitleTiming" in m.dirty)
     }
     case("remote applies and native profile mirrors do not upload globals") {
         val remote = FixtureManager(); remote.applyingRemote = true

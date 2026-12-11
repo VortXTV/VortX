@@ -1650,6 +1650,8 @@ class VortXSyncManager internal constructor(
     /** Called under the same owner serialization as the original UI state publication. */
     private fun publishSessionUiState(state: SessionUiState): SessionOwnerSnapshot {
         val owner = state.ownerPresentation()
+        // Saved subtitle timing is per profile on this device and every account has the same owner profile id.
+        com.vortx.android.player.subtitles.SubtitleTimingMemory.followAccount(settingsPrefs, _sessionOwnerPresentation.value, owner)
         _sessionOwnerPresentation.value = owner
         _sessionUiState.value = state
         return owner

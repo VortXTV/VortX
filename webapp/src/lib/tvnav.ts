@@ -18,7 +18,7 @@
 // only keeps BACK, so playback on the TV works through the same socketless path as the browser.
 
 import { el } from "./dom";
-import { isPlayerOpen, close as closePlayer } from "./player";
+import { isPlayerOpen, dismissPlayerSurface, close as closePlayer } from "./player";
 import { navigate, parseRoute } from "./router";
 
 // TV remote key codes that are not the standard arrows/Enter. webOS and Tizen each send their own BACK.
@@ -197,11 +197,12 @@ function move(dir: Dir): void {
   if (best) focusEl(best);
 }
 
-/** BACK: close the player, else leave Detail, else head to Home, else exit to the launcher. Mirrors the
- *  Escape handling in main.ts, extended with the top-level exit a TV Back button needs. */
+/** BACK: close the player's innermost open surface (a menu, a subtitle timing tool), else the player, else
+ *  leave Detail, else head to Home, else exit to the launcher. Mirrors the Escape handling in playerControls.ts
+ *  and main.ts, extended with the top-level exit a TV Back button needs. */
 function back(): void {
   if (isPlayerOpen()) {
-    closePlayer();
+    if (!dismissPlayerSurface()) closePlayer();
     return;
   }
   const detail = el("detail-host");

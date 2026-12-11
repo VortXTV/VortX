@@ -247,3 +247,34 @@ internal class Media3EmbeddedReferenceCapture(
         private val TEXT_SOURCE_MIME_TYPES = setOf("application/x-subrip")
     }
 }
+
+/**
+ * The bounded wait for one capture (design 5.7). The witness certifies only at real end of input, which normal
+ * viewing rarely reaches, so an attempt waits at most [BUDGET_MS] from its mount and then reports that no capture
+ * completed. The clock and the pause are passed in so the bound holds, and is testable, without a real clock.
+ */
+internal object Media3ReferenceWait {
+    enum class End { COMPLETE, UNAVAILABLE, EXPIRED, RETIRED }
+
+    const val BUDGET_MS = SubtitleTimingContract.ATTEMPT_BUDGET_S * 1000
+    const val POLL_MS = 250L
+
+    suspend fun await(
+        isOwned: () -> Boolean,
+        isComplete: () -> Boolean,
+        isUnavailable: () -> Boolean,
+        startedAtMs: Long,
+        nowMs: () -> Long,
+        budgetMs: Long = BUDGET_MS,
+        pause: suspend (Long) -> Unit,
+    ): End {
+        while (true) {
+            if (!isOwned()) return End.RETIRED
+            if (isUnavailable()) return End.UNAVAILABLE
+            if (isComplete()) return End.COMPLETE
+            val left = budgetMs - (nowMs() - startedAtMs)
+            if (left <= 0L) return End.EXPIRED
+            pause(minOf(POLL_MS, left))
+        }
+    }
+}

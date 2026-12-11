@@ -211,6 +211,11 @@ MPV_EXPORT int mpv_get_property(mpv_handle *handle, const char *name, mpv_format
         if (parse_track(name, &row, &field) && !strcmp(field, "selected")) {
             *out = 0; return 0;
         }
+        /* Reference facts: the valid case reports a plain track, the hidden-external case has no flag. */
+        if (parse_track(name, &row, &field) && !strcmp(field, "forced")) {
+            if (f->scenario == VORTX_CAPTURE_HIDDEN_EXTERNAL_PRIMARY) return MPV_ERROR_PROPERTY_NOT_FOUND;
+            *out = 0; return 0;
+        }
         return MPV_ERROR_PROPERTY_NOT_FOUND;
     }
     if (format == MPV_FORMAT_DOUBLE) {
@@ -231,6 +236,8 @@ MPV_EXPORT char *mpv_get_property_string(mpv_handle *handle, const char *name) {
         if (f->scenario == VORTX_CAPTURE_NIL_PROPERTY) return NULL; return owned_text(f, "/private/var/tmp/vortx-capture-local.mkv");
     }
     int row = 0; const char *field = NULL; if (parse_track(name, &row, &field) && !strcmp(field, "type")) return owned_text(f, track_type(f, row));
+    /* The reference language: present on the valid case only; absence must never refuse the capture. */
+    if (parse_track(name, &row, &field) && !strcmp(field, "lang") && row == 1 && f->scenario == VORTX_CAPTURE_VALID) return owned_text(f, "eng");
     return NULL;
 }
 MPV_EXPORT void mpv_free(void *data) { release_text((char *)data); }

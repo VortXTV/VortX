@@ -6,10 +6,18 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
+/**
+ * The adapter returns one typed outcome (design 5.5) instead of one null for every failure: only a decodable
+ * rejection is evidence that a subtitle does not fit, and an engine that never answered is never read as one.
+ */
 class SubtitleReferenceQueryTest {
     private val job = "7C7456B1-7B5A-45C9-8630-66CF5D708E20"
     private val external = "1\n00:00:01,000 --> 00:00:02,000\nOriginal\n\n".toByteArray(Charsets.UTF_8)
-    private val reference = List(8) { SubtitleReferenceQuery.Timing(it * 10_000L, it * 10_000L + 2000) }
+    private val reference = timings(8)
+    private val engineUnavailable = ReferenceOutcome.EngineUnavailable
+    private val invalidInput = ReferenceOutcome.InvalidInput
+
+    private fun timings(count: Int) = List(count) { SubtitleReferenceQuery.Timing(it * 10_000L, it * 10_000L + 2000) }
 
     private fun cue(start: Long = 1250, end: Long = 2250, text: String = "Native text") =
         JSONObject().put("startMs", start).put("endMs", end).put("text", text)
@@ -19,7 +27,18 @@ class SubtitleReferenceQueryTest {
             .put("correction", JSONObject().put("offsetMs", 250).put("driftPpm", 200).put("confidence", 800).put("matched", 8).put("total", 10))
             .put("medianResidualMs", 150).put("workUsed", 40_000_000).put("cues", cues))
 
+    /** The recorded reply of the shipped engine for a mismatched pair (task A0): no job echo, no correction. */
+    private fun rejection(reason: String = "low_confidence") =
+        "{\"kind\":\"subtitle_reference\",\"result\":{\"reason\":\"$reason\",\"status\":\"rejected\",\"version\":1}}"
+
     private fun align(reply: JSONObject = reply()) = SubtitleReferenceQuery.align(external, reference, job) { reply.toString() }
+    private fun alignRaw(raw: String, rows: List<SubtitleReferenceQuery.Timing> = reference) =
+        SubtitleReferenceQuery.align(external, rows, job) { raw }
+    private fun aligned(outcome: ReferenceOutcome): SubtitleReferenceQuery.Aligned {
+        assertTrue("Expected aligned, got $outcome", outcome is ReferenceOutcome.Aligned)
+        return (outcome as ReferenceOutcome.Aligned).aligned
+    }
+    private fun rejected(cues: Int = reference.size) = ReferenceOutcome.Rejected(SubtitleReferenceFacts(cues))
     private fun result(reply: JSONObject) = reply.getJSONObject("result")
     private fun correction(reply: JSONObject) = result(reply).getJSONObject("correction")
 
@@ -28,7 +47,7 @@ class SubtitleReferenceQueryTest {
             "2\n00:30:00,000 --> 00:30:01,000\nBeyond scoring window\n\n").toByteArray(Charsets.UTF_8)
         val duplicates = reference.toMutableList().also { it[1] = it[0] }
         var calls = 0
-        assertNotNull(SubtitleReferenceQuery.align(complete, duplicates, job) { request ->
+        aligned(SubtitleReferenceQuery.align(complete, duplicates, job) { request ->
             calls++
             val outer = JSONObject(request)
             assertEquals("subtitle_reference", outer.get("kind"))
@@ -52,34 +71,76 @@ class SubtitleReferenceQueryTest {
         assertEquals(1, calls)
     }
 
-    @Test fun oldKindErrorsResolveFailuresLowConfidenceAndWrongJobsFailClosed() {
-        assertNull(SubtitleReferenceQuery.align(external, reference, job) { "{\"kind\":\"error\",\"error\":\"unknown kind\"}" })
-        assertNull(SubtitleReferenceQuery.align(external, reference, job) { error("unavailable") })
-        assertNull(SubtitleReferenceQuery.align(external, reference, job) { throw UnsatisfiedLinkError("unsupported") })
+    @Test fun aCorrectionIsAlignedAndCarriesTheReferenceFactsWithoutSendingThem() {
+        val outcome = SubtitleReferenceQuery.align(external, timings(40), job, referenceLanguage = "jpn", referenceForced = false) { request ->
+            val body = JSONObject(JSONObject(request).getString("payload"))
+            assertFalse(body.toString().contains("jpn"))
+            assertFalse(body.has("language") || body.has("forced"))
+            reply().toString()
+        }
+        assertEquals(SubtitleReferenceFacts(40, "jpn", false), (outcome as ReferenceOutcome.Aligned).facts)
+        assertEquals(250L, outcome.aligned.offsetMs)
+        assertEquals(SubtitleReferenceFacts(8, null, null), (align() as ReferenceOutcome.Aligned).facts)
+    }
+
+    @Test fun anEngineThatNeverAnsweredIsUnavailableNeverARejection() {
+        assertEquals(engineUnavailable, alignRaw("{\"kind\":\"error\",\"error\":\"unknown kind\"}"))
+        assertEquals(engineUnavailable, SubtitleReferenceQuery.align(external, reference, job) { error("unavailable") })
+        assertEquals(engineUnavailable, SubtitleReferenceQuery.align(external, reference, job) { throw UnsatisfiedLinkError("unsupported") })
+        assertEquals(engineUnavailable, SubtitleReferenceQuery.align(external, reference, job) { throw NoSuchMethodError("older ABI") })
         listOf("kind", "version", "status", "originalJob").forEach { field ->
             val changed = reply()
             if (field == "kind") changed.put(field, "legacy")
             else result(changed).put(field, when (field) { "version" -> 2; "status" -> "low_confidence"; else -> "foreign-job" })
-            assertNull("Reject $field", align(changed))
+            assertEquals("Reject $field", engineUnavailable, align(changed))
         }
-        assertNull(align(reply().also { correction(it).put("confidence", 699) }))
-        assertNull(align(reply().also { correction(it).put("confidence", 801) }))
+        assertEquals(engineUnavailable, align(reply().also { result(it).remove("originalJob") }))
+        assertEquals(engineUnavailable, align(reply().also { it.remove("result") }))
     }
 
-    @Test fun invalidInputNeverCallsResolveIncludingMalformedUtf8NulAndReferenceOrder() {
+    @Test fun theRecordedRejectionShapeIsARejectionCarryingTheReferenceSize() {
+        assertEquals(rejected(40), alignRaw(rejection(), timings(40)))
+        assertEquals(rejected(20), alignRaw(rejection(), timings(20)))
+        val facts = SubtitleReferenceFacts(48, "eng", true)
+        assertEquals(ReferenceOutcome.Rejected(facts), SubtitleReferenceQuery.align(external, timings(48), job,
+            referenceLanguage = "eng", referenceForced = true) { rejection() })
+        // A job echo, when the engine sends one, must still be this query's.
+        val echoed = "{\"kind\":\"subtitle_reference\",\"result\":{\"originalJob\":\"$job\",\"reason\":\"low_confidence\"," +
+            "\"status\":\"rejected\",\"version\":1}}"
+        assertEquals(rejected(40), alignRaw(echoed, timings(40)))
+        assertEquals(engineUnavailable, alignRaw(echoed.replace(job, "A6E2E0C8-4A12-4F59-9E35-1F4A6C3F1D2B"), timings(40)))
+        assertEquals(engineUnavailable, alignRaw(echoed.replace("\"version\":1", "\"version\":2"), timings(40)))
+    }
+
+    @Test fun onlyAConfidentMismatchRejectsWhileInputRefusalsAndUndecidedRepliesDoNot() {
+        for (reason in listOf("payload_limit", "invalid_payload", "external_file_limit", "unsupported_or_repaired_file",
+            "invalid_external_cues", "too_many_cues", "invalid_retimed_cues", "invalid_options", "invalid_cues", "time_range")) {
+            assertEquals(reason, invalidInput, alignRaw(rejection(reason), timings(40)))
+        }
+        for (reason in listOf("insufficient_evidence", "ambiguous", "work_limit", "arithmetic", "a_future_reason")) {
+            assertEquals(reason, engineUnavailable, alignRaw(rejection(reason), timings(40)))
+        }
+        val noReason = "{\"kind\":\"subtitle_reference\",\"result\":{\"status\":\"rejected\",\"version\":1}}"
+        assertEquals(engineUnavailable, alignRaw(noReason, timings(40)))
+        assertEquals(engineUnavailable, alignRaw(noReason.replace("{\"status\"", "{\"reason\":7,\"status\""), timings(40)))
+        assertEquals(engineUnavailable, alignRaw(rejection().replace("\"rejected\"", "\"pending\""), timings(40)))
+    }
+
+    @Test fun nonUtf8AndEveryOtherRefusedInputIsInvalidAndNeverCallsResolve() {
         var calls = 0
         val resolve: (String) -> String = { calls++; reply().toString() }
         for (bytes in listOf(byteArrayOf(), ByteArray(1024 * 1024 + 1) { 65 }, byteArrayOf(0xc3.toByte(), 0x28),
-            byteArrayOf(0xc0.toByte(), 0x80.toByte()), byteArrayOf(65, 0, 66))) {
-            assertNull(SubtitleReferenceQuery.align(bytes, reference, job, resolve))
+            byteArrayOf(0xc0.toByte(), 0x80.toByte()), byteArrayOf(65, 0, 66), "caf\u00e9".toByteArray(Charsets.ISO_8859_1))) {
+            assertEquals(invalidInput, SubtitleReferenceQuery.align(bytes, reference, job, resolve = resolve))
         }
         for (rows in listOf(reference.take(7), List(1025) { reference[0] }, reference.reversed(),
             reference.toMutableList().also { it[0] = SubtitleReferenceQuery.Timing(-1, 10) },
             reference.toMutableList().also { it[0] = SubtitleReferenceQuery.Timing(1, 1) },
             reference.toMutableList().also { it[7] = SubtitleReferenceQuery.Timing(1_000_000, 1_080_001) })) {
-            assertNull(SubtitleReferenceQuery.align(external, rows, job, resolve))
+            assertEquals(invalidInput, SubtitleReferenceQuery.align(external, rows, job, resolve = resolve))
         }
-        assertNull(SubtitleReferenceQuery.align(external, reference, "not-a-job", resolve))
+        assertEquals(invalidInput, SubtitleReferenceQuery.align(external, reference, "not-a-job", resolve = resolve))
+        assertEquals(invalidInput, SubtitleReferenceQuery.align(external, reference, "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz", resolve = resolve))
         assertEquals(0, calls)
     }
 
@@ -88,7 +149,7 @@ class SubtitleReferenceQueryTest {
         rows.put(cue(1250, 25_000, "<i>First</i>\n{\\an8}第二"))
         rows.put(cue(1250, 3000, "Second same-start cue"))
         rows.put(cue(1_800_000, 1_801_000, "Outside estimation window"))
-        val aligned = requireNotNull(align(reply(rows)))
+        val aligned = aligned(align(reply(rows)))
         assertEquals(listOf(1250L, 1250L, 1_800_000L), aligned.cues.map { it.startMs })
         assertEquals(listOf("<i>First</i>\n{\\an8}第二", "Second same-start cue", "Outside estimation window"), aligned.cues.map { it.text })
         assertEquals("1\n00:00:01,250 --> 00:00:25,000\n<i>First</i>\n{\\an8}第二\n\n" +
@@ -106,75 +167,77 @@ class SubtitleReferenceQueryTest {
         assertEquals('1', String(aligned.srt, Charsets.UTF_8)[0])
     }
 
-    @Test fun allCorrectionResidualAndWorkBoundsAreEnforcedBeforeNarrowing() {
+    @Test fun anAlignedReplyFailingAnyBoundIsARejectionAndTheBoundsHold() {
         val invalid = mapOf("offsetMs" to listOf(-120_001L, 120_001L), "driftPpm" to listOf(-50_001L, 50_001L),
-            "confidence" to listOf(-1L, 1001L), "matched" to listOf(7L, 11L, Long.MAX_VALUE), "total" to listOf(7L, 1025L))
+            "confidence" to listOf(-1L, 699L, 801L, 1001L), "matched" to listOf(7L, 11L, Long.MAX_VALUE), "total" to listOf(7L, 1025L))
         invalid.forEach { (field, values) -> values.forEach { value ->
-            assertNull("$field=$value", align(reply().also { correction(it).put(field, value) }))
+            assertEquals("$field=$value", rejected(), align(reply().also { correction(it).put(field, value) }))
         } }
-        listOf(-1L, 151L).forEach { assertNull(align(reply().also { row -> result(row).put("medianResidualMs", it) })) }
-        listOf(0L, 40_000_001L).forEach { assertNull(align(reply().also { row -> result(row).put("workUsed", it) })) }
-        listOf(-120_000L, 120_000L).forEach { assertNotNull(align(reply().also { row -> correction(row).put("offsetMs", it) })) }
-        listOf(-50_000L, 50_000L).forEach { assertNotNull(align(reply().also { row -> correction(row).put("driftPpm", it) })) }
-        assertNotNull(align(reply().also { correction(it).put("matched", 8).put("total", 8).put("confidence", 1000) }))
-        assertNotNull(align(reply().also { correction(it).put("matched", 700).put("total", 1000).put("confidence", 700) }))
+        listOf(-1L, 151L).forEach { assertEquals(rejected(), align(reply().also { row -> result(row).put("medianResidualMs", it) })) }
+        listOf(0L, 40_000_001L).forEach { assertEquals(rejected(), align(reply().also { row -> result(row).put("workUsed", it) })) }
+        assertEquals(rejected(), align(reply(JSONArray())))
+        assertEquals(rejected(), align(reply(JSONArray(List(12_001) { cue() }))))
+        listOf(-120_000L, 120_000L).forEach { aligned(align(reply().also { row -> correction(row).put("offsetMs", it) })) }
+        listOf(-50_000L, 50_000L).forEach { aligned(align(reply().also { row -> correction(row).put("driftPpm", it) })) }
+        aligned(align(reply().also { correction(it).put("matched", 8).put("total", 8).put("confidence", 1000) }))
+        aligned(align(reply().also { correction(it).put("matched", 700).put("total", 1000).put("confidence", 700) }))
     }
 
-    @Test fun overflowFractionalAndStringNumbersMalformedJsonAndBrokenUnicodeAreRejected() {
+    @Test fun overflowFractionalAndStringNumbersMalformedJsonAndBrokenUnicodeAreUnreadableReplies() {
         val good = reply().toString()
         for (token in listOf("9223372036854775808", "18446744073709551615", "1e100", "250.5", "250.0000000000000000001",
             "1e-1000", "\"250\"", "null", "true")) {
             val raw = good.replace("\"offsetMs\":250", "\"offsetMs\":$token")
             assertNotEquals(good, raw)
-            assertNull("offsetMs=$token", SubtitleReferenceQuery.align(external, reference, job) { raw })
+            assertEquals("offsetMs=$token", engineUnavailable, alignRaw(raw))
         }
         val badRows = listOf(good + "{}", good.dropLast(1), good.replace("\"kind\":", "'kind':"),
             good.replace("\"Native text\"", "\"\\uD800\""), good.replace("\"Native text\"", "\"bad\ntext\""),
-            good.replace("\"Native text\"", "\"bad\uD800text\""), good.replace("\"kind\":", "kind="))
-        badRows.forEach { raw -> assertNull(SubtitleReferenceQuery.align(external, reference, job) { raw }) }
+            good.replace("\"Native text\"", "\"bad\uD800text\""), good.replace("\"kind\":", "kind="), "", "[]", "null")
+        badRows.forEach { raw -> assertEquals(raw.take(40), engineUnavailable, alignRaw(raw)) }
+        assertEquals(engineUnavailable, align(reply().also { result(it).remove("correction") }))
+        assertEquals(engineUnavailable, align(reply().also { result(it).remove("cues") }))
     }
 
-    @Test fun cueCountTimingTextAndOrderingLimitsFailTheWholeResultWithoutTruncation() {
+    @Test fun aReturnedCueListTheAppCannotWriteBackIsABrokenReplyNotEvidence() {
         val badCues = listOf(cue(-1, 1000), cue(1000, 1000), cue(1001, 1000), cue(0, 91_000_001),
             cue(text = ""), cue(text = "a\u0000b"), cue(text = "é".repeat(8193)))
-        badCues.forEach { assertNull(align(reply(JSONArray().put(it)))) }
-        assertNull(align(reply(JSONArray())))
-        val tooMany = JSONArray(List(12_001) { cue() })
-        assertNull(align(reply(tooMany)))
+        badCues.forEach { assertEquals(it.toString(), engineUnavailable, align(reply(JSONArray().put(it)))) }
+        assertEquals(engineUnavailable, align(reply(JSONArray().put(cue()).put("not a cue"))))
         val reversed = JSONArray().put(cue(2000, 3000)).put(cue(1000, 1500))
-        assertNull(align(reply(reversed)))
+        assertEquals(engineUnavailable, align(reply(reversed)))
         val maximum = JSONArray().put(cue(0, 91_000_000, "é".repeat(8192)))
-        assertNotNull(align(reply(maximum)))
+        aligned(align(reply(maximum)))
         val lastInvalid = JSONArray(List(100) { cue(it * 1000L, it * 1000L + 500) }).put(cue(1, 2))
-        assertNull(align(reply(lastInvalid)))
+        assertEquals(engineUnavailable, align(reply(lastInvalid)))
     }
 
-    @Test fun serializedSrtAndRawReplyLimitsRejectTheWholeResult() {
+    @Test fun serializedSrtAndRawReplyLimitsMakeTheReplyUnusable() {
         // Raw response remains below 16 MiB, while numbered SRT exceeds its independent 8 MiB cap.
         val rows = JSONArray(List(520) { cue(it * 1000L, it * 1000L + 500, "x".repeat(16_384)) })
-        assertNull(align(reply(rows)))
+        assertEquals(engineUnavailable, align(reply(rows)))
         val oversized = " ".repeat(16 * 1024 * 1024) + reply().toString()
-        assertNull(SubtitleReferenceQuery.align(external, reference, job) { oversized })
+        assertEquals(engineUnavailable, alignRaw(oversized))
         val full = JSONArray(List(12_000) { cue(it * 1000L, it * 1000L + 500, "cue $it") })
-        val aligned = requireNotNull(align(reply(full)))
+        val aligned = aligned(align(reply(full)))
         assertEquals(12_000, aligned.cues.size)
         assertTrue(String(aligned.srt, Charsets.UTF_8).endsWith("cue 11999\n\n"))
     }
 
     @Test fun rendererHasIndependentUtf8LanguageAndNineMiBLimitsAndIsLocaleIndependent() {
-        val aligned = requireNotNull(align())
+        val aligned = aligned(align())
         assertNotNull(SubtitleReferenceQuery.payload(aligned, "a".repeat(255)))
         assertNull(SubtitleReferenceQuery.payload(aligned, "a".repeat(256)))
         assertNull(SubtitleReferenceQuery.payload(aligned, "é".repeat(128)))
         assertNull(SubtitleReferenceQuery.payload(aligned, "a\u0000b"))
         assertNull(SubtitleReferenceQuery.payload(aligned, "\uD800"))
         val escaped = JSONArray(List(100) { cue(it * 1000L, it * 1000L + 500, "\u0001".repeat(16_384)) })
-        val largeRenderer = requireNotNull(align(reply(escaped)))
+        val largeRenderer = aligned(align(reply(escaped)))
         assertNull(SubtitleReferenceQuery.payload(largeRenderer, "en"))
         val previous = Locale.getDefault()
         try {
             Locale.setDefault(Locale.forLanguageTag("ar-EG"))
-            assertEquals(String(aligned.srt, Charsets.UTF_8), String(requireNotNull(align()).srt, Charsets.UTF_8))
+            assertEquals(String(aligned.srt, Charsets.UTF_8), String(aligned(align()).srt, Charsets.UTF_8))
         } finally { Locale.setDefault(previous) }
     }
 }

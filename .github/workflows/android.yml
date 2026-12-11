@@ -311,6 +311,44 @@ jobs:
             android/app/build/reports/owner-history-host/host-jni.json
           if-no-files-found: warn
 
+      # Subtitle timing (main source; no JNI, no engine, no packaging). A step of its own because the
+      # owner-history step above pins its exact class roster in owner-history-hosted.init.gradle and
+      # fails on any other class. The Play test classes compiled above are reused. The libmpv tests
+      # under src/testFull are not compiled by the play variant; they stay a local gate.
+      - name: Run subtitle timing unit tests
+        timeout-minutes: 20
+        working-directory: android
+        env:
+          JAVA_TOOL_OPTIONS: "-XX:ActiveProcessorCount=1"
+        run: |
+          set -euo pipefail
+          nice -n 15 ./gradlew :app:testPlayDebugUnitTest \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            --tests com.vortx.android.player.PlayerSubtitleTimingHostTest \
+            --tests com.vortx.android.player.PlayerSubtitleTimingSeamTest \
+            --tests com.vortx.android.player.SubtitleEarTimingBarContractTest \
+            --tests com.vortx.android.player.SubtitleKeptLinesTest \
+            --tests com.vortx.android.player.SubtitleTimingChromeContractTest \
+            --tests com.vortx.android.player.SubtitleTimingPlayerCapabilityContractTest \
+            --tests com.vortx.android.player.subtitles.SubtitleCandidateFallbackTest \
+            --tests com.vortx.android.player.subtitles.SubtitleMountLedgerTest \
+            --tests com.vortx.android.player.subtitles.SubtitleTimingContractTest \
+            --tests com.vortx.android.player.subtitles.SubtitleTimingMachineTest \
+            --tests com.vortx.android.player.subtitles.SubtitleTimingMathTest \
+            --tests com.vortx.android.player.subtitles.SubtitleTimingMemoryTest \
+            --tests com.vortx.android.player.subtitles.SubtitleTimingSettingTest \
+            --tests com.vortx.android.player.subtitles.SubtitleTimingToolsTest \
+            --tests com.vortx.android.player.subtitles.ViewerSubtitleFileTest \
+            --no-daemon --max-workers=1 --no-parallel --no-build-cache --no-configuration-cache --stacktrace
+
+      - name: Retain subtitle timing JUnit
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: VortX-Android-subtitle-timing-tests
+          path: android/app/build/test-results/testPlayDebugUnitTest/TEST-com.vortx.android.player.*Subtitle*.xml
+          if-no-files-found: warn
+
       # Build BOTH flavors. lint.abortOnError = true (app/build.gradle.kts) still gates each assemble.
       #
       # External sync credentials (Trakt device-code OAuth, SIMKL PIN flow) are injected here as env vars,

@@ -830,6 +830,7 @@ class ProfileStore private constructor(context: Context) {
             LastStreamStore.forget(prefs, profile.id)
         } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
         }
+        com.vortx.android.player.subtitles.SubtitleTimingMemory.purgeProfile(prefs, profile.id)
         SwitchOutcome.SameAccount
     }
 

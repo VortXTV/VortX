@@ -53,12 +53,28 @@ globalThis.fetch = async () =>
 
 const player = await import("./player.ts");
 
-test("real subtitle append path shows the persisted preferred language", async () => {
-  const video = {
+function fakeVideo() {
+  const children = [];
+  const attached = (track) => {
+    track.track.language = track.srclang;
+    track.track.label = track.label;
+    return track;
+  };
+  return {
+    children,
     appendChild(track) {
-      track.track.language = track.srclang;
+      children.push(track);
+      return attached(track);
+    },
+    insertBefore(track, reference) {
+      children.splice(children.indexOf(reference), 0, track);
+      return attached(track);
     },
   };
+}
+
+test("real subtitle append path shows the persisted preferred language", async () => {
+  const video = fakeVideo();
 
   assert.equal(typeof player.__playerTestHooks?.addSubtitleTracks, "function");
   await player.__playerTestHooks.addSubtitleTracks(video, [
@@ -70,6 +86,19 @@ test("real subtitle append path shows the persisted preferred language", async (
     createdTracks.map((track) => track.track.mode),
     ["disabled", "showing"],
   );
+});
+
+test("numbered add-on labels reach the tracks and the first file of the preferred language shows", async () => {
+  const video = fakeVideo();
+  await player.__playerTestHooks.addSubtitleTracks(video, [
+    { lang: "en", label: "EN", url: "https://example.test/en.vtt" },
+    { lang: "fr", label: "FR 1", url: "https://example.test/fr-1.vtt" },
+    { lang: "fr", label: "FR 2", url: "https://example.test/fr-2.vtt" },
+    { lang: "de", url: "https://example.test/de.vtt" },
+  ]);
+
+  assert.deepEqual(video.children.map((track) => track.label), ["EN", "FR 1", "FR 2", "DE"]);
+  assert.deepEqual(video.children.map((track) => track.track.mode), ["disabled", "showing", "disabled", "disabled"]);
 });
 
 test("mode policy disables all tracks when off and only always falls back", () => {

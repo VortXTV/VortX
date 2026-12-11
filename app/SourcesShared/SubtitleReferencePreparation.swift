@@ -23,6 +23,9 @@ enum SubtitleReferencePreparation {
         /// Exact already-fetched external bytes. The worker never fetches or reopens a URL/path.
         let externalSRT: Data
         let cancellation: SubtitleEmbeddedExtractor.TimingWindowCancellation
+        /// The reference track's language and forced flag where the player can say. App-side facts only.
+        var referenceLanguage: String? = nil
+        var referenceForced: Bool? = nil
     }
 
     struct Prepared: Sendable {
@@ -34,6 +37,8 @@ enum SubtitleReferencePreparation {
         let originalReferenceWindow: SubtitleEmbeddedExtractor.TimingWindow
         let actualIndexedStartSeconds: Double
         let file: SubtitleReferenceNativeQuery.RetimedFile
+        /// The reference the file was aligned against, kept for this load (design 5.5).
+        let reference: PlayerSubtitleReferenceSnapshot
         /// Already prepared on the worker. Final admission must not reparse, sort or discard cues.
         let presentation: SubtitleReferencePresentation.Prepared
         let inputBytesRead: Int64
@@ -46,7 +51,8 @@ enum SubtitleReferencePreparation {
         case cancelled
         case extraction(SubtitleEmbeddedExtractor.TimingWindowFailure)
         case originalExtractionMismatch
-        case nativeUnavailableOrRejected
+        /// The adapter answered with something other than `aligned`. The reference read is kept.
+        case nativeRefused(SubtitleReferenceNativeQuery.Outcome, reference: PlayerSubtitleReferenceSnapshot)
         case presentation(SubtitleReferencePresentation.Failure)
     }
 
@@ -132,11 +138,18 @@ enum SubtitleReferencePreparation {
         guard let timings = referenceTimings(from: result.cues, window: request.referenceWindow) else {
             return .failure(.originalExtractionMismatch)
         }
-        guard let file = SubtitleReferenceNativeQuery.align(
+        let reference = PlayerSubtitleReferenceSnapshot(kind: .embedded,
+            windowEndMs: SubtitleReferenceNativeQuery.referenceWindowEndMs, timings: timings,
+            facts: SubtitleReferenceFacts(cueCount: timings.count, language: request.referenceLanguage,
+                                          forced: request.referenceForced))
+        let outcome = SubtitleReferenceNativeQuery.align(
             externalSRT: request.externalSRT,
             reference: timings,
-            originalJob: request.identity.originalJob
-        ) else { return .failure(.nativeUnavailableOrRejected) }
+            originalJob: request.identity.originalJob,
+            referenceLanguage: request.referenceLanguage,
+            referenceForced: request.referenceForced
+        )
+        guard let file = outcome.file else { return .failure(.nativeRefused(outcome, reference: reference)) }
         guard !request.cancellation.isCancelled else { return .failure(.cancelled) }
         let presentation: SubtitleReferencePresentation.Prepared
         do { presentation = try SubtitleReferencePresentation.prepare(file) }
@@ -152,7 +165,7 @@ enum SubtitleReferencePreparation {
             originalTimestampOriginSeconds: result.originalTimestampOriginSeconds,
             originalReferenceWindow: result.window,
             actualIndexedStartSeconds: result.actualIndexedStartSeconds,
-            file: file, presentation: presentation,
+            file: file, reference: reference, presentation: presentation,
             inputBytesRead: result.inputBytesRead, packetsRead: result.packetsRead
         ))
     }

@@ -152,6 +152,9 @@ enum SettingsBackup {
         // Per-profile prepared next-episode picks (PreparedEpisodePickStore): the same session-provenance
         // links as lastStream, kept only so THIS device's Continue Watching "Up next" can start directly.
         "stremiox.preparedEpisodePick.",
+        // Per-profile saved subtitle hand timings (SubtitleTimingMemory, SubtitleTimingContract.MEMORY_KEY_PREFIX).
+        // Device-local by design (subtitle timing design 5.9): a delay tuned for one file on this device.
+        "vortx.subtitleTiming.v3.",
         // Region-keyed collection artwork and provider data plus freshness stamps are derived caches.
         // Their open-ended region suffixes are device-local; the collection cadence and provider-selection
         // preferences have separate keys and remain portable.

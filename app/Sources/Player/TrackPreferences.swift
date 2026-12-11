@@ -223,6 +223,8 @@ struct TrackPreferences: Equatable {
         /// Opt-in: list only add-on / community subtitles whose language is in the preferred subtitle chain.
         static let subOnlyPreferred = "stremiox.tracks.subOnlyPreferred"
         static let preferAddonSubtitles = "stremiox.tracks.preferAddonSubtitles"
+        /// "Automatic subtitle timing" (subtitle timing design S1 and 5.9): "stremiox.tracks.autoSubtitleTiming".
+        static let autoSubtitleTiming = SubtitleTimingContract.SETTING_NATIVE_KEY
     }
 
     /// Opt-in filter: when ON, the player's subtitle panel lists ONLY the add-on and community subtitles whose
@@ -234,6 +236,19 @@ struct TrackPreferences: Equatable {
 
     static var prefersAddonSubtitles: Bool {
         UserDefaults.standard.bool(forKey: Key.preferAddonSubtitles)
+    }
+
+    /// "Automatic subtitle timing", default ON. Off means VortX never changes subtitle timing by itself: no
+    /// automatic correction, no community timing, no candidate check; a timing the viewer saved is still
+    /// restored. Rides the settings-sync blob like the other `stremiox.tracks.*` keys. The players read it
+    /// through the subtitle timing coordinator at every subtitle event, so a change applies from the next one.
+    static var autoSubtitleTiming: Bool {
+        autoSubtitleTiming(in: .standard)
+    }
+
+    /// Only a stored switch counts; a device that never chose, or any other stored value, reads the default.
+    static func autoSubtitleTiming(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: Key.autoSubtitleTiming) as? Bool ?? SubtitleTimingContract.AUTO_TIMING_DEFAULT
     }
 
     /// Curated language choices for the settings UI (id is the stored ISO code).

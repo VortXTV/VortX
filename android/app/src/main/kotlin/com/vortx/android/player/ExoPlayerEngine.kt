@@ -52,10 +52,16 @@ import com.vortx.android.player.tuning.AdaptiveTuning
 import com.vortx.android.player.subtitles.Media3EmbeddedReferenceCapture
 import com.vortx.android.player.subtitles.Media3ReferenceExtractorsFactory
 import com.vortx.android.player.subtitles.Media3ReferenceDataSourceFactory
-import com.vortx.android.player.subtitles.Media3OwnedSubtitlePresentation
+import com.vortx.android.player.subtitles.Media3AddonSubtitleParser
+import com.vortx.android.player.subtitles.Media3ReferenceWait
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
+import com.vortx.android.player.subtitles.SubtitleMountBase
+import com.vortx.android.player.subtitles.SubtitleReferencePresentationCore
+import com.vortx.android.player.subtitles.SubtitleTimingState
+import com.vortx.android.player.subtitles.TimedCue
 import com.vortx.android.player.subtitles.SubtitleReferencePresentation
 import com.vortx.android.player.subtitles.SubtitleReferenceQuery
+import com.vortx.android.player.subtitles.ReferenceOutcome
 import com.vortx.android.player.subtitles.SubtitleAlignmentWork
 import com.vortx.android.player.subtitles.SubtitleAlignmentFile
 import kotlinx.coroutines.CoroutineScope
@@ -70,8 +76,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.InputStream
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /// The Media3/ExoPlayer [PlayerEngine]: the DV/Atmos-preferred engine AND the runtime fallback when
@@ -131,20 +141,39 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     private var embeddedReferenceLoad: Any? = null
     private val alignmentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var alignmentJob: Job? = null
+    // The app-drawn overlay: add-on, community and own files, in every format the add-on parser reads. It is
+    // drawn over the current load with no media item re-issued, with or without an embedded reference.
     private class OwnedSubtitle(
         val original: PlayerSubtitleSelection,
-        val capture: Media3EmbeddedReferenceCapture,
+        /** The end-of-input reference witness of the same load, or null when this load has none. */
+        val capture: Media3EmbeddedReferenceCapture?,
         val sourceLoad: Any,
         val rawPresentation: SubtitleCuePresentation,
-        val requiresReferenceTimeline: Boolean = true,
-        val permitsUse: () -> Boolean = { true },
+        /** The cues as delivered, with their text. */
+        val cues: List<TimedCue>,
+        val permitsUse: () -> Boolean,
     ) {
         var presentation: SubtitleCuePresentation = rawPresentation
         var reference: Media3EmbeddedReferenceCapture.Snapshot? = null
         var referenceTrack: EmbeddedTrack? = null
+        /** A delay was in force or written for this mount; a found correction must not stack on it. */
+        var delayWritten = false
     }
     private var ownedSubtitle: OwnedSubtitle? = null
     override val hasUnlistedPrimarySubtitle: Boolean get() = ownedSubtitle != null
+    override val activeSubtitleCues: List<TimedCue>? get() = ownedSubtitle?.cues
+    // The published position is polled once a second; the ear tool's presses need the playhead itself.
+    override val currentPositionMs: Long
+        get() = if (Looper.myLooper() === player.applicationLooper) player.currentPosition.coerceAtLeast(0L) else state.value.positionMs
+    override var subtitleTimingStateReader: (() -> SubtitleTimingState)? = null
+    // Player-wide like libmpv's sub-delay: positive draws every overlay cue later. Bounded to the hand range.
+    private var overlayDelayMs = 0L
+    private val timingEvents = MutableSharedFlow<PlayerSubtitleTimingEvent>(
+        extraBufferCapacity = 32,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    private val timingGate = SubtitleTimingEventGate { timingEvents.tryEmit(it) }
+    override val subtitleTimingEvents: SharedFlow<PlayerSubtitleTimingEvent> = timingEvents.asSharedFlow()
     private val ownedSubtitleClock = SubtitleReferencePresentation.Clock()
     private var ownedSubtitleView: SubtitleView? = null
     private val ownedSubtitleTicker = object : Runnable {
@@ -153,14 +182,14 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             if (!ownsSubtitle(owned)) { retireOwnedSubtitle(); return }
             val reference = owned.reference
             val track = owned.referenceTrack
-            if (reference != null && (!owned.capture.isCurrent(reference) || track == null ||
+            if (reference != null && (owned.capture?.isCurrent(reference) != true || track == null ||
                     !exactReferenceStillPresent(track) || !zeroOriginPrimaryPeriod(owned.sourceLoad))) {
                 owned.presentation = owned.rawPresentation
                 owned.reference = null
                 owned.referenceTrack = null
                 ownedSubtitleClock.reset()
             }
-            val update = ownedSubtitleClock.sample(owned.presentation, player.currentPosition.coerceAtLeast(0L))
+            val update = ownedSubtitleClock.sample(owned.presentation, player.currentPosition.coerceAtLeast(0L), overlayDelayMs)
             if (update.changed) ownedSubtitleView?.setCues(update.cues)
             mainHandler.postDelayed(this, 50L)
         }
@@ -408,6 +437,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
         val priorPresentation = _state.value.startupEvidence
         retireOwnedSubtitle()
+        timingGate.reset()
         embeddedReference?.retire()
         val metadataLoad = metadataInputs.begin()
         val reference = Media3EmbeddedReferenceCapture(metadataLoad, requireNotNull(originalPlaybackOwner).nativeLiveness)
@@ -601,9 +631,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             .build()
     }
 
-    // External subtitle add + delay: ExoPlayer has no live sub-delay knob equivalent to mpv's, so delay
-    // is a no-op on this engine (the chrome hides the control when the mpv engine is not live). Adding a
-    // subtitle at runtime re-issues the media item with the extra sidecar appended.
+    // External subtitle add: a URL the viewer adds by hand re-issues the media item with the extra sidecar
+    // appended. App-drawn files (add-on, community, own) never take that path: they go to the overlay, whose
+    // clock carries the subtitle delay (Media3 itself has no live sub-delay knob).
     private var lastPlayable: Playable? = null
 
     // The hosted PlayerView, kept so [applySubtitleStyle] can restyle its SubtitleView after creation.
@@ -644,27 +674,28 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         url: String,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String?,
     ): PlayerExternalSubtitleSelectionResult {
         if (!isSubtitleSelectionCurrent(request)) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
-        // Only the concrete SRT parser has proved authored-occurrence semantics. Other formats keep
-        // the normal Media3 sidecar path and do not claim a corrected presentation.
-        if (externalSubtitleMimeDecision(url).mimeType != MimeTypes.APPLICATION_SUBRIP) return ordinarySubtitle(url, request)
-        val capture = embeddedReference ?: return ordinarySubtitle(url, request)
-        val sourceLoad = embeddedReferenceLoad ?: return ordinarySubtitle(url, request)
-        val base = lastPlayable ?: return ordinarySubtitle(url, request)
+        // Community and own files are parsed by the add-on parser and drawn on the overlay in every format it
+        // reads. The media item is never re-issued for them, so a pick never stalls playback.
+        val format = overlayFormat(externalSubtitleMimeDecision(url).mimeType)
+            ?: return PlayerExternalSubtitleSelectionResult.FAILED
+        val base = lastPlayable ?: return PlayerExternalSubtitleSelectionResult.FAILED
         val declared = normalizedExternalSubtitles(base)
         val exact = declared.withIndex().filter { it.value.url == url }
-        if (exact.size > 1) return ordinarySubtitle(url, request)
+        if (exact.size > 1) return PlayerExternalSubtitleSelectionResult.FAILED
         val headers = exact.singleOrNull()?.let { media3RequestHeaderPlan(base, declared).subtitleHeaders(it.index) }.orEmpty()
         val factory = media3DataSourceFactory(url, headers, communityJsTransport = base.communityJsTransport)
         val originalOwner = originalPlaybackOwner ?: return PlayerExternalSubtitleSelectionResult.SUPERSEDED
-        val prepared = runInterruptible(Dispatchers.IO) {
+        val maxBytes = SubtitleReferencePresentationCore.maximumSrtBytes
+        val bytes = runInterruptible(Dispatchers.IO) {
             if (!originalOwner.isActive || !subtitleSelections.isCurrent(request)) return@runInterruptible null
             val dataSource = factory.createDataSource()
             try {
                 val started = SystemClock.elapsedRealtime()
                 val expectedBytes = dataSource.open(DataSpec.Builder().setUri(Uri.parse(url)).build())
-                if (expectedBytes > SubtitleAlignmentFile.MAX_BYTES) return@runInterruptible null
+                if (expectedBytes > maxBytes) return@runInterruptible null
                 val input = object : InputStream() {
                     override fun read(): Int {
                         val one = ByteArray(1)
@@ -678,110 +709,201 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                         return dataSource.read(bytes, offset, length)
                     }
                 }
-                val bytes = SubtitleAlignmentFile.readBounded(input) ?: return@runInterruptible null
-                if (expectedBytes >= 0L && expectedBytes != bytes.size.toLong()) return@runInterruptible null
-                val raw = Media3OwnedSubtitlePresentation.prepareSrt(bytes) ?: return@runInterruptible null
-                bytes to raw
+                val read = SubtitleAlignmentFile.readBounded(input, maxBytes) ?: return@runInterruptible null
+                if (expectedBytes >= 0L && expectedBytes != read.size.toLong()) return@runInterruptible null
+                read
             } catch (_: java.io.IOException) { null }
             catch (_: RuntimeException) { null }
             finally { try { dataSource.close() } catch (_: java.io.IOException) { } }
         }
         currentCoroutineContext().ensureActive()
-        if (!isSubtitleSelectionCurrent(request) || embeddedReference !== capture || embeddedReferenceLoad !== sourceLoad)
-            return PlayerExternalSubtitleSelectionResult.SUPERSEDED
-        if (prepared == null || !zeroOriginPrimaryPeriod(sourceLoad)) return ordinarySubtitle(url, request)
-        retireOwnedSubtitle()
-        val owned = OwnedSubtitle(request, capture, sourceLoad, prepared.second)
-        ownedSubtitle = owned
-        ownedSubtitleClock.reset()
-        playerView?.subtitleView?.visibility = View.INVISIBLE
-        ownedSubtitleView?.visibility = View.VISIBLE
-        applySubtitleStyle()
-        mainHandler.removeCallbacks(ownedSubtitleTicker)
-        ownedSubtitleTicker.run()
-        // No video remount: the same extractor, primary period and actual HTTP/source load continue.
-        // Unavailable/partial evidence leaves the requested raw SRT visible and never hides it.
-        alignmentJob = alignmentScope.launch {
-            while (ownsSubtitle(owned) && !capture.isComplete && !capture.isUnavailable) delay(250L)
-            if (!ownsSubtitle(owned) || capture.isUnavailable) return@launch
-            val reference = exactEmbeddedReference(capture, sourceLoad, language) ?: return@launch
-            val file = SubtitleAlignmentWork.align(prepared.first, reference.first.occurrences.map {
-                SubtitleReferenceQuery.Timing(it.startUs / 1000L, it.endUs / 1000L)
-            }) ?: return@launch
-            val corrected = withContext(Dispatchers.Default) { SubtitleReferencePresentation.prepare(file) } ?: return@launch
-            if (!ownsSubtitle(owned) || !capture.isCurrent(reference.first) || !exactReferenceStillPresent(reference.second) ||
-                !zeroOriginPrimaryPeriod(sourceLoad)) return@launch
-            owned.reference = reference.first
-            owned.referenceTrack = reference.second
-            owned.presentation = corrected
-            ownedSubtitleClock.reset()
-            mainHandler.removeCallbacks(ownedSubtitleTicker)
-            ownedSubtitleTicker.run()
+        if (!isSubtitleSelectionCurrent(request)) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        if (bytes == null) return PlayerExternalSubtitleSelectionResult.FAILED
+        val job = currentCoroutineContext()[Job]
+        val parsed = withContext(Dispatchers.Default) {
+            Media3AddonSubtitleParser.parse(bytes, format,
+                permitsUse = { originalOwner.isActive && subtitleSelections.isCurrent(request) },
+                isCancelled = { job?.isActive == false })
         }
-        return PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+        currentCoroutineContext().ensureActive()
+        if (!isSubtitleSelectionCurrent(request)) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        if (parsed == null) return PlayerExternalSubtitleSelectionResult.FAILED
+        return mountOverlay(request, parsed.presentation, parsed.cues, parsed.alignmentSrtBytes(), language) { true }
     }
 
     override suspend fun selectAddonSubtitle(
         source: PlayerAddonSubtitleSource,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String?,
     ): PlayerExternalSubtitleSelectionResult {
         if (!isSubtitleSelectionCurrent(request) || !source.isCurrent())
             return PlayerExternalSubtitleSelectionResult.SUPERSEDED
         val snapshot = source.snapshotIfCurrent() ?: return PlayerExternalSubtitleSelectionResult.SUPERSEDED
-        val capture = embeddedReference ?: return PlayerExternalSubtitleSelectionResult.FAILED
-        val sourceLoad = embeddedReferenceLoad ?: return PlayerExternalSubtitleSelectionResult.FAILED
         // The presentation is already bounded and parsed. There is no Media3 URL datasource, video
         // remount, installed-origin permission expansion, or second file request at this boundary.
-        if (!isSubtitleSelectionCurrent(request) || !snapshot.isCurrent())
-            return PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        return mountOverlay(request, snapshot.presentation, snapshot.cues, snapshot.alignmentSrtBytes(), language) {
+            snapshot.isCurrent()
+        }
+    }
+
+    /**
+     * A prepared timing file (the engine's corrected file, or the kept lines retimed by a frame rate fix) is
+     * drawn on the overlay like any app file, with no attempt: it is the result of one. The overlay keeps no
+     * variants, so a variant is always parsed and drawn again.
+     */
+    override suspend fun mountPreparedSubtitle(
+        srt: ByteArray,
+        language: String,
+        request: PlayerSubtitleSelection,
+        subtitleKey: String,
+        base: SubtitleMountBase,
+    ): PlayerSubtitleMountResult {
+        if (!isSubtitleSelectionCurrent(request)) return PlayerSubtitleMountResult.SUPERSEDED
+        val originalOwner = originalPlaybackOwner ?: return PlayerSubtitleMountResult.SUPERSEDED
+        val job = currentCoroutineContext()[Job]
+        val parsed = withContext(Dispatchers.Default) {
+            Media3AddonSubtitleParser.parse(srt, Media3AddonSubtitleParser.Format.SRT,
+                permitsUse = { originalOwner.isActive && subtitleSelections.isCurrent(request) },
+                isCancelled = { job?.isActive == false })
+        }
+        currentCoroutineContext().ensureActive()
+        if (!isSubtitleSelectionCurrent(request)) return PlayerSubtitleMountResult.SUPERSEDED
+        if (parsed == null) return PlayerSubtitleMountResult.FAILED
+        return when (mountOverlay(request, parsed.presentation, parsed.cues, alignmentBytes = null, language, attempt = false) { true }) {
+            PlayerExternalSubtitleSelectionResult.SUPERSEDED, PlayerExternalSubtitleSelectionResult.NEEDS_STOP ->
+                PlayerSubtitleMountResult.SUPERSEDED
+            PlayerExternalSubtitleSelectionResult.FAILED, PlayerExternalSubtitleSelectionResult.LIMIT -> PlayerSubtitleMountResult.FAILED
+            PlayerExternalSubtitleSelectionResult.ALIGNED, PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT ->
+                PlayerSubtitleMountResult.MOUNTED
+        }
+    }
+
+    /**
+     * Draws an app-parsed subtitle on the overlay over the load that is playing. No embedded reference is needed:
+     * without one the subtitle is drawn as delivered and the attempt reports that this player cannot check it.
+     */
+    private fun mountOverlay(
+        request: PlayerSubtitleSelection,
+        presentation: SubtitleCuePresentation,
+        cues: List<TimedCue>,
+        alignmentBytes: ByteArray?,
+        language: String,
+        /** False for a prepared timing file: it is the result of an attempt and starts none. */
+        attempt: Boolean = true,
+        permitsUse: () -> Boolean,
+    ): PlayerExternalSubtitleSelectionResult {
+        if (!isSubtitleSelectionCurrent(request) || !permitsUse()) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
+        val sourceLoad = player.currentMediaItem?.localConfiguration?.tag
+            ?: return PlayerExternalSubtitleSelectionResult.FAILED
+        // The witness is used only for its own load; a failed or missing one leaves the overlay untimed.
+        val capture = embeddedReference?.takeIf { embeddedReferenceLoad === sourceLoad }
         retireOwnedSubtitle()
         pendingSidecar = null
-        val owned = OwnedSubtitle(request, capture, sourceLoad, snapshot.presentation,
-            requiresReferenceTimeline = false, permitsUse = { snapshot.isCurrent() })
+        val owned = OwnedSubtitle(request, capture, sourceLoad, presentation, cues, permitsUse)
+        owned.delayWritten = overlayDelayMs != 0L
         ownedSubtitle = owned
-        ownedSubtitleClock.reset()
         playerView?.subtitleView?.visibility = View.INVISIBLE
         ownedSubtitleView?.visibility = View.VISIBLE
         applySubtitleStyle()
-        mainHandler.removeCallbacks(ownedSubtitleTicker)
-        ownedSubtitleTicker.run()
+        redrawOwnedSubtitle()
         if (!ownsSubtitle(owned)) return PlayerExternalSubtitleSelectionResult.SUPERSEDED
-        // Only original authored SRT occurrences qualify for timing estimation. VTT/ASS and an
-        // unavailable embedded reference keep their ordinary local presentation on the same load.
-        val alignmentBytes = snapshot.alignmentSrtBytes()
-        if (alignmentBytes != null && zeroOriginPrimaryPeriod(sourceLoad)) {
-            alignmentJob = alignmentScope.launch {
-                while (ownsSubtitle(owned) && !capture.isComplete && !capture.isUnavailable) delay(250L)
-                if (!ownsSubtitle(owned) || capture.isUnavailable) return@launch
-                val reference = exactEmbeddedReference(capture, sourceLoad, language) ?: return@launch
-                val file = SubtitleAlignmentWork.align(alignmentBytes, reference.first.occurrences.map {
-                    SubtitleReferenceQuery.Timing(it.startUs / 1000L, it.endUs / 1000L)
-                }) ?: return@launch
-                val corrected = withContext(Dispatchers.Default) { SubtitleReferencePresentation.prepare(file) } ?: return@launch
-                if (!ownsSubtitle(owned) || !capture.isCurrent(reference.first) ||
-                    !exactReferenceStillPresent(reference.second) || !zeroOriginPrimaryPeriod(sourceLoad)) return@launch
-                owned.reference = reference.first
-                owned.referenceTrack = reference.second
-                owned.presentation = corrected
-                ownedSubtitleClock.reset()
-                mainHandler.removeCallbacks(ownedSubtitleTicker)
-                ownedSubtitleTicker.run()
-            }
-        }
+        timingGate.mounted(request)
+        if (attempt) startOverlayAttempt(owned, alignmentBytes, language)
         return PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
     }
 
-    private fun ordinarySubtitle(url: String, request: PlayerSubtitleSelection): PlayerExternalSubtitleSelectionResult =
-        if (addExternalSubtitle(url, request)) PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
-        else if (isSubtitleSelectionCurrent(request)) PlayerExternalSubtitleSelectionResult.FAILED
-        else PlayerExternalSubtitleSelectionResult.SUPERSEDED
+    /**
+     * The one automatic attempt of an overlay mount (design 5.5). Only an authored SRT can be checked. The
+     * end-of-input witness rarely completes in ordinary viewing, so the wait for it is bounded by the attempt
+     * budget from the mount, and the alignment gets what is left. Exactly one verdict follows the mount; a
+     * newer mount, an Off or a new load cancels the attempt and it reports nothing.
+     */
+    private fun startOverlayAttempt(owned: OwnedSubtitle, alignmentBytes: ByteArray?, language: String) {
+        if (alignmentBytes == null) {
+            timingGate.verdict(owned.original, SubtitleTimingVerdict.NotEligible)
+            return
+        }
+        val capture = owned.capture
+        if (capture == null || capture.isUnavailable || !zeroOriginPrimaryPeriod(owned.sourceLoad)) {
+            timingGate.verdict(owned.original, SubtitleTimingVerdict.PlayerCannot)
+            return
+        }
+        val startedAtMs = SystemClock.elapsedRealtime()
+        alignmentJob = alignmentScope.launch {
+            var recorded: SubtitleTimingVerdict? = null
+            var end = SubtitleAttemptEnd.SUPERSEDED
+            try {
+                end = overlayAttempt(owned, capture, alignmentBytes, language, startedAtMs) { recorded = it }
+            } finally {
+                SubtitleTimingVerdict.reported(recorded, end)?.let { timingGate.verdict(owned.original, it) }
+            }
+        }
+    }
+
+    private suspend fun overlayAttempt(
+        owned: OwnedSubtitle,
+        capture: Media3EmbeddedReferenceCapture,
+        alignmentBytes: ByteArray,
+        language: String,
+        startedAtMs: Long,
+        record: (SubtitleTimingVerdict) -> Unit,
+    ): SubtitleAttemptEnd {
+        val waited = Media3ReferenceWait.await(
+            isOwned = { ownsSubtitle(owned) },
+            isComplete = { capture.isComplete },
+            isUnavailable = { capture.isUnavailable },
+            startedAtMs = startedAtMs,
+            nowMs = SystemClock::elapsedRealtime,
+            pause = { delay(it) },
+        )
+        when (waited) {
+            Media3ReferenceWait.End.RETIRED -> return SubtitleAttemptEnd.SUPERSEDED
+            Media3ReferenceWait.End.UNAVAILABLE, Media3ReferenceWait.End.EXPIRED -> {
+                record(SubtitleTimingVerdict.PlayerCannot)
+                return SubtitleAttemptEnd.ENDED
+            }
+            Media3ReferenceWait.End.COMPLETE -> Unit
+        }
+        val (reference, track) = exactEmbeddedReference(capture, owned.sourceLoad, language)
+            ?: return SubtitleAttemptEnd.ENDED
+        val timings = reference.occurrences.map { SubtitleReferenceQuery.Timing(it.startUs / 1000L, it.endUs / 1000L) }
+        val remainingMs = Media3ReferenceWait.BUDGET_MS - (SystemClock.elapsedRealtime() - startedAtMs)
+        val outcome = SubtitleAlignmentWork.align(alignmentBytes, timings, track.language, track.forced,
+            budgetMs = remainingMs)
+        record(SubtitleTimingVerdict.of(outcome, SubtitleTimingVerdict.sentCues(alignmentBytes)))
+        val file = (outcome as? ReferenceOutcome.Aligned)?.aligned ?: return SubtitleAttemptEnd.ENDED
+        val corrected = withContext(Dispatchers.Default) { SubtitleReferencePresentation.prepare(file) }
+            ?: return SubtitleAttemptEnd.ENDED
+        if (!ownsSubtitle(owned)) return SubtitleAttemptEnd.SUPERSEDED
+        if (!capture.isCurrent(reference) || !exactReferenceStillPresent(track) ||
+            !zeroOriginPrimaryPeriod(owned.sourceLoad)) return SubtitleAttemptEnd.ENDED
+        // Never over a hand timing or a rejection, and never on top of a delay already in force for this mount.
+        if (!permitsLateSubtitleSwap(subtitleTimingStateReader?.invoke(), owned.delayWritten)) return SubtitleAttemptEnd.ENDED
+        owned.reference = reference
+        owned.referenceTrack = track
+        owned.presentation = corrected
+        redrawOwnedSubtitle()
+        return SubtitleAttemptEnd.APPLIED
+    }
+
+    private fun redrawOwnedSubtitle() {
+        ownedSubtitleClock.reset()
+        mainHandler.removeCallbacks(ownedSubtitleTicker)
+        ownedSubtitleTicker.run()
+    }
+
+    private fun overlayFormat(mimeType: String?): Media3AddonSubtitleParser.Format? = when (mimeType) {
+        MimeTypes.APPLICATION_SUBRIP -> Media3AddonSubtitleParser.Format.SRT
+        MimeTypes.TEXT_VTT -> Media3AddonSubtitleParser.Format.VTT
+        MimeTypes.TEXT_SSA -> Media3AddonSubtitleParser.Format.ASS
+        else -> null
+    }
 
     private fun ownsSubtitle(owned: OwnedSubtitle): Boolean = ownedSubtitle === owned &&
-        isSubtitleSelectionCurrent(owned.original) && owned.permitsUse() && embeddedReference === owned.capture &&
-        embeddedReferenceLoad === owned.sourceLoad &&
-        (if (owned.requiresReferenceTimeline) zeroOriginPrimaryPeriod(owned.sourceLoad)
-         else player.currentMediaItem?.localConfiguration?.tag === owned.sourceLoad)
+        isSubtitleSelectionCurrent(owned.original) && owned.permitsUse() &&
+        (owned.capture == null || embeddedReference === owned.capture && embeddedReferenceLoad === owned.sourceLoad) &&
+        player.currentMediaItem?.localConfiguration?.tag === owned.sourceLoad
 
     private fun retireOwnedSubtitle() {
         alignmentJob?.cancel(); alignmentJob = null
@@ -793,7 +915,13 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         playerView?.subtitleView?.visibility = View.VISIBLE
     }
 
-    private class EmbeddedTrack(val group: androidx.media3.common.TrackGroup, val index: Int, val formatId: String, val language: String?)
+    private class EmbeddedTrack(
+        val group: androidx.media3.common.TrackGroup,
+        val index: Int,
+        val formatId: String,
+        val language: String?,
+        val forced: Boolean,
+    )
 
     /** Both the real primary timeline origin and current track-group identity authenticate sample time. */
     private fun zeroOriginPrimaryPeriod(load: Any): Boolean {
@@ -813,7 +941,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             .flatMap { group -> (0 until group.length).mapNotNull { index ->
                 val format = group.getTrackFormat(index)
                 val id = format.id?.takeIf { it.isNotEmpty() && !it.startsWith("vortx-sidecar:") } ?: return@mapNotNull null
-                EmbeddedTrack(group.mediaTrackGroup, index, id, format.language)
+                EmbeddedTrack(group.mediaTrackGroup, index, id, format.language,
+                    (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0)
             } }
         if (tracks.size > 4096) return null
         val ordered = tracks.sortedBy { if (TrackSelector.matches(it.language, language)) 0 else 1 }
@@ -890,7 +1019,35 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     internal data class ExoSubtitleRemountIntent(val positionMs: Long, val playWhenReady: Boolean)
 
-    override fun setSubtitleDelay(seconds: Double) { /* not supported on ExoPlayer; mpv-only control */ }
+    // The overlay delay. A delay never begins a selection: beginning one retires the overlay it moves, so every
+    // write uses a captured receipt. Media3's own text renderer has no delay; only the overlay is moved.
+    override val subtitleDelayAvailable: Boolean get() = ownedSubtitle != null
+    // Every external subtitle is drawn on the overlay, so its delay exists as soon as it is mounted.
+    override val externalSubtitleDelayAvailable: Boolean get() = true
+    // The video's own tracks are drawn by Media3's text renderer, which has no delay, whatever overlay is up.
+    override val embeddedSubtitleDelayAvailable: Boolean get() = false
+    override fun subtitleDelayReceipt(): PlayerSubtitleSelection? = captureSubtitleSelection()
+    override fun setSubtitleDelay(seconds: Double, request: PlayerSubtitleSelection): Boolean {
+        if (!isSubtitleSelectionCurrent(request)) return false
+        val delayMs = SubtitleReferencePresentationCore.overlayDelayMs(seconds) ?: return false
+        writeOverlayDelay(delayMs)
+        return true
+    }
+    override suspend fun resetSubtitleDelay(): Boolean = withContext(Dispatchers.Main.immediate) {
+        val receipt = captureSubtitleSelection() ?: return@withContext false
+        setSubtitleDelay(0.0, receipt)
+    }
+    override fun setSubtitleDelay(seconds: Double) {
+        val original = captureSubtitleSelection() ?: return
+        setSubtitleDelay(seconds, original)
+    }
+
+    private fun writeOverlayDelay(delayMs: Long) {
+        overlayDelayMs = delayMs
+        val owned = ownedSubtitle ?: return
+        owned.delayWritten = true
+        redrawOwnedSubtitle()
+    }
 
     // Documented no-op: ExoPlayer exposes no live audio-delay (audio/video sync is the renderer's job),
     // so there is nothing to drive here. The mpv engine implements this via `audio-delay`.
@@ -1014,6 +1171,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         retireOwnedSubtitle()
         embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
         alignmentScope.cancel()
+        timingGate.reset()
         subtitleReleased = true
         subtitleSelections.retire()
         pendingSidecar = null

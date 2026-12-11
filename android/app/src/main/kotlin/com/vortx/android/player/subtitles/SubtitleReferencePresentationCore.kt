@@ -238,6 +238,18 @@ internal object SubtitleReferencePresentationCore {
         }
     }
 
+    /**
+     * The overlay delay in milliseconds for a delay of [seconds] (positive is later), or null when it is not a
+     * number or lies outside the hand range of plus or minus HAND_MAX_ABS_S (design 5.1).
+     */
+    fun overlayDelayMs(seconds: Double): Long? {
+        if (!seconds.isFinite() || kotlin.math.abs(seconds) > SubtitleTimingContract.HAND_MAX_ABS_S) return null
+        return kotlin.math.round(seconds * 1000.0).toLong()
+    }
+
+    /** The cue time drawn at media [positionMs] under an overlay delay of [delayMs]: shown time = cue time + delay. */
+    fun cueTimeAt(positionMs: Long, delayMs: Long): Long = positionMs - delayMs
+
     /** Caller samples the real media clock; this tracker never advances using wall-clock time. */
     class BoundaryClock {
         private var owner: Any? = null
