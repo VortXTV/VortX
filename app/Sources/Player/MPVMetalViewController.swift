@@ -5131,6 +5131,8 @@ final class MPVMetalViewController: PlatformViewController {
         if let localSource { permitsUse = localSource.permitsUse }
         let original = beginOriginalSubtitleAlignment(context: context, load: load, permitsUse: permitsUse)
         let finish = MPVMainCompletion(completion, subtitleLifetime: original.lifetime)
+        // The raw file an earlier attempt of this load mounted, offered again before anything is added.
+        let kept = originalSubtitleMounts.reusable(url: url, load: load)
         DispatchQueue.global(qos: .utility).async { [weak self, context] in
             let consume: @Sendable (AutomaticSubtitleSnapshot?) -> Void = { [weak self, context] value in
                 guard let self, let snapshot = value else { finish.finish(.failed); return }
@@ -5165,6 +5167,14 @@ final class MPVMetalViewController: PlatformViewController {
                             let receipt = context.withBorrow { handle -> AutomaticSubtitleMountResult in
                                 self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
                                 guard self.permitsOriginalSubtitleSelection(original) else { return .superseded }
+                                // Back to automatic timing on the same bytes: the raw file this load already
+                                // mounted is still the selected track, so it is used again, never added twice.
+                                if let kept, kept.externalBytes == snapshot.bytes,
+                                   Self.selectedExternalSubtitle(handle, localFile: kept.localFile) == kept.trackID {
+                                    self.setString(MPVProperty.subVisibility, "yes", handle: handle)
+                                    guard self.permitsOriginalSubtitleSelection(original) else { return .superseded }
+                                    return .selected(kept)
+                                }
                                 var trackCount: Int64 = 0
                                 guard mpv_get_property(handle, "track-list/count", MPV_FORMAT_INT64, &trackCount) >= 0,
                                       (0..<128).contains(trackCount),
@@ -5195,6 +5205,7 @@ final class MPVMetalViewController: PlatformViewController {
                         guard let self else { finish.finish(.superseded); return }
                         // The raw subtitle is drawn: announce it before its automatic attempt starts.
                         self.automaticSubtitleTracks[url] = Int(exactly: receipt.trackID)
+                        self.originalSubtitleMounts.keep(receipt, url: url, load: load)
                         self.emitSubtitleTiming(self.subtitleTimingGate.mounted(url: url, request: original.request))
                         let verdictSlot = MPVSubtitleTimingVerdictSlot()
                         // Continue the SAME original operation. Calling public alignExternalSubtitle
@@ -5946,6 +5957,8 @@ final class MPVMetalViewController: PlatformViewController {
     private var preparedSubtitleTrackIDs: Set<Int> = []
     /// The automatic path's raw files on screen in the current load, by identity URL, until adopted as a mount.
     private var automaticSubtitleTracks: [String: Int] = [:]
+    /// Their mount receipts: a later attempt on the same bytes selects the track again instead of adding it.
+    private var originalSubtitleMounts = SubtitleOriginalMounts<PlayerLoadToken, AutomaticSubtitleMountReceipt>()
     private var preparedSubtitleMountRequest: UInt64 = 0
 
     var retainedSubtitleReference: PlayerSubtitleReferenceSnapshot? {
@@ -5959,6 +5972,7 @@ final class MPVMetalViewController: PlatformViewController {
         mountedSubtitleTracks = [:]
         preparedSubtitleTrackIDs = []
         automaticSubtitleTracks = [:]
+        originalSubtitleMounts.reset()
     }
 
     private func emitSubtitleTiming(_ event: PlayerSubtitleTimingEvent?) {
@@ -5987,7 +6001,7 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     /// The cues of the subtitle as it was sent, for the measured correction. A cue the parser cannot place
-    /// is left out; the verdict then falls back to the engine's own shift and never folds.
+    /// is left out; the verdict is then unmeasured: it carries no number and never folds.
     private nonisolated static func sentSubtitleCues(_ bytes: Data) -> [SubtitleTimedCue] {
         SubtitleCueRenderer.parse(data: bytes).compactMap { cue in
             guard cue.start.isFinite, cue.end.isFinite, cue.start >= 0, cue.end <= 604_800 else { return nil }

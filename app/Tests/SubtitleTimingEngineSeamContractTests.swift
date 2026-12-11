@@ -430,6 +430,35 @@ private func startsAttempt(_ effects: [SubtitleTimingEffect]) -> Bool {
             check("the embedded and other tracks stay in order", shown.first == rows.first && shown.last == rows.last)
         }
 
+        group("a raw file an attempt mounted is offered again for its own load and URL only") {
+            var mounts = SubtitleOriginalMounts<Int, String>()
+            check("nothing is kept at first", mounts.reusable(url: "a", load: 1) == nil)
+            mounts.keep("track 3", url: "a", load: 1)
+            mounts.keep("track 4", url: "b", load: 1)
+            check("the mount of a is offered again", mounts.reusable(url: "a", load: 1) == "track 3")
+            check("each URL keeps its own mount", mounts.reusable(url: "b", load: 1) == "track 4")
+            check("another URL is not offered", mounts.reusable(url: "c", load: 1) == nil)
+            check("another load is not offered", mounts.reusable(url: "a", load: 2) == nil)
+            mounts.keep("track 9", url: "a", load: 2)
+            check("a mount of a new load forgets the old load", mounts.reusable(url: "b", load: 1) == nil
+                  && mounts.reusable(url: "b", load: 2) == nil && mounts.reusable(url: "a", load: 2) == "track 9")
+            mounts.reset()
+            check("a reset forgets everything", mounts.reusable(url: "a", load: 2) == nil)
+            // Back to automatic pressed twice: the engine adds the raw file once and selects it again after.
+            var adds = 0
+            var attempts: [String] = []
+            for _ in 0..<3 {
+                if let kept = mounts.reusable(url: "a", load: 5) {
+                    attempts.append(kept)
+                } else {
+                    adds += 1
+                    mounts.keep("track \(adds)", url: "a", load: 5)
+                    attempts.append("track \(adds)")
+                }
+            }
+            check("three attempts on one file add it once", adds == 1 && attempts == ["track 1", "track 1", "track 1"])
+        }
+
         print("\(checks - failures)/\(checks) checks passed")
         if failures > 0 { exit(1) }
     }

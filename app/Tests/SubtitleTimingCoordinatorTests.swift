@@ -522,6 +522,49 @@ func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue
     check(player.prepared.isEmpty && player.preparedFiles.count == 1, "one corrected file per subtitle per load")
 }
 
+/// The libmpv engine's raw mounts, kept per load and URL as `SubtitleOriginalMounts` keeps them.
+@MainActor private final class EngineRawMounts {
+    var kept = SubtitleOriginalMounts<Int, Int>()
+    var adds = 0
+    var attempts: [Int?] = []
+    var load = 1
+
+    func action(url: String) -> SubtitleTimingMountAction {
+        let mount: SubtitleTimingMountAction = { [unowned self] attempt, _ in
+            attempts.append(attempt)
+            guard kept.reusable(url: url, load: load) == nil else { return }
+            adds += 1
+            kept.keep(adds, url: url, load: load)
+        }
+        return mount
+    }
+}
+
+/// Back to automatic runs the pick's mount again for its new attempt, on the same URL in the same load, so the
+/// engine selects the raw file it already mounted: pressing it twice adds the raw file once in all.
+@MainActor private func backToAutomaticTwiceAddsTheRawFileOnce() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    let engine = EngineRawMounts()
+    coordinator.didMount(subtitleKey: Fixture.keyA, kind: .addon, url: Fixture.urlA, mount: engine.action(url: Fixture.urlA))
+    coordinator.didReceive(.mounted(url: Fixture.urlA))
+    coordinator.didReceive(.verdict(url: Fixture.urlA, Fixture.corrected(shiftMs: 2000)))
+    for press in 1...2 {
+        coordinator.nudge(0.5)
+        check(coordinator.state != .checking, "press \(press): a step leaves the correction for the hand value")
+        coordinator.perform(.backToAutomatic)
+        check(coordinator.state == .checking, "press \(press): Back to automatic starts a new attempt")
+        coordinator.didReceive(.mounted(url: Fixture.urlA))
+        coordinator.didReceive(.verdict(url: Fixture.urlA, Fixture.corrected(shiftMs: 2000)))
+    }
+    check(engine.attempts == [1, 2, 3], "every attempt runs the pick's mount: \(engine.attempts)")
+    check(engine.adds == 1, "the raw file is added once for three attempts: \(engine.adds)")
+    coordinator.didLoad(scope: Fixture.scope, profile: Fixture.profile, resetsDelay: false)
+    engine.load = 2
+    coordinator.didMount(subtitleKey: Fixture.keyA, kind: .addon, url: Fixture.urlA, mount: engine.action(url: Fixture.urlA))
+    check(engine.adds == 2, "a new load mounts the raw file afresh")
+}
+
 /// A plain correction folds into the delay: the original file stays and the step adds to the shift.
 @MainActor private func foldableCorrectionOnlyWritesTheSum() {
     let player = FakePlayer()
@@ -812,6 +855,7 @@ enum SubtitleTimingCoordinatorTests {
         group("a step after a drifting correction mounts the corrected file first",
               stepAfterRateCorrectionMountsTheCorrectedFileFirst)
         group("a foldable correction writes only shift plus step", foldableCorrectionOnlyWritesTheSum)
+        group("Back to automatic pressed twice adds the raw file once", backToAutomaticTwiceAddsTheRawFileOnce)
         group("a ratio chosen twice in one load mounts once and reselects once", ratioChosenTwiceMountsOnceReselectsOnce)
         group("a saved base automatic record on a new load fails to restore", savedAutomaticRecordFailsToRestore)
         group("a saved ratio restores through the prepared mount", savedRatioRestoresThroughThePreparedMount)

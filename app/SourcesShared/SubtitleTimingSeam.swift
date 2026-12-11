@@ -150,6 +150,34 @@ struct SubtitleReferenceRetention<Load: Hashable & Sendable>: Sendable {
     }
 }
 
+/// The raw files automatic attempts mounted in the current load, by identity URL. A later attempt on the same
+/// file in the same load (Back to automatic timing) selects the kept track again instead of adding the file once
+/// more (design 5.7), so repeated attempts grow neither the track list nor the player's file budget. Generic over
+/// the player's load token and its own mount receipt; a mount of a new load forgets the old load's mounts.
+struct SubtitleOriginalMounts<Load: Hashable & Sendable, Receipt: Sendable>: Sendable {
+    private var current: Load?
+    private var receipts: [String: Receipt] = [:]
+
+    init() {}
+
+    mutating func keep(_ receipt: Receipt, url: String, load: Load) {
+        if current != load {
+            current = load
+            receipts = [:]
+        }
+        receipts[url] = receipt
+    }
+
+    func reusable(url: String, load: Load) -> Receipt? {
+        current == load ? receipts[url] : nil
+    }
+
+    mutating func reset() {
+        current = nil
+        receipts = [:]
+    }
+}
+
 extension SubtitleMountLedger {
     /// The libmpv subtitle list hides every app-mounted track: the viewer sees one row per subtitle, never the
     /// original, corrected and frame rate files mounted behind it.

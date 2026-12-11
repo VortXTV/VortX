@@ -157,6 +157,30 @@ for (const forbidden of ['setSubtitleTrack(', 'MPVProperty.sid', '"sid"', 'mount
 expect('a new load forgets the automatic raw tracks',
   body(mpv, '    private func resetSubtitleTimingSeam()').includes('automaticSubtitleTracks = [:]'));
 
+// Review fix: an attempt on the raw file this load already mounted (Back to automatic timing) selects that track
+// again and never adds the file a second time; the kept mount is recorded before the mounted announcement and a
+// new load forgets it.
+const offeredAt = automatic.indexOf('let kept = originalSubtitleMounts.reusable(url: url, load: load)');
+expect('the kept raw mount is read on the main actor before any work leaves it',
+  offeredAt >= 0 && offeredAt < automatic.indexOf('DispatchQueue.global('));
+const reuseAt = automatic.indexOf('if let kept, kept.externalBytes == snapshot.bytes,');
+const reuseSelectedAt = automatic.indexOf('Self.selectedExternalSubtitle(handle, localFile: kept.localFile) == kept.trackID');
+const reuseReturnAt = automatic.indexOf('return .selected(kept)');
+const reserveAt = automatic.indexOf('context.reserveAutomaticSubtitleFile(bytes: snapshot.bytes.count)');
+const addAt = automatic.indexOf('self.mountLocalExternalSubtitle(snapshot.url, title: title, lang: lang, handle: handle)');
+expect('the same bytes on the selected kept track are reused before anything is reserved or added',
+  reuseAt >= 0 && reuseSelectedAt > reuseAt && reuseReturnAt > reuseSelectedAt
+  && reserveAt > reuseReturnAt && addAt > reserveAt);
+const reuseBranch = automatic.slice(reuseAt, reuseReturnAt);
+expect('the reuse branch adds nothing and writes no sid',
+  !reuseBranch.includes('mountLocalExternalSubtitle(') && !reuseBranch.includes('reserveAutomaticSubtitleFile(')
+  && !reuseBranch.includes('MPVProperty.sid') && !reuseBranch.includes('"sid"'));
+expect('the reuse branch keeps the request fence', reuseBranch.includes('self.permitsOriginalSubtitleSelection(original)'));
+const keepAt = automatic.indexOf('self.originalSubtitleMounts.keep(receipt, url: url, load: load)');
+expect('the raw mount is kept before its mounted announcement', keepAt >= 0 && keepAt < mountedAt);
+expect('a new load forgets the kept raw mounts',
+  body(mpv, '    private func resetSubtitleTimingSeam()').includes('originalSubtitleMounts.reset()'));
+
 const reset = body(mpv, '    func resetSubtitleDelay(completion: @escaping @MainActor @Sendable (Bool) -> Void)');
 const writeAt = reset.indexOf('setString("sub-delay", "0", handle: handle)');
 const readAt = reset.indexOf('mpv_get_property(handle, "sub-delay", MPV_FORMAT_DOUBLE');
