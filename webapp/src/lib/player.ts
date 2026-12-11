@@ -22,6 +22,7 @@ import {
   initialTiming,
   reduceTiming,
   statusText,
+  type TimingContext,
   type TimingEffect,
   type TimingEvent,
   type TimingState,
@@ -947,14 +948,22 @@ function attachOwnSubtitleTrack(
 // file's track in place on the current source. The web player cannot check timing against the video and has
 // no community pool, so attempts and posting never happen. Tracks the browser or hls.js own are never changed.
 
-/** The context the timing machine runs in on the web player. */
+/** The context the timing machine runs in on the web player, apart from the setting. */
 const WEB_TIMING_CONTEXT = Object.freeze({
-  settingOn: AUTO_TIMING_DEFAULT,
   communityGate: false,
   playerCanCheck: false,
   delayAvailable: true,
   postsCommunity: false,
 });
+
+/** The context for a new play session. "Automatic subtitle timing" is read when a title starts. This player
+ *  never checks timing itself, so the setting only changes what the Timing group says: that automatic timing
+ *  is off, and "Remove my timing" in place of "Back to automatic timing". A settings object without the field
+ *  reads as the default, as the canonical settings form does. */
+function webTimingContext(): TimingContext {
+  return { ...WEB_TIMING_CONTEXT, settingOn: getSettings().subtitleAutoTiming ?? AUTO_TIMING_DEFAULT };
+}
+
 /** A burst of timing steps waits this long after the last one, then lands as one cue rewrite. */
 const TIMING_REWRITE_DEBOUNCE_MS = 120;
 
@@ -996,7 +1005,7 @@ function newSubtitleTimingSession(token: number, item: CWItem | undefined): Subt
   return {
     token,
     resumeId: item?.resumeId ?? item?.id ?? "",
-    machine: initialTiming(WEB_TIMING_CONTEXT),
+    machine: initialTiming(webTimingContext()),
     choice: null,
     delaySeconds: 0,
     mount: null,

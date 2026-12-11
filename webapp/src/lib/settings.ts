@@ -5,6 +5,8 @@
 // (the :root gold theme in app.css is just the default; every control reads var(--accent*) / var(--bg) /
 // surfaces, so writing overrides onto documentElement re-themes everything for free).
 
+import { AUTO_TIMING_DEFAULT } from "./subtitleTimingContract";
+
 // VOCABULARY (HARD): the six enums below are SYNCED values, not private web state. They are written into
 // doc.profileEdits...playback.{forced,safetyMode,subFont,subColor,subBackground,subSizeScale} and read back
 // RAW by the Apple app (Profiles.playbackPrefs -> applyPlaybackPrefs -> live UserDefaults). The APP is the
@@ -64,6 +66,8 @@ export interface Settings {
   subtitleFont: SubtitleFont;
   subtitleColor: SubtitleColor;
   subtitleEdge: SubtitleEdge; // outline / drop-shadow / box / none (the app's "Background" subtitle row)
+  // Audio & Subtitles. Device-local: never in the account sync lists (the native apps sync their own key).
+  subtitleAutoTiming: boolean; // "Automatic subtitle timing"; the web player cannot check timing itself yet
 }
 
 /** The accent palette, ported 1:1 from ThemeManager.accents (the app's source of truth). base/bright are
@@ -144,6 +148,7 @@ const DEFAULTS: Settings = {
   subtitleFont: "modern",
   subtitleColor: "white",
   subtitleEdge: "outline",
+  subtitleAutoTiming: AUTO_TIMING_DEFAULT,
 };
 
 // SubtitleStyle.sizeScaleRange (0.60...1.80). The webapp's floor used to be 0.7, so the web slider could
@@ -205,6 +210,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     subtitleColor: canonSubColor(s.subtitleColor) ?? DEFAULTS.subtitleColor,
     subtitleEdge: canonSubEdge(s.subtitleEdge) ?? DEFAULTS.subtitleEdge,
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
+    subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
   };
 }
 

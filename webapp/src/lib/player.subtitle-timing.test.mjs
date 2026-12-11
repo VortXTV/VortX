@@ -599,3 +599,44 @@ test("a title keeps at most eight own files; one more is refused with the limit 
   assert.equal(video.children.length, 8);
   player.close();
 });
+
+// The "Automatic subtitle timing" setting (design S1, task W7). The web player never checks timing itself, so
+// the setting only decides what the Timing group says: with it off, the status line says automatic timing is
+// off and the back row is "Remove my timing". Hand tools work either way. It is read when a title starts.
+test("with automatic subtitle timing off the Timing group says so and offers to remove a hand timing; it is read when a title starts", async () => {
+  const { updateSettings } = await import("./settings.ts");
+  const { timingGroupView } = await import("./playerTiming.ts");
+  const rows = () => timingGroupView(hooks.subtitleTimingSnapshot(), true).rows.map((row) => row.value);
+  const subtitles = (url) => Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url }]);
+  serve("https://subs.test/o/fr.srt", FILE_CUES);
+  updateSettings({ subtitleAutoTiming: false });
+  try {
+    await player.play("https://media.test/o.mp4", "O", { subtitles: subtitles("https://subs.test/o/fr.srt") });
+    let video = state.controls.at(-1).video;
+    await waitFor(() => video.children[0]?.track.mode === "showing", "the add-on file shows");
+    const cues = await browserLoads(video.children[0]);
+    const toasts = state.toasts.length;
+    assert.equal(status(), TIMING_COPY.ST_ORIGINAL_OFF, "the status line says automatic timing is off");
+    assert.equal(cues.reduce((sum, cue) => sum + cue.writes, 0), 0, "nothing automatic touches the file");
+
+    hooks.subtitleTimingAction({ type: "step", deltaSeconds: 0.4 });
+    assert.equal(status(), fill("ST_HAND", "+0.4"), "the hand tools still work with the setting off");
+    assert.equal(rows()[0], "R_REMOVE_HAND");
+    assert.equal(rows().includes("R_BACK_AUTO"), false, "no offer of automatic timing the viewer turned off");
+    assert.equal(hooks.subtitleTimingAction({ type: "backToAutomatic" }), true);
+    assert.equal(status(), TIMING_COPY.ST_ORIGINAL_OFF, "removing the hand timing goes back to the file's own timing");
+    assert.deepEqual(state.toasts.slice(toasts), [], "and claims nothing about automatic timing");
+    player.close();
+
+    updateSettings({ subtitleAutoTiming: true });
+    await player.play("https://media.test/o.mp4", "O", { subtitles: subtitles("https://subs.test/o/fr.srt") });
+    video = state.controls.at(-1).video;
+    await waitFor(() => video.children[0]?.track.mode === "showing", "the file shows on the next title");
+    assert.equal(status(), TIMING_COPY.ST_ORIGINAL_PLAYER, "turned back on, the next title says this player cannot check");
+    hooks.subtitleTimingAction({ type: "step", deltaSeconds: 0.4 });
+    assert.equal(rows()[0], "R_BACK_AUTO");
+    player.close();
+  } finally {
+    updateSettings({ subtitleAutoTiming: true });
+  }
+});
