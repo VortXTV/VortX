@@ -485,12 +485,12 @@ struct Binding<Value> {
         queued.sync.pushOutcome = .pending
         queued.sync.pauseManualPush = true
         queued.beginSync()
-        await settle { queued.sync.manualPushWaiter != nil || !queued.syncing }
+        await settle { @MainActor () -> Bool in queued.sync.manualPushWaiter != nil || !queued.syncing }
         check(queued.sync.manualPushWaiter != nil && queued.syncing && queued.authentication.blocksDismissal,
               "Sync now waiting behind an upload in flight keeps the dismissal hold")
         parentsBlocked(queued)
         queued.sync.manualPushWaiter?.resume(); queued.sync.manualPushWaiter = nil
-        await settle { !queued.authentication.blocksDismissal }
+        await settle { @MainActor () -> Bool in !queued.authentication.blocksDismissal }
         check(queued.syncNote == "Your changes are still waiting to sync. Try again shortly." && !queued.syncing,
               "a pending Sync now releases the hold with the waiting status")
         check(queued.sync.automaticPushes == 0, "Settings Sync now never uses the automatic Bool push")

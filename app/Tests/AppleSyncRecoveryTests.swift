@@ -231,7 +231,7 @@ private typealias VortXSyncManager = Manager
         let busyUpload = Manager()
         let launchUpload = busyUpload.occupyUpload()
         let tap = Task { () async -> Manager.ConflictResolutionOutcome in await busyUpload.pushThisDeviceForSyncNow() }
-        await settle { busyUpload.waits == 1 || busyUpload.queuedWrites > 0 }
+        await settle { @MainActor () -> Bool in busyUpload.waits == 1 || busyUpload.queuedWrites > 0 }
         expect(busyUpload.waits == 1 && busyUpload.writes == 0 && busyUpload.queuedWrites == 0
                && DiagnosticsLog.manualLines.isEmpty,
                "Sync now waits for this account's upload in flight instead of reporting a failure")
@@ -360,7 +360,7 @@ private typealias VortXSyncManager = Manager
         let acknowledged = WorkerHost()
         acknowledged.nativeMutationDidCommit(credentialCapture: acknowledged.credentialAuthority.capture())
         let sleepingWorker = acknowledged.pendingSync!
-        await settle { FixtureSleep.sleepers == 1 }
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
         let manualFirst = await acknowledged.pushThisDeviceForSyncNow()
         expect(manualFirst == .completed && acknowledged.uploads == 1 && !acknowledged.nativePushQueue.hasPendingPush,
                "the manual upload acknowledges the queued generation")
@@ -373,7 +373,7 @@ private typealias VortXSyncManager = Manager
         let flagOnly = WorkerHost()
         flagOnly.nativeMutationDidCommit(credentialCapture: flagOnly.credentialAuthority.capture())
         let flagWorker = flagOnly.pendingSync!
-        await settle { FixtureSleep.sleepers == 1 }
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
         flagOnly.nativePushQueue.acknowledge(flagOnly.nativePushQueue.generation, accepted: true)
         expect(!flagOnly.nativePushQueue.hasPendingPush && flagOnly.nativeDurablePushPending,
                "only the durable flag is left set while the worker sleeps")
@@ -385,13 +385,13 @@ private typealias VortXSyncManager = Manager
         let colliding = WorkerHost()
         colliding.nativeMutationDidCommit(credentialCapture: colliding.credentialAuthority.capture())
         let waitingWorker = colliding.pendingSync!
-        await settle { FixtureSleep.sleepers == 1 }
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
         colliding.holdUploads = 1
         let manualSecond = Task { () async -> Manager.ConflictResolutionOutcome in await colliding.pushThisDeviceForSyncNow() }
-        await settle { colliding.heldUploads == 1 }
+        await settle { @MainActor () -> Bool in colliding.heldUploads == 1 }
         let generationDuringManual = colliding.nativePushQueue.generation
         FixtureSleep.wakeAll()
-        await settle { colliding.waits == 1 }
+        await settle { @MainActor () -> Bool in colliding.waits == 1 }
         expect(colliding.waits == 1 && colliding.nativePushQueue.generation == generationDuringManual && colliding.uploadsStarted == 1,
                "a worker that finds this account's upload in flight waits for it instead of queueing again")
         colliding.answerHeldUpload()
@@ -408,21 +408,21 @@ private typealias VortXSyncManager = Manager
         incident.holdUploads = 2
         incident.nativeMutationDidCommit(credentialCapture: launch)
         let launchWorker = incident.pendingSync!
-        await settle { FixtureSleep.sleepers == 1 }
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
         FixtureSleep.wakeAll()
-        await settle { incident.heldUploads == 1 }
+        await settle { @MainActor () -> Bool in incident.heldUploads == 1 }
         incident.nativeMutationDidCommit(credentialCapture: launch)
         let syncNow = Task { () async -> Manager.ConflictResolutionOutcome in await incident.pushThisDeviceForSyncNow() }
-        await settle { incident.waits == 1 }
+        await settle { @MainActor () -> Bool in incident.waits == 1 }
         expect(incident.waits == 1 && incident.uploadsStarted == 1
                && DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
                "replay: Sync now during the slow launch upload keeps waiting with no failure and names the wait")
         incident.answerHeldUpload()
-        await settle { incident.heldUploads == 1 && FixtureSleep.sleepers == 1 }
+        await settle { @MainActor () -> Bool in incident.heldUploads == 1 && FixtureSleep.sleepers == 1 }
         expect(incident.uploads == 1 && incident.heldUploads == 1 && FixtureSleep.sleepers == 1,
                "replay: the launch upload is accepted, then Sync now uploads while the worker sleeps")
         FixtureSleep.wakeAll()
-        await settle { incident.waits == 1 }
+        await settle { @MainActor () -> Bool in incident.waits == 1 }
         incident.answerHeldUpload()
         let replayOutcome = await syncNow.value
         await launchWorker.value
