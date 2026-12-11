@@ -4290,7 +4290,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             let result = await Task.detached(priority: .utility) {
                 () -> (SubtitleReferencePresentation.Prepared?, [SubtitleCue]) in
                 guard let file = SubtitleReferenceNativeQuery.align(externalSRT: source.data,
-                    reference: timings, originalJob: job),
+                    reference: timings, originalJob: job).file,
                       let prepared = try? SubtitleReferencePresentation.prepare(file) else {
                     return (nil, [])
                 }
@@ -4504,7 +4504,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             let job = UUID()
             let prepared = await Task.detached(priority: .utility) { () -> SubtitleReferencePresentation.Prepared? in
                 guard let file = SubtitleReferenceNativeQuery.align(externalSRT: data,
-                    reference: timings, originalJob: job) else { return SubtitleReferencePresentation.Prepared?.none }
+                    reference: timings, originalJob: job).file else { return SubtitleReferencePresentation.Prepared?.none }
                 return try? SubtitleReferencePresentation.prepare(file)
             }.value
             guard self.ownsAutomaticSubtitle(request), !Task.isCancelled else {

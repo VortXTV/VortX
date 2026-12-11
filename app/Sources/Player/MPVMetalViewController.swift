@@ -694,6 +694,32 @@ private final class MPVMainCompletion<Value: Sendable> {
     }
 }
 
+/// One automatic request's typed verdict and the reference it read, recorded by its worker and taken once on
+/// the main actor when the request finishes (subtitle timing seam, task A4). The first record wins.
+private final class MPVSubtitleTimingVerdictSlot: Sendable {
+    struct Record: Sendable {
+        var verdict: SubtitleTimingVerdict?
+        var reference: PlayerSubtitleReferenceSnapshot?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: Record())
+
+    func record(_ verdict: SubtitleTimingVerdict, reference: PlayerSubtitleReferenceSnapshot? = nil) {
+        state.withLock { current in
+            guard current.verdict == nil else { return }
+            current = Record(verdict: verdict, reference: reference)
+        }
+    }
+
+    func take() -> Record {
+        state.withLock { current in
+            let taken = current
+            current = Record()
+            return taken
+        }
+    }
+}
+
 /// Mutable Core Image and receipt state confined to one explicit serial capture queue.
 /// The precondition turns an accidental future cross-queue access into a development failure.
 private final class CaptureQueueState: @unchecked Sendable {
@@ -2126,6 +2152,7 @@ final class MPVMetalViewController: PlatformViewController {
     func invalidateLoadToken() {
         native.retireContributionLoad()
         retireSubtitleAlignment()
+        resetSubtitleTimingSeam()
         retirePendingTrailerPreparation(invalidateNativeLease: true)
         finishCacheFlushFlight(cacheFlushFlight.reset())
         seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil
@@ -2347,6 +2374,7 @@ final class MPVMetalViewController: PlatformViewController {
         native.retireContributionLoad()
         // Even a retry/rejected replacement retires work prepared before this new load intent.
         retireSubtitleAlignment()
+        resetSubtitleTimingSeam()
         // libmpv has no exact AVPlayerItem-style ownership fence. Every load therefore mints a fresh token,
         // including internal reloads, so a queued callback can never become valid again through token reuse.
         // Ordinary and internal synchronous loads are fresh. A pre-issued
@@ -4600,13 +4628,14 @@ final class MPVMetalViewController: PlatformViewController {
 
     /// Read the current audio/subtitle/video tracks from mpv's `track-list`.
     func tracks(ofType type: String) -> [MPVTrack] {
-        presentingPrimarySubtitleVisibility(readTracks(matching: { $0 == type }))
+        hidingPreparedSubtitleTracks(presentingPrimarySubtitleVisibility(readTracks(matching: { $0 == type })))
     }
 
     /// One fresh inventory read for both control lists, without caching between refreshes.
     /// Unexpected native node shapes retain the existing scalar-read fallback.
     func audioAndSubtitleTracks() -> (audio: [MPVTrack], subtitles: [MPVTrack]) {
-        let tracks = presentingPrimarySubtitleVisibility(readTracks(matching: { $0 == "audio" || $0 == "sub" }))
+        let tracks = hidingPreparedSubtitleTracks(
+            presentingPrimarySubtitleVisibility(readTracks(matching: { $0 == "audio" || $0 == "sub" })))
         return (tracks.filter { $0.type == "audio" }, tracks.filter { $0.type == "sub" })
     }
 
@@ -5102,6 +5131,8 @@ final class MPVMetalViewController: PlatformViewController {
         if let localSource { permitsUse = localSource.permitsUse }
         let original = beginOriginalSubtitleAlignment(context: context, load: load, permitsUse: permitsUse)
         let finish = MPVMainCompletion(completion, subtitleLifetime: original.lifetime)
+        // The raw file an earlier attempt of this load mounted, offered again before anything is added.
+        let kept = originalSubtitleMounts.reusable(url: url, load: load)
         DispatchQueue.global(qos: .utility).async { [weak self, context] in
             let consume: @Sendable (AutomaticSubtitleSnapshot?) -> Void = { [weak self, context] value in
                 guard let self, let snapshot = value else { finish.finish(.failed); return }
@@ -5136,6 +5167,14 @@ final class MPVMetalViewController: PlatformViewController {
                             let receipt = context.withBorrow { handle -> AutomaticSubtitleMountResult in
                                 self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
                                 guard self.permitsOriginalSubtitleSelection(original) else { return .superseded }
+                                // Back to automatic timing on the same bytes: the raw file this load already
+                                // mounted is still the selected track, so it is used again, never added twice.
+                                if let kept, kept.externalBytes == snapshot.bytes,
+                                   Self.selectedExternalSubtitle(handle, localFile: kept.localFile) == kept.trackID {
+                                    self.setString(MPVProperty.subVisibility, "yes", handle: handle)
+                                    guard self.permitsOriginalSubtitleSelection(original) else { return .superseded }
+                                    return .selected(kept)
+                                }
                                 var trackCount: Int64 = 0
                                 guard mpv_get_property(handle, "track-list/count", MPV_FORMAT_INT64, &trackCount) >= 0,
                                       (0..<128).contains(trackCount),
@@ -5164,10 +5203,19 @@ final class MPVMetalViewController: PlatformViewController {
                     }
                     await MainActor.run { [weak self] in
                         guard let self else { finish.finish(.superseded); return }
+                        // The raw subtitle is drawn: announce it before its automatic attempt starts.
+                        self.automaticSubtitleTracks[url] = Int(exactly: receipt.trackID)
+                        self.originalSubtitleMounts.keep(receipt, url: url, load: load)
+                        self.emitSubtitleTiming(self.subtitleTimingGate.mounted(url: url, request: original.request))
+                        let verdictSlot = MPVSubtitleTimingVerdictSlot()
                         // Continue the SAME original operation. Calling public alignExternalSubtitle
                         // here would capture a fresh generation and could adopt an intervening Off.
                         let alignmentFinish = MPVMainCompletion<PlayerSubtitleAlignmentResult> { [weak self] result in
                             guard let self else { finish.finish(.superseded); return }
+                            MainActor.assumeIsolated {
+                                self.reportSubtitleTimingVerdict(url: url, request: original.request, load: load,
+                                    result: result, slot: verdictSlot)
+                            }
                             switch PlayerExternalSubtitleSelectionPolicy.action(after: result) {
                             case .aligned: finish.finish(.aligned)
                             case .needsStop: finish.finish(.needsStop)
@@ -5185,7 +5233,8 @@ final class MPVMetalViewController: PlatformViewController {
                             }
                         }
                         self.prepareOriginalSubtitleAlignment(remote: remote, url: url, title: title, lang: lang,
-                            owner: owner, original: original, normalMount: receipt, finish: alignmentFinish)
+                            owner: owner, original: original, normalMount: receipt, verdict: verdictSlot,
+                            finish: alignmentFinish)
                     }
                 }
             }
@@ -5395,6 +5444,7 @@ final class MPVMetalViewController: PlatformViewController {
     private func prepareOriginalSubtitleAlignment(remote: URL, url: String, title: String, lang: String,
         owner: PlayerSubtitleAlignmentOwner, original: OriginalSubtitleAlignmentAdmission,
         normalMount: AutomaticSubtitleMountReceipt?, localSnapshot: AutomaticSubtitleSnapshot? = nil,
+        verdict: MPVSubtitleTimingVerdictSlot? = nil,
         finish: MPVMainCompletion<PlayerSubtitleAlignmentResult>
     ) {
         let context = original.context
@@ -5440,14 +5490,19 @@ final class MPVMetalViewController: PlatformViewController {
                           normalMount.map({ capability.primarySID == $0.trackID && capability.primaryExternal }) ?? true else { return nil }
                     return capability
                 } ?? nil
-                guard let remoteCapture else { finish.finish(.unavailable); return }
+                guard let remoteCapture else { verdict?.record(.noReference); finish.finish(.unavailable); return }
+                // The reference track's language and forced flag, read from the same track list (design 5.5).
+                let referenceTrack = Int(exactly: remoteCapture.sid).flatMap { sid in
+                    context.withBorrow { handle in MPVReferenceAlignmentCapture.referenceTrackFacts(handle, trackID: sid) }
+                }
                 self.alignRemoteExternalSubtitle(remote: remote, url: url, title: title, lang: lang,
                     owner: owner, context: context, load: load, generation: (generation.request, generation.manual),
                     predecessor: generation.remotePredecessor,
                     remoteCancellation: requestLifetime,
                     capture: remoteCapture, cancellation: cancellation, normalMount: normalMount,
                     localSnapshot: localSnapshot, permitsUse: permitsUse,
-                    retirementStopper: retirementStopper, finish: finish)
+                    retirementStopper: retirementStopper, referenceLanguage: referenceTrack?.language,
+                    referenceForced: referenceTrack?.forced, verdict: verdict, finish: finish)
                 return
             }
             DispatchQueue.global(qos: .utility).async { [weak self, context] in
@@ -5466,14 +5521,22 @@ final class MPVMetalViewController: PlatformViewController {
                         originalApplicationEpoch: owner.applicationEpoch, originalProfileID: owner.profileID)
                     let request = SubtitleReferencePreparation.Request(identity: identity, source: source,
                         originalTimestampOriginSeconds: capture.timestampOrigin, referenceWindow: window,
-                        externalSRT: bytes, cancellation: cancellation)
+                        externalSRT: bytes, cancellation: cancellation,
+                        referenceLanguage: capture.language, referenceForced: capture.forced)
                     let prepared: SubtitleReferencePreparation.Prepared
                     switch SubtitleReferencePreparation.prepare(request) {
                     case .success(let value): prepared = value
                     case .failure(.cancelled): finish.finish(.superseded); return
-                    case .failure(.nativeUnavailableOrRejected): finish.finish(.unmatched); return
+                    case .failure(.nativeRefused(let outcome, reference: let reference)):
+                        verdict?.record(SubtitleTimingVerdict(outcome, sent: []), reference: reference)
+                        finish.finish(.unmatched); return
+                    case .failure(.extraction), .failure(.originalExtractionMismatch):
+                        verdict?.record(.noReference)
+                        finish.finish(.unavailable); return
                     case .failure: finish.finish(.unavailable); return
                     }
+                    verdict?.record(SubtitleTimingVerdict(.aligned(prepared.file, prepared.reference.facts),
+                        sent: Self.sentSubtitleCues(bytes)), reference: prepared.reference)
                     guard let payload = MPVOwnedSubtitleTransport.payload(prepared, language: lang),
                           !cancellation.isCancelled else { finish.finish(.superseded); return }
                     Task.detached(priority: .utility) { [weak self, context, prepared] in
@@ -5590,6 +5653,8 @@ final class MPVMetalViewController: PlatformViewController {
         normalMount: AutomaticSubtitleMountReceipt?,
         localSnapshot: AutomaticSubtitleSnapshot?, permitsUse: @escaping @Sendable () -> Bool,
         retirementStopper: MPVSubtitleRetirementStopper,
+        referenceLanguage: String? = nil, referenceForced: Bool? = nil,
+        verdict: MPVSubtitleTimingVerdictSlot? = nil,
         finish: MPVMainCompletion<PlayerSubtitleAlignmentResult>
     ) {
         let installed = native.read { state -> Bool in
@@ -5614,7 +5679,8 @@ final class MPVMetalViewController: PlatformViewController {
                 lang: lang, owner: owner, context: context, load: load, generation: generation,
                 capture: capture, cancellation: cancellation, remoteCancellation: remoteCancellation,
                 normalMount: normalMount, localSnapshot: localSnapshot, permitsUse: permitsUse,
-                retirementStopper: retirementStopper, effect: effect)
+                retirementStopper: retirementStopper, effect: effect, referenceLanguage: referenceLanguage,
+                referenceForced: referenceForced, verdict: verdict)
             CredentialPublicationOutbox.endSubtitleEffect(effect)
             finish.finish(result)
         }
@@ -5629,7 +5695,9 @@ final class MPVMetalViewController: PlatformViewController {
         normalMount: AutomaticSubtitleMountReceipt?,
         localSnapshot: AutomaticSubtitleSnapshot?, permitsUse: @escaping @Sendable () -> Bool,
         retirementStopper: MPVSubtitleRetirementStopper,
-        effect: CredentialPublicationOutbox.SubtitleEffectLease
+        effect: CredentialPublicationOutbox.SubtitleEffectLease,
+        referenceLanguage: String?, referenceForced: Bool?,
+        verdict: MPVSubtitleTimingVerdictSlot?
     ) async -> PlayerSubtitleAlignmentResult {
         guard let track = Int(exactly: capture.sid), let stream = Int(exactly: capture.stream) else { return .unavailable }
         let identity = SubtitleReferencePreparation.Identity(originalJob: UUID(), originalLoad: load,
@@ -5660,6 +5728,7 @@ final class MPVMetalViewController: PlatformViewController {
         let read = await context.referenceCommand(.read(capture), cancellation: remoteCancellation)
         cleanup.receivedRead(read)
         guard case .read(let reference) = read else {
+            verdict?.record(.noReference)
             return close(cancellation.isCancelled ? .superseded : .unavailable)
         }
         guard current() else { return close(.superseded) }
@@ -5677,11 +5746,23 @@ final class MPVMetalViewController: PlatformViewController {
             bytes = local.flatMap(MPVOwnedSubtitleTransport.externalSRT)
         }
         guard current() else { return close(.superseded) }
-        guard let bytes else { return close(.unavailable) }
-        guard let prepared = SubtitleRemoteReferencePreparation.prepare(identity: identity,
-            reference: reference, externalSRT: bytes, cancellation: cancellation) else {
+        guard let bytes else { verdict?.record(.notEligible); return close(.unavailable) }
+        // The facts ride on a copy for the app's own rules; the native commands keep the receipt as read.
+        var factual = reference
+        factual.referenceLanguage = referenceLanguage
+        factual.referenceForced = referenceForced
+        let prepared: SubtitleRemoteReferencePreparation.Prepared
+        switch SubtitleRemoteReferencePreparation.prepare(identity: identity,
+            reference: factual, externalSRT: bytes, cancellation: cancellation) {
+        case .success(let value): prepared = value
+        case .failure(.nativeRefused(let outcome, reference: let kept)):
+            verdict?.record(SubtitleTimingVerdict(outcome, sent: []), reference: kept)
+            return close(cancellation.isCancelled ? .superseded : .unmatched)
+        case .failure:
             return close(cancellation.isCancelled ? .superseded : .unmatched)
         }
+        verdict?.record(SubtitleTimingVerdict(.aligned(prepared.file, prepared.reference.facts),
+            sent: Self.sentSubtitleCues(bytes)), reference: prepared.reference)
         guard current(), let payload = MPVRemoteReferenceTransport.payload(prepared.file, language: lang) else {
             return close(.superseded)
         }
@@ -5864,6 +5945,149 @@ final class MPVMetalViewController: PlatformViewController {
     /// The current subtitle delay in seconds (mpv `sub-delay`), read back so the sync-capture path can pool
     /// the user's learned offset. 0 when unset / unavailable.
     func currentSubDelaySeconds() -> Double { getDouble("sub-delay") }
+
+    // MARK: - Subtitle timing seam (design 5.5, task A4)
+
+    var subtitleTimingSink: PlayerSubtitleTimingSink?
+    private var subtitleTimingGate = SubtitleTimingEventGate()
+    private var subtitleReferenceRetention = SubtitleReferenceRetention<PlayerLoadToken>()
+    /// Files mounted through `mountPreparedLocalSubtitle` in the current load, by mount.
+    private var mountedSubtitleTracks: [SubtitleMountID: Int] = [:]
+    /// Their track ids, hidden from the subtitle list: the viewer sees one row per subtitle.
+    private var preparedSubtitleTrackIDs: Set<Int> = []
+    /// The automatic path's raw files on screen in the current load, by identity URL, until adopted as a mount.
+    private var automaticSubtitleTracks: [String: Int] = [:]
+    /// Their mount receipts: a later attempt on the same bytes selects the track again instead of adding it.
+    private var originalSubtitleMounts = SubtitleOriginalMounts<PlayerLoadToken, AutomaticSubtitleMountReceipt>()
+    private var preparedSubtitleMountRequest: UInt64 = 0
+
+    var retainedSubtitleReference: PlayerSubtitleReferenceSnapshot? {
+        subtitleReferenceRetention.snapshot(for: activeLoadToken)
+    }
+
+    /// A new load drops the seam's per-load state; late events of the old load are refused by the gate.
+    private func resetSubtitleTimingSeam() {
+        subtitleTimingGate.reset()
+        subtitleReferenceRetention.load(nil)
+        mountedSubtitleTracks = [:]
+        preparedSubtitleTrackIDs = []
+        automaticSubtitleTracks = [:]
+        originalSubtitleMounts.reset()
+    }
+
+    private func emitSubtitleTiming(_ event: PlayerSubtitleTimingEvent?) {
+        guard let event, let sink = subtitleTimingSink else { return }
+        sink(event)
+    }
+
+    /// Reports an automatic attempt's verdict once, after its mount, and keeps its reference for this load.
+    private func reportSubtitleTimingVerdict(url: String, request: UInt64, load: PlayerLoadToken,
+        result: PlayerSubtitleAlignmentResult, slot: MPVSubtitleTimingVerdictSlot) {
+        let record = slot.take()
+        let end: SubtitleAttemptEnd
+        switch result {
+        case .aligned: end = .applied
+        case .unavailable, .unmatched, .failed: end = .ended
+        case .superseded: end = .superseded
+        case .needsStop: end = .stopped
+        }
+        guard end != .superseded, activeLoadToken == load else { return }
+        if let reference = record.reference {
+            subtitleReferenceRetention.load(load)
+            subtitleReferenceRetention.retain(reference, for: load)
+        }
+        guard let verdict = SubtitleTimingVerdict.reported(recorded: record.verdict, end: end) else { return }
+        emitSubtitleTiming(subtitleTimingGate.verdict(url: url, request: request, verdict))
+    }
+
+    /// The cues of the subtitle as it was sent, for the measured correction. A cue the parser cannot place
+    /// is left out; the verdict is then unmeasured: it carries no number and never folds.
+    private nonisolated static func sentSubtitleCues(_ bytes: Data) -> [SubtitleTimedCue] {
+        SubtitleCueRenderer.parse(data: bytes).compactMap { cue in
+            guard cue.start.isFinite, cue.end.isFinite, cue.start >= 0, cue.end <= 604_800 else { return nil }
+            return SubtitleTimedCue(startMs: Int64((cue.start * 1000).rounded()),
+                                    endMs: Int64((cue.end * 1000).rounded()), text: cue.text)
+        }
+    }
+
+    func resetSubtitleDelay(completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+        guard let context = nativeContext else { completion(false); return }
+        // A delay write retires drawn corrected cues natively; keep the bookkeeping in step, as a nudge does.
+        retireSubtitleAlignment()
+        let load = callbackLoadToken(requiresLoadedFile: false)
+        queue.async { [weak self, context] in
+            guard let self else { Task { @MainActor in completion(false) }; return }
+            let confirmed = context.withBorrow { handle -> Bool in
+                self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
+                guard self.nativeContext === context,
+                      self.callbackLoadToken(requiresLoadedFile: false) == load else { return false }
+                self.setString("sub-delay", "0", handle: handle)
+                var delay = Double.nan
+                return mpv_get_property(handle, "sub-delay", MPV_FORMAT_DOUBLE, &delay) >= 0 && delay == 0
+            } ?? false
+            Task { @MainActor in completion(confirmed) }
+        }
+    }
+
+    func mountPreparedLocalSubtitle(_ file: URL, mount: SubtitleMountID, title: String, lang: String,
+        completion: @escaping @MainActor @Sendable (Int?) -> Void) -> UInt64? {
+        guard file.isFileURL,
+              let bytes = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, bytes > 0,
+              let context = nativeContext, let load = activeLoadToken else { completion(nil); return nil }
+        // A prepared file is a new subtitle choice: it supersedes an older external request now, exactly as a
+        // viewer pick does, so a late automatic result cannot land over it.
+        let mountGeneration = native.update { state -> UInt64 in
+            state.externalSubtitleRequestGeneration &+= 1
+            return state.externalSubtitleRequestGeneration
+        }
+        preparedSubtitleMountRequest &+= 1
+        let request = preparedSubtitleMountRequest
+        queue.async { [weak self, context] in
+            guard let self else { Task { @MainActor in completion(nil) }; return }
+            let result: (added: Bool, track: Int?) = context.withBorrow { handle -> (added: Bool, track: Int?) in
+                self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
+                guard self.nativeContext === context, !context.isRetired,
+                      self.externalSubtitleRequestGeneration == mountGeneration,
+                      self.callbackLoadToken(requiresLoadedFile: true) == load,
+                      context.reserveAutomaticSubtitleFile(bytes: bytes) else { return (false, nil) }
+                guard self.mountLocalExternalSubtitle(file, title: title, lang: lang, handle: handle) else {
+                    context.releaseUninstalledAutomaticSubtitleFile(bytes: bytes)
+                    return (false, nil)
+                }
+                return (true, Self.selectedExternalSubtitle(handle, localFile: file).flatMap { Int(exactly: $0) })
+            } ?? (false, nil)
+            let added = result.added
+            // The old presentation (a correction drawn over the raw file) is retired only once the new file is
+            // selected: the track switch has already replaced it on screen, so the raw timing never shows in
+            // between. Outside load admission, like every retirement. A refused mount changes nothing.
+            if added { self.retireSubtitleAlignment() }
+            let mounted = result.track
+            Task { @MainActor [weak self] in
+                guard let self, let mounted, self.activeLoadToken == load else { completion(nil); return }
+                self.mountedSubtitleTracks[mount] = mounted
+                // The original file is the subtitle's own row; only prepared corrections stay out of the list.
+                if mount.base != .original { self.preparedSubtitleTrackIDs.insert(mounted) }
+                completion(mounted)
+            }
+        }
+        return request
+    }
+
+    func reselectMountedSubtitle(_ id: SubtitleMountID) -> Bool {
+        guard let track = mountedSubtitleTracks[id] else { return false }
+        setSubtitleTrack(track, visible: true)
+        return true
+    }
+
+    func adoptMountedSubtitle(url: String, as id: SubtitleMountID) {
+        guard let track = automaticSubtitleTracks[url] else { return }
+        mountedSubtitleTracks[id] = track
+    }
+
+    private func hidingPreparedSubtitleTracks(_ tracks: [MPVTrack]) -> [MPVTrack] {
+        guard !preparedSubtitleTrackIDs.isEmpty else { return tracks }
+        return tracks.filter { $0.type != "sub" || !preparedSubtitleTrackIDs.contains($0.id) }
+    }
 
     /// Manual audio sync, in seconds. Maps to mpv `audio-delay`.
     func setAudioDelay(_ seconds: Double) { setString("audio-delay", String(format: "%.2f", seconds)) }

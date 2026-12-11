@@ -48,6 +48,7 @@ apple = source('app/Sources/PlayerScreen.swift')
 tv = source('app/SourcesTV/TVPlayerView.swift')
 pool = source('app/SourcesShared/SubtitlePoolClient.swift')
 engine = source('app/Sources/Player/PlayerEngine.swift')
+port = source('app/SourcesShared/SubtitleTimingPlayerPort.swift')
 policy = source('app/SourcesShared/PooledSubtitleSelectionPolicy.swift')
 # Keep the real policy's guarded-file factory compilable; do not replace its receipt or parser
 # with permissive fixture facades. The selected renderer span contains only Foundation value work.
@@ -74,15 +75,24 @@ actual_dependencies = '\n'.join([
 replacements = {
     '// INSERT_POLICY': actual_dependencies + '\n' + policy,
     '// INSERT_PRESENTATION': '@MainActor\n' + declaration(engine, 'struct SubtitleAlignmentPresentationRequest {'),
+    '// INSERT_RESULTS': '\n'.join([
+        declaration(engine, 'enum PlayerSubtitleAlignmentResult: Sendable {'),
+        declaration(engine, 'enum PlayerExternalSubtitleSelectionResult: Sendable {'),
+    ]),
+    '// INSERT_COMPLETION': '@MainActor\n' + declaration(port, 'final class SubtitleTimingCompletion<Value> {'),
     '// INSERT_FENCE': declaration(pool, '    struct PublicationFence: Sendable {'),
     '// INSERT_LEDGER': declaration(pool, '    struct RequestOwnership: Sendable {'),
     '// INSERT_INVALIDATE': declaration(apple, '    private func invalidateSubtitleAlignmentPresentation()'),
     '// INSERT_PUBLICATION': declaration(apple, '    private func permitsSubtitlePublication('),
 }
+# Each player's pool pick hands its file to the timing coordinator through these helpers of its own.
 for tag, text in [('APPLE', apple), ('TV', tv)]:
     replacements[f'// INSERT_{tag}_CALLERS'] = '\n'.join([
         declaration(text, '    private func selectPooledSubtitle('),
         declaration(text, '    private func selectAutomaticPooledSubtitle('),
+        declaration(text, '    private func subtitleTimingPreparedMount('),
+        declaration(text, '    private func mountTimedLocalSubtitle('),
+        declaration(text, '    private func releaseSubtitleLoading('),
     ])
 result = fixture.read_text()
 for marker, replacement in replacements.items():

@@ -1,0 +1,396 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+// What the player surfaces show of subtitle timing (design 5.10, task A5): the timing notice, and the remote
+// switch the community timing rides on. The status lines and rows come from SubtitleTimingCoordinator.page().
+
+/// The timing notice: one short line over the video, never inside an alert and never focusable. The
+/// coordinator clears it after `NOTICE_SECONDS`; a newer notice replaces an older one.
+struct SubtitleTimingNoticeView: View {
+    let notice: SubtitleTimingNotice?
+
+    var body: some View {
+        if let notice {
+            Text(notice.text)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .background(.black.opacity(0.72), in: Capsule())
+                .allowsHitTesting(false)
+                .accessibilityAddTraits(.isStaticText)
+                .transition(.opacity)
+                .id(notice.id + notice.text)
+        }
+    }
+}
+
+enum SubtitleTimingGates {
+    /// "Automatic subtitle timing" (design S1 and 5.9). Off stops the reference attempt, the community shift and
+    /// the candidate check; a saved hand timing is still restored. Read at every subtitle event.
+    static func settingOn() -> Bool {
+        TrackPreferences.autoSubtitleTiming
+    }
+
+    /// The remote switch for community timing (rule 3). The machine shows a community shift only when the
+    /// setting is on as well; the gate never stops anything else. The community post keeps its own consent
+    /// and remote gates inside the pool client as well.
+    static func communityOpen() -> Bool {
+        RemoteConfig.snapshot.isFeatureOn("subtitleSync", default: RemoteConfigDefaults.featureSubtitleSync)
+    }
+}
+
+extension PlayerLocalSubtitleSource {
+    /// This pick's cues for the frame rate fix (design 5.7), read off the main actor from the bytes the pick
+    /// already holds and only while it still owns them. Nothing is fetched again and the text stays on the
+    /// device. ASS styling is flattened to text, as the renderer reads it.
+    var subtitleTimingCues: SubtitleTimingCueSource {
+        let source = self
+        let cues: SubtitleTimingCueSource = {
+            guard source.permitsUse() else { return nil }
+            let parsed = SubtitleCueRenderer.parse(data: source.data)
+            guard !parsed.isEmpty else { return nil }
+            var timed: [SubtitleTimedCue] = []
+            timed.reserveCapacity(parsed.count)
+            for cue in parsed {
+                guard let next = SubtitleTimedCue(startSeconds: cue.start, endSeconds: cue.end, text: cue.text) else {
+                    return nil
+                }
+                timed.append(next)
+            }
+            return source.permitsUse() ? timed : nil
+        }
+        return cues
+    }
+}
+
+// MARK: - The quiet candidate check (design S4, task A8)
+
+extension SubtitleTimingGates {
+    /// Writes one S4 diagnostic line to the local diagnostic log (only while diagnostic logging is on), with the
+    /// subtitle key redacted as every other subtitle line is.
+    static let diagnose: SubtitleTimingDiagnosticSink = { diagnostic in
+        VXProbe.log("subs", diagnostic.line(redact: { VXProbeRedaction.identityToken($0) }))
+    }
+
+    /// The other subtitles a quiet check may read for pick `failedKey` in `language`: this title's add-on files,
+    /// then its community files when the viewer is signed in and has given consent. A file is read only while
+    /// `player` still plays `load` for this account and profile, and is handed over as plain SRT from the bytes
+    /// alone; it is never mounted, kept or sent anywhere.
+    @MainActor
+    static func candidates(failedKey: String, language: String, addon: [AddonSubtitle],
+                           pooled: [SubtitlePoolClient.PooledSubtitle], communityContentKey: String?,
+                           player: any PlayerEngine, load: PlayerLoadToken) -> [SubtitleCandidateFallback.Candidate] {
+        guard let lifetime = player.captureSubtitleContributionLoad(for: load),
+              let epoch = LegacyWatchOwnership.captureApplicationEpoch() else { return [] }
+        let credential = CredentialScopeRegistry.shared.capture()
+        let isCurrent: @Sendable () -> Bool = {
+            lifetime.isCurrent && CredentialScopeRegistry.shared.isCurrent(credential)
+                && LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
+        }
+        let signedIn = VortXSyncManager.shared.isSignedIn
+        var shared: [SubtitlePoolClient.PooledSubtitle] = []
+        var fence: SubtitlePoolClient.PublicationFence?
+        if signedIn, MoatConsent.contributeAndConsume, let contentKey = communityContentKey {
+            shared = pooled.filter { $0.contentKey == contentKey }
+            fence = SubtitlePoolClient.PublicationFence(contentKey: contentKey)
+        }
+        let loadAddon: @Sendable (AddonSubtitle) async -> Data? = { sub in
+            let permit = AddonSubtitleFileClient.FreshnessPermit(for: sub, isCurrent: isCurrent)
+            guard let file = try? await AddonSubtitleFileClient.fetch(sub, permit: permit),
+                  let source = PlayerLocalSubtitleSource.installedAddon(file) else { return nil }
+            return plainSRT(source)
+        }
+        let communityFence = fence
+        let loadPooled: @Sendable (SubtitlePoolClient.PooledSubtitle) async -> Data? = { sub in
+            guard let fence = communityFence else { return nil }
+            let permits: @Sendable () -> Bool = {
+                isCurrent() && fence.permits(currentContentKey: sub.contentKey, isSignedIn: signedIn)
+            }
+            guard permits(), let data = await SubtitlePoolClient.downloadData(sub, isSignedIn: signedIn),
+                  let source = PlayerLocalSubtitleSource(data: data, format: sub.format, identityURL: sub.url,
+                                                         permitsUse: permits) else { return nil }
+            return plainSRT(source)
+        }
+        return SubtitleCandidateFallback.order(failedKey: failedKey, language: language, addon: addon, pooled: shared,
+                                               loadAddon: loadAddon, loadPooled: loadPooled)
+    }
+
+    /// A candidate's cues as plain SRT, read by the same parser the renderer uses.
+    private static func plainSRT(_ source: PlayerLocalSubtitleSource) -> Data? {
+        source.subtitleTimingCues().flatMap { SubtitleTimingMath.srt($0) }
+    }
+}
+
+// MARK: - Hand tools (design S3, task A7)
+
+extension SubtitleLineIndex {
+    /// The line list of one pick, read off the main actor from the bytes the pick already holds: in time
+    /// order and capped. Empty when the pick no longer owns its bytes or they do not parse.
+    static func build(from source: PlayerLocalSubtitleSource) async -> [SubtitleTimedCue] {
+        let read = source.subtitleTimingCues
+        let task = Task.detached(priority: .userInitiated) { build(read) ?? [] }
+        return await task.value
+    }
+}
+
+/// "Match a line I heard" (design S3), shown in place of the Timing page's rows. Opened during playback it
+/// shows only the prompt and its Pause control, and no list; once the viewer pauses it lists the subtitle's
+/// lines around the pause with the nearest one in view, the rest coming in as the viewer scrolls. A remote
+/// moves `picker.focus` through the player's press handler; touch and pointer pick a line directly.
+struct SubtitleLinePickerView: View {
+    let picker: SubtitleLinePicker
+    let onPause: @MainActor () -> Void
+    let onPick: @MainActor (Int) -> Void
+    let onReveal: @MainActor (_ earlier: Bool) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            Text(SubtitleTimingContract.T_LINE_TITLE.text)
+                .font(Theme.Typography.sectionTitle)
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .lineLimit(2)
+            if picker.waitsForPause {
+                Text(SubtitleTimingContract.T_LINE_PROMPT.text)
+                    .font(Theme.Typography.body)
+                    .foregroundStyle(Theme.Palette.textSecondary)
+                pauseControl
+            } else if let list = picker.list {
+                lines(list)
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var pauseControl: some View {
+        #if os(tvOS)
+        // The remote's select and play and pause keys reach the player's press handler, never this label.
+        SubtitleToolChip(title: SubtitleTimingContract.T_LINE_PAUSE.text, lit: true)
+        #else
+        Button(action: onPause) {
+            SubtitleToolChip(title: SubtitleTimingContract.T_LINE_PAUSE.text, lit: true)
+        }
+        .buttonStyle(.plain)
+        #endif
+    }
+
+    private func lines(_ list: SubtitleLineList) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(picker.shown, id: \.self) { index in
+                        line(list.cues[index].text, index: index)
+                            .id(index)
+                            .onAppear { revealPast(index, count: list.cues.count) }
+                    }
+                }
+            }
+            .onAppear { scroll(proxy, to: picker.focus) }
+            .onValueChange(of: picker.focus) { focus in scroll(proxy, to: focus) }
+            // Lines added above keep the ones in view where they were; a focus that moved above them leads.
+            .onValueChange(of: picker.shown.lowerBound) { old, new in
+                guard new < old else { return }
+                if let focus = picker.focus, focus < old {
+                    proxy.scrollTo(focus, anchor: .center)
+                } else {
+                    proxy.scrollTo(old, anchor: .top)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func line(_ text: String, index: Int) -> some View {
+        let focused = index == picker.focus
+        #if os(tvOS)
+        lineLabel(text, focused: focused)
+        #else
+        Button {
+            onPick(index)
+        } label: {
+            lineLabel(text, focused: focused)
+        }
+        .buttonStyle(.plain)
+        #endif
+    }
+
+    private func lineLabel(_ text: String, focused: Bool) -> some View {
+        Text(text)
+            .font(Theme.Typography.body)
+            .foregroundStyle(focused ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+            .lineLimit(2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Theme.Space.md)
+            .padding(.vertical, Theme.Space.xs)
+            .background(focused ? Theme.Palette.accent : Color.clear,
+                        in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+            .contentShape(Rectangle())
+    }
+
+    /// The first or last line shown came into view: show more past it.
+    private func revealPast(_ index: Int, count: Int) {
+        if index == picker.shown.lowerBound, index > 0 {
+            onReveal(true)
+        } else if index == picker.shown.upperBound - 1, index < count - 1 {
+            onReveal(false)
+        }
+    }
+
+    private func scroll(_ proxy: ScrollViewProxy, to focus: Int?) {
+        guard let focus else { return }
+        proxy.scrollTo(focus, anchor: .center)
+    }
+}
+
+/// "Time it by ear" (design S3): a compact bar at the top of the picture, outside every panel and sheet, so
+/// the picture and the subtitle stay in full view. Touch and pointer press "I hear it" and "I see it" once
+/// each; Enter on a keyboard marks instead. A remote presses one Mark control twice, then answers "Which came
+/// first?". On Apple TV nothing here takes focus: the player's press handler drives the bar.
+struct SubtitleEarTimingBar: View {
+    let tool: SubtitleEarTool
+    let onPress: @MainActor (SubtitleEarTool.Control) -> Void
+    let onAnswer: @MainActor (SubtitleEarTool.Answer) -> Void
+    let onClose: @MainActor () -> Void
+
+    var body: some View {
+        HStack(spacing: Theme.Space.sm) {
+            controls
+        }
+        .padding(.horizontal, Theme.Space.md)
+        .padding(.vertical, Theme.Space.sm)
+        .background(.ultraThinMaterial, in: Capsule())
+        .environment(\.colorScheme, .dark)
+        .transition(.opacity)
+    }
+
+    #if os(tvOS)
+    /// One control takes the remote's select: Mark, then the answer in focus.
+    @ViewBuilder private var controls: some View {
+        if tool.awaitsAnswer {
+            prompt(SubtitleTimingContract.T_EAR_QUESTION.text)
+            SubtitleToolChip(title: SubtitleTimingContract.T_EAR_SOUND.text, lit: tool.focusedAnswer == .sound)
+            SubtitleToolChip(title: SubtitleTimingContract.T_EAR_SUBTITLE.text, lit: tool.focusedAnswer == .subtitle)
+        } else {
+            prompt(SubtitleTimingContract.T_EAR_PROMPT_REMOTE.text)
+            SubtitleToolChip(title: SubtitleTimingContract.T_EAR_MARK.text, lit: true, held: tool.isHalfway)
+        }
+    }
+    #else
+    @ViewBuilder private var controls: some View {
+        if tool.awaitsAnswer {
+            prompt(SubtitleTimingContract.T_EAR_QUESTION.text)
+            answerButton(.sound, SubtitleTimingContract.T_EAR_SOUND.text)
+            answerButton(.subtitle, SubtitleTimingContract.T_EAR_SUBTITLE.text)
+        } else if tool.form == .remote {
+            prompt(SubtitleTimingContract.T_EAR_PROMPT_REMOTE.text)
+            pressButton(.mark, SubtitleTimingContract.T_EAR_MARK.text, lit: true, held: tool.isHalfway)
+        } else {
+            prompt(SubtitleTimingContract.T_EAR_PROMPT_TOUCH.text)
+            pressButton(.hear, SubtitleTimingContract.T_EAR_HEAR.text, lit: tool.heardAtMs != nil)
+            pressButton(.see, SubtitleTimingContract.T_EAR_SEE.text, lit: tool.seenAtMs != nil)
+        }
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .frame(width: 32, height: 32)
+        }
+        .buttonStyle(.plain)
+        .background {
+            // Enter on a keyboard: Mark, or the answer in focus once both marks are made.
+            Button(action: enter) { EmptyView() }
+                .keyboardShortcut(.defaultAction)
+                .opacity(0)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func pressButton(_ control: SubtitleEarTool.Control, _ title: String, lit: Bool,
+                             held: Bool = false) -> some View {
+        Button {
+            onPress(control)
+        } label: {
+            SubtitleToolChip(title: title, lit: lit, held: held)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func answerButton(_ answer: SubtitleEarTool.Answer, _ title: String) -> some View {
+        Button {
+            onAnswer(answer)
+        } label: {
+            SubtitleToolChip(title: title, lit: tool.focusedAnswer == answer)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func enter() {
+        if tool.awaitsAnswer {
+            onAnswer(tool.focusedAnswer)
+        } else {
+            onPress(.mark)
+        }
+    }
+    #endif
+
+    private func prompt(_ text: String) -> some View {
+        Text(text)
+            .font(Theme.Typography.label)
+            .foregroundStyle(Theme.Palette.textPrimary)
+            .lineLimit(1)
+    }
+}
+
+/// A control of the hand tools: lit when in focus or pressed, ringed while a press waits for its pair.
+private struct SubtitleToolChip: View {
+    let title: String
+    let lit: Bool
+    var held = false
+
+    var body: some View {
+        Text(title)
+            .font(Theme.Typography.label.weight(.semibold))
+            .foregroundStyle(lit ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+            .lineLimit(1)
+            .padding(.horizontal, Theme.Space.md)
+            .padding(.vertical, Theme.Space.xs)
+            .background(lit ? Theme.Palette.accent : Theme.Palette.surface2, in: Capsule())
+            .overlay { Capsule().strokeBorder(Theme.Palette.textPrimary, lineWidth: held ? 3 : 0) }
+    }
+}
+
+// MARK: - Own subtitle file (design S6, task A9)
+
+#if os(iOS) || os(macOS)
+/// A viewer's own subtitle file: the system file picker the subtitle list's last row opens and, on Mac, a file
+/// dropped onto the player window. Cancelling the picker changes nothing; a picker that cannot hand over its
+/// file passes nil. Reading the file, and every check on it, belongs to `ViewerSubtitleFile`.
+struct ViewerSubtitleFileTargets: ViewModifier {
+    @Binding var isPicking: Bool
+    let onFile: @MainActor (URL?) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                Color.clear.frame(width: 0, height: 0)
+                    .fileImporter(isPresented: $isPicking, allowedContentTypes: [.data],
+                                  allowsMultipleSelection: false) { result in
+                        switch result {
+                        case .success(let urls): if let url = urls.first { onFile(url) }
+                        case .failure: onFile(nil)
+                        }
+                    }
+            }
+            #if os(macOS)
+            .dropDestination(for: URL.self) { urls, _ in
+                guard let url = urls.first, url.isFileURL else { return false }
+                onFile(url)
+                return true
+            }
+            #endif
+    }
+}
+#endif

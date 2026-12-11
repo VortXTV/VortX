@@ -1,0 +1,289 @@
+import Foundation
+
+// The two hand tools through the subtitle timing coordinator (design S3, task A7), against the fake player of
+// SubtitleTimingCoordinatorTests.swift: the line picker anchors on the viewer's own pause and lists the file a
+// change applies to, read off the main thread; the ear bar takes its presses from an injected clock; both
+// results take the normal hand path, and a new subtitle closes both with no change. Run by
+// scripts/test-subtitle-timing-surface.sh.
+
+private typealias C = SubtitleTimingContract
+
+/// Mounts `Fixture.keyA` with its cues (lines at 1 s and 61 s) and lets the attempt end with no reference.
+@MainActor private func showWithLines(_ coordinator: SubtitleTimingCoordinator, _ player: FakePlayer) {
+    mountAndShow(coordinator, player, key: Fixture.keyA, url: Fixture.urlA, prepares: true)
+    coordinator.didReceive(.verdict(url: Fixture.urlA, .noReference))
+    player.calls = []
+}
+
+@MainActor private func delayWrites(_ player: FakePlayer) -> [String] {
+    player.calls.filter { $0.hasPrefix("applyDelay") }
+}
+
+@MainActor private func toolRowsFollowTheSubtitle() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    let rows = coordinator.page().rows
+    check(rows.contains(.line) && rows.contains(.tap), "an external subtitle with its cues offers both tools")
+    let embedded = makeCoordinator(player)
+    embedded.didMount(subtitleKey: "embedded:en:x", kind: .embedded, url: nil, mount: nil)
+    check(!embedded.page().rows.contains(.line) && embedded.page().rows.contains(.tap),
+          "an embedded track offers the ear tool only")
+    embedded.openLineTool(paused: true, positionMs: 1000)
+    check(embedded.linePicker == nil, "the line tool does not open without lines")
+    player.externalDelayOnly = true
+    let noDelay = makeCoordinator(player)
+    noDelay.didMount(subtitleKey: "embedded:en:y", kind: .embedded, url: nil, mount: nil)
+    noDelay.openEarTool(form: .touch)
+    check(noDelay.earTool == nil, "the ear tool does not open without a player delay")
+}
+
+@MainActor private func openedWhilePlayingWaitsForAPause() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.openLineTool(paused: false, positionMs: 605_000)
+    player.runJobs()
+    check(coordinator.linePicker?.waitsForPause == true, "opened while playing, the picker waits for a pause")
+    check(coordinator.linePicker?.shown.isEmpty == true, "no list is shown before the pause")
+    check(!coordinator.pickLine(1) && delayWrites(player).isEmpty, "a pick with no pause changes nothing")
+    check(coordinator.linePicker != nil, "the picker stays open after a pick with no pause")
+}
+
+@MainActor private func toolPauseAnchorsAndPickResumes() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.openLineTool(paused: false, positionMs: 30_000)
+    coordinator.playbackPaused(atMs: 62_000, byTool: true)
+    coordinator.playbackPaused(atMs: 62_100, byTool: false)
+    check(coordinator.linePicker?.tool.anchor?.pausedAtMs == 62_000 && coordinator.linePicker?.tool.anchor?.pausedByTool == true,
+          "the player's echo of the tool's pause keeps the tool's anchor")
+    check(coordinator.linePicker?.shown.isEmpty == true, "the list waits for its read")
+    player.runJobs()
+    check(coordinator.linePicker?.list?.cues == Fixture.cueList, "the list holds the subtitle's lines")
+    check(coordinator.linePicker?.focus == 1, "the line nearest the pause is focused")
+    check(coordinator.pickLine(1), "a pause the tool made resumes after the pick")
+    check(delayWrites(player) == ["applyDelay(0.8)"], "the pick writes pause less the allowance less the line start")
+    check(coordinator.state == .hand(Fixture.record(0.8, .none)), "the result is a plain hand value")
+    check(coordinator.notice == SubtitleTimingLine(C.N_HAND, d: "+0.8"), "the result says the new timing")
+    check(player.calls.contains("postCommunity(0.8)"), "a plain hand value from a tool takes the normal post path")
+    check(coordinator.linePicker == nil, "the picker closes after the pick")
+}
+
+@MainActor private func viewerPauseNeverResumes() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.openLineTool(paused: true, positionMs: 1_750)
+    player.runJobs()
+    check(coordinator.linePicker?.focus == 0, "opened while paused, the list is around the paused position")
+    check(!coordinator.pickLine(0), "a pause the viewer made before opening never resumes")
+    check(delayWrites(player) == ["applyDelay(0.5)"], "the pick is measured from the paused position")
+}
+
+@MainActor private func aSeekAfterThePauseIsNoAnchor() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.playbackPaused(atMs: 10_000, byTool: false)
+    coordinator.playbackSeeked()
+    coordinator.openLineTool(paused: true, positionMs: 62_000)
+    player.runJobs()
+    check(coordinator.linePicker?.waitsForPause == true, "paused, then a seek: the picker waits for a new pause")
+    coordinator.closeTool(.line)
+    coordinator.playbackResumed()
+    coordinator.playbackPaused(atMs: 62_000, byTool: false)
+    coordinator.openLineTool(paused: true, positionMs: 62_000)
+    player.runJobs()
+    check(coordinator.linePicker?.focus == 1, "a pause after the seek anchors again")
+    check(SubtitleTimingCoordinator.positionMs(seconds: 61.4996) == 61_500, "positions round to the millisecond")
+    check(SubtitleTimingCoordinator.positionMs(seconds: .nan) == 0 && SubtitleTimingCoordinator.positionMs(seconds: -3) == 0,
+          "a position off the clock reads as zero")
+    check(SubtitleTimingCoordinator.positionMs(seconds: 1e300) == C.CUE_TIMELINE_MAX_MS, "a position past the timeline is held")
+}
+
+@MainActor private func seekWhileOpenDropsTheAnchor() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.openLineTool(paused: true, positionMs: 62_000)
+    player.runJobs()
+    coordinator.playbackSeeked()
+    check(coordinator.linePicker?.waitsForPause == true && coordinator.linePicker?.shown.isEmpty == true,
+          "a seek drops the anchor and hides the list")
+    check(!coordinator.pickLine(1) && delayWrites(player).isEmpty, "a pick after the seek changes nothing")
+    coordinator.playbackResumed()
+    coordinator.playbackPaused(atMs: 61_450, byTool: false)
+    check(coordinator.linePicker?.focus == 1, "the next pause anchors again")
+    check(!coordinator.pickLine(1), "a viewer pause does not resume")
+    check(delayWrites(player) == ["applyDelay(0.2)"], "the new anchor is measured")
+}
+
+@MainActor private func theListFollowsTheFileOnScreen() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.nudge(0.5)
+    coordinator.openLineTool(paused: true, positionMs: 62_000)
+    player.runJobs()
+    check(coordinator.linePicker?.list?.handSeconds == 0.5, "the list is shifted by the hand value on screen")
+    check(coordinator.pickLine(1) == false && coordinator.state == .hand(Fixture.record(0.8, .none)),
+          "a pick adds to the hand value on screen")
+
+    let drifting = FakePlayer()
+    let corrected = makeCoordinator(drifting)
+    mountAndShow(corrected, drifting, key: Fixture.keyA, url: Fixture.urlA, prepares: true)
+    corrected.didReceive(.verdict(url: Fixture.urlA, Fixture.rate(shiftMs: 430)))
+    corrected.openLineTool(paused: true, positionMs: 1_700)
+    drifting.runJobs()
+    check(corrected.linePicker?.list?.cues == [SubtitleTimedCue(startMs: 1430, endMs: 2512, text: "corrected")]
+          && corrected.linePicker?.list?.handSeconds == 0, "after a drifting correction the corrected file is listed")
+    drifting.calls = []
+    _ = corrected.pickLine(0)
+    drifting.runJobs()
+    drifting.finishPrepared()
+    check(drifting.calls == ["prepare(\(Fixture.keyA), engineCorrected)", "applyDelay(0.0)"],
+          "the result is written on the corrected file once it is on screen")
+
+    let moving = FakePlayer()
+    let late = makeCoordinator(moving)
+    mountAndShow(late, moving, key: Fixture.keyA, url: Fixture.urlA, prepares: true)
+    late.openLineTool(paused: true, positionMs: 62_000)
+    moving.runJobs()
+    check(late.linePicker?.list?.handSeconds == 0, "checking lists the original file")
+    late.didReceive(.verdict(url: Fixture.urlA, Fixture.rate(shiftMs: 430)))
+    check(late.linePicker?.list == nil && late.linePicker?.tool.anchor?.pausedAtMs == 62_000,
+          "a verdict while open reads the list again and keeps the anchor")
+    moving.runJobs()
+    check(late.linePicker?.list?.cues.first?.text == "corrected", "the new list is the corrected file")
+}
+
+@MainActor private func listsAreReadOffTheMainThreadOnly() {
+    let player = FakePlayer()
+    let onMain: SubtitleTimingLineWorker = { read, done in done(read()) }
+    let coordinator = makeCoordinator(player, lineWorker: onMain)
+    showWithLines(coordinator, player)
+    coordinator.openLineTool(paused: true, positionMs: 62_000)
+    check(coordinator.linePicker?.list?.cues == [], "a read on the main thread is refused")
+    check(!coordinator.pickLine(1) && delayWrites(player).isEmpty, "nothing is picked from a refused read")
+
+    let later = FakePlayer()
+    let stale = makeCoordinator(later)
+    showWithLines(stale, later)
+    stale.openLineTool(paused: true, positionMs: 62_000)
+    stale.closeTool(.line)
+    stale.openLineTool(paused: false, positionMs: 70_000)
+    later.runJobs()
+    check(stale.linePicker?.waitsForPause == true && stale.linePicker?.list?.cues == Fixture.cueList,
+          "a read for a closed picker never lands on the next one")
+}
+
+@MainActor private func tooFarIsRefused() {
+    let defaults = freshDefaults()
+    let saved = FakePlayer()
+    let first = makeCoordinator(saved, defaults: defaults)
+    showWithLines(first, saved)
+    for _ in 0..<239 { first.nudge(0.5) }
+    first.flush()
+    check(first.state == .hand(Fixture.record(119.5, .none)), "a hand value near the bound is saved")
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player, defaults: defaults)
+    coordinator.didMount(subtitleKey: Fixture.keyA, kind: .addon, url: Fixture.urlA, mount: player.action(Fixture.keyA),
+                         prepare: player.prepareAction(), cues: Fixture.cues)
+    player.mounts.last?.done(true)
+    // The first line is shown at 120.5 s; a pause at 121.4 s puts it 0.65 s early, past the 120 s bound.
+    coordinator.openLineTool(paused: true, positionMs: 121_400)
+    player.runJobs()
+    player.calls = []
+    check(coordinator.linePicker?.focus == 0, "the shifted first line is nearest")
+    check(!coordinator.pickLine(0), "a pick past the bound does not resume")
+    check(delayWrites(player).isEmpty && coordinator.state == .hand(Fixture.record(119.5, .none)),
+          "a pick past the bound changes nothing")
+    check(coordinator.notice == SubtitleTimingLine(C.N_TOO_FAR), "a pick past the bound says so")
+    check(coordinator.linePicker == nil, "the picker closes after a refusal")
+}
+
+@MainActor private func earToolOnARemote() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.openLineTool(paused: true, positionMs: 1000)
+    coordinator.openEarTool(form: .remote)
+    check(coordinator.linePicker == nil && coordinator.earTool == SubtitleEarTool(form: .remote),
+          "the ear bar opens alone, the line picker closes")
+    player.now = 200_000
+    coordinator.earPress(.mark)
+    player.now = 200_400
+    coordinator.earPress(.mark)
+    check(coordinator.earTool?.awaitsAnswer == true && delayWrites(player).isEmpty, "two marks ask which came first")
+    coordinator.moveEarAnswer(1)
+    check(coordinator.earTool?.focusedAnswer == .subtitle, "the answer focus moves")
+    coordinator.earAnswer(.sound)
+    check(delayWrites(player) == ["applyDelay(-0.4)"], "the sound first means the subtitle is late")
+    check(coordinator.notice == SubtitleTimingLine(C.N_HAND, d: "-0.4"), "the result says the new timing")
+    check(coordinator.earTool == nil, "the bar closes after a result")
+}
+
+@MainActor private func earToolOnTouch() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.openEarTool(form: .touch)
+    player.now = 0
+    coordinator.earPress(.hear)
+    player.now = 20_001
+    coordinator.earPress(.see)
+    check(coordinator.notice == SubtitleTimingLine(C.N_TAPS_APART) && delayWrites(player).isEmpty,
+          "presses too far apart are refused")
+    check(coordinator.earTool == SubtitleEarTool(form: .touch), "the bar stays open for another try")
+    player.now = 30_000
+    coordinator.earPress(.see)
+    coordinator.playbackPaused(atMs: 31_000, byTool: false)
+    check(coordinator.notice == SubtitleTimingLine(C.N_TAPS_APART) && coordinator.earTool == SubtitleEarTool(form: .touch),
+          "a pause between the presses cancels them")
+    player.now = 40_000
+    coordinator.earPress(.see)
+    coordinator.playbackSeeked()
+    check(coordinator.earTool == SubtitleEarTool(form: .touch) && delayWrites(player).isEmpty,
+          "a seek between the presses cancels them")
+    player.now = 50_000
+    coordinator.earPress(.see)
+    player.now = 50_300
+    coordinator.earPress(.hear)
+    check(delayWrites(player) == ["applyDelay(0.3)"] && coordinator.earTool == nil, "heard after seen moves it later")
+}
+
+@MainActor private func aNewSubtitleClosesTheTools() {
+    let player = FakePlayer()
+    let coordinator = makeCoordinator(player)
+    showWithLines(coordinator, player)
+    coordinator.openLineTool(paused: true, positionMs: 62_000)
+    mountAndShow(coordinator, player, key: Fixture.keyB, url: Fixture.urlB, prepares: true)
+    player.runJobs()
+    check(coordinator.linePicker == nil, "another subtitle closes the line picker")
+    coordinator.openEarTool(form: .touch)
+    coordinator.earPress(.hear)
+    coordinator.subtitleEnded()
+    check(coordinator.earTool == nil && delayWrites(player).isEmpty, "subtitles off closes the ear bar with no change")
+    showWithLines(coordinator, player)
+    coordinator.openEarTool(form: .remote)
+    check(coordinator.earTool != nil, "the ear bar opens again on the next subtitle")
+    coordinator.didLoad(scope: Fixture.scope, profile: Fixture.profile, resetsDelay: false)
+    check(coordinator.earTool == nil, "a new load closes the ear bar")
+}
+
+@MainActor func runToolCoordinatorTests() {
+    group("the tool rows follow the subtitle and the player", toolRowsFollowTheSubtitle)
+    group("opened while playing, the line tool waits for a pause", openedWhilePlayingWaitsForAPause)
+    group("the tool's own pause anchors and a pick resumes", toolPauseAnchorsAndPickResumes)
+    group("the viewer's own pause never resumes", viewerPauseNeverResumes)
+    group("a seek after the pause is no anchor", aSeekAfterThePauseIsNoAnchor)
+    group("a seek while open drops the anchor", seekWhileOpenDropsTheAnchor)
+    group("the line list follows the file on screen", theListFollowsTheFileOnScreen)
+    group("line lists are read off the main thread only", listsAreReadOffTheMainThreadOnly)
+    group("a tool result past the bound is refused", tooFarIsRefused)
+    group("the ear tool on a remote marks twice and asks", earToolOnARemote)
+    group("the ear tool on touch takes one press each", earToolOnTouch)
+    group("a new subtitle or load closes the tools with no change", aNewSubtitleClosesTheTools)
+}

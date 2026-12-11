@@ -297,27 +297,32 @@ quoted \"words\" & second line
         guard condition() else { throw Failure.check(name) }
     }
 
+    private static func refusedInput(_ outcome: SubtitleReferenceNativeQuery.Outcome) -> Bool {
+        if case .invalidInput = outcome { return true }
+        return false
+    }
+
     private static func requireLocalRefusals() throws {
         try require(!Thread.isMainThread, "local refusal checks did not run on utility worker")
         // These are genuine adapter guard paths; each call omits resolve and must refuse before
         // crossing into native C because the input cannot satisfy the public API.
         try require(
-            SubtitleReferenceNativeQuery.align(
+            refusedInput(SubtitleReferenceNativeQuery.align(
                 externalSRT: Data(), reference: reference, originalJob: job
-            ) == nil,
-            "empty external SRT was accepted"
+            )),
+            "empty external SRT was not refused as input"
         )
         try require(
-            SubtitleReferenceNativeQuery.align(
+            refusedInput(SubtitleReferenceNativeQuery.align(
                 externalSRT: externalSRT, reference: Array(reference.prefix(7)), originalJob: job
-            ) == nil,
-            "short reference was accepted"
+            )),
+            "short reference was not refused as input"
         )
         try require(
-            SubtitleReferenceNativeQuery.align(
+            refusedInput(SubtitleReferenceNativeQuery.align(
                 externalSRT: Data([0xff]), reference: reference, originalJob: job
-            ) == nil,
-            "invalid UTF-8 SRT was accepted"
+            )),
+            "invalid UTF-8 SRT was not refused as input"
         )
     }
 
@@ -401,10 +406,15 @@ quoted \"words\" & second line
         try require(result["version"] as? Int == 1, "mismatched pair reply version was not 1")
         try require(result["status"] as? String == "rejected", "mismatched pair status was not rejected")
         try require(result["reason"] as? String == "low_confidence", "mismatched pair reason was not low_confidence")
-        // Today the adapter folds this decodable refusal into the same nil as every other failure.
-        try require(SubtitleReferenceNativeQuery.align(
-            externalSRT: externalSRT, reference: mismatchedReference, originalJob: job
-        ) == nil, "adapter accepted the mismatched pair")
+        // The adapter keeps this decodable refusal typed: a judged mismatch, with the reference's facts.
+        let typed = SubtitleReferenceNativeQuery.align(
+            externalSRT: externalSRT, reference: mismatchedReference, originalJob: job,
+            referenceLanguage: "en", referenceForced: false)
+        guard case .rejected(let facts) = typed else {
+            throw Failure.check("adapter did not report the mismatched pair as a judged rejection")
+        }
+        try require(facts == SubtitleReferenceFacts(cueCount: mismatchedReference.count, language: "en", forced: false),
+                    "mismatched pair rejection lost the reference facts")
     }
 
     private static func requirePositiveDefaultC() throws {
@@ -413,7 +423,7 @@ quoted \"words\" & second line
         // resolveWithEphemeralRuntime -> VortxNativeRuntime -> VortxCABI -> fresh dylib.
         guard let result = SubtitleReferenceNativeQuery.align(
             externalSRT: externalSRT, reference: reference, originalJob: job
-        ) else {
+        ).file else {
             throw Failure.check("default-C alignment returned nil")
         }
         try require(result.originalJob == job, "original UUID was not preserved")
@@ -476,7 +486,7 @@ quoted \"words\" & second line
         """ + "\n\n"
         guard let result = SubtitleReferenceNativeQuery.align(
             externalSRT: externalSRT + Data(tail.utf8), reference: reference, originalJob: job
-        ) else { throw Failure.check("outside-window full-file alignment returned nil") }
+        ).file else { throw Failure.check("outside-window full-file alignment returned nil") }
         try require(result.offsetMs == 2_750 && result.driftPpm == 0 && result.confidence == 1_000,
                     "outside-window cues changed scoring-window correction")
         try require(result.srt == expectedRetimedSRT + Data(expectedTail.utf8),
@@ -533,7 +543,7 @@ quoted \"words\" & second line
         complete.append(ContractCue(start: 3_600_000, end: 3_800_000, text: "outside-window tied shorter end"))
         guard let result = SubtitleReferenceNativeQuery.align(
             externalSRT: fixtureSRT(complete), reference: tiedReference, originalJob: job
-        ) else { throw Failure.check("equal-start whole-cue default-C alignment returned nil") }
+        ).file else { throw Failure.check("equal-start whole-cue default-C alignment returned nil") }
         try require(result.offsetMs == 2_750 && result.driftPpm == 0 && result.confidence == 1_000,
                     "equal-start complete evidence changed authored correction")
         try require(result.cues.count == complete.count, "equal-start complete output lost occurrences")
@@ -553,20 +563,20 @@ quoted \"words\" & second line
         // match at most one external cue; 24/26 raw selected entries is 923, not 1000.
         guard let asymmetric = SubtitleReferenceNativeQuery.align(
             externalSRT: fixtureSRT(complete), reference: reference, originalJob: job
-        ) else { throw Failure.check("asymmetric equal-start evidence returned nil") }
+        ).file else { throw Failure.check("asymmetric equal-start evidence returned nil") }
         try require(asymmetric.offsetMs == 2_750 && asymmetric.driftPpm == 0
                     && asymmetric.confidence == 923 && asymmetric.cues.count == complete.count,
                     "coincident cues inflated confidence or disappeared from complete output")
 
         var backwardReference = tiedReference
         backwardReference.swapAt(3, 4)
-        try require(SubtitleReferenceNativeQuery.align(externalSRT: fixtureSRT(complete),
-                    reference: backwardReference, originalJob: job) == nil,
-                    "backward reference starts were accepted")
+        try require(refusedInput(SubtitleReferenceNativeQuery.align(externalSRT: fixtureSRT(complete),
+                    reference: backwardReference, originalJob: job)),
+                    "backward reference starts were not refused as input")
         var backwardExternal = complete
         backwardExternal.swapAt(3, 4)
         try require(SubtitleReferenceNativeQuery.align(externalSRT: fixtureSRT(backwardExternal),
-                    reference: tiedReference, originalJob: job) == nil,
+                    reference: tiedReference, originalJob: job).file == nil,
                     "backward external starts were silently repaired")
 
         // Raw eight-cue evidence across a long enough span still has only two distinct onsets.
@@ -578,7 +588,7 @@ quoted \"words\" & second line
             SubtitleReferenceNativeQuery.Timing(startMs: $0.start + 2_750, endMs: $0.end + 2_750)
         }
         try require(SubtitleReferenceNativeQuery.align(externalSRT: fixtureSRT(repeated),
-                    reference: repeatedReference, originalJob: job) == nil,
+                    reference: repeatedReference, originalJob: job).file == nil,
                     "repeated onsets manufactured independent temporal evidence")
     }
 
