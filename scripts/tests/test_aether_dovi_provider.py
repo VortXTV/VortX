@@ -1,5 +1,6 @@
 """Synthetic rejection tests for the real-provider inspector; no compiler or network."""
 import importlib.util
+import json
 from pathlib import Path
 import shutil
 import stat
@@ -230,6 +231,121 @@ class StagingPermissionTests(unittest.TestCase):
                     provider.extend(package, built_provider, work)
                 run.assert_not_called()
                 self.assertFalse(work.exists())
+
+
+def header(names, extra=b""):
+    return "\n".join(f"int32_t {name}(void);" for name in names).encode() + extra
+
+
+ROSTER = [f"dovi_fixture_{index:02d}" for index in range(24)]
+LINE_COMMENTED = b"\n// int32_t dovi_line_comment(void);\n"
+
+
+def producer_receipt(**changes):
+    build = {"schema": 1, "sourceCommit": provider.SOURCE, "sourceTree": provider.SOURCE_TREE,
+             "packageCommit": provider.PACKAGE, "sourceFiles": {"dolby_vision/Cargo.lock": provider.LOCK},
+             "toolchain": "nightly-2026-07-19", "cargoCVersion": "0.10.26+cargo-0.100.0",
+             "compiled": True, "apiLinked": True, "runtimeTested": False}
+    build.update(changes)
+    return build
+
+
+class ProducerReceiptTests(unittest.TestCase):
+    """The producer receipt binds the LibDovi 2.1.0 package, its pristine libdovi 3.4.0 source and the tools."""
+
+    def receipt(self, **changes):
+        return producer_receipt(**changes)
+
+    def test_receipt_binds_source_package_tools_and_completion_flags(self):
+        provider.bind_build(self.receipt())
+        for changes in ({"schema": 2}, {"sourceCommit": "0" * 40}, {"sourceTree": "0" * 40},
+                        {"sourceTree": provider.SOURCE}, {"packageCommit": "caff700968700467c089a3f38c8b4180620518b5"},
+                        {"sourceFiles": {"dolby_vision/Cargo.lock": "0" * 64}}, {"toolchain": "nightly-2026-07-20"},
+                        {"toolchain": "stable"}, {"cargoCVersion": "0.10.27+cargo-0.101.0"},
+                        {"compiled": False}, {"apiLinked": False}, {"runtimeTested": True}, {"compiled": 1}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                provider.bind_build(self.receipt(**changes))
+        for field in ("sourceTree", "packageCommit", "toolchain", "cargoCVersion", "runtimeTested"):
+            missing = self.receipt()
+            del missing[field]
+            with self.subTest(missing=field), self.assertRaises((KeyError, ValueError)):
+                provider.bind_build(missing)
+
+    def test_pins_are_libdovi_2_1_0_over_pristine_libdovi_3_4_0(self):
+        self.assertEqual(provider.PACKAGE, "0d7cce1d6836a30d13a3a2326e50a153af53f014")
+        self.assertEqual(provider.SOURCE, "d1abe0e27ff2c7ab3339614d06db9f8a058af6b2")
+        self.assertEqual(provider.SOURCE_TREE, "b2183f7cc3d62918ad43b346835a2dab7d2ad875")
+        self.assertEqual(provider.LOCK, "5c9f344b8a49f684e409af8304e4e175618098c9b24ed8acafc5f1a469088814")
+        self.assertEqual(provider.HEADER, "772414183763c6ab234789f38fd6850168faf6b288a1763b6bb19370b14af7be")
+        self.assertEqual(provider.ARM, "001a7890e3455d38a180becad09ebdd273e0c73433e8a26eea7485d5ed7010c7")
+        self.assertEqual(provider.API_ROSTER, 24)
+        self.assertEqual((provider.TOOLCHAIN, provider.CARGO_C), ("nightly-2026-07-19", "0.10.26+cargo-0.100.0"))
+
+
+class ApiRosterTests(unittest.TestCase):
+    def test_roster_is_exactly_the_24_functions_of_libdovi_3_4_0(self):
+        self.assertEqual(ROSTER, provider.api_symbols(header(ROSTER)))
+        for changed in (ROSTER[:-1], ROSTER + ["dovi_new_function"]):
+            with self.subTest(count=len(changed)), self.assertRaisesRegex(ValueError, "C API roster changed"):
+                provider.api_symbols(header(changed))
+
+    def test_commented_declarations_of_either_style_never_count(self):
+        commented = b"\n// int32_t dovi_line_comment(void);\n/* int32_t dovi_block_comment(void); */\n"
+        self.assertEqual(ROSTER, provider.api_symbols(header(ROSTER, commented)))
+        for extra in (LINE_COMMENTED, b"\n/* int32_t dovi_block(void);\n */\n"):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "C API roster changed"):
+                provider.api_symbols(header(ROSTER[:-1], extra))
+
+
+class RosterAndReceiptWiringTests(unittest.TestCase):
+    """verify-provider and link-probe both go through the same roster and producer receipt checks."""
+
+    def setUp(self):
+        (ROOT / "app/build").mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.TemporaryDirectory(dir=ROOT / "app/build")
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.package = root / "LibDovi"
+        self.provider = root / "provider"
+        (self.package / "Dovi.xcframework" / provider.OLD / "Headers").mkdir(parents=True)
+        (self.provider / "install/include/libdovi").mkdir(parents=True)
+        (self.provider / "install/lib/pkgconfig").mkdir(parents=True)
+        (self.provider / "install/lib/pkgconfig/dovi.pc").write_text("Version: 3.4.0\n")
+        (self.provider / "install/lib/libdovi.a").write_bytes(b"!<arch>\n")
+        (self.provider / "build-receipt.json").write_text(json.dumps(producer_receipt()))
+
+    def use_header(self, names, extra=b""):
+        body = header(names, extra)
+        (self.package / "Dovi.xcframework" / provider.OLD / "Headers/dovi.h").write_bytes(body)
+        (self.provider / "install/include/libdovi/rpu_parser.h").write_bytes(body)
+        patcher = mock.patch.object(provider, "HEADER", provider.sha(body))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_verify_provider_rejects_another_roster_or_an_unbound_receipt(self):
+        with mock.patch.object(provider, "run", return_value=provider.PACKAGE):
+            # A name in a line comment does not make up a missing declaration.
+            for names, extra in ((ROSTER[:-1], b""), (ROSTER[:-1], LINE_COMMENTED), (ROSTER + ["dovi_new_function"], b"")):
+                self.use_header(names, extra)
+                with self.subTest(count=len(names), extra=extra), self.assertRaisesRegex(ValueError, "C API roster changed"):
+                    provider.verify_provider(self.package, self.provider)
+            self.use_header(ROSTER)
+            (self.provider / "build-receipt.json").write_text(json.dumps(
+                producer_receipt(packageCommit="caff700968700467c089a3f38c8b4180620518b5")))
+            with self.assertRaisesRegex(ValueError, "unbound producer source/package"):
+                provider.verify_provider(self.package, self.provider)
+            (self.provider / "build-receipt.json").write_text(json.dumps(producer_receipt(toolchain="nightly-2026-07-20")))
+            with self.assertRaisesRegex(ValueError, "producer tool/source pins changed"):
+                provider.verify_provider(self.package, self.provider)
+
+    def test_link_probe_rejects_another_roster_before_writing_or_compiling(self):
+        for names in (ROSTER[:-1], ROSTER + ["dovi_new_function"]):
+            self.use_header(names)
+            with self.subTest(count=len(names)), mock.patch.object(provider.subprocess, "run") as compile_and_link, \
+                    self.assertRaisesRegex(ValueError, "C API roster changed"):
+                provider.link_probe(self.package, self.provider, Path("/usr/bin/clang"), Path("/sdk"))
+            compile_and_link.assert_not_called()
+            self.assertFalse((self.provider / "probe.c").exists())
 
 
 if __name__ == "__main__":

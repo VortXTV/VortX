@@ -17,12 +17,17 @@ import struct
 import subprocess
 import tempfile
 
+# LibDovi 2.1.0 (the package AetherEngine 7.53.0 resolves) over pristine dovi_tool libdovi-3.4.0.
 PACKAGE = '0d7cce1d6836a30d13a3a2326e50a153af53f014'
 SOURCE = 'd1abe0e27ff2c7ab3339614d06db9f8a058af6b2'
 SOURCE_TREE = 'b2183f7cc3d62918ad43b346835a2dab7d2ad875'
 LOCK = '5c9f344b8a49f684e409af8304e4e175618098c9b24ed8acafc5f1a469088814'
 HEADER = '772414183763c6ab234789f38fd6850168faf6b288a1763b6bb19370b14af7be'
 ARM = '001a7890e3455d38a180becad09ebdd273e0c73433e8a26eea7485d5ed7010c7'
+# The C functions libdovi 3.4.0's header declares.
+API_ROSTER = 24
+TOOLCHAIN = 'nightly-2026-07-19'
+CARGO_C = '0.10.26+cargo-0.100.0'
 OLD = 'tvos-arm64-simulator'
 NEW = 'tvos-arm64_x86_64-simulator'
 
@@ -106,6 +111,20 @@ def source_clean(source):
     for directory in [source/'dolby_vision', source, *source.parents]:
         for name in ('config', 'config.toml'):
             need(not os.path.lexists(directory/'.cargo'/name), 'ambient ancestor Cargo configuration: '+str(directory))
+
+
+def api_symbols(header):
+    # Comments of either style never count: only declarations the compiler sees.
+    text = re.sub(r'/\*.*?\*/|//[^\n]*', '', header.decode(), flags=re.S)
+    symbols = sorted(set(re.findall(r'\b(dovi_[a-z0-9_]+)\s*\(', text)))
+    need(len(symbols) == API_ROSTER, 'pinned C API roster changed')
+    return symbols
+
+
+def bind_build(build):
+    need(build['schema'] == 1 and build['sourceCommit'] == SOURCE and build['sourceTree'] == SOURCE_TREE and build['packageCommit'] == PACKAGE, 'unbound producer source/package')
+    need(build['sourceFiles']['dolby_vision/Cargo.lock'] == LOCK and build['toolchain'] == TOOLCHAIN and build['cargoCVersion'] == CARGO_C, 'producer tool/source pins changed')
+    need(build['compiled'] is True and build['apiLinked'] is True and build['runtimeTested'] is False, 'producer completion flags')
 
 
 def package_owned(package, root):
@@ -209,14 +228,10 @@ def verify_provider(package, provider):
     need(tokens(original) == tokens(generated), 'complete generated C API differs from consumed upstream header')
     pc = read(provider/'install/lib/pkgconfig/dovi.pc').decode()
     need(re.search(r'^Version:\s*3\.4\.0\s*$', pc, re.M), 'library version differs')
-    without_comments = re.sub(rb'/\*.*?\*/', b'', original, flags=re.S)
-    symbols = sorted(set(x.decode() for x in re.findall(rb'\b(dovi_[a-z0-9_]+)\s*\(', without_comments)))
-    need(len(symbols) == 24, 'pinned API roster changed')
+    symbols = api_symbols(original)
     body = read(provider/'install/lib/libdovi.a')
     build = json.loads(read(provider/'build-receipt.json'))
-    need(build['schema'] == 1 and build['sourceCommit'] == SOURCE and build['sourceTree'] == SOURCE_TREE and build['packageCommit'] == PACKAGE, 'unbound producer source/package')
-    need(build['sourceFiles']['dolby_vision/Cargo.lock'] == LOCK and build['toolchain'] == 'nightly-2026-07-19' and build['cargoCVersion'] == '0.10.26+cargo-0.100.0', 'producer tool/source pins changed')
-    need(build['compiled'] is True and build['apiLinked'] is True and build['runtimeTested'] is False, 'producer completion flags')
+    bind_build(build)
     required_outputs = {'install/lib/libdovi.a','install/include/libdovi/rpu_parser.h','install/lib/pkgconfig/dovi.pc',
         'LICENSE-libdovi.txt','LICENSE-packaging.txt','build-command.txt','build-environment.txt','build.log',
         'cargo-c-version.txt','cargo-version.txt','rustc-version.txt','xcode-version.txt','sdk-version.txt','sdk-build-version.txt',
@@ -299,9 +314,8 @@ def link_probe(package, provider, clang, sdk):
     header = read(package/'Dovi.xcframework'/OLD/'Headers/dovi.h')
     need(sha(header) == HEADER, 'consumed header changed')
     need(tokens(header) == tokens(read(provider/'install/include/libdovi/rpu_parser.h')), 'generated ABI header differs')
+    symbols = api_symbols(header)
     text = re.sub(r'/\*.*?\*/|//[^\n]*', '', header.decode(), flags=re.S)
-    symbols = sorted(set(re.findall(r'\b(dovi_[a-z0-9_]+)\s*\(', text)))
-    need(len(symbols) == 24, 'C API probe roster changed')
     values = []
     for fields, name in re.findall(r'typedef\s+struct\s*\{(.*?)\}\s*(Dovi\w+)\s*;', text, re.S):
         values += ['sizeof('+name+')', '_Alignof('+name+')']
