@@ -492,9 +492,16 @@ elif kind == "stubzip":
         z = build([("docs/%04d.bin" % i, bytes(4096)) for i in range(3000)], zipfile.ZIP_STORED)
     elif how == "large":
         z = build([("docs/zeros.bin", bytes(17 << 20))], zipfile.ZIP_STORED)
+    elif how == "straddle":
+        z = build([("lib/libvortx_ffi.so", b"plain text\n")])
     else:
         sys.exit("mkbin: unknown stubzip shape " + how)
     data = b"#!/bin/sh\nexit 0\n" + bytes(z)
+    if how == "straddle":
+        # Pad the stub so the 22-byte end-of-central-directory record crosses the 1 MiB mark,
+        # where the probe moves from one read to the next.
+        size = (1 << 20) + 10
+        data = data[:17] + b"#" * (size - len(data)) + data[17:]
 else:
     sys.exit("mkbin: unknown kind " + kind)
 with open(out, "wb") as f:
@@ -548,7 +555,7 @@ probe_silent artmz "text starting MZ, an MZ blob without a PE header and a note 
 # because its PE header lies past the 8 bytes a member read takes. An archive the probe
 # cannot list in full within its limits (corrupt, encrypted, too many members, too many bytes
 # read, too large) counts too: fail closed. The probe names the reason on stderr.
-ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large"
+ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large straddle"
 new_repo artzip
 mkdir -p "$tmp/artzip/tools"
 for shape in $ZIP_SHAPES text; do
@@ -563,7 +570,8 @@ probe_expect artzip archive $zip_paths
 zip_out="$(cd "$tmp/artzip" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
 for pair in "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
             "member-mz.sh:tools/run.bin" "corrupt.sh:cannot be listed" "encrypted.sh:encrypted" \
-            "many.sh:more than 4096 members" "heavy.sh:read more than" "large.sh:larger than"; do
+            "many.sh:more than 4096 members" "heavy.sh:read more than" "large.sh:larger than" \
+            "straddle.sh:libvortx_ffi.so"; do
     file="${pair%%:*}"
     reason="${pair#*:}"
     if printf '%s\n' "$zip_out" | grep -F "tools/$file" | grep -v '^ARTIFACT ' | grep -qF "$reason"; then
