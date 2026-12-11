@@ -209,7 +209,9 @@ test("protection rules hold over the whole replay (H1, H2, H6)", () => {
       if (automatic.has(step.event.type)) {
         assert.ok(!names.some((name) => name === "save" || name === "postCommunity" || name === "forget"), `${where} H2`);
       }
-      if (before.phase.kind === "hand" && step.event.type !== "mount" && automatic.has(step.event.type) && step.event.type !== "load" && step.event.type !== "subtitleOff") {
+      // A reset failure answers the viewer's or the mount's own list (its own test below).
+      const h1 = automatic.has(step.event.type) && !["mount", "load", "subtitleOff", "delayResetFailed"].includes(step.event.type);
+      if (before.phase.kind === "hand" && h1) {
         assert.deepEqual(out.state.phase, before.phase, `${where} H1`);
       }
       const start = names.indexOf("startAttempt");
@@ -224,6 +226,49 @@ test("protection rules hold over the whole replay (H1, H2, H6)", () => {
       }
     });
   }
+});
+
+test("an unconfirmed delay reset answers only the list that reset the delay (rule 1b)", () => {
+  // The list a reset failure answers: opened by a list with resetDelay, kept across a community shift and a
+  // verdict that is not accepted, closed by anything else.
+  let checked = 0;
+  for (const vector of vectors.transitions) {
+    let open = null;
+    replay(vector, (step, out, where, before) => {
+      const event = step.event;
+      if (event.type === "delayResetFailed") {
+        checked += 1;
+        if (open === null) {
+          assert.deepEqual(out.effects, [], `${where} a stale failure changes nothing`);
+          assert.deepEqual(out.state.phase, before.phase, `${where} a stale failure changes nothing`);
+        } else {
+          const names = out.effects.map((effect) => effect.effect);
+          for (const name of ["startAttempt", "save", "forget", "resetDelay"]) assert.ok(!names.includes(name), `${where} no ${name}`);
+          assert.equal(out.state.liveAttempt, null, `${where} no attempt is left running`);
+          for (const effect of out.effects.filter((item) => ["mountRaw", "reselect", "mountPrepared"].includes(item.effect))) {
+            assert.ok(open.rest.some((item) => JSON.stringify(item) === JSON.stringify(effect)), `${where} mounts only what its list was about to mount`);
+          }
+          if (open.event.type === "useOriginal") {
+            assert.deepEqual(out.effects, [], `${where} Use original timing is undone`);
+            assert.deepEqual(out.state.phase, open.before.phase, `${where} Use original timing is undone`);
+          } else if (before.phase.kind === "original" && before.phase.reason === "restoreFailed") {
+            assert.deepEqual(out.state.phase, before.phase, `${where} a failed restore keeps its rows`);
+            assert.ok(!names.includes("applyDelay"), `${where} a failed restore writes no delay`);
+          } else {
+            const phase = out.state.phase;
+            assert.ok((phase.kind === "original" && phase.reason === "playerCannot") || (phase.kind === "corrected" && phase.source === "community"),
+              `${where} ends in original(playerCannot)`);
+          }
+        }
+      }
+      const accepted = event.type === "verdict" && before.phase.kind === "checking" && event.attempt === before.liveAttempt;
+      const keepsOpen = event.type === "communityShift" || (event.type === "verdict" && !accepted);
+      if (!keepsOpen) open = null;
+      const reset = out.effects.findIndex((effect) => effect.effect === "resetDelay");
+      if (reset >= 0) open = { event, before, rest: out.effects.slice(reset + 1) };
+    });
+  }
+  assert.ok(checked >= 8, "the vectors fail resets in every case rule 1b names");
 });
 
 // ---- The web player's context ---------------------------------------------------------------------------
@@ -311,7 +356,10 @@ test("a step that is not a number, a ratio that is not in the table, or a change
   ]) {
     const out = timing.reduceTiming(mounted, event);
     assert.deepEqual(out.effects, [], JSON.stringify(event));
-    assert.equal(out.state, mounted, JSON.stringify(event));
+    // Only the mount's open reset list closes (vectors conventions.stateMachine): any event in between does.
+    assert.deepEqual({ ...out.state, openReset: null }, { ...mounted, openReset: null }, JSON.stringify(event));
+    assert.equal(out.state.openReset, null, JSON.stringify(event));
+    assert.deepEqual(timing.reduceTiming(out.state, { type: "delayResetFailed" }).effects, [], "a later reset failure changes nothing");
   }
   const empty = timing.initialTiming(webContext);
   for (const event of [{ type: "step", deltaSeconds: 0.5 }, { type: "chooseRatio", ratioId: "r25_24" }, { type: "toolDelta", tool: "line", deltaSeconds: 1 }]) {

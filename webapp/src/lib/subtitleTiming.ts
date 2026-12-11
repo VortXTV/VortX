@@ -251,13 +251,15 @@ export interface TimingContext {
   readonly postsCommunity: boolean;
 }
 
-/** The correction the app measured by comparing the cues it sent with the cues that came back. */
+/** The correction the app measured by comparing the cues it sent with the cues that came back. When the two
+ *  lists cannot be paired nothing is measured: `measured` is false and the summary carries no number. */
 export interface CorrectionSummary {
   readonly shiftMs: number;
   readonly ratePpm: number;
   readonly spreadMs: number;
   readonly foldable: boolean;
   readonly confidence: number;
+  readonly measured?: boolean;
 }
 
 export type TimingEvent =
@@ -305,6 +307,10 @@ export type TimingEffect =
 
 type MountedSubtitle = { readonly key: string; readonly kind: SubtitleKind; readonly eligible: boolean };
 
+/** The list a reset failure answers (rule 1b): what followed its resetDelay, the timing before it when it was
+ *  "Use original timing", and whether it was "Back to automatic timing". */
+type OpenReset = { readonly rest: readonly TimingEffect[]; readonly undo: TimingPhase | null; readonly fromBack: boolean };
+
 /** The machine for one load. Attempt ids count from 1 per machine, across loads. */
 export interface TimingState {
   readonly context: TimingContext;
@@ -317,6 +323,8 @@ export interface TimingState {
   /** A community shift remembered for this load, and whether it was shown. */
   readonly communityMs: number | null;
   readonly communityShown: boolean;
+  /** The last list that reset the delay, while a failure of that reset may still be reported. */
+  readonly openReset: OpenReset | null;
 }
 
 export type TimingResult = { readonly state: TimingState; readonly effects: readonly TimingEffect[] };
@@ -348,11 +356,37 @@ export function initialTiming(context: TimingContext): TimingState {
     liveAttemptIsBack: false,
     communityMs: null,
     communityShown: false,
+    openReset: null,
   };
 }
 
 /** Apply one event. Returns the next state and the effects to run, in order; the input is never changed. */
 export function reduceTiming(state: TimingState, event: TimingEvent): TimingResult {
+  if (event.type === "delayResetFailed") return delayResetFailed(state);
+  // A community shift, or a verdict that is not accepted, may arrive while the zero write waits; any other
+  // event starts a new list, and a later reset failure no longer belongs to the old one.
+  const base = keepsOpenReset(state, event) || state.openReset === null ? state : { ...state, openReset: null };
+  const result = dispatch(base, event);
+  const reset = result.effects.findIndex((effect) => effect.effect === "resetDelay");
+  if (reset < 0) return result;
+  const openReset: OpenReset = {
+    rest: result.effects.slice(reset + 1),
+    undo: event.type === "useOriginal" ? state.phase : null,
+    fromBack: event.type === "backToAutomatic",
+  };
+  return { state: { ...result.state, openReset }, effects: result.effects };
+}
+
+function keepsOpenReset(state: TimingState, event: TimingEvent): boolean {
+  if (event.type === "communityShift") return true;
+  return event.type === "verdict" && !verdictAccepted(state, event.attempt);
+}
+
+function verdictAccepted(state: TimingState, attempt: number): boolean {
+  return state.phase.kind === "checking" && state.subtitle !== null && state.liveAttempt !== null && attempt === state.liveAttempt;
+}
+
+function dispatch(state: TimingState, event: Exclude<TimingEvent, { type: "delayResetFailed" }>): TimingResult {
   switch (event.type) {
     case "load":
       return { state: { ...initialTiming(state.context), attemptsStarted: state.attemptsStarted }, effects: [CANCEL_ATTEMPT] };
@@ -362,8 +396,6 @@ export function reduceTiming(state: TimingState, event: TimingEvent): TimingResu
       return mount(state, event);
     case "verdict":
       return verdict(state, event);
-    case "delayResetFailed":
-      return delayResetFailed(state);
     case "communityShift":
       return communityShift(state, event.ms);
     case "step":
@@ -492,19 +524,19 @@ function enterOriginal(state: TimingState, effects: TimingEffect[], reason: Orig
 /** Rule 2: only the live attempt's verdict, while checking, changes anything. */
 function verdict(state: TimingState, event: Extract<TimingEvent, { type: "verdict" }>): TimingResult {
   const subtitle = state.subtitle;
-  if (state.phase.kind !== "checking" || !subtitle || state.liveAttempt === null || event.attempt !== state.liveAttempt) {
-    return unchanged(state);
-  }
+  if (!subtitle || !verdictAccepted(state, event.attempt)) return unchanged(state);
   const fromBack = state.liveAttemptIsBack;
   const next = settled(state);
   const referenceCues = event.referenceCues ?? 0;
   if (event.verdict === "corrected") {
     const { shiftMs, ratePpm, foldable } = event.summary;
-    if (Math.abs(shiftMs) > AUTO_LARGE_SHIFT_MS && referenceCues < NO_FIT_MIN_REFERENCE_CUES) {
+    // A correction nobody could measure is never known to be small, and never shown with a number or as in time.
+    const measured = event.summary.measured !== false;
+    if ((!measured || Math.abs(shiftMs) > AUTO_LARGE_SHIFT_MS) && referenceCues < NO_FIT_MIN_REFERENCE_CUES) {
       // Thin-reference bar: a large shift against a thin reference is dropped.
       return enterOriginal(next, reselectOriginal(subtitle), "noReference", fromBack);
     }
-    if (Math.abs(ratePpm) < RATE_NEGLIGIBLE_PPM) {
+    if (measured && Math.abs(ratePpm) < RATE_NEGLIGIBLE_PPM) {
       const effects = Math.abs(shiftMs) >= NOTICE_MIN_SHIFT_MS ? [notice("N_CORRECTED", formatTenths(toTenths(shiftMs)))] : [];
       return { state: { ...next, phase: { kind: "corrected", source: "reference", shiftMs, foldable: foldable === true } }, effects };
     }
@@ -517,12 +549,22 @@ function verdict(state: TimingState, event: Extract<TimingEvent, { type: "verdic
   return enterOriginal(next, [], event.verdict, fromBack);
 }
 
-/** The zero write before an attempt was not confirmed: drop the attempt and put the raw file back. */
+/** Rule 1b: the zero write of the open list was not confirmed. The answer replaces what followed the reset:
+ *  no attempt runs and nothing queued behind the reset writes or saves a timing; the subtitle is still
+ *  mounted. "Use original timing" is undone (nothing ran, the corrected file stays). A failed restore keeps
+ *  its rows (H1), and a state that already says this player cannot check, or a community shift that wrote a
+ *  known value over the unknown one, runs the rest as listed. Anything else ends in original(playerCannot). */
 function delayResetFailed(state: TimingState): TimingResult {
-  const subtitle = state.subtitle;
-  if (state.phase.kind !== "checking" || !subtitle || state.liveAttempt === null) return unchanged(state);
-  const effects = state.liveAttemptIsBack ? reselectOriginal(subtitle) : rawMount(subtitle);
-  return enterOriginal(settled(state), effects, "playerCannot", state.liveAttemptIsBack);
+  const open = state.openReset;
+  if (open === null) return unchanged(state);
+  const closed: TimingState = { ...state, openReset: null };
+  if (open.undo !== null) return { state: { ...closed, phase: open.undo }, effects: [] };
+  const phase = state.phase;
+  const listed = (phase.kind === "original" && (phase.reason === "playerCannot" || phase.reason === "restoreFailed"))
+    || (phase.kind === "corrected" && phase.source === "community");
+  if (listed) return { state: closed, effects: [...open.rest] };
+  const mounts = open.rest.filter((effect) => effect.effect === "mountRaw" || effect.effect === "reselect");
+  return enterOriginal(settled(closed), mounts, "playerCannot", open.fromBack);
 }
 
 /** Rule 3: remembered for the load, shown at most once, and only from the three original reasons. */
