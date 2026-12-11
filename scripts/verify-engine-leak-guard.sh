@@ -541,7 +541,7 @@ ELF = b"\x7fELF\x02\x01\x01\x00" + bytes(4 << 10)
 LIB = b"lib/arm64-v8a/libvortx_ffi.so"
 def handzip(members, version=20, flags=0, method=8, local_name=True, directory=True,
             zip64=False, absolute=0, cd_size=None, central_method=8, stored=False,
-            descriptor=False, zip64_sizes=False):
+            descriptor=False, zip64_sizes=False, deferred=False):
     # Zip data built field by field, for shapes zipfile does not write. Bodies are deflated, or
     # kept as they are with stored=True. version, flags, method and local_name set the local
     # headers only, the directory keeps the real values unless central_method names another
@@ -550,8 +550,10 @@ def handzip(members, version=20, flags=0, method=8, local_name=True, directory=T
     # between the directory and the end record, which keeps its real 32-bit values. cd_size
     # replaces the directory size in the end record. descriptor sets flag bit 3 in both headers,
     # zeroes the local CRC and sizes and writes them in a data descriptor after the body, the
-    # way a zip written to a stream is laid out. zip64_sizes leaves the local sizes to a zip64
-    # extra field, while the directory keeps the real 32-bit sizes.
+    # way a zip written to a stream is laid out. deferred, with descriptor, zeroes the CRC and
+    # sizes in the directory as well, so the two headers agree and only the descriptor holds
+    # them. zip64_sizes leaves the local sizes to a zip64 extra field, while the directory keeps
+    # the real 32-bit sizes.
     import zlib
     out, central = bytearray(), bytearray()
     for name, body in members:
@@ -562,8 +564,9 @@ def handzip(members, version=20, flags=0, method=8, local_name=True, directory=T
             data = packer.compress(body) + packer.flush()
         crc, lname = zlib.crc32(body), (name if local_name else b"")
         both = 0x08 if descriptor else 0
+        ccrc, ccsize, csize = (0, 0, 0) if deferred else (crc, len(data), len(body))
         central += struct.pack("<4s6H3L5H2L", b"PK\x01\x02", 20, 20, both, central_method, 0, 0x21,
-                               crc, len(data), len(body), len(name), 0, 0, 0, 0, 0,
+                               ccrc, ccsize, csize, len(name), 0, 0, 0, 0, 0,
                                absolute + len(out)) + name
         lcrc, lcsize, lsize, extra = crc, len(data), len(body), b""
         if descriptor:
@@ -743,10 +746,27 @@ elif kind == "stubzip":
         z = handzip([(b"docs/readme.txt", TEXT)], descriptor=True)
     elif how == "zip64-sizes":
         z = handzip([(b"docs/readme.txt", TEXT)], zip64_sizes=True)
+    # A member under an innocent name whose two headers both leave its CRC and sizes to a data
+    # descriptor. The headers agree, and zipfile reads the empty member the directory describes,
+    # while the streaming reader of libarchive (a pipe into tar -xf -) inflates the body, or
+    # reads a stored one on to its descriptor, and writes the library. It opens a file that
+    # starts with PK 07 08 (deferred, deferred-stored) or PK00 (deferred-pk00). The same entry
+    # behind a stub (deferred-stub), and the deferred shape as a member of an otherwise benign
+    # archive (deferred-nested), count as well.
+    elif how in ("deferred", "deferred-pk00", "deferred-stub"):
+        z = handzip([(b"docs/a.bin", ELF)], descriptor=True, deferred=True)
+    elif how == "deferred-stored":
+        z = handzip([(b"docs/a.bin", ELF)], method=0, central_method=0, stored=True,
+                    descriptor=True, deferred=True)
+    elif how == "deferred-nested":
+        z = build([("docs/readme.txt", b"hello\n"),
+                   ("tools/setup.dat", b"PK\x07\x08" + handzip([(b"docs/a.bin", ELF)],
+                                                               descriptor=True, deferred=True))])
     else:
         sys.exit("mkbin: unknown stubzip shape " + how)
     prefix = {"spanned": b"PK\x07\x08", "la-marker": b"PK\x07\x08", "la-stored": b"PK\x07\x08",
-              "la-pk00": b"PK00"}.get(how, STUB)
+              "la-pk00": b"PK00", "deferred": b"PK\x07\x08", "deferred-stored": b"PK\x07\x08",
+              "deferred-pk00": b"PK00"}.get(how, STUB)
     data = prefix + bytes(z)
     # Pad the stub so a record crosses the 1 MiB mark, where the probe moves from one read to the
     # next: a local header 10 bytes in, an end record 10 bytes in, a directory header 2 bytes in,
@@ -1055,6 +1075,36 @@ note_expect "$la_out" tools "la-marker.sh:cannot be listed" "la-pk00.sh:cannot b
     "la-nested.sh:member tools/setup.dat holds zip data (cannot be listed"
 # shellcheck disable=SC2086
 push_refuses artlibarchive main "zip data libarchive reads" archive $la_paths
+
+# A member whose CRC and sizes both of its headers leave to a data descriptor (flag bit 3). The two
+# headers agree, so no mismatch shows, and zipfile reads the empty member the directory describes.
+# libarchive's streaming reader (a pipe into tar -xf -) takes no size from either header: it
+# inflates the body to its end, or reads a stored body on to its descriptor, and writes the library
+# held under an innocent name. Every such member is refused, whatever it holds: behind PK 07 08
+# (deferred, deferred-stored) or PK00 (deferred-pk00), behind a stub (deferred-stub), and as a
+# member of an otherwise benign archive (deferred-nested).
+DEFERRED_SHAPES="deferred deferred-pk00 deferred-stored deferred-stub deferred-nested"
+new_repo artdeferred
+mkdir -p "$tmp/artdeferred/tools"
+deferred_paths=""
+for shape in $DEFERRED_SHAPES; do
+    mkbin stubzip "$tmp/artdeferred/tools/$shape.sh" "$shape"
+    deferred_paths="$deferred_paths tools/$shape.sh"
+done
+git -C "$tmp/artdeferred" add -A
+git -C "$tmp/artdeferred" commit --quiet -m "installers a streaming reader unpacks"
+# shellcheck disable=SC2086
+probe_expect artdeferred archive $deferred_paths
+deferred_out="$(cd "$tmp/artdeferred" && .git/scripts/scan-proprietary-engine.sh artifacts HEAD 2>&1)"
+note_expect "$deferred_out" tools \
+    "deferred.sh:member docs/a.bin leaves its CRC and sizes to a data descriptor" \
+    "deferred-pk00.sh:member docs/a.bin leaves its CRC and sizes to a data descriptor" \
+    "deferred-stored.sh:member docs/a.bin leaves its CRC and sizes to a data descriptor" \
+    "deferred-stub.sh:member docs/a.bin leaves its CRC and sizes to a data descriptor" \
+    "deferred-nested.sh:member tools/setup.dat holds zip data (member docs/a.bin leaves its CRC and sizes to a data descriptor"
+# shellcheck disable=SC2086
+push_refuses artdeferred main "a member whose headers both leave its sizes to a data descriptor" \
+    archive $deferred_paths
 
 # A zip signature turns up in genuine compressed bytes by chance, about twice in every 2^32
 # bytes: in about 0.15 percent of 3 MB screenshots and 0.56 percent of 12 MB PNGs. The probe
