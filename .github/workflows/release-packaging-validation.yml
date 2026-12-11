@@ -396,14 +396,21 @@ jobs:
 
   apple-shell-packaging:
     name: Apple tvOS/iOS/macOS shell packaging (secretless)
-    runs-on: macos-26-intel
-    # Hosted Intel machines differ in speed by up to two times on this identical pinned work. A
-    # normal run takes 77 to 134 minutes and a slow one up to about 190, so allow for both.
+    # AetherEngine 7.81.0 needs Xcode 27, which only the arm64 xcode-27 image carries; no Intel image
+    # has it. The x86_64 tvOS simulator slices are still cross-built here and checked with lipo, nm and
+    # the link probe; only the host changed.
+    runs-on: xcode-27
+    # Sized for the slow Intel hosts this job ran on (77 to 190 minutes). Kept until arm64 timings
+    # on xcode-27 are measured.
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # First, before any step that runs swiftc or xcodebuild: the same exact Xcode the release build uses.
+      - name: Select the pinned release Xcode
+        run: bash scripts/select-release-xcode.sh
 
       # Fixture-driven tests of the exact scripts the privileged release lane invokes
       # (release-tvos.yml calls release-feed.mjs build-artifact/project-build,

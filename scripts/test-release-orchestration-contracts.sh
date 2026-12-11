@@ -1243,6 +1243,39 @@ require_absent "release Xcode pin never sorts installed Xcodes" 'sort -V' "$SELE
 require_absent "release Xcode pin has no xcode-select -p fallback" 'xcode-select -p' "$SELECT_XCODE"
 require_absent "release Xcode pin never globs installed Xcodes" 'Xcode_\*|Xcode_\[' "$SELECT_XCODE"
 python3 -B "$REPO_ROOT/scripts/tests/test_select_release_xcode.py"
+# Each lane that builds the app runs on the arm64 xcode-27 image and selects the pinned Xcode as the first
+# step after checkout, so no swiftc or xcodebuild call can reach the image default first.
+python3 - "$REPO_ROOT" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+LANES = (
+    (".github/workflows/release-packaging-validation.yml", "apple-shell-packaging", "Select the pinned release Xcode"),
+)
+TOOLCHAIN = re.compile(r"\b(?:swiftc|xcodebuild|xcrun)\b|test-native-watched-retry\.sh|test-native-migration-phase-a\.sh")
+for path, job, name in LANES:
+    text = (root / path).read_text()
+    match = re.search(r"^  " + re.escape(job) + r":\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", text, re.M | re.S)
+    assert match, f"{path}: missing job {job}"
+    block = match.group(1)
+    assert re.findall(r"^    runs-on: (.+)$", block, re.M) == ["xcode-27"], f"{job} must run on xcode-27"
+    # Comments never count as toolchain calls.
+    code = "\n".join(line for line in block.split("\n    steps:\n", 1)[1].splitlines()
+                     if not line.lstrip().startswith("#"))
+    steps = re.split(r"(?m)^      - ", code)[1:]
+    checkout = next(index for index, step in enumerate(steps) if step.startswith("uses: actions/checkout@"))
+    select = steps[checkout + 1]
+    assert select.startswith(f"name: {name}\n"), f"{job}: the first step after checkout must be '{name}'"
+    assert "bash scripts/select-release-xcode.sh" in select, f"{job}: '{name}' must run the shared selection"
+    assert sum("select-release-xcode.sh" in step for step in steps) == 1, f"{job}: select the Xcode once"
+    for step in steps[:checkout + 1]:
+        assert not TOOLCHAIN.search(step), f"{job}: a toolchain step runs before the Xcode selection"
+    for step in steps:
+        assert "sort -V" not in step and "xcode-select -p" not in step, f"{job}: no other Xcode selection"
+    print(f"ok: {job} runs on xcode-27 and selects the pinned Xcode first after checkout")
+PY
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
     for wf in "$RELEASE_WF" "$VALIDATION_WF" "$ANDROID_CI_WF" "$APPLE_RELEASE_WF" "$RECOVERY_WF" "$ANDROID_AUGMENT_WF" "$CODEQL_WF"; do
