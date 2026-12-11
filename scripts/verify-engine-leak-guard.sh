@@ -472,6 +472,12 @@ elif kind == "stubzip":
             for name, body in members:
                 z.writestr(name, body)
         return bytearray(buf.getvalue())
+    # Larger than the 4 KiB zipfile reads first, so a member read of 8 bytes never reaches the
+    # end of the member, where zipfile would check its CRC.
+    macho = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + b"\x00" * (12 << 10)
+    def local_entries(members):
+        z = build(members)
+        return z[:z.find(b"PK\x01\x02")]
     if how == "native-name":
         z = build([("lib/arm64-v8a/libvortx_ffi.so", b"plain text under a library name\n")])
     elif how == "native-magic":
@@ -494,9 +500,20 @@ elif kind == "stubzip":
         z = build([("docs/zeros.bin", bytes(17 << 20))], zipfile.ZIP_STORED)
     elif how == "straddle":
         z = build([("lib/libvortx_ffi.so", b"plain text\n")])
+    elif how == "trailing":
+        # Padded below: the directory ends up past the last 64 KiB, where zipfile stops looking.
+        z = build([("lib/libvortx_ffi.dylib", macho)])
+    elif how == "two":
+        z = build([("assets/data.bin", macho)]) + build([("docs/readme.txt", b"hello\n")])
+    elif how == "orphan":
+        z = local_entries([("assets/data.bin", macho)]) + build([("docs/readme.txt", b"hello\n")])
+    elif how == "loc-only":
+        z = local_entries([("assets/data.bin", macho)])
     else:
         sys.exit("mkbin: unknown stubzip shape " + how)
     data = b"#!/bin/sh\nexit 0\n" + bytes(z)
+    if how == "trailing":
+        data += b"x" * (70 << 10)
     if how == "straddle":
         # Pad the stub so the 22-byte end-of-central-directory record crosses the 1 MiB mark,
         # where the probe moves from one read to the next.
@@ -562,7 +579,14 @@ probe_silent artmz "text starting MZ, an MZ blob without a PE header and a note 
 # because its PE header lies past the 8 bytes a member read takes. An archive the probe
 # cannot list in full within its limits (corrupt, encrypted, too many members, too many bytes
 # read, too large) counts too: fail closed. The probe names the reason on stderr.
-ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large straddle"
+#
+# Zip tools read further than zipfile does, so each disagreement counts as well: a directory
+# past the last 64 KiB, where zipfile stops looking and unzip still finds it (trailing); and
+# zip entries the directory does not list, which `zip -FF` recovers: a second archive before
+# the last one (two), a local entry outside the directory (orphan), local entries with no
+# directory at all (loc-only).
+ZIP_SHAPES="native-name native-magic member-mz corrupt encrypted many heavy large straddle
+trailing two orphan loc-only"
 new_repo artzip
 mkdir -p "$tmp/artzip/tools"
 for shape in $ZIP_SHAPES text; do
@@ -578,7 +602,9 @@ zip_out="$(cd "$tmp/artzip" && .git/scripts/scan-proprietary-engine.sh artifacts
 for pair in "native-name.sh:libvortx_ffi.so" "native-magic.sh:assets/blob.dat" \
             "member-mz.sh:tools/run.bin" "corrupt.sh:cannot be listed" "encrypted.sh:encrypted" \
             "many.sh:more than 4096 members" "heavy.sh:read more than" "large.sh:larger than" \
-            "straddle.sh:libvortx_ffi.so"; do
+            "straddle.sh:libvortx_ffi.so" "trailing.sh:cannot be listed" \
+            "two.sh:2 end-of-central-directory records" "orphan.sh:that no listed member starts at" \
+            "loc-only.sh:cannot be listed"; do
     file="${pair%%:*}"
     reason="${pair#*:}"
     if printf '%s\n' "$zip_out" | grep -F "tools/$file" | grep -v '^ARTIFACT ' | grep -qF "$reason"; then
@@ -595,6 +621,16 @@ else
     printf '%s\n' "$zip_out" | sed 's/^/      /' >&2
 fi
 push_expect_artifact artzip "zip data behind a stub is refused at push time" ""
+
+# The same directory past the last 64 KiB on its own, under a text name: a stub, a zip holding
+# a Mach-O named libvortx_ffi.dylib, then 70 KiB of padding. unzip writes the library.
+new_repo artziptail
+mkdir -p "$tmp/artziptail/docs"
+mkbin stubzip "$tmp/artziptail/docs/readme.txt" trailing
+git -C "$tmp/artziptail" add -A
+git -C "$tmp/artziptail" commit --quiet -m "readme"
+probe_expect artziptail archive docs/readme.txt
+push_expect_artifact artziptail "zip data whose directory sits past the last 64 KiB is refused at push time" ""
 
 # The artifact baseline lists blobs already public, as "<blob-oid> <path> # <reason>". CI filters
 # probe output through it with the scanner's artifact-baseline mode. The key is the exact blob
