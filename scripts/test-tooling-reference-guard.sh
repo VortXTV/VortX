@@ -3,7 +3,8 @@
 #
 # Commit metadata (message, author, committer, attribution trailers) is checked only on commits a
 # maintainer identity authored or committed, merge commits included; contributor commits reach main
-# exactly as they were written. Tracked file content and tracked paths stay checked for everyone. An
+# exactly as they were written. Tracked file content and tracked paths stay checked for everyone, and
+# neither a committed .gitattributes entry nor a NUL byte can make a file's content skip the check. An
 # unusable range is an error, never clean. The --content-at mode reads content and paths from one
 # revision's whole tree and nothing else.
 #
@@ -26,6 +27,20 @@ MAINTAINER="50227842+mamaclapper@users.noreply.github.com"
 MAINTAINER_IDENTITIES="50227842+mamaclapper@users.noreply.github.com mamaclapper@users.noreply.github.com 41898282+github-actions[bot]@users.noreply.github.com"
 CONTRIBUTOR="someone@example.invalid"
 ABSENT=1234567890abcdef1234567890abcdef12345678
+
+# A git without --attr-source: refuses the option the way an older git does, ignores GIT_ATTR_SOURCE
+# and runs the installed git for everything else.
+old_git_bin="$work/old-git-bin"
+mkdir -p "$old_git_bin"
+cat > "$old_git_bin/git" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in --attr-source*) echo "unknown option: \$arg" >&2; exit 129 ;; esac
+done
+unset GIT_ATTR_SOURCE
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$old_git_bin/git"
 
 # A repository on branch main with one clean commit by a maintainer. Prints its directory.
 new_repo() {
@@ -61,6 +76,14 @@ run_guard() {
   shift
   status=0
   out="$(cd "$dir" && bash "$guard" "$@" 2>&1)" || status=$?
+}
+
+# run_guard_with_old_git DIR ARGS...: run_guard with the git that has no --attr-source.
+run_guard_with_old_git() {
+  local dir="$1"
+  shift
+  status=0
+  out="$(cd "$dir" && PATH="$old_git_bin:$PATH" bash "$guard" "$@" 2>&1)" || status=$?
 }
 
 expect_pass() {
@@ -307,6 +330,56 @@ case_contributor_commit_adding_a_path_with_a_tool_word_fails() {
   expect_refusal 1 "TOOLING REFERENCE in tracked paths" "docs/$word.md"
 }
 
+# expect_hidden_content_refused DIR BASE PATH: PATH carries the word but git classifies it as binary,
+# so `git grep -I` reads it neither at the checkout nor at HEAD. The guard must still refuse it for
+# the range BASE..HEAD and for --content-at HEAD, with this git and with a git that has no
+# --attr-source.
+expect_hidden_content_refused() {
+  local dir="$1" base="$2" path="$3" runner
+  [ -n "$(git -C "$dir" grep -lai -e "$word" -- "$path")" ] \
+    || { echo "fixture: $path does not carry the word"; return 1; }
+  if [ -n "$(git -C "$dir" grep -lIi -e "$word" -- "$path")" ] \
+    || [ -n "$(git -C "$dir" grep -lIi -e "$word" HEAD -- "$path")" ]; then
+    echo "fixture: git reads $path as text, so it does not hide anything"
+    return 1
+  fi
+  if PATH="$old_git_bin:$PATH" git -C "$dir" --attr-source=HEAD check-attr diff -- "$path" >/dev/null 2>&1; then
+    echo "fixture: the old git accepts --attr-source"
+    return 1
+  fi
+  for runner in run_guard run_guard_with_old_git; do
+    "$runner" "$dir" "$base..HEAD"
+    expect_refusal 1 "TOOLING REFERENCE in tracked files" "$path" || { echo "range scan, $runner"; return 1; }
+    "$runner" "$dir" --content-at HEAD
+    expect_refusal 1 "TOOLING REFERENCE in tracked files" "$path" || { echo "--content-at, $runner"; return 1; }
+  done
+}
+
+# A committed .gitattributes entry is enough to make git classify a text file as binary.
+case_contributor_commit_with_a_tool_word_in_a_file_marked_binary_fails() {
+  local dir base entry n=0
+  for entry in binary -diff; do
+    n=$((n + 1))
+    dir="$(new_repo "marked-binary-$n")"
+    base="$(git -C "$dir" rev-parse HEAD)"
+    printf 'docs/*.md %s\n' "$entry" > "$dir/.gitattributes"
+    git -C "$dir" add .gitattributes
+    commit_as "$CONTRIBUTOR" "$dir" "Add setup notes" docs/setup.md "Set up with $word first."
+    expect_hidden_content_refused "$dir" "$base" docs/setup.md || { echo "for the entry '$entry'"; return 1; }
+  done
+}
+
+# One NUL byte is enough to make git classify a text file as binary.
+case_contributor_commit_with_a_tool_word_in_a_file_with_a_nul_byte_fails() {
+  local dir base
+  dir="$(new_repo nul-byte)"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  printf 'Setup notes\000\nSet up with %s first.\n' "$word" > "$dir/docs/setup.md"
+  git -C "$dir" add docs/setup.md
+  as "$CONTRIBUTOR" git -C "$dir" commit -q -m "Add setup notes"
+  expect_hidden_content_refused "$dir" "$base" docs/setup.md
+}
+
 case_content_at_reports_a_file_hit_at_a_given_tree_and_ignores_commit_metadata() {
   local dir base hit named clean
   dir="$(new_repo content-at)"
@@ -424,6 +497,8 @@ run_case "commit with an empty author email is checked" case_commit_with_an_empt
 run_case "maintainer merge commit with a tool word in the message fails" case_maintainer_merge_commit_with_a_tool_word_in_the_message_fails
 run_case "contributor commit adding a file containing a tool word fails" case_contributor_commit_adding_a_file_containing_a_tool_word_fails
 run_case "contributor commit adding a path with a tool word fails" case_contributor_commit_adding_a_path_with_a_tool_word_fails
+run_case "contributor commit with a tool word in a file marked binary fails" case_contributor_commit_with_a_tool_word_in_a_file_marked_binary_fails
+run_case "contributor commit with a tool word in a file with a NUL byte fails" case_contributor_commit_with_a_tool_word_in_a_file_with_a_nul_byte_fails
 run_case "an unusable range fails" case_an_unusable_range_fails
 run_case "--content-at reports a file hit at a given tree and ignores commit metadata" case_content_at_reports_a_file_hit_at_a_given_tree_and_ignores_commit_metadata
 run_case "--content-at from a subdirectory reads the whole tree" case_content_at_from_a_subdirectory_reads_the_whole_tree
