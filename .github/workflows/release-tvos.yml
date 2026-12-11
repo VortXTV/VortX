@@ -1388,6 +1388,9 @@ jobs:
         env:
           # Set only by the resolve step, from the verifier's PACKAGES_BY_REF (release_build_mode).
           AETHER_RELEASE_MODE: ${{ steps.aether_release.outputs.mode }}
+          # For the fail-closed recheck below, which asks release_build_mode itself.
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RECOVERY_SOURCE: ${{ inputs.recovery_source_commit }}
         run: |
           set -euo pipefail
           # Signing can change normalized Mach-O load commands as well as signature blobs.
@@ -1399,6 +1402,20 @@ jobs:
               --resolution-receipt "$AETHER_RELEASE_EVIDENCE/aether-resolved.json" \
               --app "$MAC_APP" --derived app/build/ci-mac --output "$AETHER_MACOS_SIGNING_PROOF"
           else
+            # Fail closed if the resolve step was skipped, or said unprotected, for a build the verifier
+            # protects: ask release_build_mode again, the entry point the resolve step uses. It also stops a
+            # release ref with no reviewed package map. A recovery cut skips the resolve step by design; its
+            # historical checkout predates AetherEngine.
+            if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] && [ -z "${RECOVERY_SOURCE:-}" ]; then
+              MODE="$(python3 -B -c "import runpy; print(runpy.run_path('scripts/verify-protected-apple-aether.py')['release_build_mode']())")"
+              case "$MODE" in
+                unprotected) ;;
+                protected)
+                  echo "::error::protected Apple Aether release $GITHUB_REF reached macOS signing without the resolve step's protected mode"
+                  exit 1 ;;
+                *) echo "::error::unexpected Aether release mode '$MODE'"; exit 1 ;;
+              esac
+            fi
             codesign --force --deep --sign - "$MAC_APP"
             codesign --verify --deep --strict "$MAC_APP"
           fi

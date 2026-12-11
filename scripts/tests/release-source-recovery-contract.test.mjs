@@ -4,9 +4,11 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, existsSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
 const workflow = readFileSync(new URL('../../.github/workflows/release-tvos.yml', import.meta.url), 'utf8');
+const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
 const androidWorkflow = readFileSync(new URL('../../.github/workflows/android-release.yml', import.meta.url), 'utf8');
 const beta13 = 'v0.5.6-beta.13', beta13Candidate = beta13 + '-candidate.1';
 const source = '844782d29a93ae51991bfadc639d50bc3619d40b', code = 'a'.repeat(40), tag = 'v0.5.0-beta.1';
@@ -413,22 +415,26 @@ test('signing precedes first native app acceptance and packaging contains no sig
 codesign() { printf 'codesign:%s\\n' "$*"; }
 ${script(signing)}
 python3() { printf 'accept:%s\\n' "$*"; }
-${script(acceptance)}`], { encoding: 'utf8', env: { ...process.env, TVOS_TEST_ONLY: 'false', NATIVE_PACKAGE_VERIFIER_DIR: '/reviewed verifier' } });
+${script(acceptance)}`], { encoding: 'utf8', cwd: repoRoot, env: { ...process.env, TVOS_TEST_ONLY: 'false', NATIVE_PACKAGE_VERIFIER_DIR: '/reviewed verifier',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', AETHER_RELEASE_MODE: 'unprotected',
+    RELEASE_TAG: '', RECOVERY_SOURCE: '' } });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^codesign:--force --deep --sign - .*VortX.app\ncodesign:--verify --deep --strict .*VortX.app\naccept:/);
   assert(result.stdout.includes('--receipt out/native-macos.json'));
   assert.equal((workflow.match(/codesign --force --deep --sign -/g) ?? []).length, 1);
   // The signing proof follows the resolve step's mode (the verifier's PACKAGES_BY_REF), never a ref list
-  // of its own: a protected dispatch signs through the verifier whatever its ref, anything else signs ad hoc.
+  // of its own: a protected dispatch signs through the verifier whatever its ref. Without the protected mode,
+  // the step asks the verifier's release_build_mode itself (the real one, run from the repository root) and
+  // signs ad hoc only when that is unprotected too; a historical recovery cut skips the resolve by design.
   assert.match(step(signing), /^          AETHER_RELEASE_MODE: \$\{\{ steps\.aether_release\.outputs\.mode \}\}$/m);
   assert.doesNotMatch(step(signing), /refs\/tags\//);
   const sign = (overrides) => spawnSync('/bin/bash', ['-c', `
 codesign() { printf 'codesign:%s\\n' "$*"; }
-python3() { printf '%s\\n' "$@"; }
-${script(signing)}`], { encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NAME: 'workflow_dispatch',
+python3() { if [ "$1" = -B ]; then command python3 "$@"; else printf '%s\\n' "$@"; fi; }
+${script(signing)}`], { encoding: 'utf8', cwd: repoRoot, env: { ...process.env, GITHUB_EVENT_NAME: 'workflow_dispatch',
       AETHER_RELEASE_PACKAGES: '/fixture packages', AETHER_RELEASE_LOCK: '/fixture lock',
       AETHER_RELEASE_EVIDENCE: '/fixture evidence', AETHER_MACOS_SIGNING_PROOF: '/private proof/receipt.json',
-      ...overrides } });
+      RELEASE_TAG: '', RECOVERY_SOURCE: '', ...overrides } });
   for (const candidateTag of ['v0.5.6-beta.12-candidate.3', beta13Candidate, 'v0.5.8-beta.1-candidate.1', 'v9.9.9-beta.1-candidate.1']) {
     const candidate = sign({ GITHUB_REF: 'refs/tags/' + candidateTag, AETHER_RELEASE_MODE: 'protected' });
     assert.equal(candidate.status, 0, candidate.stderr);
@@ -440,14 +446,29 @@ ${script(signing)}`], { encoding: 'utf8', env: { ...process.env, GITHUB_EVENT_NA
   }
   const adHoc = /^codesign:--force --deep --sign - app\/build\/ci-mac\/Build\/Products\/Release\/VortX\.app\ncodesign:--verify --deep --strict app\/build\/ci-mac\/Build\/Products\/Release\/VortX\.app\n$/;
   for (const overrides of [
-    { GITHUB_REF: 'refs/tags/v0.5.8-beta.1-candidate.1', AETHER_RELEASE_MODE: '' },
-    { GITHUB_REF: 'refs/tags/' + beta13Candidate, AETHER_RELEASE_MODE: 'unprotected' },
     { GITHUB_REF: 'refs/heads/main', AETHER_RELEASE_MODE: 'unprotected' },
+    { GITHUB_REF: 'refs/heads/main', AETHER_RELEASE_MODE: '' },
+    { GITHUB_REF: 'refs/heads/main', AETHER_RELEASE_MODE: '', RELEASE_TAG: tag, RECOVERY_SOURCE: source },
     { GITHUB_REF: 'refs/tags/v0.5.8-beta.1-candidate.1', AETHER_RELEASE_MODE: 'protected', GITHUB_EVENT_NAME: 'release' }]) {
     const unprotected = sign(overrides);
     assert.equal(unprotected.status, 0, unprotected.stderr);
     assert.match(unprotected.stdout, adHoc, JSON.stringify(overrides));
   }
+  // A protected ref whose resolve step was skipped or reported unprotected stops before any signing.
+  for (const overrides of [
+    { GITHUB_REF: 'refs/tags/v0.5.8-beta.1-candidate.1', AETHER_RELEASE_MODE: '' },
+    { GITHUB_REF: 'refs/tags/' + beta13Candidate, AETHER_RELEASE_MODE: 'unprotected' }]) {
+    const stopped = sign(overrides);
+    assert.notEqual(stopped.status, 0, JSON.stringify(overrides));
+    assert(stopped.stdout.includes(`::error::protected Apple Aether release ${overrides.GITHUB_REF} reached macOS signing`),
+      stopped.stdout + stopped.stderr);
+    assert.doesNotMatch(stopped.stdout, /codesign:/);
+  }
+  // A release ref with no reviewed package map fails in the verifier itself, still before signing.
+  const unlisted = sign({ GITHUB_REF: 'refs/tags/v9.9.9-beta.1-candidate.1', AETHER_RELEASE_MODE: '' });
+  assert.notEqual(unlisted.status, 0);
+  assert.match(unlisted.stderr, /no reviewed Aether package map/);
+  assert.doesNotMatch(unlisted.stdout, /codesign:/);
 }));
 
 test('Beta 13 Apple guard refuses final refs, unreviewed candidates, and all non-artifact inputs', () => fixture(dir => {

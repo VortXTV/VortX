@@ -12,8 +12,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -87,6 +89,8 @@ MANDATORY_PINS = {key: row for key, row in CURRENT_PINS.items() if key != "libtr
 # Stands in for the next protected candidate, which the owner has not named yet. When it is named it maps to
 # AETHER_7_81 in the verifier and replaces this fixture.
 NEXT_FIXTURE_REF = "refs/tags/v0.0.0-candidate.2"
+# The resolve step runs for every dispatch except a historical recovery cut, which predates AetherEngine.
+RESOLVE_CONDITION = "github.event_name == 'workflow_dispatch' && inputs.recovery_source_commit == ''"
 
 
 def environment(ref, release_tag=""):
@@ -464,6 +468,91 @@ class FailClosedReleaseRefs(unittest.TestCase):
                 self.assertEqual(self.mode(ref), "unprotected")
 
 
+class MacSigningFailsClosed(unittest.TestCase):
+    """Runs the macOS signing step's own shell with codesign replaced by a recorder.
+
+    The step trusts the resolve step's mode. If that step were ever skipped or reported unprotected for a ref
+    the verifier protects, the step asks release_build_mode itself and stops instead of signing ad hoc.
+    """
+
+    STEP = "Final-sign macOS before native app acceptance"
+    RECOVERY_SOURCE = "844782d29a93ae51991bfadc639d50bc3619d40b"
+    MAC_APP = "app/build/ci-mac/Build/Products/Release/VortX.app"
+    AD_HOC = [f"--force --deep --sign - {MAC_APP}", f"--verify --deep --strict {MAC_APP}"]
+
+    @classmethod
+    def setUpClass(cls):
+        workflow = (ROOT / ".github/workflows/release-tvos.yml").read_text()
+        cls.environment_block, body = step_block(workflow, cls.STEP).split("        run: |\n", 1)
+        cls.script = textwrap.dedent(body)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        self.calls = self.root / "codesign-calls"
+        for name, text in (("codesign", f'printf "%s\\n" "$*" >> "{self.calls}"\n'),
+                           ("python3", f'exec "{sys.executable}" "$@"\n')):
+            tool = self.tools / name
+            tool.write_text("#!/bin/bash\n" + text)
+            tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+
+    def sign(self, ref, mode, release_tag="", recovery_source="", verifier=True):
+        """`verifier=False` stands in for a recovered historical checkout, which has no Aether verifier."""
+        workspace = Path(tempfile.mkdtemp(dir=self.root))
+        if verifier:
+            (workspace / "scripts").mkdir()
+            shutil.copy2(ROOT / "scripts/verify-protected-apple-aether.py", workspace / "scripts")
+        environment = {"PATH": f"{self.tools}:/usr/bin:/bin", "HOME": str(self.root),
+                       "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": ref, "AETHER_RELEASE_MODE": mode,
+                       "RELEASE_TAG": release_tag, "RECOVERY_SOURCE": recovery_source}
+        result = subprocess.run(["bash", "-c", self.script], cwd=workspace, env=environment,
+                                capture_output=True, text=True, timeout=60)
+        signed = self.calls.read_text().splitlines() if self.calls.exists() else []
+        self.calls.unlink(missing_ok=True)
+        return result, signed
+
+    def test_the_step_receives_what_its_recheck_needs(self):
+        for line in ("AETHER_RELEASE_MODE: ${{ steps.aether_release.outputs.mode }}",
+                     "RELEASE_TAG: ${{ inputs.release_tag }}",
+                     "RECOVERY_SOURCE: ${{ inputs.recovery_source_commit }}"):
+            with self.subTest(line=line):
+                self.assertIn(f"\n          {line}\n", self.environment_block)
+
+    def test_a_protected_ref_without_the_protected_resolve_mode_never_signs(self):
+        for ref in (*HISTORICAL, BETA1_CANDIDATE):
+            for mode in ("", "unprotected"):
+                with self.subTest(ref=ref, mode=mode):
+                    result, signed = self.sign(ref, mode)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(f"::error::protected Apple Aether release {ref} reached macOS signing without "
+                                  "the resolve step's protected mode", result.stdout)
+                    self.assertEqual(signed, [])
+
+    def test_an_unlisted_release_ref_stops_before_signing(self):
+        for ref, release_tag in (("refs/tags/v0.5.8-beta.2-candidate.1", ""), (NEXT_FIXTURE_REF, ""),
+                                 ("refs/heads/main", "v0.5.8")):
+            with self.subTest(ref=ref, release_tag=release_tag):
+                result, signed = self.sign(ref, "", release_tag)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("no reviewed Aether package map", result.stderr)
+                self.assertEqual(signed, [])
+
+    def test_branch_builds_and_recovery_cuts_still_sign_ad_hoc(self):
+        for ref, mode in (("refs/heads/main", "unprotected"), ("refs/heads/main", ""),
+                          ("refs/tags/v0.5.7-ops-attach-20261117", "unprotected")):
+            with self.subTest(ref=ref, mode=mode):
+                result, signed = self.sign(ref, mode)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(signed, self.AD_HOC)
+        # A recovery cut skips the resolve step by design and its checkout predates the verifier.
+        result, signed = self.sign("refs/heads/main", "", "v0.5.0-beta.1", self.RECOVERY_SOURCE, verifier=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(signed, self.AD_HOC)
+
+
 class PackagingLaneResolve(unittest.TestCase):
     """Runs the packaging lane's own resolve step with xcodebuild and git replaced by local stand-ins."""
 
@@ -619,7 +708,9 @@ class SourceTreeContracts(unittest.TestCase):
     def test_protected_aether_steps_follow_the_resolve_mode_not_a_ref_list(self):
         workflow = (ROOT / ".github/workflows/release-tvos.yml").read_text()
         resolve = step_block(workflow, "Resolve pinned Apple Aether release packages")
-        self.assertTrue(resolve.startswith("        id: aether_release\n"), resolve[:120])
+        # Exactly this condition: any narrower one would skip the resolve for a protected ref.
+        self.assertTrue(resolve.startswith(f"        id: aether_release\n        if: {RESOLVE_CONDITION}\n"),
+                        resolve[:200])
         self.assertEqual(resolve.count('echo "mode=unprotected" >> "$GITHUB_OUTPUT"'), 1)
         self.assertEqual(resolve.count('echo "mode=protected" >> "$GITHUB_OUTPUT"'), 1)
         # Protected is reported only after the exact pins resolved and verified.
