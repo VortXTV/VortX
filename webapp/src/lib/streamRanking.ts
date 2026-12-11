@@ -679,16 +679,14 @@ const SPOKEN_FORMATS: ReadonlyMap<string, string> = new Map([
   ["DTS-HD MA", "DTS-HD Master Audio"],
   ["DD+", "Dolby Digital Plus"],
   ["DD", "Dolby Digital"],
-  ["CAM", "camera recording"],
+  ["CAM", "cam"],
   ["TELESYNC", "telesync"],
   ["TELECINE", "telecine"],
   ["SCREENER", "screener"],
   ["WORKPRINT", "workprint"],
   ["UPSCALED", "upscaled"],
-  ["Remux", "remux"],
   ["BluRay", "Blu-ray"],
   ["WEB", "web"],
-  ["Direct", "direct"],
 ]);
 const LANGUAGE_NAMES: ReadonlyMap<string, string> = new Map([
   ["AR", "Arabic"],
@@ -705,10 +703,6 @@ const LANGUAGE_NAMES: ReadonlyMap<string, string> = new Map([
   ["ZH", "Chinese"],
 ]);
 
-function spokenList(words: string[]): string {
-  return words.length < 2 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
-}
-
 function spokenPiece(piece: string): string {
   const audio = /^(.+) ([57]\.1)$/.exec(piece);
   if (audio) return `${SPOKEN_FORMATS.get(audio[1]) ?? audio[1]} ${audio[2]}`;
@@ -716,13 +710,13 @@ function spokenPiece(piece: string): string {
   if (size) return `${size[1]} ${size[2] === "GB" ? "gigabytes" : "megabytes"}`;
   const codes = piece.split(" ");
   if (codes.every((code) => LANGUAGE_NAMES.has(code))) {
-    return `audio in ${spokenList(codes.map((code) => LANGUAGE_NAMES.get(code) ?? code))}`;
+    return codes.map((code) => LANGUAGE_NAMES.get(code) ?? code).join(", ");
   }
   return SPOKEN_FORMATS.get(piece) ?? piece;
 }
 
-/** The row's pills and facts with formats spelled out for a screen reader: "Dolby Vision, HDR10 plus,
- *  Dolby Atmos 5.1, web, HEVC, 18.4 gigabytes, 212 seeders, audio in English and Spanish". */
+/** The row's pills and facts with formats spelled out for a screen reader, in the Apple rows' words:
+ *  "Dolby Vision, HDR10 plus, Dolby Atmos 5.1, web, HEVC, 18.4 gigabytes, 212 seeders, English, Spanish". */
 export function spokenRowFacts(facts: SourceRowFacts): string {
   return [...facts.pills, ...facts.facts].map(spokenPiece).join(", ");
 }

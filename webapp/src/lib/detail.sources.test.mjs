@@ -146,7 +146,7 @@ test("source rows show quality, add-on, TORRENT, cached, range and audio pills, 
     '<span class="qtag">ATMOS 5.1</span>', '<span class="stream-facts">WEB · HEVC · 18.4 GB · 212 seeders · EN ES</span>',
     '<div class="stream-name">Harborline</div>']);
   assert.doesNotMatch(rows[0], /qtag-cached/);
-  assert.match(rows[0], /aria-label="4K, Harbor &lt;b&gt;, Torrent, Dolby Vision, HDR10 plus, Dolby Atmos 5\.1, web, HEVC, 18\.4 gigabytes, 212 seeders, audio in English and Spanish, Harborline, Saltwater/);
+  assert.match(rows[0], /aria-label="4K, Harbor &lt;b&gt;, Torrent, Dolby Vision, HDR10 plus, Dolby Atmos 5\.1, web, HEVC, 18\.4 gigabytes, 212 seeders, English, Spanish, Harborline, Saltwater/);
   // An unknown quality draws no quality pill; a junk word takes the audio pill's place.
   assert.doesNotMatch(rows[1], /qtag-res/);
   inOrder(rows[1], ['<span class="badge">HARBOR &lt;B&gt;</span>', '<span class="qtag qtag-cached">Cached</span>',

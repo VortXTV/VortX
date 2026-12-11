@@ -116,13 +116,21 @@ test("seeder counts group thousands the same way on every platform", () => {
   assert.equal(ranking.seedersText(1000000), "1,000,000 seeders");
 });
 
-test("a screen reader hears the formats spelled out", () => {
+test("a screen reader hears the formats spelled out, in the Apple rows' words", () => {
   const spoken = (id) => ranking.spokenRowFacts(ranking.rowFacts(byId(id).stream, viewer));
+  // The same three literals the Apple runner checks (app/Tests/SourceRowFactsTests.swift).
   assert.equal(spoken("sample-09-harborline-4k-seeds"),
-    "Dolby Vision, HDR10 plus, Dolby Atmos 5.1, web, HEVC, 18.4 gigabytes, 212 seeders, audio in English and Spanish");
+    "Dolby Vision, HDR10 plus, Dolby Atmos 5.1, web, HEVC, 18.4 gigabytes, 212 seeders, English, Spanish");
   assert.equal(spoken("sample-11-harborline-4k-dts-hd-ma"),
-    "HDR10, DTS-HD Master Audio 7.1, Blu-ray, HEVC, 31.9 gigabytes, 87 seeders, audio in Spanish");
-  assert.equal(spoken("sample-13-harborline-hdcam"), "camera recording, H.264, 1.4 gigabytes, 320 seeders");
+    "HDR10, DTS-HD Master Audio 7.1, Blu-ray, HEVC, 31.9 gigabytes, 87 seeders, Spanish");
+  assert.equal(spoken("sample-13-harborline-hdcam"), "cam, H.264, 1.4 gigabytes, 320 seeders");
+  assert.equal(spoken("sample-01-lantern-4k-remux"), "Dolby Vision, HDR10, Dolby Atmos 7.1, Remux, HEVC, 61.7 gigabytes");
+  const pill = (text) => ranking.spokenRowFacts({ quality: null, pills: [text], facts: [], factsLine: "", showsCached: false });
+  for (const [text, words] of [["DD+ 5.1", "Dolby Digital Plus 5.1"], ["DD 5.1", "Dolby Digital 5.1"],
+    ["TRUEHD 7.1", "Dolby TrueHD 7.1"], ["DTS-HD 5.1", "DTS-HD 5.1"], ["AAC", "AAC"], ["TELESYNC", "telesync"],
+    ["R5", "R5"], ["HDR", "HDR"]]) {
+    assert.equal(pill(text), words, text);
+  }
 });
 
 test("row pills and facts skip a leaked add-on template, while ranking and the filters read the text as before", () => {
