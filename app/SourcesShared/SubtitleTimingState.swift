@@ -491,6 +491,18 @@ struct SubtitleTimingMachine: Sendable {
         }
     }
 
+    /// What the hand tools work against (design S3): the file a tool change applies to and the hand value it
+    /// starts from, on the grid. The line tool lists that file's lines shifted by that value. Nil with nothing
+    /// on screen or no player delay.
+    var toolStart: (base: SubtitleMountBase, tenths: Int64)? {
+        guard let mount = activeMount, context.delayAvailable, let start = handStart(for: mount) else { return nil }
+        switch start.base {
+        case .none: return (.original, start.tenths)
+        case .automatic: return (.engineCorrected, start.tenths)
+        case .ratio: return start.ratioId.flatMap(SubtitleFrameRatio.init(rawValue:)).map { (.ratio($0), start.tenths) }
+        }
+    }
+
     private mutating func viewerChange(deltaSeconds: Double, tool: SubtitleTimingTool?) -> Effects {
         guard let mount = activeMount, context.delayAvailable,
               let delta = SubtitleTimingMath.tenths(fromSeconds: deltaSeconds),

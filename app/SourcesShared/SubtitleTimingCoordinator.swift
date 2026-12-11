@@ -1,112 +1,18 @@
 import Combine
-import CryptoKit
 import Foundation
 
-// The subtitle timing coordinator (design section 7, tasks A5 and A6). It owns the state machine, the saved
+// The subtitle timing coordinator (design section 7, tasks A5 to A7). It owns the state machine, the saved
 // hand timings, the mount ledger and the per-mount bookkeeping, and turns the machine's effects into player
 // calls strictly in order: an effect starts only after the one before it has completed (design 5.3). Prepared
 // timing files (the engine's corrected file, the frame rate fix) are written off the main actor and mounted
-// through the ledger, one file per subtitle and base per load (design 5.7). The two player surfaces stay
-// wiring: each builds one effect handler (`SubtitleTimingPlayerPort`) for its current player, hands every
-// subtitle mount, community seed and viewer step to the coordinator, and reads the Timing page from it.
+// through the ledger, one file per subtitle and base per load (design 5.7). It also runs the two hand tools
+// (design S3): the line picker and the ear bar, whose results take the normal hand path. The two player
+// surfaces stay wiring: each builds one effect handler (`SubtitleTimingPlayerPort`) for its current player,
+// hands every subtitle mount, community seed, viewer step and playback pause or seek to the coordinator, and
+// reads the Timing page and the tools from it.
 //
 // Foundation and Combine only; the player is reached through the port, so the coordinator is tested against a
 // fake player (app/Tests/SubtitleTimingCoordinatorTests.swift).
-
-/// A player's answer to one effect that takes time: true once done as asked.
-typealias SubtitleTimingDone = @MainActor @Sendable (Bool) -> Void
-
-/// Puts one subtitle's original file on screen. With an attempt number the player also starts the automatic
-/// attempt for it (libmpv mounts the raw file, reports it mounted, then aligns); with nil it never aligns. The
-/// action calls `done` with false when the file could not be mounted, and may call it with true when it was.
-typealias SubtitleTimingMountAction = @MainActor (_ attempt: Int?, _ done: @escaping SubtitleTimingDone) -> Void
-
-/// Runs `fire` once after `seconds`. Injected so tests decide when time passes.
-typealias SubtitleTimingTimer = @MainActor (_ seconds: Double, _ fire: @escaping @MainActor @Sendable () -> Void) -> Void
-
-/// The player's answer to a prepared mount: the mounted track id, or nil when it refused the file.
-typealias SubtitleTimingTrackDone = @MainActor @Sendable (Int?) -> Void
-
-/// Mounts and selects a prepared timing file of the current pick (its engine corrected file or a frame rate
-/// fix) as `id`, never aligning it. The surface keeps the pick's own fences; a refusal answers nil.
-typealias SubtitleTimingPreparedMountAction = @MainActor (_ file: URL, _ id: SubtitleMountID,
-                                                          _ done: @escaping SubtitleTimingTrackDone) -> Void
-
-/// The current pick's cues, read from its own file, for the frame rate fix. Runs off the main actor; nil when
-/// the file cannot be read or the pick no longer owns its bytes.
-typealias SubtitleTimingCueSource = @Sendable () -> [SubtitleTimedCue]?
-
-/// A prepared timing file written for the current load.
-struct SubtitleTimingPreparedFile: Sendable {
-    let url: URL
-    let bytes: Int
-}
-
-/// Runs `work` off the main actor and hands its result back on it. Injected so tests decide when work runs.
-typealias SubtitleTimingWorker = @MainActor (_ work: @escaping @Sendable () -> SubtitleTimingPreparedFile?,
-                                             _ done: @escaping @MainActor @Sendable (SubtitleTimingPreparedFile?) -> Void) -> Void
-
-/// One row of the frame rate list under R_RATIO: Off or one ratio.
-struct SubtitleTimingRatioChoice: Hashable, Sendable {
-    let ratio: SubtitleFrameRatio?
-    let label: String
-    let selected: Bool
-
-    /// A stable row id: R_RATIO_OFF, or R_RATIO and the ratio.
-    var id: String {
-        guard let ratio else { return SubtitleTimingContract.R_RATIO_OFF.id }
-        return SubtitleTimingContract.R_RATIO.id + "." + ratio.rawValue
-    }
-}
-
-/// The player calls the coordinator makes. A surface builds one for its current player; it is the only place
-/// that surface writes the player's subtitle delay.
-struct SubtitleTimingPlayerPort {
-    /// The player runs the automatic attempt and reports its mounted and verdict events.
-    var canCheck: Bool
-    /// The player may post a plain hand value to the community pool (still behind the pool's own gates).
-    var postsCommunity: Bool
-    /// Whether the player has a subtitle delay for a subtitle of this kind.
-    var delayAvailable: @MainActor (SubtitleMountKind) -> Bool
-    var cancelAttempt: @MainActor () -> Void
-    /// Writes the delay to exactly 0 and reports whether the player confirmed it.
-    var resetDelay: @MainActor (@escaping SubtitleTimingDone) -> Void
-    var applyDelay: @MainActor (Double) -> Void
-    /// Selects again a file already mounted for this subtitle in this load; false when the player has none.
-    var reselect: @MainActor (SubtitleMountID) -> Bool
-    /// The automatic path's raw file of `url` is on screen: the player keeps its track as `id` (the pick's
-    /// original) so a later return from a prepared file selects it again.
-    var adoptOriginal: @MainActor (_ url: String, _ id: SubtitleMountID) -> Void
-    var postCommunity: @MainActor (Double) -> Void
-
-    /// No player: nothing can be shown, so nothing is written, every reset fails and nothing is posted.
-    static var detached: SubtitleTimingPlayerPort {
-        let delayAvailable: @MainActor (SubtitleMountKind) -> Bool = { _ in false }
-        let cancelAttempt: @MainActor () -> Void = {}
-        let resetDelay: @MainActor (@escaping SubtitleTimingDone) -> Void = { done in done(false) }
-        let applyDelay: @MainActor (Double) -> Void = { _ in }
-        let reselect: @MainActor (SubtitleMountID) -> Bool = { _ in false }
-        let adoptOriginal: @MainActor (String, SubtitleMountID) -> Void = { _, _ in }
-        let postCommunity: @MainActor (Double) -> Void = { _ in }
-        return SubtitleTimingPlayerPort(canCheck: false, postsCommunity: false, delayAvailable: delayAvailable,
-                                        cancelAttempt: cancelAttempt, resetDelay: resetDelay, applyDelay: applyDelay,
-                                        reselect: reselect, adoptOriginal: adoptOriginal, postCommunity: postCommunity)
-    }
-}
-
-/// Holds a player completion so a `@Sendable` main-actor callback can finish it.
-@MainActor
-final class SubtitleTimingCompletion<Value> {
-    private let body: (Value) -> Void
-
-    init(_ body: @escaping (Value) -> Void) {
-        self.body = body
-    }
-
-    func run(_ value: Value) {
-        body(value)
-    }
-}
 
 @MainActor
 final class SubtitleTimingCoordinator: ObservableObject {
@@ -117,37 +23,25 @@ final class SubtitleTimingCoordinator: ObservableObject {
     /// The notice on screen, cleared after `NOTICE_SECONDS`; the newest replaces an older one.
     @Published private(set) var notice: SubtitleTimingNotice?
     @Published private(set) var state: SubtitleTimingState = .original(.none)
+    /// The line picker while "Match a line I heard" is open (design S3).
+    @Published private(set) var linePicker: SubtitleLinePicker?
+    /// The ear bar while "Time it by ear" is open (design S3).
+    @Published private(set) var earTool: SubtitleEarTool?
 
     /// A debounced hand timing is written this long after the last step (one write per burst of presses).
     static let saveDelaySeconds: Double = 1
-    /// The rows this build can act on. The line tool and the ear tool arrive with their tasks; the frame rate
-    /// fix needs a player that mounts prepared files.
+    /// The rows this build can act on. The frame rate fix needs a player that mounts prepared files, and the
+    /// line tool needs the pick's own cues.
     private static let actionableRows: Set<SubtitleTimingRow> = Set([.backToAutomatic, .removeHand, .useOriginal,
-                                                                     .ratio] + SubtitleTimingRow.steps)
-    nonisolated private static let keyCharacters = CharacterSet(
-        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:-_.")
-    nonisolated private static let languageCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-")
-
-    static let sleepingTimer: SubtitleTimingTimer = { seconds, fire in
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(seconds))
-            fire()
-        }
-    }
-
-    /// Parsing, retiming and writing a prepared file never run on the main actor (design 5.7).
-    static let detachedWorker: SubtitleTimingWorker = { work, done in
-        Task.detached(priority: .userInitiated) {
-            let file = work()
-            await MainActor.run { done(file) }
-        }
-    }
+                                                                     .line, .tap, .ratio] + SubtitleTimingRow.steps)
 
     private let settingOn: @MainActor () -> Bool
     private let communityGate: @MainActor () -> Bool
     private let defaults: UserDefaults
     private let timer: SubtitleTimingTimer
     private let worker: SubtitleTimingWorker
+    private let lineWorker: SubtitleTimingLineWorker
+    private let clock: SubtitleTimingClock
     private let emptyLedger: SubtitleMountLedger
     private var machine: SubtitleTimingMachine
     private var port = SubtitleTimingPlayerPort.detached
@@ -215,18 +109,28 @@ final class SubtitleTimingCoordinator: ObservableObject {
     private var ratioListOpen = false
     /// Advances with every load and player, so a track mounted for an older one is never recorded.
     private var loadGeneration = 0
+    /// Advances whenever a line list in flight is no longer wanted.
+    private var lineTicket = 0
+    /// The timing the line list was read for; another one reads it again.
+    private var lineListState: SubtitleTimingState?
+    /// A seek since the player last paused: a pause before it is no anchor for the line tool.
+    private var seekedSincePause = false
 
     init(settingOn: @escaping @MainActor () -> Bool = { true },
          communityGate: @escaping @MainActor () -> Bool = { true },
          defaults: UserDefaults = .standard,
          timer: @escaping SubtitleTimingTimer = SubtitleTimingCoordinator.sleepingTimer,
          worker: @escaping SubtitleTimingWorker = SubtitleTimingCoordinator.detachedWorker,
+         lineWorker: @escaping SubtitleTimingLineWorker = SubtitleTimingCoordinator.detachedLineWorker,
+         clock: @escaping SubtitleTimingClock = SubtitleTimingCoordinator.uptimeClock,
          ledger: SubtitleMountLedger = SubtitleMountLedger()) {
         self.settingOn = settingOn
         self.communityGate = communityGate
         self.defaults = defaults
         self.timer = timer
         self.worker = worker
+        self.lineWorker = lineWorker
+        self.clock = clock
         self.emptyLedger = ledger
         self.ledger = ledger
         machine = SubtitleTimingMachine(context: SubtitleTimingContext(
@@ -259,6 +163,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
         self.profile = profile
         mounting = nil
         ratioListOpen = false
+        closeTools()
         send(.load, extra: resetsDelay ? [.resetDelay] : [])
     }
 
@@ -283,6 +188,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
                   prepare: SubtitleTimingPreparedMountAction? = nil, cues: SubtitleTimingCueSource? = nil) {
         flushSave()
         ratioListOpen = false
+        closeTools()
         mounting = Mounting(subtitleKey: subtitleKey, url: url, action: mount, onMounted: onMounted,
                             prepare: prepare, cues: cues)
         let record = savedRecord(for: subtitleKey)
@@ -333,6 +239,7 @@ final class SubtitleTimingCoordinator: ObservableObject {
     func subtitleEnded() {
         mounting = nil
         ratioListOpen = false
+        closeTools()
         send(.subtitleOff)
     }
 
@@ -353,25 +260,6 @@ final class SubtitleTimingCoordinator: ObservableObject {
         guard let file = Self.writeLocalFile(data, format: format) else { return nil }
         localFiles.append(file)
         return file
-    }
-
-    nonisolated private static func writeLocalFile(_ data: Data, format: String) -> URL? {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("vortx-subtitle-timing", isDirectory: true)
-        let suffix = ["srt", "vtt", "ass"].contains(format) ? format : "srt"
-        let file = directory.appendingPathComponent(UUID().uuidString + "." + suffix)
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try data.write(to: file, options: .atomic)
-        } catch {
-            return nil
-        }
-        return file
-    }
-
-    nonisolated private static func writePreparedFile(_ data: Data) -> SubtitleTimingPreparedFile? {
-        guard !data.isEmpty, let url = writeLocalFile(data, format: "srt") else { return nil }
-        return SubtitleTimingPreparedFile(url: url, bytes: data.count)
     }
 
     private func removeLocalFiles() {
@@ -396,8 +284,9 @@ final class SubtitleTimingCoordinator: ObservableObject {
         let lines = machine.statusRows(delayAvailable: delay, externalActive: external)
         guard kind != nil else { return (lines, []) }
         let prepares = machine.activeMount?.preparesFiles ?? false
+        let hasCues = mounting?.cues != nil
         let rows = machine.rows(settingOn: settingOn(), delayAvailable: delay, externalActive: external)
-            .filter { Self.actionableRows.contains($0) && ($0 != .ratio || prepares) }
+            .filter { Self.actionableRows.contains($0) && ($0 != .ratio || prepares) && ($0 != .line || hasCues) }
         return (lines, rows)
     }
 
@@ -428,28 +317,148 @@ final class SubtitleTimingCoordinator: ObservableObject {
         }
     }
 
-    // MARK: - Subtitle keys (design 5.9)
+    // MARK: - Hand tools (design S3)
 
-    /// An add-on file: a hash of its URL. The raw URL is never stored.
-    nonisolated static func addonKey(url: String) -> String {
-        C.SUBTITLE_KEY_ADDON_PREFIX + digest(url)
+    /// "Match a line I heard". Opened while paused with no seek since the pause, the paused position is the
+    /// anchor; otherwise the picker waits for the viewer's own pause and computes nothing from this moment.
+    func openLineTool(paused: Bool, positionMs: Int64) {
+        guard page().rows.contains(.line) else { return }
+        earTool = nil
+        ratioListOpen = false
+        let playback: SubtitleLineTool.Playback = paused && !seekedSincePause ? .paused : .playing
+        linePicker = SubtitleLinePicker(tool: SubtitleLineTool(opened: playback, positionMs: positionMs))
+        readLines()
     }
 
-    /// A community file: its pool id, or a hash of it when the id is not a plain identifier.
-    nonisolated static func poolKey(id: String) -> String {
-        let plain = !id.isEmpty && id.utf8.count <= 64 && id.unicodeScalars.allSatisfy { keyCharacters.contains($0) }
-        return C.SUBTITLE_KEY_POOL_PREFIX + (plain ? id : digest(id))
+    /// "Time it by ear": two buttons on touch and pointer, one Mark control on a remote.
+    func openEarTool(form: SubtitleEarTool.Form) {
+        guard page().rows.contains(.tap) else { return }
+        closeTools()
+        earTool = SubtitleEarTool(form: form)
     }
 
-    /// An embedded track: its language and a hash of its title.
-    nonisolated static func embeddedKey(language: String, title: String) -> String {
-        let scalars = language.lowercased().unicodeScalars.filter { languageCharacters.contains($0) }.prefix(16)
-        let code = String(String.UnicodeScalarView(scalars))
-        return C.SUBTITLE_KEY_EMBEDDED_PREFIX + (code.isEmpty ? "und" : code) + ":" + digest(title)
+    /// Closes one tool with no change.
+    func closeTool(_ tool: SubtitleTimingTool) {
+        if tool == .ear { earTool = nil; return }
+        lineTicket &+= 1
+        linePicker = nil
     }
 
-    nonisolated private static func digest(_ value: String) -> String {
-        SHA256.hash(data: Data(value.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+    /// The player paused at `positionMs`. `byTool` when the line tool's own Pause control, or the remote's
+    /// play and pause key while the tool waits, made it: only then does a pick resume playback. Between the ear
+    /// tool's presses a pause cancels them.
+    func playbackPaused(atMs positionMs: Int64, byTool: Bool) {
+        seekedSincePause = false
+        linePicker?.paused(atMs: positionMs, byTool: byTool)
+        interruptEarTool()
+    }
+
+    /// Playback went on: the line tool waits for a new pause.
+    func playbackResumed() { linePicker?.played() }
+
+    /// A seek drops the line tool's anchor and cancels the ear tool's presses.
+    func playbackSeeked() {
+        seekedSincePause = true
+        linePicker?.seeked()
+        interruptEarTool()
+    }
+
+    func moveLineFocus(_ step: Int) { linePicker?.moveFocus(step) }
+
+    func revealLines(earlier: Bool) { linePicker?.reveal(earlier: earlier) }
+
+    /// Picks line `index` of the picker. A change or a refusal closes the picker; true when playback resumes
+    /// (the tool's own control made the pause).
+    @discardableResult
+    func pickLine(_ index: Int) -> Bool {
+        guard let outcome = linePicker?.pick(index) else { return false }
+        closeTool(.line)
+        finishTool(.line, outcome)
+        return outcome.resumes
+    }
+
+    func earPress(_ control: SubtitleEarTool.Control) {
+        guard var tool = earTool else { return }
+        let outcome = tool.press(control, atMs: clock(), currentHandSeconds: toolHandSeconds)
+        earTool = tool
+        if let outcome { earFinished(outcome) }
+    }
+
+    /// The answer to "Which came first?" after the remote's two marks.
+    func earAnswer(_ answer: SubtitleEarTool.Answer) {
+        guard var tool = earTool, let outcome = tool.answer(answer, currentHandSeconds: toolHandSeconds) else { return }
+        earTool = tool
+        earFinished(outcome)
+    }
+
+    func moveEarAnswer(_ step: Int) { earTool?.moveAnswerFocus(step) }
+
+    private var toolHandSeconds: Double {
+        machine.toolStart.map { Double($0.tenths) / 10 } ?? 0
+    }
+
+    private func closeTools() {
+        [SubtitleTimingTool.line, .ear].forEach(closeTool)
+    }
+
+    private func interruptEarTool() {
+        guard var tool = earTool else { return }
+        let outcome = tool.interrupted()
+        earTool = tool
+        if let outcome { earFinished(outcome) }
+    }
+
+    /// Presses too far apart keep the bar open for another try; any other result closes it.
+    private func earFinished(_ outcome: SubtitleToolOutcome) {
+        if outcome != .refused(.tapsApart) { closeTool(.ear) }
+        finishTool(.ear, outcome)
+    }
+
+    /// A tool result takes the normal hand path (rule 4): saved, posted only when plain, with its notice.
+    private func finishTool(_ tool: SubtitleTimingTool, _ outcome: SubtitleToolOutcome) {
+        switch outcome {
+        case .changed(_, let delta, _): send(.toolDelta(tool, deltaSeconds: delta))
+        case .refused(let refusal): send(.toolRefused(refusal))
+        }
+    }
+
+    /// Reads the lines of the file a tool change applies to, off the main actor, for the open picker. The
+    /// picker shows no list until they arrive; the anchor it holds is kept.
+    private func readLines() {
+        lineTicket &+= 1
+        guard let picker = linePicker else { return }
+        linePicker = SubtitleLinePicker(tool: picker.tool)
+        lineListState = machine.state
+        guard let current = mounting, let start = machine.toolStart, let read = lineReader(start.base, for: current) else {
+            linePicker?.listArrived(SubtitleLineList(subtitleKey: mounting?.subtitleKey ?? "", cues: [], handSeconds: 0))
+            return
+        }
+        let ticket = lineTicket
+        let list: SubtitleTimingCueSource = { SubtitleLineIndex.build(read) }
+        let key = current.subtitleKey
+        let hand = Double(start.tenths) / 10
+        let done: @MainActor @Sendable ([SubtitleTimedCue]?) -> Void = { [weak self] cues in
+            guard let self, self.lineTicket == ticket else { return }
+            self.linePicker?.listArrived(SubtitleLineList(subtitleKey: key, cues: cues ?? [], handSeconds: hand))
+        }
+        lineWorker(list, done)
+    }
+
+    /// The cues of the pick's file on `base`: its own file, the same retimed by a frame ratio, or the engine's
+    /// corrected file.
+    private func lineReader(_ base: SubtitleMountBase, for current: Mounting) -> SubtitleTimingCueSource? {
+        switch base {
+        case .original:
+            return current.cues
+        case .ratio(let ratio):
+            guard let cues = current.cues else { return nil }
+            let read: SubtitleTimingCueSource = { cues().flatMap { SubtitleTimingMath.retimed($0, by: ratio) } }
+            return read
+        case .engineCorrected:
+            guard let file = current.correctedFile else { return nil }
+            let read: SubtitleTimingCueSource = { SubtitleLineIndex.plainSRT(file) }
+            return read
+        }
     }
 
     // MARK: - Events to effects
@@ -757,6 +766,8 @@ final class SubtitleTimingCoordinator: ObservableObject {
 
     private func publish() {
         if state != machine.state { state = machine.state }
+        // The file or the hand value under the open line picker moved: its lines are read again.
+        if linePicker != nil, lineListState != machine.state { readLines() }
         let line = page().lines.first?.text ?? machine.statusText
         if status != line { status = line }
     }

@@ -9,14 +9,14 @@ import Foundation
 @MainActor private var checks = 0
 @MainActor private var failures = 0
 
-@MainActor private func check(_ condition: Bool, _ name: String) {
+@MainActor func check(_ condition: Bool, _ name: String) {
     checks += 1
     if condition { return }
     failures += 1
     print("FAIL  \(name)")
 }
 
-@MainActor private func group(_ name: String, _ body: () -> Void) {
+@MainActor func group(_ name: String, _ body: () -> Void) {
     let before = failures
     body()
     print(failures == before ? "PASS  \(name)" : "FAIL  \(name) (group)")
@@ -24,7 +24,7 @@ import Foundation
 
 /// A player that records every call in order. Delay resets and mounts finish when the test says so, as a real
 /// player's asynchronous queue does; timers fire only when the test fires them.
-@MainActor private final class FakePlayer {
+@MainActor final class FakePlayer {
     var calls: [String] = []
     var canCheck = true
     var externalDelayOnly = false
@@ -41,6 +41,8 @@ import Foundation
     var nextTrack = 100
     /// Off-main work the coordinator handed over; it runs when the test says so.
     var jobs: [@MainActor () -> Void] = []
+    /// The steady clock the ear tool reads, in milliseconds.
+    var now: Int64 = 0
 
     var port: SubtitleTimingPlayerPort {
         let resetDelay: @MainActor (@escaping SubtitleTimingDone) -> Void = { [unowned self] done in
@@ -73,6 +75,19 @@ import Foundation
             jobs.append { done(build()) }
         }
         return work
+    }
+
+    /// Line reads run off the main thread, as the production worker runs them.
+    var lineWorker: SubtitleTimingLineWorker {
+        let work: SubtitleTimingLineWorker = { [unowned self] read, done in
+            jobs.append { done(readOffMain(read)) }
+        }
+        return work
+    }
+
+    var clock: SubtitleTimingClock {
+        let read: SubtitleTimingClock = { [unowned self] in now }
+        return read
     }
 
     func runJobs() {
@@ -123,7 +138,7 @@ import Foundation
     func index(_ call: String) -> Int? { calls.firstIndex(of: call) }
 }
 
-private enum Fixture {
+enum Fixture {
     static let profile = "6F1D2C3B-4A59-4E7F-9A0B-1C2D3E4F5A6B"
     static let scope = SubtitleTimingScope(contentKey: "tt0000001:1:2", releaseFingerprint: "rel-a")!
     static let urlA = "https://subs.example/a.srt"
@@ -156,24 +171,44 @@ private enum Fixture {
     }
 }
 
+/// Holds cues read on another thread; the semaphore orders the write before the read.
+private final class CueBox: @unchecked Sendable {
+    var cues: [SubtitleTimedCue]?
+}
+
+/// Runs a cue read on a thread that is not the main thread and waits for it.
+func readOffMain(_ read: @escaping SubtitleTimingCueSource) -> [SubtitleTimedCue]? {
+    let box = CueBox()
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        box.cues = read()
+        done.signal()
+    }
+    done.wait()
+    return box.cues
+}
+
 @MainActor private var defaultsPath = ""
 /// Every coordinator a test made; the run ends their loads so their prepared files are removed.
 @MainActor private var made: [SubtitleTimingCoordinator] = []
 
-@MainActor private func freshDefaults() -> UserDefaults {
+@MainActor func freshDefaults() -> UserDefaults {
     let defaults = UserDefaults(suiteName: defaultsPath)!
     defaults.removePersistentDomain(forName: defaultsPath)
     return defaults
 }
 
-@MainActor private func makeCoordinator(_ player: FakePlayer, settingOn: Bool = true, gate: Bool = true,
-                                        defaults: UserDefaults? = nil,
-                                        ledger: SubtitleMountLedger = SubtitleMountLedger()) -> SubtitleTimingCoordinator {
+@MainActor func makeCoordinator(_ player: FakePlayer, settingOn: Bool = true, gate: Bool = true,
+                                defaults: UserDefaults? = nil, ledger: SubtitleMountLedger = SubtitleMountLedger(),
+                                lineWorker: SubtitleTimingLineWorker? = nil) -> SubtitleTimingCoordinator {
     let setting: @MainActor () -> Bool = { settingOn }
     let communityGate: @MainActor () -> Bool = { gate }
+    let reader: SubtitleTimingLineWorker
+    if let lineWorker { reader = lineWorker } else { reader = player.lineWorker }
     let coordinator = SubtitleTimingCoordinator(settingOn: setting, communityGate: communityGate,
                                                 defaults: defaults ?? freshDefaults(), timer: player.timer,
-                                                worker: player.worker, ledger: ledger)
+                                                worker: player.worker, lineWorker: reader,
+                                                clock: player.clock, ledger: ledger)
     coordinator.bind(player.port, player: player)
     coordinator.didLoad(scope: Fixture.scope, profile: Fixture.profile, resetsDelay: false)
     player.calls = []
@@ -183,7 +218,7 @@ private enum Fixture {
 
 /// Mounts `key` from `url` and lets the player report the raw file on screen. `prepares` adds the player's
 /// prepared mount and the subtitle's cues, as libmpv has them.
-@MainActor private func mountAndShow(_ coordinator: SubtitleTimingCoordinator, _ player: FakePlayer,
+@MainActor func mountAndShow(_ coordinator: SubtitleTimingCoordinator, _ player: FakePlayer,
                                      key: String, url: String, prepares: Bool = false) {
     if prepares {
         coordinator.didMount(subtitleKey: key, kind: .addon, url: url, mount: player.action(key),
@@ -194,7 +229,7 @@ private enum Fixture {
     coordinator.didReceive(.mounted(url: url))
 }
 
-@MainActor private func contents(_ file: URL?) -> Data? {
+@MainActor func contents(_ file: URL?) -> Data? {
     file.flatMap { try? Data(contentsOf: $0) }
 }
 
@@ -408,8 +443,8 @@ private enum Fixture {
     coordinator.nudge(0.5)
     let rows = coordinator.page().rows
     check(rows.first == .backToAutomatic, "hand offers Back to automatic timing first")
-    check(Array(rows.dropFirst()) == SubtitleTimingRow.steps, "the step rows follow")
-    check(!rows.contains(.line) && !rows.contains(.tap) && !rows.contains(.ratio), "no row without an action here")
+    check(Array(rows.dropFirst()) == SubtitleTimingRow.steps + [.tap], "the step rows follow, then the ear tool")
+    check(!rows.contains(.line) && !rows.contains(.ratio), "no row without an action here")
     player.calls = []
     coordinator.perform(.backToAutomatic)
     check(player.calls.first == "resetDelay" || player.calls.contains("resetDelay"), "Back to automatic resets the delay")
@@ -755,6 +790,7 @@ enum SubtitleTimingCoordinatorTests {
         group("the frame rate list offers Off and the six ratios", ratioListOffersOffAndTheSixRatios)
         group("prepared work of an older load never lands", preparedWorkOfAnOlderLoadNeverLands)
         group("parsed cues land on the millisecond grid", parsedCuesLandOnTheMillisecondGrid)
+        runToolCoordinatorTests()
         for coordinator in made {
             coordinator.bind(.detached, player: nil)
             coordinator.didLoad(scope: nil, profile: nil, resetsDelay: false)

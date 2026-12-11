@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Subtitle timing surfaces (design section 7, task A5).
+# Subtitle timing surfaces (design section 7, tasks A5 to A7).
 #
-# 1. The timing coordinator against a fake player: the real adapter, contract, math, machine, seam, scope and
-#    saved timings, compiled with app/SourcesShared/SubtitleTimingCoordinator.swift and
-#    app/Tests/SubtitleTimingCoordinatorTests.swift, run under a network-denying sandbox with a private
+# 1. The timing coordinator against a fake player: the real adapter, contract, math, machine, seam, scope,
+#    saved timings and hand tools, compiled with app/SourcesShared/SubtitleTimingCoordinator.swift (and its
+#    port and support files) and app/Tests/SubtitleTimingCoordinatorTests.swift plus
+#    app/Tests/SubtitleTimingToolCoordinatorTests.swift, run under a network-denying sandbox with a private
 #    defaults file inside this runner's temporary build folder.
 # 2. The source contract of both player surfaces (app/Tests/SubtitleTimingSurfaceContractTests.swift).
 # 3. The twins check (scripts/tests/test_subtitle_timing_twins.py).
@@ -48,8 +49,12 @@ compile "$out/engine-double.swift" \
   app/Sources/Player/SubtitleTimingScope.swift \
   app/Sources/Player/SubtitleOffsetMemory.swift \
   app/SourcesShared/SubtitleTimingMemory.swift \
+  app/SourcesShared/SubtitleTimingTools.swift \
+  app/SourcesShared/SubtitleTimingPlayerPort.swift \
+  app/SourcesShared/SubtitleTimingCoordinatorSupport.swift \
   app/SourcesShared/SubtitleTimingCoordinator.swift \
-  app/Tests/SubtitleTimingCoordinatorTests.swift -o "$out/coordinator-tests"
+  app/Tests/SubtitleTimingCoordinatorTests.swift \
+  app/Tests/SubtitleTimingToolCoordinatorTests.swift -o "$out/coordinator-tests"
 SUBTITLE_TIMING_SURFACE_DEFAULTS="$PWD/$out/surface-defaults" \
   /usr/bin/sandbox-exec -f "$out/deny-network.sb" "$out/coordinator-tests"
 
