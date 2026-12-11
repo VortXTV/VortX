@@ -281,6 +281,47 @@ require_grep "Android quality analysis uses the NDK-aware traced build" \
 require_grep "Android quality suite retains GitHub's maintained selector" \
     'apply: code-quality-selectors\.yml' "$REPO_ROOT/.github/codeql/java-quality.qls"
 
+# The traced Kotlin compile resolves every Gradle plugin and library before CodeQL extracts anything.
+# With an empty Gradle home each run fetched all of them from Maven Central, whose refusals of shared
+# CI traffic failed the java-kotlin analysis. The CodeQL lane therefore uses the same pinned
+# setup-gradle as the other Android lanes, before tracing starts, so main saves the Gradle home and
+# pull requests restore it. The traced compile skips the build cache so a restored home can never
+# turn the compile CodeQL extracts from into a cache hit.
+codeql_kotlin_job="$(awk '/^  analyze-java-kotlin:[[:space:]]*$/{active=1; print; next}
+    active && /^  [A-Za-z0-9_-]+:/{exit} active && !/^[[:space:]]*#/{print}' "$CODEQL_WF")"
+[[ -n "$codeql_kotlin_job" ]] || fail "codeql.yml has no analyze-java-kotlin job"
+codeql_kotlin_line() { printf '%s\n' "$codeql_kotlin_job" | grep -En -m1 -- "$1" | cut -d: -f1 || true; }
+gradle_setup_line="$(codeql_kotlin_line 'uses: gradle/actions/setup-gradle@')"
+codeql_init_line="$(codeql_kotlin_line 'uses: github/codeql-action/init@')"
+traced_compile_line="$(codeql_kotlin_line 'run: \./gradlew :app:compilePlayDebugKotlin ')"
+[[ -n "$codeql_init_line" && -n "$traced_compile_line" ]] \
+    || fail "CodeQL Kotlin lane lost its CodeQL init or traced compile step"
+[[ -n "$gradle_setup_line" ]] || fail "CodeQL Kotlin lane must set up Gradle so its Gradle home is cached"
+(( gradle_setup_line < codeql_init_line && codeql_init_line < traced_compile_line )) \
+    || fail "CodeQL Kotlin lane must set up Gradle before tracing starts and trace the compile after it"
+ok "CodeQL Kotlin lane sets up Gradle before it traces the Kotlin compile"
+gradle_setup_step="$(printf '%s\n' "$codeql_kotlin_job" | awk -v start="$gradle_setup_line" \
+    'NR > start && /^      - /{exit} NR >= start{print}')"
+require_absent "CodeQL Kotlin lane keeps the setup-gradle Gradle home cache on" \
+    'cache-disabled:[[:space:]]*true|cache-provider:[[:space:]]*external|cache-read-only:[[:space:]]*true' \
+    <(printf '%s\n' "$gradle_setup_step")
+codeql_gradle_pin="$(printf '%s\n' "$codeql_kotlin_job" | grep -Eo 'gradle/actions/setup-gradle@[^[:space:]]+' | sort -u || true)"
+lane_gradle_pins="$(cat "$ANDROID_CI_WF" "$RELEASE_WF" "$VALIDATION_WF" | grep -v '^[[:space:]]*#' |
+    grep -Eo 'gradle/actions/setup-gradle@[^[:space:]]+' | sort -u || true)"
+[[ "$codeql_gradle_pin" =~ ^gradle/actions/setup-gradle@[0-9a-f]{40}$ ]] \
+    || fail "CodeQL Kotlin lane must pin setup-gradle to one immutable commit"
+[[ "$codeql_gradle_pin" = "$lane_gradle_pins" ]] \
+    || fail "CodeQL Kotlin lane must use the same setup-gradle pin as the Android lanes"
+ok "CodeQL Kotlin lane uses the Android lanes' pinned setup-gradle"
+traced_compile="$(printf '%s\n' "$codeql_kotlin_job" | sed -n "${traced_compile_line}p")"
+require_grep "CodeQL traces the Play Kotlin compile with the native engine flags" \
+    'run: \./gradlew :app:compilePlayDebugKotlin -Pvortx\.nativeEngine=true -Pvortx\.nativeResourceHost=true( |$)' \
+    <(printf '%s\n' "$traced_compile")
+require_grep "CodeQL traced Kotlin compile never reads the Gradle build cache" \
+    '[[:space:]]--no-build-cache([[:space:]]|$)' <(printf '%s\n' "$traced_compile")
+require_absent "CodeQL Kotlin lane never turns the Gradle build cache on" \
+    '[[:space:]]--build-cache([[:space:]]|$)' <(printf '%s\n' "$codeql_kotlin_job")
+
 # setup-android's default includes the removed standalone 'tools' package. Validate the actual
 # action block, not a matching comment elsewhere, in every SDK lane before any native build starts.
 for wf in "$ANDROID_CI_WF" "$RELEASE_WF" "$VALIDATION_WF" "$CODEQL_WF"; do
@@ -1106,7 +1147,7 @@ node --test "$REPO_ROOT/scripts/tests/pinned-ripgrep.test.mjs"
 node --test "$REPO_ROOT/scripts/tests/android-feed-055-alias.test.mjs"
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
-    for wf in "$RELEASE_WF" "$VALIDATION_WF" "$ANDROID_CI_WF" "$APPLE_RELEASE_WF" "$RECOVERY_WF" "$ANDROID_AUGMENT_WF"; do
+    for wf in "$RELEASE_WF" "$VALIDATION_WF" "$ANDROID_CI_WF" "$APPLE_RELEASE_WF" "$RECOVERY_WF" "$ANDROID_AUGMENT_WF" "$CODEQL_WF"; do
         python3 -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1]))' "$wf" \
             || fail "$(basename "$wf") is not valid YAML"
         ok "$(basename "$wf") parses as valid YAML"
