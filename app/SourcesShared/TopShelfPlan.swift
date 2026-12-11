@@ -104,9 +104,12 @@ enum TopShelfPlan {
     /// characters.
     ///
     /// It is a change detector, not a secret. Binding the choice to these three values means it ends by
-    /// itself when the PIN is changed or removed, and that a profile of another account that happens to carry
-    /// the same id does not inherit it. Each part is preceded by its length, so no two different triples
-    /// share one input to the digest. The digest cannot be read back into the PIN it was made from.
+    /// itself when the PIN is changed or removed. It does not tell accounts apart: the owner profile has the
+    /// same id on every account and a stored PIN depends only on that id and the digits, so another account's
+    /// owner with the same digits would give the same marker. That case is closed by `clear()`, which removes
+    /// every choice and the salt when an account signs out, so the next account starts under a new salt. Each
+    /// part is preceded by its length, so no two different triples share one input to the digest. The digest
+    /// cannot be read back into the PIN it was made from.
     static func pinOptInMarker(profileID: String, pin: String, salt: String) -> String {
         var input = Data(pinOptInDomain.utf8)
         for part in [salt, profileID, pin] {
