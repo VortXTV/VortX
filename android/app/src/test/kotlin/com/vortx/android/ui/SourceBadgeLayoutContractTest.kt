@@ -1,20 +1,60 @@
 package com.vortx.android.ui
 
 import java.io.File
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SourceBadgeLayoutContractTest {
+    private fun read(relative: String): String =
+        listOf(File(relative), File("app/$relative"), File("android/app/$relative"))
+            .first(File::isFile).readText()
+
+    private val ui = "src/main/kotlin/com/vortx/android/ui/"
+
     @Test
     fun `badge cluster wraps inside the width left by the play icon without losing badges`() {
-        val relative = "src/main/kotlin/com/vortx/android/ui/components/SourceRow.kt"
-        val source = listOf(File(relative), File("app/$relative"), File("android/app/$relative"))
-            .first(File::isFile).readText()
-        val cluster = source.substringAfter("FlowRow(").substringBefore("val detailParts")
+        val source = read(ui + "components/SourceRow.kt")
+        val cluster = source.substringAfter("FlowRow(").substringBefore("if (facts.isNotEmpty())")
         assertTrue(source.contains("modifier = Modifier.weight(1f)"))
         assertTrue(cluster.contains("verticalArrangement = Arrangement.spacedBy(4.dp)"))
-        for (badge in listOf("Badge(\"Pinned\")", "quality?.let { Badge(it) }", "Badge(addon)", "Badge(\"Torrent\")", "Badge(\"⚡ Cached\", prominent = true)")) {
-            assertTrue("Missing badge: $badge", cluster.contains(badge))
-        }
+        val order = listOf(
+            "Badge(\"Pinned\")",
+            "quality?.let { Badge(it, style = BadgeStyle.Quality) }",
+            "Badge(addon)",
+            "Badge(\"Torrent\")",
+            "Badge(\"⚡ Cached\", style = BadgeStyle.Status)",
+            "pills.forEach { Badge(it) }",
+        )
+        order.forEach { assertTrue("Missing badge: $it", cluster.contains(it)) }
+        assertTrue("Badges keep the spec order", order.map(cluster::indexOf).zipWithNext().all { (a, b) -> a < b })
+        assertTrue(source.contains("style = VortXTheme.type.label.copy(color = colors.textTertiary)"))
+    }
+
+    @Test
+    fun `status and quality badges read cream on the accent tint and only quality carries an edge`() {
+        val badge = read(ui + "components/Poster.kt").substringAfter("fun Badge(").substringBefore("\n}\n")
+        assertTrue(badge.contains("if (style == BadgeStyle.Neutral) colors.textSecondary else colors.textPrimary"))
+        assertTrue(badge.contains("BadgeStyle.Status -> Modifier.background(tint, VortXShapes.pill)"))
+        assertTrue(badge.contains(".border(1.dp, colors.accent, VortXShapes.pill)"))
+        assertFalse("No accent text on the accent tint", badge.contains("color = if (prominent) accent"))
+    }
+
+    @Test
+    fun `android TV row puts quality on the meta line and keeps pill shape on a focused row`() {
+        val list = read(ui + "tv/TvSourceList.kt")
+        val best = list.substringAfter("private fun TvBestSourceRow(").substringBefore("\n}\n")
+        assertTrue("Your own server is not a cache", best.contains("&& !source.isMediaServer"))
+        val row = list.substringAfter("private fun TvSourceDepthRow(").substringBefore("DropdownMenu(")
+        val meta = row.substringAfter("val metaLine = listOfNotNull(").substringBefore(").joinToString")
+        assertFalse("Quality is a pill, not meta text", meta.contains("quality"))
+        assertTrue(meta.contains("StreamRanking.seedersText(it)"))
+        assertTrue(row.contains("edge = colors.accent"))
+        assertTrue(row.contains("FlowRow("))
+        assertTrue(row.contains("tint = if (focused) colors.canvas else colors.surface3"))
+        assertTrue(row.contains("text = facts.tvTailLine"))
+        assertFalse(row.contains("flavorTags.take(3)"))
+        assertFalse("No textTertiary on TV rows", row.contains("textTertiary"))
+        assertTrue(list.contains(".border(1.5.dp, edge, VortXShapes.pill)"))
     }
 }

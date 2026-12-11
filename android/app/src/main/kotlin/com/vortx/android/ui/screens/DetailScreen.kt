@@ -2581,22 +2581,24 @@ private fun StreamRowWithPinMenu(
     // SET-10: compact source rows (Apple `vortx.streams.compactLabels`). Additive default keeps callers unchanged.
     compact: Boolean = false,
 ) {
-    val cached = StreamRanking.isCachedSource(source)
-    val seeders = StreamRanking.seedersForSort(source).takeIf { source.isTorrent && it >= 0 }
-    val flavorTags = StreamRanking.flavorTags(source).filter { !(it == "Cached" && cached) }
+    // One reading per row (pills, facts line, spoken facts); recomputed only when the source or the
+    // installed preference reading changes, so scrolling never re-parses release names.
+    val reading = StreamRanking.reading()
+    val facts = remember(source, reading) { StreamRanking.rowFacts(source, reading) }
+    val spokenFacts = remember(facts) { StreamRanking.spokenRowFacts(facts) }
     Box {
         SourceRow(
             addon = source.addon,
             title = source.title,
             description = source.description,
-            quality = StreamRanking.qualityLabel(source),
+            quality = facts.quality,
             isTorrent = source.isTorrent,
-            flavorTags = flavorTags,
-            size = StreamRanking.sizeText(source),
+            pills = facts.pills,
+            facts = facts.facts,
+            spokenFacts = spokenFacts,
             enabled = !resolving,
             pinned = pinned,
-            cached = cached,
-            seeders = seeders,
+            cached = facts.showsCached,
             compact = compact,
             onClick = { onPlay(source) },
             onLongClick = onOpenMenu,

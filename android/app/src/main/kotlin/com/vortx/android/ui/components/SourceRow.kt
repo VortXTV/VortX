@@ -23,9 +23,11 @@ import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassRow
 
 /// One ranked source (DESIGN-SYSTEM.md §3 "Source row"): a surface-card row, leading play/download
-/// icon, a prominent [quality] badge (4K/1080p) + [addon] badge + a TORRENT badge when [isTorrent],
-/// then [flavorTags] + [size], then the add-on-authored [title] and [description]. Tapping resolves + plays;
-/// [enabled] dims + disables the row while another resolve is in flight.
+/// icon, then the badge line in a fixed order: Pinned, the edged [quality] pill (none when the quality is
+/// unknown), the [addon] badge, TORRENT when [isTorrent], the cached badge, then the range and audio
+/// [pills]. Under it one quiet [facts] line (source class, codec, Direct, size, seeders, language codes),
+/// then the add-on-authored [title] and [description]. Tapping resolves + plays; [enabled] dims + disables
+/// the row while another resolve is in flight.
 ///
 /// [pinned] marks the stream the user's source pin floats to the top (Apple's per-row pin badge, #15);
 /// [onLongClick] (additive: null keeps every existing call site unchanged) opens the pin menu the
@@ -39,18 +41,19 @@ fun SourceRow(
     modifier: Modifier = Modifier,
     quality: String? = null,
     isTorrent: Boolean = false,
-    flavorTags: List<String> = emptyList(),
-    size: String? = null,
+    /// Range pills, then the audio pill or a plain junk word, drawn after the cached badge.
+    pills: List<String> = emptyList(),
+    /// The quiet facts line pieces ([com.vortx.android.engine.SourceRowFacts.facts]), joined with " · ".
+    facts: List<String> = emptyList(),
+    /// The same facts with formats spelled out, appended to the row's spoken label.
+    spokenFacts: String? = null,
     enabled: Boolean = true,
     pinned: Boolean = false,
-    /// DET-8: a prominent "Cached" badge when the ranker marks this source instant-from-cache; the caller
-    /// drops the plain "Cached" flavour tag so a cached row reads as one badge. False by default (no badge).
+    /// DET-8: the cached badge when the ranker marks this source instant-from-cache (never for the
+    /// viewer's own media server). False by default (no badge).
     cached: Boolean = false,
-    /// DET-8: the advertised seeder count for a torrent source, appended to the detail line ("N seeders").
-    /// Null (the default) omits it, for a non-torrent source or when no count was advertised.
-    seeders: Int? = null,
     // Compact rows (Apple `vortx.streams.compactLabels`, #117): drop the raw release-title line, leaving the
-    // parsed badges + flavour tags + size. Additive default keeps every existing call site unchanged.
+    // parsed badges and the facts line. Additive default keeps every existing call site unchanged.
     compact: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     description: String? = null,
@@ -61,7 +64,8 @@ fun SourceRow(
             .fillMaxWidth()
             .vortxGlassRow()
             .semantics {
-                contentDescription = "$addon source, $title"
+                contentDescription = listOfNotNull("$addon source, $title", spokenFacts?.takeIf { it.isNotBlank() })
+                    .joinToString(", ")
                 stateDescription = when {
                     !enabled -> "Unavailable while another source is starting"
                     cached -> "Cached"
@@ -93,16 +97,16 @@ fun SourceRow(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (pinned) Badge("Pinned")
-                quality?.let { Badge(it) }
+                quality?.let { Badge(it, style = BadgeStyle.Quality) }
                 Badge(addon)
                 if (isTorrent) Badge("Torrent")
-                // DET-8: the instant-from-cache badge, prominent so it reads as the decisive signal.
-                if (cached) Badge("⚡ Cached", prominent = true)
+                // DET-8: the instant-from-cache badge, cream on the accent tint so it reads as the decisive signal.
+                if (cached) Badge("⚡ Cached", style = BadgeStyle.Status)
+                pills.forEach { Badge(it) }
             }
-            val detailParts = flavorTags + listOfNotNull(size) + listOfNotNull(seeders?.let { "$it seeders" })
-            if (detailParts.isNotEmpty()) {
+            if (facts.isNotEmpty()) {
                 Text(
-                    text = detailParts.joinToString(" · "),
+                    text = facts.joinToString(" · "),
                     style = VortXTheme.type.label.copy(color = colors.textTertiary),
                 )
             }

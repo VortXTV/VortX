@@ -2,14 +2,19 @@ package com.vortx.android.ui.tv
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -436,7 +441,8 @@ private fun TvSourceResultsList(
 @Composable
 private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -> Unit, onFocused: () -> Unit) {
     val colors = VortXTheme.colors
-    val cached = StreamRanking.isCachedSource(source)
+    // The viewer's own media server is instant because it is theirs, not a cache: no Instant tag.
+    val cached = StreamRanking.isCachedSource(source) && !source.isMediaServer
     Surface(
         onClick = onPlay,
         enabled = enabled,
@@ -647,12 +653,13 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
     }
 }
 
-/// One focusable source row with its ranker-derived badges (quality, Cached "Instant", torrent seeders,
-/// Pinned, flavour tags) and a long-press pin/download menu, the couch analogue of the phone
-/// `StreamRowWithPinMenu`. Every badge/tag comes from the SAME [StreamRanking] helpers the phone rows and the
-/// ranker itself use; long-press opens the pin/unpin/download menu ([onPin]/[onUnpin]/[onDownload]), pinning
-/// through the SAME [DetailViewModel] seam so a pin floats this source to the top on the next re-rank.
-@OptIn(ExperimentalTvMaterial3Api::class)
+/// One focusable source row with its ranker-derived badges (the edged quality pill, Cached "Instant", torrent
+/// seeders, Pinned, the range and audio pills and the facts tail) and a long-press pin/download menu, the
+/// couch analogue of the phone `StreamRowWithPinMenu`. Every badge/tag comes from the SAME [StreamRanking]
+/// helpers the phone rows and the ranker itself use; long-press opens the pin/unpin/download menu
+/// ([onPin]/[onUnpin]/[onDownload]), pinning through the SAME [DetailViewModel] seam so a pin floats this
+/// source to the top on the next re-rank.
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun TvSourceDepthRow(
     source: StreamSource,
@@ -671,19 +678,25 @@ private fun TvSourceDepthRow(
     onFocused: () -> Unit,
 ) {
     val colors = VortXTheme.colors
-    val cached = StreamRanking.isCachedSource(source)
-    val seeders = StreamRanking.seedersForSort(source).takeIf { source.isTorrent && it >= 0 }
-    val quality = StreamRanking.qualityLabel(source)
+    // One reading per row, recomputed only when the source or the installed preference reading changes.
+    val reading = StreamRanking.reading()
+    val facts = remember(source, reading) { StreamRanking.rowFacts(source, reading) }
+    val cached = facts.showsCached
+    // Display-only seeder reading (torrents only); Sort by Seeders keeps seedersForSort.
+    val seeders = remember(source) { if (source.isTorrent) StreamRanking.displaySeeders(source) else null }
     val size = StreamRanking.sizeText(source)
-    // Drop the plain "Cached" flavour tag when the prominent Instant badge shows, so a cached row reads as one
-    // badge, not two (the same de-dup the phone row does).
-    val flavorTags = StreamRanking.flavorTags(source).filter { !(it == "Cached" && cached) }
+    // The neutral pills sit on surface3 at rest; a focused row is itself surface3, so they switch to canvas
+    // there to keep their shape.
+    var focused by remember { mutableStateOf(false) }
     Box {
         Surface(
             onClick = { onPlay(source) },
             onLongClick = onOpenMenu,
             enabled = !resolving,
-            modifier = Modifier.fillMaxWidth().onFocusChanged { if (it.isFocused) onFocused() },
+            modifier = Modifier.fillMaxWidth().onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused) onFocused()
+            },
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = colors.surface1,
@@ -704,27 +717,43 @@ private fun TvSourceDepthRow(
                     text = sourceAuthoredText(source.title, source.description),
                     style = VortXTheme.type.body,
                 )
+                // The meta line: the edged quality pill, then add-on, size and seeders (class and codec live
+                // in the facts tail below, never here).
                 val metaLine = listOfNotNull(
-                    quality.takeIf { it.isNotBlank() },
                     source.addon,
                     size,
-                    seeders?.let { "$it seeders" },
+                    seeders?.let { StreamRanking.seedersText(it) },
                 ).joinToString("  ·  ")
-                if (metaLine.isNotBlank()) {
-                    Text(
-                        text = metaLine,
-                        style = VortXTheme.type.label.copy(color = colors.textSecondary),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(top = 2.dp),
-                    )
-                }
-                // Ranker-derived badges: the prominent Cached "Instant" mark, a Pinned mark, then a few flavour
-                // tags (Dolby Vision, HDR, Atmos, Remux, …), all display-only over the existing helpers. A plain
-                // row (capped) so the couch pane never has to scroll a badge strip inside a focused row.
-                if (cached || pinned || flavorTags.isNotEmpty()) {
+                if (facts.quality != null || metaLine.isNotBlank()) {
                     Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        facts.quality?.let { quality ->
+                            TvSourceBadge(
+                                text = quality,
+                                tint = colors.accent.copy(alpha = 0.22f),
+                                onTint = colors.textPrimary,
+                                edge = colors.accent,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            text = metaLine,
+                            style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
+                // Ranker-derived badges: the Cached "Instant" mark, a Pinned mark, the range and audio pills (or a
+                // plain junk word), then the quiet facts tail (class, codec, Direct, language codes). It wraps
+                // inside the row, so the couch pane never scrolls a badge strip inside a focused row.
+                if (cached || pinned || facts.pills.isNotEmpty() || facts.tvTail.isNotEmpty()) {
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+                        verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                         modifier = Modifier.padding(top = 6.dp),
                     ) {
                         if (cached) {
@@ -733,8 +762,21 @@ private fun TvSourceDepthRow(
                         if (pinned) {
                             TvSourceBadge(text = "Pinned", tint = colors.accent, onTint = colors.onAccent)
                         }
-                        flavorTags.take(3).forEach { tag ->
-                            TvSourceBadge(text = tag, tint = colors.surface3, onTint = colors.textSecondary)
+                        facts.pills.forEach { pill ->
+                            TvSourceBadge(
+                                text = pill,
+                                tint = if (focused) colors.canvas else colors.surface3,
+                                onTint = colors.textSecondary,
+                            )
+                        }
+                        if (facts.tvTail.isNotEmpty()) {
+                            Text(
+                                text = facts.tvTailLine,
+                                style = VortXTheme.type.label.copy(color = colors.textSecondary),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            )
                         }
                     }
                 }
@@ -777,9 +819,10 @@ private fun TvSourceDepthRow(
     }
 }
 
-/// A small pill badge for a source row's ranker signal (BEST / Instant / Pinned / a flavour tag). Display-only.
+/// A small pill badge for a source row's ranker signal (BEST / Instant / Pinned / quality / a range or audio
+/// pill). Display-only. [edge] draws the thin solid accent edge only the quality pill carries.
 @Composable
-private fun TvSourceBadge(text: String, tint: Color, onTint: Color) {
+private fun TvSourceBadge(text: String, tint: Color, onTint: Color, edge: Color? = null) {
     Text(
         text = text,
         style = VortXTheme.type.eyebrow.copy(color = onTint, fontWeight = FontWeight.SemiBold),
@@ -787,6 +830,7 @@ private fun TvSourceBadge(text: String, tint: Color, onTint: Color) {
         modifier = Modifier
             .clip(VortXShapes.pill)
             .background(tint)
+            .then(if (edge != null) Modifier.border(1.5.dp, edge, VortXShapes.pill) else Modifier)
             .padding(horizontal = 8.dp, vertical = 2.dp),
     )
 }
