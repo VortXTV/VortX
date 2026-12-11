@@ -379,14 +379,18 @@ enum UsenetLocalResolver {
     }
 
     /// Lets the account boundary (`DevicePlaybackMemory`) ask the running local engine to forget its device-wide
-    /// book of releases, so the next account never reads what the previous one played or lost. Installed once
-    /// at launch; Lite has no engine and installs nothing.
+    /// book of releases, so the next account never reads what the previous one played or lost. The boundary first
+    /// closes every native operation and the engine is asked once it took their cancels. Installed once at
+    /// launch; Lite has no engine and installs nothing.
     static func installAccountBoundaryForget() {
         #if !VORTX_NO_EMBEDDED_SERVER
         UsenetReleaseMemory.installEngineForget {
             guard let base = StremioServer.usenetEndpoint?.base else { return false }
             return await UsenetReleaseOutcomes.forget(base: base)
         }
+        let retire: @Sendable () -> Void = { UsenetNodeClient.OperationLease.retireAll() }
+        let settle: @Sendable () async -> Void = { await UsenetNodeClient.OperationLease.settleCancels() }
+        UsenetReleaseMemory.installOperationRetirement(retire: retire, settle: settle)
         #endif
     }
 

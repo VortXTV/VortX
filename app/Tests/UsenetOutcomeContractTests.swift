@@ -615,6 +615,80 @@ private enum UsenetOutcomeContractTests {
                 && relaunched.verdict(forNZBURLs: [dead], now: now) == .dead,
               "the boundary's own confirmation after that changes nothing: the debt is cleared once")
         check(!UsenetReleaseMemory(defaults: defaults).engineForgetOwed, "and it stays cleared after a restart")
+
+        // The previous owner's creates and streams are closed before the forget is owed, and the engine is asked to
+        // forget only once it took each of their cancels: nothing that owner started lands in the book after it.
+        final class Steps: @unchecked Sendable {
+            let lock = NSLock()
+            var values: [String] = []
+            func add(_ step: String) { lock.withLock { values.append(step) } }
+            var all: [String] { lock.withLock { values } }
+        }
+        final class Gate: @unchecked Sendable {
+            let lock = NSLock()
+            var open = false
+            var waiting: [CheckedContinuation<Void, Never>] = []
+            func wait() async {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let now = lock.withLock { () -> Bool in
+                        if open { return true }
+                        waiting.append(continuation)
+                        return false
+                    }
+                    if now { continuation.resume() }
+                }
+            }
+            func release() {
+                let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    open = true
+                    defer { waiting.removeAll() }
+                    return waiting
+                }
+                for waiter in waiters { waiter.resume() }
+            }
+        }
+        let steps = Steps()
+        let cancelsTaken = Gate()
+        let (settling, noteSettling) = AsyncStream<Void>.makeStream()
+        let retire: @Sendable () -> Void = {
+            steps.add(relaunched.engineForgetOwed ? "retire after owing" : "retire")
+        }
+        let settle: @Sendable () async -> Void = {
+            steps.add("settle")
+            noteSettling.yield()
+            await cancelsTaken.wait()
+            steps.add("settled")
+        }
+        let recording: UsenetReleaseMemory.EngineForget = {
+            steps.add("forget")
+            return true
+        }
+        var waits = settling.makeAsyncIterator()
+        let ordered = Task {
+            await relaunched.forgetAtAccountBoundary(engineForget: recording, retire: retire, settle: settle)
+        }
+        _ = await waits.next()
+        check(steps.all == ["retire", "settle"] && relaunched.engineForgetOwed,
+              "the account boundary closes every operation before it owes the forget, then waits for their cancels")
+        OutcomeEngine.serve(capabilities: capabilities, lookupStatus: 200, lookupBody: Data(), byLink: true)
+        let waiting = Task {
+            await UsenetReleaseOutcomes.ask(nzbURLs: [dead], base: base, servers: servers, memory: relaunched,
+                                            session: session, generation: relaunched.engineGeneration, settle: settle)
+        }
+        _ = await waits.next()
+        check(OutcomeEngine.sent("/nzb/outcomes/forget").isEmpty && !steps.all.contains("forget")
+                && relaunched.engineForgetOwed,
+              "nothing asks the engine to forget while a cancel of the previous owner is still on its way")
+        cancelsTaken.release()
+        await ordered.value
+        _ = await waiting.value
+        let done = steps.all
+        let forgotAfter = done.firstIndex(of: "forget").map { forgot in
+            done.firstIndex(of: "settled").map { $0 < forgot } ?? false
+        } ?? false
+        check(forgotAfter && !relaunched.engineForgetOwed,
+              "once the engine took every cancel it is asked to forget, and the debt is paid")
+        noteSettling.finish()
         await relaunched.savesWritten()
         await memory.savesWritten()
     }

@@ -362,6 +362,52 @@ enum UsenetNodeClient {
     /// One native create, not one server. Copies of a playback reference share this lease; explicit
     /// retirement wins even when a launch request or prepared-episode snapshot still retains a copy.
     final class OperationLease: @unchecked Sendable, Equatable {
+        /// Every lease of this process not closed yet, and the cancels still on their way to the engine.
+        private final class Registry: @unchecked Sendable {
+            private struct Entry { weak var lease: OperationLease? }
+            private let lock = NSLock()
+            private var live: [String: Entry] = [:]
+            private var cancelling = 0
+            private var waiting: [CheckedContinuation<Void, Never>] = []
+
+            func add(_ lease: OperationLease) { lock.withLock { live[lease.id] = Entry(lease: lease) } }
+            func remove(_ id: String) { lock.withLock { live[id] = nil } }
+            var leases: [OperationLease] { lock.withLock { live.values.compactMap(\.lease) } }
+            func cancelStarted() { lock.withLock { cancelling += 1 } }
+            func cancelEnded() {
+                let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    cancelling -= 1
+                    guard cancelling == 0 else { return [] }
+                    defer { waiting.removeAll() }
+                    return waiting
+                }
+                for waiter in waiters { waiter.resume() }
+            }
+            func settled() async {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let now = lock.withLock { () -> Bool in
+                        guard cancelling > 0 else { return true }
+                        waiting.append(continuation)
+                        return false
+                    }
+                    if now { continuation.resume() }
+                }
+            }
+        }
+        private static let registry = Registry()
+
+        /// The account boundary: closes every lease this process still holds, a stream being played and a create
+        /// still being prepared alike, so nothing the previous owner started keeps running.
+        static func retireAll() {
+            for lease in registry.leases { lease.close() }
+        }
+
+        /// Returns once the engine took every cancel sent so far, or each gave up (three brief tries). The account
+        /// boundary waits for this before it asks the engine to forget.
+        static func settleCancels() async {
+            await registry.settled()
+        }
+
         let id = UUID().uuidString.lowercased()
         private let lock = NSLock()
         private var closed = false
@@ -381,6 +427,7 @@ enum UsenetNodeClient {
             configuration.timeoutIntervalForResource = 3
             cleanupSession = URLSession(configuration: configuration)
             self.ownerIsCurrent = ownerIsCurrent
+            Self.registry.add(self)
         }
 
         static func == (lhs: OperationLease, rhs: OperationLease) -> Bool { lhs === rhs }
@@ -441,11 +488,18 @@ enum UsenetNodeClient {
                 return observers
             }
             guard let observers else { return }
+            let registry = Self.registry
+            registry.remove(id)
+            // Counted before the cancel is sent, so an account boundary that closed this lease waits for it.
+            registry.cancelStarted()
             for observer in observers { observer() }
             let session = cleanupSession
             let cancelURL = origin.appendingPathComponent("nzb/operations/\(id)/cancel")
             Task.detached(priority: .utility) {
-                defer { session.invalidateAndCancel() }
+                defer {
+                    session.invalidateAndCancel()
+                    registry.cancelEnded()
+                }
                 var request = URLRequest(url: cancelURL)
                 request.httpMethod = "POST"
                 request.timeoutInterval = 3

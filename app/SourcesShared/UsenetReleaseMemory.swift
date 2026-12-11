@@ -184,14 +184,23 @@ final class UsenetReleaseMemory: @unchecked Sendable {
     /// Asks the running local engine to forget its device-wide book; true when it did. Installed once at launch
     /// where an engine can run (`installEngineForget`); nil in Lite and in tests.
     typealias EngineForget = @Sendable () async -> Bool
-    private static let engineForgetHook = EngineForgetHook()
+    private static let engineForgetHook = Hook<EngineForget>()
 
-    private final class EngineForgetHook: @unchecked Sendable {
+    /// Closes every native operation of this process (a stream being played, a create being prepared) and
+    /// waits until the engine took each cancel, so nothing the previous owner started is still running when the
+    /// engine forgets. Installed with the engine forget (`installOperationRetirement`); nil in Lite and in tests.
+    struct OperationRetirement: Sendable {
+        let retire: @Sendable () -> Void
+        let settle: @Sendable () async -> Void
+    }
+    private static let operationRetirementHook = Hook<OperationRetirement>()
+
+    private final class Hook<Value>: @unchecked Sendable {
         private let lock = NSLock()
-        private var forget: EngineForget?
-        var current: EngineForget? {
-            get { lock.withLock { forget } }
-            set { lock.withLock { forget = newValue } }
+        private var value: Value?
+        var current: Value? {
+            get { lock.withLock { value } }
+            set { lock.withLock { value = newValue } }
         }
     }
 
@@ -199,21 +208,33 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         engineForgetHook.current = forget
     }
 
-    /// The account boundary. This device's marks go, and the engine's device-wide book with them, so the next
-    /// account never reads what the previous one played or lost. The forget is owed (and saved) before anything
-    /// else, so a quit before the engine takes it still owes it at the next launch, and every answer the engine
-    /// gave is dropped. The engine is then asked off the main thread; until one confirms, nothing it answers is
-    /// taken and every lookup asks it to forget first (`UsenetReleaseOutcomes.ask`).
-    func forgetAtAccountBoundary() {
-        oweEngineForget()
-        guard let forget = Self.engineForgetHook.current else { return }
-        Task.detached(priority: .utility) { [self] in await payEngineForget(forget) }
+    static func installOperationRetirement(retire: @escaping @Sendable () -> Void,
+                                           settle: @escaping @Sendable () async -> Void) {
+        operationRetirementHook.current = OperationRetirement(retire: retire, settle: settle)
     }
 
-    /// `forgetAtAccountBoundary` with the engine call given, awaited (tests).
-    func forgetAtAccountBoundary(engineForget: @escaping EngineForget) async {
+    /// The account boundary. This device's marks go, and the engine's device-wide book with them, so the next
+    /// account never reads what the previous one played or lost. Every native operation of the previous owner is
+    /// closed first, then the forget is owed (and saved) before anything else, so a quit before the engine takes
+    /// it still owes it at the next launch, and every answer the engine gave is dropped. Off the main thread the
+    /// engine is asked to forget once it took the cancels of those operations; until one confirms, nothing it
+    /// answers is taken and every lookup asks it to forget first (`UsenetReleaseOutcomes.ask`).
+    func forgetAtAccountBoundary() {
+        let retirement = Self.operationRetirementHook.current
+        retirement?.retire()
         oweEngineForget()
-        await payEngineForget(engineForget)
+        guard let forget = Self.engineForgetHook.current else { return }
+        let settle: @Sendable () async -> Void = { await retirement?.settle() }
+        Task.detached(priority: .utility) { [self] in await payEngineForget(forget, settle: settle) }
+    }
+
+    /// `forgetAtAccountBoundary` with the engine calls given, awaited (tests).
+    func forgetAtAccountBoundary(engineForget: @escaping EngineForget,
+                                 retire: @Sendable () -> Void = {},
+                                 settle: @Sendable () async -> Void = {}) async {
+        retire()
+        oweEngineForget()
+        await payEngineForget(engineForget, settle: settle)
     }
 
     /// Saves the debt first, outside `lock` (see `scheduleSave`), then holds it with every engine answer dropped,
@@ -230,10 +251,13 @@ final class UsenetReleaseMemory: @unchecked Sendable {
         mutate { state in state = State() }
     }
 
-    /// Asks the engine to forget the book owed now. The debt is read before the engine is asked, so only a forget
-    /// asked after that boundary can pay it.
-    private func payEngineForget(_ forget: EngineForget) async {
-        guard let owed = owedEngineForget, await forget() else { return }
+    /// Asks the engine to forget the book owed now, once it took the cancels of the operations that boundary
+    /// closed. The debt is read before that wait and before the engine is asked, so only a forget asked after that
+    /// boundary, and after its cancels, can pay it.
+    private func payEngineForget(_ forget: EngineForget, settle: @Sendable () async -> Void) async {
+        guard let owed = owedEngineForget else { return }
+        await settle()
+        guard await forget() else { return }
         engineForgot(paying: owed)
     }
 

@@ -51,17 +51,21 @@ enum UsenetReleaseOutcomes {
     /// With none the engine is never asked: it would judge by the providers it last used, which may be another
     /// account's, so nothing is learned and the list does not ask again until the providers change.
     ///
-    /// While an account boundary's forget is owed, the engine is asked to forget first. Until it confirms, nothing
-    /// is asked and nothing is taken: the lookup fails, or ends as not advertised for an engine without release
-    /// outcomes, and the debt stays for an engine that has them.
+    /// While an account boundary's forget is owed, the engine is asked to forget first, once it took every cancel
+    /// of the operations that boundary closed (`settle`). Until it confirms, nothing is asked and nothing is taken:
+    /// the lookup fails, or ends as not advertised for an engine without release outcomes, and the debt stays for
+    /// an engine that has them.
     static func ask(nzbURLs: [String], base: String, servers: [String], memory: UsenetReleaseMemory,
-                    session: URLSession, generation: Int? = nil) async -> UsenetNodeClient.OutcomeLookupResult {
+                    session: URLSession, generation: Int? = nil,
+                    settle: @Sendable () async -> Void = { await UsenetNodeClient.OperationLease.settleCancels() })
+        async -> UsenetNodeClient.OutcomeLookupResult {
         let nothing = UsenetNodeClient.OutcomeLookupResult.answered(.init(links: [], posts: []))
         guard !UsenetNodeClient.outcomeLookup(nzbURLs: [], postHashes: [], servers: servers).servers.isEmpty else {
             return nothing
         }
         // The engine may still hold the previous account's book: it forgets first, or nothing is asked.
         if let owed = memory.owedEngineForget {
+            await settle()
             switch await UsenetNodeClient.releaseOutcomesForget(base: base, session: session) {
             case .forgot:
                 // A newer account boundary owes another forget: the next lookup asks for that one.
