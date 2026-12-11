@@ -78,6 +78,8 @@ enum TopShelfSnapshotWriter {
     /// saved, so a publication reads no file.
     @MainActor private static var retainedRecommendations: TopShelfPlan.RetainedRecommendations?
     @MainActor private static var retainedRecommendationsLoaded = false
+    /// The publication waiting for the For You rows to stop changing, if any.
+    @MainActor private static var pendingForYouPublish: Task<Void, Never>?
 
     /// The settings one publication was decided under: the whole gate input and the layout asked for.
     private struct ShelfSettings: Equatable {
@@ -92,6 +94,10 @@ enum TopShelfSnapshotWriter {
     @MainActor private static var lastRemoteSpotlightOn: Bool?
     @MainActor private static var remoteConfigObserverInstalled = false
 
+    /// How long the For You rows must stay unchanged before an offer of them is published. Home fills its interest
+    /// rows one at a time, up to six, and each publication can save the retained titles, write the snapshot and
+    /// restart the wide-art pass, so only the last of a burst is published.
+    private static let forYouSettleDelay: TimeInterval = 1.5
     /// The longest a wide-art pass runs, in seconds. A pass that runs out leaves its remaining slots undecided.
     private static let widePassBudget: TimeInterval = 60
     /// How long the playback prefetch waits after a title starts before it asks for the image, so the decode does
@@ -328,6 +334,20 @@ enum TopShelfSnapshotWriter {
         forYouOfferProfileID = profileID
     }
 
+    /// Publishes once the For You rows have stayed unchanged for `forYouSettleDelay`. Each call replaces the
+    /// publication still waiting, so a burst of interest rows is published once, from the last offer. Nothing is
+    /// lost by waiting: every other publication reads the latest offer, which is stored at once.
+    @MainActor
+    static func publishAfterForYouSettles() {
+        pendingForYouPublish?.cancel()
+        pendingForYouPublish = Task { @MainActor () -> Void in
+            try? await Task.sleep(for: .seconds(forYouSettleDelay))
+            guard !Task.isCancelled else { return }
+            pendingForYouPublish = nil
+            publishCurrent()
+        }
+    }
+
     /// Rebuild and publish the shelf from the CURRENT engine + profile state.
     ///
     /// Main-actor because it reads `@Published` state off `CoreBridge` / `ProfileStore`. Cheap and
@@ -436,9 +456,12 @@ enum TopShelfSnapshotWriter {
     /// the list of published recommended titles. Then the For You titles Home last offered, the retained
     /// recommendation candidates, every PIN profile's choice to appear on the Home screen and the salt of those
     /// choices are forgotten, so nothing kept for the account serves the next one, even under a profile with the
-    /// same id. It does not publish again: the next trigger composes the shelf afresh.
+    /// same id. It does not publish again, and a publication still waiting for the For You rows is dropped: the next
+    /// trigger composes the shelf afresh.
     @MainActor
     static func clear() {
+        pendingForYouPublish?.cancel()
+        pendingForYouPublish = nil
         publishEmpty(.explicitClear)
         forYouOffer = .pending
         forYouOfferProfileID = nil

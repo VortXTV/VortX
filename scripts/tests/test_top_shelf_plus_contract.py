@@ -2230,7 +2230,13 @@ HOME_APPLIED = ("homeForYouHandlers .modifier(TopShelfHandoff(forYouRows: forYou
 HOME_CHAINS = ("private var homeSeedHandlers: some View", "private var homeChangeHandlers: some View",
                "private var homeForYouHandlers: some View")
 ROWS_TRIGGER = ".onChange(of: forYouRows.interestRows)"
-ROWS_ACTION = "(_: [ForYouRowsModel.Row], rows: [ForYouRowsModel.Row]) in offer(rows) TopShelfSnapshotWriter.publishCurrent()"
+ROWS_ACTION = ("(_: [ForYouRowsModel.Row], rows: [ForYouRowsModel.Row]) in offer(rows) "
+               "TopShelfSnapshotWriter.publishAfterForYouSettles()")
+SETTLE = "static func publishAfterForYouSettles() {"
+SETTLE_BODY = ("pendingForYouPublish?.cancel() pendingForYouPublish = Task { @MainActor () -> Void in "
+               "try? await Task.sleep(for: .seconds(forYouSettleDelay)) guard !Task.isCancelled else { return } "
+               "pendingForYouPublish = nil publishCurrent() }")
+SETTLE_DELAY = re.compile(r"private static let forYouSettleDelay: TimeInterval = (\d+(?:\.\d+)?)\n")
 LOCK_TRIGGER = ".onChange(of: ProfileLock(pin: profiles.active?.pin, isKids: profiles.active?.isKids == true))"
 SEED = "private func seed()"
 SEED_ORDER = "offerShelfRecommendations(rows: forYouRows.interestRows) TopShelfSnapshotWriter.publishCurrent()"
@@ -2270,6 +2276,8 @@ def home_trigger_contract(home: str) -> None:
     before it is stored, so a reader of the model there is one value behind and the last row is never offered. The
     modifier is applied once in `body`, nothing is added to Home's own handler chains, and every offer is followed by
     a publication. `seed()` offers before it publishes. A PIN or Kids change of the active profile publishes at once.
+    The interest rows arrive one at a time, so an offer from the observer is published once they stop changing: each
+    new row replaces the publication still waiting, and only the last one writes, saves and restarts anything.
     """
     code = scan(home, keep_literals=False)
     if "$interestRows" in code:
@@ -2285,6 +2293,16 @@ def home_trigger_contract(home: str) -> None:
         raise ValueError("the rows observer does not hand over the rows it was given and then publish")
     if LOCK_TRIGGER not in handoff or squeeze(block(handoff, LOCK_TRIGGER)) != "TopShelfSnapshotWriter.publishCurrent()":
         raise ValueError("a PIN or Kids change of the active profile does not publish the shelf")
+    writer = scan(read(WRITER), keep_literals=False)
+    if squeeze(block(writer, SETTLE)) != SETTLE_BODY or not main_actor_function(writer, "publishAfterForYouSettles"):
+        raise ValueError("a For You row does not replace the publication still waiting, on the main actor")
+    delay = SETTLE_DELAY.search(read(WRITER))
+    if delay is None or not 1 <= float(delay.group(1)) <= 2:
+        raise ValueError("the For You rows are not given one to two seconds to settle")
+    if len(calls(writer, "publishAfterForYouSettles")) != 0 or \
+            [enclosing(writer, index) for index, _ in calls(writer, "pendingForYouPublish?.cancel")] != \
+            ["publishAfterForYouSettles", "clear"]:
+        raise ValueError("the waiting publication is started or cancelled somewhere else")
     if squeeze(block(code, HOME_BODY)) != HOME_APPLIED:
         raise ValueError("Home's body does not apply the hand-off modifier, or adds more than it")
     for chain in HOME_CHAINS:
@@ -2462,8 +2480,10 @@ def _() -> None:
     rejects(home_trigger_contract, changed(home, trigger,
                                            "            .onReceive(forYouRows.$interestRows) { (rows: [ForYouRowsModel.Row]) in\n"))
     rejects(home_trigger_contract, changed(home, "                offer(rows)\n", "                offer(forYouRows.interestRows)\n"))
-    rejects(home_trigger_contract, changed(home, "                offer(rows)\n                TopShelfSnapshotWriter.publishCurrent()\n",
+    rejects(home_trigger_contract, changed(home, "                offer(rows)\n                TopShelfSnapshotWriter.publishAfterForYouSettles()\n",
                                            "                offer(rows)\n"))
+    rejects(home_trigger_contract, changed(home, "                TopShelfSnapshotWriter.publishAfterForYouSettles()\n",
+                                           "                TopShelfSnapshotWriter.publishCurrent()\n"))
     rejects(home_trigger_contract, changed(home, "        .onChange(of: forYou.interests) { refreshForYou() }\n",
                                            "        .onChange(of: forYou.interests) { refreshForYou() }\n        " + ROWS_TRIGGER +
                                            " { offerShelfRecommendations(rows: forYouRows.interestRows) }\n"))

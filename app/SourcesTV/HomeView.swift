@@ -714,7 +714,8 @@ struct HomeView: View {
 ///
 /// - The For You rows: `.onChange` runs after the new rows are stored and is handed those rows, which go to the
 ///   offer as they are. A published projection would deliver each value before it is stored, so its last row
-///   would never be offered. The shelf is published after every offer.
+///   would never be offered. The shelf is published after every offer, once the rows stop changing: they arrive
+///   one at a time, and only the last of a burst is written.
 /// - The active profile's PIN and Kids state: a PIN added, changed or removed, or a profile made Kids or not,
 ///   changes what the shelf may show, so it is published at once rather than at the next re-seed.
 private struct TopShelfHandoff: ViewModifier {
@@ -732,7 +733,7 @@ private struct TopShelfHandoff: ViewModifier {
         content
             .onChange(of: forYouRows.interestRows) { (_: [ForYouRowsModel.Row], rows: [ForYouRowsModel.Row]) in
                 offer(rows)
-                TopShelfSnapshotWriter.publishCurrent()
+                TopShelfSnapshotWriter.publishAfterForYouSettles()
             }
             .onChange(of: ProfileLock(pin: profiles.active?.pin, isKids: profiles.active?.isKids == true)) {
                 TopShelfSnapshotWriter.publishCurrent()
