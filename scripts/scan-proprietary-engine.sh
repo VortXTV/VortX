@@ -117,25 +117,33 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #
 #    Zip data that neither rule sees (an archive behind a stub under an innocent name, the way
 #    self-extracting archives are built: no archive name, no header bytes at the start, yet zip
-#    tools open it) is found by an end-of-central-directory record or a local file header
-#    signature anywhere in the blob, and its member list is read from the blob bytes in memory,
-#    never extracted to disk. It is reported as rule "archive" when a member name matches the
-#    name rules above, or a member starts with any of the header bytes above or with MZ, or
-#    holds RAR or 7z data anywhere, or holds zip data of its own that counts by these same
-#    rules (an installer packed inside an archive: each member is unpacked in memory and read
-#    whole, so deflate cannot hide it), and also, failing closed, when the list cannot be read
-#    in full within the limits ARCHIVE_MAX_* below (corrupt, encrypted, too many members, too
-#    many bytes read or unpacked, too large, nested too deep), or when the blob holds zip data
-#    the list does not cover. zipfile looks for the directory only in the last 64 KiB, while unzip reads
-#    further back, so a directory zipfile cannot find is refused rather than passed. A second
-#    end-of-central-directory record, or a local header that no listed member starts at, is
-#    refused too: `zip -FF` recovers those entries. So is a member whose local header differs
-#    from its directory entry in method, flags, CRC, sizes or name: zipfile reads a member with
-#    the directory's method, unzip and bsdtar with the local header's. A local header that
-#    leaves its CRC and sizes to a data descriptor, or its sizes to a zip64 field, differs too
-#    and is refused: failing closed costs nothing where no history blob holds zip data behind
-#    a stub. The reason goes to stderr. Archives the name or magic rule already flags are not
-#    opened: they are refused whatever they hold.
+#    tools open it) is found by a plausible local file header or end-of-central-directory record
+#    anywhere in the blob, and its member list is read from the blob bytes in memory, never
+#    extracted to disk. A local header is plausible when its version needed is at most 6.3, it
+#    sets none of the unused or reserved flag bits, its method is one zip tools know
+#    (ZIP_METHODS) and its name fits in the blob; an end record is plausible when the directory
+#    it describes fits in the blob before it and starts with a central directory header, or when
+#    it leaves that to a zip64 record. Every zip and jar seen in testing meets these tests, at
+#    the start of a file and behind a stub, while the bare signatures turn up by chance in
+#    genuine images: in a 12 MB PNG, once in about 180. A signature that fails them is not
+#    opened, and the blob passes unless another rule sees it. It is reported as rule "archive"
+#    when a member name matches the name rules above, or a member starts with any of the header
+#    bytes above or with MZ, or holds RAR or 7z data anywhere, or holds zip data of its own that
+#    counts by these same rules (an installer packed inside an archive: each member is unpacked
+#    in memory and read whole, so deflate cannot hide it), and also, failing closed, when the
+#    list cannot be read in full within the limits ARCHIVE_MAX_* below (corrupt, encrypted, too
+#    many members, too many bytes read or unpacked, too large, nested too deep), or when the
+#    blob holds zip data the list does not cover. zipfile looks for the directory only in the
+#    last 64 KiB, while unzip reads further back, so a directory zipfile cannot find is refused
+#    rather than passed. A second plausible end-of-central-directory record, or a plausible
+#    local header that no listed member starts at, is refused too: `zip -FF` recovers those
+#    entries. So is a member whose local header differs from its directory entry in method,
+#    flags, CRC, sizes or name: zipfile reads a member with the directory's method, unzip and
+#    bsdtar with the local header's. A local header that leaves its CRC and sizes to a data
+#    descriptor, or its sizes to a zip64 field, differs too and is refused: failing closed costs
+#    nothing where no history blob holds zip data behind a stub. The reason goes to stderr.
+#    Archives the name or magic rule already flags are not opened: they are refused whatever
+#    they hold.
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
 #    is still seen. Submodule entries (gitlinks) are skipped: they carry no blob.
 #
@@ -148,6 +156,10 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #        holds, but a checksum test on every 512-byte block would refuse genuine files by chance.
 #      - RAR 1.4 archives ("RE~^", four printable bytes) and formats not named here (cab, cpio,
 #        arj, lzh, dmg, iso and the like).
+#      - Zip data behind a stub whose every local header has an implausible version, a reserved
+#        flag bit or a method outside ZIP_METHODS, and whose end record is missing or describes
+#        no directory. A streaming reader still reads such a header, but no zip tool writes one,
+#        and counting them would refuse genuine images by chance.
 ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
 ARTIFACT_ARCHIVE_SUFFIXES=".zip .aar .apk .aab .ipa .jar
     .tar .tgz .tar.gz .tar.xz .tar.zst .tar.bz2 .tbz2 .7z .rar .xz .gz .zst .bz2 .lz4"
@@ -212,14 +224,24 @@ LFS_OID = re.compile(rb"(?:^|\n)oid sha256:")
 RAR = b"Rar!\x1a\x07"
 RAR_VERSIONS = (b"\x00", b"\x01\x00")
 SEVENZ = b"7z\xbc\xaf\x27\x1c"
-ANYWHERE_KEEP = 7       # bytes carried into the next read, so a signature across reads is seen
 HEAD_BYTES = 1024       # the PE header offset at 0x3c, a tar header (512 bytes, its magic at
                         # 257), and the 1024 bytes git-lfs decodes a pointer from
 CHUNK = 1 << 20
 EOCD = b"PK\x05\x06"    # end-of-central-directory record
 LOCAL = b"PK\x03\x04"   # local file header
-ZIP_SIGNATURES = (EOCD, LOCAL)
+CENTRAL = b"PK\x01\x02" # central directory file header
 LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")    # the fixed 30 bytes, as zipfile reads them
+END_RECORD = struct.Struct("<4s4H2LH")          # the fixed 22 bytes of an end record
+# What a local header any zip tool writes looks like: version needed up to 6.3, none of the
+# unused or reserved flag bits (7 to 10, 12, 14, 15), and a method zip tools know: stored,
+# shrunk, imploded, deflated, deflate64, bzip2, LZMA, zstd, xz, PPMd and AES.
+ZIP_VERSION_MAX = 63
+ZIP_RESERVED_FLAGS = 0xd780
+ZIP_METHODS = frozenset((0, 1, 6, 8, 9, 12, 14, 93, 95, 98, 99))
+# Bytes carried from one read into the next, so that a signature and the fixed record after it
+# (30 bytes at most) are always read whole: a record that starts in the last 29 bytes of a read
+# is looked at with the next one.
+KEEP = LOCAL_HEADER.size - 1
 ARCHIVE_MAX_BYTES = 16 << 20    # larger zip data is not opened, and counts
 ARCHIVE_MAX_MEMBERS = 4096      # a longer member list counts
 ARCHIVE_MAX_READ = 8 << 20      # bytes zipfile reads from one blob while listing and reading
@@ -227,6 +249,52 @@ ARCHIVE_MAX_READ = 8 << 20      # bytes zipfile reads from one blob while listin
 ARCHIVE_MAX_UNPACKED = 32 << 20 # member bytes unpacked from one blob, at every depth
 ARCHIVE_MAX_DEPTH = 4           # zip data in a member of zip data in a member, and so on
 HEX = re.compile(rb"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+def offsets(data, sig, below=None):
+    """The offsets at which sig starts in data, in order: every one, or those below below."""
+    end = len(data) if below is None else min(len(data), below + len(sig) - 1)
+    at = data.find(sig, 0, end)
+    while at >= 0:
+        yield at
+        at = data.find(sig, at + 1, end)
+
+def local_plausible(record, at, size):
+    """Whether a local header signature at offset at of a blob of this size starts a header a
+    zip tool could have written: a plausible version, flags and method, and a name that fits in
+    the blob. record holds the blob bytes from the signature on."""
+    if len(record) < LOCAL_HEADER.size:
+        return False
+    _, version, _, flags, method, _, _, _, _, _, nlen, _ = \
+        LOCAL_HEADER.unpack(record[:LOCAL_HEADER.size])
+    return (version <= ZIP_VERSION_MAX and not flags & ZIP_RESERVED_FLAGS
+            and method in ZIP_METHODS and 0 < nlen and at + LOCAL_HEADER.size + nlen <= size)
+
+def end_plausible(record, at, central_at):
+    """Whether an end record signature at offset at closes a directory that fits in the blob
+    before it and starts with a central directory header. zipfile, and unzip when a stub moves
+    the archive, read the directory where it ends at the record; an archive with no stub has it
+    at its recorded offset too. central_at(offset) tells whether a directory header starts at
+    that offset. A record that leaves its counts, size or offset to a zip64 record counts as it
+    is, failing closed. record holds the blob bytes from the signature on."""
+    if len(record) < END_RECORD.size:
+        return False
+    _, _, _, disk_entries, entries, cd_size, cd_offset, _ = \
+        END_RECORD.unpack(record[:END_RECORD.size])
+    if 0xffff in (disk_entries, entries) or 0xffffffff in (cd_size, cd_offset):
+        return True
+    if not 0 < cd_size <= at:
+        return False
+    return central_at(at - cd_size) or (cd_offset + cd_size <= at and central_at(cd_offset))
+
+def zip_records(data):
+    """The offsets of the plausible local headers and of the plausible end records in bytes
+    held in memory."""
+    def central_at(at):
+        return at >= 0 and data.startswith(CENTRAL, at)
+    return ([at for at in offsets(data, LOCAL)
+             if local_plausible(data[at:at + LOCAL_HEADER.size], at, len(data))],
+            [at for at in offsets(data, EOCD)
+             if end_plausible(data[at:at + END_RECORD.size], at, central_at)])
 
 def find_anywhere(data):
     """The first RAR or 7z signature wholly inside these bytes, as (label, offset), or
@@ -333,13 +401,13 @@ for commit, path, oid in entries:
 def read_blob(out, oid, size):
     """Stream one blob from git cat-file --batch. Returns its first HEAD_BYTES, the four bytes
     a PE header offset points at (empty when the blob is not an MZ image with an offset inside
-    it), wherever in the blob they sit, whether a zip signature occurs anywhere in it, and the
-    first RAR or 7z signature anywhere in it with its offset (None when there is none). The
-    last bytes of each chunk are carried into the next, so a signature that crosses a chunk
-    boundary is still seen. Once the first bytes alone settle the magic rule, the rest of the
-    blob is read past unsearched."""
+    it), wherever in the blob they sit, whether it holds a plausible local header or end record
+    anywhere, and the first RAR or 7z signature anywhere in it with its offset (None when there
+    is none). The last KEEP bytes of each chunk are carried into the next, so a signature, and
+    the record that follows it, that cross a chunk boundary are still read whole. Once the
+    first bytes alone settle the magic rule, the rest of the blob is read past unsearched."""
     head, pe, pe_at, pos, carry, zipsig = b"", b"", -1, 0, b"", False
-    found, kept, settled = None, b"", False
+    found, settled, centrals, ends = None, False, set(), []
     while pos < size:
         chunk = out.read(min(size - pos, CHUNK))
         if not chunk:
@@ -356,23 +424,30 @@ def read_blob(out, oid, size):
             start = pe_at + len(pe) - pos
             if 0 <= start < len(chunk):
                 pe += chunk[start:start + 4 - len(pe)]
-        if not settled and not zipsig:
-            edge = carry + chunk[:3]
-            zipsig = any(s in chunk or s in edge for s in ZIP_SIGNATURES)
-            carry = (carry + chunk[-3:])[-3:]
-        if not settled and found is None:
-            sig, at = find_anywhere(chunk)
-            hits = [(pos + at, sig)] if sig else []
-            sig, at = find_anywhere(kept + chunk[:ANYWHERE_KEEP])
-            hits += [(pos - len(kept) + at, sig)] if sig else []
-            if hits:
-                found = min(hits)[::-1]
-            kept = (kept + chunk[-ANYWHERE_KEEP:])[-ANYWHERE_KEEP:]
+        if not settled:
+            window, base = carry + chunk, pos - len(carry)
+            last = pos + len(chunk) >= size
+            if found is None:
+                sig, at = find_anywhere(window)
+                if sig:
+                    found = (sig, base + at)
+            if not zipsig:
+                # A signature whose record could run into the next read waits for it: it lies
+                # in the bytes carried over. End records are judged once every directory header
+                # in the blob is known.
+                ready = len(window) if last else len(window) - KEEP
+                zipsig = any(local_plausible(window[at:at + LOCAL_HEADER.size], base + at, size)
+                             for at in offsets(window, LOCAL, ready))
+                ends += [(base + at, window[at:at + END_RECORD.size])
+                         for at in offsets(window, EOCD, ready)]
+                centrals.update(base + at for at in offsets(window, CENTRAL, ready))
+            carry = window[-KEEP:]
         pos += len(chunk)
     if out.read(1) != b"\n":
         die("unexpected git cat-file output")
     if 0 <= pe_at and pe_at + 4 <= len(head):
         pe = head[pe_at:pe_at + 4]
+    zipsig = zipsig or any(end_plausible(record, at, centrals.__contains__) for at, record in ends)
     return head, pe, zipsig, found
 
 def tar_header(block):
@@ -473,7 +548,7 @@ def member_reason(body, depth, meter):
     sig, at = find_anywhere(body)
     if sig:
         return "holds %s data at offset %d" % (sig, at)
-    if any(s in body for s in ZIP_SIGNATURES):
+    if any(zip_records(body)):
         if depth >= ARCHIVE_MAX_DEPTH:
             return "holds zip data nested more than %d deep" % ARCHIVE_MAX_DEPTH
         inner = zip_reason(body, depth + 1, meter)
@@ -497,10 +572,11 @@ def archive_reason(oid, size):
 def zip_reason(data, depth, meter):
     """Why the zip data in these bytes counts, or None. Raises OverflowError past the meter."""
     # zipfile reads the last record in its window; zip -FF recovers the archive an earlier
-    # one closes, so a second record leaves zip data the listing below would not cover.
-    records = data.count(EOCD)
-    if records > 1:
-        return "%d end-of-central-directory records" % records
+    # one closes, so a second record leaves zip data the listing below would not cover. Only
+    # plausible records and local headers count, here and below, as in the blob scan.
+    local_headers, ends = zip_records(data)
+    if len(ends) > 1:
+        return "%d end-of-central-directory records" % len(ends)
     import zipfile
     try:
         with zipfile.ZipFile(Budget(data, meter)) as archive:
@@ -510,11 +586,9 @@ def zip_reason(data, depth, meter):
             # Every local header must start a listed member: zip -FF recovers the others.
             # header_offset already counts the stub in front of the archive.
             starts = {member.header_offset for member in members}
-            at = data.find(LOCAL)
-            while at >= 0:
+            for at in local_headers:
                 if at not in starts:
                     return "a local header at offset %d that no listed member starts at" % at
-                at = data.find(LOCAL, at + 1)
             for member in members:
                 name = member.filename.replace("\\", "/")
                 if name_rule(name):
