@@ -89,6 +89,8 @@ on:
       - "scripts/test-profile-picker-tools-ui-typecheck.py"
       - "scripts/test-account-file-restore-manager.sh"
       - "scripts/test-apple-sync-recovery.mjs"
+      - "scripts/test-sync-settings-outcomes.mjs"
+      - "scripts/test-move-seeding-status.sh"
       - "scripts/test-account-file-local-adoption.sh"
       - "scripts/test-account-provider-sync-settlement.sh"
       - "scripts/run-account-provider-sync-settlement.py"
@@ -250,6 +252,8 @@ on:
       - "scripts/test-profile-picker-tools-ui-typecheck.py"
       - "scripts/test-account-file-restore-manager.sh"
       - "scripts/test-apple-sync-recovery.mjs"
+      - "scripts/test-sync-settings-outcomes.mjs"
+      - "scripts/test-move-seeding-status.sh"
       - "scripts/test-account-file-local-adoption.sh"
       - "scripts/test-account-provider-sync-settlement.sh"
       - "scripts/run-account-provider-sync-settlement.py"
@@ -539,6 +543,12 @@ jobs:
       - run: bash scripts/test-account-authentication-lifecycle.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: node scripts/test-apple-sync-recovery.mjs
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+        timeout-minutes: 2
+      - run: node scripts/test-sync-settings-outcomes.mjs
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+        timeout-minutes: 2
+      - run: bash scripts/test-move-seeding-status.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
         timeout-minutes: 2
       - run: bash scripts/test-profile-roster-propagation.sh
