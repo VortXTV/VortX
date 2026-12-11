@@ -729,7 +729,7 @@ class NativeBeta15Contract(NativeBeta12Contract):
 
 
 class NativeBeta058Contract(NativeBeta12Contract):
-    """0.5.8 Beta 1: new engine pin, Build 303, AetherEngine 7.81.0 and the eleven class hosted JNI roster."""
+    """0.5.8 Beta 1: new engine pin, Build 303, AetherEngine 7.53.0 and the eleven class hosted JNI roster."""
     tag = "v0.5.8-beta.1"
     candidate = "v0.5.8-beta.1-candidate.1"
     build = "303"
@@ -972,18 +972,31 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 MODULE.protected_gate_proof("android", self.pointer, self.tag, self.source, 1,
                                             {"steps": steps}, log, Path(directory))
 
-    def test_aether_781_pins_match_the_protected_apple_verifier(self):
+    def test_aether_pins_match_the_protected_apple_verifier(self):
         script = Path(__file__).resolve().parents[1] / "verify-protected-apple-aether.py"
         spec = importlib.util.spec_from_file_location("protected_apple_aether_058", script)
         verifier = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
         reviewed = verifier.PACKAGES_BY_REF["refs/tags/" + self.candidate]
+        self.assertIs(reviewed, verifier.AETHER_7_53)
         as_receipt = {key: {"version": version, "revision": revision, "location": url}
                       for key, (_, url, version, revision) in reviewed.items()}
-        gated = set(verifier.TRAIT_GATED)
-        self.assertEqual(gated, {"libtruehd"})
-        self.assertEqual({key: value for key, value in as_receipt.items() if key not in gated}, MODULE.AETHER_781_PACKAGES)
-        self.assertEqual(as_receipt["libtruehd"], MODULE.AETHER_781_LIBTRUEHD)
+        self.assertEqual(as_receipt, MODULE.BETA12_AETHER_PACKAGES)
+        # No trait-gated package in the map, so the verifier writes no traitGatedPackages record.
+        self.assertFalse(set(reviewed) & set(verifier.TRAIT_GATED))
+        self.assertEqual(MODULE.aether_resolutions(self.tag), ((MODULE.BETA12_AETHER_PACKAGES, None),))
+        env = {"BUILD_SOURCE_SHA": self.source, "GITHUB_SHA": self.source, "GITHUB_REF": "refs/tags/" + self.candidate,
+               "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
+               "GITHUB_REPOSITORY": "VortXTV/VortX"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(verifier, "run", return_value=self.source):
+            self.assertEqual(verifier.identity()["ref"], "refs/tags/" + self.candidate)
+            self.assertEqual(verifier.release_build_mode(), "protected")
+            for ref in (self.tag, self.tag + "-candidate.2", "v0.5.8-beta.2-candidate.1"):
+                with self.subTest(ref=ref), mock.patch.dict(os.environ, {"GITHUB_REF": "refs/tags/" + ref}):
+                    with self.assertRaisesRegex(ValueError, "exact candidate"):
+                        verifier.identity()
+                    with self.assertRaisesRegex(ValueError, "no reviewed Aether package map"):
+                        verifier.release_build_mode()
 
     def aether_contents(self, packages, trait_gated, tag):
         identity = {"schemaVersion": 1, "sourceCommit": self.source, "workflowCommit": self.source,
@@ -1018,34 +1031,56 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 (handoff / f"native-{key}.json").write_bytes(raw)
             return MODULE.protected_aether_gate(contents, self.pointer, tag, self.source, handoff)
 
-    def test_aether_sidecar_binds_every_original_native_receipt(self):
-        absent, pinned = MODULE.AETHER_781_PACKAGES, {**MODULE.AETHER_781_PACKAGES, "libtruehd": MODULE.AETHER_781_LIBTRUEHD}
-        for packages, trait_gated in ((absent, {"libtruehd": "absent"}), (pinned, {"libtruehd": "pinned"})):
-            with self.subTest(trait_gated=trait_gated):
-                proof = self.check_aether(packages, trait_gated)
-                self.assertEqual((proof["packages"], proof["traitGatedPackages"]), (packages, trait_gated))
-                self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
-        wrong_truehd = {**pinned, "libtruehd": {**MODULE.AETHER_781_LIBTRUEHD, "revision": "8" * 40}}
-        wrong_engine = {**absent, "aetherengine": {**absent["aetherengine"], "version": "7.80.0"}}
-        missing_ffmpeg = {key: value for key, value in absent.items() if key != "ffmpegbuild"}
+    def test_aether_admits_only_the_frozen_7_53_0_receipt(self):
+        frozen = MODULE.BETA12_AETHER_PACKAGES
+        proof = self.check_aether(frozen, None)
+        self.assertEqual(proof["packages"], frozen)
+        self.assertNotIn("traitGatedPackages", proof)
+        self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
+        location = "https://github.com/superuser404notfound/"
+        ffmpeg = {"version": "3.11.1", "revision": "6b5d084664234649c258248d16111dbac64684be", "location": location + "FFmpegBuild"}
+        smb = {"version": "0.3.1", "revision": "e636c2b2458930770932a36d311ec9d478575b90",
+               "location": "https://github.com/kishikawakatsumi/SMBClient"}
+        truehd = {"version": "9.9.9", "revision": "8" * 40, "location": location + "LibTrueHD"}
+        later_engine = {**frozen["aetherengine"], "version": "7.53.1", "revision": "0839aeee18dd0818c5c307a3c5ecba8ea3161b22"}
+        later_libdovi = {**frozen["libdovi"], "version": "2.2.0", "revision": "caff700968700467c089a3f38c8b4180620518b5"}
+        # The full-graph shape a later engine update writes: every resolved package plus a trait-gated record.
+        later_graph = {"aetherengine": {**frozen["aetherengine"], "version": "7.99.0", "revision": "9" * 40},
+                       "ffmpegbuild": ffmpeg, "libdovi": later_libdovi, "smbclient": smb}
         for label, packages, trait_gated in (
-                ("7.53 receipt", MODULE.BETA12_AETHER_PACKAGES, None),
-                ("absent shape without trait record", absent, None),
-                ("pinned package recorded absent", pinned, {"libtruehd": "absent"}),
-                ("absent package recorded pinned", absent, {"libtruehd": "pinned"}),
-                ("unreviewed LibTrueHD commit", wrong_truehd, {"libtruehd": "pinned"}),
-                ("other AetherEngine version", wrong_engine, {"libtruehd": "absent"}),
-                ("missing FFmpegBuild", missing_ffmpeg, {"libtruehd": "absent"}),
-                ("unknown trait state", absent, {"libtruehd": "skipped"})):
+                ("absent trait record on the frozen pins", frozen, {"libtruehd": "absent"}),
+                ("pinned trait record", {**frozen, "libtruehd": truehd}, {"libtruehd": "pinned"}),
+                ("later engine graph, LibTrueHD absent", later_graph, {"libtruehd": "absent"}),
+                ("later engine graph, LibTrueHD pinned", {**later_graph, "libtruehd": truehd}, {"libtruehd": "pinned"}),
+                ("later engine graph without a trait record", later_graph, None),
+                ("full 7.53.0 graph instead of the frozen pins", {**frozen, "ffmpegbuild": ffmpeg, "smbclient": smb}, None),
+                ("next AetherEngine patch", {**frozen, "aetherengine": later_engine}, None),
+                ("next LibDovi minor", {**frozen, "libdovi": later_libdovi}, None),
+                ("missing LibDovi", {"aetherengine": frozen["aetherengine"]}, None),
+                ("unknown trait state", frozen, {"libtruehd": "skipped"})):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "resolution source or pins"):
                 self.check_aether(packages, trait_gated)
-        # Published betas still admit only their frozen 7.53 receipt, never a 7.81 one.
-        self.assertNotIn("traitGatedPackages", self.check_aether(MODULE.BETA12_AETHER_PACKAGES, None, NativeBeta15Contract.tag))
-        for packages, trait_gated in ((absent, {"libtruehd": "absent"}), (pinned, {"libtruehd": "pinned"})):
+        wrong_ref, natives = self.aether_contents(frozen, None, self.tag)
+        wrong_ref["aether-resolved.json"] = MODULE.canonical(
+            {**json.loads(wrong_ref["aether-resolved.json"]), "ref": "refs/tags/" + self.tag + "-candidate.2"})
+        with tempfile.TemporaryDirectory() as temporary, \
+                self.assertRaisesRegex(ValueError, "resolution source or pins"):
+            for key, raw in natives.items():
+                (Path(temporary) / f"native-{key}.json").write_bytes(raw)
+            MODULE.protected_aether_gate(wrong_ref, self.pointer, self.tag, self.source, Path(temporary))
+        # Published betas keep admitting only the same frozen receipt.
+        self.assertNotIn("traitGatedPackages", self.check_aether(frozen, None, NativeBeta15Contract.tag))
+        for packages, trait_gated in ((later_graph, {"libtruehd": "absent"}), ({**frozen, "libtruehd": truehd}, {"libtruehd": "pinned"})):
             with self.subTest(beta15=trait_gated), self.assertRaisesRegex(ValueError, "resolution source or pins"):
                 self.check_aether(packages, trait_gated, NativeBeta15Contract.tag)
-        self.assertEqual(MODULE.aether_resolutions(NativeBeta15Contract.tag), ((MODULE.BETA12_AETHER_PACKAGES, None),))
+        self.assertEqual(MODULE.aether_resolutions(NativeBeta15Contract.tag), ((frozen, None),))
 
+    def test_two_admitted_aether_shapes_are_rejected(self):
+        # A receipt must match exactly one admitted shape; a table that admits the same receipt twice is ambiguous.
+        frozen = MODULE.BETA12_AETHER_PACKAGES
+        with mock.patch.object(MODULE, "aether_resolutions", return_value=((frozen, None), (dict(frozen), None))):
+            with self.assertRaisesRegex(ValueError, "resolution source or pins"):
+                self.check_aether(frozen, None)
 
 if __name__ == "__main__":
     unittest.main()

@@ -485,13 +485,39 @@ jobs:
       # LibDovi 2.1.0 ships the real arm64 tvOS simulator provider but omits Intel.
       # Build only that missing slice from its exact underlying 3.4.0 source, preserving
       # the other upstream bytes. All original universal/explicit-x86 shell gates remain.
+      # Every package in the resolved AetherEngine 7.53.0 graph is held to its exact commit and repository,
+      # not to its upToNextMinor range: AetherEngine 7.53.0 and LibDovi 2.1.0 (the pins in
+      # scripts/verify-protected-apple-aether.py CURRENT_PACKAGES), FFmpegBuild 3.11.1 and SMBClient 0.3.1.
+      # LibTrueHD must be absent: AetherEngine reaches it only through its TrueHDObjectAudio trait, which is
+      # off, Xcode 26.6 does not resolve it (v0.5.7 run 43995790455), and no LibTrueHD pin is reviewed here.
       - name: Resolve Aether packages into this job's owned directory
         run: |
           set -euo pipefail
+          LOCK=app/VortX.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           xcodebuild -resolvePackageDependencies -project app/VortX.xcodeproj -scheme VortXTVLite \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/aether-packages"
           test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/AetherEngine" rev-parse HEAD)" = 4a82484b256deb70a2ae80d6923707d1fe54c6e7
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/FFmpegBuild" rev-parse HEAD)" = 6b5d084664234649c258248d16111dbac64684be
           test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/LibDovi" rev-parse HEAD)" = 0d7cce1d6836a30d13a3a2326e50a153af53f014
+          test "$(git -C "$RUNNER_TEMP/aether-packages/checkouts/SMBClient" rev-parse HEAD)" = e636c2b2458930770932a36d311ec9d478575b90
+          if [ "$(jq '[.pins[] | select(.identity == "libtruehd")] | length' "$LOCK")" != 0 ]; then
+            echo "::error::LibTrueHD is pinned; the AetherEngine 7.53.0 graph resolves it only with its trait on"; exit 1
+          fi
+          if [ -e "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ] || [ -L "$RUNNER_TEMP/aether-packages/checkouts/LibTrueHD" ]; then
+            echo "::error::LibTrueHD has a checkout but no SwiftPM pin"; exit 1
+          fi
+          # Checkout directories are named by the last URL component only; bind each pin to its repository.
+          # The four linked packages appear exactly once each, and LibTrueHD does not appear at all.
+          jq -e '([.pins[] | select(.identity == "aetherengine" or .identity == "ffmpegbuild" or
+                    .identity == "libdovi" or .identity == "smbclient") |
+                  [.identity, (.location | sub("\\.git$"; "")), .state.revision]] | sort) == [
+            ["aetherengine", "https://github.com/superuser404notfound/AetherEngine", "4a82484b256deb70a2ae80d6923707d1fe54c6e7"],
+            ["ffmpegbuild", "https://github.com/superuser404notfound/FFmpegBuild", "6b5d084664234649c258248d16111dbac64684be"],
+            ["libdovi", "https://github.com/superuser404notfound/LibDovi", "0d7cce1d6836a30d13a3a2326e50a153af53f014"],
+            ["smbclient", "https://github.com/kishikawakatsumi/SMBClient", "e636c2b2458930770932a36d311ec9d478575b90"]
+          ] and ([.pins[] | select(.identity == "libtruehd")] == [])
+          ' "$LOCK" >/dev/null
+          echo "LibTrueHD: not resolved (TrueHDObjectAudio trait off)"
 
       - name: Acquire the exact public libdovi source
         run: |
@@ -583,6 +609,9 @@ jobs:
             if grep -Eq '[[:space:]]_dovi_' <<< "$aether_undefined"; then
               echo "::error::$scheme Aether retains unresolved Dolby Vision provider calls"; exit 1
             fi
+            if grep -Eq '[[:space:]]_truehd_atmos_' <<< "$aether_undefined"; then
+              echo "::error::$scheme Aether calls the trait-gated LibTrueHD decoder"; exit 1
+            fi
             aether_dependencies="$(otool -L "$aether")"
             grep -Fq '@rpath/AetherLibavcodec.framework/' <<< "$aether_dependencies" \
               || { echo "::error::$scheme Aether lost its isolated dynamic FFmpeg dependency"; exit 1; }
@@ -612,6 +641,10 @@ jobs:
                 || { echo "::error::Aether link map lacks its admitted Dovi provider"; exit 1; }
               if grep -Eq 'MPVKit-DVFEL/|Libmpv\.xcframework/|Libavcodec\.xcframework/' "$link_map"; then
                 echo "::error::Aether link map includes the other player native stack"; exit 1
+              fi
+              # The package's archive only; AetherEngine's own TrueHD*.swift objects compile whatever the trait.
+              if grep -Eq 'libtruehd_atmos\.a\(|/LibTrueHD/|/TrueHD\.xcframework/' "$link_map"; then
+                echo "::error::Aether link map contains the trait-gated LibTrueHD decoder"; exit 1
               fi
               cp "$link_map" "$evidence/$(basename "$link_map")"
               map_count=$((map_count + 1))

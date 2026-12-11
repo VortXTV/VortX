@@ -992,13 +992,22 @@ jobs:
           xcodegen generate --spec .native-project.yml
           ruby ../scripts/native-apple-swift6-policy.rb VortX.xcodeproj native
 
+      # Fail closed. Every dispatched release, beta or candidate tag reaches this step; the verifier's
+      # PACKAGES_BY_REF map decides. A listed ref resolves and checks its exact pins, a branch test build or
+      # an operational tag is reported and skipped, and any other release ref stops the build here instead
+      # of building with packages nobody reviewed. Historical recovery cuts predate AetherEngine.
       - name: Resolve pinned Apple Aether release packages
-        if: github.event_name == 'workflow_dispatch' &&
-          (github.ref == 'refs/tags/v0.5.6-beta.12-candidate.3' ||
-           github.ref == 'refs/tags/v0.5.6-beta.13-candidate.1' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' ||
-           github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7')
+        if: github.event_name == 'workflow_dispatch' && inputs.recovery_source_commit == ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
+          MODE="$(python3 -B -c "import runpy; print(runpy.run_path('scripts/verify-protected-apple-aether.py')['release_build_mode']())")"
+          case "$MODE" in
+            protected) ;;
+            unprotected) echo "Not a release build ($GITHUB_REF); protected Aether pins are not resolved"; exit 0 ;;
+            *) echo "::error::unexpected Aether release mode '$MODE'"; exit 1 ;;
+          esac
           if [ "$GITHUB_REF" != refs/tags/v0.5.7 ]; then
             jq -e '.inputs == {
               native_only:true, publish_release:false, publish_existing_055:false,
