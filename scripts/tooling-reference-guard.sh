@@ -22,12 +22,13 @@
 # commits and never rebases. The merge commit the owner makes carries a maintainer identity, so a
 # pull request title that trips the pattern still fails, and the owner edits the merge message.
 # Tracked paths and the content of every tracked file stay checked for everyone, whatever a committed
-# .gitattributes or a NUL byte makes git classify the file as.
+# .gitattributes or a NUL byte makes git classify the file as, and whatever the checkout writes to
+# disk for it.
 #
 # USAGE
-#   tooling-reference-guard.sh [<range>]         tracked content and paths of the checkout, the
-#                                                commits in <range> (default: upstream..HEAD) and
-#                                                the branch name
+#   tooling-reference-guard.sh [<range>]         tracked content (each file on disk and its index
+#                                                blob) and paths of the checkout, the commits in
+#                                                <range> (default: upstream..HEAD) and the branch name
 #   tooling-reference-guard.sh --content-at <rev>
 #                                                tracked content and paths of <rev>'s tree only; no
 #                                                commit metadata, no branch name, no checkout
@@ -111,14 +112,28 @@ EMPTY_TREE="$(git hash-object -t tree /dev/null 2>/dev/null || true)"
 if [ -n "$EMPTY_TREE" ] && git --attr-source="$EMPTY_TREE" check-attr diff -- probe >/dev/null 2>&1; then
     SCAN_GIT=(git --attr-source="$EMPTY_TREE")
 fi
+# Without --content-at every tracked file is read twice: as the checkout holds it on disk, and as its
+# index blob, which is the content a commit publishes. The disk copy alone is not that content, and
+# whoever commits decides how it differs: a committed .gitattributes `working-tree-encoding` entry
+# makes the checkout write the file in another encoding than its blob, and on a case-folding
+# filesystem two tracked paths that differ only in letter case check out to one file. Either way the
+# disk copy can lack a word the blob carries, which hid the file from this mode in a fresh clone, the
+# checkout the pushed-ref job scans. The disk pass stays, so a tracked file edited but not yet staged
+# is still read.
 # Files whose content matches, outside ALLOWED_PATHS. Reads the CONTENT_AT tree when set, else the
-# checkout. git grep exits 1 for no match; anything above that is an error, never a clean result.
+# checkout and the index. git grep exits 1 for no match; anything above that is an error, never a
+# clean result.
 rc=0
 if [ -n "$CONTENT_AT" ]; then
     RAW="$("${SCAN_GIT[@]}" grep -lai "${GREP_ARGS[@]}" "$CONTENT_AT" -- 2>/dev/null)" || rc=$?
     RAW="$(printf '%s\n' "$RAW" | sed "s|^$CONTENT_AT:||")"
 else
     RAW="$("${SCAN_GIT[@]}" grep -lai "${GREP_ARGS[@]}" -- . 2>/dev/null)" || rc=$?
+    if [ "$rc" -le 1 ]; then
+        rc=0
+        RAW_INDEX="$("${SCAN_GIT[@]}" grep --cached -lai "${GREP_ARGS[@]}" -- . 2>/dev/null)" || rc=$?
+        RAW="$(printf '%s\n%s\n' "$RAW" "$RAW_INDEX" | LC_ALL=C sort -u)"
+    fi
 fi
 [ "$rc" -le 1 ] || { say "tooling-reference guard: git grep failed (exit $rc); refusing to report clean"; exit 2; }
 HITS="$(printf '%s\n' "$RAW" | grep -v '^$' | grep -vE "$ALLOWED_PATHS" || true)"
