@@ -122,6 +122,7 @@ on:
       - "scripts/test-prepared-episode-retention.sh"
       - "scripts/test-device-playback-memory.sh"
       - "scripts/test-usenet-release-memory.sh"
+      - "scripts/test-offmain-notification-isolation.sh"
       - "scripts/fixtures/usenet-release-outcomes-v1.json"
       - "scripts/test-download-account-boundary.sh"
       - "test/apple-player-timeline-boundaries.test.js"
@@ -283,6 +284,7 @@ on:
       - "scripts/test-prepared-episode-retention.sh"
       - "scripts/test-device-playback-memory.sh"
       - "scripts/test-usenet-release-memory.sh"
+      - "scripts/test-offmain-notification-isolation.sh"
       - "scripts/fixtures/usenet-release-outcomes-v1.json"
       - "scripts/test-download-account-boundary.sh"
       - "test/apple-player-timeline-boundaries.test.js"
@@ -426,6 +428,8 @@ jobs:
       - run: bash scripts/test-device-playback-memory.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-usenet-release-memory.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-offmain-notification-isolation.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-download-account-boundary.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
