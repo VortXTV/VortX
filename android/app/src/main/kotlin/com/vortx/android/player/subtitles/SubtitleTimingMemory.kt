@@ -30,28 +30,41 @@ import org.json.JSONObject
  * timing" is a record with a zero hand value and is kept. Writes the settings file refuses while an account
  * Restore holds it return false and change nothing.
  *
+ * Each value carries a tag of the owner (account, or signed out) that saved it, so a purge the settings file
+ * failed to write is still owed at the next launch. Nothing is read or saved until [SubtitleTimingAccountFollower]
+ * has seen this launch's owner and no purge is owed, and a value another owner left reads as empty.
+ *
  * A blank [profileId] leaves the memory inert rather than reading another profile's value.
  */
-class SubtitleTimingMemory(
+class SubtitleTimingMemory internal constructor(
     private val prefs: SharedPreferences,
     profileId: String,
-    private val nowSeconds: () -> Double = { System.currentTimeMillis() / 1_000.0 },
+    private val nowSeconds: () -> Double,
+    private val follower: SubtitleTimingAccountFollower,
 ) {
+    constructor(
+        prefs: SharedPreferences,
+        profileId: String,
+        nowSeconds: () -> Double = { System.currentTimeMillis() / 1_000.0 },
+    ) : this(prefs, profileId, nowSeconds, accountFollower)
+
     private val storage: String? = profileId.takeIf { it.isNotBlank() }?.let(::storageKey)
 
     /** The saved hand timing for [key] (see [timingKey]), or null. */
     fun record(key: String): SubtitleTimingRecord? {
         val storage = storage ?: return null
         if (key.isBlank()) return null
-        return synchronized(lock) { read(prefs, storage) }.records[key]?.record
+        val tag = follower.settledTag() ?: return null
+        return synchronized(lock) { owned(storage, tag) }.records[key]?.record
     }
 
     /** Saves [record] for [key], or forgets it when null. False when nothing could be stored. */
     fun save(key: String, record: SubtitleTimingRecord?): Boolean {
         val storage = storage ?: return false
         if (key.isBlank() || (record != null && !record.isStorable())) return false
+        val tag = follower.settledTag() ?: return false
         synchronized(lock) {
-            val current = read(prefs, storage)
+            val current = owned(storage, tag)
             if (record == null) {
                 if (key !in current.records) return true
                 return write(prefs, storage, current.copy(records = current.records - key))
@@ -73,8 +86,9 @@ class SubtitleTimingMemory(
     fun adoptLegacy(contentKey: String, key: String): SubtitleTimingRecord? {
         val storage = storage ?: return null
         if (contentKey.isBlank() || key.isBlank()) return null
+        val tag = follower.settledTag() ?: return null
         synchronized(lock) {
-            val current = read(prefs, storage)
+            val current = owned(storage, tag)
             if (contentKey in current.adopted || key in current.records) return null
             val seconds = savedSubtitleOffset(readString(prefs, LEGACY_MEMORY_KEY), contentKey) ?: return null
             val record = SubtitleTimingRecord(
@@ -86,14 +100,21 @@ class SubtitleTimingMemory(
             )
             if (record.handTenths == 0L || !record.isStorable()) return null
             val now = nowSeconds().takeIf { it.isFinite() } ?: return null
-            val next = Stored(evicting(current.records + (key to Row(record, now)), key), current.adopted + contentKey)
+            val next = current.copy(
+                records = evicting(current.records + (key to Row(record, now)), key),
+                adopted = current.adopted + contentKey,
+            )
             return if (write(prefs, storage, next)) record else null
         }
     }
 
+    /** The stored value under the owner [tag]: what another owner left (or a value with no tag) reads as empty. */
+    private fun owned(storage: String, tag: String): Stored =
+        read(prefs, storage).takeIf { it.owner == tag } ?: Stored(emptyMap(), emptySet(), tag)
+
     private data class Row(val record: SubtitleTimingRecord, val updated: Double)
 
-    private data class Stored(val records: Map<String, Row>, val adopted: Set<String>) {
+    private data class Stored(val records: Map<String, Row>, val adopted: Set<String>, val owner: String? = null) {
         companion object {
             val EMPTY = Stored(emptyMap(), emptySet())
         }
@@ -143,11 +164,19 @@ class SubtitleTimingMemory(
             return SUBTITLE_KEY_EMBEDDED + tag + ":" + hash(title.orEmpty().trim().toByteArray()).take(SHORT_HASH_CHARS)
         }
 
-        /** Forgets every profile's hand timings; the legacy store and every other key stay. */
+        /**
+         * Forgets every profile's hand timings; the legacy store and every other key stay. False unless the removal
+         * reached the settings file: a commit that failed leaves them for the next launch to read.
+         */
         fun purgeAll(prefs: SharedPreferences): Boolean = synchronized(lock) {
             val owned = prefs.all.keys.filter { it.startsWith(MEMORY_KEY_PREFIX) }
             // Nothing to forget writes nothing, so a fresh device's settings stay untouched for its first Restore.
-            if (owned.isEmpty()) true else edit(prefs) { owned.forEach { remove(it) } }
+            if (owned.isEmpty()) true else edit(prefs, durable = true) { owned.forEach { remove(it) } }
+        }
+
+        /** The owner tag of every stored value: null for a value that names none or cannot be read. */
+        internal fun storedOwners(prefs: SharedPreferences): List<String?> = synchronized(lock) {
+            prefs.all.filterKeys { it.startsWith(MEMORY_KEY_PREFIX) }.values.map { (it as? String)?.let(::decode)?.owner }
         }
 
         /** Forgets one deleted profile's hand timings, by its exact key. */
@@ -155,6 +184,12 @@ class SubtitleTimingMemory(
             val key = storageKey(profileId)
             if (profileId.isBlank() || !prefs.contains(key)) true else edit(prefs) { remove(key) }
         }
+
+        /** The owner tag a stored value carries: a hash of the owner, so no account id is ever stored. */
+        internal fun ownerTag(owner: SessionOwnerSnapshot): String? =
+            SubtitleTimingAccountFollower.identity(owner)?.let { ownerTag(it) }
+
+        internal fun ownerTag(identity: String): String = hash("owner|$identity".toByteArray()).take(HASH_CHARS)
 
         /** VortXSyncManager calls this for every owner publication; see [SubtitleTimingAccountFollower]. */
         internal fun followAccount(prefs: SharedPreferences, previous: SessionOwnerSnapshot, next: SessionOwnerSnapshot): Boolean =
@@ -190,18 +225,26 @@ class SubtitleTimingMemory(
         private fun write(prefs: SharedPreferences, storage: String, value: Stored): Boolean =
             edit(prefs) { putString(storage, encode(value)) }
 
-        /** False when the settings file refuses the edit because an account Restore holds it. */
-        private fun edit(prefs: SharedPreferences, change: SharedPreferences.Editor.() -> Unit): Boolean =
+        /**
+         * False when the settings file refuses the edit because an account Restore holds it, or when a [durable]
+         * edit is committed and the commit fails.
+         */
+        private fun edit(prefs: SharedPreferences, durable: Boolean = false, change: SharedPreferences.Editor.() -> Unit): Boolean =
             try {
                 val editor = prefs.edit()
                 editor.change()
-                editor.apply()
-                true
+                if (durable) {
+                    editor.commit()
+                } else {
+                    editor.apply()
+                    true
+                }
             } catch (_: NativeSettingsFence.RestoreFlatSettingsBusy) {
                 false
             }
 
         private fun encode(value: Stored): String = JSONObject()
+            .apply { value.owner?.let { put("owner", it) } }
             .put("records", JSONObject().apply {
                 value.records.toSortedMap().forEach { (key, row) -> put(key, encodeRow(row)) }
             })
@@ -234,7 +277,7 @@ class SubtitleTimingMemory(
             root.optJSONArray("adopted")?.let { list ->
                 for (index in 0 until list.length()) (list.opt(index) as? String)?.takeIf { it.isNotBlank() }?.let(adopted::add)
             }
-            return Stored(records, adopted)
+            return Stored(records, adopted, (root.opt("owner") as? String)?.takeIf { it.isNotBlank() })
         }
 
         private fun decodeRow(row: JSONObject): Row? {
@@ -263,27 +306,44 @@ class SubtitleTimingMemory(
  * Forgets every profile's hand timings when the account that owns this device changes (design 5.9): at
  * sign-out, when another account adopts the device, and when an account adopts a device used signed out,
  * because that account did not set them. The same account signing in again keeps them, and an unreadable
- * session in between is not a change. A purge the settings file refuses is retried at the next publication.
+ * session in between is not a change. A purge the settings file refuses, or whose commit fails, is retried at
+ * the next publication; one still owed at a launch is found by the owner tags of the stored values at the first
+ * publication of that launch, which forgets any value another owner (or no known owner) saved.
+ *
+ * Until a publication has settled the store for its owner, [settledTag] is null and no memory reads or saves,
+ * so the previous owner's timings are never read by the next one.
  *
  * Fed by VortXSyncManager's single owner publication, so every sign-in and sign-out path reaches it,
  * including the ones that never pass the account screen.
  */
 internal class SubtitleTimingAccountFollower {
-    /** The last owner this follower saw published, so a refused purge or an unknown state is bridged. */
+    /** The owner the stored timings are known to belong to, once a publication settled them. */
     private var lastKnown: String? = null
+
+    /** The owner last published, or null before this launch's first known owner. */
+    private var current: String? = null
 
     @Synchronized
     fun follow(prefs: SharedPreferences, previous: SessionOwnerSnapshot, next: SessionOwnerSnapshot): Boolean {
         val after = identity(next) ?: return true
+        current = after
         val before = lastKnown ?: identity(previous)
-        if (before != null && before != after && !purge(prefs)) {
-            // The previous owner's timings are still here: compare the next publication with that owner.
-            lastKnown = before
+        val changed = before != null && before != after
+        // Nothing in memory says whose timings a launch finds: until a publication settles them, their tags do.
+        val leftByAnother = lastKnown == null &&
+            SubtitleTimingMemory.ownerTag(after).let { tag -> SubtitleTimingMemory.storedOwners(prefs).any { it != tag } }
+        if ((changed || leftByAnother) && !purge(prefs)) {
+            // The previous owner's timings may still be stored: nothing reads them, and the next publication
+            // compares with the same owner (or, before any settled, the stored tags) again.
             return false
         }
         lastKnown = after
         return true
     }
+
+    /** The tag the current owner's timings carry, or null while the owner is unknown or a purge is still owed. */
+    @Synchronized
+    fun settledTag(): String? = current?.takeIf { it == lastKnown }?.let { SubtitleTimingMemory.ownerTag(it) }
 
     /** An owner publication must never fail because this device-local memory could not be cleared. */
     private fun purge(prefs: SharedPreferences): Boolean =
@@ -295,13 +355,13 @@ internal class SubtitleTimingAccountFollower {
             false
         }
 
-    private fun identity(owner: SessionOwnerSnapshot): String? = when (owner) {
-        is SessionOwnerSnapshot.Account -> "account:" + owner.id
-        is SessionOwnerSnapshot.SignedOutLocal -> SIGNED_OUT
-        is SessionOwnerSnapshot.UnknownOrUnavailable -> null
-    }
+    internal companion object {
+        private const val SIGNED_OUT = "signed-out"
 
-    private companion object {
-        const val SIGNED_OUT = "signed-out"
+        fun identity(owner: SessionOwnerSnapshot): String? = when (owner) {
+            is SessionOwnerSnapshot.Account -> "account:" + owner.id
+            is SessionOwnerSnapshot.SignedOutLocal -> SIGNED_OUT
+            is SessionOwnerSnapshot.UnknownOrUnavailable -> null
+        }
     }
 }

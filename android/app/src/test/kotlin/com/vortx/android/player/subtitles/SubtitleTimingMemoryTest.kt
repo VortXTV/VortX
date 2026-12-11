@@ -28,8 +28,19 @@ class SubtitleTimingMemoryTest {
     private val keyA = requireNotNull(SubtitleTimingMemory.timingKey(content, addonA))
     private val keyB = requireNotNull(SubtitleTimingMemory.timingKey(content, addonB))
 
-    private fun memory(prefs: SharedPreferences, profile: String = "profile-a") =
-        SubtitleTimingMemory(prefs, profile) { clock }
+    /** The owner every memory here reads and writes for, unless a test passes a follower of its own. */
+    private val owner = SessionOwnerSnapshot.Account("account-a", 0)
+    private val ownerTag = requireNotNull(SubtitleTimingMemory.ownerTag(owner))
+
+    /** A follower that has seen [publication], as the first publication of a launch leaves it. */
+    private fun followerOf(publication: SessionOwnerSnapshot) =
+        SubtitleTimingAccountFollower().also { it.follow(MemoryPreferences(), publication, publication) }
+
+    private fun memory(
+        prefs: SharedPreferences,
+        profile: String = "profile-a",
+        follower: SubtitleTimingAccountFollower = followerOf(owner),
+    ) = SubtitleTimingMemory(prefs, profile, { clock }, follower)
 
     private fun hand(tenths: Long, folded: Boolean = false) =
         SubtitleTimingRecord(tenths, SubtitleTimingBaseKind.NONE, null, 0L, folded)
@@ -188,7 +199,7 @@ class SubtitleTimingMemoryTest {
             "clock" to """{"handSeconds":1.5,"baseKind":"none","baseShiftMs":0,"folded":false}""",
             "row" to "3",
         )
-        val raw = "{\"records\":{" + rows.entries.joinToString(",") { (key, value) -> "\"$key\":$value" } +
+        val raw = "{\"owner\":\"$ownerTag\",\"records\":{" + rows.entries.joinToString(",") { (key, value) -> "\"$key\":$value" } +
             "},\"adopted\":[\"$content\",4]}"
         val store = memory(MemoryPreferences(mutableMapOf(
             storageKey to raw,
@@ -197,7 +208,7 @@ class SubtitleTimingMemoryTest {
         assertEquals(hand(15L), store.record("good"))
         (rows.keys - "good").forEach { assertNull(it, store.record(it)) }
         assertNull("the adoption marker survives with the good row", store.adoptLegacy(content, keyB))
-        val unknownRatio = """{"records":{"r":{"handSeconds":0.3,"baseKind":"ratio","ratioId":"r99_1","baseShiftMs":0,"folded":false,"updated":1}}}"""
+        val unknownRatio = """{"owner":"$ownerTag","records":{"r":{"handSeconds":0.3,"baseKind":"ratio","ratioId":"r99_1","baseShiftMs":0,"folded":false,"updated":1}}}"""
         assertEquals("an unknown ratio is kept for the machine to refuse",
             "r99_1", memory(MemoryPreferences(mutableMapOf(storageKey to unknownRatio))).record("r")?.ratioId)
     }
@@ -338,6 +349,65 @@ class SubtitleTimingMemoryTest {
         assertEquals(hand(10L), store.adoptLegacy("imdb:tt0000002", keyLegacy))
     }
 
+    @Test fun aPurgeWhoseCommitFailsIsRetriedAtTheNextPublicationAndNothingIsReadMeanwhile() {
+        val prefs = MemoryPreferences()
+        val a = SessionOwnerSnapshot.Account("account-a", 1)
+        val b = SessionOwnerSnapshot.Account("account-b", 2)
+        val follower = followerOf(a)
+        val store = memory(prefs, follower = follower)
+        assertTrue(store.save(keyA, hand(5L)))
+        val storageKey = SubtitleTimingMemory.storageKey("profile-a")
+        val left = prefs.values.getValue(storageKey)
+
+        // The settings file cannot be written (a failed commit): account a's timing is still stored.
+        prefs.failCommits = true
+        assertFalse("a commit that failed is not a purge", follower.follow(prefs, a, b))
+        assertEquals(left, prefs.values[storageKey])
+        assertNull("account b never reads account a's timing", store.record(keyA))
+        assertFalse("nor saves beside it", store.save(keyB, hand(1L)))
+        assertFalse("the next publication retries, and fails again", follower.follow(prefs, b, b))
+        assertNull(store.record(keyA))
+
+        prefs.failCommits = false
+        assertTrue("the next publication retries", follower.follow(prefs, b, b))
+        assertFalse(prefs.values.containsKey(storageKey))
+        assertTrue("account b's own timing is saved and read", store.save(keyB, hand(2L)))
+        assertEquals(hand(2L), store.record(keyB))
+        assertNull(store.record(keyA))
+    }
+
+    @Test fun aPurgeStillOwedAtTheNextLaunchRunsAtItsFirstPublicationAndNothingIsReadBefore() {
+        val prefs = MemoryPreferences()
+        val a = SessionOwnerSnapshot.Account("account-a", 1)
+        val b = SessionOwnerSnapshot.Account("account-b", 2)
+        val previous = followerOf(a)
+        assertTrue(memory(prefs, follower = previous).save(keyA, hand(5L)))
+        prefs.failCommits = true
+        assertFalse(previous.follow(prefs, a, b))
+
+        // The next launch: nothing in memory remembers account a, but its timing says whose it is.
+        val launched = SubtitleTimingAccountFollower()
+        val store = memory(prefs, follower = launched)
+        assertNull("nothing is read before the first publication of a launch", store.record(keyA))
+        assertFalse("nor saved", store.save(keyB, hand(1L)))
+        assertFalse(launched.follow(prefs, b, b))
+        assertNull("account b never reads account a's timing", store.record(keyA))
+        prefs.failCommits = false
+        assertTrue("the first publication that can write purges it", launched.follow(prefs, b, b))
+        assertFalse(prefs.values.keys.any { it.startsWith(SubtitleTimingContract.MEMORY_KEY_PREFIX) })
+        assertTrue(store.save(keyB, hand(2L)))
+        assertEquals(hand(2L), store.record(keyB))
+
+        // A later launch of the same account keeps it; another account's first publication forgets it.
+        val same = SubtitleTimingAccountFollower()
+        assertTrue(same.follow(prefs, b, b))
+        assertEquals(hand(2L), memory(prefs, follower = same).record(keyB))
+        val other = SubtitleTimingAccountFollower()
+        assertTrue(other.follow(prefs, a, a))
+        assertFalse(prefs.values.keys.any { it.startsWith(SubtitleTimingContract.MEMORY_KEY_PREFIX) })
+        assertNull(memory(prefs, follower = other).record(keyB))
+    }
+
     @Test fun accountAndProfileChangesReachThePurge() {
         val manager = source("sync/VortXSyncManager.kt")
             .substringAfter("private fun publishSessionUiState(state: SessionUiState): SessionOwnerSnapshot {")
@@ -359,11 +429,15 @@ class SubtitleTimingMemoryTest {
         .firstOrNull(File::isFile)?.readText() ?: error("Could not locate $path from ${File(".").absolutePath}")
 }
 
-/** In-memory preferences that count terminal writes and can refuse them as an account Restore does. */
+/**
+ * In-memory preferences that count terminal writes and can refuse them as an account Restore does, or fail them as
+ * a settings file that cannot be written does: [values] is then what the next launch reads.
+ */
 private class MemoryPreferences(initial: Map<String, Any?> = emptyMap()) : SharedPreferences {
     val values: MutableMap<String, Any?> = initial.toMutableMap()
     var writes = 0
     var busy = false
+    var failCommits = false
 
     override fun getAll(): MutableMap<String, *> = values.toMutableMap()
     override fun getString(key: String?, defValue: String?): String? = values[key] as? String ?: defValue
@@ -393,6 +467,7 @@ private class MemoryPreferences(initial: Map<String, Any?> = emptyMap()) : Share
         override fun clear() = apply { clearAll = true }
         override fun commit(): Boolean {
             if (busy) throw NativeSettingsFence.RestoreFlatSettingsBusy()
+            if (failCommits) return false
             writes += 1
             if (clearAll) values.clear()
             removals.forEach(values::remove)
