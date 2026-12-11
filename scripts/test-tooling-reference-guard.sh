@@ -2,9 +2,10 @@
 # Contract for scripts/tooling-reference-guard.sh: which commits and trees it refuses.
 #
 # Commit metadata (message, author, committer, attribution trailers) is checked only on commits a
-# maintainer identity authored, merge commits included; contributor commits reach main exactly as
-# they were written. Tracked file content and tracked paths stay checked for everyone. The
-# --content-at mode reads content and paths from one revision's tree and nothing else.
+# maintainer identity authored or committed, merge commits included; contributor commits reach main
+# exactly as they were written. Tracked file content and tracked paths stay checked for everyone. An
+# unusable range is an error, never clean. The --content-at mode reads content and paths from one
+# revision's whole tree and nothing else.
 #
 # Every case builds its own throwaway repository with no global or system git config. The words the
 # guard looks for are assembled from fragments at runtime, so this file never carries one.
@@ -88,6 +89,15 @@ expect_refusal() {
   done
 }
 
+# expect_line LINE: the guard printed LINE as a whole line.
+expect_line() {
+  if ! grep -qxF -- "$1" <<<"$out"; then
+    echo "the guard output has no line '$1'. Its output:"
+    printf '%s\n' "$out"
+    return 1
+  fi
+}
+
 expect_silent_about() {
   local needle="$1"
   if grep -qF -- "$needle" <<<"$out"; then
@@ -112,7 +122,103 @@ Co-authored-by: $word <noreply@example.invalid>" docs/grid.md "Poster grid notes
   GIT_AUTHOR_NAME=someone GIT_AUTHOR_EMAIL="$CONTRIBUTOR" \
     GIT_COMMITTER_NAME="$word agent" GIT_COMMITTER_EMAIL="agent@$word.invalid" \
     git -C "$dir" commit -q -m "Generated with $word"
+  # A contributor commit made in the GitHub web editor is committed by GitHub, not by us.
+  printf '%s\n' "Web notes." >> "$dir/docs/grid.md"
+  git -C "$dir" add docs/grid.md
+  GIT_AUTHOR_NAME=someone GIT_AUTHOR_EMAIL="$CONTRIBUTOR" \
+    GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL="noreply@github.com" \
+    git -C "$dir" commit -q -m "Polish the grid notes with $word
+
+Co-authored-by: $word <noreply@example.invalid>"
   run_guard "$dir" "$base..HEAD"
+  expect_pass
+}
+
+# A tool that sets its own author identity on our machine still commits as us. Spec 5.10 scopes the
+# check by author; the committer is read too so this stray-config leak stays caught.
+case_commit_authored_by_a_non_maintainer_and_committed_by_a_maintainer_with_a_tool_trailer_fails() {
+  local dir base
+  dir="$(new_repo tool-author-maintainer-committer)"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  printf '%s\n' "Demux notes." > "$dir/docs/demux.md"
+  git -C "$dir" add docs/demux.md
+  GIT_AUTHOR_NAME="$word agent" GIT_AUTHOR_EMAIL="agent@$word.invalid" \
+    GIT_COMMITTER_NAME=mamaclapper GIT_COMMITTER_EMAIL="$MAINTAINER" \
+    git -C "$dir" commit -q -m "Stop the background demux
+
+Co-authored-by: $word <noreply@example.invalid>"
+  run_guard "$dir" "$base..HEAD"
+  expect_refusal 1 "TOOLING REFERENCE in commit" "ATTRIBUTION TRAILER in commit" "Stop the background demux"
+  expect_silent_about "contributor commit(s) left as written"
+}
+
+# A contributor commit the owner rebases, cherry-picks or amends carries the owner as committer, so
+# it is ours from then on and its metadata is checked.
+case_contributor_commit_recommitted_by_a_maintainer_is_checked() {
+  local dir base
+  dir="$(new_repo contributor-recommitted)"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  printf '%s\n' "Grid notes." > "$dir/docs/grid.md"
+  git -C "$dir" add docs/grid.md
+  GIT_AUTHOR_NAME=someone GIT_AUTHOR_EMAIL="$CONTRIBUTOR" \
+    GIT_COMMITTER_NAME=MAMACLAPPER GIT_COMMITTER_EMAIL="$(printf '%s' "$MAINTAINER" | tr '[:lower:]' '[:upper:]')" \
+    git -C "$dir" commit -q -m "Fix the grid with $word"
+  run_guard "$dir" "$base..HEAD"
+  expect_refusal 1 "TOOLING REFERENCE in commit" "Fix the grid with"
+}
+
+# A stray local config puts the word in an identity field while the message is clean.
+case_maintainer_commit_with_a_tool_word_only_in_an_identity_field_fails() {
+  local dir base field n=0
+  for field in author-name committer-name committer-email; do
+    n=$((n + 1))
+    dir="$(new_repo "identity-field-$n")"
+    base="$(git -C "$dir" rev-parse HEAD)"
+    printf '%s\n' "Field notes." > "$dir/docs/field.md"
+    git -C "$dir" add docs/field.md
+    local an=mamaclapper cn=mamaclapper ce="$MAINTAINER"
+    case "$field" in
+      author-name) an="$word agent" ;;
+      committer-name) cn="$word agent" ;;
+      committer-email) ce="agent@$word.invalid" ;;
+    esac
+    GIT_AUTHOR_NAME="$an" GIT_AUTHOR_EMAIL="$MAINTAINER" GIT_COMMITTER_NAME="$cn" GIT_COMMITTER_EMAIL="$ce" \
+      git -C "$dir" commit -q -m "Add the field notes"
+    run_guard "$dir" "$base..HEAD"
+    expect_refusal 1 "TOOLING REFERENCE in commit" "Add the field notes" || { echo "for the word in the $field"; return 1; }
+  done
+}
+
+# Every word the guard looks for, each assembled from fragments, is refused in a maintainer message.
+case_maintainer_message_check_covers_every_tool_word() {
+  local dir base w count n=0
+  dir="$(new_repo every-word)"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  for w in "cla""ude" "co""dex" "anth""ropic" "open""ai" "chat""gpt" "co""pilot"; do
+    n=$((n + 1))
+    printf 'Note %s.\n' "$n" > "$dir/docs/word.md"
+    git -C "$dir" add docs/word.md
+    as "$MAINTAINER" git -C "$dir" commit -q -m "Mention $w"
+  done
+  run_guard "$dir" "$base..HEAD"
+  expect_refusal 1 "Mention $(printf '%s' "cla""ude")" "Mention $(printf '%s' "co""dex")" \
+    "Mention $(printf '%s' "anth""ropic")" "Mention $(printf '%s' "open""ai")" \
+    "Mention $(printf '%s' "chat""gpt")" "Mention $(printf '%s' "co""pilot")"
+  count="$(grep -c '^TOOLING REFERENCE in commit: ' <<<"$out" || true)"
+  [ "$count" -eq 6 ] || { echo "expected 6 commit refusals, got $count. Its output:"; printf '%s\n' "$out"; return 1; }
+}
+
+case_an_unusable_range_fails() {
+  local dir
+  dir="$(new_repo unusable-range)"
+  run_guard "$dir" "$ABSENT..HEAD"
+  expect_refusal 2 "$ABSENT..HEAD"
+  expect_silent_about "tooling-reference guard: clean"
+  run_guard "$dir" "no-such-branch..HEAD"
+  expect_refusal 2 "no-such-branch..HEAD"
+  expect_silent_about "tooling-reference guard: clean"
+  # An empty but well-formed range is still clean.
+  run_guard "$dir" "HEAD..HEAD"
   expect_pass
 }
 
@@ -173,7 +279,10 @@ case_maintainer_merge_commit_with_a_tool_word_in_the_message_fails() {
 
 Co-authored-by: $word <noreply@example.invalid>" docs/grid.md "Poster grid notes."
   git -C "$dir" checkout -q main
-  as "$MAINTAINER" git -C "$dir" merge -q --no-ff -m "Merge pull request 7 from someone/$word-grid" feature
+  # A pull request merged on GitHub is authored by the owner and committed by GitHub.
+  GIT_AUTHOR_NAME=mamaclapper GIT_AUTHOR_EMAIL="$MAINTAINER" \
+    GIT_COMMITTER_NAME=GitHub GIT_COMMITTER_EMAIL="noreply@github.com" \
+    git -C "$dir" merge -q --no-ff -m "Merge pull request 7 from someone/$word-grid" feature
   run_guard "$dir" "$base..HEAD"
   expect_refusal 1 "TOOLING REFERENCE in commit" "Merge pull request 7"
   # The contributor commit inside the merge is left as it was written.
@@ -199,8 +308,12 @@ case_contributor_commit_adding_a_path_with_a_tool_word_fails() {
 }
 
 case_content_at_reports_a_file_hit_at_a_given_tree_and_ignores_commit_metadata() {
-  local dir hit named clean
+  local dir base hit named clean
   dir="$(new_repo content-at)"
+  base="$(git -C "$dir" rev-parse HEAD)"
+  # main tracks a branch at the first clean commit, so the default upstream..HEAD range holds the
+  # maintainer commits below that carry the word. --content-at must still not read them.
+  git -C "$dir" branch -q upstream-base "$base"
   # A maintainer commit whose message and tree both carry the word.
   commit_as "$MAINTAINER" "$dir" "Add the $word notes" docs/notes.md "Built with $word."
   hit="$(git -C "$dir" rev-parse HEAD)"
@@ -212,6 +325,11 @@ case_content_at_reports_a_file_hit_at_a_given_tree_and_ignores_commit_metadata()
   clean="$(git -C "$dir" rev-parse HEAD)"
   # The pull request scan passes a remote-tracking ref, not a sha.
   git -C "$dir" update-ref refs/remotes/pr/head "$hit"
+  git -C "$dir" branch -q --set-upstream-to=upstream-base main
+
+  # The fixture is live: without --content-at the default range refuses those messages.
+  run_guard "$dir"
+  expect_refusal 1 "TOOLING REFERENCE in commit" "Add the"
 
   run_guard "$dir" --content-at refs/remotes/pr/head
   expect_refusal 1 "TOOLING REFERENCE in tracked files" "docs/notes.md"
@@ -221,6 +339,7 @@ case_content_at_reports_a_file_hit_at_a_given_tree_and_ignores_commit_metadata()
   run_guard "$dir" --content-at "$named"
   expect_refusal 1 "TOOLING REFERENCE in tracked paths" "docs/$word-notes.md"
   expect_silent_about "TOOLING REFERENCE in commit"
+  expect_silent_about "TOOLING REFERENCE in the branch name"
 
   # The clean tree passes although the commit naming it carries the word and so does the branch.
   git -C "$dir" checkout -q -b "$word-branch"
@@ -234,6 +353,19 @@ case_content_at_reports_a_file_hit_at_a_given_tree_and_ignores_commit_metadata()
   expect_pass
   run_guard "$dir"
   expect_refusal 1 "TOOLING REFERENCE in tracked files" "docs/staged.md"
+}
+
+# git grep on a tree searches only the current subdirectory, so --content-at must read the whole tree
+# and name hits from the top wherever it was started.
+case_content_at_from_a_subdirectory_reads_the_whole_tree() {
+  local dir
+  dir="$(new_repo content-at-subdir)"
+  commit_as "$MAINTAINER" "$dir" "Add the other notes" other/b.md "Built with $word."
+  commit_as "$MAINTAINER" "$dir" "Add the other path" "other/$word-path.md" "Plain notes."
+  run_guard "$dir/docs" --content-at HEAD
+  expect_refusal 1 "TOOLING REFERENCE in tracked files" "TOOLING REFERENCE in tracked paths"
+  expect_line "    other/b.md"
+  expect_line "    other/$word-path.md"
 }
 
 case_content_at_without_a_usable_revision_fails() {
@@ -281,14 +413,20 @@ run_case() {
 }
 
 run_case "contributor commit with a tool trailer passes" case_contributor_commit_with_a_tool_trailer_passes
+run_case "commit authored by a non-maintainer and committed by a maintainer with a tool trailer fails" case_commit_authored_by_a_non_maintainer_and_committed_by_a_maintainer_with_a_tool_trailer_fails
+run_case "contributor commit recommitted by a maintainer is checked" case_contributor_commit_recommitted_by_a_maintainer_is_checked
 run_case "maintainer commit with a tool word in the message fails" case_maintainer_commit_with_a_tool_word_in_the_message_fails
+run_case "maintainer commit with a tool word only in an identity field fails" case_maintainer_commit_with_a_tool_word_only_in_an_identity_field_fails
+run_case "maintainer message check covers every tool word" case_maintainer_message_check_covers_every_tool_word
 run_case "maintainer commit with an attribution trailer fails" case_maintainer_commit_with_an_attribution_trailer_fails
 run_case "every maintainer identity is checked in any letter case" case_every_maintainer_identity_is_checked_in_any_letter_case
 run_case "commit with an empty author email is checked" case_commit_with_an_empty_author_email_is_checked
 run_case "maintainer merge commit with a tool word in the message fails" case_maintainer_merge_commit_with_a_tool_word_in_the_message_fails
 run_case "contributor commit adding a file containing a tool word fails" case_contributor_commit_adding_a_file_containing_a_tool_word_fails
 run_case "contributor commit adding a path with a tool word fails" case_contributor_commit_adding_a_path_with_a_tool_word_fails
+run_case "an unusable range fails" case_an_unusable_range_fails
 run_case "--content-at reports a file hit at a given tree and ignores commit metadata" case_content_at_reports_a_file_hit_at_a_given_tree_and_ignores_commit_metadata
+run_case "--content-at from a subdirectory reads the whole tree" case_content_at_from_a_subdirectory_reads_the_whole_tree
 run_case "--content-at without a usable revision fails" case_content_at_without_a_usable_revision_fails
 run_case "unknown option fails" case_unknown_option_fails
 

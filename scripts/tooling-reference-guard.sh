@@ -8,14 +8,21 @@
 #
 # SCOPE, and why it is drawn here. Three things are checked because three things are published:
 # tracked file CONTENT, the commit MESSAGES being pushed, and the REF NAMES being pushed. Author and
-# committer identity are checked too, since a stray local git config is the other way this leaks.
+# committer identity are checked too on our own commits, since a stray local git config is the other
+# way this leaks.
 #
 # WHOSE COMMITS. The naming rule covers our own commits. Commit metadata (message, author,
-# committer, attribution trailers) is checked only on commits authored by an identity listed in
-# MAINTAINER_EMAILS below. Outside contributors' commits are merged exactly as they were written,
-# never stripped or refused, so their metadata is not checked here. The merge commit the owner makes
-# carries a maintainer identity, so a pull request title that trips the pattern still fails, and the
-# owner edits the merge message. Tracked content and paths stay checked for everyone.
+# committer, attribution trailers) is checked on every commit whose author OR committer email is
+# listed in MAINTAINER_EMAILS below. The committer counts because a tool that sets its own author
+# identity on our machine still commits as us: scoping by author alone let exactly that leak through,
+# so this reads spec 5.10's "whose author is a maintainer" by its intent, our own commits. Outside
+# contributors' commits, committed by them or by GitHub's web editor, are merged exactly as they were
+# written, never stripped or refused, so their metadata is not checked here. A contributor commit we
+# rebase, cherry-pick or amend carries us as committer and is checked; the landing flow uses merge
+# commits and never rebases. The merge commit the owner makes carries a maintainer identity, so a
+# pull request title that trips the pattern still fails, and the owner edits the merge message.
+# Tracked paths and the tracked files git reads as text stay checked for everyone (`git grep -I`
+# skips a file git classifies as binary).
 #
 # USAGE
 #   tooling-reference-guard.sh [<range>]         tracked content and paths of the checkout, the
@@ -40,8 +47,9 @@ PATTERN_NOB='claude|codex|anthropic|openai|chatgpt|copilot'
 # file stays checked. Add a new entry only for a commit that is already public and cannot be
 # rewritten, with the reason.
 ALLOWED_COMMITS='87d595545c43fbc615b0e0aa6a85c826899c8b60 72816ecd08380a8c78909c663d7d2235debe9add'
-# Maintainer identities, by author email, compared without regard to letter case (see WHOSE COMMITS
-# above). A commit with an empty author email is checked like a maintainer's.
+# Maintainer identities, matched against a commit's author email and its committer email, without
+# regard to letter case (see WHOSE COMMITS above). An empty email is treated as a maintainer's, so
+# such a commit is checked.
 MAINTAINER_EMAILS='50227842+mamaclapper@users.noreply.github.com mamaclapper@users.noreply.github.com 41898282+github-actions[bot]@users.noreply.github.com'
 FAIL=0
 SKIPPED=0
@@ -132,12 +140,17 @@ if [ -z "$RANGE" ] && [ -z "$CONTENT_AT" ]; then
     [ -n "$UPSTREAM" ] && RANGE="$UPSTREAM..HEAD"
 fi
 if [ -n "$RANGE" ]; then
-    while IFS=' ' read -r h author_email; do
+    # One listing for the whole range: sha, author email and committer email, split on the unit
+    # separator so an empty email stays an empty field. An unusable range is an error, never clean.
+    rc=0
+    COMMITS="$(git log --format='%H%x1f%ae%x1f%ce' "$RANGE" -- 2>/dev/null)" || rc=$?
+    [ "$rc" -eq 0 ] || { say "tooling-reference guard: range '$RANGE' is not usable (git log exit $rc); refusing to report clean"; exit 2; }
+    while IFS=$'\x1f' read -r h author_email committer_email; do
         [ -z "$h" ] && continue
         # already-public, un-rewritable commits (see ALLOWED_COMMITS above)
         case " $ALLOWED_COMMITS " in *" $h "*) continue ;; esac
         # contributor commits keep their metadata as written (see WHOSE COMMITS above)
-        if ! is_maintainer "$author_email"; then
+        if ! is_maintainer "$author_email" && ! is_maintainer "$committer_email"; then
             SKIPPED=$((SKIPPED + 1))
             continue
         fi
@@ -159,7 +172,7 @@ if [ -n "$RANGE" ]; then
             say "ATTRIBUTION TRAILER in commit: $(git log -1 --format='%h %s' "$h" 2>/dev/null)"
             FAIL=1
         fi
-    done < <(git log --format='%H %ae' "$RANGE" 2>/dev/null)
+    done <<<"$COMMITS"
 fi
 
 # 4. The ref name itself. --content-at reads a tree, not the checkout, so it has no branch name.
@@ -172,7 +185,7 @@ if [ -z "$CONTENT_AT" ]; then
 fi
 
 if [ "$SKIPPED" -gt 0 ]; then
-    echo "commit metadata: $SKIPPED contributor commit(s) left as written; their content and paths are still checked"
+    echo "commit metadata: $SKIPPED contributor commit(s) left as written; tracked paths and text files are still checked"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
