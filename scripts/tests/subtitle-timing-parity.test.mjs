@@ -977,13 +977,14 @@ test('removed strings are gone from their files and the audio Sync rows are stil
 
 // ---- CI wiring (task 0.2) ----------------------------------------------------------------------------
 //
-// Every runner of this wave runs in the Apple source-contract job and is listed in both of that
-// workflow's path filters; the inputs those runners read are path triggers too. The Android main-source
+// Every runner of this wave runs in the Apple source-contract job and is listed in that workflow's
+// path list (.github/source-contracts-paths.txt), and so are the inputs they read. The Android main-source
 // test classes of this wave run in CI with :app:testPlayDebugUnitTest. They run in a step of their own:
 // the owner-history step pins an exact class roster in owner-history-hosted.init.gradle and fails on any
 // other class, so they cannot join its filter.
 
 const SOURCE_CONTRACTS_WORKFLOW = '.github/workflows/source-contracts.yml';
+const SOURCE_CONTRACTS_PATHS = '.github/source-contracts-paths.txt';
 const ANDROID_WORKFLOW = '.github/workflows/android.yml';
 const TIMING_RUNNERS = {
   'scripts/test-subtitle-timing-core.sh': 'bash scripts/test-subtitle-timing-core.sh',
@@ -1023,27 +1024,23 @@ function block(text, startMarker, endMarker, where) {
   return text.slice(start, end);
 }
 
-const listedPaths = text => [...text.matchAll(/^ {6}- "([^"]+)"$/gmu)].map(match => match[1]);
+const listedPaths = text => text.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
 const occurrences = (text, needle) => text.split(needle).length - 1;
 
-test('every subtitle timing runner is a path trigger twice and a guarded run step once', () => {
+test('every subtitle timing runner is a listed contract path once and a guarded run step once', () => {
   const workflow = readPlatform(SOURCE_CONTRACTS_WORKFLOW);
-  const pullRequest = listedPaths(block(workflow, '\n  pull_request:\n    paths:\n', '\n  push:\n', 'pull_request paths'));
-  const push = listedPaths(block(workflow, '\n  push:\n    branches: [main]\n    paths:\n', '\n  workflow_dispatch:\n', 'push paths'));
+  const contractPaths = listedPaths(readPlatform(SOURCE_CONTRACTS_PATHS));
   const applePolicies = block(workflow, '\n  apple-policies:\n', '\n  web:\n', 'apple-policies job');
   for (const [runner, command] of Object.entries(TIMING_RUNNERS)) {
     assert.ok(existsSync(new URL(`../../${runner}`, import.meta.url)), `${runner} exists`);
-    assert.equal(pullRequest.filter(path => path === runner).length, 1, `${runner} pull_request path`);
-    assert.equal(push.filter(path => path === runner).length, 1, `${runner} push path`);
+    assert.equal(contractPaths.filter(path => path === runner).length, 1, `${runner} contract path`);
     const step = `\n      - run: ${command}\n        if: \${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}\n`;
     assert.equal(occurrences(applePolicies, step), 1, `${runner} guarded run step in apple-policies`);
-    assert.equal(occurrences(workflow, runner), 3, `${runner} appears three times`);
+    assert.equal(occurrences(workflow, runner), 1, `${runner} appears once, in its run step`);
   }
   for (const input of TIMING_RUNNER_INPUTS) {
-    assert.equal(pullRequest.filter(path => path === input).length, 1, `${input} pull_request path`);
-    assert.equal(push.filter(path => path === input).length, 1, `${input} push path`);
+    assert.equal(contractPaths.filter(path => path === input).length, 1, `${input} contract path`);
   }
-  assert.deepEqual(pullRequest, push, 'both path filters list the same paths in the same order');
 });
 
 test('every new Android main-source timing test class runs in the Android unit test workflow', () => {

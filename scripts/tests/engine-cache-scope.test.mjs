@@ -175,18 +175,29 @@ function triggerPaths(text) {
 const pathFilterMatches = (pattern, path) => new RegExp(`^${pattern.split('**').map(part =>
   part.split('*').map(text => text.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*')}$`).test(path);
 
+// The source-contracts workflow starts on every pull request and every push to main; its changes job
+// runs the suites when a file this list selects changed (scripts/source-contracts-changed.sh).
+const SOURCE_CONTRACTS = '.github/workflows/source-contracts.yml';
+const PATHS_LIST = '.github/source-contracts-paths.txt';
+const listEntries = text => text.split('\n').map(line => line.trim()).filter(line => line && !line.startsWith('#'));
+const listSelects = (entries, path) =>
+  entries.some(entry => !entry.startsWith('!') && pathFilterMatches(entry, path)) &&
+  !entries.some(entry => entry.startsWith('!') && pathFilterMatches(entry.slice(1), path));
+
 // This contract runs in the source-contracts workflow. A change to any file it reads must run it,
 // on the pull request and again on main, or that change could reopen a cache scope unchecked.
-function assertContractRunsForItsInputs(sourceContracts = read('.github/workflows/source-contracts.yml')) {
+function assertContractRunsForItsInputs(sourceContracts = read(SOURCE_CONTRACTS), pathList = read(PATHS_LIST)) {
   const inputs = ['scripts/tests/engine-cache-scope.test.mjs', 'android/gradle.properties',
     ...ENGINE_WORKFLOWS.map(name => `.github/workflows/${name}`)];
-  const lists = triggerPaths(sourceContracts);
+  const names = triggers(sourceContracts);
+  const filters = triggerPaths(sourceContracts);
   for (const trigger of ['pull_request', 'push']) {
-    assert(lists[trigger]?.length, `source-contracts.yml: ${trigger} has no path filter`);
-    for (const input of inputs) {
-      assert(lists[trigger].some(pattern => pathFilterMatches(pattern, input)),
-        `source-contracts.yml: a ${trigger} change to ${input} must run the cache scope contract`);
-    }
+    assert(names.includes(trigger), `source-contracts.yml must start on ${trigger}`);
+    assert(!filters[trigger], `source-contracts.yml: ${trigger} must not carry a path filter; ${PATHS_LIST} decides`);
+  }
+  const entries = listEntries(pathList);
+  for (const input of inputs) {
+    assert(listSelects(entries, input), `${PATHS_LIST}: a change to ${input} must run the cache scope contract`);
   }
 }
 
@@ -199,20 +210,25 @@ test('every file the cache scope contract reads re-runs it', () => {
   assert(!pathFilterMatches('android/**/*.gradle.kts', 'android/gradle.properties'));
   assert(!pathFilterMatches('android/*.properties', 'android/app/gradle.properties'));
   assert(!pathFilterMatches('android/gradle.properties', 'android/gradle-properties'));
+  assert.deepEqual(listEntries('# note\n\n  a/**  \n!a/b\n'), ['a/**', '!a/b']);
   assertContractRunsForItsInputs();
-  const current = read('.github/workflows/source-contracts.yml');
-  for (const [name, before, after] of [
-    ['gradle.properties dropped from pull requests', '      - "android/gradle.properties"\n', ''],
-    ['the contract itself dropped from pull requests', '      - "scripts/tests/engine-cache-scope.test.mjs"\n', ''],
-    ['workflows dropped from pull requests', '      - ".github/workflows/**"\n', ''],
+  const workflow = read(SOURCE_CONTRACTS);
+  const list = read(PATHS_LIST);
+  for (const [name, entry] of [
+    ['gradle.properties dropped from the path list', 'android/gradle.properties'],
+    ['the contract itself dropped from the path list', 'scripts/tests/engine-cache-scope.test.mjs'],
+    ['workflows dropped from the path list', '.github/workflows/**'],
   ]) {
-    const changed = current.replace(before, after);
-    assert(changed !== current, `${name}: mutation must alter the workflow`);
-    assert.throws(() => assertContractRunsForItsInputs(changed), name);
-    // The same entry in the push list: drop the second occurrence only.
-    const at = current.lastIndexOf(before);
-    assert(at > current.indexOf(before), `${name}: the push list needs its own entry`);
-    assert.throws(() => assertContractRunsForItsInputs(current.slice(0, at) + current.slice(at + before.length)), `${name} (push)`);
+    const changed = list.split('\n').filter(line => line.trim() !== entry).join('\n');
+    assert(changed !== list, `${name}: mutation must alter the path list`);
+    assert.throws(() => assertContractRunsForItsInputs(workflow, changed), name);
+  }
+  assert.throws(() => assertContractRunsForItsInputs(workflow, `${list}\n!android/gradle.properties\n`), 'excluded input');
+  // A path filter back on either trigger would stop the workflow, and so the gate, from reporting.
+  for (const trigger of ['pull_request', 'push']) {
+    const filtered = workflow.replace(new RegExp(`^  ${trigger}:\\n`, 'm'), `  ${trigger}:\n    paths:\n      - "app/**"\n`);
+    assert(filtered !== workflow, `${trigger}: mutation must alter the workflow`);
+    assert.throws(() => assertContractRunsForItsInputs(filtered, list), `${trigger} path filter`);
   }
 });
 

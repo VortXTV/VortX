@@ -1,326 +1,8 @@
 name: Source and subtitle contracts
 on:
   pull_request:
-    paths:
-      - "app/**"
-      - "webapp/**"
-      - "scripts/test-subtitle-source-contracts.sh"
-      - "scripts/test-subtitle-timing-core.sh"
-      - "scripts/test-subtitle-timing-engine-seam.sh"
-      - "scripts/test-subtitle-timing-surface.sh"
-      - "scripts/test-subtitle-timing-purge.sh"
-      - "scripts/tests/test_subtitle_timing_twins.py"
-      - "scripts/tests/subtitle-timing-parity.test.mjs"
-      - "scripts/tests/fixtures/subtitle-timing-contract.json"
-      - "scripts/tests/fixtures/subtitle-timing-vectors.json"
-      - "android/app/src/main/kotlin/com/vortx/android/player/subtitles/SubtitleTimingContract.kt"
-      - "android/app/src/main/res/values/strings.xml"
-      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"
-      - "scripts/test-apple-playback-recovery.sh"
-      - "scripts/test-playback-title-queue.sh"
-      - "scripts/test-native-qr-join.cjs"
-      - "scripts/native-migration-supervisor.cjs"
-      - "scripts/test-profile-selection-read.sh"
-      - "scripts/test-native-facade-lock.sh"
-      - "test/native-facade-lock.mjs"
-      - "scripts/test-legacy-profile-recovery.sh"
-      - "scripts/test-native-playback-snapshot.sh"
-      - "scripts/test-native-library-projection-perf.sh"
-      - "scripts/test-avplayer-recovery-settlement.sh"
-      - "scripts/test-player-skip-chrome.sh"
-      - "scripts/test-apple-playback-profile-lifecycle.sh"
-      - "scripts/test-landscape-backdrop-cache.sh"
-      - "scripts/test-native-transport.sh"
-      - "scripts/test-apple-usenet-admission.sh"
-      - "scripts/test-apple-nzb-operation.sh"
-      - "test/native-transport-redirect.py"
-      - "test/apple-nzb-operation-http.py"
-      - "scripts/test-tv-search-collections.sh"
-      - "scripts/test-addon-selfhosted.sh"
-      - "scripts/test-addon-mutation-failure-presentation.sh"
-      - "scripts/test-apple-parity-contracts.sh"
-      - "scripts/test-source-title-match.sh"
-      - "scripts/test-aether-playback-boundary.sh"
-      - "scripts/test-aether-engine-picker.sh"
-      - "scripts/embed-aether-frameworks.sh"
-      - "scripts/tests/test_embed_aether_permissions.py"
-      - "scripts/build-aether-dovi-tv-simulator.sh"
-      - "scripts/aether-dovi-provider.py"
-      - "scripts/verify-aether-dovi-processed.py"
-      - "scripts/tests/test_aether_dovi_provider.py"
-      - "scripts/verify-protected-apple-aether.py"
-      - "scripts/verify-ci-direct-beta.py"
-      - "scripts/tests/test_protected_apple_aether.py"
-      - "app/project.yml"
-      - "test/fixtures/source-title-match.json"
-      - "test/fixtures/source-row-facts-v1.json"
-      - "scripts/test-source-row-facts.sh"
-      - "scripts/test-apple-player-timeline.sh"
-      - "scripts/test-apple-player-body-churn.mjs"
-      - "scripts/test-player-tick-state.sh"
-      - "scripts/test-playback-progress-hold.sh"
-      - "scripts/test-mac-quit-upload.sh"
-      - "scripts/test-main-thread-hang-watchdog.sh"
-      - "scripts/test-featured-hero-playback-quiet.sh"
-      - "scripts/test-mac-shell-quiet.sh"
-      - "scripts/test-glass-tokens.sh"
-      - "scripts/test-glass-tier.sh"
-      - "docs/design/glass-tokens.json"
-      - "scripts/test-issue240-playback-failures.sh"
-      - "scripts/test-source-continuity-and-seek-intent.sh"
-      - "scripts/test-hls-seek-producer-gate.sh"
-      - "scripts/test-hls-startup-reservation.sh"
-      - "scripts/test-mpv-seek-settlement.sh"
-      - "scripts/test-mpv-manual-subtitle-retirement.sh"
-      - "scripts/test-avplayer-subtitle-clock.sh"
-      - "scripts/test-subtitle-mount-owner.sh"
-      - "test/subtitle-mount-owner-fixture.cjs"
-      - "scripts/test-subtitle-timing-policy.sh"
-      - "scripts/test-sync-derived-document-revisions.sh"
-      - "scripts/test-sync-candidate-read-fence.mjs"
-      - "scripts/test-native-bootstrap-archive.sh"
-      - "scripts/test-account-backup-file.sh"
-      - "scripts/test-account-file-access.sh"
-      - "scripts/test-profile-picker-account.sh"
-      - "scripts/test-profile-picker-tools.sh"
-      - "scripts/test-profile-picker-tools-transfer.sh"
-      - "scripts/test-profile-picker-tools-lan-adapter.sh"
-      - "scripts/test-profile-picker-tools-tv-composition.sh"
-      - "scripts/test-profile-picker-tools-ui-typecheck.py"
-      - "scripts/test-account-file-restore-manager.sh"
-      - "scripts/test-apple-sync-recovery.mjs"
-      - "scripts/test-account-file-local-adoption.sh"
-      - "scripts/test-account-provider-sync-settlement.sh"
-      - "scripts/run-account-provider-sync-settlement.py"
-      - "test/account-provider-sync-settlement-inputs.cjs"
-      - "scripts/run-account-file-local-adoption.py"
-      - "test/account-file-local-adoption-inputs.cjs"
-      - "scripts/run-account-file-restore-manager.py"
-      - "test/account-file-restore-manager-inputs.cjs"
-      - "scripts/test-account-authentication-lifecycle.sh"
-      - "scripts/test-profile-roster-propagation.sh"
-      - "scripts/test-profile-picker-public-seed.sh"
-      - "test/android-profile-picker-startup.test.mjs"
-      - "scripts/test-cw-service-selection.sh"
-      - "scripts/test-home-cw-selection.sh"
-      - "scripts/test-cw-worker-currentness.sh"
-      - "scripts/test-series-sticky-ownership.sh"
-      - "scripts/test-loopback-playback-assertion.sh"
-      - "scripts/test-addon-stream-publication.sh"
-      - "scripts/test-native-preference-acknowledgement.sh"
-      - "scripts/test-binge-language-continuity.sh"
-      - "scripts/test-series-subtitle-continuity.sh"
-      - "scripts/test-ranking-cache-concurrency.sh"
-      - "test/mpv-bounded-child.mjs"
-      - "test/cw-worker-currentness.mjs"
-      - "test/cw-profile-fixture.cjs"
-      - "test/xperience-harness-inputs.cjs"
-      - "scripts/test-episode-source-isolation.sh"
-      - "scripts/test-addon-first-open.sh"
-      - "scripts/check-addon-first-open-recovery.cjs"
-      - "scripts/test-next-preparation-attempt.sh"
-      - "scripts/test-prepared-episode-retention.sh"
-      - "scripts/test-device-playback-memory.sh"
-      - "scripts/test-usenet-release-memory.sh"
-      - "scripts/fixtures/usenet-release-outcomes-v1.json"
-      - "scripts/test-download-account-boundary.sh"
-      - "test/apple-player-timeline-boundaries.test.js"
-      - "test/apple-session-renewal/**"
-      - "test/native-callback-generation.mjs"
-      - "scripts/test-release-orchestration-contracts.sh"
-      - "scripts/test-android-native-release-contracts.sh"
-      - "scripts/test-android-native-sync-host.sh"
-      - "android/native-sync-hosted.init.gradle"
-      - "scripts/test-android-native-selection.sh"
-      - "scripts/fixtures/android-native-selection.gradle"
-      - "scripts/build-stub-engine-xcframeworks.sh"
-      - "scripts/verify-native-engine-abi.sh"
-      - "scripts/verify-native-android-artifacts.sh"
-      - "scripts/tests/release-source-recovery-contract.test.mjs"
-      - "scripts/tests/engine-cache-scope.test.mjs"
-      - "scripts/tests/pinned-ripgrep.test.mjs"
-      - "scripts/install-pinned-ripgrep.sh"
-      - "scripts/generate-native-apple-project.rb"
-      - "scripts/native-apple-swift6-policy.rb"
-      - "scripts/test-native-apple-project.rb"
-      - "scripts/verify-native-apple-package.py"
-      - "scripts/tests/test_native_apple_package.py"
-      - "scripts/build-ffi-xcframework.sh"
-      - "scripts/build-mac-server.sh"
-      - "scripts/tests/test_native_builder_startup.py"
-      - "scripts/tests/test_release_native_snapshot_argv.py"
-      - "scripts/verify-android-release-version.sh"
-      - "scripts/tests/test_android_release_version.py"
-      - "scripts/tests/test_tv_hidden_up_reveal.py"
-      - "scripts/tests/test_player_controls_auto_hide_delay.py"
-      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerScreen.kt"
-      - "scripts/tests/test_top_shelf_plus_contract.py"
-      - "scripts/test-for-you-model.sh"
-      - "workers/vortx-appcast/**"
-      - "android/**/*.gradle.kts"
-      - "android/gradle.properties"
-      - ".github/workflows/**"
   push:
     branches: [main]
-    paths:
-      - "app/**"
-      - "webapp/**"
-      - "scripts/test-subtitle-source-contracts.sh"
-      - "scripts/test-subtitle-timing-core.sh"
-      - "scripts/test-subtitle-timing-engine-seam.sh"
-      - "scripts/test-subtitle-timing-surface.sh"
-      - "scripts/test-subtitle-timing-purge.sh"
-      - "scripts/tests/test_subtitle_timing_twins.py"
-      - "scripts/tests/subtitle-timing-parity.test.mjs"
-      - "scripts/tests/fixtures/subtitle-timing-contract.json"
-      - "scripts/tests/fixtures/subtitle-timing-vectors.json"
-      - "android/app/src/main/kotlin/com/vortx/android/player/subtitles/SubtitleTimingContract.kt"
-      - "android/app/src/main/res/values/strings.xml"
-      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"
-      - "scripts/test-apple-playback-recovery.sh"
-      - "scripts/test-playback-title-queue.sh"
-      - "scripts/test-native-qr-join.cjs"
-      - "scripts/native-migration-supervisor.cjs"
-      - "scripts/test-profile-selection-read.sh"
-      - "scripts/test-native-facade-lock.sh"
-      - "test/native-facade-lock.mjs"
-      - "scripts/test-legacy-profile-recovery.sh"
-      - "scripts/test-native-playback-snapshot.sh"
-      - "scripts/test-native-library-projection-perf.sh"
-      - "scripts/test-avplayer-recovery-settlement.sh"
-      - "scripts/test-player-skip-chrome.sh"
-      - "scripts/test-apple-playback-profile-lifecycle.sh"
-      - "scripts/test-landscape-backdrop-cache.sh"
-      - "scripts/test-native-transport.sh"
-      - "scripts/test-apple-usenet-admission.sh"
-      - "scripts/test-apple-nzb-operation.sh"
-      - "test/native-transport-redirect.py"
-      - "test/apple-nzb-operation-http.py"
-      - "scripts/test-tv-search-collections.sh"
-      - "scripts/test-addon-selfhosted.sh"
-      - "scripts/test-addon-mutation-failure-presentation.sh"
-      - "scripts/test-apple-parity-contracts.sh"
-      - "scripts/test-source-title-match.sh"
-      - "scripts/test-aether-playback-boundary.sh"
-      - "scripts/test-aether-engine-picker.sh"
-      - "scripts/embed-aether-frameworks.sh"
-      - "scripts/tests/test_embed_aether_permissions.py"
-      - "scripts/build-aether-dovi-tv-simulator.sh"
-      - "scripts/aether-dovi-provider.py"
-      - "scripts/verify-aether-dovi-processed.py"
-      - "scripts/tests/test_aether_dovi_provider.py"
-      - "scripts/verify-protected-apple-aether.py"
-      - "scripts/verify-ci-direct-beta.py"
-      - "scripts/tests/test_protected_apple_aether.py"
-      - "app/project.yml"
-      - "test/fixtures/source-title-match.json"
-      - "test/fixtures/source-row-facts-v1.json"
-      - "scripts/test-source-row-facts.sh"
-      - "scripts/test-apple-player-timeline.sh"
-      - "scripts/test-apple-player-body-churn.mjs"
-      - "scripts/test-player-tick-state.sh"
-      - "scripts/test-playback-progress-hold.sh"
-      - "scripts/test-mac-quit-upload.sh"
-      - "scripts/test-main-thread-hang-watchdog.sh"
-      - "scripts/test-featured-hero-playback-quiet.sh"
-      - "scripts/test-mac-shell-quiet.sh"
-      - "scripts/test-glass-tokens.sh"
-      - "scripts/test-glass-tier.sh"
-      - "docs/design/glass-tokens.json"
-      - "scripts/test-issue240-playback-failures.sh"
-      - "scripts/test-source-continuity-and-seek-intent.sh"
-      - "scripts/test-hls-seek-producer-gate.sh"
-      - "scripts/test-hls-startup-reservation.sh"
-      - "scripts/test-mpv-seek-settlement.sh"
-      - "scripts/test-mpv-manual-subtitle-retirement.sh"
-      - "scripts/test-avplayer-subtitle-clock.sh"
-      - "scripts/test-subtitle-mount-owner.sh"
-      - "test/subtitle-mount-owner-fixture.cjs"
-      - "scripts/test-subtitle-timing-policy.sh"
-      - "scripts/test-sync-derived-document-revisions.sh"
-      - "scripts/test-sync-candidate-read-fence.mjs"
-      - "scripts/test-native-bootstrap-archive.sh"
-      - "scripts/test-account-backup-file.sh"
-      - "scripts/test-account-file-access.sh"
-      - "scripts/test-profile-picker-account.sh"
-      - "scripts/test-profile-picker-tools.sh"
-      - "scripts/test-profile-picker-tools-transfer.sh"
-      - "scripts/test-profile-picker-tools-lan-adapter.sh"
-      - "scripts/test-profile-picker-tools-tv-composition.sh"
-      - "scripts/test-profile-picker-tools-ui-typecheck.py"
-      - "scripts/test-account-file-restore-manager.sh"
-      - "scripts/test-apple-sync-recovery.mjs"
-      - "scripts/test-account-file-local-adoption.sh"
-      - "scripts/test-account-provider-sync-settlement.sh"
-      - "scripts/run-account-provider-sync-settlement.py"
-      - "test/account-provider-sync-settlement-inputs.cjs"
-      - "scripts/run-account-file-local-adoption.py"
-      - "test/account-file-local-adoption-inputs.cjs"
-      - "scripts/run-account-file-restore-manager.py"
-      - "test/account-file-restore-manager-inputs.cjs"
-      - "scripts/test-account-authentication-lifecycle.sh"
-      - "scripts/test-profile-roster-propagation.sh"
-      - "scripts/test-profile-picker-public-seed.sh"
-      - "test/android-profile-picker-startup.test.mjs"
-      - "scripts/test-cw-service-selection.sh"
-      - "scripts/test-home-cw-selection.sh"
-      - "scripts/test-cw-worker-currentness.sh"
-      - "scripts/test-series-sticky-ownership.sh"
-      - "scripts/test-loopback-playback-assertion.sh"
-      - "scripts/test-addon-stream-publication.sh"
-      - "scripts/test-native-preference-acknowledgement.sh"
-      - "scripts/test-binge-language-continuity.sh"
-      - "scripts/test-series-subtitle-continuity.sh"
-      - "scripts/test-ranking-cache-concurrency.sh"
-      - "test/mpv-bounded-child.mjs"
-      - "test/cw-worker-currentness.mjs"
-      - "test/cw-profile-fixture.cjs"
-      - "test/xperience-harness-inputs.cjs"
-      - "scripts/test-episode-source-isolation.sh"
-      - "scripts/test-addon-first-open.sh"
-      - "scripts/check-addon-first-open-recovery.cjs"
-      - "scripts/test-next-preparation-attempt.sh"
-      - "scripts/test-prepared-episode-retention.sh"
-      - "scripts/test-device-playback-memory.sh"
-      - "scripts/test-usenet-release-memory.sh"
-      - "scripts/fixtures/usenet-release-outcomes-v1.json"
-      - "scripts/test-download-account-boundary.sh"
-      - "test/apple-player-timeline-boundaries.test.js"
-      - "test/apple-session-renewal/**"
-      - "test/native-callback-generation.mjs"
-      - "scripts/test-release-orchestration-contracts.sh"
-      - "scripts/test-android-native-release-contracts.sh"
-      - "scripts/test-android-native-sync-host.sh"
-      - "android/native-sync-hosted.init.gradle"
-      - "scripts/test-android-native-selection.sh"
-      - "scripts/fixtures/android-native-selection.gradle"
-      - "scripts/build-stub-engine-xcframeworks.sh"
-      - "scripts/verify-native-engine-abi.sh"
-      - "scripts/verify-native-android-artifacts.sh"
-      - "scripts/tests/release-source-recovery-contract.test.mjs"
-      - "scripts/tests/engine-cache-scope.test.mjs"
-      - "scripts/tests/pinned-ripgrep.test.mjs"
-      - "scripts/install-pinned-ripgrep.sh"
-      - "scripts/generate-native-apple-project.rb"
-      - "scripts/native-apple-swift6-policy.rb"
-      - "scripts/test-native-apple-project.rb"
-      - "scripts/verify-native-apple-package.py"
-      - "scripts/tests/test_native_apple_package.py"
-      - "scripts/build-ffi-xcframework.sh"
-      - "scripts/build-mac-server.sh"
-      - "scripts/tests/test_native_builder_startup.py"
-      - "scripts/tests/test_release_native_snapshot_argv.py"
-      - "scripts/verify-android-release-version.sh"
-      - "scripts/tests/test_android_release_version.py"
-      - "scripts/tests/test_tv_hidden_up_reveal.py"
-      - "scripts/tests/test_player_controls_auto_hide_delay.py"
-      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerScreen.kt"
-      - "scripts/tests/test_top_shelf_plus_contract.py"
-      - "scripts/test-for-you-model.sh"
-      - "workers/vortx-appcast/**"
-      - "android/**/*.gradle.kts"
-      - "android/gradle.properties"
-      - ".github/workflows/**"
   workflow_dispatch:
     inputs:
       apple_hotfix_checks:
@@ -348,7 +30,8 @@ concurrency:
   cancel-in-progress: ${{ !inputs.native_media_candidates }}
 jobs:
   apple-policies:
-    if: ${{ !inputs.native_media_candidates && !inputs.apple_hotfix_checks }}
+    needs: changes
+    if: ${{ !inputs.native_media_candidates && !inputs.apple_hotfix_checks && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.run == 'true') }}
     # The production SwiftUI views use SDK 26 glass APIs; exercise them on the same
     # runner generation as Apple packaging instead of the older default SDK.
     runs-on: macos-26-intel
@@ -615,7 +298,8 @@ jobs:
       - run: swiftc -parse-as-library -D VORTX_NO_EMBEDDED_SERVER app/SourcesShared/UsenetProviderCopy.swift app/Tests/UsenetProviderCopyTests.swift -o /tmp/usenet-provider-copy-lite && /tmp/usenet-provider-copy-lite
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
   web:
-    if: ${{ !inputs.native_media_candidates && !inputs.apple_hotfix_checks }}
+    needs: changes
+    if: ${{ !inputs.native_media_candidates && !inputs.apple_hotfix_checks && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -725,3 +409,103 @@ jobs:
     with:
       apple: ${{ inputs.native_media_apple }}
       android: ${{ inputs.native_media_android }}
+
+  # Every pull request and every push to main starts this workflow, so source-contracts-gate always
+  # reports. The suites run only when a path in .github/source-contracts-paths.txt changed: on a pull
+  # request against the first parent of the merge commit, on a push against the commit before it.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide whether the contract suites run
+        id: decide
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            workflow_dispatch) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            pull_request) bash scripts/source-contracts-changed.sh HEAD^1 HEAD >> "$GITHUB_OUTPUT" ;;
+            *) bash scripts/source-contracts-changed.sh "$PUSH_BEFORE" HEAD >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  engine-contracts:
+    needs: changes
+    if: ${{ !inputs.native_media_candidates && !inputs.apple_hotfix_checks && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.run == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.24.0"
+      - run: node --test scripts/tests/engine-cache-scope.test.mjs
+      - run: bash scripts/test-source-contracts-changed.sh
+      - run: ruby scripts/tests/source-contracts-gate.test.rb
+
+  # The one required check. It passes only when changes succeeded, no job failed or was cancelled, and
+  # every suite ran when changes said the suites had to run. Dispatch runs report per job instead.
+  source-contracts-gate:
+    name: source-contracts-gate
+    if: ${{ always() && github.event_name != 'workflow_dispatch' }}
+    needs: [changes, apple-policies, web, apple-hotfix-checks, native-media-candidates, engine-contracts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every contract suite that had to run to pass
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          RUN: ${{ needs.changes.outputs.run }}
+        run: |
+          python3 -I -c '
+          import json, os, sys
+
+          def stop(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          suites = ("apple-policies", "web", "engine-contracts")
+          try:
+              needs = json.loads(os.environ["NEEDS_JSON"])
+          except (KeyError, ValueError) as error:
+              stop(f"cannot read the needed job results: {error}")
+          if not isinstance(needs, dict):
+              stop("the needed job results are not a mapping")
+          run = os.environ.get("RUN", "")
+          results = {name: need.get("result") if isinstance(need, dict) else None for name, need in needs.items()}
+          changes = results.get("changes")
+          problems = []
+          if changes != "success":
+              problems.append(f"changes finished {changes}, so nothing shows which suites had to run")
+          elif run not in ("true", "false"):
+              problems.append(f"changes reported run={run}, expected true or false")
+          for name, result in sorted(results.items()):
+              if name != "changes" and result not in ("success", "skipped"):
+                  problems.append(f"{name} finished {result}")
+          for name in suites:
+              if name not in results:
+                  problems.append(f"{name} is not a needed job")
+              elif run == "true" and results[name] == "skipped":
+                  problems.append(f"{name} was skipped although its inputs changed")
+          for problem in problems:
+              print(f"::error::{problem}")
+          if problems:
+              sys.exit(1)
+          print(f"run={run}; " + ", ".join(f"{name}={result}" for name, result in sorted(results.items())))
+          '

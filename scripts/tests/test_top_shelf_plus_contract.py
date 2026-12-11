@@ -2578,7 +2578,7 @@ def tmdb_hint_contract(tmdb: str) -> None:
         raise ValueError("the hint is not an address on the image host that served the poster")
 
 
-def for_you_test_contract(script: str, test: str, workflow: str) -> None:
+def for_you_test_contract(script: str, test: str, workflow: str, paths: str) -> None:
     """The For You model test builds the real rows model, checks the hand-off on the last delivery, and CI runs it."""
     for needed in ("set -euo pipefail", "grep -q 'static func validateForYouField'",
                    'cp "$dir/preview.swift" app/SourcesShared/ForYouRowsModel.swift "$dir/rows/"',
@@ -2590,8 +2590,8 @@ def for_you_test_contract(script: str, test: str, workflow: str) -> None:
                      r"handedOver\.append\(landing\.interestRowItems\(from: rows,", code)
     if not sink or 'expect(handedOver.last == finalRows, "the final delivery hands the final rows to the shelf")' not in code:
         raise ValueError("the rows test does not check the hand-off on the last delivery of the rows")
-    if workflow.count(PATH_FILTER.format(FOR_YOU_SCRIPT_SOURCE)) != 2:
-        raise ValueError("the workflow does not list the For You model script under both of its path filters")
+    if listed_paths(paths).count(FOR_YOU_SCRIPT_SOURCE) != 1:
+        raise ValueError("the workflow's path list does not list the For You model script once")
     lines = workflow.split("\n")
     runs = [i for i, line in enumerate(lines) if line + "\n" == FOR_YOU_RUN]
     beside = [i for i, line in enumerate(lines) if line + "\n" == RUN_LINE.format(THIS_CONTRACT)]
@@ -2712,20 +2712,24 @@ def _() -> None:
 
 @check("the For You model test checks the hand-off on the last delivery and the workflow runs it")
 def _() -> None:
-    for_you_test_contract(read(FOR_YOU_SCRIPT), read(FOR_YOU_ROWS_TEST), read(WORKFLOW))
+    for_you_test_contract(read(FOR_YOU_SCRIPT), read(FOR_YOU_ROWS_TEST), read(WORKFLOW), read(PATHS_LIST))
 
 
 @check("a For You model test that is never run, never built from the real model, or never checks the last delivery is refused")
 def _() -> None:
     script, test, workflow = read(FOR_YOU_SCRIPT), read(FOR_YOU_ROWS_TEST), read(WORKFLOW)
-    rejects(for_you_test_contract, script, test, changed(workflow, FOR_YOU_RUN, FOR_YOU_RUN.replace("- run: ", "# - run: ")))
-    listed = PATH_FILTER.format(FOR_YOU_SCRIPT_SOURCE)
-    rejects(for_you_test_contract, script, test, workflow.replace(listed, "", 1))
-    rejects(for_you_test_contract, changed(script, '  "$dir/$target/run"\n', "  true\n"), test, workflow)
+    paths = read(PATHS_LIST)
+    rejects(for_you_test_contract, script, test,
+            changed(workflow, FOR_YOU_RUN, FOR_YOU_RUN.replace("- run: ", "# - run: ")), paths)
+    unlisted = "\n".join(line for line in paths.splitlines() if line.strip() != FOR_YOU_SCRIPT_SOURCE)
+    if listed_paths(unlisted) == listed_paths(paths):
+        raise ValueError("expected a path list entry to build a broken copy from")
+    rejects(for_you_test_contract, script, test, workflow, unlisted)
+    rejects(for_you_test_contract, changed(script, '  "$dir/$target/run"\n', "  true\n"), test, workflow, paths)
     rejects(for_you_test_contract, changed(script, 'cp "$dir/preview.swift" app/SourcesShared/ForYouRowsModel.swift "$dir/rows/"',
-                                           'cp "$dir/preview.swift" "$dir/rows/"'), test, workflow)
+                                           'cp "$dir/preview.swift" "$dir/rows/"'), test, workflow, paths)
     rejects(for_you_test_contract, script, changed(test, "landing.interestRowItems(from: rows,",
-                                                   "landing.interestRowItems(from: landing.interestRows,"), workflow)
+                                                   "landing.interestRowItems(from: landing.interestRows,"), workflow, paths)
 
 
 # The shelf's settings on Apple TV
@@ -3994,20 +3998,26 @@ def _() -> None:
 # The workflow runs this contract
 
 WORKFLOW = ROOT / ".github/workflows/source-contracts.yml"
+PATHS_LIST = ROOT / ".github/source-contracts-paths.txt"
 THIS_CONTRACT = "scripts/tests/test_top_shelf_plus_contract.py"
 NEIGHBOUR_CONTRACT = "scripts/tests/test_tv_hidden_up_reveal.py"
-PATH_FILTER = '      - "{}"\n'
 RUN_LINE = "      - run: python3 {}\n"
 
 
-def workflow_contract(workflow: str) -> None:
-    """The source-contracts workflow starts when this file changes, and runs it.
+def listed_paths(paths: str) -> List[str]:
+    """The entries of the workflow's path list: one glob per line, comments and blank lines skipped."""
+    return [line.strip() for line in paths.splitlines() if line.strip() and not line.strip().startswith("#")]
 
-    The file is listed under both path filters, for a pull request and for a push, and is run once, under the
-    same condition as the Python contract beside it. A contract that no workflow runs protects nothing.
+
+def workflow_contract(workflow: str, paths: str) -> None:
+    """The source-contracts workflow runs this contract when this file changes.
+
+    The file is listed once in the workflow's path list, which decides for a pull request and for a push alike,
+    and is run once, under the same condition as the Python contract beside it. A contract that no workflow runs
+    protects nothing.
     """
-    if workflow.count(PATH_FILTER.format(THIS_CONTRACT)) != 2:
-        raise ValueError("the workflow does not list this contract under both of its path filters")
+    if listed_paths(paths).count(THIS_CONTRACT) != 1:
+        raise ValueError("the workflow's path list does not list this contract once")
     lines = workflow.split("\n")
 
     def condition(contract: str) -> str:
@@ -4023,23 +4033,23 @@ def workflow_contract(workflow: str) -> None:
         raise ValueError("this contract does not run under the same condition as the contract beside it")
 
 
-@check("the source-contracts workflow lists this contract under both path filters and runs it")
+@check("the source-contracts workflow lists this contract in its path list and runs it")
 def _() -> None:
-    workflow_contract(read(WORKFLOW))
+    workflow_contract(read(WORKFLOW), read(PATHS_LIST))
 
 
 @check("a workflow that never runs this contract, or does not start when it changes, is refused")
 def _() -> None:
     workflow = read(WORKFLOW)
+    paths = read(PATHS_LIST)
     run = RUN_LINE.format(THIS_CONTRACT)
-    rejects(workflow_contract, changed(workflow, run, run.replace("- run: ", "# - run: ")))
-    listed = PATH_FILTER.format(THIS_CONTRACT)
-    once = workflow.replace(listed, "", 1)
-    if once.count(listed) != 1:
-        raise ValueError("expected two path filter entries to build a broken copy from")
-    rejects(workflow_contract, once)
+    rejects(workflow_contract, changed(workflow, run, run.replace("- run: ", "# - run: ")), paths)
+    unlisted = "\n".join(line for line in paths.splitlines() if line.strip() != THIS_CONTRACT)
+    if listed_paths(unlisted) == listed_paths(paths):
+        raise ValueError("expected a path list entry to build a broken copy from")
+    rejects(workflow_contract, workflow, unlisted)
     always = changed(workflow, run, run + "        if: ${{ always() }}\n")
-    rejects(workflow_contract, always)
+    rejects(workflow_contract, always, paths)
 
 
 def main() -> int:
