@@ -212,10 +212,22 @@ class DirectLinkDisplayGroupsTest {
         assertCallbackAbandonsBeforeRoute(phone, "// Hardware/gesture back pops the player overlay", "BackHandler {", "DisposableEffect(historyIdentity, advanceVm)", "advanceVm?.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "PlayerScreen(\n                    playable = playable,", "onBack = {", "onError = {", "advanceVm?.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "PlayerScreen(\n                    playable = playable,", "onError = {", "// Natural end of the stream", "advanceVm?.abandonPlaybackRoute()")
-        assertCallbackAbandonsBeforeRoute(phone, "UpNextOverlay(", "onCancel = {", "},\n                    )", "advanceVm.abandonPlaybackRoute()")
-        assertCallbackAbandonsBeforeRoute(phone, "ManualSourcePickOverlay(", "onClose = {", "},\n                        )", "advanceVm.abandonPlaybackRoute()")
+        assertCallbackAbandonsBeforeRoute(phone, "UpNextOverlay(\n                        episode = nextEp,", "onCancel = {", "},\n                    )", "advanceVm.abandonPlaybackRoute()")
+        assertCallbackAbandonsBeforeRoute(phone, "ManualSourcePickOverlay(\n                            sources = advanceVm.manualSourceOptions(),", "onClose = {", "},\n                        )", "advanceVm.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "// System Back closes the detail overlay", "BackHandler {", "DetailScreen(", "detailVm.abandonPlaybackRoute()")
         assertCallbackAbandonsBeforeRoute(phone, "DetailScreen(\n                    viewModel = detailVm,", "onBack = {", "// DetailScreen supplies", "detailVm.abandonPlaybackRoute()")
+
+        // The downloaded Up Next offer only answers its choice. A decline returns false, so the player
+        // exits through onBack, which the PlayerScreen onBack check above proves abandons first.
+        val downloadedOfferStart = "downloadedUpNext?.let { (next, choice) ->"
+        assertEquals("Downloaded Up Next offer must have one call site", 1, phone.split(downloadedOfferStart).size - 1)
+        val downloadedOffer = phone.substringAfter(downloadedOfferStart).substringBefore("val nextEp = upNext")
+        assertTrue("Downloaded Up Next cancel must only decline the offer", downloadedOffer.contains("onCancel = { choice.complete(null) },"))
+        assertFalse("A declined downloaded offer must not route around onBack", downloadedOffer.contains("playing = null"))
+        val declinedStart = "if (automatic == null) {"
+        assertEquals("Declined downloaded branch must be unique", 1, phone.split(declinedStart).size - 1)
+        val declined = bracedBlock(phone, phone.indexOf(declinedStart))
+        assertTrue("A declined downloaded offer must hand exit back to the player", declined.content.contains("return@downloadedEnd false"))
 
         val noArgumentRetirement = bracedBlock(viewModel, viewModel.indexOf("fun abandonPlaybackRoute()"))
         assertTrue(noArgumentRetirement.content.contains("abandonPlaybackRoute(preserveRandomEpisodePick = false)"))
@@ -295,6 +307,7 @@ class DirectLinkDisplayGroupsTest {
     ) {
         val scopeIndex = source.indexOf(scopeStart)
         assertTrue("Missing callback scope $scopeStart", scopeIndex >= 0)
+        assertEquals("Ambiguous callback scope $scopeStart", -1, source.indexOf(scopeStart, scopeIndex + 1))
         val startIndex = source.indexOf(callbackStart, scopeIndex + scopeStart.length)
         assertTrue("Missing callback start $callbackStart after $scopeStart", startIndex >= 0)
         val endIndex = source.indexOf(callbackEnd, startIndex + callbackStart.length)
