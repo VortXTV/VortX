@@ -4227,13 +4227,13 @@ enum PlayerLiveContractTests {
                   "reusing: recoveryToken",
               ])
                   && tvStallReload?.contains("if recoveryToken == nil { addedSubURLs = []; addedPooledIDs = [] }") == true)
-        check("wiring: subtitle sync is gated by the exact live capability on both surfaces",
+        check("wiring: subtitle timing is gated by the exact live capability on both surfaces",
               engineContract?.contains("var subtitleDelayAvailable: Bool { get }") == true
                   && engine?.contains("var subtitleDelayAvailable: Bool { externalSubActive }") == true
-                  && playerScreen?.contains("coordinator.player?.subtitleDelayAvailable == true") == true
-                  && tvPlayer?.contains("coordinator.player?.subtitleDelayAvailable == true") == true
-                  && playerScreen?.contains("Sync unavailable · external subtitles only") == true
-                  && tvPlayer?.contains("Sync unavailable · external subtitles only") == true)
+                  && playerScreen?.contains("kind.isExternal || player.subtitleDelayAvailable") == true
+                  && tvPlayer?.contains("kind.isExternal || player.subtitleDelayAvailable") == true
+                  && playerScreen?.contains("SubtitleTimingContract.H_TIMING.text") == true
+                  && tvPlayer?.contains("SubtitleTimingContract.H_TIMING.text") == true)
         check("wiring: the server forwards the configured origin into the remux stream",
               sourceContainsInOrder(server, [
                 "startAtSeconds: Double = 0",

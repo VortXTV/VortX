@@ -6047,7 +6047,8 @@ final class MPVMetalViewController: PlatformViewController {
             Task { @MainActor [weak self] in
                 guard let self, let mounted, self.activeLoadToken == load else { completion(nil); return }
                 self.mountedSubtitleTracks[mount] = mounted
-                self.preparedSubtitleTrackIDs.insert(mounted)
+                // The original file is the subtitle's own row; only prepared corrections stay out of the list.
+                if mount.base != .original { self.preparedSubtitleTrackIDs.insert(mounted) }
                 completion(mounted)
             }
         }
