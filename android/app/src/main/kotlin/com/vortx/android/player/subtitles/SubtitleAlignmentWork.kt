@@ -1,11 +1,15 @@
 package com.vortx.android.player.subtitles
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -14,17 +18,47 @@ import java.util.UUID
 
 /** One bounded CPU query at a time across both Android engines. No owner monitor crosses this work. */
 internal object SubtitleAlignmentWork {
+    /** The whole attempt's wall clock (design 5.2): waiting for the lane counts against it too. */
+    const val DEFAULT_BUDGET_MS = SubtitleTimingContract.ATTEMPT_BUDGET_S * 1000
     private val queryLane = Mutex()
+    // The native call blocks and cannot be interrupted. It runs outside the caller's job so the caller's
+    // wait is bounded by the budget; a late answer is dropped, and the lane stays held until the call ends.
+    private val worker = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    suspend fun align(bytes: ByteArray, reference: List<SubtitleReferenceQuery.Timing>): SubtitleReferenceQuery.Aligned? =
-        withContext(Dispatchers.Default) {
+    suspend fun align(
+        bytes: ByteArray,
+        reference: List<SubtitleReferenceQuery.Timing>,
+        referenceLanguage: String? = null,
+        referenceForced: Boolean? = null,
+        budgetMs: Long = DEFAULT_BUDGET_MS,
+        query: (ByteArray, List<SubtitleReferenceQuery.Timing>) -> ReferenceOutcome = { file, rows ->
+            SubtitleReferenceQuery.align(file, rows, UUID.randomUUID().toString(), referenceLanguage, referenceForced)
+        },
+    ): ReferenceOutcome {
+        if (budgetMs <= 0) return ReferenceOutcome.EngineUnavailable
+        val work = worker.async {
             queryLane.withLock {
                 currentCoroutineContext().ensureActive()
-                val prepared = SubtitleReferenceQuery.align(bytes, reference, UUID.randomUUID().toString())
-                currentCoroutineContext().ensureActive()
-                prepared
+                try {
+                    query(bytes, reference)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    ReferenceOutcome.EngineUnavailable
+                } catch (_: LinkageError) {
+                    ReferenceOutcome.EngineUnavailable
+                }
             }
         }
+        try {
+            val outcome = withTimeoutOrNull(budgetMs) { work.await() } ?: return ReferenceOutcome.EngineUnavailable
+            currentCoroutineContext().ensureActive()
+            return outcome
+        } finally {
+            // Expired or abandoned: whatever the engine says later is never read.
+            if (!work.isCompleted) work.cancel()
+        }
+    }
 }
 
 /**

@@ -6,6 +6,7 @@ import com.vortx.android.player.mpv.seam.MpvReferenceReply
 import com.vortx.android.player.mpv.seam.MpvReferenceClose
 import com.vortx.android.player.mpv.seam.MpvReferenceRequest
 import com.vortx.android.player.mpv.seam.MpvReferenceSession
+import com.vortx.android.player.subtitles.ReferenceOutcome
 import com.vortx.android.player.subtitles.SubtitleAlignmentWork
 import com.vortx.android.player.subtitles.SubtitleReferenceQuery
 import kotlinx.coroutines.CoroutineScope
@@ -116,9 +117,9 @@ internal class MpvAutomaticSubtitleAlignment(
                 val read = await(original::read, attempt)
                 if (read !is MpvReferenceReply.Read) return@run failure(read, admitted())
                 if (!admitted()) return@run PlayerExternalSubtitleSelectionResult.SUPERSEDED
-                val file = SubtitleAlignmentWork.align(externalBytes, read.receipt.cues.map {
+                val file = (SubtitleAlignmentWork.align(externalBytes, read.receipt.cues.map {
                     SubtitleReferenceQuery.Timing(it.startMs, it.endMs)
-                }) ?: return@run PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
+                }) as? ReferenceOutcome.Aligned)?.aligned ?: return@run PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT
                 if (!admitted()) return@run PlayerExternalSubtitleSelectionResult.SUPERSEDED
                 val payload = SubtitleReferenceQuery.payload(file, language)
                     ?: return@run PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT

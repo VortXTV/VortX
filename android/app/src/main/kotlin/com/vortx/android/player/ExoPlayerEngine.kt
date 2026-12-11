@@ -56,6 +56,7 @@ import com.vortx.android.player.subtitles.Media3OwnedSubtitlePresentation
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
 import com.vortx.android.player.subtitles.SubtitleReferencePresentation
 import com.vortx.android.player.subtitles.SubtitleReferenceQuery
+import com.vortx.android.player.subtitles.ReferenceOutcome
 import com.vortx.android.player.subtitles.SubtitleAlignmentWork
 import com.vortx.android.player.subtitles.SubtitleAlignmentFile
 import kotlinx.coroutines.CoroutineScope
@@ -705,9 +706,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
             while (ownsSubtitle(owned) && !capture.isComplete && !capture.isUnavailable) delay(250L)
             if (!ownsSubtitle(owned) || capture.isUnavailable) return@launch
             val reference = exactEmbeddedReference(capture, sourceLoad, language) ?: return@launch
-            val file = SubtitleAlignmentWork.align(prepared.first, reference.first.occurrences.map {
+            val file = (SubtitleAlignmentWork.align(prepared.first, reference.first.occurrences.map {
                 SubtitleReferenceQuery.Timing(it.startUs / 1000L, it.endUs / 1000L)
-            }) ?: return@launch
+            }) as? ReferenceOutcome.Aligned)?.aligned ?: return@launch
             val corrected = withContext(Dispatchers.Default) { SubtitleReferencePresentation.prepare(file) } ?: return@launch
             if (!ownsSubtitle(owned) || !capture.isCurrent(reference.first) || !exactReferenceStillPresent(reference.second) ||
                 !zeroOriginPrimaryPeriod(sourceLoad)) return@launch
@@ -755,9 +756,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                 while (ownsSubtitle(owned) && !capture.isComplete && !capture.isUnavailable) delay(250L)
                 if (!ownsSubtitle(owned) || capture.isUnavailable) return@launch
                 val reference = exactEmbeddedReference(capture, sourceLoad, language) ?: return@launch
-                val file = SubtitleAlignmentWork.align(alignmentBytes, reference.first.occurrences.map {
+                val file = (SubtitleAlignmentWork.align(alignmentBytes, reference.first.occurrences.map {
                     SubtitleReferenceQuery.Timing(it.startUs / 1000L, it.endUs / 1000L)
-                }) ?: return@launch
+                }) as? ReferenceOutcome.Aligned)?.aligned ?: return@launch
                 val corrected = withContext(Dispatchers.Default) { SubtitleReferencePresentation.prepare(file) } ?: return@launch
                 if (!ownsSubtitle(owned) || !capture.isCurrent(reference.first) ||
                     !exactReferenceStillPresent(reference.second) || !zeroOriginPrimaryPeriod(sourceLoad)) return@launch
