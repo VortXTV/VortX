@@ -1486,11 +1486,9 @@ enum TopShelfSnapshotWriter {
         publish(TopShelfSnapshot.Content(items: [], recommended: [], layout: .rows, labels: nil), reason: reason.rawValue)
     }
 
-    /// Writes one content and tells the system when it changed. `reason` is one closed word: the layout reason
-    /// of a composition, or the reason of an empty publication.
     /// Records the recommended titles of a publication once the snapshot holds them, the content written or
-    /// unchanged. An empty recommended part clears the list whatever the write did, because a shorter list can only
-    /// refuse more links. Keeps at most `TopShelfSnapshot.maxRecommended` entries and writes only when the list
+    /// unchanged, as the write reports them: an overflow that dropped the recommended part records none. An empty
+    /// recommended part clears the list whatever the write did, because a shorter list can only refuse more links. Keeps at most `TopShelfSnapshot.maxRecommended` entries and writes only when the list
     /// changed, so an unchanged publication writes nothing to the settings.
     @MainActor
     private static func recordTrailerLedger(_ recommended: [TopShelfSnapshot.Item],
@@ -1510,10 +1508,14 @@ enum TopShelfSnapshotWriter {
         }
     }
 
-    @MainActor
-    private static func publish(_ content: TopShelfSnapshot.Content, reason: String) {
-        let result = TopShelfSnapshot.writeResult(content)
-        recordTrailerLedger(content.recommended, after: result)
+    /// Writes one content and tells the system when it changed. `reason` is one closed word: the layout reason
+    /// of a composition, or the reason of an empty publication. Returns what the file holds after the write, which
+    /// an overflow can make smaller than `content`, or nil when the write failed and the file is as it was.
+    @MainActor @discardableResult
+    private static func publish(_ content: TopShelfSnapshot.Content, reason: String) -> TopShelfSnapshot.Content? {
+        let outcome = TopShelfSnapshot.writeOutcome(content)
+        let result = outcome.result
+        recordTrailerLedger(outcome.content?.recommended ?? content.recommended, after: result)
         if result != .written, reportedWriteResults.insert(result).inserted {
             // Fixed first-seen status, not an error string or a claim about the signer.
             DiagnosticsLog.log("topshelf", "write=\(result.rawValue) group=\(TopShelfSnapshot.appGroupSource.rawValue)")
@@ -1522,17 +1524,19 @@ enum TopShelfSnapshotWriter {
             reportedGroupSource = true
             DiagnosticsLog.log("topshelf", "group=\(TopShelfSnapshot.appGroupSource.rawValue) source=\(TopShelfSnapshot.appGroupResolutionSource) decision=\(TopShelfSnapshot.appGroupResolutionDecision) candidates=\(TopShelfSnapshot.appGroupCandidateCount)")
         }
-        guard contentNotification.shouldNotify(after: result) else { return }
+        guard contentNotification.shouldNotify(after: result) else { return outcome.content }
         TVTopShelfContentProvider.topShelfContentDidChange()
         if result == .unchanged {
             DiagnosticsLog.log("topshelf", "refresh requested for retained snapshot")
-            return
+            return outcome.content
         }
-        // Closed words and counts only, never a title, an id or an address. The counts are those of the composed
-        // content; an overflow can write fewer, and the reader's own log line says what it shows.
-        let wide = (content.items + content.recommended).filter { (item: TopShelfSnapshot.Item) -> Bool in
+        // Closed words and counts only, never a title, an id or an address. The counts are those of the content
+        // written, which an overflow can make smaller than the content composed.
+        let written = outcome.content ?? content
+        let wide = (written.items + written.recommended).filter { (item: TopShelfSnapshot.Item) -> Bool in
             item.wide != nil
         }.count
-        DiagnosticsLog.log("topshelf", "published snapshot layout=\(content.layout.rawValue) reason=\(reason) cw=\(content.items.count) rec=\(content.recommended.count) wide=\(wide)")
+        DiagnosticsLog.log("topshelf", "published snapshot layout=\(written.layout.rawValue) reason=\(reason) cw=\(written.items.count) rec=\(written.recommended.count) wide=\(wide)")
+        return outcome.content
     }
 }

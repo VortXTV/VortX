@@ -1505,6 +1505,24 @@ do {
     check(TopShelfSnapshot.readResult(from: file).recommended.isEmpty && TopShelfSnapshot.readResult(from: file).status == .ready,
           "the reader sees the Continue Watching part alone after the second step")
     check(TopShelfSnapshot.writeResult(bulky, to: file) == .unchanged, "an unchanged second-step projection does not churn the cache")
+    let bulkyOutcome = TopShelfSnapshot.writeOutcome(bulky, to: file)
+    check(bulkyOutcome.result == .unchanged && bulkyOutcome.content?.recommended.isEmpty == true
+            && bulkyOutcome.content?.items == heavyItems.map(withoutSummary),
+          "the outcome of a write names what the file holds: no recommended titles once overflow dropped them")
+    try? FileManager.default.removeItem(at: file)
+    let droppedOutcome = TopShelfSnapshot.writeOutcome(bulky, to: file)
+    check(droppedOutcome.result == .written && droppedOutcome.content?.recommended.isEmpty == true
+            && droppedOutcome.content == TopShelfSnapshot.Content(items: heavyItems.map(withoutSummary), recommended: [],
+                                                                  layout: .spotlight, labels: labels),
+          "a written overflow reports the smaller content it wrote, not the content it was asked for")
+    let plainContent = TopShelfSnapshot.Content(items: continuing, recommended: suggested, layout: .rows, labels: labels)
+    let plainOutcome = TopShelfSnapshot.writeOutcome(plainContent, to: file)
+    check(plainOutcome.result == .written && plainOutcome.content == plainContent,
+          "a write that fits reports the content it was asked for")
+    let failedOutcome = TopShelfSnapshot.writeOutcome(plainContent, to: URL(string: "https://fixture.invalid/top-shelf.json")!)
+    check(failedOutcome.result == .invalidDestination && failedOutcome.content == nil,
+          "a write that fails reports no content, because the file still holds what it held before")
+    _ = TopShelfSnapshot.writeResult(bulky, to: file)
 
     let bulkyItems = (0..<TopShelfSnapshot.maxItems).map { index in
         TopShelfSnapshot.Item(id: "tt700000\(index)", type: index.isMultiple(of: 2) ? "movie" : "series",

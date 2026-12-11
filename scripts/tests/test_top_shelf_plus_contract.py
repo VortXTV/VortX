@@ -389,7 +389,7 @@ PLAN_IMPORTS = ("Foundation", "CryptoKit")
 LONG_DASHES = ("\u2013", "\u2014")
 PLAN_OUTSIDE_STATE = ("FileManager", "UserDefaults", "Bundle", "ProcessInfo", "URLSession", "NotificationCenter",
                       "DispatchQueue", "Task", "MainActor", "containerURL", "appGroupID", "appGroupSource",
-                      "readResult", "writeResult")
+                      "readResult", "writeResult", "writeOutcome")
 GATE = "static func gate(_ input: GateInput) -> Gate {\n"
 EXTENSION_TARGET = "VortXTopShelf"
 EXTENSION_SOURCES = ["SourcesTV/TopShelfExtension/ContentProvider.swift", "SourcesShared/TopShelfSnapshot.swift"]
@@ -1335,7 +1335,7 @@ FETCHER_NEVER = ("MainActor", "DispatchQueue", "OperationQueue", "Thread", "Noti
                  "UserDefaults", "Bundle", "ProcessInfo", "containerURL", "appGroupID", "appGroupSource", "FileManager",
                  "removeItem", "moveItem", "copyItem", "replaceItemAt", "rename", "unlink", "createDirectory",
                  "commitWideArtwork", "pruneWideArtwork", "clearWideArtworkCache", "storeArtwork", "writeResult",
-                 "TopShelfSnapshotWriter")
+                 "writeOutcome", "TopShelfSnapshotWriter")
 TASK_STARTED = re.compile(r"(?<![A-Za-z0-9_.])Task\s*[({]")
 SHARED_SESSION = re.compile(r"URLSession\s*\.\s*shared(?![A-Za-z0-9_])")
 SESSION_MADE = re.compile(r"(?<![A-Za-z0-9_.])URLSession\s*\(")
@@ -1678,7 +1678,8 @@ def empty_publication_contract(writer: str, plan: str) -> None:
     declarations = re.findall(r"\bfunc\s+publish\s*\(([^)]*)\)", code)
     if len(declarations) != 1 or not declarations[0].strip().startswith("_ content: TopShelfSnapshot.Content"):
         raise ValueError("publish is not the one function that takes a whole content")
-    if [squeeze(argument) for _, argument in calls(code, "writeResult")] != ["content"]:
+    writes = calls(code, "writeResult") + calls(code, "writeOutcome")
+    if [squeeze(argument) for _, argument in writes] != ["content"]:
         raise ValueError("the writer writes something other than the one content publish is given")
     for index, _ in calls(code, "publish"):
         if enclosing(code, index) not in ("composeAndPublish", "publishEmpty"):
@@ -3052,8 +3053,8 @@ LEDGER_RECORD_BODY = ("guard recommended.isEmpty || result == .written || result
                       "guard (defaults.stringArray(forKey: trailerLedgerKey) ?? []) != ledger else { return } "
                       "if ledger.isEmpty { defaults.removeObject(forKey: trailerLedgerKey) } "
                       "else { defaults.set(ledger, forKey: trailerLedgerKey) }")
-LEDGER_AFTER_WRITE = ("let result = TopShelfSnapshot.writeResult(content) "
-                      "recordTrailerLedger(content.recommended, after: result)")
+LEDGER_AFTER_WRITE = ("let outcome = TopShelfSnapshot.writeOutcome(content) let result = outcome.result "
+                      "recordTrailerLedger(outcome.content?.recommended ?? content.recommended, after: result)")
 PUBLISH_FUNCTION = "private static func publish(_ content: TopShelfSnapshot.Content, reason: String)"
 IS_PUBLISHED = "static func isPublishedRecommendation(type: String, id: String) -> Bool"
 
@@ -3163,8 +3164,9 @@ def link_claim_contract(root: str, router: str, detail: str, sources: Dict[str, 
 def trailer_ledger_contract(writer: str) -> None:
     """A trailer link is checked against what this app itself last published as recommended.
 
-    The list is recorded right after each write, from the recommended part of that content: when the snapshot holds
-    it, or when that part is empty, which can only narrow the list. It keeps at most eight entries and is written
+    The list is recorded right after each write, from the recommended part the write reports the file now holds,
+    which an overflow can leave empty, or, when the write failed, from the part asked for only when that is empty,
+    which can only narrow the list. It keeps at most eight entries and is written
     only when it changed, so an unchanged publication writes nothing to the settings.
     """
     code = scan(writer, keep_literals=False)
@@ -3256,7 +3258,9 @@ def _() -> None:
                                                      " != ledger else { return }\n", ""))
     rejects(trailer_ledger_contract, changed(writer, "return ledger.prefix(TopShelfSnapshot.maxRecommended).contains(",
                                              "return ledger.contains("))
-    rejects(trailer_ledger_contract, changed(writer, "        recordTrailerLedger(content.recommended, after: result)\n", ""))
+    record = "        recordTrailerLedger(outcome.content?.recommended ?? content.recommended, after: result)\n"
+    rejects(trailer_ledger_contract, changed(writer, record, ""))
+    rejects(trailer_ledger_contract, changed(writer, record, "        recordTrailerLedger(content.recommended, after: result)\n"))
 
 
 @check("no deeplink log line in the shell uses a title id")

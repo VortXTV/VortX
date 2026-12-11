@@ -1209,6 +1209,14 @@ enum TopShelfSnapshot {
         case written, unchanged, noContainer, invalidDestination, encodingFailed, writeFailed
     }
 
+    /// What one write did and what the file holds after it: for `written` and `unchanged`, the content now in the
+    /// file, which an overflow can make smaller than the content asked for (no summaries, no recommended part, or
+    /// compacted rows); nil for any other result, because the file still holds whatever it held before.
+    struct WriteOutcome: Equatable, Sendable {
+        let result: WriteResult
+        let content: Content?
+    }
+
     struct ContentNotification {
         private var didNotify = false
 
@@ -1236,21 +1244,31 @@ enum TopShelfSnapshot {
 
     /// Replace the snapshot with one content: both parts, the layout and the labels.
     static func writeResult(_ content: Content) -> WriteResult {
-        guard let container = containerURL else { return .noContainer }
-        return writeResult(content, inContainer: container)
+        writeOutcome(content).result
+    }
+
+    /// The same write, reporting what the file holds after it.
+    static func writeOutcome(_ content: Content) -> WriteOutcome {
+        guard let container = containerURL else { return WriteOutcome(result: .noContainer, content: nil) }
+        return writeOutcome(content, inContainer: container)
     }
 
     /// The app-side publication into one group container. The cache folder is created when the system has not
     /// made it yet; a failure there surfaces as the write's own `writeFailed`.
     static func writeResult(_ content: Content, inContainer container: URL) -> WriteResult {
+        writeOutcome(content, inContainer: container).result
+    }
+
+    /// The same publication into one group container, reporting what the file holds after it.
+    static func writeOutcome(_ content: Content, inContainer container: URL) -> WriteOutcome {
         try? FileManager.default.createDirectory(at: storageDirectoryURL(inContainer: container),
                                                  withIntermediateDirectories: true)
-        let result = writeResult(content, to: snapshotFileURL(inContainer: container))
+        let outcome = writeOutcome(content, to: snapshotFileURL(inContainer: container))
         // Not tied to the outcome. A clear can report `unchanged` (the cache folder already holds the empty
         // shelf after a downgrade and a second update) or fail in the cache folder, and neither may leave rows
         // behind at the root. Once the copy is gone this is two lookups of names that do not exist.
         removeEarlierRootCopy(inContainer: container)
-        return result
+        return outcome
     }
 
     /// Builds up to 0.5.7 published at the container root. A signer's group can be shared with other apps, so
@@ -1271,7 +1289,13 @@ enum TopShelfSnapshot {
     }
 
     static func writeResult(_ content: Content, to url: URL) -> WriteResult {
-        guard url.isFileURL else { return .invalidDestination }
+        writeOutcome(content, to: url).result
+    }
+
+    /// The one write every form above ends in, reporting what the file holds after it.
+    static func writeOutcome(_ content: Content, to url: URL) -> WriteOutcome {
+        func failed(_ result: WriteResult) -> WriteOutcome { WriteOutcome(result: result, content: nil) }
+        guard url.isFileURL else { return failed(.invalidDestination) }
         var bounded = Content(items: Array(content.items.prefix(maxItems)),
                               recommended: Array(content.recommended.prefix(maxRecommended)),
                               layout: content.layout, labels: content.labels)
@@ -1281,19 +1305,21 @@ enum TopShelfSnapshot {
         // A failed read is not evidence of an already-empty file: an explicit [] must still clear
         // a malformed/oversized prior publication on sign-out, profile change or feature-off.
         let previous = readPayload(from: url)?.content
-        if let previous, bounded == previous { return .unchanged }
+        if let previous, bounded == previous { return WriteOutcome(result: .unchanged, content: bounded) }
         let writtenAt = Date()
-        guard var data = try? encoder.encode(Payload(content: bounded, writtenAt: writtenAt)) else { return .encodingFailed }
+        guard var data = try? encoder.encode(Payload(content: bounded, writtenAt: writtenAt)) else {
+            return failed(.encodingFailed)
+        }
         if data.count > maxSnapshotBytes {
-            guard let fitted = fittingByteCeiling(bounded, writtenAt: writtenAt) else { return .encodingFailed }
+            guard let fitted = fittingByteCeiling(bounded, writtenAt: writtenAt) else { return failed(.encodingFailed) }
             bounded = fitted.content
-            if let previous, bounded == previous { return .unchanged }
+            if let previous, bounded == previous { return WriteOutcome(result: .unchanged, content: bounded) }
             data = fitted.data
         }
         // Atomic: the extension can be reading this file in another process at any moment, and a
         // torn read would decode to nothing (harmless, but it would blank the shelf for a cycle).
-        do { try data.write(to: url, options: .atomic) } catch { return .writeFailed }
-        return .written
+        do { try data.write(to: url, options: .atomic) } catch { return failed(.writeFailed) }
+        return WriteOutcome(result: .written, content: bounded)
     }
 
     /// The projection of an oversized content that fits `maxSnapshotBytes`, with its encoded bytes.
