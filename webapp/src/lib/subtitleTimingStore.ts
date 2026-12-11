@@ -3,7 +3,9 @@
 // SUBTITLE_TIMING_STORE_KEY through the scoped key scheme in store.ts: the owner, each local profile and each
 // account profile slot read only their own records. At most WEB_MEMORY_MAX_ENTRIES per profile, oldest saved
 // first out. Not synced and not in a backup (store.ts BACKUP_KEYS does not list it). A deleted local profile's
-// value is removed by profiles.ts deleteProfile; a profile switch removes nothing.
+// value is removed by profiles.ts deleteProfile; a profile switch removes nothing. Every saved timing on the
+// browser goes at the account boundary (purgeAllSubtitleTiming, called by account.ts): the owner uses the base
+// key in every account, so the next account would otherwise read the previous account's timing.
 //
 // Only what the timing machine needs is stored: the hand value, its base, and a clock for eviction. A subtitle
 // key is a kind prefix and a hash or id (design 5.9), and timingKey refuses anything else, so no subtitle
@@ -66,6 +68,29 @@ export function saveTiming(key: string | null, record: TimingRecord | null): voi
     evictOldest(records);
   }
   writeStore(storageKey, records);
+}
+
+/** Remove every saved timing on this browser: the owner's, every local profile's and every account profile
+ *  slot's (design 5.9 account purge). For sign-out and adoption by a different account only; a relaunch that
+ *  restores the session, the same account signing in again and a profile switch keep them. Storage that refuses
+ *  leaves what it holds. */
+export function purgeAllSubtitleTiming(): void {
+  const owned: string[] = [];
+  try {
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index);
+      if (key === SUBTITLE_TIMING_STORE_KEY || key?.startsWith(`${SUBTITLE_TIMING_STORE_KEY}.`)) owned.push(key);
+    }
+  } catch {
+    return;
+  }
+  for (const key of owned) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // Storage disabled: nothing more can be removed now.
+    }
+  }
 }
 
 // ---- Validation ---------------------------------------------------------------------------------------
