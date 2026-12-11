@@ -17,8 +17,9 @@ import Foundation
 /// signed-out device. Each boundary writes that record only after the owner it names is durable, and a
 /// launch compares it with the saved session, so a sign-out or an adoption that is cut short between its
 /// saved step and its published step is settled at the next launch, while what a signed-out device
-/// remembers stays its own. A purge records the memory as nobody's (`unclaimedOwner`), so a missing record
-/// only ever means a build that recorded no owner wrote the memory. That build kept it for whoever's
+/// remembers stays its own. A purge records the memory as nobody's (`unclaimedOwner`) before it forgets
+/// anything and never removes that record, so a missing record only ever means a build that recorded no
+/// owner wrote the memory, also after a purge that stopped part way. That build kept it for whoever's
 /// session was saved, so the first launch after the update claims it for the saved session as it is.
 @MainActor
 enum DevicePlaybackMemory {
@@ -37,12 +38,14 @@ enum DevicePlaybackMemory {
 
     /// The account boundary. Forgets the whole class for every profile that ever used this device: the next
     /// account reuses the owner profile id, and a profile that left the roster leaves its keys behind. The
-    /// owner record goes with it, and the memory is recorded as nobody's until a claim names its owner.
+    /// memory is recorded as nobody's first, until a claim names its owner, and that record is never removed:
+    /// a purge that stops part way, as a process that dies in it does, leaves memory the next launch forgets,
+    /// never memory with no owner record, which it would take for memory from before the update and keep.
     static func purge(defaults: UserDefaults = .standard) {
-        remove(from: defaults) { key in
-            key == ownerKey || deviceKeys.contains(key) || profileKeyPrefixes.contains { key.hasPrefix($0) }
-        }
         defaults.set(unclaimedOwner, forKey: ownerKey)
+        remove(from: defaults) { key in
+            deviceKeys.contains(key) || profileKeyPrefixes.contains { key.hasPrefix($0) }
+        }
     }
 
     /// The published sign-out. The account's memory goes, and the device is recorded as signed out, so

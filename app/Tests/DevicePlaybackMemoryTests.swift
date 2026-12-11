@@ -15,7 +15,10 @@
 //      signed-out device remembers stays its own across launches;
 //   7. memory a build that recorded no owner wrote (no owner record at all) is the saved session's, as
 //      that build treated it: the first launch after the update claims it and forgets nothing. A purge
-//      records the memory as nobody's, so a missing record can only mean that build wrote it.
+//      records the memory as nobody's, so a missing record can only mean that build wrote it;
+//   8. a purge records the memory as nobody's before it forgets anything and never removes that record, so
+//      a purge that stops part way, as a process that dies in it does, is never taken for memory from
+//      before the update: the next launch forgets what it left, whichever session it restores.
 
 import Foundation
 
@@ -37,6 +40,35 @@ struct PlaybackMeta: Hashable {
     let poster: String?
     let season: Int?
     let episode: Int?
+}
+
+/// This process's standard defaults, except that writes stop after `budget` of them: what a process that
+/// dies part way through a purge leaves behind for the next launch.
+private final class StoppingDefaults: UserDefaults, @unchecked Sendable {
+    private var budget: Int
+    private(set) var writes = 0
+
+    init(budget: Int) {
+        self.budget = budget
+        super.init(suiteName: nil)!
+    }
+
+    private func spend() -> Bool {
+        guard budget > 0 else { return false }
+        budget -= 1
+        writes += 1
+        return true
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        guard spend() else { return }
+        super.set(value, forKey: defaultName)
+    }
+
+    override func removeObject(forKey defaultName: String) {
+        guard spend() else { return }
+        super.removeObject(forKey: defaultName)
+    }
 }
 
 // MARK: - Fixtures
@@ -334,6 +366,41 @@ struct DevicePlaybackMemoryTests {
         expect(!DevicePlaybackMemory.profileKeyPrefixes.contains { DevicePlaybackMemory.ownerKey.hasPrefix($0) }
                 && !DevicePlaybackMemory.deviceKeys.contains(DevicePlaybackMemory.ownerKey),
                "the owner record is not one of the purged families' own keys")
+
+        // 8. A purge that stops part way, as a process that dies in it does.
+        func accountMemory() {
+            Fixture.removeEverything()
+            Fixture.populate()
+            DevicePlaybackMemory.claim(accountID: "account-a", defaults: defaults)
+        }
+        accountMemory()
+        let whole = StoppingDefaults(budget: .max)
+        DevicePlaybackMemory.purge(defaults: whole)
+        let writes = whole.writes
+        expect(writes > 2 && Fixture.isEmpty() && Fixture.stamp == DevicePlaybackMemory.unclaimedOwner,
+               "a purge that runs to the end forgets the memory and records it as nobody's")
+        accountMemory()
+        DevicePlaybackMemory.purge(defaults: StoppingDefaults(budget: 1))
+        LastStreamStore.invalidateCache()
+        expect(Fixture.stamp == DevicePlaybackMemory.unclaimedOwner && Fixture.isIntact(),
+               "the first thing a purge writes is the memory recorded as nobody's, before it forgets anything")
+        // Stopped after the owner write and after each removal, the next launch restores no session, the account
+        // the memory was purged for, or another account. Whatever is left is never adopted as that session's.
+        for saved in [nil, "account-a", "account-b"] as [String?] {
+            var adopted: [Int] = []
+            for stop in 1..<writes {
+                accountMemory()
+                DevicePlaybackMemory.purge(defaults: StoppingDefaults(budget: stop))
+                // The next launch is a new process: nothing of this one's in-memory view is left.
+                LastStreamStore.invalidateCache()
+                let forgot = DevicePlaybackMemory.reconcile(savedAccountID: saved, defaults: defaults)
+                if !forgot || !Fixture.isEmpty() || Fixture.stamp != (saved ?? DevicePlaybackMemory.signedOutOwner) {
+                    adopted.append(stop)
+                }
+            }
+            expect(adopted.isEmpty,
+                   "a purge stopped after any of its first \(writes - 1) writes is forgotten by the next launch, never adopted (saved session: \(saved ?? "none"), adopted after: \(adopted))")
+        }
 
         // `exit` skips deferred work, so the values this run wrote are removed here on both outcomes.
         Fixture.removeEverything()
