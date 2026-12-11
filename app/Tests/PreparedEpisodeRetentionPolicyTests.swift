@@ -1036,6 +1036,229 @@ struct PreparedEpisodeRetentionPolicyTests {
             ),
             "a tvOS head that came back short of its 32 MiB is refused"
         )
+
+        /// Completes `attempt` when the policy launched one; nil when it launched nothing.
+        func completeIfLaunched(
+            _ policy: inout PreparedEpisodeAttemptPolicy,
+            _ attempt: PreparedEpisodeAttemptPolicy.Attempt?,
+            succeeded: Bool,
+            now: TimeInterval
+        ) -> PreparedEpisodeAttemptPolicy.Completion? {
+            guard let attempt else { return nil }
+            return policy.complete(attempt, succeeded: succeeded, now: now)
+        }
+
+        // A retained raw torrent is re-warmed once inside the near credits window. Its engine keeps no demand
+        // once a warm read ends, so its peers idle until the advance opens it; one same-source re-warm in the
+        // last 100 s reads the head again plus a bounded tail.
+        var keepWarm = PreparedEpisodeAttemptPolicy()
+        let keepWarmFirst = keepWarm.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        expect(
+            completeIfLaunched(&keepWarm, keepWarmFirst, succeeded: true, now: 10) == .ready,
+            "the raw torrent becomes the ready value"
+        )
+        let keepWarmTransport = keepWarm.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 750, retainedIsRawTorrent: true
+        )
+        expect(
+            keepWarmTransport?.refreshesReadyValue == true && keepWarmTransport?.nearCredits == false,
+            "the 75 percent window re-warms the 740 s old raw torrent as before"
+        )
+        expect(
+            completeIfLaunched(&keepWarm, keepWarmTransport, succeeded: true, now: 760) == .ready,
+            "the 75 percent re-warm renews the value"
+        )
+        expect(
+            keepWarm.evaluate(
+                targetEpisodeID: "show:1:2", position: 899, duration: 1_000, now: 899, retainedIsRawTorrent: true
+            ) == nil,
+            "after the 75 percent window settles nothing runs before the last 100 s"
+        )
+        let keepWarmCredits = keepWarm.evaluate(
+            targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 900, retainedIsRawTorrent: true
+        )
+        expect(
+            keepWarmCredits?.refreshesReadyValue == true && keepWarmCredits?.nearCredits == true
+                && keepWarmCredits?.sequence == 3,
+            "inside the last 100 s the retained raw torrent is re-warmed in place once"
+        )
+        expect(
+            keepWarmCredits?.preparationRequest(protectedTorrentHash: nil).nearCredits == true,
+            "the keep warm request tells the preparer to read the tail as well as the head"
+        )
+        expect(
+            completeIfLaunched(&keepWarm, keepWarmCredits, succeeded: true, now: 906) == .ready
+                && keepWarm.readyAt == 906,
+            "a completed keep warm renews the retained value"
+        )
+        expect(
+            keepWarm.evaluate(
+                targetEpisodeID: "show:1:2", position: 910, duration: 1_000, now: 910, retainedIsRawTorrent: true
+            ) == nil
+                && keepWarm.evaluate(
+                    targetEpisodeID: "show:1:2", position: 990, duration: 1_000, now: 990, retainedIsRawTorrent: true
+                ) == nil,
+            "then nil on every later tick: exactly one keep warm per target"
+        )
+
+        var keepWarmMissed = PreparedEpisodeAttemptPolicy()
+        let missedFirst = keepWarmMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmMissed, missedFirst, succeeded: true, now: 10)
+        let missedTransport = keepWarmMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 750, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmMissed, missedTransport, succeeded: true, now: 760)
+        let missedCredits = keepWarmMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 905, duration: 1_000, now: 905, retainedIsRawTorrent: true
+        )
+        expect(
+            completeIfLaunched(&keepWarmMissed, missedCredits, succeeded: false, now: 915) == .keptPrevious
+                && keepWarmMissed.ready && keepWarmMissed.readyAt == 760,
+            "a keep warm that proves nothing keeps the retained value as it was"
+        )
+        expect(
+            keepWarmMissed.evaluate(
+                targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 950, retainedIsRawTorrent: true
+            ) == nil,
+            "a failed keep warm is not retried"
+        )
+
+        var keepWarmHTTP = PreparedEpisodeAttemptPolicy()
+        let httpFirst = keepWarmHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0
+        )
+        _ = completeIfLaunched(&keepWarmHTTP, httpFirst, succeeded: true, now: 10)
+        let httpTransport = keepWarmHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 750
+        )
+        _ = completeIfLaunched(&keepWarmHTTP, httpTransport, succeeded: true, now: 760)
+        expect(
+            keepWarmHTTP.evaluate(
+                targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 900, retainedIsRawTorrent: false
+            ) == nil
+                && keepWarmHTTP.evaluate(
+                    targetEpisodeID: "show:1:2", position: 990, duration: 1_000, now: 990, retainedIsRawTorrent: false
+                ) == nil,
+            "a retained HTTP value gets no near credits keep warm"
+        )
+
+        var keepWarmSeek = PreparedEpisodeAttemptPolicy()
+        let seekFirst = keepWarmSeek.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmSeek, seekFirst, succeeded: true, now: 10)
+        let seekCredits = keepWarmSeek.evaluate(
+            targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 600, retainedIsRawTorrent: true
+        )
+        expect(
+            seekCredits?.refreshesReadyValue == true && seekCredits?.nearCredits == true,
+            "a viewer who seeks straight into the credits gets one re-warm that also keeps the torrent warm"
+        )
+        _ = completeIfLaunched(&keepWarmSeek, seekCredits, succeeded: true, now: 605)
+        expect(
+            keepWarmSeek.evaluate(
+                targetEpisodeID: "show:1:2", position: 960, duration: 1_000, now: 610, retainedIsRawTorrent: true
+            ) == nil,
+            "that one re-warm is the keep warm: no second re-warm follows"
+        )
+
+        var keepWarmLate = PreparedEpisodeAttemptPolicy()
+        let keepWarmLateFirst = keepWarmLate.evaluate(
+            targetEpisodeID: "show:1:2", position: 920, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmLate, keepWarmLateFirst, succeeded: true, now: 20)
+        expect(
+            keepWarmLate.evaluate(
+                targetEpisodeID: "show:1:2", position: 940, duration: 1_000, now: 20, retainedIsRawTorrent: true
+            ) == nil,
+            "a raw torrent that became ready seconds ago is not re-warmed by the transport window"
+        )
+        let lateKeepWarm = keepWarmLate.evaluate(
+            targetEpisodeID: "show:1:2", position: 941, duration: 1_000, now: 21, retainedIsRawTorrent: true
+        )
+        expect(
+            lateKeepWarm?.refreshesReadyValue == true && lateKeepWarm?.nearCredits == true,
+            "it still gets its one keep warm, which adds the tail read its preparation did not do"
+        )
+        var keepWarmDead = PreparedEpisodeAttemptPolicy()
+        let deadTorrentFirst = keepWarmDead.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmDead, deadTorrentFirst, succeeded: true, now: 10)
+        let deadTorrentTransport = keepWarmDead.evaluate(
+            targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 750, retainedIsRawTorrent: true
+        )
+        _ = completeIfLaunched(&keepWarmDead, deadTorrentTransport, succeeded: false, now: 760)
+        keepWarmDead.retainedValueDied()
+        expect(
+            keepWarmDead.evaluate(
+                targetEpisodeID: "show:1:2", position: 960, duration: 1_000, now: 950, retainedIsRawTorrent: true
+            ) == nil,
+            "a dead retained link gets no keep warm"
+        )
+
+        // The keep warm reads a bounded tail after the head, so end-of-file container reads are on disk too.
+        let fileLength = 734_003_200
+        let keepWarmTail = 4 * 1_024 * 1_024
+        expect(PreparedTorrentAdmissionPolicy.keepWarmTailBytes == keepWarmTail, "the keep warm tail is 4 MiB")
+        expect(
+            PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: fileLength, headBytes: warmHead)
+                == (fileLength - keepWarmTail)...(fileLength - 1),
+            "the tail range is the last 4 MiB of the file"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: 10 * 1_024 * 1_024, headBytes: warmHead)
+                == warmHead...(10 * 1_024 * 1_024 - 1),
+            "the tail never re-reads bytes the head already covered"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: warmHead, headBytes: warmHead) == nil
+                && PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: nil, headBytes: warmHead) == nil
+                && PreparedTorrentAdmissionPolicy.keepWarmTailRange(totalLength: fileLength, headBytes: -1) == nil,
+            "no tail read when the head covered the file or the size is unknown"
+        )
+
+        // tvOS keeps its prepared raw torrent warm under the same window, once per prepared value.
+        expect(
+            PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: true, alreadyKeptWarm: false, position: 900, duration: 1_000
+            ),
+            "a warmed raw torrent is kept warm inside the last 100 s"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: true, alreadyKeptWarm: false, position: 899, duration: 1_000
+            )
+                && !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                    warmedRawTorrent: true, alreadyKeptWarm: true, position: 950, duration: 1_000
+                )
+                && !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                    warmedRawTorrent: false, alreadyKeptWarm: false, position: 950, duration: 1_000
+                ),
+            "not before the window, not twice, and never for a value that is not a warmed raw torrent"
+        )
+        expect(
+            PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: true, alreadyKeptWarm: false, position: 300, duration: 0
+            )
+                && !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                    warmedRawTorrent: true, alreadyKeptWarm: false, position: 299, duration: 0
+                ),
+            "a durationless stream uses the five minute credits gate"
+        )
+        expect(
+            !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: true, alreadyKeptWarm: false, position: .nan, duration: 1_000
+            )
+                && !PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                    warmedRawTorrent: true, alreadyKeptWarm: false, position: 950, duration: .infinity
+                ),
+            "an unusable clock never starts a keep warm"
+        )
         print("ALL PASS (\(passed) checks)")
     }
 }

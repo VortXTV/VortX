@@ -94,6 +94,16 @@ struct PreparedEpisodeRefreshWiringTests {
             "only a completed ready value replaces the retained value and the Up next pick"
         )
 
+        // A retained raw torrent is re-warmed once near the credits: the policy is told what the retained value
+        // is, and the keep warm runs through the same rewarm branch.
+        expect(
+            player.contains("var isRawTorrent: Bool")
+                && warmNext.contains(
+                    "retainedIsRawTorrent: preparedEpisode?.meta.videoId == nextID && preparedEpisode?.isRawTorrent == true"
+                ),
+            "the attempt policy knows when the retained value is a raw torrent"
+        )
+
         // The preparer's rewarm reuses only the transport tail of prepare.
         let rewarm = region(preparer, from: "func rewarm(", to: "private func prepare(")
         expect(!rewarm.isEmpty, "the preparer declares rewarm before prepare")
@@ -114,6 +124,14 @@ struct PreparedEpisodeRefreshWiringTests {
         expect(
             rewarm.contains("BoundedRangeWarmup.fetch(") && rewarm.contains("rangeNotHonored(let statusCode)"),
             "the bounded range warm reports a refused status to the player"
+        )
+
+        expect(
+            rewarm.contains("rawTorrent, request.nearCredits")
+                && precedes(rewarm, "rangeNotHonored(let statusCode)", "PreparedTorrentAdmissionPolicy.keepWarmTailRange(")
+                && rewarm.contains("BoundedRangeWarmup.fetch(tailRequest, range: tail)")
+                && rewarm.contains("next prepare keep warm"),
+            "the near-credits rewarm of a raw torrent reads a bounded tail after the head, and logs both reads"
         )
 
         // A raw torrent whose prepared head warm is slow or short is not kept: prepare fails into the normal
@@ -166,6 +184,35 @@ struct PreparedEpisodeRefreshWiringTests {
             tvWarm.contains("discardPreparedEpisode(pre, reason: \"slow raw torrent warm\")")
                 && tvWarm.contains("preload torrent warm refused"),
             "tvOS discards a slow or short raw torrent and logs it"
+        )
+
+        // tvOS keeps its prepared raw torrent warm once inside the last 100 s: the head again and a bounded tail
+        // of the pick it already holds, never a new selection.
+        let tick = region(tv, from: "// Wake the provider (ranged read of the preloaded source)",
+                          to: "case MPVProperty.seekable:")
+        expect(
+            precedes(tick, "warmNextIfReady()", "keepPreparedTorrentWarmIfDue()"),
+            "the tvOS tick keeps a prepared raw torrent warm after its transport warm"
+        )
+        expect(
+            tvWarm.contains("preloaded?.torrentWarmed = true"),
+            "tvOS marks a raw torrent whose head warm was admitted"
+        )
+        let tvKeepWarm = region(tv, from: "private func keepPreparedTorrentWarmIfDue()",
+                                to: "/// Prepare the raw-torrent engine under an owned")
+        expect(
+            tvKeepWarm.contains("PreparedTorrentAdmissionPolicy.keepsWarmNow(")
+                && tvKeepWarm.contains("preloaded?.torrentKeptWarm = true")
+                && tvKeepWarm.contains("URLRequest(url: pre.url)")
+                && tvKeepWarm.contains("PreparedTorrentAdmissionPolicy.keepWarmTailRange(")
+                && tvKeepWarm.contains("range: tail")
+                && tvKeepWarm.contains("preload keep warm"),
+            "the tvOS keep warm reads the head and a bounded tail of the held pick once, and logs both reads"
+        )
+        expect(
+            !tvKeepWarm.isEmpty && !tvKeepWarm.contains("resolvePreloadedEpisode")
+                && !tvKeepWarm.contains("rankedCandidates("),
+            "the tvOS keep warm never re-resolves"
         )
 
         if failed.isEmpty {
