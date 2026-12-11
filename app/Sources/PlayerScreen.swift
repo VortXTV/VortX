@@ -4883,12 +4883,11 @@ struct PlayerScreen: View {
             fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
             linkSavedAt: ref != nil ? Date() : nil),
             profileID: ProfileStore.shared.activeID)
-        #if !VORTX_NO_EMBEDDED_SERVER
-        // The first frame of a usenet release: the source list marks it "Played fine" for two weeks.
+        // The first frame of a usenet release: the source list marks it "Played fine" for two weeks, whatever
+        // route played it.
         if let played = currentStream, played.isUsenet {
             UsenetReleaseMemory.shared.recordPlayed(nzbURLs: played.usenetURLs, postHash: nil)
         }
-        #endif
     }
 
     // MARK: - Load failure / auto-recovery

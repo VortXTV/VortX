@@ -22,6 +22,43 @@ swift_flags=(-parse-as-library -swift-version 6 -strict-concurrency=complete -wa
   -j 1 -num-threads 1 -target "$host_arch-apple-macosx14.0" -sdk "$host_sdk"
   -module-cache-path "$release_dir/module-cache")
 
+# Exits non-zero unless every line of FILE containing NEEDLE is compiled into the Lite build: no enclosing
+# `#if !VORTX_NO_EMBEDDED_SERVER` branch and no `#else` of `#if VORTX_NO_EMBEDDED_SERVER`.
+lite_compiles() {
+  node - "$1" "$2" <<'JS'
+const [file, needle] = process.argv.slice(2);
+const stack = [];
+let found = 0;
+for (const line of require("fs").readFileSync(file, "utf8").split("\n")) {
+  const text = line.trim();
+  const opened = text.match(/^#if\s+(.*)$/);
+  const elseIf = text.match(/^#elseif\s+(.*)$/);
+  if (opened) stack.push({ cond: opened[1].trim(), inElse: false });
+  else if (elseIf) stack[stack.length - 1] = { cond: elseIf[1].trim(), inElse: false };
+  else if (text === "#else") stack[stack.length - 1] = { ...stack[stack.length - 1], inElse: true };
+  else if (text === "#endif") stack.pop();
+  else if (line.includes(needle)) {
+    found += 1;
+    const out = stack.some(({ cond, inElse }) =>
+      (!inElse && /!\s*VORTX_NO_EMBEDDED_SERVER\b/.test(cond)) || (inElse && /^VORTX_NO_EMBEDDED_SERVER$/.test(cond)));
+    if (out) { console.error(`${file}: "${needle}" is compiled out of Lite`); process.exit(1); }
+  }
+}
+if (!found) { console.error(`${file}: "${needle}" not found`); process.exit(1); }
+JS
+}
+
+printf '%s\n' 'Usenet release memory in Lite (TorBox route: played marks by NZB link, and the forget control)'
+lite_compiles app/SourcesTV/TVPlayerView.swift 'UsenetReleaseMemory.shared.recordPlayed(nzbURLs: played.usenetURLs, postHash: nil)'
+lite_compiles app/SourcesShared/UsenetProvider.swift 'rememberedReleasesSection'
+lite_compiles app/SourcesShared/UsenetProvider.swift 'UsenetReleaseMemory.shared.forgetAll()'
+# Lite records no dead verdicts (TorBox never says a release is missing on every provider), so its settings note
+# must not promise them.
+lite_note=$(sed -n '/^    #if VORTX_NO_EMBEDDED_SERVER$/,/^    #else$/p' app/SourcesShared/UsenetProvider.swift | grep 'rememberedReleasesNote')
+grep -q 'played for 14 days' <<<"$lite_note"
+if grep -q 'Unavailable\|missing' <<<"$lite_note"; then echo 'The Lite note promises dead verdicts' >&2; exit 1; fi
+printf '%s\n' 'PASS: Lite records played marks and offers the forget control'
+
 printf '%s\n' 'Usenet release memory, report and vocabulary'
 # The routed resolver's actual memory rule, without the rest of the resolver (engine, Keychain, owner).
 {

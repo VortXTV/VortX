@@ -466,9 +466,7 @@ struct UsenetProviderView: View {
                     Button("Undo remove") { undoDelete() }
                         .buttonStyle(ChipButtonStyle(selected: false))
                 }
-                #if !VORTX_NO_EMBEDDED_SERVER
                 rememberedReleasesSection
-                #endif
             }
             .padding(.horizontal, Theme.Space.screenInset)
             .padding(.vertical, Theme.Space.xl)
@@ -486,9 +484,17 @@ struct UsenetProviderView: View {
 
     // MARK: Remembered releases
 
+    /// Lite plays usenet only through TorBox, which never says a release is missing on every provider, so Lite
+    /// remembers played releases only and its note promises nothing more.
+    #if VORTX_NO_EMBEDDED_SERVER
+    private static let rememberedReleasesNote = "This device remembers releases that played for 14 days and marks them Played fine."
+    #else
+    private static let rememberedReleasesNote = "This device remembers releases that were missing on all your providers for 30 days, and releases that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are marked Played fine. Adding or changing a server clears the missing ones."
+    #endif
+
     private var rememberedReleasesSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
-            Text("This device remembers releases that were missing on all your providers for 30 days, and releases that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are marked Played fine. Adding or changing a server clears the missing ones.")
+            Text(Self.rememberedReleasesNote)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textTertiary)
             Button("Forget remembered releases") {
