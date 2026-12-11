@@ -1281,7 +1281,8 @@ fun VortXApp(
                         )
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
-                        val attempt = preloadPolicy.evaluate(target, pos, dur, now) ?: return@onWarmNext
+                        val attempt = preloadPolicy.evaluate(target, pos, dur, now,
+                            attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs()) ?: return@onWarmNext
                         preloadTaskOwner.launch(
                             target = target,
                             prepare = { vm.warmNextEpisode(next.id) },

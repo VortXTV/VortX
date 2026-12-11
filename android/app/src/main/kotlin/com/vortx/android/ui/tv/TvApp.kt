@@ -766,6 +766,7 @@ fun TvApp(
                     if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
                     val attempt = preloadPolicy.evaluate(
                         target, positionMs, durationMs, android.os.SystemClock.elapsedRealtime(),
+                        attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
                     ) ?: return@onWarmNext
                     preloadTaskOwner.launch(
                         target = target,

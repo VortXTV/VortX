@@ -59,6 +59,7 @@ internal class NextEpisodePreloadPolicy {
         positionMs: Long,
         durationMs: Long,
         nowMs: Long,
+        attemptTimeoutMs: Long = ATTEMPT_TIMEOUT_MS,
     ): Attempt? {
         if (target != requestedTarget) reset(requestedTarget)
         if (ready || !isCommitted(positionMs, durationMs)) return null
@@ -73,7 +74,7 @@ internal class NextEpisodePreloadPolicy {
                 nearCreditsAttempted = true
                 nextRetryAtMs = null
                 regularAttempts = MAX_REGULAR_ATTEMPTS
-                return launch(AttemptKind.NEAR_CREDITS, nowMs)
+                return launch(AttemptKind.NEAR_CREDITS, nowMs, attemptTimeoutMs)
             }
             if (nowMs < active.deadlineMs) return null
             activeAttempt = null
@@ -84,18 +85,18 @@ internal class NextEpisodePreloadPolicy {
             nextRetryAtMs = nowMs
         }
 
-        if (regularAttempts == 0) return launchRegular(nowMs)
+        if (regularAttempts == 0) return launchRegular(nowMs, attemptTimeoutMs)
 
         if (isNearCredits(positionMs, durationMs) && !nearCreditsAttempted) {
             nearCreditsAttempted = true
             nextRetryAtMs = null
             regularAttempts = MAX_REGULAR_ATTEMPTS
-            return launch(AttemptKind.NEAR_CREDITS, nowMs)
+            return launch(AttemptKind.NEAR_CREDITS, nowMs, attemptTimeoutMs)
         }
 
         val retryAt = nextRetryAtMs
         if (regularAttempts >= MAX_REGULAR_ATTEMPTS || retryAt == null || nowMs < retryAt) return null
-        return launchRegular(nowMs)
+        return launchRegular(nowMs, attemptTimeoutMs)
     }
 
     fun complete(attempt: Attempt, success: Boolean, nowMs: Long): Completion {
@@ -155,13 +156,13 @@ internal class NextEpisodePreloadPolicy {
         nextSequence = 0L
     }
 
-    private fun launchRegular(nowMs: Long): Attempt {
+    private fun launchRegular(nowMs: Long, attemptTimeoutMs: Long): Attempt {
         regularAttempts += 1
         nextRetryAtMs = null
-        return launch(AttemptKind.REGULAR, nowMs)
+        return launch(AttemptKind.REGULAR, nowMs, attemptTimeoutMs)
     }
 
-    private fun launch(kind: AttemptKind, nowMs: Long): Attempt {
+    private fun launch(kind: AttemptKind, nowMs: Long, attemptTimeoutMs: Long): Attempt {
         val currentTarget = requireNotNull(target)
         nextSequence += 1L
         return Attempt(
@@ -169,7 +170,7 @@ internal class NextEpisodePreloadPolicy {
             sequence = nextSequence,
             kind = kind,
             startedAtMs = nowMs,
-            deadlineMs = saturatedAdd(nowMs, ATTEMPT_TIMEOUT_MS),
+            deadlineMs = saturatedAdd(nowMs, attemptTimeoutMs.coerceAtLeast(0L)),
         ).also { activeAttempt = it }
     }
 
@@ -179,6 +180,19 @@ internal class NextEpisodePreloadPolicy {
         const val DURATIONLESS_NEAR_CREDITS_MS = 300_000L
         const val MAX_REGULAR_ATTEMPTS = 3
         const val ATTEMPT_TIMEOUT_MS = 15_000L
+        // Android selects only once every installed add-on's stream leg settles, so an aggregator answering in
+        // 16 to 36 s failed every 15 s attempt and the advance resolved cold. With a remembered (wanted) add-on
+        // the attempt takes Apple's 34 s bound: selection may wait until 10 s before the end, which stays
+        // reserved for resolving the pick. Without one the attempt keeps 15 s.
+        const val WANTED_ADDON_ATTEMPT_TIMEOUT_MS = 34_000L
+        const val WANTED_ADDON_RESOLUTION_RESERVE_MS = 10_000L
+
+        fun attemptTimeoutMs(hasWantedAddon: Boolean): Long =
+            if (hasWantedAddon) WANTED_ADDON_ATTEMPT_TIMEOUT_MS else ATTEMPT_TIMEOUT_MS
+
+        fun selectionWindowMs(attemptTimeoutMs: Long): Long =
+            if (attemptTimeoutMs > ATTEMPT_TIMEOUT_MS) attemptTimeoutMs - WANTED_ADDON_RESOLUTION_RESERVE_MS
+            else attemptTimeoutMs
         val RETRY_DELAYS_MS = listOf(20_000L, 60_000L)
 
         fun isCommitted(positionMs: Long, durationMs: Long): Boolean {

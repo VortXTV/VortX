@@ -131,19 +131,25 @@ internal class PreparedEpisodeSlot<C : Any>(
         return Claim(requireNotNull(active), requireNotNull(ready)).also { ready = null }
     }
 
-    /** The real timer covers source fanout AND resolution, even when playback ticks cease. */
+    /**
+     * The real timer covers source fanout AND resolution, even when playback ticks cease. [selectionTimeoutMs]
+     * bounds the wait for the settled source set inside it, so the remainder stays reserved for resolution.
+     */
     suspend fun prepare(
         ticket: Ticket<C>,
         episodeId: String,
         preparation: SourcePreparation,
         choose: (List<StreamGroup>) -> StreamSource?,
         timeoutMs: Long = 15_000L,
+        selectionTimeoutMs: Long = timeoutMs,
     ): Boolean {
         var produced: PreparedEpisode? = null
         var retained = false
         try {
             retained = withTimeoutOrNull(timeoutMs) {
-                preparation.updates().first { it.selectionReady }
+                withTimeoutOrNull(selectionTimeoutMs.coerceIn(0L, timeoutMs)) {
+                    preparation.updates().first { it.selectionReady }
+                } ?: return@withTimeoutOrNull false
                 if (!accepts(ticket) || !preparation.isCurrent()) return@withTimeoutOrNull false
                 val source = choose(preparation.groups) ?: return@withTimeoutOrNull false
                 val playable = preparation.resolve(source).getOrNull() ?: return@withTimeoutOrNull false

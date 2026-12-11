@@ -1,5 +1,6 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.diagnostics.DiagnosticRedaction
 import com.vortx.android.diagnostics.DiagnosticsLog
 import android.content.Context
 import androidx.lifecycle.ViewModel
@@ -38,6 +39,7 @@ import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.person.TMDBPersonClient
+import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
@@ -2648,6 +2650,16 @@ class DetailViewModel(
 
     fun hasPreparedNextEpisode(episodeId: String): Boolean = preparedEpisodeSlot.hasReady(episodeId)
 
+    /// The next-episode preparation attempt this series admits: the longer wanted-add-on bound when the viewer
+    /// has a remembered add-on for it, else the plain attempt. Both shells pass it to the preload policy.
+    fun nextEpisodePreparationTimeoutMs(): Long = NextEpisodePreloadPolicy.attemptTimeoutMs(
+        hasWantedAddon = type == MediaType.SERIES && !sourceSticky.preference(id)?.addon.isNullOrBlank(),
+    )
+
+    /// Attempt numbering for the wanted-add-on diagnostics line, per prepared target.
+    private var warmAttemptTarget: String? = null
+    private var warmAttempts = 0
+
     /** Resolve one isolated native preparation. Unsupported repositories stay on the bounded cold path. */
     suspend fun warmNextEpisode(episodeId: String): Boolean {
         if (type != MediaType.SERIES) return false
@@ -2669,12 +2681,36 @@ class DetailViewModel(
             titleMatch = SourceTitleMatch.Target(detail.name, season = target.season, episode = target.episode),
             titleMatchThreshold = sourcePrefs.titleMatchThreshold)
         val unhealthy = ProviderHealth.activeAddons()
-        return preparedEpisodeSlot.prepare(ticket, target.id, preparation, choose = { groups ->
-            StreamRanking.best(SourceListModel.displayGroups(groups, displayContext),
-                continuity = continuity, binge = binge, pin = pin, sticky = sticky,
-                providerPenalty = { it in unhealthy }, prefs = prefs,
-                keepInstantSource = sticky?.keepsInstantSource == true)
-        })
+        val wanted = sticky?.addon?.takeIf { it.isNotBlank() }
+        val attemptTimeoutMs = NextEpisodePreloadPolicy.attemptTimeoutMs(hasWantedAddon = wanted != null)
+        val selectionWindowMs = NextEpisodePreloadPolicy.selectionWindowMs(attemptTimeoutMs)
+        if (warmAttemptTarget != target.id) { warmAttemptTarget = target.id; warmAttempts = 0 }
+        val attempt = ++warmAttempts
+        val startedAt = System.nanoTime() / 1_000_000L
+        var wantedRows: Int? = null
+        fun logWanted(outcome: String) {
+            if (wanted == null) return
+            // Tokens only: the episode and the remembered add-on never reach the log in the clear.
+            DiagnosticsLog.log("binge", "episode sources wanted target=${DiagnosticRedaction.identityToken(target.id)} " +
+                "attempt=$attempt addon=${DiagnosticRedaction.identityToken(wanted)} outcome=$outcome " +
+                "window=${if (selectionWindowMs > NextEpisodePreloadPolicy.ATTEMPT_TIMEOUT_MS) "extended" else "batch"} " +
+                "budgetMs=$selectionWindowMs elapsedMs=${System.nanoTime() / 1_000_000L - startedAt}")
+        }
+        val prepared = try {
+            preparedEpisodeSlot.prepare(ticket, target.id, preparation, choose = { groups ->
+                wantedRows = groups.filter { it.addon.equals(wanted, ignoreCase = true) }.sumOf { it.streams.size }
+                StreamRanking.best(SourceListModel.displayGroups(groups, displayContext),
+                    continuity = continuity, binge = binge, pin = pin, sticky = sticky,
+                    providerPenalty = { it in unhealthy }, prefs = prefs,
+                    keepInstantSource = sticky?.keepsInstantSource == true)
+            }, timeoutMs = attemptTimeoutMs,
+                selectionTimeoutMs = NextEpisodePreloadPolicy.selectionWindowMs(attemptTimeoutMs))
+        } catch (cancelled: CancellationException) {
+            logWanted("cancelled")
+            throw cancelled
+        }
+        logWanted(wantedRows?.let { if (it > 0) "rows:$it" else "empty" } ?: "timeout")
+        return prepared
     }
 
     fun playNextEpisode() {
