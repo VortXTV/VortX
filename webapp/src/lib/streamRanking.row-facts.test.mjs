@@ -106,13 +106,21 @@ test("a screen reader hears the formats spelled out", () => {
   assert.equal(spoken("sample-13-harborline-hdcam"), "camera recording, H.264, 1.4 gigabytes, 320 seeders");
 });
 
-test("a leaked add-on template never sets the quality, and the web-ready check still sees the container", () => {
-  // A broken add-on template can leak "{...replace('2160p','4k')...}" into the stream text.
-  const leaked = { url: "https://media.invalid/leak", name: "Lantern {cannot_apply_modifier_to_null(replace('2160p','4k'))}",
+test("row pills and facts skip a leaked add-on template, while ranking and the filters read the text as before", () => {
+  // A broken add-on template can leak "{...}" into the stream text. The row's pills and facts leave it out.
+  const leaked = { url: "https://media.invalid/leak",
+    name: "Lantern {stream.audio == 'atmos' ? 'ATMOS' : ''} {cannot_apply_modifier_to_null(replace('2160p','4k'))}",
     description: "Saltwater.Meridian.2026.720p.WEB-DL.x264.AAC.mkv\n1.2 GB" };
-  assert.equal(ranking.qualityLabel(leaked), "720p");
-  assert.equal(ranking.resolutionOf(leaked), 720);
+  assert.deepEqual(ranking.rowFacts(leaked, viewer).pills, ["AAC"]);
   assert.equal(ranking.rowFacts(leaked, viewer).factsLine, "WEB · H.264 · 1.2 GB");
+  // Ranking, the auto-pick and the Streams filters keep today's reading: braces count as plain punctuation.
+  const unbraced = { ...leaked, name: leaked.name.replace(/[{}]/g, " ") };
+  for (const read of [ranking.score, ranking.resolutionOf, ranking.isWebReady]) {
+    assert.deepEqual(read(leaked), read(unbraced), `${read.name} reads the braces as before`);
+  }
+  const groups = [{ transportUrl: "a", addonName: "A", streams: [{ url: "https://media.invalid/u", name: "Uncached ⏳ {instant}" }] }];
+  const kept = ranking.applyStreamFilters(groups, { hideWords: "", requireWords: "instant", safetyFilter: "off" });
+  assert.equal(kept[0].streams.length, 1, "a required word inside braces still matches");
   // The facts read the name without its container, so a ".ts" file is not a TeleSync release.
   assert.deepEqual(ranking.flavorTags({ infoHash: "ab", name: "Saltwater.Meridian.2026.x264.ts" }), ["H.264"]);
   // Browsers cannot demux Matroska: the auto-pick must still see ".mkv" in the description.

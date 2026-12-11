@@ -129,7 +129,7 @@ test("source rows show quality, add-on, TORRENT, cached, range and audio pills, 
   fixture(movie, async () => [{ transportUrl: "h", addonName: "Harbor <b>", streams: [
     { infoHash: "0000000000000000000000000000000000000009", name: "Harborline",
       description: "Saltwater.Meridian.2026.2160p.WEB-DL.DV.HDR10P.DDP5.1.Atmos.H265-NIMBUS\n18.4 GB  Seeds 212  Peers 19  Audio: English, Spanish" },
-    { url: "https://media.invalid/h/1", name: "<img src=x onerror=alert(1)>", description: "Saltwater.Meridian.2026.TELESYNC.x264 {720p}" },
+    { url: "https://media.invalid/h/1", name: "<img src=x onerror=alert(1)>", description: "Saltwater.Meridian.2026.TELESYNC.x264" },
     { url: "https://media.invalid/h/2", name: "Saltwater.Meridian.2026.1080p.WEB-DL.German.English.AAC.x264 4.4 GB Seeders: 33" },
   ] }]);
   const host = new Element();
