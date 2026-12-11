@@ -34,7 +34,8 @@
 # The artifacts probe applies no baseline. Callers that need one pipe its output through the
 # artifact-baseline mode with .github/engine-leak-artifact-baseline.txt, which drops a line
 # only when that exact blob at that exact path is listed: a changed blob at a listed path, or
-# a listed blob at another path, is reported again.
+# a listed blob at another path, is reported again. The pre-push hook reads that file as it is
+# at the destination's remote-tracking default branch, CI as it is at the ref it checks out.
 #
 # The trailing tree OID names the engine SNAPSHOT, not the commit that happens to carry
 # it. Many commits can carry the same snapshot, so the OID is what CI's baseline is keyed on:
@@ -149,7 +150,8 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #    about twice in every 2^32 bytes, and zipfile cannot list what follows a chance signature, so
 #    a genuine file that holds one is refused: about 0.15 percent of 3 MB screenshots and 0.56
 #    percent of 12 MB PNGs. Such a file takes the reviewed baseline route described at
-#    ARTIFACT_ALLOWED_PATHS below, never a rename or a re-encode.
+#    ARTIFACT_ALLOWED_PATHS below, never a rename or a re-encode: its exact blob and path are
+#    listed on the default branch first, and the push then goes through.
 #
 #    Known limits. These shapes pass:
 #      - gzip, bzip2, xz, zstd, lz4 or tar data that starts past the first byte of a blob. Their
@@ -172,8 +174,12 @@ ARTIFACT_ENGINE_ARCHIVES="prelocalize.zip localized-objects.zip vortx-engine-*.z
 # the full path. Empty on purpose: nothing this repository tracks is a native binary, and the
 # one tracked archive (the Gradle wrapper jar) is in the artifact baseline by its exact blob,
 # so a changed jar is still reported. An entry needs the same review as a baseline entry. A
-# genuine file the probe refuses by chance takes the baseline route too: its exact blob and
-# path, in a reviewed commit, rather than a path here.
+# genuine file the probe refuses by chance takes the baseline route instead, never a path here:
+# a reviewed commit that adds "<blob-oid> <path> # <reason>" to
+# .github/engine-leak-artifact-baseline.txt lands on the default branch first (it carries no
+# binary, so it pushes). The pre-push hook filters its hits through that file as it is at the
+# destination's remote-tracking default branch, so a fetch and a second push carry the file,
+# and CI filters through the same file.
 ARTIFACT_ALLOWED_PATHS=""
 
 # The probe itself. Python because it has to read the first bytes of every blob in a stream of
@@ -722,22 +728,30 @@ probe_artifacts() {
 }
 
 # Filter probe output (ARTIFACT lines on stdin) through an artifact baseline, printing the lines
-# whose "<blob-oid> <path>" the baseline does not list. A baseline line is "<blob-oid> <path>
-# # <reason>"; comment lines, and lines whose first field is not a blob id, list nothing, so a
-# malformed entry can only make the filter stricter. Input that is not probe output, or a
-# baseline that cannot be read, is an error: a filter that guesses would fail open.
+# whose "<blob-oid> <path>" the baseline does not list. A baseline line is blank, a comment (its
+# first character that is not white space is #), or an entry "<blob-oid> <path>", which may end
+# in " # <reason>". Any other line is an error, so a mistyped entry cannot pass for a reviewed
+# one and a file that is not a baseline cannot pass for an empty one. Input that is not probe
+# output, or a baseline that cannot be read, is an error too: a filter that guesses would fail
+# open.
 filter_artifact_baseline() {
     local baseline="$1"
     [ -f "$baseline" ] && [ -r "$baseline" ] || die "artifact baseline not readable: $baseline"
     BASELINE="$baseline" awk '
         FILENAME == ENVIRON["BASELINE"] {
-            if ($1 ~ /^[0-9a-f]+$/ && (length($1) == 40 || length($1) == 64)) {
-                key = $0
-                cut = index(key, " # ")
-                if (cut > 0) key = substr(key, 1, cut - 1)
-                sub(/[ 	]+$/, "", key)
-                known[key] = 1
+            if ($0 ~ /^[ \t\r]*$/ || $0 ~ /^[ \t]*#/) next
+            key = $0
+            cut = index(key, " # ")
+            if (cut > 0) key = substr(key, 1, cut - 1)
+            sub(/[ \t]+$/, "", key)
+            if (!match(key, /^[0-9a-f]+ /) || (RLENGTH != 41 && RLENGTH != 65) ||
+                length(key) == RLENGTH) {
+                printf "scan-proprietary-engine: artifact baseline %s line %d is not a comment or an entry\n",
+                    FILENAME, FNR > "/dev/stderr"
+                bad = 1
+                exit
             }
+            known[key] = 1
             next
         }
         NF == 0 { next }

@@ -1,11 +1,13 @@
 # Native-binary and archive blobs that the push and scheduled sweeps in
-# .github/workflows/engine-leak-guard.yml treat as already public. Each entry is
-# "<blob-oid> <path> # <reason>", the blob and path of one ARTIFACT line from
-# `scripts/scan-proprietary-engine.sh artifacts`. Both sweeps filter through
-# `scripts/scan-proprietary-engine.sh artifact-baseline` and report every hit whose exact blob at
-# that exact path is not listed here, so a changed blob at a listed path is reported again. The
-# pre-push hook ignores this file and refuses every native binary or archive in the commits it
-# pushes.
+# .github/workflows/engine-leak-guard.yml treat as already public, and that the pre-push hook
+# lets through as reviewed. Each entry is "<blob-oid> <path> # <reason>", the blob and path of
+# one ARTIFACT line from `scripts/scan-proprietary-engine.sh artifacts`. Both sweeps and the hook
+# filter through `scripts/scan-proprietary-engine.sh artifact-baseline` and report every hit whose
+# exact blob at that exact path is not listed here, so a changed blob at a listed path is
+# reported again. A line that is not blank, a comment or an entry is an error. The pre-push hook
+# reads this file only as it is at the destination's remote-tracking default branch, never as
+# the commits being pushed hold it, so a new entry lands on the default branch first, in a
+# reviewed commit of its own, and the file it lists is pushed after a fetch.
 #
 # The entries come from two commits, both public and neither rewritten:
 #   - 7186d524246232cd75d33cb092e583637d439fbf (2026-07-12) added the Gradle wrapper jar that the
@@ -17,8 +19,9 @@
 # probing the 5596 commits reachable from the 679 public branches and tags of VortXTV/VortX; no
 # other commit had a hit.
 #
-# This list should only shrink. A new entry needs the same review as the change that made it
-# necessary.
+# A new entry needs the same review as the change that made it necessary. The expected one is a
+# genuine file refused by chance: the probe opens every blob holding a zip signature, and about
+# 0.15 percent of 3 MB screenshots hold one.
 #
 # List the hits reachable from a remote (does not write this file):
 #   git ls-remote --heads --tags <remote> | awk '{print $1}' | sort -u \
