@@ -1998,7 +1998,7 @@ video::cue {
   letter-spacing: 0.02em;
   line-height: 1.5;
   background: var(--surface-3);
-  border: 1px solid var(--hairline);
+  border: 1px solid transparent; /* the same 1px box as the quality pill's edge, so every pill is one height */
   color: var(--text);
 }
 .qtag-res {
