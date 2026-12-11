@@ -45,8 +45,8 @@ enum TopShelfSnapshotWriter {
     @MainActor private static var reportedWriteResults: Set<TopShelfSnapshot.WriteResult> = []
     @MainActor private static var reportedGroupSource = false
 
-    /// The one wide-art pass in flight, if any. Its fence, `wideGeneration`, advances whenever a pass or the
-    /// playback prefetch is cancelled or replaced, so a stale task can neither store nor commit.
+    /// The one wide-art pass in flight, if any. Its fence, `wideGeneration`, advances whenever the pass is
+    /// cancelled or replaced, so a stale pass can neither store nor commit.
     /// `lastWideSlots` is the slot list the last pass was started for, `lastWideOutcomes` how that pass left
     /// each slot, in the same order, and `lastWidePassEnded` when it ended, which paces a retry.
     @MainActor private static var wideTask: Task<Void, Never>?
@@ -54,8 +54,15 @@ enum TopShelfSnapshotWriter {
     @MainActor private static var lastWideSlots: [TopShelfPlan.WideSlot]?
     @MainActor private static var lastWideOutcomes: [TopShelfPlan.WideOutcome] = []
     @MainActor private static var lastWidePassEnded: Date?
-    /// The one fetch started when a title begins playing. It shares the pass's fence.
+    /// The one fetch started when a title begins playing.
     @MainActor private static var widePrefetchTask: Task<Void, Never>?
+    /// The prefetch's own fence. It advances when another prefetch replaces it and when the pass and the prefetch
+    /// are cancelled together, never when a pass starts, so the prefetch of the playing title outlives the passes
+    /// that publications start around it.
+    @MainActor private static var widePrefetchGeneration: UInt64 = 0
+    /// The address the last prefetch asked for. Every prune at the end of a pass keeps its stored file, so the title
+    /// still has it when it reaches the first slot. Replaced by the next prefetch, forgotten when the folder is.
+    @MainActor private static var widePrefetchAddress: String?
     /// The addresses a task of this process is fetching now, each into its one temporary file. Another task finds
     /// such an address busy until the first one has committed or removed that file.
     @MainActor private static var wideFetchesInFlight: Set<String> = []
@@ -523,7 +530,9 @@ enum TopShelfSnapshotWriter {
               let address = metahubBackground(for: id),
               publicationSnapshot(core: .shared, profiles: profiles).selection.source == .local else { return }
         widePrefetchTask?.cancel()
-        let generation = wideGeneration
+        widePrefetchGeneration &+= 1
+        widePrefetchAddress = address
+        let generation = widePrefetchGeneration
         let profileID = profiles.activeID
         let pixelWidth = wideStoredPixelWidth
         let delay = UInt64(widePrefetchDelay * 1_000_000_000)
@@ -1052,6 +1061,22 @@ enum TopShelfSnapshotWriter {
         })
     }
 
+    /// The wide files a prune keeps whatever the slots: the stored file of the address the last prefetch asked for,
+    /// and the temporary file of every address a task is fetching now, so a prune never takes the playing title's
+    /// backdrop before it reaches the first slot, nor a file still being written.
+    @MainActor
+    private static func wideFilesInUse() -> Set<URL> {
+        guard let container = TopShelfSnapshot.containerURL else { return [] }
+        let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        var kept = Set(wideFetchesInFlight.compactMap { (address: String) -> URL? in
+            TopShelfSnapshot.temporaryWideArtworkURL(for: address, in: directory)
+        })
+        if let address = widePrefetchAddress, let file = TopShelfSnapshot.wideArtworkURL(for: address, in: directory) {
+            kept.insert(file)
+        }
+        return kept
+    }
+
     /// On a group other apps can read, removes every wide file but `kept`, while no pass or prefetch runs that could
     /// still store one. A pass prunes the folder only when it commits, so a publication that runs no pass, and the
     /// first composition of a process, prune it here. On any other group this does nothing: the folder is the app's
@@ -1097,7 +1122,7 @@ enum TopShelfSnapshotWriter {
     /// the slots stay undecided for the next trigger.
     @MainActor
     private static func startWidePass(slots: [TopShelfPlan.WideSlot], profileID: UUID?) {
-        cancelWide(clear: false)
+        cancelWidePass()
         let generation = wideGeneration
         lastWideSlots = slots
         lastWideOutcomes = []
@@ -1121,22 +1146,30 @@ enum TopShelfSnapshotWriter {
         wideTask = pass
     }
 
-    /// Stops the wide-art pass and the playback prefetch and advances their fence, so neither stores nor commits
-    /// anything after this. `clear` also forgets every outcome and failed address and removes the wide folder;
-    /// without it the stored files stay for the next publication.
+    /// Stops the wide-art pass and advances its fence, so it neither stores nor commits anything after this. The
+    /// playback prefetch has its own fence and runs on.
+    @MainActor
+    private static func cancelWidePass() {
+        wideGeneration &+= 1
+        guard let running = wideTask else { return }
+        running.cancel()
+        wideTask = nil
+        // A cancelled pass never reports, so nothing is known about the slots it was fetching.
+        lastWideSlots = nil
+        lastWideOutcomes = []
+    }
+
+    /// Stops the wide-art pass and the playback prefetch and advances both fences, so neither stores nor commits
+    /// anything after this. `clear` also forgets every outcome, every failed address and the prefetched address,
+    /// and removes the wide folder; without it the stored files stay for the next publication.
     @MainActor
     private static func cancelWide(clear: Bool) {
-        wideGeneration &+= 1
-        if let running = wideTask {
-            running.cancel()
-            wideTask = nil
-            // A cancelled pass never reports, so nothing is known about the slots it was fetching.
-            lastWideSlots = nil
-            lastWideOutcomes = []
-        }
+        cancelWidePass()
+        widePrefetchGeneration &+= 1
         widePrefetchTask?.cancel()
         widePrefetchTask = nil
         guard clear else { return }
+        widePrefetchAddress = nil
         lastWideSlots = nil
         lastWideOutcomes = []
         lastWidePassEnded = nil
@@ -1193,10 +1226,17 @@ enum TopShelfSnapshotWriter {
     /// current one; the prefetch needs Continue Watching allowed in a group no other app can read.
     @MainActor
     private static func ownsWide(generation: UInt64, profileID: UUID?, slots: [TopShelfPlan.WideSlot]?) -> Bool {
-        guard generation == wideGeneration, ProfileStore.shared.activeID == profileID else { return false }
+        guard isCurrentWide(generation: generation, prefetch: slots == nil),
+              ProfileStore.shared.activeID == profileID else { return false }
         let gate = currentGate()
         guard let slots else { return gate.continueWatching && isPrivateGroup }
         return !gate.isClosed && lastWideSlots == slots
+    }
+
+    /// Whether `generation` is still the fence of its kind of task: the pass's, or with `prefetch` the prefetch's.
+    @MainActor
+    private static func isCurrentWide(generation: UInt64, prefetch: Bool) -> Bool {
+        prefetch ? generation == widePrefetchGeneration : generation == wideGeneration
     }
 
     /// Before one fetch, on the main actor: the ownership check, then whether the image is stored already or was
@@ -1248,8 +1288,8 @@ enum TopShelfSnapshotWriter {
     /// Remembers that `address` was refused, while the task that asked it still holds the fence. The list keeps
     /// only live entries and at most `maxFailedWideAddresses` of them, the oldest leaving first.
     @MainActor
-    private static func noteFailedWide(_ address: String, generation: UInt64) {
-        guard generation == wideGeneration else { return }
+    private static func noteFailedWide(_ address: String, generation: UInt64, prefetch: Bool) {
+        guard isCurrentWide(generation: generation, prefetch: prefetch) else { return }
         let now = Date()
         var kept = failedWideAddresses.filter { (entry: (key: String, value: Date)) -> Bool in
             let age = now.timeIntervalSince(entry.value)
@@ -1331,7 +1371,9 @@ enum TopShelfSnapshotWriter {
         }
         try? FileManager.default.removeItem(at: temporary)
         if TopShelfPlan.entersFailedList(end) {
-            await MainActor.run { () -> Void in noteFailedWide(address, generation: generation) }
+            await MainActor.run { () -> Void in
+                noteFailedWide(address, generation: generation, prefetch: slots == nil)
+            }
         }
         return owned && end != .cancelled ? .ended(end) : .lost
     }
@@ -1411,7 +1453,8 @@ enum TopShelfSnapshotWriter {
         lastWidePassEnded = Date()
         guard commit, ownsWide(generation: generation, profileID: profileID, slots: slots),
               let container = TopShelfSnapshot.containerURL else { return }
-        TopShelfSnapshot.pruneWideArtwork(keeping: wideFilesNamed(by: slots), inContainer: container)
+        TopShelfSnapshot.pruneWideArtwork(keeping: wideFilesNamed(by: slots).union(wideFilesInUse()),
+                                          inContainer: container)
         guard let parts = lastComposition, parts.slots == slots, ownsComposition(parts) else { return }
         composeAndPublish(parts, ignoreCooldown: false)
     }

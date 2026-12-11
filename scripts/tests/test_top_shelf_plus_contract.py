@@ -1671,6 +1671,9 @@ SCENE_DID_BECOME_ACTIVE = "static func sceneDidBecomeActive()"
 OWNS_COMPOSITION = "private static func ownsComposition("
 FENCED_CALLS = ("claimWideFetch", "commitWideFetch", "noteFailedWide", "finishWidePass")
 GENERATION_FIRST = "guard generation == wideGeneration else { return }"
+KIND_FIRST = "guard isCurrentWide(generation: generation, prefetch: prefetch) else { return }"
+CURRENT_WIDE = "private static func isCurrentWide("
+CURRENT_WIDE_BODY = "prefetch ? generation == widePrefetchGeneration : generation == wideGeneration"
 OWNERSHIP_FIRST = "guard ownsWide(generation: generation, profileID: profileID, slots: slots),"
 PASS_CONDITIONS = ("requested == .spotlight", "remoteOn", "parts.continueWatchingIsLocal", "!currentGate().isClosed")
 PREFETCH_CONDITIONS = ("group == .canonical || group == .dedicated", "currentGate().continueWatching",
@@ -1964,15 +1967,17 @@ def wide_fence_contract(writer: str) -> None:
         if not found or not all(inside(runs, index) for index, _ in found):
             raise ValueError(f"{name} is called outside a MainActor.run closure")
     owns = block(code, OWNS_WIDE)
-    for name in ("wideGeneration", "activeID", "currentGate"):
+    for name in ("isCurrentWide", "activeID", "currentGate"):
         if not mentions(owns, name):
             raise ValueError(f"the wide fence does not compare {name}")
+    if squeeze(block(code, CURRENT_WIDE)) != CURRENT_WIDE_BODY:
+        raise ValueError("the pass and the prefetch are not each fenced by their own generation")
     for anchor in (CLAIM_WIDE, COMMIT_WIDE):
         if not squeeze(block(code, anchor)).startswith(OWNERSHIP_FIRST):
             raise ValueError(f"{anchor.split()[-1]} does not check the fence first")
-    for anchor in (NOTE_FAILED, FINISH_WIDE):
-        if not squeeze(block(code, anchor)).startswith(GENERATION_FIRST):
-            raise ValueError(f"{anchor.split()[-1]} does not check the generation first")
+    if not squeeze(block(code, NOTE_FAILED)).startswith(KIND_FIRST) or \
+            not squeeze(block(code, FINISH_WIDE)).startswith(GENERATION_FIRST):
+        raise ValueError("the note or the end of a pass does not check the generation first")
     committed = calls(code, "TopShelfSnapshot.commitWideArtwork")
     if len(committed) != 1 or enclosing(code, committed[0][0]) != "commitWideFetch":
         raise ValueError("a wide image is committed outside the fenced commit")
@@ -2263,9 +2268,13 @@ def _() -> None:
                                                  "TopShelfSnapshot.commitWideArtwork(",
                                          "        guard let container = TopShelfSnapshot.containerURL else { return .lost }\n"
                                          "        return TopShelfSnapshot.commitWideArtwork("))
-    fence = "        guard generation == wideGeneration, ProfileStore.shared.activeID == profileID else { return false }\n"
+    fence = ("        guard isCurrentWide(generation: generation, prefetch: slots == nil),\n"
+             "              ProfileStore.shared.activeID == profileID else { return false }\n")
     rejects(wide_fence_contract, changed(writer, fence, "        guard ProfileStore.shared.activeID == profileID else { return false }\n"))
-    rejects(wide_fence_contract, changed(writer, fence, "        guard generation == wideGeneration else { return false }\n"))
+    rejects(wide_fence_contract, changed(writer, fence, "        guard isCurrentWide(generation: generation, prefetch: slots == nil) "
+                                                        "else { return false }\n"))
+    rejects(wide_fence_contract, changed(writer, "        prefetch ? generation == widePrefetchGeneration : generation == wideGeneration\n",
+                                         "        generation == wideGeneration\n"))
     rejects(wide_fence_contract, changed(writer, "        let gate = currentGate()\n        guard let slots else",
                                          "        let gate = TopShelfPlan.Gate(continueWatching: true, recommendations: .all)\n"
                                          "        guard let slots else"))
@@ -3510,7 +3519,8 @@ def clear_contract(writer: str, plan: str, sources: Dict[str, str]) -> None:
         raise ValueError("clear does not remove every PIN profile's choice and the salt of those choices")
     wide = block(code, CANCEL_WIDE)
     stop = wide.find("guard clear else { return }")
-    if stop < 0 or "running.cancel()" not in wide[:stop] or "widePrefetchTask?.cancel()" not in wide[:stop]:
+    if stop < 0 or "cancelWidePass()" not in wide[:stop] or "widePrefetchTask?.cancel()" not in wide[:stop] or \
+            "running.cancel()" not in block(code, CANCEL_WIDE_PASS):
         raise ValueError("cancelWide does not stop the pass and the prefetch whatever it is asked to clear")
     plan_code = scan(plan, keep_literals=False)
     declared = re.search(r"enum EmptyReason: String, Sendable \{ case ([^}]*) \}", plan_code)
@@ -3779,6 +3789,57 @@ def _() -> None:
                                              ""))
     rejects(wide_in_flight_contract, changed(writer, "            guard case .busy = claim, slots != nil,",
                                              "            guard case .busy = claim,"))
+
+
+# The playback prefetch outlives the passes around it
+
+CANCEL_WIDE_PASS = "private static func cancelWidePass()"
+IN_USE = "private static func wideFilesInUse()"
+FINISH_PRUNE = ("TopShelfSnapshot.pruneWideArtwork(keeping: wideFilesNamed(by: slots).union(wideFilesInUse()), "
+                "inContainer: container)")
+PREFETCH_FENCE = "widePrefetchTask?.cancel() widePrefetchGeneration &+= 1 widePrefetchAddress = address " \
+                 "let generation = widePrefetchGeneration"
+
+
+def prefetch_survives_contract(writer: str) -> None:
+    """Starting a pass stops only the pass, and no prune takes the prefetched file or a file still being written.
+
+    The prefetch of the playing title has a fence of its own, advanced when another prefetch replaces it and when
+    the pass and the prefetch are cancelled together, never by a pass starting. Every prune at the end of a pass
+    keeps, besides what the slots can name, the stored file of the address the prefetch asked for and the temporary
+    file of every address a task is fetching now, so the title already has its file when it reaches the first slot.
+    """
+    code = scan(writer, keep_literals=False)
+    start = block(code, START_WIDE)
+    if "cancelWidePass()" not in start or mentions(start, "cancelWide"):
+        raise ValueError("starting a pass stops more than the pass")
+    if "widePrefetch" in block(code, CANCEL_WIDE_PASS):
+        raise ValueError("stopping the pass touches the prefetch")
+    if PREFETCH_FENCE not in squeeze(block(code, PREFETCH)) or mentions(block(code, PREFETCH), "wideGeneration"):
+        raise ValueError("the prefetch is not fenced by a generation of its own")
+    if FINISH_PRUNE not in squeeze(block(code, FINISH_WIDE)):
+        raise ValueError("the end of a pass prunes the prefetched file or a file still being written")
+    in_use = block(code, IN_USE)
+    for name in ("widePrefetchAddress", "wideFetchesInFlight", "temporaryWideArtworkURL", "wideArtworkURL"):
+        if not mentions(in_use, name):
+            raise ValueError(f"the files kept whatever the slots do not include {name}")
+    if not main_actor_function(code, "wideFilesInUse"):
+        raise ValueError("the files in use are read off the main actor")
+
+
+@check("starting a pass leaves the prefetch running, and no prune takes its file or a file being written")
+def _() -> None:
+    prefetch_survives_contract(read(WRITER))
+
+
+@check("a pass start that cancels the prefetch, or a prune that drops the files in use, is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(prefetch_survives_contract, changed(writer, "        cancelWidePass()\n        let generation = wideGeneration\n",
+                                                "        cancelWide(clear: false)\n        let generation = wideGeneration\n"))
+    rejects(prefetch_survives_contract, changed(writer, ".union(wideFilesInUse())", ""))
+    rejects(prefetch_survives_contract, changed(writer, "        widePrefetchGeneration &+= 1\n        widePrefetchAddress = address\n",
+                                                "        widePrefetchAddress = address\n"))
 
 
 # On a group other apps can read, a publication that runs no pass prunes the wide folder itself
