@@ -2012,11 +2012,10 @@ video::cue {
   background: #7ad48d;
   border-color: transparent;
 }
-/* Remembered usenet links (usenetReleaseMemory.ts): one this browser could not load, and one that played. */
+/* Remembered usenet links (usenetReleaseMemory.ts): one this browser could not load, and one that played.
+   Color only: the quality pill stays the one pill on a row with an edge. */
 .qtag-dead {
-  color: var(--text);
-  border-color: var(--danger);
-  background: transparent;
+  color: var(--danger);
 }
 .qtag-played {
   color: var(--muted);
