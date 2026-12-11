@@ -107,7 +107,9 @@ enum UsenetReleaseOutcomes {
     /// The viewer's "Forget remembered releases", for the engine's own book: once the engine forgot, whatever the
     /// open lists learned from it meanwhile is dropped too, so they ask again. It pays the account boundary forget
     /// owed when the engine was asked, read before asking as a lookup reads it, so a newer boundary's debt stays
-    /// owed. True once the engine confirmed.
+    /// owed. Unlike a lookup it does not wait for the cancels of the operations that boundary closed: it relies on
+    /// the engine's outcome epoch, under which the engine records nothing after a forget for a create admitted
+    /// before it or for that create's stream. True once the engine confirmed.
     static func forgetOnEngine(base: String, memory: UsenetReleaseMemory,
                                session: URLSession = UsenetReleaseLookups.sharedSession) async -> Bool {
         let owed = memory.owedEngineForget

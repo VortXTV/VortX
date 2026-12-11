@@ -253,7 +253,10 @@ final class UsenetReleaseMemory: @unchecked Sendable {
 
     /// Asks the engine to forget the book owed now, once it took the cancels of the operations that boundary
     /// closed. The debt is read before that wait and before the engine is asked, so only a forget asked after that
-    /// boundary, and after its cancels, can pay it.
+    /// boundary can pay it. The boundary and a lookup (`UsenetReleaseOutcomes.ask`) wait for those cancels first;
+    /// the viewer's forget in settings (`UsenetReleaseOutcomes.forgetOnEngine`) pays it without waiting and relies
+    /// on the engine's outcome epoch instead: a forget starts a new one, and the engine records nothing after it
+    /// for a create admitted before it or for that create's stream.
     private func payEngineForget(_ forget: EngineForget, settle: @Sendable () async -> Void) async {
         guard let owed = owedEngineForget else { return }
         await settle()

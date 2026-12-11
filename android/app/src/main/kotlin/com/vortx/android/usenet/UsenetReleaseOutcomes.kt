@@ -161,7 +161,10 @@ internal class UsenetOutcomeLookups(
 
     /**
      * The viewer's "Forget remembered releases", for the engine's own book: once it forgot, whatever the open
-     * lists learned from it meanwhile is dropped too, so they ask again. It pays a forget owed before it was asked.
+     * lists learned from it meanwhile is dropped too, so they ask again. It pays a forget owed before it was asked,
+     * without waiting for the cancels of the creates and streams that account boundary closed: it relies on the
+     * engine's outcome epoch, under which the engine records nothing after a forget for a create admitted before
+     * it or for that create's stream.
      */
     fun forgetOnEngine(scope: CoroutineScope): Job = scope.launch(Dispatchers.IO) {
         val owed = memory.owedEngineForget
@@ -189,7 +192,10 @@ internal class UsenetOutcomeLookups(
     /**
      * Asks the engine to forget the book owed now, once it took the cancels of the creates and streams the
      * boundary closed. The debt is read before that wait and before the engine is asked, so only a forget asked
-     * after that account boundary, and after its cancels, pays it. Returns whether nothing is owed now.
+     * after that account boundary pays it. The boundary and a lookup ([lookUp]) wait for those cancels first; the
+     * viewer's forget ([forgetOnEngine]) pays it without waiting and relies on the engine's outcome epoch instead:
+     * a forget starts a new one, and the engine records nothing after it for a create admitted before it or for
+     * that create's stream. Returns whether nothing is owed now.
      */
     private suspend fun payEngineForget(): Boolean {
         val owed = memory.owedEngineForget ?: return true
