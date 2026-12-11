@@ -1,15 +1,48 @@
 version: 2
 updates:
-  # NO cargo entry here on purpose. The Rust engine crate lives in a PRIVATE repo and is fetched at
-  # build time; the public tree carries only core/Cargo.lock, never core/Cargo.toml, so every
-  # dependabot cargo run aborted with "/core/Cargo.toml not found" and failed the Dependabot Updates
-  # workflow on a loop. Cargo dependency work (including security bumps such as quinn-proto
-  # GHSA-4w2j-m93h-cj5j) is done in the private engine repo. Dependency ALERTS still fire off the
-  # committed lockfile, so vulnerabilities stay visible here without a broken update job.
-  # GitHub Actions workflows (kept current as CI is added).
+  # No cargo entry. The Rust engine crates live in a private repository and are fetched at build
+  # time, so this public tree carries no engine Cargo.toml or engine Cargo.lock. Engine dependency
+  # and security updates are made in the private engine repository. The desktop shell's lock,
+  # desktop/src-tauri/Cargo.lock, is audited by .github/workflows/security.yml.
+
+  # GitHub Actions workflows.
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
     commit-message:
       prefix: "chore(ci)"
+
+  # Android: the version catalog (android/gradle/libs.versions.toml), the Gradle build files and
+  # the Gradle wrapper. Minor and patch updates arrive as one grouped pull request; major updates
+  # stay separate.
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(android)"
+    groups:
+      android-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # Web app and desktop shell npm locks. Same grouping as above.
+  - package-ecosystem: npm
+    directories:
+      - /webapp
+      - /desktop
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      npm-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
