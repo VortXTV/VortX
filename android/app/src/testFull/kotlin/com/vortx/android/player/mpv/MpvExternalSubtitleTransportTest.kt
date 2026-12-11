@@ -209,10 +209,12 @@ class MpvExternalSubtitleTransportTest {
     /** A native player stand-in: sub-add appends a selected external track; sid selects a listed track. */
     private class FakePort(var sid: Int? = 1) : MpvSubtitlePort {
         val writes = mutableListOf<List<String>>()
+        /** A file the native player does not take: the command is seen, no track is added and sid stays. */
+        var refuseAdd = false
         private val tracks = mutableListOf(1 to "")
         override fun command(args: Array<String>) {
             writes += args.toList()
-            if (args[0] == "sub-add") {
+            if (args[0] == "sub-add" && !refuseAdd) {
                 val id = tracks.maxOf { it.first } + 1
                 tracks += id to args[1]
                 sid = id
@@ -312,5 +314,89 @@ class MpvExternalSubtitleTransportTest {
         val mounts = MpvSubtitleMounts(SubtitleMountLedger())
         assertEquals(MpvSubtitleMounts.Result.Failed, mounts.mount(port, "addon:A", corrected, "/cache/a.srt", 10) { true })
         assertEquals(0, mounts.ledger.count)
+    }
+
+    // Review focus 1: a step after an automatic correction swaps one mounted file for another. The subtitle on
+    // screen is left alone until the new file is confirmed, and nothing ever removes, hides or deselects it first.
+    @Test
+    fun `a prepared mount leaves the old subtitle drawn until the new file is confirmed`() {
+        val port = FakePort()
+        val mounts = MpvSubtitleMounts(SubtitleMountLedger())
+        assertEquals(MpvSubtitleMounts.Result.Mounted(2), mounts.mount(port, "addon:A", SubtitleMountBase.Original,
+            "/cache/a.srt", 10) { true })
+        val original = SubtitleMountLedger.MountKey("addon:A", SubtitleMountBase.Original)
+        port.writes.clear()
+        port.refuseAdd = true
+        assertEquals(MpvSubtitleMounts.Result.Failed, mounts.mount(port, "addon:A", corrected, "/cache/a2.srt", 10) { true })
+        assertEquals(listOf(listOf("sub-add", "/cache/a2.srt", "select"), listOf("sub-visibility", "yes")), port.writes)
+        assertEquals("the original stays selected", 2, port.sid)
+        assertEquals(original, mounts.ledger.active)
+        port.writes.clear()
+        port.refuseAdd = false
+        assertEquals(MpvSubtitleMounts.Result.Mounted(3), mounts.mount(port, "addon:A", corrected, "/cache/a3.srt", 10) { true })
+        assertEquals("the add is the first write", listOf("sub-add", "/cache/a3.srt", "select"), port.writes.first())
+        val retiring = port.writes.filter {
+            it[0] == "sid" || it[0] == "sub-remove" || it[0] == "sub-reload" || it == listOf("sub-visibility", "no")
+        }
+        assertEquals(emptyList<List<String>>(), retiring)
+        assertEquals(3, port.sid)
+        // The original is never removed, so stepping back selects it again without a new file.
+        assertTrue(JSONArray(port.trackList()).let { list -> (0 until list.length()).any { list.getJSONObject(it).getInt("id") == 2 } })
+        port.writes.clear()
+        assertEquals(2, mounts.reselect(port, "addon:A", SubtitleMountBase.Original))
+        assertEquals(listOf(listOf("sid", "2"), listOf("sub-visibility", "yes")), port.writes)
+    }
+
+    @Test
+    fun `no sid write and no media item re-issue is reachable from a prepared mount`() {
+        val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
+        val reachable = listOf(
+            "override suspend fun mountPreparedSubtitle(",
+            "private fun retainAlignmentFileLocked(",
+            "private fun writeCanonicalAddonSubtitle(",
+        ).map { start ->
+            assertTrue("missing: $start", mpv.contains(start))
+            mpv.substringAfter(start).substringBefore("\n    }\n")
+        }
+        for (code in reachable) {
+            listOf("mpv.", "\"sid\"", "PROP_SID", "loadfile", "playlist", "loadSource(", "\"sub-remove\"",
+                "\"sub-reload\"", "alignMounted", "beginSubtitleSelection(").forEach {
+                assertFalse("a prepared mount must not reach $it", code.contains(it))
+            }
+        }
+        assertTrue(reachable[0].contains("subtitleMounts.reselect(subtitlePort, subtitleKey, base)"))
+        assertTrue(reachable[0].contains("subtitleMounts.mount(subtitlePort, subtitleKey, base, file.absolutePath, byteCount)"))
+        // Every native write it reaches is in the mounts: sub-add for a new file, and sid only for a track the
+        // ledger recorded in this load (an app-mounted file, never an embedded track).
+        val mounts = File("src/full/kotlin/com/vortx/android/player/mpv/MpvSubtitleMounts.kt").readText()
+        listOf("\"sid\"", "loadfile", "playlist", "\"sub-remove\"", "\"sub-reload\"").forEach {
+            assertFalse("the mounts must not write $it", mounts.contains(it))
+        }
+        assertEquals(1, Regex(Regex.escape("mpvPrimarySubtitleWrites(")).findAll(mounts).count())
+        assertTrue(mounts.substringAfter("private fun select(").contains("mpvPrimarySubtitleWrites(port.sid(), trackId, visible = true)"))
+        assertEquals(setOf("decision.trackId"),
+            Regex("""select\(port, ([^)]+)\)""").findAll(mounts).map { it.groupValues[1] }.toSet())
+    }
+
+    // Review focus 6: a full ledger mounts nothing, leaves the active subtitle as it is and reaches the timing host
+    // as the subtitle limit (N_SUB_LIMIT), never as a plain failure and never through another raw mount.
+    @Test
+    fun `a full ledger reaches the timing host as the subtitle limit`() {
+        val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
+        for (start in listOf("override suspend fun selectExternalSubtitleAutomatically(", "override suspend fun selectAddonSubtitle(")) {
+            assertTrue("missing: $start", mpv.contains(start))
+            val body = mpv.substringAfter(start).substringBefore("\n    override ")
+            val noted = body.indexOf("mountedTrack(mount, request).also { limited = mount == MpvSubtitleMounts.Result.Full }")
+            val limit = body.indexOf("PlayerExternalSubtitleSelectionResult.LIMIT")
+            assertTrue("$start notes a full ledger before it answers", noted in 0 until limit)
+            val fallback = body.indexOf("addExternalSubtitle(url, request)")
+            assertTrue("$start answers the limit before any raw fallback", fallback < 0 || limit < fallback)
+        }
+        val prepared = mpv.substringAfter("override suspend fun mountPreparedSubtitle(").substringBefore("\n    override ")
+        assertTrue(prepared.contains("MpvSubtitleMounts.Result.Full -> PlayerSubtitleMountResult.FULL"))
+        // A refused mount announces no mount event, so the host never starts a check for a file that is not drawn.
+        val announce = mpv.substringAfter("private fun mountedTrack(").substringBefore("\n    }\n")
+        val refused = announce.indexOf("MpvSubtitleMounts.Result.Full, MpvSubtitleMounts.Result.Failed -> return null")
+        assertTrue(refused in 0 until announce.indexOf("timingGate.mounted(request)"))
     }
 }
