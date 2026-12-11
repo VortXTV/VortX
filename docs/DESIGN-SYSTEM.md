@@ -1,8 +1,8 @@
 # VortX Design System (single source of truth)
 
 The approved 0.5 Cinema Glass direction below supersedes conflicting historical blueprints in
-Sections 1–7. Preserve one visual identity and feature set, adapted to touch, pointer and remote
-input—not an identical layout forced onto every device. The existing tvOS design remains the
+Sections 1 to 7. Preserve one visual identity and feature set, adapted to touch, pointer and remote
+input, not an identical layout forced onto every device. The existing tvOS design remains the
 reference for cinematic presentation; porting selected new design ideas to TV is incremental,
 not permission to replace its remote-first layout wholesale.
 
@@ -19,7 +19,7 @@ not feature parity. Source/compile verification is not a rendered-device verific
 | Quick View | Optional normal catalog-tap presentation with full artwork, metadata, ratings and working Watch, Watchlist and full-Details actions. A setting disables this and restores direct detail navigation. Do not intercept Continue Watching resume or replace its context menu. |
 | Library | Three prominent destinations: Downloads, Watchlist, Previously Watched. Continue Watching also appears below them, as well as on Home. History includes watched titles that are not saved to the watchlist; derive it from authoritative playback history, not a filtered saved-library grid. |
 | Search | Large landscape artwork cards with readable details below. Search input stays visible and accessible above navigation chrome. |
-| Detail & episodes | Cinematic large-image episode rail on phone, tablet and Mac, with title, overview, runtime, progress and watched actions; show quality only from real available source data. Preserve season controls and current/next-episode identity. Phone hero occupies roughly 75–80% of the initial screen with primary action at its lower transition. |
+| Detail & episodes | Cinematic large-image episode rail on phone, tablet and Mac, with title, overview, runtime, progress and watched actions; show quality only from real available source data. Preserve season controls and current/next-episode identity. Phone hero occupies roughly 75 to 80% of the initial screen with primary action at its lower transition. |
 | Sources | Detailed vertically stacked cards on phone; wider layouts may use additional columns. Retain add-on-authored text and newlines. Ordered add-on tabs remain above sources, visibly highlight selection and jump/filter to the chosen add-on. Preserve quality, player, language and existing source controls. |
 | Profiles, settings, add-ons | Compact rows on phone; spacious cards on tablet and Mac. Add-ons use ordered rows on phone. Preserve all existing settings and profile-specific controls. |
 | Player | Preserve existing transport and advanced controls, selected seek-bar style, aspect/zoom, source/audio/subtitle/episode controls and shortcuts. Use direct profile-accent fills/tints, not colored rectangular halos. Round, restrained glass styling must not create double outlines. |

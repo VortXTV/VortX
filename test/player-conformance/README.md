@@ -14,8 +14,7 @@ every point is observable with a plain MKV.
 
 This harness compiles **real product source** and calls **real product symbols**. That
 is deliberate: a gate that re-implements what it grades proves nothing. The cost is that
-the harness can drift behind the product, and it did - it sat unbuildable, and therefore
-unavailable, while its numbers were a whole windowing generation stale. The list below is
+the harness can drift behind the product and stop building. The list below is
 the contract between the two. **If you change any of these in the product, this harness is
 part of the change.**
 
@@ -42,13 +41,13 @@ Exact symbols the harness calls or mirrors:
 Log lines the trace channel parses (all from `VortXRemuxHLSServer` / `VortXMKVRemuxStream` /
 `AVPlayerEngine`). These are a **format contract**; changing the text changes the gate:
 
-- `hls server listening on 127.0.0.1:<port>` - session boundary
-- `dv-remux mount host=...` - mount time for point 6
-- `readyToPlay -> play()` - ready time for point 6
-- `hls resp /media.m3u8 seq=<N> segs=<N> ended=<bool> <N>B` - points 1 and 4
-- `hls media segment <id> published +<s>s after mount (<N>B, <s>s media)` - **logged for ids 0 and 1 only**
+- `hls server listening on 127.0.0.1:<port>`: session boundary
+- `dv-remux mount host=...`: mount time for point 6
+- `readyToPlay -> play()`: ready time for point 6
+- `hls resp /media.m3u8 seq=<N> segs=<N> ended=<bool> <N>B`: points 1 and 4
+- `hls media segment <id> published +<s>s after mount (<N>B, <s>s media)`: **logged for ids 0 and 1 only**
 - `hls req|resp|404 /seg<id>.m4s`, `hls req /audio<rendition>-seg<id>.m4s`
-- `hls_startup_cohort_timeout ...` - point 7
+- `hls_startup_cohort_timeout ...`: point 7
 
 Two guards exist so this cannot rot silently again:
 
@@ -84,7 +83,8 @@ cd test/player-conformance
 
 `live-auto` is the whole thing end to end: it generates a fixture MKV with `ffmpeg`,
 serves it range-capably from the Mac's LAN address, starts playback headlessly through
-the DEBUG playback hook (`VORTX_DEBUG_PLAY_URL`, see below), waits for the real
+a DEBUG playback hook (`VORTX_DEBUG_PLAY_URL`; this public tree does not include one, see
+below), waits for the real
 `readyToPlay -> play()` line, snapshots the exact product-only trace, advances the HLS
 read head with an explicitly labeled test reader, runs the battery, and tears the
 session down. Add
@@ -118,10 +118,11 @@ also run directly: `/tmp/dd-harness/bin/player-conformance {selftest|trace <log>
 
 ## What each point needs
 
-`live-auto` additionally requires the product-side DEBUG headless playback hook
-(`app/SourcesTV/DebugPlaybackHook.swift`, `VORTX_DEBUG_PLAY_URL`). On a line that does not
-carry it, preflight exits `3` and says so directly instead of sending you off to rebuild.
-`selftest`, `mutants`, `trace` and the manual `live` channel do not need it.
+`live-auto` additionally requires a product-side DEBUG headless playback hook that reads
+`VORTX_DEBUG_PLAY_URL`. **This repository does not currently include that hook**: nothing under
+`app/` reads the variable, so `live-auto` preflight exits `3` (INFRA) and says so directly instead
+of sending you off to rebuild. Use the manual `live` channel instead. `selftest`, `mutants`,
+`trace` and `live` do not need the hook.
 
 | # | Point | Channel |
 |---|-------|---------|
@@ -137,26 +138,27 @@ Run the gate to get current results; nothing in this file records a verdict.
 
 ## What still needs a human, and what no longer does
 
-- **A fresh live plain-remux session no longer needs a human.** The Debug build
-  carries a headless playback hook (`VORTX_DEBUG_PLAY_URL`), so `live-auto` mints
-  a real session under `xcrun simctl` alone. Point 2 and the point-4 active probe
-  are therefore fully automatable now: `live-auto` generates its own fixture,
-  serves it, plays it, and decides both from the live server.
+- **A fresh live plain-remux session still needs a human in this tree.** With a
+  Debug build that carries a headless playback hook reading `VORTX_DEBUG_PLAY_URL`,
+  `live-auto` mints a real session under `xcrun simctl` alone and decides point 2 and
+  the point-4 active probe from the live server. This repository does not include
+  that hook, so start playback by hand and run `live` instead.
 - **Point 5 is still only half measurable, and not because of the simulator.**
-  There is no on-disk spool in the current tree - the store is the in-memory
-  `VortXRemuxBuffer` - so there is no directory to size. Point 5 becomes measurable
+  There is no on-disk spool in the current tree. The store is the in-memory
+  `VortXRemuxBuffer`, so there is no directory to size. Point 5 becomes measurable
   when the rework lands its spool directory; pass that path as
   `--spool <dir>` and `live-auto` measures it both mid-session and again after
   teardown for the reclaimed-to-zero half. Until then the point reports
   INDETERMINATE and the runner says so; it is never faked or inferred.
-- **Point 7's positive path no longer needs a human or a special fixture.**
+- **Point 7's positive path does not need a special fixture.** Like every `live-auto`
+  mode it needs the playback hook described above.
   `live-auto --starve` paces the existing fixture below the rate at which the
   contract's cohort floor can fill, which drives the timeout path deterministically.
   See the `--starve` section below. The counted event does not exist in the current
   beta, so the point stays PENDING/INDETERMINATE today; the channel is wired and
   runs, so the rework's fail-soft is verifiable the moment it lands.
-- **Physical Dolby Vision display-mode switching** is hardware-only - the sim logs
-  "display switch skipped: the simulator has no HDMI display modes" - and is out of
+- **Physical Dolby Vision display-mode switching** is hardware-only. The simulator logs
+  "display switch skipped: the simulator has no HDMI display modes", and the check is out of
   this harness's scope regardless (it is a plain-remux gate).
 
 ## The `live-auto` source fixture (generated, never committed)
@@ -180,7 +182,7 @@ of these numbers is derived from a constant the harness already owns, never pick
 `Contract.swift` stays the single source of truth; do not replace any of them with a
 literal.
 
-### GOP 6.000 s (point 2) - and why its ORIGINAL rationale is now history
+### GOP 6.000 s (point 2): why the original reason no longer applies
 
 **Read this before "fixing" the GOP.** The 6 s interval was chosen to exceed a 4 s
 non-keyframe hard cut. **That hard cut no longer exists**, so the paragraphs that used to
@@ -479,8 +481,8 @@ Two synthetic golden traces (no real user data) show the harness flips per behav
 /tmp/dd-harness/bin/player-conformance trace fixtures/forced-timeout.trace.txt      # point 7 -> GREEN
 ```
 
-**These two files are HAND-WRITTEN, not captured**, so they are only as truthful as whoever
-last edited them - and that is a rot surface of its own. They previously carried line shapes
+**These two files are HAND-WRITTEN, not captured**, so they are only as accurate as their
+last edit. They previously carried line shapes
 the server does not emit (`hls resp /media.m3u8 segs=N` with no `seq=`, `plain-remux mount`,
 `/aseg0.m4s`), which is precisely how the trace channel's parser was tuned to a product that
 did not exist. They now mirror the shipped vocabulary listed under **PRODUCT SYMBOL
@@ -490,18 +492,18 @@ channel never lets resident-window arithmetic alone decide availability.
 A captured trace from an older beta makes points 1, 3, 4 RED; feeding the same harness a
 trace with a filled cohort, a `seg0`/`aseg0` first request, a bounded advertised
 window, and a single `hls_startup_cohort_timeout`+404 turns them GREEN. (Captured
-device logs are deliberately NOT committed - they carry runtime ids; keep them out
+device logs are deliberately NOT committed because they carry runtime ids; keep them out
 of the repo.)
 
 ## Files
 
-- `Contract.swift` - the numeric contract + the 7 points + verdict types.
-- `Playlist.swift` - EXTINF→integer-ms (no float), media-playlist parse, cohort predicate, server-faithful body build (uses the real `DVPlaybackPolicy` header).
-- `FMP4.swift` - resolves the video track and codec from init data, matches `tfhd.track_ID`, locates the first video sample, and requires MP4 sync plus a real AVC/HEVC IDR NAL.
-- `FMP4Fixtures.swift` - decodes and splits the two committed byte-exact real fMP4 fixtures used by self-test.
-- `fixtures/*.mp4.b64` - real AVC video-first and HEVC audio-first two-track `ffmpeg` output, base64 encoded for source control.
-- `Trace.swift` - slices one plain-remux session from a request log and evaluates points 1,3,4,6,7.
-- `Live.swift` - loopback fetch + init/segment oracle + availability probe + spool measure. Point 4 there ORs two strands: an active probe aimed at the ids the window arithmetic says are already evicted, and that arithmetic itself (shared with `Trace` via `Trace.availabilityWindow`, so the two channels can never disagree on the numbers).
-- `main.swift` - CLI + oracle self-test, including real init/media fixtures, track-order permutations, fail-closed corruptions, and playlist boundary cases.
-- `run-conformance.sh` - builds the harness at `/tmp/dd-harness` and drives the modes, including the unattended `live-auto`.
-- `range-server.py` - range-capable (206), rate-paced, non-loopback single-file server for the `live-auto` fixture.
+- `Contract.swift`: the numeric contract + the 7 points + verdict types.
+- `Playlist.swift`: EXTINF→integer-ms (no float), media-playlist parse, cohort predicate, server-faithful body build (uses the real `DVPlaybackPolicy` header).
+- `FMP4.swift`: resolves the video track and codec from init data, matches `tfhd.track_ID`, locates the first video sample, and requires MP4 sync plus a real AVC/HEVC IDR NAL.
+- `FMP4Fixtures.swift`: decodes and splits the two committed byte-exact real fMP4 fixtures used by self-test.
+- `fixtures/*.mp4.b64`: real AVC video-first and HEVC audio-first two-track `ffmpeg` output, base64 encoded for source control.
+- `Trace.swift`: slices one plain-remux session from a request log and evaluates points 1,3,4,6,7.
+- `Live.swift`: loopback fetch + init/segment oracle + availability probe + spool measure. Point 4 there ORs two strands: an active probe aimed at the ids the window arithmetic says are already evicted, and that arithmetic itself (shared with `Trace` via `Trace.availabilityWindow`, so the two channels can never disagree on the numbers).
+- `main.swift`: CLI + oracle self-test, including real init/media fixtures, track-order permutations, fail-closed corruptions, and playlist boundary cases.
+- `run-conformance.sh`: builds the harness at `/tmp/dd-harness` and drives the modes, including the unattended `live-auto`.
+- `range-server.py`: range-capable (206), rate-paced, non-loopback single-file server for the `live-auto` fixture.

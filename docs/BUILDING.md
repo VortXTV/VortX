@@ -1,18 +1,18 @@
 # Build and source boundaries
 
-This public repository contains the application surfaces and integration code. The current shipping engine depends on private source and approved native artifacts. **A complete shipping build is not available from a public clone alone.** Do not copy proprietary engine source into this repository to make it build.
+This public repository contains the app code and integration code. The VortX engine is private, so **a complete shipping build is not available from a public clone alone.** Do not copy proprietary engine source into this repository to make it build.
 
 If you want to use VortX, install the [official packages](INSTALLING.md). Contributors can still review public code, documentation, policies and suitable fixture tests without engine access.
 
 ## Apple project generation
 
-`app/project.yml` is the native-only project specification. Release packaging uses `scripts/generate-native-apple-project.rb` to bind the exact reviewed engine revision, player package and linker-map provenance before XcodeGen runs. The retired engine, Node runtime and legacy web-host target are not build options.
+`app/project.yml` is the project specification. Release packaging uses `scripts/generate-native-apple-project.rb` to pin the exact engine revision, player package and linker-map provenance before XcodeGen runs. Components used by earlier releases are not build options.
 
-The generator requires an explicit reviewed engine revision and a verified MPVKit package. It selects native iOS, Mac, Full TV and Lite TV targets and the Full TV Top Shelf extension, while omitting legacy core/Node payloads. Required native SDKs, headers and the Mac daemon must already exist and pass their input gates.
+The generator requires an explicit engine revision and a verified MPVKit package. It selects the iPhone and iPad, Mac, VortX on Apple TV and VortX Lite targets, and the Top Shelf extension for VortX on Apple TV. Required native SDKs, headers and the Mac daemon must already exist and pass their input gates.
 
 ```sh
 ruby scripts/generate-native-apple-project.rb \
-  --engine-revision <reviewed-40-hex-revision> \
+  --engine-revision <40-character-engine-revision> \
   --mpvkit <verified-player-package-path> \
   --output "$PWD/app/.native-project.yml"
 (cd app && xcodegen generate --spec .native-project.yml)
@@ -24,7 +24,7 @@ The main Apple apps are not all migrated to Swift 6. Changing the language-mode 
 
 ## Android
 
-The Android project is under `android/`. Its Gradle configuration defines Full MPV and Play Media3 variants, each containing phone and TV UI. Shipping native mode requires the exact engine/resource-host outputs and matching JNI payloads for every supported ABI.
+The Android project is under `android/`. Its Gradle configuration defines two builds, the mpv build (Gradle flavour `full`) and the Media3 build (Gradle flavour `play`), each containing the phone and TV interfaces. Shipping native mode requires the exact engine/resource-host outputs and matching JNI payloads for every supported ABI.
 
 Use the toolchain versions and commands in the exact source's `.github/workflows/android.yml` and `.github/workflows/android-release.yml`. A debug APK or an ephemeral test signer is not a production-signed release. See [Release artifacts](RELEASE-ARTIFACTS.md) for version, signer and GPL-boundary checks.
 
@@ -35,7 +35,7 @@ true-valued compatibility inputs only: false, blank or malformed values fail con
 `scripts/verify-native-android-artifacts.sh --native-only` checks the packaged engine slice of
 every shipped ABI against the freshly staged bytes before upload.
 
-For host-only checks without engine sources, compile both flavors with `compilePlayDebugKotlin`
+For host-only checks without engine sources, compile both builds with `compilePlayDebugKotlin`
 and `compileFullDebugKotlin`, then run the focused `VortxNative*Test` JVM suites with
 `cargoNdkBuildVortxFfi` and mpv `externalNativeBuildDebug` excluded. Set `VORTX_JNI_LIBRARY` to a
 host JNI library to run the real-JNI tests, and also set `VORTX_JNI_SYNC=1` for the JNI session

@@ -3,15 +3,34 @@
 ## Using VortX
 
 - [Install and update](INSTALLING.md): device requirements, VortX and VortX Lite, signing and Mac setup.
-- [Help and diagnostics](SUPPORT.md): profile/sync failures, playback reports and safe log sharing.
-- [Release artifacts](RELEASE-ARTIFACTS.md): package names, Android variants, checksums and provenance.
-- [Changelog](../CHANGELOG.md): released changes.
-- [Roadmap](../ROADMAP.md): available features, remaining work and future priorities.
+- [Help and diagnostics](SUPPORT.md): profiles that do not open, sync and playback problems, and sharing logs safely.
+- [Release artifacts](RELEASE-ARTIFACTS.md): package names, the two Android packages, checksums and provenance.
+- [AltStore and SideStore source](../altstore/README.md): one-tap updates for sideloaded Apple apps.
+- [Changelog](../CHANGELOG.md): every released change. The apps show this file in What's New.
+- [Roadmap](../ROADMAP.md): what is done, what is in progress and roughly when the rest arrives.
+- [Older release notes](releases/): longer notes for some 0.4.0 betas.
 
 ## Developing and contributing
 
-- [Build and source boundaries](BUILDING.md): native release generation and dependency access.
-- [Native release packaging](native-release-packaging.md): source, SDK, player and package acceptance gates.
 - [Contributing](../CONTRIBUTING.md): focused changes, testing, generated projects and licensing.
-- [Browser client](../webapp/README.md) and [LG/Samsung TV projects](../platforms/README.md).
-- [Security reporting](../SECURITY.md), [third-party notices](../THIRD-PARTY-NOTICES.md), [legal policy](LEGAL.md) and [trademark policy](../TRADEMARK.md).
+- [Building and source boundaries](BUILDING.md): what a public clone can build and what needs the VortX engine.
+- [Native release packaging](native-release-packaging.md): pinned inputs and the checks every release package passes.
+- [Design system](DESIGN-SYSTEM.md): the shared visual direction across TV, touch and pointer devices.
+- [Web app](../webapp/README.md) and [LG and Samsung TV projects](../platforms/README.md).
+
+### Component notes
+
+- [Android engine library](../android/app/src/main/jniLibs/README.md): how the Android build finds and packages the engine.
+- [Android mpv bridge](../android/mpv-seam/README.md): the source-built native bridge for the Android mpv player.
+- [Custom mpv backports](native-media-upstream-backports.md): upstream fixes carried in the player builds.
+- [Native Watchlist format](native-watchlist.md): the Watchlist storage format the Apple and Android apps share.
+- [Native read admission](native-fifo-admission.md): how provider reads and saves are kept in order.
+- [Release feed worker](../workers/vortx-appcast/README.md): the Worker that serves the update feeds.
+- [Player conformance harness](../test/player-conformance/README.md): checks for the local HLS server that plays remuxed video on Apple devices.
+
+## Policies
+
+- [Security reporting](../SECURITY.md), [code of conduct](../CODE_OF_CONDUCT.md) and [contributor licence agreement](../CLA.md).
+- [Legal and third-party add-on policy](LEGAL.md), [third-party notices](../THIRD-PARTY-NOTICES.md), [trademark policy](../TRADEMARK.md) and the [GPL-3.0 licence](../LICENSE).
+
+Brand images are in [brand](brand/) and the screenshots used on the front page are in [screenshots](screenshots/). See the [trademark policy](../TRADEMARK.md) before using them.
