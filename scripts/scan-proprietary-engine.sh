@@ -143,8 +143,11 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #    entries, and libarchive reads a local header on its own. So is a member whose local header
 #    differs from its directory entry in method, flags, CRC, sizes or name: zipfile reads a
 #    member with the directory's method, unzip and bsdtar with the local header's. A local header
-#    that leaves its CRC and sizes to a data descriptor, or its sizes to a zip64 field, differs
-#    too and is refused. The reason goes to stderr.
+#    that leaves its sizes to a zip64 field differs too and is refused. So is every member that
+#    leaves its CRC and sizes to a data descriptor (flag bit 3), whatever its two headers say:
+#    both can hold zeros, and libarchive reading from a pipe (curl | tar -xf -) takes such a
+#    member's size from its body, never from a header, so it writes what zipfile reads as empty.
+#    The reason goes to stderr.
 #    Archives the name or magic rule already flags are not opened: they are refused whatever
 #    they hold.
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
@@ -153,9 +156,11 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #    Failing closed has a price. The two zip signatures turn up by chance in compressed bytes,
 #    about twice in every 2^32 bytes, and zipfile cannot list what follows a chance signature, so
 #    a genuine file that holds one is refused: about 0.15 percent of 3 MB screenshots and 0.56
-#    percent of 12 MB PNGs. Such a file takes the reviewed baseline route described at
-#    ARTIFACT_ALLOWED_PATHS below, never a rename or a re-encode: its exact blob and path are
-#    listed on the default branch first, and the push then goes through.
+#    percent of 12 MB PNGs. So is a genuine archive behind a stub whose writer streamed it, with
+#    data descriptors (zip data at the start of a blob is refused by its header bytes anyway).
+#    Such a file takes the reviewed baseline route described at ARTIFACT_ALLOWED_PATHS below,
+#    never a rename or a re-encode: its exact blob and path are listed on the default branch
+#    first, and the push then goes through.
 #
 #    Known limits. These shapes pass:
 #      - gzip, bzip2, xz, zstd, lz4 or tar data that starts past the first byte of a blob. Their
@@ -248,6 +253,7 @@ CHUNK = 1 << 20
 EOCD = b"PK\x05\x06"    # end-of-central-directory record
 LOCAL = b"PK\x03\x04"   # local file header
 LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")    # the fixed 30 bytes, as zipfile reads them
+DEFERRED = 0x08         # flag bit 3: the CRC and sizes are in a data descriptor after the body
 # Bytes carried from one read into the next, so that a signature that crosses the boundary is
 # still seen whole: the longest one searched for anywhere (RAR 5, 8 bytes) less one.
 KEEP = len(RAR) + len(RAR_VERSIONS[1]) - 1
@@ -568,6 +574,12 @@ def zip_reason(data, depth, meter):
                 if differs:
                     return ("member %s local header differs from the central directory (%s)"
                             % (name, differs))
+                # Flag bit 3: the CRC and sizes follow the body in a data descriptor. The two
+                # headers agree by now, but both may hold zeros, and a streaming reader (a pipe
+                # into libarchive) takes the size from the body itself, never from a header, so
+                # what zipfile reads below says nothing about what that reader writes.
+                if member.flag_bits & DEFERRED:
+                    return "member %s leaves its CRC and sizes to a data descriptor" % name
                 # Every member is read, whatever its name says: a name that ends in a slash or a
                 # backslash still carries bytes, and unzip writes a member named payload\ as a
                 # file holding them.
