@@ -189,6 +189,20 @@ git -C "$tmp/artso" add -f vortx-core-free/libfoo.so
 git -C "$tmp/artso" commit --quiet -m "native library"
 push_expect_artifact artso "force-added .so is refused" ""
 
+# A genuine file can be refused by chance. The refusal has to name the one reviewed route for it,
+# the exact-blob artifact baseline that lists the Gradle wrapper jar, and say it takes a reviewed
+# commit, so nobody renames or re-encodes a file to get it past the probe.
+out="$(cd "$tmp/artso" && env VORTX_ALLOW_PROPRIETARY_ENGINE_PUSH_TO_PUBLIC= git push origin main 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'ARTIFACT' \
+   && printf '%s' "$out" | grep -qF '.github/engine-leak-artifact-baseline.txt' \
+   && printf '%s' "$out" | grep -qF 'reviewed commit'; then
+    ok "artifacts: the refusal names the exact-blob baseline and a reviewed commit (exit $rc)"
+else
+    bad "artifacts: the refusal does not name the exact-blob baseline and a reviewed commit (exit $rc)"
+    printf '%s\n' "$out" | sed 's/^/      /' >&2
+fi
+
 new_repo arta
 printf '*.a\n' > "$tmp/arta/.gitignore"
 mkdir -p "$tmp/arta/lib"
