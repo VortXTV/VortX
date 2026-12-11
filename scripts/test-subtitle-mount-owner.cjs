@@ -3,6 +3,12 @@
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const {fork, execFileSync} = require('node:child_process');
 const os = require('node:os');
+// The Xcode this job selected: scripts/select-release-xcode.sh exports DEVELOPER_DIR. In CI a missing
+// selection stops here instead of compiling with the image default; a local run uses the active Xcode.
+const developer = fs.realpathSync(process.env.DEVELOPER_DIR || (() => {
+  if (process.env.GITHUB_ACTIONS === 'true') throw Error('DEVELOPER_DIR is unset: select the release Xcode first');
+  return execFileSync('/usr/bin/xcode-select', ['-p'], {encoding: 'utf8'}).trim();
+})());
 const root = fs.realpathSync(path.resolve(__dirname, '..'));
 const need = (ok, message) => { if (!ok) throw Error(message); };
 const shaFile = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -28,9 +34,6 @@ const build = fs.realpathSync(path.join(root, 'app/build'));
 const buildRelative = path.relative(root, build);
 need(buildRelative && buildRelative !== '..' && !buildRelative.startsWith('..' + path.sep)
   && !path.isAbsolute(buildRelative), 'Real app/build must remain inside this repository');
-// The Xcode this job selected (scripts/select-release-xcode.sh exports DEVELOPER_DIR), else the active one.
-const developer = fs.realpathSync(process.env.DEVELOPER_DIR
-  || execFileSync('/usr/bin/xcode-select', ['-p'], {encoding: 'utf8'}).trim());
 const sdk = fs.realpathSync(path.join(developer, 'Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk'));
 const sdkSettings = path.join(sdk, 'SDKSettings.json');
 const sdkSHA = shaFile(sdkSettings);

@@ -3,6 +3,12 @@
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const {fork, execFileSync} = require('node:child_process');
 const os = require('node:os');
+// The Xcode this job selected: scripts/select-release-xcode.sh exports DEVELOPER_DIR. In CI a missing
+// selection stops here instead of compiling with the image default; a local run uses the active Xcode.
+const developer = fs.realpathSync(process.env.DEVELOPER_DIR || (() => {
+  if (process.env.GITHUB_ACTIONS === 'true') throw Error('DEVELOPER_DIR is unset: select the release Xcode first');
+  return execFileSync('/usr/bin/xcode-select', ['-p'], {encoding: 'utf8'}).trim();
+})());
 const root = path.resolve(__dirname, '..');
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const need = (ok, why) => { if (!ok) throw Error(why); };
@@ -59,9 +65,6 @@ for (const name of sources.slice(1, 3)) {
 }
 fs.mkdirSync(path.join(root, 'app/build'), {recursive:true});
 const out = fs.mkdtempSync(path.join(root, 'app/build/native-qr-join.'));
-// The Xcode this job selected (scripts/select-release-xcode.sh exports DEVELOPER_DIR), else the active one.
-const developer = fs.realpathSync(process.env.DEVELOPER_DIR
-  || execFileSync('/usr/bin/xcode-select', ['-p'], {encoding: 'utf8'}).trim());
 const sdk = fs.realpathSync(path.join(developer, 'Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk'));
 const architecture = process.arch === 'x64' ? 'x86_64' : process.arch;
 const save = (name, value) => fs.writeFileSync(path.join(out, name), JSON.stringify(value, null, 2) + '\n', {flag:'wx'});

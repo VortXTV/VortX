@@ -1310,6 +1310,13 @@ for swift_test in test-native-qr-join.cjs test-subtitle-mount-owner.cjs test-tv-
     require_absent "$swift_test uses the selected Xcode" '/Applications/Xcode\.app' "$REPO_ROOT/scripts/$swift_test"
     require_grep "$swift_test reads DEVELOPER_DIR" 'process\.env\.DEVELOPER_DIR' "$REPO_ROOT/scripts/$swift_test"
 done
+# In CI an unset DEVELOPER_DIR (no Xcode selection) fails the Swift source test before anything compiles.
+developer_dir_status=0
+developer_dir_output="$(cd "$REPO_ROOT" && env -u DEVELOPER_DIR GITHUB_ACTIONS=true node scripts/test-native-qr-join.cjs 2>&1)" ||
+    developer_dir_status=$?
+[ "$developer_dir_status" -ne 0 ] && grep -q 'DEVELOPER_DIR is unset: select the release Xcode first' <<<"$developer_dir_output" ||
+    fail "Swift source tests refuse to run in CI without the selected Xcode"
+ok "Swift source tests refuse to run in CI without the selected Xcode"
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
     for wf in "$RELEASE_WF" "$VALIDATION_WF" "$ANDROID_CI_WF" "$APPLE_RELEASE_WF" "$RECOVERY_WF" "$ANDROID_AUGMENT_WF" "$CODEQL_WF"; do

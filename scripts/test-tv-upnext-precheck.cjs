@@ -4,9 +4,12 @@ if (process.platform !== 'darwin') throw Error('This source unit requires macOS 
 require('node:os').setPriority(0, 15);
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const {fork, execFileSync} = require('node:child_process');
-// The Xcode this job selected (scripts/select-release-xcode.sh exports DEVELOPER_DIR), else the active one.
-const developer = fs.realpathSync(process.env.DEVELOPER_DIR
-  || execFileSync('/usr/bin/xcode-select', ['-p'], {encoding: 'utf8'}).trim());
+// The Xcode this job selected: scripts/select-release-xcode.sh exports DEVELOPER_DIR. In CI a missing
+// selection stops here instead of compiling with the image default; a local run uses the active Xcode.
+const developer = fs.realpathSync(process.env.DEVELOPER_DIR || (() => {
+  if (process.env.GITHUB_ACTIONS === 'true') throw Error('DEVELOPER_DIR is unset: select the release Xcode first');
+  return execFileSync('/usr/bin/xcode-select', ['-p'], {encoding: 'utf8'}).trim();
+})());
 const actual = fs.realpathSync(path.resolve(__dirname, '..'));
 const fixturePath = actual + '/app/Tests/Fixtures/TVUpNextPrecheckBaseline.swift.txt';
 const mode = process.argv[2];
