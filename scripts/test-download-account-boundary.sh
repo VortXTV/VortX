@@ -15,6 +15,45 @@ nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=c
   app/SourcesShared/DownloadAccountBoundary.swift \
   app/Tests/DownloadAccountBoundaryTests.swift -o "$boundary_dir/download-account-boundary-tests"
 "$boundary_dir/download-account-boundary-tests"
+# The production adoption, extracted byte for byte into its fixture: the download owner it names when a
+# later guard returns early after the new session was saved.
+node - "$boundary_dir" <<'NODE'
+const fs = require('node:fs');
+function extract(source, signature) {
+  const begin = source.indexOf(signature);
+  if (begin < 0 || source.indexOf(signature, begin + signature.length) >= 0)
+    throw new Error(`Missing or ambiguous production declaration: ${signature}`);
+  let depth = 0, opened = false, state = 'code', escaped = false;
+  for (let i = begin; i < source.length; i++) {
+    const c = source[i], next = source[i + 1];
+    if (state === 'line') { if (c === '\n') state = 'code'; continue; }
+    if (state === 'block') { if (c === '*' && next === '/') { state = 'code'; i++; } continue; }
+    if (state === 'string') {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') state = 'code';
+      continue;
+    }
+    if (c === '/' && next === '/') { state = 'line'; i++; continue; }
+    if (c === '/' && next === '*') { state = 'block'; i++; continue; }
+    if (c === '"') { state = 'string'; continue; }
+    if (c === '{') { depth++; opened = true; }
+    if (c === '}' && opened && --depth === 0) return source.slice(begin, i + 1);
+  }
+  throw new Error(`Unterminated production declaration: ${signature}`);
+}
+const sync = fs.readFileSync('app/SourcesShared/VortXSyncManager.swift', 'utf8');
+const adopt = extract(sync, 'func adopt(\n        token: String,');
+const fixture = fs.readFileSync('app/Tests/AccountAdoptionDownloadBoundaryTests.swift', 'utf8');
+const marker = '    /* PRODUCTION_ADOPT */';
+if (fixture.split(marker).length !== 2) throw new Error('adoption fixture marker missing or repeated');
+fs.writeFileSync(`${process.argv[2]}/AccountAdoptionDownloadBoundary.swift`,
+  fixture.replace(marker, `    @discardableResult\n    ${adopt}`));
+NODE
+nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=complete -warnings-as-errors -j 2 \
+  app/SourcesShared/DownloadAccountBoundary.swift \
+  "$boundary_dir/AccountAdoptionDownloadBoundary.swift" -o "$boundary_dir/account-adoption-download-boundary-tests"
+"$boundary_dir/account-adoption-download-boundary-tests"
 node - <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -233,10 +272,16 @@ check(ordered(published, ['DownloadManager.shared.applyAccountBoundary(.signedOu
 const adopt = slice(sync, '    private func adopt(', '\n    enum AuthResult');
 check(ordered(adopt, [
   'guard establishCredentialOwner(adoptedCapture) else { return false }',
-  'DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))',
   'self.token = token',
   'self.isSignedIn = true',
-]), 'an adopting account ends another account\'s unfinished transfers and restarts its own held ones before it is published');
+]) && adopt.indexOf('DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))') < adopt.indexOf('self.token = token'),
+  'an adopting account ends another account\'s unfinished transfers and restarts its own held ones before it is published');
+const acquired = '        ) else { return false }\n';
+const savedToBoundary = slice(adopt, acquired, 'DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))')
+  .slice(acquired.length).split('\n').filter(line => !line.trim().startsWith('//')).join('\n');
+check(savedToBoundary !== '' && !savedToBoundary.includes('return') && !savedToBoundary.includes('guard')
+  && count(adopt, 'applyAccountBoundary(') === 1,
+  'the adoption names its account as the owner of the downloads in the step after its session is saved, before any guard can return');
 const restore = slice(sync, '    private func restore() {', '\n    }\n');
 check(ordered(slice(restore, 'case .failure:', 'case .missing:'), ['return'])
   && !slice(restore, 'case .failure:', 'case .missing:').includes('Download'),

@@ -3677,13 +3677,14 @@ final class VortXSyncManager: ObservableObject {
                 return saved
             }
         ) else { return false }
+        // The new session is saved and the device's credentials belong to this account, so the downloads
+        // do too, before any guard below can return: an unfinished transfer another account queued ends
+        // here, and this account keeps its own and starts again what its sign-out held. Only a crash before
+        // this line is left to the launch reconcile, which reads the same saved owner on each record.
+        DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))
         guard operation.generation == authOperationGeneration,
               isCurrent(adoptedCapture) else { return false }
         guard establishCredentialOwner(adoptedCapture) else { return false }
-        // An unfinished transfer another account queued ends here; this account keeps its own and starts
-        // again what its sign-out held. A crash or an early return before this line is settled by the
-        // launch reconcile, which reads the same saved owner on each record.
-        DownloadManager.shared.applyAccountBoundary(.account(candidateAccount.id))
         SourceIndexLifecycleScope.shared.sessionWillMutate()
         self.token = token
         self.dataKey = dataKey
