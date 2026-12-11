@@ -102,14 +102,18 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #
 #    Zip data that neither rule sees (an archive behind a stub under an innocent name, the way
 #    self-extracting archives are built: no archive name, no header bytes at the start, yet zip
-#    tools open it) is found by its end-of-central-directory record in the last 64 KiB, and
-#    its member list is read from the blob bytes in memory, never extracted to disk. It is
-#    reported as rule "archive" when a member name matches the name rules above, or a member
-#    starts with any of the header bytes above or with MZ (its PE header lies past the 8 bytes
-#    read from each member), and also, failing closed, when the list cannot be read in full
-#    within the limits ARCHIVE_MAX_* below (corrupt, encrypted, too many members, too many
-#    bytes read, too large). The reason goes to stderr. Archives the name or magic rule already
-#    flags are not opened: they are refused whatever they hold.
+#    tools open it) is found by an end-of-central-directory record or a local file header
+#    signature anywhere in the blob, and its member list is read from the blob bytes in memory,
+#    never extracted to disk. It is reported as rule "archive" when a member name matches the
+#    name rules above, or a member starts with any of the header bytes above or with MZ (its PE
+#    header lies past the 8 bytes read from each member), and also, failing closed, when the
+#    list cannot be read in full within the limits ARCHIVE_MAX_* below (corrupt, encrypted, too
+#    many members, too many bytes read, too large), or when the blob holds zip data the list
+#    does not cover. zipfile looks for the directory only in the last 64 KiB, while unzip reads
+#    further back, so a directory zipfile cannot find is refused rather than passed. A second
+#    end-of-central-directory record, or a local header that no listed member starts at, is
+#    refused too: `zip -FF` recovers those entries. The reason goes to stderr. Archives the
+#    name or magic rule already flags are not opened: they are refused whatever they hold.
 #    Merge commits are read as combined diffs, so a binary that only a merge resolution adds
 #    is still seen. Submodule entries (gitlinks) are skipped: they carry no blob.
 ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
@@ -157,8 +161,9 @@ MAGIC = (
 )
 HEAD_BYTES = 512        # covers the PE header offset at 0x3c and the tar magic at 257
 CHUNK = 1 << 20
-TAIL_BYTES = 65535 + 22 # the longest zip comment plus the end-of-central-directory record
-EOCD = b"PK\x05\x06"
+EOCD = b"PK\x05\x06"    # end-of-central-directory record
+LOCAL = b"PK\x03\x04"   # local file header
+ZIP_SIGNATURES = (EOCD, LOCAL)
 ARCHIVE_MAX_BYTES = 16 << 20    # larger zip data is not opened, and counts
 ARCHIVE_MAX_MEMBERS = 4096      # a longer member list counts
 ARCHIVE_MAX_READ = 8 << 20      # bytes read from one archive while listing and reading members
@@ -254,8 +259,10 @@ for commit, path, oid in entries:
 def read_blob(out, oid, size):
     """Stream one blob from git cat-file --batch. Returns its first HEAD_BYTES, the four bytes
     a PE header offset points at (empty when the blob is not an MZ image with an offset inside
-    it), wherever in the blob they sit, and its last TAIL_BYTES."""
-    head, pe, pe_at, pos, tail = b"", b"", -1, 0, b""
+    it), wherever in the blob they sit, and whether a zip signature occurs anywhere in it. The
+    last 3 bytes of each chunk are carried into the next, so a signature that crosses a chunk
+    boundary is still seen."""
+    head, pe, pe_at, pos, carry, zipsig = b"", b"", -1, 0, b"", False
     while pos < size:
         chunk = out.read(min(size - pos, CHUNK))
         if not chunk:
@@ -270,17 +277,16 @@ def read_blob(out, oid, size):
             start = pe_at + len(pe) - pos
             if 0 <= start < len(chunk):
                 pe += chunk[start:start + 4 - len(pe)]
-        if pos + len(chunk) > size - TAIL_BYTES:      # this chunk reaches into the last bytes
-            if tail and len(chunk) < TAIL_BYTES:
-                tail = (tail + chunk)[-TAIL_BYTES:]
-            else:
-                tail = chunk[-TAIL_BYTES:]
+        if not zipsig:
+            edge = carry + chunk[:3]
+            zipsig = any(s in chunk or s in edge for s in ZIP_SIGNATURES)
+            carry = (carry + chunk[-3:])[-3:]
         pos += len(chunk)
     if out.read(1) != b"\n":
         die("unexpected git cat-file output")
     if 0 <= pe_at and pe_at + 4 <= len(head):
         pe = head[pe_at:pe_at + 4]
-    return head, pe, tail
+    return head, pe, zipsig
 
 def magic_rule(head, pe):
     return head.startswith(MAGIC) or head[257:262] == b"ustar" or pe == b"PE\0\0"
@@ -311,12 +317,25 @@ def archive_reason(oid, size):
     data = git(["cat-file", "blob", oid.decode("ascii")], None)
     if len(data) != size:
         die("short read on blob %s" % oid.decode("ascii", "replace"))
+    # zipfile reads the last record in its window; zip -FF recovers the archive an earlier
+    # one closes, so a second record leaves zip data the listing below would not cover.
+    records = data.count(EOCD)
+    if records > 1:
+        return "%d end-of-central-directory records" % records
     import zipfile
     try:
         with zipfile.ZipFile(Budget(data)) as archive:
             members = archive.infolist()
             if len(members) > ARCHIVE_MAX_MEMBERS:
                 return "more than %d members" % ARCHIVE_MAX_MEMBERS
+            # Every local header must start a listed member: zip -FF recovers the others.
+            # header_offset already counts the stub in front of the archive.
+            starts = {member.header_offset for member in members}
+            at = data.find(LOCAL)
+            while at >= 0:
+                if at not in starts:
+                    return "a local header at offset %d that no listed member starts at" % at
+                at = data.find(LOCAL, at + 1)
             for member in members:
                 name = member.filename.replace("\\", "/")
                 if name_rule(name):
@@ -359,10 +378,10 @@ if need:
         if len(h) != 3 or h[0] != o or h[1] != b"blob":
             die("could not read blob %s" % o.decode("ascii", "replace"))
         size = int(h[2])
-        head, pe, tail = read_blob(out, o, size)
+        head, pe, zipsig = read_blob(out, o, size)
         if magic_rule(head, pe):
             verdict[o] = b"magic"
-        elif EOCD in tail:
+        elif zipsig:
             zipdata.append(o)
             sizes[o] = size
     writer.join()
