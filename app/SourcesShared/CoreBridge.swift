@@ -6436,6 +6436,19 @@ final class CoreBridge: ObservableObject {
         boardRows.filter { LiveTypes.contains($0.type) }
     }
 
+    /// The Home board rows of the built-in catalog: each row whose catalog key starts with the transport address
+    /// of an add-on the engine marks protected, followed by the key's bar. Derived from the published
+    /// `boardRows`, so a row the board leaves out (a hidden catalog, a disabled add-on) is left out here too.
+    @MainActor
+    func builtInCatalogRows() -> [CoreBoardRow] {
+        let prefixes = addons.compactMap { (addon: CoreDescriptor) -> String? in
+            addon.isProtected ? addon.transportUrl + "|" : nil
+        }
+        return boardRows.filter { (row: CoreBoardRow) -> Bool in
+            prefixes.contains { (prefix: String) -> Bool in row.id.hasPrefix(prefix) }
+        }
+    }
+
     /// `{base|type|id → "Catalog name"}` from the installed addons' manifests. The addon's own catalog
     /// name is already descriptive (e.g. "Debridio TMDB - Trending Movies"), so we don't prefix the
     /// addon name.

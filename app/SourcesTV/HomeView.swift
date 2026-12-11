@@ -106,6 +106,9 @@ struct HomeView: View {
 
     var body: some View {
         homeForYouHandlers
+            .modifier(TopShelfHandoff(forYouRows: forYouRows, offer: { (rows: [ForYouRowsModel.Row]) -> Void in
+                offerShelfRecommendations(rows: rows)
+            }))
     }
 
     /// The Home shell: the hero backdrop, the rail strip, and the header overlay. Split out of
@@ -514,8 +517,36 @@ struct HomeView: View {
         // each of the Continue Watching / overlay-profile-history / active-profile changes, so the shelf
         // tracks the rail (including a profile switch, which must swap whose titles are on show, and a
         // sign-out, which must clear them). The writer resolves the profile-aware history itself and the
-        // store diffs content, so an unchanged re-seed writes nothing and wakes no extension.
+        // store diffs content, so an unchanged re-seed writes nothing and wakes no extension. The For You
+        // titles are offered first, so the publication sees this profile's offer and never another's.
+        offerShelfRecommendations(rows: forYouRows.interestRows)
         TopShelfSnapshotWriter.publishCurrent()
+    }
+
+    /// Offers the Top Shelf the For You titles Home shows, for the active profile, and publishes nothing.
+    ///
+    /// Only the interest rows go: never Top Picks, Because You Watched, a watchlist or a smart collection. The
+    /// rows count only when they were produced for this profile, its interests and today, and they go as raw
+    /// candidates, row by row in turn, so one interest does not fill the shelf; the writer filters them again
+    /// on every publication. Until this profile's titles are there the offer is pending, which lets the writer
+    /// use what it retained from an earlier launch; a profile with For You on and no interests answers with none.
+    private func offerShelfRecommendations(rows: [ForYouRowsModel.Row]) {
+        let titles = forYouRows.interestRowItems(from: rows, profileID: profiles.activeID, interests: forYou.interests)
+        let candidates = TopShelfPlan.roundRobin(titles.map { (row: [MetaPreview]) -> [TopShelfPlan.RecommendationCandidate] in
+            row.map { (preview: MetaPreview) -> TopShelfPlan.RecommendationCandidate in Self.shelfCandidate(preview) }
+        })
+        let plan = forYou.interests.map { (interests: ForYouInterests) -> [ForYouRowPlan] in ForYouQuery.plan(interests) } ?? []
+        let settled = !candidates.isEmpty || (forYouEnabled && plan.isEmpty)
+        TopShelfSnapshotWriter.offerRecommendations(profileID: profiles.activeID,
+                                                    forYou: settled ? .answered(candidates) : .pending)
+    }
+
+    /// A For You title as a raw shelf candidate. Its only wide art is the backdrop that came with it on its own
+    /// route, read from memory with no request; it has no summary, genre or release information of its own.
+    nonisolated private static func shelfCandidate(_ preview: MetaPreview) -> TopShelfPlan.RecommendationCandidate {
+        TopShelfPlan.RecommendationCandidate(id: preview.id, type: preview.type, title: preview.name, poster: preview.poster,
+                                             background: TMDBClient.wideArtHint(for: preview.id), summary: nil,
+                                             genre: nil, releaseInfo: nil)
     }
 
     /// Action-time resident pool from visible recommendations, then add-on catalogs. Private
@@ -675,6 +706,38 @@ struct HomeView: View {
     private var header: some View {
         VortXWordmark(fontSize: 42)
             .padding(.horizontal, Theme.Space.screenEdge)
+    }
+}
+
+/// What Home hands the Top Shelf as it changes, kept out of Home's own handler chains, which already sit at the
+/// type checker's budget.
+///
+/// - The For You rows: `.onChange` runs after the new rows are stored and is handed those rows, which go to the
+///   offer as they are. A published projection would deliver each value before it is stored, so its last row
+///   would never be offered. The shelf is published after every offer, once the rows stop changing: they arrive
+///   one at a time, and only the last of a burst is written.
+/// - The active profile's PIN and Kids state: a PIN added, changed or removed, or a profile made Kids or not,
+///   changes what the shelf may show, so it is published at once rather than at the next re-seed.
+private struct TopShelfHandoff: ViewModifier {
+    @ObservedObject var forYouRows: ForYouRowsModel
+    @EnvironmentObject private var profiles: ProfileStore
+    let offer: @MainActor ([ForYouRowsModel.Row]) -> Void
+
+    /// The parts of the active profile the shelf's gate reads that Home does not already re-seed on.
+    private struct ProfileLock: Equatable {
+        let pin: String?
+        let isKids: Bool
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: forYouRows.interestRows) { (_: [ForYouRowsModel.Row], rows: [ForYouRowsModel.Row]) in
+                offer(rows)
+                TopShelfSnapshotWriter.publishAfterForYouSettles()
+            }
+            .onChange(of: ProfileLock(pin: profiles.active?.pin, isKids: profiles.active?.isKids == true)) {
+                TopShelfSnapshotWriter.publishCurrent()
+            }
     }
 }
 

@@ -468,6 +468,10 @@ final class StremioAccount: ObservableObject {
         authOperationGeneration &+= 1
         authKey = nil; isSignedIn = false; streamSources = []; addons = []
         setEmail(nil)
+        #if os(tvOS)
+        // The Home screen shelf is visible without opening VortX: nothing kept for this account stays.
+        TopShelfSnapshotWriter.clear()
+        #endif
     }
 
     private func setEmail(_ value: String?, for context: AuthOperationContext? = nil) {

@@ -48,11 +48,27 @@ final class ForYouRowsModel: ObservableObject {
     /// A new profile's preferences can publish before Home's refresh observer runs. An
     /// explicit pick accepts only the rows produced for these exact current query inputs.
     func currentInterestItems(profileID: UUID?, interests: ForYouInterests?, now: Date = Date()) -> [MetaPreview] {
-        guard let profileID else { return [] }
+        guard ownsInterestRows(profileID: profileID, interests: interests, now: now) else { return [] }
+        return interestRows.flatMap(\.items)
+    }
+
+    /// The titles of `rows`, one list per row in row order, when the model's interest rows were produced for
+    /// exactly these query inputs (the ownership rule of `currentInterestItems`); otherwise nothing.
+    ///
+    /// The rows are passed in and the stored rows are never read. A published property delivers a new value
+    /// before the model stores it, and the rows land one at a time, so the stored rows read during a delivery
+    /// are the previous ones and the last row would never be handed over. The caller passes the value it observed.
+    func interestRowItems(from rows: [Row], profileID: UUID?, interests: ForYouInterests?, now: Date = Date()) -> [[MetaPreview]] {
+        guard ownsInterestRows(profileID: profileID, interests: interests, now: now) else { return [] }
+        return rows.map(\.items)
+    }
+
+    /// Whether the interest rows were produced for this profile, these interests and the day of `now`.
+    private func ownsInterestRows(profileID: UUID?, interests: ForYouInterests?, now: Date) -> Bool {
+        guard let profileID else { return false }
         let plan = interests.map { ForYouQuery.plan($0) } ?? []
         let key = "\(profileID.uuidString)|\(ForYouQuery.day(now))|" + plan.map { "\($0.id)=\($0.source)" }.joined(separator: ",")
-        guard interestKey == key else { return [] }
-        return interestRows.flatMap(\.items)
+        return interestKey == key
     }
 
     func clear() {

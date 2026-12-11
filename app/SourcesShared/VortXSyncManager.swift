@@ -3158,6 +3158,12 @@ final class VortXSyncManager: ObservableObject {
                 self.isSignedIn = false
                 self.lastSyncAt = nil
                 self.backupUploadFailure = nil
+                #if os(tvOS)
+                // The Home screen shelf is visible without opening VortX. It is cleared here, where the
+                // signed-out state is published, and not at signOut()'s entry, which can return before a
+                // retry completes the sign-out.
+                TopShelfSnapshotWriter.clear()
+                #endif
             })
     }
 

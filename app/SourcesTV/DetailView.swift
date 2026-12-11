@@ -44,6 +44,9 @@ struct DetailView: View {
     var initialTraktNextEpisodeOffer: TraktNextEpisodeOffer? = nil
     @State private var resumeHintOpenedAt = Date()
     var client: AddonClient = AddonClient()   // kept for call-site compatibility (Search)
+    /// Set only for a title page opened by a Top Shelf link decided as a trailer. It answers true once for that
+    /// link, so this page runs its trailer at most once and a page shown again for the same link does not.
+    var shelfTrailerClaim: (@MainActor () -> Bool)? = nil
     @EnvironmentObject private var core: CoreBridge
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var presenter: PlayerPresenter   // root-replacement player presentation (Trailer)
@@ -295,6 +298,7 @@ struct DetailView: View {
             await runMetaWatchdog(requestID: metaRequestID, attempt: metaAttempt)
         }
         .task(id: metaRecoveryTaskID) { await recoverMetaIfNeeded() }
+        .task(id: shelfTrailerTaskID) { await playShelfTrailerIfClaimed() }
         // NO ignoresSafeArea on the content: tvOS's safe-area insets exist to keep UI out of
         // TV overscan, and pushing the whole page into them clipped the top of the detail page
         // on TVs that crop (field report). The backdrops self-bleed (FullBleedBackdrop ignores
@@ -1921,6 +1925,20 @@ struct DetailView: View {
                 }
             }
         }
+    }
+
+    /// Keys the one run of a shelf trailer on the loaded meta: nil without a claim, so a page opened any other way
+    /// starts no task, and the meta's id once it is loaded.
+    private var shelfTrailerTaskID: String? {
+        guard shelfTrailerClaim != nil else { return nil }
+        return fencedMeta?.id
+    }
+
+    /// Runs the page's own Trailer action once for a Top Shelf trailer link: only when the loaded meta has a
+    /// trailer and the claim answers, which it does once per parked link.
+    @MainActor private func playShelfTrailerIfClaimed() async {
+        guard let claim = shelfTrailerClaim, let m = fencedMeta, hasFullTrailer(m), claim() else { return }
+        await playFullTrailerInApp(m)
     }
 
     /// #95 PRIMARY path (chip tap): play the FULL trailer in-app, exactly the pre-#95 chip behavior,

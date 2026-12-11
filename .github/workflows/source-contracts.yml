@@ -132,6 +132,8 @@ on:
       - "scripts/tests/test_tv_hidden_up_reveal.py"
       - "scripts/tests/test_player_controls_auto_hide_delay.py"
       - "android/app/src/main/kotlin/com/vortx/android/player/PlayerScreen.kt"
+      - "scripts/tests/test_top_shelf_plus_contract.py"
+      - "scripts/test-for-you-model.sh"
       - "workers/vortx-appcast/**"
       - "android/**/*.gradle.kts"
       - "android/gradle.properties"
@@ -269,6 +271,8 @@ on:
       - "scripts/tests/test_tv_hidden_up_reveal.py"
       - "scripts/tests/test_player_controls_auto_hide_delay.py"
       - "android/app/src/main/kotlin/com/vortx/android/player/PlayerScreen.kt"
+      - "scripts/tests/test_top_shelf_plus_contract.py"
+      - "scripts/test-for-you-model.sh"
       - "workers/vortx-appcast/**"
       - "android/**/*.gradle.kts"
       - "android/gradle.properties"
@@ -391,6 +395,10 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 scripts/tests/test_tv_hidden_up_reveal.py
       - run: python3 scripts/tests/test_player_controls_auto_hide_delay.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: python3 scripts/tests/test_top_shelf_plus_contract.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-for-you-model.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: node --test workers/vortx-appcast/test/index.test.mjs
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

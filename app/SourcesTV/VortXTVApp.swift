@@ -173,6 +173,9 @@ struct VortXTVApp: App {
                 if phase == .active {
                     InfuseReturnCoordinator.applyReturned()   // a position Infuse reported before VortX was ready
                     UpdateChecker.shared.checkIfStale()
+                    // The Top Shelf picks up wide art a pass stored while the app was suspended and retries what is
+                    // still missing. It selects nothing, so it can neither widen nor clear the shelf.
+                    TopShelfSnapshotWriter.sceneDidBecomeActive()
                     // RemoteConfig had NO foreground pull: `refreshIfForegroundDue` existed with zero call
                     // sites anywhere in the repo, so the only refreshes were the cold-launch fetch and the
                     // 6-hourly periodic Task. That Task's sleep does not advance while tvOS has the process

@@ -47,6 +47,14 @@ struct SettingsView: View {
     // Top Shelf mirror of Continue Watching (the tvOS Home screen row). The writer reads this same key,
     // and the change handler below republishes so a toggle takes effect without waiting for a re-seed.
     @AppStorage(TopShelfSnapshotWriter.showKey) private var topShelfCW = TopShelfSnapshotWriter.showDefault
+    // The same Continue Watching key as stored, nil while never set: the default of the recommended setting follows
+    // a Hide stored there. Then the shelf's two other synced settings, through the writer's own keys.
+    @AppStorage(TopShelfSnapshotWriter.showKey) private var topShelfCWStored: Bool?
+    @AppStorage(TopShelfSnapshotWriter.showRecommendedKey) private var topShelfRecommended: Bool?
+    @AppStorage(TopShelfSnapshotWriter.styleKey) private var topShelfStyle = TopShelfSnapshot.Layout.spotlight.rawValue
+    // Bumped when a PIN profile's shelf choice is stored. That choice lives under a per-profile key no @AppStorage
+    // observes, so the row reads this to redraw with the value just stored.
+    @State private var topShelfPinRevision = 0
     @AppStorage("vortx.collections.refreshCadence") private var hubCadence = "daily"
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true
     @AppStorage("vortx.spoilerBlur") private var spoilerBlur = true
@@ -1018,20 +1026,7 @@ struct SettingsView: View {
             Text("Tune poster width, corner radius, landscape 16:9 art, and labels, with a live preview.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
 
-            // Top Shelf: the row tvOS shows on its OWN Home screen when VortX is focused, above the app
-            // grid. Opt-out (default Show), because that row is visible to the whole room the moment the
-            // TV wakes, without opening VortX and without passing the profile picker.
-            // Republished from the SETTER, not a chained `.onChange` on the body: this section's body
-            // already sits against the type-check budget that the b176 gate hit, and one more chained
-            // modifier is how that regresses. It also has to be immediate rather than left to Home's
-            // next re-seed, because someone who just hid the row may well press the TV button straight
-            // from here, and the shelf must already be cleared when they land. @AppStorage writes
-            // through synchronously, so the publish below reads the value just set.
-            choiceRow(String(localized: "Continue Watching on the TV Home screen"), [("1", "Show"), ("0", "Hide")],
-                      selection: Binding(get: { topShelfCW ? "1" : "0" },
-                                         set: { topShelfCW = ($0 == "1"); TopShelfSnapshotWriter.publishCurrent() }))
-            Text("Puts what you are part-way through on the Apple TV Home screen, above the apps, so it is one press away. Hide it to keep your viewing off that screen.")
-                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            topShelfSettings
 
             choiceRow(String(localized: "Collections on Home"), [("1", "Show"), ("0", "Hide")],
                       selection: Binding(get: { catalogPrefs.showCollectionsHome ? "1" : "0" }, set: { catalogPrefs.showCollectionsHome = ($0 == "1") }))
@@ -1130,6 +1125,75 @@ struct SettingsView: View {
             Text("VortX needs to quit and reopen to display the app in the new language. Open it again from the Home Screen.")
         }
     }
+
+    /// The Top Shelf rows: what tvOS shows on its OWN Home screen when VortX is focused, above the app grid. That
+    /// screen is visible to the whole room the moment the TV wakes, without opening VortX and without passing the
+    /// profile picker.
+    ///
+    /// Each row republishes from its SETTER, not from a chained `.onChange` on a body: the Appearance section's body
+    /// already sits against the type-check budget that the b176 gate hit, and one more chained modifier is how that
+    /// regresses. It also has to be immediate rather than left to Home's next re-seed, because someone who just hid
+    /// a row may well press the TV button straight from here, and the shelf must already match when they land.
+    /// `@AppStorage` writes through synchronously, so the publish reads the value just set.
+    ///
+    /// VortX Lite ships no Top Shelf extension, so it shows one line saying so instead of controls that do nothing.
+    @ViewBuilder private var topShelfSettings: some View {
+        if Self.shipsTopShelf {
+            choiceRow(String(localized: "Continue Watching on the TV Home screen"), [("1", "Show"), ("0", "Hide")],
+                      selection: Binding(get: { topShelfCW ? "1" : "0" },
+                                         set: { topShelfCW = ($0 == "1"); TopShelfSnapshotWriter.publishCurrent() }))
+            Text("Puts what you are part-way through on the Apple TV Home screen, above the apps, so it is one press away. Hide it to keep your viewing off that screen.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+
+            // Read through the plan's default, so a viewer who had hidden Continue Watching reads Hide here too.
+            choiceRow(String(localized: "Recommended on the TV Home screen"), [("1", "Show"), ("0", "Hide")],
+                      selection: Binding<String>(get: { () -> String in
+                          TopShelfPlan.effectiveShowRecommended(stored: topShelfRecommended,
+                                                                showContinueWatchingStored: topShelfCWStored) ? "1" : "0"
+                      }, set: { (choice: String) -> Void in
+                          topShelfRecommended = choice == "1"
+                          TopShelfSnapshotWriter.publishCurrent()
+                      }))
+            Text("Adds titles from your For You interests, or from the built-in catalog, next to what you are watching. They show on the Apple TV Home screen without opening VortX, where anyone in the room can see them. Kids profiles never show these.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+
+            // Any stored value other than rows reads as the spotlight, as the writer reads it.
+            choiceRow(String(localized: "TV Home screen style"),
+                      [(TopShelfSnapshot.Layout.spotlight.rawValue, String(localized: "Spotlight")),
+                       (TopShelfSnapshot.Layout.rows.rawValue, String(localized: "Rows"))],
+                      selection: Binding<String>(get: { () -> String in
+                          topShelfStyle == TopShelfSnapshot.Layout.rows.rawValue
+                              ? TopShelfSnapshot.Layout.rows.rawValue : TopShelfSnapshot.Layout.spotlight.rawValue
+                      }, set: { (choice: String) -> Void in
+                          topShelfStyle = choice
+                          TopShelfSnapshotWriter.publishCurrent()
+                      }))
+            Text("Spotlight shows one large title at a time with wide artwork. Rows shows posters in a line with a progress stripe. VortX uses Rows by itself whenever it does not have wide artwork for your titles.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+
+            // Only while the active profile has a PIN. Both closures read the active profile when they run: the shell
+            // is mounted once and never rebuilt, so a profile captured when this view was made could be the previous one.
+            if profiles.active?.hasPin == true {
+                choiceRow(String(localized: "Show this profile on the TV Home screen"), [("0", "Hide"), ("1", "Show")],
+                          selection: Binding<String>(get: { () -> String in
+                              _ = topShelfPinRevision
+                              return TopShelfSnapshotWriter.isPinnedProfileVisible(profiles.activeID) ? "1" : "0"
+                          }, set: { (choice: String) -> Void in
+                              TopShelfSnapshotWriter.setPinnedProfileVisible(choice == "1", profileID: profiles.activeID)
+                              topShelfPinRevision &+= 1
+                              TopShelfSnapshotWriter.publishCurrent()
+                          }))
+                Text("This profile has a PIN, and the TV Home screen is visible without it. VortX keeps this profile off that screen unless you choose Show. Changing or removing the PIN turns this off again.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            }
+        } else {
+            Text("The TV Home screen shelf is part of VortX. VortX Lite does not include it.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        }
+    }
+
+    /// Whether this app ships the Top Shelf extension. VortX Lite does not, by design.
+    private static let shipsTopShelf = TopShelfSnapshot.topShelfBundle(for: .main) != nil
 
     // MARK: Stream source preferences
 
