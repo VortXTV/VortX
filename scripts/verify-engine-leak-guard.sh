@@ -442,8 +442,8 @@ probe_expect artnames name $ARCHIVE_NAMES
 push_expect_artifact artnames "archive and package names are refused at push time" ""
 
 # Header bytes the shell's printf cannot place: a PE image whose header sits at a chosen offset,
-# a tar archive, and zip data behind a shell stub. Arguments: pe <out> <header offset> <blob
-# size> <signature>; tar <out>; stubzip <out> <shape>.
+# a tar archive, zip data behind a shell stub, and a small jar. Arguments: pe <out> <header
+# offset> <blob size> <signature>; tar <out>; stubzip <out> <shape>; jar <out> <version>.
 MKBIN_PY='
 import io, sys
 kind, out = sys.argv[1], sys.argv[2]
@@ -502,6 +502,13 @@ elif kind == "stubzip":
         # where the probe moves from one read to the next.
         size = (1 << 20) + 10
         data = data[:17] + b"#" * (size - len(data)) + data[17:]
+elif kind == "jar":
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("org/gradle/wrapper/GradleWrapperMain.class",
+                   b"\xca\xfe\xba\xbe" + sys.argv[3].encode())
+    data = buf.getvalue()
 else:
     sys.exit("mkbin: unknown kind " + kind)
 with open(out, "wb") as f:
@@ -588,6 +595,101 @@ else
     printf '%s\n' "$zip_out" | sed 's/^/      /' >&2
 fi
 push_expect_artifact artzip "zip data behind a stub is refused at push time" ""
+
+# The artifact baseline lists blobs already public, as "<blob-oid> <path> # <reason>". CI filters
+# probe output through it with the scanner's artifact-baseline mode. The key is the exact blob
+# at the exact path: a changed blob at a baselined path is reported again, and so is a
+# baselined blob at any other path. The pre-push hook applies no baseline at all.
+new_repo artbase
+mkdir -p "$tmp/artbase/gradle/wrapper" "$tmp/artbase/libs"
+mkbin jar "$tmp/artbase/gradle/wrapper/gradle-wrapper.jar" one
+git -C "$tmp/artbase" add -A
+git -C "$tmp/artbase" commit --quiet -m "gradle wrapper"
+base_oid="$(git -C "$tmp/artbase" rev-parse HEAD:gradle/wrapper/gradle-wrapper.jar)"
+printf '# test baseline\n%s gradle/wrapper/gradle-wrapper.jar # the public wrapper\n' "$base_oid" \
+    > "$tmp/artbase.baseline"
+base_scanner="$tmp/artbase/.git/scripts/scan-proprietary-engine.sh"
+
+baseline_filter() { # <baseline> <probe output>: sets filter_out and filter_rc
+    filter_out="$(printf '%s\n' "$2" | "$base_scanner" artifact-baseline "$1" 2>&1)"
+    filter_rc=$?
+}
+
+base_hits="$(cd "$tmp/artbase" && "$base_scanner" artifacts HEAD 2>&1)"
+baseline_filter "$tmp/artbase.baseline" "$base_hits"
+base_new="$filter_out"
+if probe_has "$base_hits" gradle/wrapper/gradle-wrapper.jar name \
+   && [ "$filter_rc" -eq 0 ] && [ -z "$base_new" ]; then
+    ok "artifact baseline: the baselined blob at its path is filtered out (filter exit 0)"
+else
+    bad "artifact baseline: the baselined blob was not filtered out (filter exit $filter_rc)"
+    printf '%s\n' "$base_hits" "$base_new" | sed 's/^/      /' >&2
+fi
+
+mkbin jar "$tmp/artbase/gradle/wrapper/gradle-wrapper.jar" two
+git -C "$tmp/artbase" add -A
+git -C "$tmp/artbase" commit --quiet -m "gradle wrapper update"
+changed_oid="$(git -C "$tmp/artbase" rev-parse HEAD:gradle/wrapper/gradle-wrapper.jar)"
+base_hits="$(cd "$tmp/artbase" && "$base_scanner" artifacts HEAD 2>&1)"
+baseline_filter "$tmp/artbase.baseline" "$base_hits"
+base_new="$filter_out"
+if [ "$filter_rc" -eq 1 ] && [ "$changed_oid" != "$base_oid" ] \
+   && probe_has "$base_new" gradle/wrapper/gradle-wrapper.jar name \
+   && printf '%s' "$base_new" | grep -q " $changed_oid name\$"; then
+    ok "artifact baseline: a changed blob at a baselined path is reported again (filter exit 1)"
+else
+    bad "artifact baseline: a changed blob at a baselined path was not reported (filter exit $filter_rc)"
+    printf '%s\n' "$base_hits" "$base_new" | sed 's/^/      /' >&2
+fi
+
+git -C "$tmp/artbase" show "HEAD~1:gradle/wrapper/gradle-wrapper.jar" > "$tmp/artbase/libs/wrapper.jar"
+git -C "$tmp/artbase" add -A
+git -C "$tmp/artbase" commit --quiet -m "the old wrapper, elsewhere"
+base_hits="$(cd "$tmp/artbase" && "$base_scanner" artifacts HEAD 2>&1)"
+baseline_filter "$tmp/artbase.baseline" "$base_hits"
+base_new="$filter_out"
+if [ "$filter_rc" -eq 1 ] && probe_has "$base_new" libs/wrapper.jar name \
+   && printf '%s' "$base_new" | grep -q " $base_oid name\$"; then
+    ok "artifact baseline: a baselined blob at another path is reported (filter exit 1)"
+else
+    bad "artifact baseline: a baselined blob at another path was not reported (filter exit $filter_rc)"
+    printf '%s\n' "$base_hits" "$base_new" | sed 's/^/      /' >&2
+fi
+
+# Both refusals must come from the filter itself, not from a usage error.
+baseline_filter "$tmp/artbase.baseline" "not a probe line"
+if [ "$filter_rc" -eq 2 ] && printf '%s' "$filter_out" | grep -q 'not an ARTIFACT line'; then
+    ok "artifact baseline: input that is not probe output is an error (filter exit 2)"
+else
+    bad "artifact baseline: input that is not probe output gave filter exit $filter_rc"
+    printf '%s\n' "$filter_out" | sed 's/^/      /' >&2
+fi
+baseline_filter "$tmp/no-such.baseline" ""
+if [ "$filter_rc" -eq 2 ] && printf '%s' "$filter_out" | grep -q 'artifact baseline not readable'; then
+    ok "artifact baseline: a missing baseline file is an error (filter exit 2)"
+else
+    bad "artifact baseline: a missing baseline file gave filter exit $filter_rc"
+    printf '%s\n' "$filter_out" | sed 's/^/      /' >&2
+fi
+
+# The real baseline lists this repository's tracked Gradle wrapper jar by its exact blob, and
+# nothing else at that path.
+wrapper_path="android/gradle/wrapper/gradle-wrapper.jar"
+real_oid="$(git -C "$REPO" hash-object --no-filters "$REPO/$wrapper_path" 2>/dev/null)"
+real_line="ARTIFACT $ZERO $wrapper_path $real_oid name"
+other_line="ARTIFACT $ZERO $wrapper_path 1111111111111111111111111111111111111111 name"
+baseline_filter "$REPO/.github/engine-leak-artifact-baseline.txt" "$real_line"
+base_new="$filter_out"
+real_rc=$filter_rc
+baseline_filter "$REPO/.github/engine-leak-artifact-baseline.txt" "$other_line"
+other_new="$filter_out"
+if [ -n "$real_oid" ] && [ "$real_rc" -eq 0 ] && [ -z "$base_new" ] \
+   && [ "$filter_rc" -eq 1 ] && [ "$other_new" = "$other_line" ]; then
+    ok "artifact baseline: the tracked $wrapper_path is baselined by its exact blob only"
+else
+    bad "artifact baseline: $wrapper_path blob ${real_oid:-?}: filter exit $real_rc, other blob exit $filter_rc"
+    printf '%s\n' "$base_new" "$other_new" | sed 's/^/      /' >&2
+fi
 
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [ "$failures" -eq 0 ] || exit 1
