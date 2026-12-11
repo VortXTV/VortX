@@ -153,3 +153,24 @@ test("row pills and facts skip a leaked add-on template, while ranking and the f
   // Browsers cannot demux Matroska: the auto-pick must still see ".mkv" in the description.
   assert.equal(ranking.isWebReady(leaked), false);
 });
+
+test("a change to the shared fixture alone still runs this runner, on pull requests and on main", () => {
+  // This runner is part of npm test in the source contracts workflow; the workflow runs only for listed paths.
+  const workflow = readFileSync(new URL("../../../.github/workflows/source-contracts.yml", import.meta.url), "utf8");
+  const lists = {};
+  let trigger = null;
+  let inPaths = false;
+  for (const line of workflow.split("\n")) {
+    if (/^jobs:/.test(line)) break;
+    const opened = /^  ([a-z_]+):/.exec(line);
+    if (opened) [trigger, inPaths] = [opened[1], false];
+    else if (/^    paths:\s*$/.test(line)) inPaths = true;
+    else if (/^    \S/.test(line)) inPaths = false;
+    const item = inPaths && /^ {6}- ["']?([^"']+)["']?\s*$/.exec(line);
+    if (item) (lists[trigger] ??= []).push(item[1]);
+  }
+  for (const name of ["pull_request", "push"]) {
+    assert.ok(lists[name]?.includes("webapp/**"), `${name} still lists the web app`);
+    assert.ok(lists[name].includes("test/fixtures/source-row-facts-v1.json"), `${name} lists the shared fixture`);
+  }
+});
