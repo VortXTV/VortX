@@ -13,8 +13,9 @@ import com.vortx.android.player.mpv.seam.MpvReferenceSession
 /// glue (jarnedemeulemeester/libmpv-android v1.0.0, MIT; see android/mpv-seam/README.md) that, unlike
 /// the prebuilt artifact glue it replaces since W1-B, delivers MPV_EVENT_END_FILE's real
 /// mpv_event_end_file payload (reason + error) instead of a bare event id. The heavy mpv/ffmpeg .so
-/// binaries still come exclusively from the `dev.jdtech.mpv:libmpv:1.0.0` AAR; only the thin bridge
-/// is compiled from audited in-tree source. We do NOT re-declare `external fun`s here: the native
+/// binaries come exclusively from the reviewed component AAR in android/mpv-component.properties
+/// (no Maven libmpv fallback); only the thin bridge is compiled from audited in-tree source. We do
+/// NOT re-declare `external fun`s here: the native
 /// symbols belong to `com.vortx.android.player.mpv.seam.MpvSeam`
 /// (`System.loadLibrary("mpv")` + `System.loadLibrary("vortx_mpv_seam")` happen in that class's
 /// initializer), so this wrapper only adapts its instance API to the VortX contract and keeps the

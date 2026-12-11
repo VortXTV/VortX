@@ -103,10 +103,12 @@ strip tool, and records the exact source, features and per-ABI hashes. Productio
 draft checks and the check that the Media3 build carries no GPL player libraries still apply.
 
 The mpv build and its native player bridge use the same checksum-addressed Android player AAR,
-declared in `android/mpv-component.properties`. Its source and provenance manifest record the
-producer build and the original dependency sources. It uses the same mpv and libplacebo as the
-Apple player and carries FFmpeg 9.0.2. Selecting it is not a device playback or live TLS result;
-the final app must still pass the native bridge, ABI, signing and packaged-content checks.
+declared in `android/mpv-component.properties`. There is no Maven libmpv fallback: an empty or
+partial descriptor fails Gradle configuration and the acquisition script. Its source and provenance
+manifest record the producer build and the original dependency sources. It uses the same mpv and
+libplacebo as the Apple player and carries FFmpeg 9.0.2. Selecting it is not a device playback or
+live TLS result; the final app must still pass the native bridge, ABI, signing and packaged-content
+checks.
 
 Optional Stremio account import is a separate integration in each app. Native catalog selection
 must not route that account flow through the legacy data engine or hide it.
