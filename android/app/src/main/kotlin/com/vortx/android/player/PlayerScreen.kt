@@ -900,8 +900,7 @@ fun PlayerScreen(
     fun subtitleTimingCapabilities(): SubtitleTimingCapabilities {
         val delayAvailable = engine.subtitleDelayAvailable
         return SubtitleTimingCapabilities(
-            settingOn = context.getSharedPreferences(TrackPreferencesStore.PREFS_FILE, Context.MODE_PRIVATE)
-                .getBoolean(SubtitleTimingContract.SETTING_KEY, SubtitleTimingContract.AUTO_TIMING_DEFAULT),
+            settingOn = TrackPreferencesStore(context).autoSubtitleTiming,
             communityGate = com.vortx.android.config.RemoteConfig.isFeatureOn(SubtitleTimingContract.REMOTE_GATE,
                 com.vortx.android.config.RemoteConfigDefaults.FEATURE_SUBTITLE_SYNC),
             playerCanCheck = true,
@@ -2033,10 +2032,11 @@ fun PlayerScreen(
         val query = subtitlePoolQuery ?: return@LaunchedEffect
         val readEpoch = currentPoolEpoch
         engine.captureSubtitleSelection() ?: return@LaunchedEffect
-        val syncEnabled = com.vortx.android.config.RemoteConfig.isFeatureOn("subtitleSync",
-            com.vortx.android.config.RemoteConfigDefaults.FEATURE_SUBTITLE_SYNC)
+        // The shift needs the viewer's setting and the remote gate (design 5.9). With either off, no lookup runs
+        // for the shift alone and a looked-up offset is dropped.
+        val shiftAllowed = subtitleTimingCapabilities().communityShiftAllowed
         if (!poolSignedIn || !poolConsent ||
-            (!poolThin && !needsAutomaticPool && !(subtitleTimingUi.externalActive && syncEnabled)) ||
+            (!poolThin && !needsAutomaticPool && !(subtitleTimingUi.externalActive && shiftAllowed)) ||
             !admitCurrentPoolEngine(readEpoch) { true }) return@LaunchedEffect
         val lookup = currentCoroutineContext()[Job] ?: return@LaunchedEffect
         poolLookupRequest = lookup
@@ -2055,7 +2055,7 @@ fun PlayerScreen(
             }
             // Offset and subtitle choices came from THIS captured query, not a mutable title lookup.
             val offset = result.offsetMs?.takeIf { it != 0 }
-            if (syncEnabled && offset != null && admitCurrentPoolEngine(readEpoch) { true }) {
+            if (shiftAllowed && offset != null && admitCurrentPoolEngine(readEpoch) { true }) {
                 subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
                 subtitleTimingHost.communityShift(offset.toLong())
             }

@@ -184,6 +184,59 @@ class SubtitleTimingMachineTest {
         assertFalse(unknown.communityGate || unknown.playerCanCheck || unknown.delayAvailable || unknown.postsCommunity)
     }
 
+    /**
+     * The setting and the remote `subtitleSync` gate (design 5.9, task K10), row by row from the contract: the
+     * setting off stops everything automatic whatever the gate says; the gate off stops only the community shift,
+     * and attempts still run. Hand tools and a saved hand timing work in every row. Media3 cannot check, so there
+     * the setting governs only the community shift. The candidate check starts only from noFit (S4), so it is
+     * pinned through whether noFit can be reached at all.
+     */
+    @Test fun settingAndRemoteGatePrecedenceFollowTheContract() {
+        val contract = JSONObject(SubtitleTimingFixtures.file("subtitle-timing-contract.json").readText())
+        val table = contract.getJSONObject("remoteGate").getJSONArray("precedence")
+        assertEquals(4, table.length())
+        for (index in 0 until table.length()) {
+            val row = table.getJSONObject(index)
+            val allows = row.getJSONObject("allows")
+            for (canCheck in listOf(true, false)) {
+                val capabilities = com.vortx.android.player.SubtitleTimingCapabilities(
+                    settingOn = row.getBoolean("settingOn"), communityGate = row.getBoolean("gateOn"),
+                    playerCanCheck = canCheck, embeddedDelay = canCheck, externalDelay = true,
+                )
+                val where = "$row, player can check: $canCheck"
+                assertEquals(where, allows.getBoolean("communityShift"), capabilities.communityShiftAllowed)
+                val context = capabilities.contextFor(SubtitleKind.ADDON)
+
+                val machine = SubtitleTimingMachine(context = context)
+                val attempt = machine.apply(mount("addon:A")).any { it is StartAttempt }
+                assertEquals(where, allows.getBoolean("referenceAttempt") && canCheck, attempt)
+                if (!allows.getBoolean("referenceAttempt")) {
+                    assertEquals(where, SubtitleTimingState.Original(SubtitleTimingOriginalReason.SETTING_OFF), machine.state)
+                }
+                machine.liveAttempt?.let { machine.apply(SubtitleTimingEvent.Verdict(it, VerdictResult.NoReference)) }
+                val shift = machine.apply(SubtitleTimingEvent.CommunityShift(1_500))
+                assertEquals(where, allows.getBoolean("communityShift"), shift.contains(ApplyDelay(1_500)))
+                assertEquals(where, allows.getBoolean("communityShift"),
+                    machine.state == SubtitleTimingState.Corrected(SubtitleTimingSource.COMMUNITY, 1_500, foldable = true))
+
+                assertTrue(where, allows.getBoolean("handTools"))
+                val step = machine.apply(SubtitleTimingEvent.Step(0.5))
+                assertTrue(where, machine.state is SubtitleTimingState.Hand && step.any { it is Save })
+
+                assertTrue(where, allows.getBoolean("savedHandRestore"))
+                val restore = SubtitleTimingMachine(context = context)
+                val restored = restore.apply(mount("addon:B", SubtitleTimingRecord(14, SubtitleTimingBaseKind.NONE, null, 0, false)))
+                assertEquals(where, SubtitleTimingState.Hand(14, SubtitleTimingBaseKind.NONE, null, 0, false), restore.state)
+                assertTrue(where, ApplyDelay(1_400) in restored && restored.none { it is StartAttempt || it == ResetDelay })
+
+                val judged = SubtitleTimingMachine(context = context)
+                judged.apply(mount("addon:C"))
+                judged.apply(SubtitleTimingEvent.Verdict(judged.liveAttempt ?: 1, VerdictResult.Rejected(SubtitleTimingContract.NO_FIT_MIN_REFERENCE_CUES)))
+                assertEquals(where, allows.getBoolean("candidateCheck") && canCheck, judged.state == SubtitleTimingState.NoFit)
+            }
+        }
+    }
+
     // Replay of one transition vector.
 
     private fun replay(id: String, vector: JSONObject, context: SubtitleTimingContext, dropPosts: Boolean) {

@@ -42,6 +42,9 @@ internal data class SubtitleTimingCapabilities(
     /** A delay can move an external subtitle (libmpv, the Media3 overlay). */
     val externalDelay: Boolean,
 ) {
+    /** A community shift needs the viewer's setting and the remote gate (design 5.9); either off stops it. */
+    val communityShiftAllowed: Boolean get() = settingOn && communityGate
+
     fun contextFor(kind: SubtitleKind?): SubtitleTimingContext = SubtitleTimingContext(
         settingOn = settingOn,
         communityGate = communityGate,

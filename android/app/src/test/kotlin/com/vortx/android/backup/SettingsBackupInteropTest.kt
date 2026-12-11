@@ -91,6 +91,29 @@ class SettingsBackupInteropTest {
         assertTrue(SettingsBackup.plistSettingsFrom(mapOf("stremiox.tracks.preferAddonSubtitles" to "true")).isEmpty())
     }
 
+    @Test
+    fun automaticSubtitleTimingRidesAccountSettingsAsABool() {
+        // One account-wide bool on Apple's key, beside its sibling track keys (subtitle timing design 5.9, K10).
+        val key = com.vortx.android.model.TrackPreferencesStore.KEY_AUTO_SUBTITLE_TIMING
+        assertEquals(com.vortx.android.player.subtitles.SubtitleTimingContract.SETTING_KEY, key)
+        assertEquals(SettingsBackup.SettingType.BOOL, SettingsBackup.SYNCABLE_SETTING_TYPES[key])
+        assertTrue(SettingsBackup.isSyncable(key))
+        // Off is the value worth carrying: the default is on, so a peer must see an explicit false.
+        val values = mapOf<String, Any>(key to false, "stremiox.autoSkip" to true)
+        assertEquals(values, SettingsBackup.plistSettingsFrom(values))
+        val restored = SettingsBackup.settingsFromBlob(blobFromDomain(values))
+        assertEquals(SettingsBackup.BackupValue.Bool(false), restored?.get(key))
+        val backup = requireNotNull(SettingsBackup.makeBackup(values, "com.vortx.android", now = Date(0)))
+        assertEquals(SettingsBackup.BackupValue.Bool(false), requireNotNull(SettingsBackup.restoreValues(backup))[key])
+        // A wrongly typed value never lands where the typed getter would throw.
+        assertTrue(SettingsBackup.plistSettingsFrom(mapOf(key to "false")).isEmpty())
+        val mistyped = requireNotNull(SettingsBackup.settingsFromBlob(blobFromDomain(mapOf(key to 0L, "stremiox.autoSkip" to true))))
+        assertNull(mistyped[key])
+        assertEquals(SettingsBackup.BackupValue.Bool(true), mistyped["stremiox.autoSkip"])
+        // The saved hand timing beside it stays on the device.
+        assertFalse(SettingsBackup.isSyncable(com.vortx.android.player.subtitles.SubtitleTimingMemory.storageKey("profile-a")))
+    }
+
     private val deniedKeys = listOf(
         "AppleLanguages",
         "NSNavLastRootDirectory",
