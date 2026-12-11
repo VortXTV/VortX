@@ -34,8 +34,10 @@
 # The artifacts probe applies no baseline. Callers that need one pipe its output through the
 # artifact-baseline mode with .github/engine-leak-artifact-baseline.txt, which drops a line
 # only when that exact blob at that exact path is listed: a changed blob at a listed path, or
-# a listed blob at another path, is reported again. The pre-push hook reads that file as it is
-# at the destination's remote-tracking default branch, CI as it is at the ref it checks out.
+# a listed blob at another path, is reported again. An entry's path ends at its first " # ",
+# so a path that holds " # " cannot be listed. The pre-push hook reads that file as it is at the
+# destination's remote-tracking default branch, and CI, on a push and on its schedule, as the
+# default branch holds it, never as the commits being checked hold it.
 #
 # The trailing tree OID names the engine SNAPSHOT, not the commit that happens to carry
 # it. Many commits can carry the same snapshot, so the OID is what CI's baseline is keyed on:
@@ -164,6 +166,12 @@ MANIFEST_PATHSPEC='*Cargo.toml'
 #        holds, but a checksum test on every 512-byte block would refuse genuine files by chance.
 #      - RAR 1.4 archives ("RE~^", four printable bytes) and formats not named here (cab, cpio,
 #        arj, lzh, dmg, iso and the like).
+#    And the baseline route trusts what it is told. The pre-push hook reads the baseline at the
+#    destination's default branch as this clone's remote-tracking refs record it, so refs moved
+#    by hand (git update-ref, git remote set-head to a branch anyone pushed) or an unreviewed
+#    push to the default branch let a file through, as --no-verify lets everything through. A
+#    symbolic ref that ends at a local branch does not count. CI's sweeps read the default
+#    branch on the remote, and its review is what the whole route rests on.
 ARTIFACT_EXTENSIONS="so a o dylib dll exe jnilib"
 ARTIFACT_ARCHIVE_SUFFIXES=".zip .aar .apk .aab .ipa .jar
     .tar .tgz .tar.gz .tar.xz .tar.zst .tar.bz2 .tbz2 .7z .rar .xz .gz .zst .bz2 .lz4"
@@ -180,8 +188,8 @@ ARTIFACT_ENGINE_ARCHIVES="prelocalize.zip localized-objects.zip vortx-engine-*.z
 # a reviewed commit that adds "<blob-oid> <path> # <reason>" to
 # .github/engine-leak-artifact-baseline.txt lands on the default branch first (it carries no
 # binary, so it pushes). The pre-push hook filters its hits through that file as it is at the
-# destination's remote-tracking default branch, so a fetch and a second push carry the file,
-# and CI filters through the same file.
+# destination's remote-tracking default branch, so a fetch and a second push carry the file, and
+# CI filters through that file as the default branch holds it, so the pushed ref needs no rebase.
 ARTIFACT_ALLOWED_PATHS=""
 
 # The probe itself. Python because it has to read the first bytes of every blob in a stream of
@@ -737,10 +745,11 @@ probe_artifacts() {
 # Filter probe output (ARTIFACT lines on stdin) through an artifact baseline, printing the lines
 # whose "<blob-oid> <path>" the baseline does not list. A baseline line is blank, a comment (its
 # first character that is not white space is #), or an entry "<blob-oid> <path>", which may end
-# in " # <reason>". Any other line is an error, so a mistyped entry cannot pass for a reviewed
-# one and a file that is not a baseline cannot pass for an empty one. Input that is not probe
-# output, or a baseline that cannot be read, is an error too: a filter that guesses would fail
-# open.
+# in " # <reason>": the path ends at the first " # ", so a path that holds one cannot be listed,
+# and such a file stays refused. Any other line is an error, so a mistyped entry cannot pass for
+# a reviewed one and a file that is not a baseline cannot pass for an empty one. Input that is
+# not probe output, or a baseline that cannot be read, is an error too: a filter that guesses
+# would fail open.
 filter_artifact_baseline() {
     local baseline="$1"
     [ -f "$baseline" ] && [ -r "$baseline" ] || die "artifact baseline not readable: $baseline"

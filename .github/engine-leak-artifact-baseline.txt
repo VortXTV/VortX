@@ -5,9 +5,11 @@
 # filter through `scripts/scan-proprietary-engine.sh artifact-baseline` and report every hit whose
 # exact blob at that exact path is not listed here, so a changed blob at a listed path is
 # reported again. A line that is not blank, a comment or an entry is an error. The pre-push hook
-# reads this file only as it is at the destination's remote-tracking default branch, never as
-# the commits being pushed hold it, so a new entry lands on the default branch first, in a
-# reviewed commit of its own, and the file it lists is pushed after a fetch.
+# reads this file only as it is at the destination's remote-tracking default branch, and both
+# sweeps only as the default branch holds it, never as the commits being pushed hold it, so a
+# new entry lands on the default branch first, in a reviewed commit of its own, and the file it
+# lists is pushed after a fetch. A path ends at its first " # ", so a path holding one cannot be
+# listed.
 #
 # The entries come from two commits, both public and neither rewritten:
 #   - 7186d524246232cd75d33cb092e583637d439fbf (2026-07-12) added the Gradle wrapper jar that the
