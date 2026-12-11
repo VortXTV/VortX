@@ -819,6 +819,7 @@ enum SubtitleTimingCoordinatorTests {
         group("parsed cues land on the millisecond grid", parsedCuesLandOnTheMillisecondGrid)
         group("an own file's notices show and its hand value is never posted", viewerFileNoticesAndNoPost)
         runToolCoordinatorTests()
+        runSettingCoordinatorTests()
         for coordinator in made {
             coordinator.bind(.detached, player: nil)
             coordinator.didLoad(scope: nil, profile: nil, resetsDelay: false)

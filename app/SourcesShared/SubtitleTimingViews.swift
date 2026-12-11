@@ -28,8 +28,15 @@ struct SubtitleTimingNoticeView: View {
 }
 
 enum SubtitleTimingGates {
-    /// The remote switch for community timing (rule 3). The community post keeps its own consent and remote
-    /// gates inside the pool client as well.
+    /// "Automatic subtitle timing" (design S1 and 5.9). Off stops the reference attempt, the community shift and
+    /// the candidate check; a saved hand timing is still restored. Read at every subtitle event.
+    static func settingOn() -> Bool {
+        TrackPreferences.autoSubtitleTiming
+    }
+
+    /// The remote switch for community timing (rule 3). The machine shows a community shift only when the
+    /// setting is on as well; the gate never stops anything else. The community post keeps its own consent
+    /// and remote gates inside the pool client as well.
     static func communityOpen() -> Bool {
         RemoteConfig.snapshot.isFeatureOn("subtitleSync", default: RemoteConfigDefaults.featureSubtitleSync)
     }

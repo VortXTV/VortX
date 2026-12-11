@@ -114,6 +114,7 @@ struct iOSSettingsView: View {
     @AppStorage(TrackPreferences.Key.subtitle) private var prefSubLang = TrackPreferences.deviceLanguages.first ?? "en"
     @AppStorage(TrackPreferences.Key.subOnlyPreferred) private var subOnlyPreferred = false
     @AppStorage(TrackPreferences.Key.preferAddonSubtitles) private var preferAddonSubtitles = false
+    @AppStorage(TrackPreferences.Key.autoSubtitleTiming) private var autoSubtitleTiming = SubtitleTimingContract.AUTO_TIMING_DEFAULT
     @AppStorage(PGSOCRPolicy.overrideKey) private var recogniseImageSubtitles = true
     // "1" = the audio language chain mirrors the subtitle chain (the audio pickers hide); "0" = independent.
     @AppStorage("stremiox.matchAudioSub") private var matchAudioSubRaw = "0"
@@ -2065,6 +2066,15 @@ struct iOSSettingsView: View {
             Toggle("Prefer add-on subtitles", isOn: $preferAddonSubtitles)
                 .tint(Theme.Palette.accent)
             Text("Use a matching add-on subtitle when available. Keep the built-in track if loading fails.")
+                #if os(macOS)
+                .font(.footnote).foregroundStyle(Theme.Palette.textSecondary)
+                #else
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                #endif
+            // Subtitle timing design S1 and 5.10: the contract's name and description, nothing else.
+            Toggle(SubtitleTimingContract.S_NAME.text, isOn: $autoSubtitleTiming)
+                .tint(Theme.Palette.accent)
+            Text(SubtitleTimingContract.S_DESCRIPTION.text)
                 #if os(macOS)
                 .font(.footnote).foregroundStyle(Theme.Palette.textSecondary)
                 #else

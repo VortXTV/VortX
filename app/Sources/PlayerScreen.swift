@@ -2180,7 +2180,9 @@ struct PlayerScreen: View {
     @State private var subtitleTimingScope: SubtitleTimingScope?
     @State private var subtitleTimingGeneration = 0
     /// Subtitle timing (design section 7): the state machine, the saved hand timings and their player effects.
-    @StateObject private var subtitleTiming = SubtitleTimingCoordinator(communityGate: SubtitleTimingGates.communityOpen)
+    /// "Automatic subtitle timing" and the remote community gate are read at every subtitle event.
+    @StateObject private var subtitleTiming = SubtitleTimingCoordinator(
+        settingOn: SubtitleTimingGates.settingOn, communityGate: SubtitleTimingGates.communityOpen)
     /// The automatic attempt the player runs for the timing coordinator, so the next pick can cancel it.
     @State private var subtitleTimingAttemptRequest: UInt64?
     /// One consistent release fingerprint per playback session, so fetch/upload/offset all agree. Recomputed

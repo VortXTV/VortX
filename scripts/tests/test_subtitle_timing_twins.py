@@ -12,6 +12,10 @@ coordinator the same way. Source checks only; no compiler, simulator or network.
 - A viewer's own file (design S6): iPhone, iPad and Mac add it from the last row of the subtitle list (and on
   Mac by a drop) and mount it as kind `.file` with no community gate; Apple TV has no file picker and shows the
   information row instead.
+- "Automatic subtitle timing" (design S1 and 5.9, task A10): both players hand the coordinator the stored
+  setting (`TrackPreferences.autoSubtitleTiming`) and the remote `subtitleSync` gate; the iPhone, iPad and Mac
+  settings and the Apple TV settings (VortX and VortX Lite share that file) offer it right after "Prefer add-on
+  subtitles", with the contract's default, name and description and no copy of their own.
 """
 from pathlib import Path
 import re
@@ -22,6 +26,14 @@ IOS = ROOT / "app/Sources/PlayerScreen.swift"
 TV = ROOT / "app/SourcesTV/TVPlayerView.swift"
 COORDINATOR = ROOT / "app/SourcesShared/SubtitleTimingCoordinator.swift"
 VIEWS = ROOT / "app/SourcesShared/SubtitleTimingViews.swift"
+IOS_SETTINGS = ROOT / "app/SourcesiOS/iOSSettingsView.swift"
+TV_SETTINGS = ROOT / "app/SourcesTV/SettingsView.swift"
+TRACK_PREFERENCES = ROOT / "app/Sources/Player/TrackPreferences.swift"
+SETTING_STORAGE = ("@AppStorage(TrackPreferences.Key.autoSubtitleTiming) private var autoSubtitleTiming = "
+                   "SubtitleTimingContract.AUTO_TIMING_DEFAULT")
+SETTING_SECTION = "private var audioSubtitleSection: some View {"
+COORDINATOR_MADE = ("@StateObject private var subtitleTiming = SubtitleTimingCoordinator(\n"
+                    "        settingOn: SubtitleTimingGates.settingOn, communityGate: SubtitleTimingGates.communityOpen)")
 
 # Calls every surface must make: binding the player, the load boundary, every mount, the player's events, the
 # community seed, the steps, the end of a subtitle, the Timing page and its rows, and the teardown flush.
@@ -282,6 +294,59 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
                            "the information row is the list's last")
         for absent in ["fileImporter", "dropDestination", "R_ADD_FILE", "ViewerSubtitleFile"]:
             self.assertFalse_in(absent, self.tv, f"Apple TV has no file picker: {absent}")
+
+
+class AutomaticSubtitleTimingSettingTest(unittest.TestCase):
+    """The one new setting (task A10): stored beside its track siblings, read by both players, offered by both
+    settings screens in the same place with the contract's words."""
+
+    def has(self, needle, text, message=None):
+        self.assertTrue(needle in text, message or f"missing: {needle}")
+
+    def lacks(self, needle, text, message=None):
+        self.assertFalse(needle in text, message or f"present: {needle}")
+
+    def test_track_preferences_store_the_setting_with_its_default(self):
+        source = declaration(read(TRACK_PREFERENCES), "struct TrackPreferences: Equatable {")
+        keys = declaration(source, "    enum Key {")
+        self.has("static let preferAddonSubtitles", keys)
+        self.has("static let autoSubtitleTiming = SubtitleTimingContract.SETTING_NATIVE_KEY", keys,
+                 "the key is the contract key, beside its track siblings")
+        self.has("static var autoSubtitleTiming: Bool {", source)
+        reader = declaration(source, "    static func autoSubtitleTiming(in defaults: UserDefaults) -> Bool {")
+        self.has("defaults.object(forKey: Key.autoSubtitleTiming) as? Bool", reader,
+                 "only a stored switch counts; anything else reads the default")
+        self.has("?? SubtitleTimingContract.AUTO_TIMING_DEFAULT", reader, "the default is the contract's")
+
+    def test_both_players_hand_the_coordinator_the_setting_and_the_gate(self):
+        for name, text in (("PlayerScreen.swift", read(IOS)), ("TVPlayerView.swift", read(TV))):
+            self.has(COORDINATOR_MADE, text, f"{name}: the coordinator reads the setting and the remote gate")
+            self.lacks("TrackPreferences.autoSubtitleTiming", text,
+                       f"{name}: the setting is read only through the coordinator")
+        gates = declaration(read(VIEWS), "enum SubtitleTimingGates {")
+        reader = declaration(gates, "    static func settingOn() -> Bool {")
+        self.has("TrackPreferences.autoSubtitleTiming", reader)
+        community = declaration(gates, "    static func communityOpen() -> Bool {")
+        self.has('isFeatureOn("subtitleSync"', community, "the community shift keeps the remote gate")
+        self.lacks("TrackPreferences", community,
+                   "the setting is combined with the gate by the machine, never folded into the gate")
+
+    def test_both_settings_screens_offer_it_after_prefer_addon_subtitles(self):
+        for name, path in (("iOSSettingsView.swift", IOS_SETTINGS), ("SettingsView.swift", TV_SETTINGS)):
+            text = read(path)
+            self.assertEqual(text.count(SETTING_STORAGE), 1, f"{name}: stores the setting once with the default")
+            section = declaration(text, SETTING_SECTION)
+            self.assertEqual(section.count("$autoSubtitleTiming"), 1, f"{name}: one toggle")
+            prefer = section.find("$preferAddonSubtitles")
+            toggle = section.find("$autoSubtitleTiming")
+            self.assertGreater(prefer, 0, f"{name}: Prefer add-on subtitles is in the section")
+            self.assertGreater(toggle, prefer, f"{name}: the toggle follows Prefer add-on subtitles")
+            after = section[section.rfind("\n", 0, toggle):]
+            self.has("SubtitleTimingContract.S_NAME.text", after[:400], f"{name}: the contract name")
+            self.has("SubtitleTimingContract.S_DESCRIPTION.text", after[:900], f"{name}: the contract description")
+            for own in ["Automatic subtitle timing", "Lines up add-on", "always kept"]:
+                self.lacks(own, text, f"{name}: writes its own copy: {own}")
+            self.lacks("S_WEB_EXTRA", text, f"{name}: the web-only line stays on the web")
 
 
 if __name__ == "__main__":

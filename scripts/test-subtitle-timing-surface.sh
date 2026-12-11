@@ -4,7 +4,9 @@
 # 1. The timing coordinator against a fake player: the real adapter, contract, math, machine, seam, scope,
 #    saved timings and hand tools, compiled with app/SourcesShared/SubtitleTimingCoordinator.swift (and its
 #    port and support files) and app/Tests/SubtitleTimingCoordinatorTests.swift plus
-#    app/Tests/SubtitleTimingToolCoordinatorTests.swift, run under a network-denying sandbox with a private
+#    app/Tests/SubtitleTimingToolCoordinatorTests.swift and app/Tests/SubtitleTimingSettingTests.swift (the
+#    "Automatic subtitle timing" setting, task A10, read through the real TrackPreferences struct copied out
+#    of app/Sources/Player/TrackPreferences.swift), run under a network-denying sandbox with a private
 #    defaults file inside this runner's temporary build folder.
 # 2. The source contract of both player surfaces (app/Tests/SubtitleTimingSurfaceContractTests.swift).
 # 3. A viewer's own subtitle file (design S6, task A9): app/SourcesShared/ViewerSubtitleFile.swift with the
@@ -43,6 +45,21 @@ compile() {
     -module-cache-path "$out/module-cache" "$@"
 }
 
+# The exact TrackPreferences struct the players read the setting through; the rest of that file needs app-only
+# logging types.
+python3 - "$out/TrackPreferences.swift" <<'PY'
+from pathlib import Path
+import sys
+
+source = Path("app/Sources/Player/TrackPreferences.swift").read_text(encoding="utf-8")
+start = "\nstruct TrackPreferences: Equatable {\n"
+if source.count(start) != 1:
+    raise SystemExit("TrackPreferences source fence changed")
+first = source.index(start) + 1
+end = source.index("\n}\n", first) + 3
+Path(sys.argv[1]).write_text("import Foundation\n\n" + source[first:end], encoding="utf-8")
+PY
+
 compile "$out/engine-double.swift" \
   app/SourcesShared/SubtitleReferenceNativeQuery.swift \
   app/SourcesShared/SubtitleTimingContract.swift \
@@ -56,8 +73,10 @@ compile "$out/engine-double.swift" \
   app/SourcesShared/SubtitleTimingPlayerPort.swift \
   app/SourcesShared/SubtitleTimingCoordinatorSupport.swift \
   app/SourcesShared/SubtitleTimingCoordinator.swift \
+  "$out/TrackPreferences.swift" \
   app/Tests/SubtitleTimingCoordinatorTests.swift \
-  app/Tests/SubtitleTimingToolCoordinatorTests.swift -o "$out/coordinator-tests"
+  app/Tests/SubtitleTimingToolCoordinatorTests.swift \
+  app/Tests/SubtitleTimingSettingTests.swift -o "$out/coordinator-tests"
 SUBTITLE_TIMING_SURFACE_DEFAULTS="$PWD/$out/surface-defaults" \
   /usr/bin/sandbox-exec -f "$out/deny-network.sb" "$out/coordinator-tests"
 
