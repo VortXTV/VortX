@@ -3,6 +3,8 @@ package com.vortx.android.player
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import com.vortx.android.player.subtitles.SubtitleMountBase
+import com.vortx.android.player.subtitles.SubtitleTimingState
+import com.vortx.android.player.subtitles.TimedCue
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -145,6 +147,26 @@ interface PlayerEngine {
     ): PlayerExternalSubtitleSelectionResult = PlayerExternalSubtitleSelectionResult.FAILED
 
     fun setSubtitleDelay(seconds: Double, request: PlayerSubtitleSelection): Boolean = false
+
+    /**
+     * The receipt a subtitle delay is written with. libmpv begins a manual choice; an engine whose app-drawn
+     * subtitle would be retired by a new choice (the Media3 overlay) captures the current one instead.
+     */
+    fun subtitleDelayReceipt(): PlayerSubtitleSelection? = beginSubtitleSelection()
+
+    /**
+     * The cues of the app-drawn subtitle with their text, as delivered, or null when the player draws none
+     * itself. Read by the hand timing tools; kept in app memory only.
+     */
+    val activeSubtitleCues: List<TimedCue>? get() = null
+
+    /**
+     * Set by the host: reads the subtitle timing state of this playback. A player that can replace what it
+     * draws after the mount asks it first, so a late correction never lands on a subtitle timed by hand.
+     */
+    var subtitleTimingStateReader: (() -> SubtitleTimingState)?
+        get() = null
+        set(_) {}
 
     /**
      * Subtitle timing (design 5.5): [PlayerSubtitleTimingEvent.Mounted] when a picked subtitle is drawn as

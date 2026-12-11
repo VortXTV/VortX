@@ -87,7 +87,7 @@ internal class SubtitleTimingSession(
         admit: ((() -> Boolean) -> Boolean),
         apply: (Double) -> Boolean,
     ): Boolean {
-        if (!delaySupported) return false // Media3 has no supported live subtitle-delay operation.
+        if (!delaySupported) return false // Nothing the player draws can be delayed now (Media3 with no overlay).
         return admit {
             synchronized(this) {
                 if (retired || seeded || alignment != null) return@synchronized false

@@ -52,6 +52,17 @@ class SubtitleTimingSessionTest {
         assertTrue(session.applyCommunity(900, true, admit, applied::add))
     }
 
+    // Design K5: the Media3 overlay now has a delay, so a community shift applies once an overlay is mounted.
+    @Test fun communityShiftAppliesWhenTheMedia3OverlayReportsDelaySupport() {
+        assertTrue(source("ExoPlayerEngine.kt")
+            .contains("override val subtitleDelayAvailable: Boolean get() = ownedSubtitle != null"))
+        val applied = mutableListOf<Double>()
+        assertFalse(SubtitleTimingSession(null).applyCommunity(900, false, admit, applied::add))
+        assertTrue(applied.isEmpty())
+        assertTrue(SubtitleTimingSession(null).applyCommunity(900, true, admit, applied::add))
+        assertEquals(listOf(0.9), applied)
+    }
+
     @Test fun sourceRetirementAndOwnerGenerationDenialsRejectLatePoolWithoutConsumingNewScope() {
         val applied = mutableListOf<Double>()
         var accountEpoch = 4L

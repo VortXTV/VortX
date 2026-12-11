@@ -87,11 +87,11 @@ internal class SubtitleAlignmentFile private constructor(val file: File, bytes: 
             }
         }
 
-        /** Read at most MAX_BYTES+1. Never trust a remote/file length as a body-size certificate. */
-        fun readBounded(input: InputStream): ByteArray? {
+        /** Read at most [maxBytes]+1. Never trust a remote/file length as a body-size certificate. */
+        fun readBounded(input: InputStream, maxBytes: Int = MAX_BYTES): ByteArray? {
             val output = ByteArrayOutputStream()
             val buffer = ByteArray(16 * 1024)
-            var remaining = MAX_BYTES + 1
+            var remaining = maxBytes + 1
             while (remaining > 0) {
                 val count = input.read(buffer, 0, minOf(buffer.size, remaining))
                 if (count < 0) break
@@ -99,7 +99,7 @@ internal class SubtitleAlignmentFile private constructor(val file: File, bytes: 
                 output.write(buffer, 0, count)
                 remaining -= count
             }
-            return output.toByteArray().takeIf { it.size <= MAX_BYTES }
+            return output.toByteArray().takeIf { it.size <= maxBytes }
         }
     }
 }

@@ -820,6 +820,11 @@ fun PlayerScreen(
     DisposableEffect(playbackSessionKey, engine) {
         onDispose { cancelAddonSubtitlePreparation() }
     }
+    // A player that can replace what it draws after the mount reads the timing state first (design S1).
+    DisposableEffect(engine, subtitleTiming) {
+        engine?.subtitleTimingStateReader = { subtitleTiming.timingState }
+        onDispose { engine?.subtitleTimingStateReader = null }
+    }
     // One deadline per physical attempt, spanning null -> built publication. Key collection by the
     // actual engine so a replacement cannot consume a retained settled value from its predecessor.
     val startupWindow = remember(engineHolder, subtitleProfileRevision) { StartupCoverWindow(SystemClock.elapsedRealtime()) }
@@ -2866,8 +2871,9 @@ fun PlayerScreen(
                 subtitleTiming.applyManualAccepted(adjustedPlayerDelay(subtitleDelaySeconds, delta),
                     engine.subtitleDelayAvailable, ::admitCurrentSubtitleEngine) manualDelay@{ seconds ->
                     // Manual timing is another explicit decision. Community/saved offset applications
-                    // do not create a new choice or silently revoke a selected external file.
-                    val original = engine.beginSubtitleSelection() ?: return@manualDelay false
+                    // do not create a new choice or silently revoke a selected external file. The engine
+                    // names the receipt: an app-drawn overlay would be retired by a new choice.
+                    val original = engine.subtitleDelayReceipt() ?: return@manualDelay false
                     if (!engine.setSubtitleDelay(seconds, original)) return@manualDelay false
                     // Only local state/cache work is admitted under owner monitors; never native work.
                     withCurrentSubtitleOwnerState {

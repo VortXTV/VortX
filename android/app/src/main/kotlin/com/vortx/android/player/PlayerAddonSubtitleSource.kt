@@ -3,6 +3,7 @@ package com.vortx.android.player
 import androidx.media3.common.util.UnstableApi
 import com.vortx.android.player.subtitles.Media3AddonSubtitleParser
 import com.vortx.android.player.subtitles.SubtitleCuePresentation
+import com.vortx.android.player.subtitles.TimedCue
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URI
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,8 @@ class PlayerAddonSubtitleSource private constructor(
     @OptIn(UnstableApi::class)
     internal class Snapshot internal constructor(
         val presentation: SubtitleCuePresentation,
+        /** The parsed cues with their text, as drawn. */
+        val cues: List<TimedCue>,
         private val canonicalSnapshot: () -> ByteArray,
         private val alignmentSnapshot: () -> ByteArray?,
         private val freshness: () -> Boolean,
@@ -37,7 +40,7 @@ class PlayerAddonSubtitleSource private constructor(
     internal fun isCurrent(): Boolean = runCatching { permitsUse() }.getOrDefault(false)
     internal fun snapshotIfCurrent(): Snapshot? {
         if (!isCurrent()) return null
-        return Snapshot(prepared.presentation, prepared::canonicalSrtBytes,
+        return Snapshot(prepared.presentation, prepared.cues, prepared::canonicalSrtBytes,
             prepared::alignmentSrtBytes, permitsUse).takeIf { it.isCurrent() }
     }
 

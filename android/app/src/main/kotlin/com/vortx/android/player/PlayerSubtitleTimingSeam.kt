@@ -8,6 +8,8 @@ import com.vortx.android.player.subtitles.SubtitleReferenceFacts
 import com.vortx.android.player.subtitles.SubtitleReferenceQuery
 import com.vortx.android.player.subtitles.SubtitleTimingEvent.VerdictResult
 import com.vortx.android.player.subtitles.SubtitleTimingMath
+import com.vortx.android.player.subtitles.SubtitleTimingSource
+import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.TimedCue
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -125,6 +127,22 @@ sealed interface SubtitleTimingVerdict {
             SubtitleAttemptEnd.APPLIED -> recorded as? Corrected
             SubtitleAttemptEnd.ENDED -> if (recorded is Corrected) PlayerCannot else recorded ?: NoReference
         }
+    }
+}
+
+/**
+ * Whether a correction a player found after the subtitle was mounted may replace what it draws (design S1, Media3).
+ * Only an untimed or automatically timed subtitle may change: never one in hand (H1), never after a rejection, and
+ * never once a delay was written for this mount, since a hand step or a community shift reaches the player as a
+ * delay and a reference correction must not stack on either. A community shift in the state refuses for the same
+ * reason. With no timing state to read, the delay rule alone decides.
+ */
+internal fun permitsLateSubtitleSwap(state: SubtitleTimingState?, delayWrittenSinceMount: Boolean): Boolean {
+    if (delayWrittenSinceMount) return false
+    return when (state) {
+        null, is SubtitleTimingState.Original, SubtitleTimingState.Checking, is SubtitleTimingState.CorrectedRate -> true
+        is SubtitleTimingState.Corrected -> state.source == SubtitleTimingSource.REFERENCE
+        is SubtitleTimingState.Hand, SubtitleTimingState.NoFit -> false
     }
 }
 

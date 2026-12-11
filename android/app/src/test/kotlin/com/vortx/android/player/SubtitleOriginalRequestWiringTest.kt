@@ -15,7 +15,7 @@ class SubtitleOriginalRequestWiringTest {
         assertTrue(request >= 0 && download > request)
         assertEquals(request, pool.lastIndexOf("val original = engine.beginSubtitleSelection() ?: return"))
         assertTrue(pool.contains("engine.isSubtitleSelectionCurrent(original)"))
-        assertTrue(pool.contains("sub.lang, \"Community\"), original)"))
+        assertTrue(pool.contains("sub.lang, \"Community\"), original,"))
         assertTrue(pool.contains("if (poolLoadingSelection === original)"))
         assertTrue(screen.contains("engine.selectExternalSubtitleAutomatically(sub.url, sub.lang, original)"))
         assertFalse(screen.contains("engine.addExternalSubtitle(sub.url)"))
@@ -126,12 +126,16 @@ class SubtitleOriginalRequestWiringTest {
         assertFalse(automatic.contains("beginSubtitleSelection"))
         val manual = screen.substringAfter("onAdjustSubtitleDelay = { delta ->")
             .substringBefore("subtitleStyle = subtitleStyle")
-        assertTrue(manual.indexOf("val original = engine.beginSubtitleSelection()") <
+        // The engine names the receipt a delay is written with: libmpv begins a choice, the Media3 overlay
+        // captures the current one because beginning a choice would retire the overlay it delays.
+        assertTrue(manual.indexOf("val original = engine.subtitleDelayReceipt()") in 0 until
             manual.indexOf("engine.setSubtitleDelay(seconds, original)"))
         assertTrue(manual.indexOf("engine.setSubtitleDelay(seconds, original)") <
             manual.indexOf("SubtitleOffsetMemory.save("))
-        assertTrue(screen.contains("LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, poolThin, poolSignedIn, subtitlePoolRetry)"))
-        val community = screen.substringAfter("LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, poolThin, poolSignedIn, subtitlePoolRetry)")
+        val poolEffect = "LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, poolThin, needsAutomaticPool,\n" +
+            "        poolSignedIn, poolConsent, currentPoolEpoch, subtitlePoolRetry)"
+        assertTrue(screen.contains(poolEffect))
+        val community = screen.substringAfter(poolEffect)
             .substringBefore("fun selectPooledSubtitle(")
         assertTrue(community.indexOf("val original = engine.captureSubtitleSelection()") <
             community.indexOf("SubtitlePoolClient.fetchPooled("))
