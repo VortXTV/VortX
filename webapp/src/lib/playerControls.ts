@@ -3,6 +3,7 @@ import { icon } from "./icons";
 import { escapeHtml } from "./dom";
 import { getSettings, updateSettings } from "./settings";
 import { skipLabel } from "./skip";
+import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
 
 // A full custom control chrome for the web player's <video>, replacing the bare native controls. Built in
 // the app's vanilla-DOM idiom (no player library, so ~0 extra bundle and it matches the design tokens):
@@ -10,7 +11,8 @@ import { skipLabel } from "./skip";
 //   - play/pause + skip back/forward, current/total time
 //   - volume (mute + slider), remembered across sessions
 //   - a settings menu: Quality (from hls.js levels), Speed, Audio track (from hls.js audio tracks)
-//   - an in-player Subtitles menu (the loaded <track>s, styled by the app's subtitle settings)
+//   - an in-player Subtitles menu (the loaded <track>s, styled by the app's subtitle settings), with the
+//     subtitle Timing group, its frame rate list and line picker, and the "Time it by ear" bar (playerTiming.ts)
 //   - Picture in Picture, Cast (Remote Playback API), Fullscreen
 //   - a buffering spinner, click-to-toggle, double-click fullscreen, and auto-hide on inactivity
 // player.ts owns the media (HLS attach, subtitles, resume/progress); this owns the UI. The two talk via the
@@ -65,6 +67,10 @@ export interface PlayerControlsCtx {
   /** Manually advance to the next fallback source (present only when a fallback exists). */
   onTryNextSource?: () => void;
   onSelectSubtitle: (track: TextTrack | null) => void;
+  /** The subtitle timing for the Timing group: the machine, its status line and the app file it times. */
+  timing?: () => TimingSnapshot | null;
+  /** Ask for a timing change from the Timing group or a tool; false when nothing changed. */
+  onTimingAction?: (action: TimingAction) => boolean;
 }
 
 export interface PlayerController {
@@ -78,6 +84,8 @@ export interface PlayerController {
   consumeAutoMuted(): boolean;
   /** Show a transient toast (e.g. an honest "switched source" message). */
   toast(msg: string): void;
+  /** Update the Timing group's status line, and close a timing tool opened for a subtitle no longer showing. */
+  setTimingStatus(text: string): void;
   /** Show (or update) a persistent on-player notice - the honest "browser can't decode this audio" message. */
   notice(message: string): void;
   /** Replace the intro/outro skip segments after mount (they are fetched off the click -> play gesture path
@@ -85,6 +93,21 @@ export interface PlayerController {
   setSkipSegments(segments: SkipSegment[]): void;
   /** Remove listeners + timers. */
   dispose(): void;
+}
+
+/** The data-action and data-value of the menu item that has focus, so a redrawn menu can keep it. */
+function focusedItem(menu: HTMLElement): { action: string; value: string } | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement) || !menu.contains(active) || !active.dataset.action) return null;
+  return { action: active.dataset.action, value: active.dataset.value ?? "" };
+}
+
+/** Focus the redrawn item that matches the one focused before the redraw. */
+function refocus(menu: HTMLElement, item: { action: string; value: string } | null): void {
+  if (!item) return;
+  Array.from(menu.querySelectorAll<HTMLElement>("[data-action]"))
+    .find((candidate) => candidate.dataset.action === item.action && (candidate.dataset.value ?? "") === item.value)
+    ?.focus();
 }
 
 /** mm:ss, or h:mm:ss past an hour. NaN/Infinity render as a stable placeholder. */
@@ -168,7 +191,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       </div>
 
       <div class="pl-menu" id="pl-menu-settings" role="menu" hidden></div>
-      <div class="pl-menu" id="pl-menu-subs" role="menu" hidden></div>`;
+      <div class="pl-menu" id="pl-menu-subs" role="menu" hidden></div>
+      <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>`;
   host.appendChild(stageRoot);
   // Set the (untrusted, add-on-supplied) title as plain text so it can never be reinterpreted as HTML.
   const titleEl = stageRoot.querySelector<HTMLElement>("#pl-title");
@@ -183,6 +207,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const tip = $("pl-tip")!;
   const settingsMenu = $("pl-menu-settings")!;
   const subsMenu = $("pl-menu-subs")!;
+  const earBar = $("pl-earbar")!;
 
   const PLAY = icon("play") || "►";
   const PAUSE = icon("pause") || "❚❚";
@@ -352,6 +377,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     settingsMenu.hidden = true;
     subsMenu.hidden = true;
     openMenu = null;
+    timing.menuClosed();
   };
   const buildSettingsMenu = () => {
     const sections: string[] = [];
@@ -389,6 +415,13 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     settingsMenu.innerHTML = sections.join("");
   };
   const buildSubsMenu = () => {
+    const focused = focusedItem(subsMenu);
+    if (timing.view() !== "main") {
+      // A Timing view (the frame rate list or the line picker) is drawn in place of the menu's main list.
+      subsMenu.innerHTML = timing.viewMarkup();
+      if (!timing.afterRender()) refocus(subsMenu, focused);
+      return;
+    }
     const tracks = Array.from(video.textTracks).filter((t) => t.kind === "subtitles" || t.kind === "captions");
     const anyShowing = tracks.some((t) => t.mode === "showing");
     const rows = [{ label: "Off", value: "-1", active: !anyShowing }].concat(
@@ -404,11 +437,28 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     ];
     subsMenu.innerHTML =
       `<div class="pl-menu-h">Subtitles</div>${tracks.length ? menuItems(rows, "player-subtitle") : '<div class="pl-menu-empty">No subtitles for this source</div>'}` +
+      timing.groupMarkup(anyShowing) +
       `<div class="pl-menu-h">Size</div>${menuItems(sizeRows, "player-subsize")}` +
       `<div class="pl-menu-h">Background</div>${menuItems(bgRows, "player-subbg")}`;
+    if (!timing.afterRender()) refocus(subsMenu, focused);
   };
+  // The subtitle Timing group and its tools: drawn in the Subtitles menu, plus the ear bar of their own.
+  const timing = createTimingSurfaces({
+    video,
+    menu: subsMenu,
+    earBar,
+    snapshot: () => ctx.timing?.() ?? null,
+    act: (action) => ctx.onTimingAction?.(action) ?? false,
+    toast: (text) => flash(text),
+    renderMenu: () => {
+      if (openMenu === "subs") buildSubsMenu();
+    },
+    closeMenus: () => closeMenus(),
+    restoreFocus: () => $("pl-subs-btn")?.focus(),
+  });
   $("pl-settings-btn")!.addEventListener("click", () => {
     const show = openMenu !== "settings";
+    timing.closeEar();
     closeMenus();
     if (show) {
       buildSettingsMenu();
@@ -418,6 +468,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   });
   $("pl-subs-btn")!.addEventListener("click", () => {
     const show = openMenu !== "subs";
+    timing.closeEar();
     closeMenus();
     if (show) {
       buildSubsMenu();
@@ -426,13 +477,44 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
   });
 
-  // Escape: first close an open menu instead of closing the whole player. Capture phase + immediate stop
-  // so this runs before (and suppresses) the global Escape handler in main.ts whenever a menu is open.
+  // Arrows inside the open surface: Up and Down through a menu's items (past either end of the line picker's
+  // list, more lines), Left and Right across the ear bar. Enter is the focused button's own activation.
+  const navigateSurface = (e: KeyboardEvent): boolean => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
+    if (timing.earOpen()) {
+      return (e.key === "ArrowLeft" || e.key === "ArrowRight") && timing.moveEarFocus(e.key === "ArrowRight" ? 1 : -1);
+    }
+    const menu = openMenu === "subs" ? subsMenu : openMenu === "settings" ? settingsMenu : null;
+    if (!menu || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return false;
+    if (e.target instanceof HTMLElement && typeof e.target.matches === "function" && e.target.matches("input[type=range]")) return false;
+    const direction = e.key === "ArrowDown" ? 1 : -1;
+    const items = Array.from(menu.querySelectorAll<HTMLElement>("button:not([disabled])"));
+    if (items.length === 0) return false;
+    const at = items.findIndex((item) => item === document.activeElement);
+    const next = at < 0 ? (direction > 0 ? 0 : items.length - 1) : at + direction;
+    if (next < 0 || next >= items.length) timing.extendLines(direction);
+    else items[next]?.focus();
+    return true;
+  };
+
+  // Escape: first close the innermost open surface instead of closing the whole player: the ear bar, then a
+  // Timing view inside the Subtitles menu, then a menu. Capture phase + immediate stop so this runs before
+  // (and suppresses) the global Escape handler in main.ts whenever one is open.
   const onDocKeydown = (e: KeyboardEvent) => {
-    if (e.defaultPrevented || e.isComposing || e.key !== "Escape") return;
+    if (e.defaultPrevented || e.isComposing) return;
     const typingTarget = e.target instanceof HTMLElement &&
       (e.target.isContentEditable || (typeof e.target.matches === "function" && e.target.matches("textarea, select, input:not([type=range]), [role=textbox]")));
-    if (openMenu) {
+    if (e.key !== "Escape") {
+      if (!typingTarget && navigateSurface(e)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+      return;
+    }
+    if (timing.escape()) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    } else if (openMenu) {
       e.preventDefault();
       // This listener is on document, as is main.ts's global player-close listener. stopPropagation()
       // alone does not prevent another listener on the same target from closing the whole player too.
@@ -451,6 +533,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (!btn) return;
     const action = btn.dataset.action;
     const value = btn.dataset.value ?? "";
+    // A keyboard or remote activation is a click with no pointer detail.
+    if (action && timing.click(action, value, (e as MouseEvent).detail > 0)) return;
     if (action === "player-quality" && hls) {
       hls.currentLevel = Number(value);
       buildSettingsMenu();
@@ -546,8 +630,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   stage.addEventListener("click", (e) => {
     if (e.target !== stage) return; // only the bare backdrop, not a control
-    if (openMenu) {
-      closeMenus(); // first backdrop click dismisses an open menu
+    if (openMenu || timing.earOpen()) {
+      // The first backdrop click dismisses an open menu or the ear bar.
+      timing.closeEar();
+      closeMenus();
       return;
     }
     if (!isTouch) {
@@ -632,6 +718,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (openMenu === "settings") buildSettingsMenu();
     },
     refreshSubtitles() {
+      timing.sync();
       if (openMenu === "subs") buildSubsMenu();
     },
     setAutoMuted(on: boolean) {
@@ -647,6 +734,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     toast(msg: string) {
       flash(msg);
     },
+    setTimingStatus(text: string) {
+      timing.setStatus(text);
+    },
     notice(message: string) {
       showNotice(message);
     },
@@ -659,6 +749,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.clearTimeout(sleepTimer);
       window.clearTimeout(tapTimer);
       document.removeEventListener("keydown", onDocKeydown, true);
+      timing.dispose();
     },
   };
 }

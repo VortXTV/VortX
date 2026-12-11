@@ -222,3 +222,60 @@ test("an HTML page or markup document served as a subtitle file is refused, not 
     assert.equal(subtitleTextToVtt(page), null, "no track is made from it either");
   }
 });
+
+// Subtitle timing menu (design S2, S3 and S5, task W5): the Timing group, the frame rate list, the line
+// picker and the ear bar are built as markup from copy, frame ratio labels, cue text and file names. Every
+// one of them must stay text, in element content and in quoted attributes alike.
+test("the Timing group, frame rate list, line picker and ear bar keep labels, file names and cue text as text", async () => {
+  const { createFakeDom } = await import("./fixtures/fakeDom.mjs");
+  const { timingGroupMarkup, ratioListMarkup, linePickerMarkup, earBarMarkup } = await import("./playerTiming.ts");
+  const fileName = `${attack}.srt`;
+  const cueText = `${attack}\n<b data-x="cue">second</b> line &amp; more`;
+  const views = {
+    group: timingGroupMarkup({
+      title: attack,
+      status: [attack, fileName],
+      live: true,
+      rows: [{ value: attack, label: fileName, detail: attack }, { value: "R_LINE", label: attack }],
+    }),
+    ratios: ratioListMarkup(attack, [{ value: attack, label: fileName, checked: true }, { value: "off", label: attack, checked: false }]),
+    lines: linePickerMarkup({ title: fileName, waiting: null, lines: [{ index: 0, time: attack, text: cueText }, { index: 1, time: "1:09", text: fileName }] }),
+    waiting: linePickerMarkup({ title: attack, waiting: { prompt: fileName, pause: attack }, lines: [] }),
+    ear: earBarMarkup({ prompt: fileName, buttons: [{ value: attack, label: attack, pressed: true }, { value: "see", label: cueText, pressed: null }] }),
+  };
+  const { document } = createFakeDom();
+  for (const [name, markup] of Object.entries(views)) {
+    const box = document.createElement("div");
+    box.innerHTML = markup;
+    assert.equal(box.querySelectorAll("img, b, script, span[data-x]").length, 0, `${name}: no element comes from the text`);
+    assert.equal(box.querySelectorAll("[data-dom-xss-probe], [onerror], [data-x]").length, 0, `${name}: no attribute comes from the text`);
+    assert.ok(box.textContent.includes(attack) || box.textContent.includes(fileName), `${name}: the text is shown as written`);
+  }
+  const group = document.createElement("div");
+  group.innerHTML = views.group;
+  assert.equal(group.querySelector("[data-action]").getAttribute("data-value"), attack, "a quoted value round-trips as text");
+  assert.equal(group.querySelector("#pl-timing-status").textContent, attack, "the live status line is text");
+  const lines = document.createElement("div");
+  lines.innerHTML = views.lines;
+  assert.equal(lines.querySelectorAll("[data-action]").length, 2, "one control per line");
+  assert.ok(lines.textContent.includes(cueText), "cue text, line breaks and entities included, is kept as written");
+  const ear = document.createElement("div");
+  ear.innerHTML = views.ear;
+  assert.equal(ear.querySelector('[aria-pressed="true"]').getAttribute("data-value"), attack);
+});
+
+test("the ear bar is a fixed element of the player template and the markup extraction markers stay where they were", () => {
+  const { stage } = controlsShell({ title: attack, skipStep: 10, timing: () => null, onTimingAction: () => false });
+  assert.match(stage.innerHTML, /<div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden><\/div>/);
+  assert.equal(stage.innerHTML.includes("data-dom-xss-probe"), false);
+  const markup = subtitleMenuItems()([{ label: attack, value: attack, active: true }], "player-subtitle");
+  assert.equal(/<img/i.test(markup), false, "the shared menu row helper still escapes");
+  const module = readFileSync(new URL("./playerTiming.ts", import.meta.url), "utf8");
+  const writes = module.match(/\.innerHTML\s*=[^;]*/g) ?? [];
+  assert.ok(writes.length > 0, "the extraction covers the ear bar writes");
+  for (const write of writes) {
+    assert.match(write, /\.innerHTML\s*=\s*(?:""|(?:earBarMarkup|linePickerMarkup|ratioListMarkup|timingGroupMarkup)\()/, write);
+  }
+  assert.doesNotMatch(module, /outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.write|getCueAsHTML/);
+  assert.doesNotMatch(module, /\bfetch\(|sendBeacon|XMLHttpRequest|WebSocket|localStorage/, "the timing surfaces send and store nothing");
+});

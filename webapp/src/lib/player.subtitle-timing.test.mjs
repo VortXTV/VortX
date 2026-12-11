@@ -19,7 +19,7 @@ const mocks = {
     const state = globalThis.__playerSubtitleTiming;
     const control = { ctx, video, refreshes: 0, disposed: false, setHls() {}, dispose() { this.disposed = true; },
       refreshSubtitles() { this.refreshes += 1; }, setAutoMuted() {}, consumeAutoMuted() { return false; },
-      toast(message) { state.toasts.push(message); }, notice() {}, setSkipSegments() {} };
+      toast(message) { state.toasts.push(message); }, setTimingStatus(text) { this.status = text; }, notice() {}, setSkipSegments() {} };
     state.controls.push(control);
     return control;
   }`,

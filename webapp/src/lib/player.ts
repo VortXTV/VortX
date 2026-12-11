@@ -5,6 +5,7 @@ import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
 import { getSettings, type SubtitlesMode } from "./settings";
 import type { SubtitleTrack } from "./addon";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
+import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
 import { releaseNative } from "./nativePlayer";
 import { decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtitleTextToVtt, type Cue } from "./subtitleCues";
@@ -245,6 +246,9 @@ async function mountAndLoad(
     onNextEpisode: opts.onNextEpisode,
     onTryNextSource: hasNext ? () => advanceSource(host, "manual") : undefined,
     onSelectSubtitle: selectSubtitle,
+    // The Timing group reads and changes the play session's timing only while this source is current.
+    timing: () => (isCurrentSource() ? subtitleTimingSnapshot() : null),
+    onTimingAction: (action) => isCurrentSource() && subtitleTimingAction(action),
   });
 
   if (opts.item) wireProgress(vid, opts.item);
@@ -529,8 +533,9 @@ function keyboardShortcutKey(e: KeyboardEvent): string {
   return e.code;
 }
 
+/** A player menu or the subtitle ear bar is open: playback shortcuts wait until it closes. */
 function playerPopupOpen(host: HTMLElement): boolean {
-  return !!host.querySelector<HTMLElement>(".pl-menu:not([hidden])");
+  return !!host.querySelector<HTMLElement>(".pl-menu:not([hidden])") || !!host.querySelector<HTMLElement>(".pl-earbar:not([hidden])");
 }
 
 /** Global keyboard shortcuts while the player overlay is open (the native <video> controls only respond
@@ -539,7 +544,7 @@ function playerPopupOpen(host: HTMLElement): boolean {
  *  C toggle preferred subtitles, T subtitles menu, S skip the active segment, I playback settings, and N
  *  next episode when the current session supplies one. Escape is reserved for the control chrome's menu
  *  dismissal and the app-level player close handler. Playback shortcuts are suspended while a player menu
- *  is open. Removed on close so keys don't leak to surfaces below. */
+ *  or the subtitle ear bar is open. Removed on close so keys don't leak to surfaces below. */
 function wireKeyboard(
   host: HTMLElement,
   video: HTMLVideoElement,
@@ -885,11 +890,8 @@ interface SubtitleTimingSession {
   readonly mount: { readonly key: string; readonly ratioId: FrameRatioId | null } | null;
 }
 
-/** The timing changes a viewer makes from the Timing menu. */
-export type TimingAction = Extract<
-  TimingEvent,
-  { readonly type: "step" | "toolDelta" | "toolRefused" | "chooseRatio" | "useOriginal" | "backToAutomatic" }
->;
+/** The timing changes a viewer makes from the Timing menu (defined with the menu, in playerTiming.ts). */
+export type { TimingAction };
 
 /** The times and the hand value applied to one track's cues. */
 export interface AppliedTiming {
@@ -958,6 +960,7 @@ function dispatchTiming(event: TimingEvent): void {
   let next: SubtitleTimingSession = { ...session, machine: state };
   for (const effect of effects) next = runTimingEffect(next, effect);
   subtitleTiming = state.subtitle === null ? { ...next, mount: null } : next;
+  controller?.setTimingStatus(statusText(state));
 }
 
 /** One effect on the web player: delay and mount change what the rewrite applies; save and forget go to

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 const state = globalThis.__playerSourceFence = { gate: deferred(), importStarted: false, instances: [], controls: [], popupOpen: false };
 const hlsMock = `
@@ -28,15 +29,15 @@ const mocks = {
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
   "./playerControls": `export function mountControls(host, video, ctx) {
-    const control = { ctx, video, hls: undefined, disposed: false, setHls(value) { this.hls = value; }, dispose() { this.disposed = true; }, refreshSubtitles() {}, setAutoMuted() {}, consumeAutoMuted() { return false; }, toast() {}, notice() {}, setSkipSegments() {} };
+    const control = { ctx, video, hls: undefined, disposed: false, setHls(value) { this.hls = value; }, dispose() { this.disposed = true; }, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {}, consumeAutoMuted() { return false; }, toast() {}, notice() {}, setSkipSegments() {} };
     globalThis.__playerSourceFence.controls.push(control); return control;
   }`,
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
   // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, ./subtitleTiming, and the timing
-  // contract they import) resolve to their .ts source.
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|subtitleCues|subtitleTiming)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount.
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|playerControls|playerTiming|subtitleCues|subtitleTiming)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
@@ -49,6 +50,8 @@ const classes = new Set(["hidden"]);
 state.host = { children: [], classList: { add: (value) => classes.add(value), remove: (value) => classes.delete(value), contains: (value) => classes.has(value) },
   setAttribute() {}, appendChild(video) { this.children.push(video); }, querySelector(selector) {
     if (selector === "video") return this.children.find((video) => video.kind === "video") ?? null;
+    // With real controls mounted (state.surfaceHost), the player asks them which surface is open.
+    if (state.surfaceHost && selector.startsWith(".pl-")) return state.surfaceHost.querySelector(selector);
     if (selector === ".pl-menu:not([hidden])") return state.popupOpen ? {} : null;
     return null;
   },
@@ -61,7 +64,7 @@ document.createElement = (tag) => {
   assert.equal(tag, "video");
   return new Video();
 };
-globalThis.window = new EventTarget(); window.setTimeout = setTimeout;
+globalThis.window = new EventTarget(); window.setTimeout = setTimeout; window.clearTimeout = clearTimeout;
 Object.defineProperty(globalThis, "navigator", { configurable: true, value: { userAgent: "Chrome" } });
 const player = await import("./player.ts");
 const waitFor = async (ready) => { for (let attempt = 0; attempt < 100 && !ready(); attempt++) await new Promise((resolve) => setImmediate(resolve)); assert.ok(ready()); };
@@ -248,4 +251,125 @@ test("late add-on subtitles preserve the active source's manual CC choice and ne
   assert.deepEqual(current.video.textTracks.map(({ mode }) => mode), ["showing", "disabled"]);
   assert.equal(old.video.textTracks.length, 0);
   player.close();
+});
+
+// Timing surfaces (design S3 and S5, task W5). main.ts closes the player from a document keydown listener
+// added at boot (webapp/src/main.ts:335-346). The stand-in below is added the same way, before the player
+// exists, on a document whose events capture down and bubble up as a browser's do.
+const { initialTiming, reduceTiming, statusText } = await import("./subtitleTiming.ts");
+const { TIMING_COPY } = await import("./subtitleTimingContract.ts");
+const WEB_CONTEXT = { settingOn: true, communityGate: false, playerCanCheck: false, delayAvailable: true, postsCommunity: false };
+const FIXTURE_CUES = [
+  { startMs: 60_000, endMs: 62_000, text: "First line" },
+  { startMs: 69_000, endMs: 70_500, text: "Second line" },
+  { startMs: 400_000, endMs: 401_000, text: "Much later" },
+];
+
+async function withTimingSurfaces(run) {
+  const realDocument = globalThis.document;
+  const dom = createFakeDom({
+    Base: globalThis.HTMLElement,
+    createElement: (tag) => (tag === "video" ? new Video() : tag === "track" ? { track: { mode: "showing" }, addEventListener() {} } : undefined),
+  });
+  const reached = { global: 0 };
+  globalThis.document = dom.document;
+  dom.document.addEventListener("keydown", (event) => { if (event.key === "Escape") reached.global += 1; });
+  let controller = null;
+  try {
+    await player.play("https://media.test/timing-surfaces.mp4", "Timing surfaces");
+    const video = state.controls.at(-1).video;
+    video.textTracks.push({ kind: "subtitles", language: "fr", label: "FR", mode: "showing" });
+    const machine = reduceTiming(initialTiming(WEB_CONTEXT), { type: "mount", subtitleKey: "addon:fixture", kind: "addon", eligible: true, record: null }).state;
+    const snapshot = { state: machine, status: statusText(machine), active: { key: "addon:fixture", cues: FIXTURE_CUES } };
+    const actions = [];
+    const surface = dom.document.createElement("div");
+    dom.document.body.appendChild(surface);
+    state.surfaceHost = surface;
+    const { mountControls } = await import("./playerControls.ts");
+    controller = mountControls(surface, video, {
+      title: "Timing surfaces",
+      skipStep: 10,
+      onSelectSubtitle() {},
+      timing: () => snapshot,
+      onTimingAction: (action) => { actions.push(action); return true; },
+    });
+    await run({ dom, surface, video, actions, reached });
+  } finally {
+    controller?.dispose();
+    state.surfaceHost = undefined;
+    player.close();
+    globalThis.document = realDocument;
+  }
+}
+
+test("Escape inside the line picker or the ear bar closes only that surface and never reaches the global handler", async () => {
+  await withTimingSurfaces(async ({ dom, surface, video, actions, reached }) => {
+    const menu = surface.querySelector("#pl-menu-subs");
+    const bar = surface.querySelector("#pl-earbar");
+    const press = (key, target = dom.document.activeElement) => { const event = keydown(key); target.dispatchEvent(event); return event; };
+    const row = (id) => menu.querySelector(`[data-action="player-timing"][data-value="${id}"]`);
+
+    surface.querySelector("#pl-subs-btn").click();
+    assert.ok(row("R_LINE"), "the Subtitles menu has the Timing group with the line tool");
+    row("R_LINE").click();
+    assert.equal(menu.hidden, false);
+    assert.equal(menu.querySelector(".pl-menu-h").textContent, TIMING_COPY.T_LINE_TITLE);
+    const pause = menu.querySelector('[data-action="player-timing-pause"]');
+    assert.equal(pause?.textContent, TIMING_COPY.T_LINE_PAUSE, "opened while playing: one Pause control");
+    assert.equal(dom.document.activeElement, pause, "and it has focus");
+
+    video.currentTime = 70;
+    pause.click();
+    video.dispatchEvent(new Event("pause"));
+    const lines = menu.querySelectorAll('[data-action="player-timing-line"]');
+    assert.deepEqual(lines.map((line) => line.querySelector(".pl-line-text").textContent), ["First line", "Second line"]);
+    assert.equal(dom.document.activeElement, lines[1], "the line nearest the pause has focus");
+    assert.equal(press("ArrowUp").defaultPrevented, true, "arrows move through the lines");
+    assert.equal(dom.document.activeElement, lines[0]);
+
+    const escape = press("Escape");
+    assert.equal(escape.defaultPrevented, true);
+    assert.equal(reached.global, 0, "Escape in the line picker never reaches the global handler");
+    assert.equal(menu.hidden, false, "the Subtitles menu stays open");
+    assert.equal(dom.document.activeElement, row("R_LINE"), "back on the Timing group, on the row that opened the picker");
+
+    row("R_LINE").click();
+    assert.equal(menu.querySelector('[data-action="player-timing-pause"]'), null, "opened while paused: the list shows at once");
+    press("j", dom.document.body);
+    assert.equal(video.currentTime, 70, "playback shortcuts yield while the line picker is open");
+    press("Escape");
+    assert.equal(reached.global, 0);
+
+    row("R_TAP").click();
+    assert.equal(menu.hidden, true, "the ear bar replaces the menu");
+    assert.equal(bar.hidden, false);
+    assert.equal(dom.document.activeElement?.textContent, TIMING_COPY.T_EAR_MARK, "keyboard: one focused Mark control");
+    press("j", dom.document.body);
+    assert.equal(video.currentTime, 70, "playback shortcuts yield while the ear bar is open");
+    const escapeBar = press("Escape");
+    assert.equal(escapeBar.defaultPrevented, true);
+    assert.equal(bar.hidden, true, "Escape closes the ear bar");
+    assert.equal(reached.global, 0, "Escape in the ear bar never reaches the global handler");
+    assert.deepEqual(actions, [], "closing a tool changes no timing");
+
+    press("Escape", dom.document.body);
+    assert.equal(reached.global, 1, "with nothing open, Escape still reaches the global handler");
+    press("j", dom.document.body);
+    assert.equal(video.currentTime, 60, "and the shortcuts work again");
+  });
+});
+
+test("the Timing menu reads and changes timing only through the current source", async () => {
+  await player.play("https://media.test/fence-a.mp4", "Fence", { fallbacks: ["https://media.test/fence-a.mp4", "https://media.test/fence-b.mp4"] });
+  const first = state.controls.at(-1);
+  assert.equal(typeof first.ctx.timing, "function");
+  assert.equal(typeof first.ctx.onTimingAction, "function");
+  assert.equal(first.ctx.timing()?.status, TIMING_COPY.ST_ORIGINAL, "the live source reads the play session's timing");
+  first.ctx.onTryNextSource();
+  const current = state.controls.at(-1);
+  assert.equal(first.ctx.timing(), null, "a retired source reads no timing");
+  assert.equal(first.ctx.onTimingAction({ type: "step", deltaSeconds: 0.5 }), false, "and changes none");
+  assert.notEqual(current.ctx.timing(), null);
+  player.close();
+  assert.equal(current.ctx.timing(), null, "a closed player has no timing");
 });
