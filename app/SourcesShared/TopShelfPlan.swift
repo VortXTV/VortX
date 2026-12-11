@@ -130,6 +130,13 @@ enum TopShelfPlan {
         return storedMarker == pinOptInMarker(profileID: profileID, pin: pin, salt: salt)
     }
 
+    /// Whether a stored opt-in must be removed: it is not the marker of the profile's current PIN under this
+    /// install's salt. Such a marker reads off already, but kept it would read on again once the same PIN is set
+    /// after being removed or changed, against the rule that removing or changing the PIN ends the choice.
+    static func pinOptInIsStale(storedMarker: String, profileID: String, pin: String?, salt: String?) -> Bool {
+        !pinOptInIsOn(storedMarker: storedMarker, profileID: profileID, pin: pin, salt: salt)
+    }
+
     // MARK: Empty publications
 
     /// Why a publication carries no titles. A closed vocabulary, safe to print in a log line.

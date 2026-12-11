@@ -2783,13 +2783,15 @@ SETTINGS_OBSERVER = ("guard !settingsObserverInstalled else { return } settingsO
                      "NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, "
                      "queue: .main) { _ in MainActor.assumeIsolated { () -> Void in guard !settingsCheckPending else "
                      "{ return } settingsCheckPending = true let check: @Sendable () -> Void = { () -> Void in "
-                     "MainActor.assumeIsolated { () -> Void in settingsCheckPending = false guard let used = "
+                     "MainActor.assumeIsolated { () -> Void in settingsCheckPending = false forgetStalePinOptIns() "
+                     "guard let used = "
                      "lastSettings, used != currentSettings() else { return } publishCurrent() } } "
                      "DispatchQueue.main.async(execute: check) } }")
 GATE_INPUT = "let input = gateInput(profiles: profiles)"
 RECORD_SETTINGS = "lastSettings = ShelfSettings(gate: input, style: requestedLayout)"
 GATE_FROM_INPUT = "let gate = TopShelfPlan.gate(input)"
 PIN_VISIBLE = "static func isPinnedProfileVisible("
+FORGET_STALE = "private static func forgetStalePinOptIns()"
 SET_PIN_VISIBLE = "static func setPinnedProfileVisible("
 PIN_SALT = "private static func pinOptInSalt()"
 
@@ -3002,7 +3004,9 @@ def settings_observer_contract(writer: str) -> None:
 def pin_opt_in_contract(writer: str) -> None:
     """A PIN profile's choice is stored as the marker of its current PIN, or removed, and read back the same way.
 
-    A plain flag would outlive the PIN it was given under. The salt is made in one place, once.
+    A plain flag would outlive the PIN it was given under. The salt is made in one place, once. A marker that no
+    longer counts is removed as soon as the settings change and on every publication, so a PIN removed or changed
+    and then set again with the same digits does not bring the choice back.
     """
     code = scan(writer, keep_literals=False)
     if "TopShelfPlan.pinOptInIsOn(" not in block(code, PIN_VISIBLE):
@@ -3016,9 +3020,17 @@ def pin_opt_in_contract(writer: str) -> None:
         if enclosing(code, index) != "setPinnedProfileVisible":
             raise ValueError("the salt is asked for outside the store of a choice")
     writes = [match.start() for match in re.finditer(r"forKey:\s*pinOptInSaltKey", code)]
-    if [enclosing(code, index) for index in writes] not in (["gateInput", "isPinnedProfileVisible", "pinOptInSalt",
-                                                              "pinOptInSalt"],):
+    if sorted(enclosing(code, index) for index in writes) != ["forgetStalePinOptIns", "gateInput",
+                                                               "isPinnedProfileVisible", "pinOptInSalt", "pinOptInSalt"]:
         raise ValueError("the salt is read or written outside the opt-in and the gate")
+    sweep = squeeze(block(code, FORGET_STALE))
+    for needed in ("for profile in ProfileStore.shared.profiles", "TopShelfPlan.pinOptInIsStale(",
+                   "defaults.removeObject(forKey: key)"):
+        if needed not in sweep:
+            raise ValueError(f"a choice that no longer counts is not removed: no {needed!r}")
+    places = sorted(enclosing(code, index) for index, _ in calls(code, "forgetStalePinOptIns"))
+    if places != ["installSettingsObserver", "publishCurrent"] or not main_actor_function(code, "forgetStalePinOptIns"):
+        raise ValueError("a choice that no longer counts is not removed when the settings change and on every publication")
 
 
 @check("each shelf key is typed once, in the writer, and named by every other tvOS file; no other platform names one")
@@ -3145,6 +3157,10 @@ def _() -> None:
     rejects(pin_opt_in_contract, changed(writer, marker, "defaults.set(true,"))
     rejects(pin_opt_in_contract, changed(writer, "        let salt = defaults.string(forKey: pinOptInSaltKey)\n",
                                          "        let salt = pinOptInSalt()\n"))
+    rejects(pin_opt_in_contract, changed(writer, "salt: currentSalt) else { continue }\n            defaults.removeObject(forKey: key)\n",
+                                         "salt: currentSalt) else { continue }\n"))
+    rejects(pin_opt_in_contract, changed(writer, "        forgetStalePinOptIns()\n        storeDerivedHide()\n",
+                                         "        storeDerivedHide()\n"))
 
 
 # Links from the shelf on Apple TV

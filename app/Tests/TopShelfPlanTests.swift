@@ -282,6 +282,49 @@ check(TopShelfPlan.gate(TopShelfPlan.GateInput(
           isKids: false, group: .canonical)).isClosed,
       "a gate fed an opt-in given under an earlier PIN is closed")
 
+section("pinOptInIsStale: an opt-in that no longer counts is removed, so the same PIN set again does not wake it")
+
+check(!TopShelfPlan.pinOptInIsStale(storedMarker: marker, profileID: ownerProfile, pin: storedPIN, salt: salt),
+      "the marker of the current PIN is kept")
+check(TopShelfPlan.pinOptInIsStale(storedMarker: marker, profileID: ownerProfile, pin: nil, salt: salt)
+        && TopShelfPlan.pinOptInIsStale(storedMarker: marker, profileID: ownerProfile, pin: "", salt: salt),
+      "the marker of a PIN that was removed is removed")
+check(TopShelfPlan.pinOptInIsStale(storedMarker: marker, profileID: ownerProfile, pin: changedPIN, salt: salt),
+      "the marker of a PIN that was changed is removed")
+check(TopShelfPlan.pinOptInIsStale(storedMarker: "true", profileID: ownerProfile, pin: storedPIN, salt: salt)
+        && TopShelfPlan.pinOptInIsStale(storedMarker: marker, profileID: ownerProfile, pin: storedPIN, salt: nil),
+      "a stored value that is not the marker, or one with no salt to check it by, is removed")
+// The order a viewer can take: choose Show under a PIN, remove the PIN, set the same digits again.
+var storedOptIn: String? = marker
+var currentPIN: String? = storedPIN
+func sweep() {
+    if let stored = storedOptIn,
+       TopShelfPlan.pinOptInIsStale(storedMarker: stored, profileID: ownerProfile, pin: currentPIN, salt: salt) {
+        storedOptIn = nil
+    }
+}
+func gateIsClosed() -> Bool {
+    TopShelfPlan.gate(TopShelfPlan.GateInput(
+        showContinueWatching: true, showRecommended: true, profileHasPIN: currentPIN?.isEmpty == false,
+        pinOptInOn: TopShelfPlan.pinOptInIsOn(storedMarker: storedOptIn, profileID: ownerProfile, pin: currentPIN,
+                                              salt: salt),
+        isKids: false, group: .canonical)).isClosed
+}
+sweep()
+check(!gateIsClosed() && storedOptIn == marker, "a profile that chose Show under its PIN is shown")
+currentPIN = nil
+sweep()
+check(storedOptIn == nil, "removing the PIN removes the choice")
+currentPIN = storedPIN
+sweep()
+check(gateIsClosed(), "a PIN removed and then set again with the same digits hides the profile until it chooses again")
+storedOptIn = marker
+currentPIN = changedPIN
+sweep()
+currentPIN = storedPIN
+sweep()
+check(storedOptIn == nil && gateIsClosed(), "a PIN changed and then changed back hides the profile until it chooses again")
+
 // MARK: Wiping the wide folder
 
 section("wipesWideFolder: which empty publication wipes the wide art")

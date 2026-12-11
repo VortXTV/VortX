@@ -296,6 +296,22 @@ enum TopShelfSnapshotWriter {
         return salt
     }
 
+    /// Removes the stored choice of every profile in the roster whose choice no longer counts: its PIN was removed
+    /// or changed since. The settings observer runs this after every burst of settings writes, the roster's own
+    /// included, so a PIN removed and set again with the same digits finds no choice to bring back.
+    @MainActor
+    private static func forgetStalePinOptIns() {
+        let defaults = UserDefaults.standard
+        let currentSalt = defaults.string(forKey: pinOptInSaltKey)
+        for profile in ProfileStore.shared.profiles {
+            let key = pinnedProfileVisibleKey(profile.id)
+            guard let stored = defaults.object(forKey: key),
+                  TopShelfPlan.pinOptInIsStale(storedMarker: stored as? String ?? "", profileID: profile.id.uuidString,
+                                               pin: profile.pin, salt: currentSalt) else { continue }
+            defaults.removeObject(forKey: key)
+        }
+    }
+
     /// The settings the next publication would be decided under, as they are stored now.
     @MainActor
     private static func currentSettings() -> ShelfSettings {
@@ -321,6 +337,7 @@ enum TopShelfSnapshotWriter {
                 let check: @Sendable () -> Void = { () -> Void in
                     MainActor.assumeIsolated { () -> Void in
                         settingsCheckPending = false
+                        forgetStalePinOptIns()
                         guard let used = lastSettings, used != currentSettings() else { return }
                         publishCurrent()
                     }
@@ -383,6 +400,7 @@ enum TopShelfSnapshotWriter {
         installAuthBoundaryObserver()
         installSettingsObserver()
         installRemoteConfigObserver()
+        forgetStalePinOptIns()
         storeDerivedHide()
         let profiles = ProfileStore.shared
         let input = gateInput(profiles: profiles)
