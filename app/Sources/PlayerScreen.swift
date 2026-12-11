@@ -12709,7 +12709,7 @@ struct PlayerScreen: View {
                 for stream in best {
                     guard count < maxInPlayerSources, let sURL = playableURL(for: stream) else { continue }
                     count += 1
-                    let info = StreamRanking.sourceDetail(stream)
+                    let info = StreamRanking.sourceRowDetail(stream)
                     let name = String(sourceLabel(stream).prefix(40))
                     rs.append(Row(label: "\(info.tags)   \(name)", detail: info.size ?? "",
                                   selected: sURL == curURL,

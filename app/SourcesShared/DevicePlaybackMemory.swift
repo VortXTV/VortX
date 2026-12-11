@@ -92,9 +92,9 @@ enum DevicePlaybackMemory {
         LastStreamStore.invalidateCache()
         // The release memory writes its whole value back the same way, from its own save queue. Forgetting
         // through it orders that save after any it already queued, so an older save cannot put back what this
-        // removed.
+        // removed. The local engine's device-wide book of releases goes too, asked off the main thread.
         if defaults === UserDefaults.standard, isOwned(UsenetReleaseMemory.storeKey) {
-            UsenetReleaseMemory.shared.forgetAll()
+            UsenetReleaseMemory.shared.forgetAtAccountBoundary()
         }
     }
 }

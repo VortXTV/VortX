@@ -29,6 +29,13 @@ enum UsenetReleaseOutcomes {
         }
     }
 
+    /// The links of a list's rows the engine can judge. A row that carries its own add-on servers is created on
+    /// those servers first, and a lookup judges by the viewer's saved providers only, so such a row is never
+    /// asked about.
+    static func judgedLinks(_ rows: [(nzbURLs: [String], addonServers: [String])]) -> [String] {
+        rows.filter { $0.addonServers.isEmpty }.flatMap(\.nzbURLs)
+    }
+
     /// The links a lookup may name: http(s) NZB links without credentials, as the routed resolver accepts them.
     static func lookupLinks(_ nzbURLs: [String]) -> [String] {
         nzbURLs.filter { value in
@@ -39,9 +46,21 @@ enum UsenetReleaseOutcomes {
     }
 
     /// Asks the engine at `base` about `nzbURLs` (with the post hashes this device knows for them) and takes its
-    /// answer into `memory`. `servers` are the viewer's saved providers; only their endpoints are sent.
+    /// answer into `memory`, unless the memory dropped its engine answers after `generation` (a forget, an
+    /// account or provider change). `servers` are the viewer's saved providers; only their endpoints are sent.
+    /// With none the engine is never asked: it would judge by the providers it last used, which may be another
+    /// account's, so nothing is learned and the list does not ask again until the providers change.
     static func ask(nzbURLs: [String], base: String, servers: [String], memory: UsenetReleaseMemory,
-                    session: URLSession) async -> UsenetNodeClient.OutcomeLookupResult {
+                    session: URLSession, generation: Int? = nil) async -> UsenetNodeClient.OutcomeLookupResult {
+        let nothing = UsenetNodeClient.OutcomeLookupResult.answered(.init(links: [], posts: []))
+        guard !UsenetNodeClient.outcomeLookup(nzbURLs: [], postHashes: [], servers: servers).servers.isEmpty else {
+            return nothing
+        }
+        // The engine may still hold the previous account's book: it forgets first, or nothing is asked.
+        if memory.engineForgetOwed {
+            guard await forget(base: base, session: session) else { return .failed }
+            memory.engineForgetPaid()
+        }
         var result = UsenetNodeClient.OutcomeLookupResult.failed
         var remaining = nzbURLs
         while !remaining.isEmpty {
@@ -54,10 +73,12 @@ enum UsenetReleaseOutcomes {
             let lookup = UsenetNodeClient.outcomeLookup(nzbURLs: batch, postHashes: posts, servers: servers)
             guard !lookup.nzbURLs.isEmpty else { continue }
             result = await UsenetNodeClient.releaseOutcomesLookup(base: base, lookup: lookup, session: session)
+            if result == .notAdvertised { memory.noteEngineMarksMissing(false) }
             guard case .answered(let outcomes) = result else { return result }
+            memory.noteEngineMarksMissing(true)
             memory.applyEngineAnswers(engineAnswers(
                 nzbURLs: lookup.nzbURLs, knownPostHashes: memory.knownPostHashes(forNZBURLs: lookup.nzbURLs),
-                outcomes: outcomes, postHashes: lookup.postHashes))
+                outcomes: outcomes, postHashes: lookup.postHashes), generation: generation)
         }
         return result
     }
@@ -135,7 +156,7 @@ final class UsenetReleaseLookups {
         let token = list, links = wanted, asking = keys
         let lookup: @Sendable () async -> UsenetNodeClient.OutcomeLookupResult = {
             await UsenetReleaseOutcomes.ask(nzbURLs: links, base: base, servers: servers(), memory: memory,
-                                            session: session)
+                                            session: session, generation: generation)
         }
         running = Task { [weak self] in
             await previous?.value

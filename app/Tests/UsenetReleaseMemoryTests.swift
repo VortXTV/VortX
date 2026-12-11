@@ -73,6 +73,9 @@ private enum UsenetReleaseMemoryTests {
         await wire()
         await memory()
         await resolverOutcomes()
+        await engineAndDevice()
+        await partialLoad()
+        notes()
         providerChanges()
         await backgroundChangeWhileMainReads()
         if failures > 0 {
@@ -333,6 +336,73 @@ private enum UsenetReleaseMemoryTests {
               "the change made off the main thread is saved")
         NotificationCenter.default.removeObserver(settingsSync)
         defaults.removePersistentDomain(forName: suite)
+    }
+
+    /// The engine's answer and this device's own marks together: a release the viewer played after the engine
+    /// found it missing on every provider (it played through TorBox) reads played, and a link the engine names
+    /// another post for no longer reads that post's marks.
+    static func engineAndDevice() async {
+        let suite = "usenet-release-memory-tests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        memory.forgetAll()
+        let link = "https://indexer.example/getnzb/torbox-played.nzb?apikey=K"
+        let found = Date(timeIntervalSince1970: 1_800_000_000)
+        let dead = UsenetReleaseMemory.EngineAnswer(nzbURL: link, postHash: hashB, verdict: .dead,
+                                                    at: found.timeIntervalSince1970,
+                                                    expires: found.timeIntervalSince1970 + 30 * 86_400)
+        memory.applyEngineAnswers([dead])
+        check(memory.verdict(forNZBURLs: [link], now: found.addingTimeInterval(30)) == .dead,
+              "a release the engine found missing everywhere reads dead")
+        memory.engineAnswersStale(nzbURLs: [link])
+        memory.recordPlayed(nzbURLs: [link], postHash: nil, now: found.addingTimeInterval(60))
+        memory.applyEngineAnswers([dead])
+        check(memory.verdict(forNZBURLs: [link], now: found.addingTimeInterval(120)) == .played,
+              "a release played through TorBox after the engine found it missing reads played, not Unavailable")
+        memory.recordPlayed(nzbURLs: [link], postHash: nil, now: found.addingTimeInterval(-60))
+        check(memory.verdict(forNZBURLs: [link], now: found.addingTimeInterval(120)) == .dead,
+              "a release that played before the engine found it missing reads dead")
+
+        let first = "https://indexer.example/getnzb/mirror-one.nzb?apikey=K"
+        let second = "https://other.example/getnzb/mirror-two.nzb?apikey=K"
+        let now = Date(timeIntervalSince1970: 1_800_100_000)
+        memory.recordOpened(nzbURLs: [first, second], postHash: hashA, now: now)
+        memory.recordPlayed(nzbURLs: [first, second], postHash: nil, now: now)
+        check(memory.verdict(forNZBURLs: [first], now: now) == .played, "a link tied to the played post reads played")
+        memory.applyEngineAnswers([.init(nzbURL: first, postHash: hashB, verdict: nil, at: 0, expires: 0)])
+        check(memory.verdict(forNZBURLs: [first], now: now) == nil,
+              "a link the engine names another post for is no longer tied to the post that played")
+        check(memory.verdict(forNZBURLs: [second], now: now) == .played, "the mirror that played keeps its mark")
+        await memory.savesWritten()
+    }
+
+    /// One saved entry this build cannot read never drops the others.
+    static func partialLoad() async {
+        let suite = "usenet-release-memory-tests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let at = Date().timeIntervalSince1970
+        let link = "https://indexer.example/getnzb/kept.nzb?apikey=K"
+        let key = UsenetReleaseMemory.linkKey(link)
+        let saved = #"{"links":{},"releases":{"l\#(key)":{"verdict":"played","at":\#(at)},"lother":{"verdict":"gone","at":\#(at)}}}"#
+        defaults.set(Data(saved.utf8), forKey: UsenetReleaseMemory.storeKey)
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        check(memory.verdict(forNZBURLs: [link]) == .played && memory.recordCount == 1,
+              "a saved entry with an unknown verdict is dropped and the other marks are kept")
+    }
+
+    /// Missing releases are promised only where the local engine marks them.
+    static func notes() {
+        let full = UsenetReleaseMemory.rememberedReleasesNote(marksMissing: true)
+        let played = UsenetReleaseMemory.rememberedReleasesNote(marksMissing: false)
+        check(played.contains("played for 14 days") && !played.contains("Unavailable") && !played.contains("missing"),
+              "without an engine that marks missing releases the note promises played marks only")
+        check(full.contains("played for 14 days") && full.contains("Unavailable for 30 days")
+              && !full.contains("clears the missing"),
+              "with such an engine the note says missing releases stay marked while the providers stay the same")
     }
 
     static func providerChanges() {

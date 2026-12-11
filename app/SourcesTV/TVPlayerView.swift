@@ -4315,7 +4315,7 @@ struct TVPlayerView: View {
                 for stream in best {
                     guard count < maxInPlayerSources else { break }
                     count += 1
-                    let info = StreamRanking.sourceDetail(stream)
+                    let info = StreamRanking.sourceRowDetail(stream)
                     let name = String(sourceLabel(stream).prefix(40))
                     rows.append(OptionRow(
                         accessibilityID: "sources.stream.\(groupIdentity).\(VXProbeRedaction.identityToken(stream.id))",

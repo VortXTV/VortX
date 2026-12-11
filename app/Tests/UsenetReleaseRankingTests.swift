@@ -83,8 +83,12 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         check(live(remembered) { StreamRanking.releaseLabel(played) } == "Played fine", "a release that played reads Played fine")
         check(live(remembered) { StreamRanking.releaseLabel(other) } == nil && live(remembered) { StreamRanking.releaseLabel(web) } == nil,
               "other rows carry no release label")
-        check(live(remembered) { StreamRanking.sourceDetail(dead).tags.hasPrefix("Unavailable · ") },
-              "the compact detail line leads with the label")
+        check(live(remembered) { !StreamRanking.sourceDetail(dead).tags.contains("Unavailable")
+                                 && !StreamRanking.sourceDetail(played).tags.contains("Played fine") },
+              "the Watch button and the download picker never carry a release label")
+        check(live(remembered) { StreamRanking.sourceRowDetail(dead).tags.hasPrefix("Unavailable · ")
+                                 && !StreamRanking.sourceRowDetail(played, showsRelease: false).tags.contains("Played fine") },
+              "a compact source row leads with the label, unless the row already says it played")
 
         let addonOrder = live(remembered, addonOrder: true) { StreamRanking.rankedGroups(groups) }
         check(addonOrder[0].streams == [played, other, dead],

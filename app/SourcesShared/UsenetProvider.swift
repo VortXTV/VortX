@@ -378,6 +378,18 @@ enum UsenetLocalResolver {
         }
     }
 
+    /// Lets the account boundary (`DevicePlaybackMemory`) ask the running local engine to forget its device-wide
+    /// book of releases, so the next account never reads what the previous one played or lost. Installed once
+    /// at launch; Lite has no engine and installs nothing.
+    static func installAccountBoundaryForget() {
+        #if !VORTX_NO_EMBEDDED_SERVER
+        UsenetReleaseMemory.installEngineForget {
+            guard let base = StremioServer.usenetEndpoint?.base else { return false }
+            return await UsenetReleaseOutcomes.forget(base: base)
+        }
+        #endif
+    }
+
     /// An explicit tap waits briefly for the selected local engine to publish its endpoint.
     /// It never starts a different runtime or forwards credentials to the custom remote server.
     private static func waitForLocalEndpoint() async throws -> UsenetNodeClient.Endpoint? {
@@ -482,11 +494,14 @@ struct UsenetProviderView: View {
     // MARK: Remembered releases
 
     /// Lite plays usenet only through TorBox, which never says a release is missing on every provider, so Lite
-    /// remembers played releases only and its note promises nothing more.
+    /// remembers played releases only and its note promises nothing more. A full build promises missing
+    /// releases only once the local engine has said it marks them (an engine without release outcomes does not).
     #if VORTX_NO_EMBEDDED_SERVER
-    private static let rememberedReleasesNote = "This device remembers releases that played for 14 days and marks them Played fine."
+    private static var rememberedReleasesNote: String { UsenetReleaseMemory.rememberedReleasesNote(marksMissing: false) }
     #else
-    private static let rememberedReleasesNote = "This device remembers releases that were missing on all your providers for 30 days, and releases that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are marked Played fine. Adding or changing a server clears the missing ones."
+    private static var rememberedReleasesNote: String {
+        UsenetReleaseMemory.rememberedReleasesNote(marksMissing: UsenetReleaseMemory.shared.engineMarksMissing)
+    }
     #endif
 
     private var rememberedReleasesSection: some View {

@@ -97,7 +97,8 @@ else
   additional_sources=("$nzb_operation_dir/resolver.swift" app/Tests/AppleNZBOwnerFixture.swift
     app/SourcesShared/UsenetStreamValidation.swift app/SourcesShared/UsenetProviderConfiguration.swift
     app/SourcesShared/UsenetRoutingPolicy.swift app/SourcesShared/UsenetIndexerRefusals.swift
-    app/SourcesShared/UsenetPlaybackDiagnostics.swift app/SourcesShared/UsenetReleaseMemory.swift)
+    app/SourcesShared/UsenetPlaybackDiagnostics.swift app/SourcesShared/UsenetReleaseMemory.swift
+    app/SourcesShared/UsenetReleaseOutcomes.swift)
 fi
 {
   printf '%s\n' 'import Foundation' '@MainActor final class PlaybackHooks {'

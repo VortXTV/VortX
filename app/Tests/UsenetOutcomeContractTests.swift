@@ -112,8 +112,10 @@ private enum UsenetOutcomeContractTests {
         lookupRequest(fixture)
         lookupAnswer(fixture)
         deadVersusHint(fixture)
+        rowVerdicts(fixture)
         await wire(fixture)
         await listLookups(fixture)
+        await accountBoundary(fixture)
         if failures > 0 {
             print("\(failures) usenet outcome contract check(s) failed")
             exit(1)
@@ -181,8 +183,8 @@ private enum UsenetOutcomeContractTests {
         let text = String(decoding: UsenetNodeClient.outcomeLookupBody(built) ?? Data(), as: UTF8.self)
         check(servers.count == 1 && !text.contains("PROVIDER-SECRET") && !text.contains("viewer") && !text.contains("@"),
               "the lookup never sends a provider account or password")
-        check(servers.map(endpoint) == endpoints,
-              "each server the lookup sends names the engine's provider endpoint (scheme://host:port)")
+        check(servers == endpoints,
+              "each server the lookup sends is the engine's provider endpoint, written as a create takes it")
         check(Set(body.keys).isSubset(of: Set(request.keys)), "the lookup sends only fields the engine reads")
 
         let limit = lookup["maxEntries"] as? Int ?? 0
@@ -197,13 +199,6 @@ private enum UsenetOutcomeContractTests {
             try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
         } ?? [:]
         check(withoutServers["servers"] == nil, "with no saved provider the engine judges by the providers it last used")
-    }
-
-    /// `nntps://news.example:563/8` -> `nntps://news.example:563`: the part of a server the engine keeps.
-    static func endpoint(_ server: String) -> String {
-        guard let parts = URLComponents(string: server), let scheme = parts.scheme, let host = parts.host,
-              let port = parts.port else { return server }
-        return "\(scheme)://\(host):\(port)"
     }
 
     static func kind(_ outcome: UsenetNodeClient.ReleaseOutcome?) -> String {
@@ -304,6 +299,45 @@ private enum UsenetOutcomeContractTests {
         check(memory.verdict(forNZBURLs: [playedLink], now: now) == nil, "forgetting clears the engine's answers too")
     }
 
+    /// One row lists every mirror of a release: it is dead only when every mirror the engine answered for is,
+    /// and one played mirror makes it played.
+    static func rowVerdicts(_ fixture: [String: Any]) {
+        let suite = "usenet-release-memory-tests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let now = Date(timeIntervalSince1970: 1_796_990_060)
+        let rows = (fixture["rows"] as? [String: Any])?["cases"] as? [[String: Any]] ?? []
+        check(rows.count >= 6, "the fixture lists the row cases")
+        for (index, row) in rows.enumerated() {
+            defaults.removePersistentDomain(forName: suite)
+            let memory = UsenetReleaseMemory(defaults: defaults)
+            let entries = row["links"] as? [Any] ?? []
+            let links = entries.indices.map { "https://mirror-\($0).example/getnzb/row-\(index).nzb?apikey=K" }
+            memory.applyEngineAnswers(UsenetReleaseOutcomes.engineAnswers(
+                nzbURLs: links, knownPostHashes: links.map { _ in nil },
+                outcomes: UsenetNodeClient.ReleaseOutcomes(
+                    links: entries.map { UsenetNodeClient.releaseOutcome($0 is NSNull ? nil : $0, fromPosts: false) },
+                    posts: []),
+                postHashes: []))
+            let wanted = row["expect"] as? String
+            check(memory.verdict(forNZBURLs: links, now: now)?.rawValue == wanted,
+                  "row case \(index) reads \(wanted ?? "no verdict")")
+        }
+
+        defaults.removePersistentDomain(forName: suite)
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        let link = "https://indexer.example/getnzb/before-boundary.nzb?apikey=K"
+        let asked = memory.engineGeneration
+        memory.forgetAll()
+        memory.applyEngineAnswers([.init(nzbURL: link, postHash: fixtureHash, verdict: .played, at: 1_796_990_000,
+                                         expires: 1_798_199_600)], generation: asked)
+        check(memory.verdict(forNZBURLs: [link], now: now) == nil,
+              "an answer to a lookup asked before the memory was forgotten is dropped")
+        memory.applyEngineAnswers([.init(nzbURL: link, postHash: fixtureHash, verdict: .played, at: 1_796_990_000,
+                                         expires: 1_798_199_600)], generation: memory.engineGeneration)
+        check(memory.verdict(forNZBURLs: [link], now: now) == .played, "a current answer is taken")
+    }
+
     static func wire(_ fixture: [String: Any]) async {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [OutcomeEngine.self]
@@ -325,7 +359,7 @@ private enum UsenetOutcomeContractTests {
             try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
         } ?? [:]
         check(sent["nzbUrls"] as? [String] == built.nzbURLs && sent["postHashes"] as? [String] == built.postHashes
-              && (sent["servers"] as? [String])?.map(endpoint) == request["servers"] as? [String],
+              && sent["servers"] as? [String] == request["servers"] as? [String],
               "the request the engine receives matches the contract")
 
         OutcomeEngine.serve(capabilities: json(["releaseOutcomes": ["version": 1]]), lookupStatus: 200,
@@ -382,7 +416,7 @@ private enum UsenetOutcomeContractTests {
         let sentServers = OutcomeEngine.sent("/nzb/outcomes").first.flatMap {
             (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["servers"] as? [String]
         } ?? []
-        check(sentServers.map(endpoint) == ["nntps://news.example:563"], "the list's lookup names the saved providers")
+        check(sentServers == ["nntps://news.example:563/1"], "the list's lookup names the saved providers")
 
         lookups.ask(nzbURLs: [dead, fine], list: "film")
         await lookups.settled()
@@ -398,6 +432,22 @@ private enum UsenetOutcomeContractTests {
         await lookups.settled()
         check(OutcomeEngine.askedLinks().last == [dead, fine], "a new source list asks again")
 
+        let addonRow = "https://addon.example/getnzb/own-servers.nzb?apikey=K"
+        check(UsenetReleaseOutcomes.judgedLinks([(nzbURLs: [dead, fine], addonServers: []),
+                                                 (nzbURLs: [addonRow], addonServers: ["nntps://u:p@addon.example:563/4"])])
+              == [dead, fine],
+              "a row with its own add-on servers is never asked: a create tries those servers first")
+        check(memory.engineMarksMissing, "an engine that answered marks releases missing on every provider")
+
+        let noProviders = UsenetReleaseLookups(memory: memory, endpoint: engineBase, servers: { [] }, session: session)
+        let before = OutcomeEngine.askedLinks().count
+        noProviders.ask(nzbURLs: [dead, fine], list: "no saved providers")
+        await noProviders.settled()
+        noProviders.ask(nzbURLs: [dead, fine], list: "no saved providers")
+        await noProviders.settled()
+        check(OutcomeEngine.askedLinks().count == before,
+              "with no saved provider the engine is never asked (its book may hold another account's providers)")
+
         OutcomeEngine.serve(capabilities: json(["releaseOutcomes": ["version": 1]]), lookupStatus: 200,
                             lookupBody: Data(), byLink: true)
         lookups.ask(nzbURLs: [dead, fine], list: "older engine")
@@ -406,5 +456,51 @@ private enum UsenetOutcomeContractTests {
         await lookups.settled()
         check(OutcomeEngine.askedLinks().isEmpty && OutcomeEngine.sent("/nzb/capabilities").count == 1,
               "an engine without outcomes is checked once per list and never asked")
+        check(!memory.engineMarksMissing, "an engine without outcomes never marks a release missing")
+    }
+
+    /// The account boundary forgets this device's memory and asks the running engine to forget its device-wide
+    /// book, so the next account never reads what the previous one played or lost.
+    static func accountBoundary(_ fixture: [String: Any]) async {
+        let suite = "usenet-release-memory-tests"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+        final class Count: @unchecked Sendable {
+            let lock = NSLock()
+            var value = 0
+            func add() { lock.withLock { value += 1 } }
+            var current: Int { lock.withLock { value } }
+        }
+        let forgot = Count()
+        let memory = UsenetReleaseMemory(defaults: defaults)
+        let link = "https://indexer.example/getnzb/previous-account.nzb?apikey=K"
+        let now = Date(timeIntervalSince1970: 1_796_990_060)
+        memory.recordPlayed(nzbURLs: [link], postHash: nil, now: now)
+        memory.applyEngineAnswers([.init(nzbURL: link, postHash: fixtureHash, verdict: .dead, at: 1_796_990_000,
+                                         expires: 1_799_582_000)])
+        let generation = memory.engineGeneration
+        await memory.forgetAtAccountBoundary(engineForget: { forgot.add(); return true })
+        check(forgot.current == 1, "the account boundary asks the engine to forget its book")
+        check(memory.verdict(forNZBURLs: [link], now: now) == nil && memory.recordCount == 0,
+              "the account boundary forgets this device's marks and the engine's answers")
+        check(memory.engineGeneration != generation, "every open list asks the engine again")
+
+        // No engine ran at the boundary: the forget is owed, and the next lookup pays it before it asks.
+        await memory.forgetAtAccountBoundary(engineForget: { false })
+        check(memory.engineForgetOwed, "a forget the engine could not take is owed")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [OutcomeEngine.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        OutcomeEngine.serve(capabilities: json(fixture["capabilities"] ?? [:]), lookupStatus: 200, lookupBody: Data(),
+                            byLink: true)
+        let dead = "https://indexer.example/getnzb/dead-after-boundary.nzb?apikey=K"
+        _ = await UsenetReleaseOutcomes.ask(nzbURLs: [dead], base: "http://127.0.0.1:45680",
+                                            servers: ["nntps://news.example:563/1"], memory: memory, session: session,
+                                            generation: memory.engineGeneration)
+        check(OutcomeEngine.sent("/nzb/outcomes/forget").count == 1 && !memory.engineForgetOwed,
+              "the next lookup asks the engine to forget the previous account's book first")
+        check(memory.verdict(forNZBURLs: [dead], now: now) == .dead, "and then takes the engine's answer")
     }
 }

@@ -1472,9 +1472,19 @@ enum StreamRanking {
         return nil
     }
 
+    /// The parsed tags and size of a source, as the Watch button, the download picker and the source rows read
+    /// them. It never carries a release label: a source row adds one (`sourceRowDetail`).
     static func sourceDetail(_ s: CoreStream) -> (tags: String, size: String?) {
-        let tags = (releaseLabel(s).map { [$0] } ?? []) + [qualityLabel(s)] + flavorTags(s)
+        let tags = [qualityLabel(s)] + flavorTags(s)
         return (tags.joined(separator: " · "), sizeText(s))
+    }
+
+    /// A source row's detail line: the release this device remembers ("Unavailable", "Played fine") first,
+    /// then `sourceDetail`. `showsRelease` false leaves the label out (a row that already says it played).
+    static func sourceRowDetail(_ s: CoreStream, showsRelease: Bool = true) -> (tags: String, size: String?) {
+        let detail = sourceDetail(s)
+        guard showsRelease, let label = releaseLabel(s) else { return detail }
+        return ("\(label) · \(detail.tags)", detail.size)
     }
 
     /// Explicit numeric resolution token ("1080p", "2160p", ...) parsed boundary-checked.

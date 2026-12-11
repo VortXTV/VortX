@@ -56,8 +56,8 @@ lite_compiles app/SourcesShared/UsenetProvider.swift 'UsenetReleaseMemory.shared
 # Lite records no dead verdicts (TorBox never says a release is missing on every provider), so its settings note
 # must not promise them.
 lite_note=$(sed -n '/^    #if VORTX_NO_EMBEDDED_SERVER$/,/^    #else$/p' app/SourcesShared/UsenetProvider.swift | grep 'rememberedReleasesNote')
-grep -q 'played for 14 days' <<<"$lite_note"
-if grep -q 'Unavailable\|missing' <<<"$lite_note"; then echo 'The Lite note promises dead verdicts' >&2; exit 1; fi
+grep -q 'rememberedReleasesNote(marksMissing: false)' <<<"$lite_note"
+if grep -q 'marksMissing: true\|engineMarksMissing' <<<"$lite_note"; then echo 'The Lite note promises dead verdicts' >&2; exit 1; fi
 printf '%s\n' 'PASS: Lite records played marks and offers the forget control'
 
 printf '%s\n' 'Usenet release memory, report and vocabulary'

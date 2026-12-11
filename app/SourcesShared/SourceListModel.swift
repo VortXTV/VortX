@@ -458,7 +458,10 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // Immutable snapshot on the main actor; everything below is value types.
         let raw = ctx.streamId.map { core.streamGroups(forStreamId: $0) } ?? core.streamGroups()
         // The engine's answer lands in the release memory, whose change rebuilds this list with the rows marked.
-        releaseLookups.ask(nzbURLs: raw.flatMap { $0.streams.flatMap(\.usenetURLs) },
+        // Rows with their own add-on servers are created on those first, so the engine never judges them here.
+        releaseLookups.ask(nzbURLs: UsenetReleaseOutcomes.judgedLinks(raw.flatMap { group in
+                               group.streams.map { (nzbURLs: $0.usenetURLs, addonServers: $0.usenetServers) }
+                           }),
                            list: "\(ctx.metaId)\u{1F}\(ctx.streamId ?? "")")
         // An own indexer that refused an NZB for this title today ranks below the other indexers' rows, through
         // the same demotion as a just-failed provider. Snapshotted here; empty (and free) when nothing refused.

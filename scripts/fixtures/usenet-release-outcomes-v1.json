@@ -63,7 +63,7 @@
     "request": {
       "nzbUrls": ["https://indexer.example/getnzb/abc.nzb?apikey=K"],
       "postHashes": ["28a4d726c0ffee00000000000000000000000000000000000000000000000000"],
-      "servers": ["nntps://news.example:563"]
+      "servers": ["nntps://news.example:563/1"]
     },
     "response": {
       "links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}],
@@ -84,6 +84,17 @@
       {"from": "links", "entry": {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "gone", "at": 1796990000, "expires": 1799582000}, "expect": "known"}
     ],
     "invalid": {"status": 400, "body": {"error": "invalid_request"}}
+  },
+  "rows": {
+    "about": "One source row lists every mirror link of one release. Each case is the engine's answer for the row's links, in the row's order, and the verdict the row must read (null: none). A row is dead only when every link the engine answered for is dead; one played link makes it played.",
+    "cases": [
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, null], "expect": null},
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "deadHint": {"at": 1796990000, "expires": 1799582000}}], "expect": null},
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000"}], "expect": null},
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}], "expect": "dead"},
+      {"links": [{"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "dead", "at": 1796990000, "expires": 1799582000}, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "played", "at": 1796990000, "expires": 1798199600}], "expect": "played"},
+      {"links": [null, {"postHash": "28a4d726c0ffee00000000000000000000000000000000000000000000000000", "outcome": "played", "at": 1796990000, "expires": 1798199600}], "expect": "played"}
+    ]
   },
   "forget": {"path": "/nzb/outcomes/forget", "status": 204}
 }

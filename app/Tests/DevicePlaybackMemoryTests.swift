@@ -185,7 +185,18 @@ struct DevicePlaybackMemoryTests {
                 && defaults.data(forKey: Fixture.lastStreamKey(Fixture.corrupt) + ".undecodable") != nil
                 && defaults.data(forKey: InfuseReturnPolicy.storeKey) != nil,
                "the fixture holds a last stream, a prepared pick, a kept-aside blob and a handoff")
+        final class EngineForgets: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+            func add() { lock.withLock { count += 1 } }
+            var current: Int { lock.withLock { count } }
+        }
+        let engineForgets = EngineForgets()
+        UsenetReleaseMemory.installEngineForget { engineForgets.add(); return true }
         DevicePlaybackMemory.purge(defaults: defaults)
+        for _ in 0..<200 where engineForgets.current == 0 { try? await Task.sleep(for: .milliseconds(10)) }
+        expect(engineForgets.current == 1,
+               "the account purge asks the local engine to forget its device-wide book of releases")
         for (name, profile) in [("the owner profile", owner), ("another profile", second)] {
             expect(LastStreamStore.entry(for: "tt0001", profileID: profile) == nil
                     && LastStreamStore.entry(for: "tt0002", profileID: profile) == nil,
