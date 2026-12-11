@@ -5,6 +5,17 @@ on:
       - "app/**"
       - "webapp/**"
       - "scripts/test-subtitle-source-contracts.sh"
+      - "scripts/test-subtitle-timing-core.sh"
+      - "scripts/test-subtitle-timing-engine-seam.sh"
+      - "scripts/test-subtitle-timing-surface.sh"
+      - "scripts/test-subtitle-timing-purge.sh"
+      - "scripts/tests/test_subtitle_timing_twins.py"
+      - "scripts/tests/subtitle-timing-parity.test.mjs"
+      - "scripts/tests/fixtures/subtitle-timing-contract.json"
+      - "scripts/tests/fixtures/subtitle-timing-vectors.json"
+      - "android/app/src/main/kotlin/com/vortx/android/player/subtitles/SubtitleTimingContract.kt"
+      - "android/app/src/main/res/values/strings.xml"
+      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"
       - "scripts/test-apple-playback-recovery.sh"
       - "scripts/test-playback-title-queue.sh"
       - "scripts/test-native-qr-join.cjs"
@@ -139,6 +150,17 @@ on:
       - "app/**"
       - "webapp/**"
       - "scripts/test-subtitle-source-contracts.sh"
+      - "scripts/test-subtitle-timing-core.sh"
+      - "scripts/test-subtitle-timing-engine-seam.sh"
+      - "scripts/test-subtitle-timing-surface.sh"
+      - "scripts/test-subtitle-timing-purge.sh"
+      - "scripts/tests/test_subtitle_timing_twins.py"
+      - "scripts/tests/subtitle-timing-parity.test.mjs"
+      - "scripts/tests/fixtures/subtitle-timing-contract.json"
+      - "scripts/tests/fixtures/subtitle-timing-vectors.json"
+      - "android/app/src/main/kotlin/com/vortx/android/player/subtitles/SubtitleTimingContract.kt"
+      - "android/app/src/main/res/values/strings.xml"
+      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt"
       - "scripts/test-apple-playback-recovery.sh"
       - "scripts/test-playback-title-queue.sh"
       - "scripts/test-native-qr-join.cjs"
@@ -387,9 +409,21 @@ jobs:
       - run: python3 scripts/tests/test_tv_hidden_up_reveal.py
       - run: python3 scripts/tests/test_player_controls_auto_hide_delay.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: python3 scripts/tests/test_subtitle_timing_twins.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: node --test scripts/tests/subtitle-timing-parity.test.mjs
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: node --test workers/vortx-appcast/test/index.test.mjs
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-subtitle-source-contracts.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-subtitle-timing-core.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-subtitle-timing-engine-seam.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-subtitle-timing-surface.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-subtitle-timing-purge.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-apple-playback-recovery.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

@@ -974,3 +974,95 @@ test('removed strings are gone from their files and the audio Sync rows are stil
     }
   }
 });
+
+// ---- CI wiring (task 0.2) ----------------------------------------------------------------------------
+//
+// Every runner of this wave runs in the Apple source-contract job and is listed in both of that
+// workflow's path filters; the inputs those runners read are path triggers too. The Android main-source
+// test classes of this wave run in CI with :app:testPlayDebugUnitTest. They run in a step of their own:
+// the owner-history step pins an exact class roster in owner-history-hosted.init.gradle and fails on any
+// other class, so they cannot join its filter.
+
+const SOURCE_CONTRACTS_WORKFLOW = '.github/workflows/source-contracts.yml';
+const ANDROID_WORKFLOW = '.github/workflows/android.yml';
+const TIMING_RUNNERS = {
+  'scripts/test-subtitle-timing-core.sh': 'bash scripts/test-subtitle-timing-core.sh',
+  'scripts/test-subtitle-timing-engine-seam.sh': 'bash scripts/test-subtitle-timing-engine-seam.sh',
+  'scripts/test-subtitle-timing-surface.sh': 'bash scripts/test-subtitle-timing-surface.sh',
+  'scripts/test-subtitle-timing-purge.sh': 'bash scripts/test-subtitle-timing-purge.sh',
+  'scripts/tests/test_subtitle_timing_twins.py': 'python3 scripts/tests/test_subtitle_timing_twins.py',
+  [SELF_PATH]: `node --test ${SELF_PATH}`,
+};
+const TIMING_RUNNER_INPUTS = [
+  CONTRACT_PATH, VECTORS_PATH, PLATFORM.android, PLATFORM.androidStrings,
+  'android/app/src/main/kotlin/com/vortx/android/player/PlayerChrome.kt',
+];
+const ANDROID_TIMING_TEST_CLASSES = [
+  'com.vortx.android.player.PlayerSubtitleTimingHostTest',
+  'com.vortx.android.player.PlayerSubtitleTimingSeamTest',
+  'com.vortx.android.player.SubtitleEarTimingBarContractTest',
+  'com.vortx.android.player.SubtitleKeptLinesTest',
+  'com.vortx.android.player.SubtitleTimingChromeContractTest',
+  'com.vortx.android.player.SubtitleTimingPlayerCapabilityContractTest',
+  'com.vortx.android.player.subtitles.SubtitleCandidateFallbackTest',
+  'com.vortx.android.player.subtitles.SubtitleMountLedgerTest',
+  'com.vortx.android.player.subtitles.SubtitleTimingContractTest',
+  'com.vortx.android.player.subtitles.SubtitleTimingMachineTest',
+  'com.vortx.android.player.subtitles.SubtitleTimingMathTest',
+  'com.vortx.android.player.subtitles.SubtitleTimingMemoryTest',
+  'com.vortx.android.player.subtitles.SubtitleTimingSettingTest',
+  'com.vortx.android.player.subtitles.SubtitleTimingToolsTest',
+  'com.vortx.android.player.subtitles.ViewerSubtitleFileTest',
+];
+
+function block(text, startMarker, endMarker, where) {
+  const start = text.indexOf(startMarker);
+  assert.ok(start >= 0, `${where}: ${JSON.stringify(startMarker)}`);
+  const end = text.indexOf(endMarker, start + startMarker.length);
+  assert.ok(end > start, `${where}: ${JSON.stringify(endMarker)} after ${JSON.stringify(startMarker)}`);
+  return text.slice(start, end);
+}
+
+const listedPaths = text => [...text.matchAll(/^ {6}- "([^"]+)"$/gmu)].map(match => match[1]);
+const occurrences = (text, needle) => text.split(needle).length - 1;
+
+test('every subtitle timing runner is a path trigger twice and a guarded run step once', () => {
+  const workflow = readPlatform(SOURCE_CONTRACTS_WORKFLOW);
+  const pullRequest = listedPaths(block(workflow, '\n  pull_request:\n    paths:\n', '\n  push:\n', 'pull_request paths'));
+  const push = listedPaths(block(workflow, '\n  push:\n    branches: [main]\n    paths:\n', '\n  workflow_dispatch:\n', 'push paths'));
+  const applePolicies = block(workflow, '\n  apple-policies:\n', '\n  web:\n', 'apple-policies job');
+  for (const [runner, command] of Object.entries(TIMING_RUNNERS)) {
+    assert.ok(existsSync(new URL(`../../${runner}`, import.meta.url)), `${runner} exists`);
+    assert.equal(pullRequest.filter(path => path === runner).length, 1, `${runner} pull_request path`);
+    assert.equal(push.filter(path => path === runner).length, 1, `${runner} push path`);
+    const step = `\n      - run: ${command}\n        if: \${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}\n`;
+    assert.equal(occurrences(applePolicies, step), 1, `${runner} guarded run step in apple-policies`);
+    assert.equal(occurrences(workflow, runner), 3, `${runner} appears three times`);
+  }
+  for (const input of TIMING_RUNNER_INPUTS) {
+    assert.equal(pullRequest.filter(path => path === input).length, 1, `${input} pull_request path`);
+    assert.equal(push.filter(path => path === input).length, 1, `${input} push path`);
+  }
+  assert.deepEqual(pullRequest, push, 'both path filters list the same paths in the same order');
+});
+
+test('every new Android main-source timing test class runs in the Android unit test workflow', () => {
+  const workflow = readPlatform(ANDROID_WORKFLOW);
+  const steps = workflow.split(/\n(?= {6}- name: )/u);
+  const unitSteps = steps.filter(step => step.includes('./gradlew :app:testPlayDebugUnitTest'));
+  const timingSteps = unitSteps.filter(step => ANDROID_TIMING_TEST_CLASSES.some(name => step.includes(`--tests ${name} `)));
+  assert.equal(timingSteps.length, 1, 'one Android unit test step runs the subtitle timing classes');
+  const [timing] = timingSteps;
+  assert.ok(!timing.includes('owner-history-hosted.init.gradle'), 'the owner-history roster gate would refuse these classes');
+  assert.ok(timing.includes('working-directory: android'), 'runs from the Android project');
+  for (const name of ANDROID_TIMING_TEST_CLASSES) {
+    const path = `android/app/src/test/kotlin/${name.replace(/\./gu, '/')}.kt`;
+    const source = readPlatform(path);
+    assert.match(source, new RegExp(`^class ${name.split('.').at(-1)} \\{`, 'mu'), `${path} declares the class`);
+    assert.ok(source.includes('@Test'), `${path} has tests`);
+    assert.equal(occurrences(timing, `--tests ${name} `), 1, `${name} is in the filter once`);
+    for (const other of unitSteps.filter(step => step !== timing)) {
+      assert.ok(!other.includes(`--tests ${name} `), `${name} stays out of the other unit test steps`);
+    }
+  }
+});
