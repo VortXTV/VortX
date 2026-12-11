@@ -11,6 +11,7 @@ import com.vortx.android.player.subtitles.SubtitleTimingNotice
 import com.vortx.android.player.subtitles.SubtitleTimingRecord
 import com.vortx.android.player.subtitles.SubtitleTimingRow
 import com.vortx.android.player.subtitles.SubtitleTimingSession
+import com.vortx.android.player.subtitles.SubtitleTimingSource
 import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.SubtitleTimingContract
 import com.vortx.android.player.subtitles.SubtitleTimingMath
@@ -36,13 +37,15 @@ class PlayerSubtitleTimingHostTest {
         var original: List<TimedCue>? = null
         var lastPrepared: ByteArray? = null
         var cueReads = 0
+        /** What the player answers for a prepared file: FULL when its subtitle budget is spent. */
+        var preparedResult = PlayerSubtitleMountResult.MOUNTED
 
         override suspend fun resetDelay(): Boolean = resetConfirms.also { calls += "reset" }
         override fun applyDelay(seconds: Double): Boolean { calls += "delay $seconds"; return true }
         override suspend fun mountPrepared(key: String, base: SubtitleMountBase, srt: ByteArray?): PlayerSubtitleMountResult {
             calls += "prepared $key ${base.id} ${srt?.size}"
             lastPrepared = srt
-            return PlayerSubtitleMountResult.MOUNTED
+            return preparedResult
         }
         override suspend fun originalCues(key: String): List<TimedCue>? = original.also { cueReads += 1 }
         override suspend fun parsedCues(srt: ByteArray): List<TimedCue>? = null
@@ -217,6 +220,99 @@ class PlayerSubtitleTimingHostTest {
         port.calls.clear()
         host.step(0.1)
         assertEquals(listOf("prepared addon:a engineCorrected ${srt.size}", "delay 0.1", "save addon:a"), port.calls)
+    }
+
+    // Design 5.7: a viewer change whose prepared file the player cannot show does not happen. The subtitle and its
+    // timing stay exactly as they were: no delay is written, nothing is saved and the page does not move.
+
+    @Test fun aStepOnTheEnginesFileThatThePlayerCannotShowChangesNothing() = runBlocking {
+        for (refusal in listOf(PlayerSubtitleMountResult.FULL, PlayerSubtitleMountResult.FAILED)) {
+            val port = FakePort()
+            val (host, session) = host(port)
+            val request = PlayerSubtitleSelection(Any(), Any(), null)
+            host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { }
+            val summary = SubtitleCorrectionSummary(800, 0, 400, foldable = false, confidence = 900)
+            host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, SubtitleTimingVerdict.Corrected(summary, srt, facts)))
+            val before = session.timingState
+            assertEquals(SubtitleTimingState.Corrected(SubtitleTimingSource.REFERENCE, 800, foldable = false), before)
+            val ui = host.ui.value
+            port.calls.clear()
+            port.preparedResult = refusal
+            host.step(0.1)
+            host.pick(SubtitleTimingRow.R_STEP_LATER_COARSE)
+            val prepared = "prepared addon:a engineCorrected ${srt.size}"
+            assertEquals("$refusal", listOf(prepared, prepared), port.calls)
+            assertTrue("$refusal", port.saved.isEmpty())
+            assertEquals("$refusal", before, session.timingState)
+            assertEquals("$refusal", ui.statusRows, host.ui.value.statusRows)
+            assertEquals("$refusal", ui.rows, host.ui.value.rows)
+            assertEquals("$refusal", 0.0, host.ui.value.handSeconds, 0.0)
+            if (refusal == PlayerSubtitleMountResult.FULL) {
+                // Said once per load, however many changes the spent budget refuses.
+                assertEquals(SubtitleTimingNotice.N_SUB_LIMIT, host.ui.value.notice?.entry)
+                assertEquals(ui.noticeSerial + 1, host.ui.value.noticeSerial)
+            } else {
+                assertEquals(ui.notice, host.ui.value.notice)
+                assertEquals(ui.noticeSerial, host.ui.value.noticeSerial)
+            }
+            // Once the player can show the file, the same step runs as usual.
+            port.calls.clear()
+            port.preparedResult = PlayerSubtitleMountResult.MOUNTED
+            host.step(0.1)
+            assertEquals("$refusal", listOf(prepared, "delay 0.1", "save addon:a"), port.calls)
+        }
+    }
+
+    @Test fun aFrameRateChoiceThatThePlayerCannotShowChangesNothing() = runBlocking {
+        for (refusal in listOf(PlayerSubtitleMountResult.FULL, PlayerSubtitleMountResult.FAILED)) {
+            val port = FakePort().apply { original = lines(1_000, 600_000) }
+            val (host, session) = mounted(port)
+            host.step(0.5)
+            val before = session.timingState
+            val ui = host.ui.value
+            port.calls.clear()
+            port.saved.clear()
+            port.preparedResult = refusal
+            host.chooseRatio(SubtitleFrameRatio.R25_23976)
+            assertEquals("$refusal", 1, port.calls.size)
+            assertTrue("$refusal", port.calls.single().startsWith("prepared addon:a ratio:r25_23976 "))
+            assertTrue("$refusal", port.saved.isEmpty())
+            assertEquals("$refusal", before, session.timingState)
+            assertNull("$refusal", host.ui.value.ratio)
+            assertEquals("$refusal", ui.statusRows, host.ui.value.statusRows)
+            assertEquals("$refusal", ui.rows, host.ui.value.rows)
+            assertEquals("$refusal", 0.5, host.ui.value.handSeconds, 0.0)
+            val limit = if (refusal == PlayerSubtitleMountResult.FULL) SubtitleTimingNotice.N_SUB_LIMIT else ui.notice?.entry
+            assertEquals("$refusal", limit, host.ui.value.notice?.entry)
+        }
+    }
+
+    @Test fun aFrameRateChoiceThatCannotBeShownWhileCheckingKeepsTheAttempt() = runBlocking {
+        val port = FakePort().apply {
+            original = lines(1_000, 600_000)
+            preparedResult = PlayerSubtitleMountResult.FULL
+        }
+        val (host, session) = host(port)
+        val request = PlayerSubtitleSelection(Any(), Any(), null)
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = true, record = null, request = request) { }
+        host.chooseRatio(SubtitleFrameRatio.R25_23976)
+        assertEquals(SubtitleTimingState.Checking, session.timingState)
+        assertEquals(SubtitleTimingStatus.ST_CHECKING, host.ui.value.statusRows.single().entry)
+        assertEquals(SubtitleTimingNotice.N_SUB_LIMIT, host.ui.value.notice?.entry)
+        // The attempt the refused choice would have cancelled still answers.
+        host.onPlayerEvent(PlayerSubtitleTimingEvent.Verdict(request, corrected(1500)))
+        assertTrue(session.timingState is SubtitleTimingState.Corrected)
+        assertEquals(SubtitleTimingNotice.N_CORRECTED, host.ui.value.notice?.entry)
+
+        // A new load says the limit again, once.
+        host.load()
+        host.mount("addon:a", SubtitleKind.ADDON, eligible = false, record = null, request = null) { }
+        val serial = host.ui.value.noticeSerial
+        host.chooseRatio(SubtitleFrameRatio.R25_23976)
+        host.chooseRatio(SubtitleFrameRatio.R24_25)
+        assertEquals(SubtitleTimingNotice.N_SUB_LIMIT, host.ui.value.notice?.entry)
+        assertEquals(serial + 1, host.ui.value.noticeSerial)
+        assertTrue(port.saved.isEmpty())
     }
 
     @Test fun anEmbeddedTrackOnAPlayerWithNoDelayShowsTheFixedLinesAndNoRows() = runBlocking {

@@ -80,6 +80,12 @@ internal class SubtitleTimingSession(
         return machine.apply(event)
     }
 
+    /** The timing state before a viewer change, so a change the player cannot show is undone whole. */
+    @Synchronized fun timingSnapshot(): SubtitleTimingMachine.Snapshot = machine.snapshot()
+
+    /** Undoes the one timing event applied since [snapshot]; false when a later event or retirement moved on. */
+    @Synchronized fun restoreTiming(snapshot: SubtitleTimingMachine.Snapshot): Boolean = !retired && machine.restore(snapshot)
+
     /** At most one community application per source scope; a saved/manual decision always wins. */
     fun applyCommunity(
         poolOffsetMs: Int?,

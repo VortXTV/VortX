@@ -337,6 +337,49 @@ class SubtitleTimingMachine(
     private var communityShiftMs: Long? = null
     private var communityShown = false
 
+    /** Counts the events applied, so a snapshot only ever undoes the one change it was taken for. */
+    private var revision = 0L
+
+    /** The machine before one event, everything but the player context. Opaque outside the machine. */
+    class Snapshot internal constructor(internal val revision: Long, internal val put: () -> Unit)
+
+    fun snapshot(): Snapshot {
+        val state = state
+        val key = subtitleKey
+        val live = liveAttempt
+        val kind = subtitleKind
+        val eligible = subtitleEligible
+        val count = attemptCount
+        val fromBack = attemptFromBackToAutomatic
+        val open = openReset
+        val shift = communityShiftMs
+        val shown = communityShown
+        return Snapshot(revision) {
+            this.state = state
+            subtitleKey = key
+            liveAttempt = live
+            subtitleKind = kind
+            subtitleEligible = eligible
+            attemptCount = count
+            attemptFromBackToAutomatic = fromBack
+            openReset = open
+            communityShiftMs = shift
+            communityShown = shown
+        }
+    }
+
+    /**
+     * Puts back the machine [snapshot] was taken from, when exactly one event was applied since: a viewer change
+     * whose prepared file the player cannot show does not happen (design 5.7). False, and nothing changes, when
+     * another event followed it.
+     */
+    fun restore(snapshot: Snapshot): Boolean {
+        if (revision != snapshot.revision + 1) return false
+        snapshot.put()
+        revision += 1
+        return true
+    }
+
     val status: SubtitleTimingText get() = statusOf(state)
 
     fun statusText(template: (SubtitleTimingCopy) -> String = { it.template }): String = status.render(template(status.entry))
@@ -366,6 +409,7 @@ class SubtitleTimingMachine(
     }
 
     fun apply(event: SubtitleTimingEvent): List<SubtitleTimingEffect> {
+        revision += 1
         if (event == SubtitleTimingEvent.DelayResetFailed) return delayResetFailed()
         // A community shift, or a verdict that is not accepted, may arrive while the zero write waits; anything
         // else starts a new list, and a later reset failure no longer belongs to the old one.
