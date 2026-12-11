@@ -4993,7 +4993,10 @@ final class VortXSyncManager: ObservableObject {
         let sentToken = token
         let (code, json) = await request("PUT", "/v1/backup", body: body, auth: true, credentialCapture: capture)
         guard isCurrent(capture), sourceIsCurrent(), !Task.isCancelled, dataKey == capturedDataKey,
-              !hasPendingAccountDocApply(for: capture) else { return .error }
+              !hasPendingAccountDocApply(for: capture) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=stale_after_response")
+            return .error
+        }
         guard code == 200 else {
             if code == 401 {
                 guard token == sentToken else { return .error }
@@ -5506,16 +5509,24 @@ final class VortXSyncManager: ObservableObject {
     @discardableResult
     func syncUp(afterUserChoseThisDevice: Bool = false, credentialCapture suppliedCapture: CredentialScopeRegistry.Capture? = nil,
                 reportQueued: (() -> Void)? = nil) async -> Bool {
-        guard !accountFileRestoreBusy else { return false }
+        // Each refusal below names its reason in the diagnostics log (reason only, never an identifier),
+        // so a false here can be told apart from a failed upload.
+        guard !accountFileRestoreBusy else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=restore_busy")
+            return false
+        }
         let capture = suppliedCapture ?? credentialAuthority.capture()
         guard isSignedIn, isCurrent(capture), !accountReconnectRequired(for: capture),
               !backupUploadReconnectRequired(for: capture),
               backupUploadFailure != .upgradeRequired else { return false }
-        guard await settleNativeProviderJournal(capture: capture), isCurrent(capture),
-              !accountReconnectRequired(for: capture), !backupUploadReconnectRequired(for: capture),
+        guard await settleNativeProviderJournal(capture: capture) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=provider_journal")
+            return false
+        }
+        guard isCurrent(capture), !accountReconnectRequired(for: capture), !backupUploadReconnectRequired(for: capture),
               backupUploadFailure != .upgradeRequired else { return false }
         guard !hasPendingAccountDocApply(for: capture) else {
-            NSLog("[sync] push refused: a remote credential apply is pending certification")
+            DiagnosticsLog.log("sync", "upload result=refused reason=pending_apply")
             return false
         }
         // #145 M1, THE ORDERING RULE: A DEVICE THAT HAS NOT YET APPLIED THE ACCOUNT'S DOC MUST NOT PUSH OVER IT.
@@ -5531,7 +5542,7 @@ final class VortXSyncManager: ObservableObject {
             // blocked pushes plus the sign-in kick await ONE restore instead of stampeding the endpoint.
             _ = await restoreAccountDocIfNeeded(credentialCapture: capture)
             guard isCurrent(capture), hasAppliedAccountDoc else {
-                NSLog("[sync] push refused: this device has not applied the account's doc yet (#145 gate)")
+                DiagnosticsLog.log("sync", "upload result=refused reason=restore_gate")
                 return false
             }
         }
@@ -5541,6 +5552,7 @@ final class VortXSyncManager: ObservableObject {
         // Serialize this device's derived pushes. Otherwise an older in-flight snapshot can land after
         // an acknowledged reorder. Other accounts are isolated by the credential capture and operation id.
         if activeSyncUp?.capture == capture || activeSyncDown?.capture == capture {
+            DiagnosticsLog.log("sync", "upload result=deferred reason=\(activeSyncUp?.capture == capture ? "upload_in_flight" : "receive_in_flight")")
             if let reportQueued {
                 // A completed merge is a durable native write. The suppression turn from a
                 // preceding receive must not discard its pending upload.
@@ -5550,30 +5562,46 @@ final class VortXSyncManager: ObservableObject {
             return false
         }
         let operationID = UUID()
-        guard !accountFileRestoreBusy else { return false }
+        guard !accountFileRestoreBusy else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=restore_busy")
+            return false
+        }
         activeSyncUp = (operationID, capture)
         defer { finishSyncUp(operationID) }
         // An already-restored account may have lost its resident native session. A queued
         // upload must repair that binding itself: ordinary pulls defer to this pending push.
-        guard await ensureNativeCheckpoint(credentialCapture: capture), isCurrent(capture) else { return false }
-        guard isCurrent(capture),
-              VortxNativeSyncExportPolicy.permitsStateOnlyExport(hasDirtySettings: (try? nativeGlobalEdits()) == nil,
+        guard await ensureNativeCheckpoint(credentialCapture: capture) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=checkpoint_unavailable")
+            return false
+        }
+        guard isCurrent(capture) else { return false }
+        guard VortxNativeSyncExportPolicy.permitsStateOnlyExport(hasDirtySettings: (try? nativeGlobalEdits()) == nil,
                                                                 hasLegacyAddonOrderIntent: pendingAddonOrderIntent != nil,
-                                                                overridingLegacySource: afterUserChoseThisDevice) else { return false }
+                                                                overridingLegacySource: afterUserChoseThisDevice) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=export_policy")
+            return false
+        }
         let orderIntent = pendingAddonOrderIntent
         // Build the merged doc from the current account base, then push with optimistic-concurrency
         // recovery: if a concurrent write wins the race, re-run this exact merge onto the winner's doc and
         // retry (bounded). The rebuild closure re-pulls a fresh base each attempt so the recovered push
         // never clobbers the winner; it returns nil on a failed pull so the retry aborts safely.
-        guard isCurrent(capture), !hasPendingAccountDocApply(for: capture),
-              let initial = await mergeLocalIntoDoc(orderIntent: orderIntent, credentialCapture: capture),
-              isCurrent(capture), !hasPendingAccountDocApply(for: capture) else { return false }
+        guard isCurrent(capture), !hasPendingAccountDocApply(for: capture) else { return false }
+        guard let initial = await mergeLocalIntoDoc(orderIntent: orderIntent, credentialCapture: capture) else {
+            DiagnosticsLog.log("sync", "upload result=skipped reason=merge_unavailable")
+            return false
+        }
+        guard isCurrent(capture), !hasPendingAccountDocApply(for: capture) else { return false }
         let preferenceReceipts = pendingNativePreferenceReceipts(capture: capture)
         if nativePreparedSeedCapture == capture {
             // Deployed worker: version zero INSERT succeeds only while no row exists. Never
             // escalate a rejected/unknown first insert to an epoch version over a peer's seed.
             guard initial.baseRevision == nil, initial.credentialCapture == capture,
-                  let frozen = await freezePlaylistAckCandidate(initial, version: 0), isCurrent(capture) else { return false }
+                  let frozen = await freezePlaylistAckCandidate(initial, version: 0) else {
+                DiagnosticsLog.log("sync", "upload result=skipped reason=seed_refused")
+                return false
+            }
+            guard isCurrent(capture) else { return false }
             switch await pushSyncDocAt(frozen.document, version: 0, baseRevision: frozen.baseRevision,
                                       credentialCapture: capture, plaintextData: frozen.plaintextData,
                                       sourceIsCurrent: frozen.sourceIsCurrent) {
