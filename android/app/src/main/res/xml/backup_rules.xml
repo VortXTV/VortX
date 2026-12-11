@@ -7,6 +7,10 @@
   Backup would otherwise try to ship multi-GB files to the user's cloud backup quota. Excluding the directory
   also keeps index.json out, which is correct and NOT an oversight: the index describes files that exist on THIS
   device only, so restoring it onto another device would list downloads whose bytes are not there.
+
+  Device-local playback memory kept in a file of its own is excluded the same way. The memories kept in
+  vortx_settings.xml (last played source, saved subtitle timings, per-series subtitle choices) share that file
+  with the settings a restore brings back; each names the owner that saved it, so only that owner reads it.
 -->
 <full-backup-content>
     <exclude domain="file" path="Downloads" />
@@ -34,4 +38,7 @@
     <exclude domain="sharedpref" path="community_js_providers.xml" />
     <!-- A LAN server is an explicit choice on this device, not transferable network authority. -->
     <exclude domain="sharedpref" path="vortx_streaming_server_device.xml" />
+    <!-- This device's usenet release memory: marks found on this device's providers for the owner signed in
+         here, and the engine forget this device's engine still owes. A copy elsewhere is not its own. -->
+    <exclude domain="sharedpref" path="vortx_usenet_release_memory.xml" />
 </full-backup-content>

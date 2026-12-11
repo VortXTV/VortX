@@ -1,8 +1,12 @@
 package com.vortx.android.security
 
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.usenet.UsenetReleaseMemory
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
 
@@ -12,15 +16,47 @@ class CredentialBackupRulesTest {
     fun everyCredentialFileIsExcludedFromLegacyBackup() {
         val excluded = excludes(readXml("backup_rules.xml"), parentTag = "full-backup-content")
 
-        assertEquals(expectedCredentialFiles, excluded.filter { it.startsWith("vortx_") }.toSet())
+        assertEquals(expectedExcludedFiles, excluded.filter { it.startsWith("vortx_") }.toSet())
     }
 
     @Test
     fun everyCredentialFileIsExcludedFromCloudBackupAndDeviceTransfer() {
         val xml = readXml("data_extraction_rules.xml")
 
-        assertEquals(expectedCredentialFiles, excludes(xml, parentTag = "cloud-backup"))
-        assertEquals(expectedCredentialFiles, excludes(xml, parentTag = "device-transfer"))
+        assertEquals(expectedExcludedFiles, excludes(xml, parentTag = "cloud-backup"))
+        assertEquals(expectedExcludedFiles, excludes(xml, parentTag = "device-transfer"))
+    }
+
+    /**
+     * The usenet release memory is this device's own: its marks were found on this device's providers and belong
+     * to the owner signed in here, and the engine forget it owes is a debt of this device's engine. A copy restored
+     * on another device could pay, or bring back, a debt that is not its own, so the file rides in no backup and
+     * no transfer. The rules name the file the store opens.
+     */
+    @Test
+    fun theDeviceLocalPlaybackMemoryFileRidesInNoBackupAndNoTransfer() {
+        val file = UsenetReleaseMemory.PREFERENCES_FILE + ".xml"
+        val xml = readXml("data_extraction_rules.xml")
+
+        assertTrue(file in excludes(readXml("backup_rules.xml"), parentTag = "full-backup-content"))
+        assertTrue(file in excludes(xml, parentTag = "cloud-backup"))
+        assertTrue(file in excludes(xml, parentTag = "device-transfer"))
+    }
+
+    /**
+     * The last played source, the saved subtitle timings and the per-series subtitle choices share the settings
+     * file with the settings a restore is meant to bring back, and a rule can only exclude a whole file. Each of
+     * them names the owner that saved it, so a restored copy is read by that owner alone. The settings file is
+     * not excluded.
+     */
+    @Test
+    fun theSettingsFileStillRidesInBackup() {
+        val settings = ProfileStore.PREFS_FILE + ".xml"
+        val xml = readXml("data_extraction_rules.xml")
+
+        assertFalse(settings in excludes(readXml("backup_rules.xml"), parentTag = "full-backup-content"))
+        assertFalse(settings in excludes(xml, parentTag = "cloud-backup"))
+        assertFalse(settings in excludes(xml, parentTag = "device-transfer"))
     }
 
     private fun readXml(name: String): Element {
@@ -72,5 +108,12 @@ class CredentialBackupRulesTest {
             // A restored LAN-server choice would silently enroll network/Cast authority on another device.
             "vortx_streaming_server_device.xml",
         )
+
+        /** Device-local playback memory kept in a file of its own. */
+        val expectedDeviceLocalMemoryFiles = setOf(
+            "vortx_usenet_release_memory.xml",
+        )
+
+        val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles
     }
 }
