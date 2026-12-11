@@ -92,6 +92,8 @@ enum TopShelfSnapshotWriter {
     /// What the last publication was decided under, which the settings observer compares with.
     @MainActor private static var lastSettings: ShelfSettings?
     @MainActor private static var settingsObserverInstalled = false
+    /// A comparison of the settings is scheduled for the next turn of the main queue.
+    @MainActor private static var settingsCheckPending = false
     /// The remote spotlight switch as the last composition read it, which the remote configuration observer
     /// compares with.
     @MainActor private static var lastRemoteSpotlightOn: Bool?
@@ -296,16 +298,27 @@ enum TopShelfSnapshotWriter {
     /// Publishes again when the stored settings would decide the shelf differently, while the app runs: a setting
     /// changed on another Apple TV and synced here, a PIN added or removed, a profile made Kids. It compares the whole
     /// gate input and the layout with what the last publication was decided under, and publishes only on a change, so
-    /// a write that changes neither, such as the one store of a derived Hide, wakes nothing and cannot loop.
+    /// a write that changes neither, such as the one store of a derived Hide, wakes nothing and cannot loop. The
+    /// comparison runs once per burst of writes, in the next turn of the main queue, never nested in a publication.
     @MainActor
     private static func installSettingsObserver() {
         guard !settingsObserverInstalled else { return }
         settingsObserverInstalled = true
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { () -> Void in
-                // Stays in this main-queue delivery turn, as the sync manager's settings observer does.
-                guard let used = lastSettings, used != currentSettings() else { return }
-                publishCurrent()
+                // Every settings write in the app lands here, and a publication writes settings itself. One
+                // comparison is scheduled for the next turn of the main queue, after the writes of this turn and
+                // after any publication running now has recorded what it used.
+                guard !settingsCheckPending else { return }
+                settingsCheckPending = true
+                let check: @Sendable () -> Void = { () -> Void in
+                    MainActor.assumeIsolated { () -> Void in
+                        settingsCheckPending = false
+                        guard let used = lastSettings, used != currentSettings() else { return }
+                        publishCurrent()
+                    }
+                }
+                DispatchQueue.main.async(execute: check)
             }
         }
     }
@@ -319,7 +332,7 @@ enum TopShelfSnapshotWriter {
         remoteConfigObserverInstalled = true
         NotificationCenter.default.addObserver(forName: RemoteConfig.didInstall, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { () -> Void in
-                // Stays in this main-queue delivery turn, as the settings observer does.
+                // Stays in this main-queue delivery turn: a configuration is installed once, not in bursts.
                 guard let used = lastRemoteSpotlightOn, used != remoteSpotlightOn else { return }
                 publishCurrent()
             }

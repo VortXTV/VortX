@@ -2713,8 +2713,11 @@ CURRENT_SETTINGS = "private static func currentSettings()"
 SHELF_SETTINGS = "private struct ShelfSettings: Equatable"
 SETTINGS_OBSERVER = ("guard !settingsObserverInstalled else { return } settingsObserverInstalled = true "
                      "NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, "
-                     "queue: .main) { _ in MainActor.assumeIsolated { () -> Void in guard let used = lastSettings, "
-                     "used != currentSettings() else { return } publishCurrent() } }")
+                     "queue: .main) { _ in MainActor.assumeIsolated { () -> Void in guard !settingsCheckPending else "
+                     "{ return } settingsCheckPending = true let check: @Sendable () -> Void = { () -> Void in "
+                     "MainActor.assumeIsolated { () -> Void in settingsCheckPending = false guard let used = "
+                     "lastSettings, used != currentSettings() else { return } publishCurrent() } } "
+                     "DispatchQueue.main.async(execute: check) } }")
 GATE_INPUT = "let input = gateInput(profiles: profiles)"
 RECORD_SETTINGS = "lastSettings = ShelfSettings(gate: input, style: requestedLayout)"
 GATE_FROM_INPUT = "let gate = TopShelfPlan.gate(input)"
@@ -2900,10 +2903,12 @@ def settings_rows_contract(settings: str, catalog: str) -> None:
 def settings_observer_contract(writer: str) -> None:
     """A change to the effective settings while the app runs republishes, and nothing else does.
 
-    The observer is the form the sync manager already uses: the main queue and `MainActor.assumeIsolated`, so it
-    stays in the delivery turn. It compares the whole gate input and the requested layout with what the last
-    publication recorded, before that publication decided anything, and publishes only on a difference. A write
-    that changes neither, such as the one store of a derived Hide, therefore cannot loop.
+    The observer is delivered on the main queue and compares once per burst: the first write of a turn schedules
+    one comparison for the next turn of the main queue, and every other write until then adds nothing. It compares
+    the whole gate input and the requested layout with what the last publication recorded, before that publication
+    decided anything, and publishes only on a difference. A write a publication makes itself, such as the one store
+    of a derived Hide, is therefore compared after that publication recorded what it used, and cannot publish
+    again, nested inside it or after it.
     """
     code = scan(writer, keep_literals=False)
     if not main_actor_function(code, "installSettingsObserver"):
@@ -3042,12 +3047,15 @@ def _() -> None:
 @check("an observer that republishes on every write, off the delivery turn, or against a partial record is refused")
 def _() -> None:
     writer = read(WRITER)
-    rejects(settings_observer_contract, changed(writer, "                guard let used = lastSettings, used != "
+    rejects(settings_observer_contract, changed(writer, "                    guard let used = lastSettings, used != "
                                                         "currentSettings() else { return }\n", ""))
+    rejects(settings_observer_contract, changed(writer, "                DispatchQueue.main.async(execute: check)\n",
+                                                "                check()\n"))
+    rejects(settings_observer_contract, changed(writer, "                guard !settingsCheckPending else { return }\n", ""))
     rejects(settings_observer_contract, changed(writer, "UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in\n",
                                                 "UserDefaults.didChangeNotification, object: nil, queue: nil) { _ in\n"))
-    in_turn = ("            MainActor.assumeIsolated { () -> Void in\n"
-               "                // Stays in this main-queue delivery turn, as the sync manager's settings observer does.\n")
+    in_turn = ("                    MainActor.assumeIsolated { () -> Void in\n"
+               "                        settingsCheckPending = false\n")
     rejects(settings_observer_contract, changed(writer, in_turn, in_turn.replace(
         "MainActor.assumeIsolated { () -> Void in", "Task { @MainActor () -> Void in")))
     rejects(settings_observer_contract, changed(writer, "        " + GATE_FROM_INPUT + "\n",
