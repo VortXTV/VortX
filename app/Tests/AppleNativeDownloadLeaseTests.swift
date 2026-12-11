@@ -1463,6 +1463,25 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         check("once the credentials bind to that account, the held download starts again from its address and is held no more",
               !heldAfterBind && heldRestored.taskForRecord[heldRow.id]?.started == true && requested(heldRestored) == ["retry-held.mp4"])
         VortXSyncManager.shared.launchDownloadOwner = nil
+        // The saved session names an account at launch, but its credentials never bind: the retries ran out and
+        // the device stays on the signed-out device's credentials. What the device queues meanwhile is the
+        // signed-out device's own and runs on those credentials; the account's own transfers keep waiting.
+        VortXSyncManager.shared.sign(in: accountA)
+        let unboundSource = reset(); unboundSource.maxConcurrentDownloads = 0; unboundSource.applyAccountBoundary(.account(accountID(accountA)))
+        let unboundOwn = await queue(unboundSource, "unbound-own")
+        let unboundIndex = unboundSource.store.records
+        VortXSyncManager.shared.sign(in: nil)
+        VortXSyncManager.shared.launchDownloadOwner = .account(accountID(accountA))
+        let unbound = reset(); unbound.maxConcurrentDownloads = 2; unbound.store.records = unboundIndex
+        unbound.settleLaunchBoundary()
+        let unboundGuest = await queue(unbound, "unbound-guest")
+        unbound.resume(id: unboundOwn.id)
+        await flush()
+        check("while a saved account's credentials never bind, a download the signed-out device queues starts on its own credentials",
+              unboundGuest.ownerAccountID == nil && unbound.taskForRecord[unboundGuest.id]?.started == true)
+        check("and the account's own transfer keeps waiting: only the signed-out device's download is requested",
+              unbound.taskForRecord[unboundOwn.id] == nil && requested(unbound) == ["unbound-guest.mp4"])
+        VortXSyncManager.shared.launchDownloadOwner = nil
         print("Native download fixture: \(failures) failures")
         exit(failures == 0 ? 0 : 1)
         #endif

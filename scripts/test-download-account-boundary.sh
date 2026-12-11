@@ -80,6 +80,7 @@ const ordered = (text, needles) => {
 const models = read('app/SourcesShared/DownloadModels.swift');
 const manager = read('app/SourcesShared/DownloadManager.swift');
 const sync = read('app/SourcesShared/VortXSyncManager.swift');
+const policy = read('app/SourcesShared/DownloadAccountBoundary.swift');
 
 // The record says who queued it: an account, or the signed-out device through a mark set when it is queued.
 // An older index decodes both as absent, which is how a record whose owner is unknown is told apart.
@@ -266,14 +267,17 @@ check(count(manager, 'DownloadAccountBoundary.isFirstOwner(') === 1 && count(man
 check(manager.includes('    private var boundaryOwner: DownloadAccountBoundary.Owner?\n') && count(manager, 'boundaryOwner = ') === 1,
   'the download manager keeps the owner the last boundary named, set by the boundary alone');
 const may = slice(manager, '    private func mayTransfer(_ record: DownloadRecord) -> Bool {', '\n    }\n');
-check(may.includes('DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner)'),
-  'whether a transfer may run is the policy\'s answer for that owner');
 // An account binds its credentials before the boundary for it applies, and an adoption can stop in between.
-// Every start path asks first whether the owner the last boundary named is the credential owner now.
-check(ordered(may, [
-  'guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return false }',
-  'return DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner)',
-]), 'nothing starts, resumes or retries while the owner the last boundary named is not the credential owner');
+// Every start path asks the policy with the owner the last boundary named and the credential owner now.
+check(may.includes('DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner, credentialAccountID: credentialOwnerAccountID)')
+  && may.split('\n').filter(line => line.trim() && !line.trim().startsWith('//')).length === 2,
+  'whether a transfer may run is the policy\'s answer for that owner and the credentials bound now, and nothing else');
+const mayNow = slice(policy, '    static func mayTransfer(_ item: Item, under owner: Owner?, credentialAccountID: String?) -> Bool {', '\n    }\n');
+check(ordered(mayNow, [
+  'guard mayTransfer(item, under: owner) else { return false }',
+  'if isCredentialOwner(owner, credentialAccountID: credentialAccountID) { return true }',
+  'return credentialAccountID == nil && item.ownerAccountID == nil && item.queuedSignedOut && !item.isHeld',
+]), 'nothing starts, resumes or retries while the owner the last boundary named is not the credential owner, except the signed-out device\'s own transfer on its own credentials');
 const credentialAccount = slice(manager, '    private var credentialOwnerAccountID: String? {', '\n    }\n');
 check(ordered(credentialAccount, [
   'switch CredentialScopeRegistry.shared.capture().scope {',

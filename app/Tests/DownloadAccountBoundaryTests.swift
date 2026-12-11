@@ -21,7 +21,9 @@
 //      boundary that stops part way leaves nothing a later launch could give an account;
 //   6. only the owner a boundary named may start, resume or reconnect a transfer, and a launch that could
 //      not read who owns the device holds nothing back. Only while that owner is the one whose credentials
-//      are bound: between a change of credential owner and the boundary for it, nothing runs;
+//      are bound: between a change of credential owner and the boundary for it, nothing runs, except the
+//      signed-out device's own transfer while its own credentials are bound, as when a saved account's
+//      credentials never bind at launch;
 //   7. a transfer the system finishes anyway completes only for an owner that may keep it. One whose account
 //      is away keeps no bytes and stays held for that account; one nobody here may keep ends. A launch that
 //      could not read who owns the device settles nothing: one nobody named keeps no bytes and waits, paused,
@@ -250,6 +252,29 @@ struct DownloadAccountBoundaryTests {
                "a sign-out, a launch with no saved session and one that could not read it are the credential owner while the signed-out device's credentials are bound")
         expect(!signedOutBoundaries.contains { DownloadAccountBoundary.isCredentialOwner($0, credentialAccountID: "account-a") },
                "none of them is while an account's credentials are bound")
+        // Whether a transfer may run now: the owner the last boundary named and the credentials bound now.
+        let everyItem = [mine, theirs, guest, unknown, keptUnknown, heldMine, heldGuest]
+        let everyOwner: [DownloadAccountBoundary.Owner?] = [.signedOut, .noAccount, accountA, .account("account-b"), nil]
+        let everyCredential: [String?] = [nil, "account-a", "account-b"]
+        expect(everyItem.allSatisfy { item in everyOwner.allSatisfy { owner in
+                    everyCredential.filter { DownloadAccountBoundary.isCredentialOwner(owner, credentialAccountID: $0) }.allSatisfy {
+                        DownloadAccountBoundary.mayTransfer(item, under: owner, credentialAccountID: $0)
+                            == DownloadAccountBoundary.mayTransfer(item, under: owner)
+                    }
+               } },
+               "while the owner the last boundary named is the credential owner, the owner alone decides")
+        expect(DownloadAccountBoundary.mayTransfer(guest, under: accountA, credentialAccountID: nil),
+               "a saved account whose credentials never bound leaves the signed-out device's credentials bound, and the signed-out device's own transfer runs on them")
+        expect(![mine, theirs, unknown, keptUnknown, heldMine, heldGuest].contains {
+                    DownloadAccountBoundary.mayTransfer($0, under: accountA, credentialAccountID: nil)
+               },
+               "no account's transfer, no held one and none whose owner is unknown runs then")
+        expect(!everyItem.contains { item in
+                    [DownloadAccountBoundary.Owner.signedOut, .noAccount, .account("account-b")].contains {
+                        DownloadAccountBoundary.mayTransfer(item, under: $0, credentialAccountID: "account-a")
+                    }
+               },
+               "nothing runs on an account's credentials before the boundary for that account, the signed-out device's own transfer included")
 
         // 7. A transfer the system finishes anyway: a background task that ended outside this process, or
         //    one that finished as a boundary stopped it.

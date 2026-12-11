@@ -167,6 +167,17 @@ enum DownloadAccountBoundary {
         return credentialAccountID == account
     }
 
+    /// Whether a transfer may start, resume or reconnect now, with `owner` the owner the last boundary named
+    /// and `credentialAccountID` the account whose credentials are bound, nil for the signed-out device. While
+    /// the two agree, the owner alone decides. While they differ, only the signed-out device's own transfer
+    /// runs, and only on its own credentials: a saved account whose credentials never bind at launch leaves
+    /// the device on them for good, and nothing it queues then belongs to any account.
+    static func mayTransfer(_ item: Item, under owner: Owner?, credentialAccountID: String?) -> Bool {
+        guard mayTransfer(item, under: owner) else { return false }
+        if isCredentialOwner(owner, credentialAccountID: credentialAccountID) { return true }
+        return credentialAccountID == nil && item.ownerAccountID == nil && item.queuedSignedOut && !item.isHeld
+    }
+
     /// What a transfer the system finished anyway becomes: a background task that ended outside this process,
     /// or one that finished as a boundary stopped it.
     enum Finish: Equatable, Sendable {

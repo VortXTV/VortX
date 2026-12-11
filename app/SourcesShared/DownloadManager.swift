@@ -624,12 +624,12 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     /// Whether this record's transfer may start or resume while the device has the owner the last boundary
-    /// named. Another account's transfer, and one held while its account is away, may not. Nothing may while
-    /// that owner is not the one whose credentials are bound: between a change of credential owner and the
-    /// boundary for it, and after an adoption that stopped in between, everything waits as it is.
+    /// named. Another account's transfer, and one held while its account is away, may not. While that owner
+    /// is not the one whose credentials are bound, between a change of credential owner and the boundary for
+    /// it, and after an adoption that stopped in between, everything waits as it is, except the signed-out
+    /// device's own transfer on its own credentials, as when a saved account's credentials never bind.
     private func mayTransfer(_ record: DownloadRecord) -> Bool {
-        guard DownloadAccountBoundary.isCredentialOwner(boundaryOwner, credentialAccountID: credentialOwnerAccountID) else { return false }
-        return DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner)
+        DownloadAccountBoundary.mayTransfer(boundaryItem(record), under: boundaryOwner, credentialAccountID: credentialOwnerAccountID)
     }
 
     /// The account whose credentials are bound now, as a boundary names it; nil for the signed-out device.
