@@ -1,6 +1,7 @@
 package com.vortx.android.ui.components
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -273,32 +274,37 @@ fun LoadingRail(title: String = "Loading your library", modifier: Modifier = Mod
     }
 }
 
+/// How a [Badge] reads. [Neutral] is warm glass with secondary text (add-on name, TORRENT, the range and
+/// audio pills). [Status] carries meaning through the accent tint with cream text (the cached badge); cream
+/// rather than accent text keeps it above 4.5:1 on every accent. [Quality] is the status pair plus a thin
+/// edge in the solid accent colour, the only edged pill, so the quality reads first without a new colour.
+enum class BadgeStyle { Neutral, Status, Quality }
+
 /// A small capsule label, e.g. the add-on name or a "TORRENT" tag on a source row: now the VortX glass
 /// badge (warm translucent fill, lit top edge) rather than a flat `surface2` pill. It is chrome only,
 /// used on source / episode rows and the sources list, NEVER painted over poster or backdrop art.
-///
-/// [prominent] carries meaning through an ember-accent fill + accent text (the cached / quality badge),
-/// where a neutral badge (add-on name, TORRENT) stays warm glass -- the Android analogue of the Apple
-/// source label's prominent-vs-neutral badge split.
 @Composable
-fun Badge(text: String, modifier: Modifier = Modifier, prominent: Boolean = false) {
-    val accent = VortXTheme.colors.accent
+fun Badge(text: String, modifier: Modifier = Modifier, style: BadgeStyle = BadgeStyle.Neutral) {
+    val colors = VortXTheme.colors
+    val tint = colors.accent.copy(alpha = 0.22f)
     androidx.compose.material3.Text(
         text = text.uppercase(),
         style = VortXTheme.type.eyebrow.copy(
-            color = if (prominent) accent else VortXTheme.colors.textSecondary,
+            color = if (style == BadgeStyle.Neutral) colors.textSecondary else colors.textPrimary,
             fontWeight = FontWeight.SemiBold,
         ),
         modifier = modifier
             .then(
-                if (prominent) {
-                    Modifier.background(accent.copy(alpha = 0.22f), VortXShapes.pill)
-                } else {
-                    Modifier.vortxGlass(
+                when (style) {
+                    BadgeStyle.Neutral -> Modifier.vortxGlass(
                         shape = VortXShapes.pill,
                         fillAlpha = VortXGlass.badgeFillAlpha,
                         shadow = VortXGlass.Shadow.flat,
                     )
+                    BadgeStyle.Status -> Modifier.background(tint, VortXShapes.pill)
+                    BadgeStyle.Quality -> Modifier
+                        .background(tint, VortXShapes.pill)
+                        .border(1.dp, colors.accent, VortXShapes.pill)
                 },
             )
             .padding(horizontal = 10.dp, vertical = 4.dp),
