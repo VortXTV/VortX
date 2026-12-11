@@ -2463,6 +2463,30 @@ video::cue {
 .pl-earbar-btn:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
 .pl-earbar-btn[aria-pressed="true"] { background: var(--accent, #f59e0b); border-color: transparent; color: var(--on-accent, #0f0d0a); }
 
+/* Subtitle timing notice (design 5.10): one quiet slot at the top of the picture, clear of the subtitle area,
+   so the viewer sees the line it talks about. A newer notice replaces the text in place. It drops below the
+   ear bar while that is open, and stays visible while the rest of the chrome auto-hides. */
+.pl-timing-notice {
+  position: absolute;
+  top: 4.4rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  max-width: min(26rem, calc(100% - 2rem));
+  padding: 0.5rem 1rem;
+  border-radius: 999px;
+  background: rgba(20, 18, 16, 0.9);
+  border: 1px solid rgba(255,255,255,0.14);
+  color: #fff;
+  font-size: 0.85rem;
+  line-height: 1.35;
+  text-align: center;
+  box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+  pointer-events: none;
+}
+.pl-timing-notice[hidden] { display: none; }
+.pl-earbar:not([hidden]) ~ .pl-timing-notice { top: 8.2rem; }
+
 /* Spinner */
 .pl-spinner {
   position: absolute;

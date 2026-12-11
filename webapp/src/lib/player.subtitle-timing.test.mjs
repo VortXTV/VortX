@@ -10,7 +10,7 @@ import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 import { resolveObjectURL } from "node:buffer";
 
-const state = globalThis.__playerSubtitleTiming = { host: null, controls: [], toasts: [] };
+const state = globalThis.__playerSubtitleTiming = { host: null, controls: [], toasts: [], notices: [] };
 const mocks = {
   "./dom": "export const el = () => globalThis.__playerSubtitleTiming.host;",
   "./desktop": "export const nativePlaybackOwned = () => false;",
@@ -19,7 +19,8 @@ const mocks = {
     const state = globalThis.__playerSubtitleTiming;
     const control = { ctx, video, refreshes: 0, disposed: false, setHls() {}, dispose() { this.disposed = true; },
       refreshSubtitles() { this.refreshes += 1; }, setAutoMuted() {}, consumeAutoMuted() { return false; },
-      toast(message) { state.toasts.push(message); }, setTimingStatus(text) { this.status = text; }, notice() {}, setSkipSegments() {} };
+      toast(message) { state.toasts.push(message); }, timingNotice(message) { state.notices.push(message); },
+      setTimingStatus(text) { this.status = text; }, notice() {}, setSkipSegments() {} };
     state.controls.push(control);
     return control;
   }`,
@@ -271,6 +272,7 @@ test("the chosen file and its hand timing survive a source fallback, and the ret
   hooks.flushSubtitleTiming();
   assertExactTimes(oldCues, shifted(loaded, 1_500));
   const toastsBefore = state.toasts.length;
+  const noticesBefore = state.notices.length;
 
   first.ctx.onTryNextSource();
   const current = state.controls.at(-1);
@@ -289,7 +291,8 @@ test("the chosen file and its hand timing survive a source fallback, and the ret
   oldChosen.dispatchEvent(new Event("load"));
   assertExactTimes(cues, shifted(loaded, 1_600), "a step after the fallback changes the new track");
   assert.deepEqual(oldCues.map((cue) => [cue.startTime, cue.endTime, cue.writes]), retired, "the retired track is never written again");
-  assert.deepEqual(state.toasts.slice(toastsBefore), ["Switched to another source."], "a fallback restores the timing with no timing notice");
+  assert.deepEqual(state.toasts.slice(toastsBefore), ["Switched to another source."], "the source change is still a toast");
+  assert.deepEqual(state.notices.slice(noticesBefore), [], "a fallback restores the timing with no timing notice");
   for (const element of [...first.video.children, ...current.video.children]) assert.equal(element.srcWrites, 1);
   player.close();
 });
@@ -346,6 +349,7 @@ test("a late file never reaches a retired source and never replaces a newer choi
   assert.equal(status(), TIMING_COPY.ST_ORIGINAL, "subtitles off: no timing in effect");
   const phase = hooks.subtitleTimingSnapshot().state.phase;
   const toasts = state.toasts.length;
+  const notices = state.notices.length;
 
   gate.resolve();
   await waitFor(() => current.video.children.length === 2, "the slow file attaches to the current source only");
@@ -353,7 +357,8 @@ test("a late file never reaches a retired source and never replaces a newer choi
   assert.equal(first.video.children.length, 1, "nothing attaches to the retired source");
   assert.deepEqual(current.video.children.map((element) => element.track.mode), ["disabled", "disabled"], "the viewer's choice stands");
   assert.deepEqual(hooks.subtitleTimingSnapshot().state.phase, phase, "no timing change");
-  assert.equal(state.toasts.length, toasts, "no notice");
+  assert.equal(state.toasts.length, toasts, "no toast");
+  assert.equal(state.notices.length, notices, "no notice");
   assert.deepEqual(oldCues.map((cue) => [cue.startTime, cue.endTime, cue.writes]), retired, "the retired track is untouched");
   assert.equal(hooks.subtitleTimingAction({ type: "step", deltaSeconds: 0.1 }), false, "no subtitle showing: nothing to time");
   player.close();
@@ -457,10 +462,12 @@ test("an own file shows at once, takes timing, survives a source fallback, and i
   const first = state.controls.at(-1);
   await waitFor(() => first.video.trackLabelled("FR")?.track.mode === "showing", "the add-on file shows");
   const toasts = state.toasts.length;
+  const notices = state.notices.length;
   first.ctx.onSubtitleFile(ownFile("Movie.en.srt", srt(OWN_CUES)));
   await waitFor(() => first.video.trackLabelled("Movie.en.srt")?.track.mode === "showing", "the own file attaches and shows");
   assert.equal(first.video.trackLabelled("FR").track.mode, "disabled", "it replaces the add-on file on screen");
-  assert.deepEqual(state.toasts.slice(toasts), [TIMING_COPY.N_FILE_ADDED]);
+  assert.deepEqual(state.notices.slice(notices), [TIMING_COPY.N_FILE_ADDED], "said in the timing notice slot");
+  assert.equal(state.toasts.length, toasts, "never the stacking toast");
   const snapshot = hooks.subtitleTimingSnapshot();
   assert.match(snapshot.active.key, /^file:[0-9a-f]{64}$/, "keyed by the hash of its bytes");
   assert.deepEqual(snapshot.active.cues.map((cue) => cue.text), ["Mine one", "Mine two"], "its lines are kept for the tools");
@@ -505,20 +512,22 @@ test("a file too big or not a subtitle adds nothing and says why; a read that en
   await player.play("https://media.test/k-one.mp4", "K", { fallbacks: ["https://media.test/k-one.mp4", "https://media.test/k-two.mp4"] });
   const first = state.controls.at(-1);
   const toasts = state.toasts.length;
+  const notices = state.notices.length;
   const big = ownFile("big.srt", srt(OWN_CUES), { size: VIEWER_FILE_MAX_BYTES + 1 });
   first.ctx.onSubtitleFile(big);
-  await waitFor(() => state.toasts.length === toasts + 1, "a too big file is answered");
-  assert.equal(state.toasts.at(-1), TIMING_COPY.N_FILE_TOO_BIG);
+  await waitFor(() => state.notices.length === notices + 1, "a too big file is answered");
+  assert.equal(state.notices.at(-1), TIMING_COPY.N_FILE_TOO_BIG);
   assert.equal(big.reads, 0, "it is refused before it is read");
   for (const refused of [
     ownFile("subs.zip", new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x08, 0x00, 0x31, 0x0a])),
     ownFile("page.srt", "<!doctype html><title>Not found</title>"),
   ]) {
-    const before = state.toasts.length;
+    const before = state.notices.length;
     first.ctx.onSubtitleFile(refused);
-    await waitFor(() => state.toasts.length === before + 1, `${refused.name} is answered`);
-    assert.equal(state.toasts.at(-1), TIMING_COPY.N_FILE_UNREADABLE, refused.name);
+    await waitFor(() => state.notices.length === before + 1, `${refused.name} is answered`);
+    assert.equal(state.notices.at(-1), TIMING_COPY.N_FILE_UNREADABLE, refused.name);
   }
+  assert.equal(state.toasts.length, toasts, "refusals are timing notices, never toasts");
   assert.equal(first.video.children.length, 0, "nothing is attached");
   assert.equal(hooks.subtitleTimingSnapshot().active, null);
   assert.equal(status(), TIMING_COPY.ST_ORIGINAL);
@@ -538,11 +547,13 @@ test("a file too big or not a subtitle adds nothing and says why; a read that en
   await player.play("https://media.test/m.mp4", "M", {});
   const next = state.controls.at(-1);
   const toastsBefore = state.toasts.length;
+  const noticesBefore = state.notices.length;
   afterTitle.resolve();
   await settle();
   assert.equal(next.video.children.length, 0, "the late file is not attached to the next title");
   assert.equal(current.video.trackLabelled("late.srt"), undefined);
-  assert.equal(state.toasts.length, toastsBefore, "no notice");
+  assert.equal(state.toasts.length, toastsBefore, "no toast");
+  assert.equal(state.notices.length, noticesBefore, "no notice");
   assert.equal(hooks.subtitleTimingSnapshot().active, null);
   player.close();
 });
@@ -556,11 +567,11 @@ test("the same file again shows its one track, and the same bytes restore their 
   hooks.subtitleTimingAction({ type: "step", deltaSeconds: -0.3 });
   ctx.onSelectSubtitle(null);
   assert.equal(status(), TIMING_COPY.ST_ORIGINAL, "subtitles off");
-  const toasts = state.toasts.length;
+  const notices = state.notices.length;
   ctx.onSubtitleFile(ownFile("Private Name.srt", srt(OWN_CUES)));
   await waitFor(() => video.children[0].track.mode === "showing", "adding it again shows the track already attached");
   assert.equal(video.children.length, 1, "no second track");
-  assert.deepEqual(state.toasts.slice(toasts), [TIMING_COPY.N_FILE_ADDED]);
+  assert.deepEqual(state.notices.slice(notices), [TIMING_COPY.N_FILE_ADDED]);
   assert.equal(status(), fill("ST_HAND", "-0.3"), "its saved timing comes back with it");
   player.close();
 
@@ -587,16 +598,32 @@ test("a title keeps at most eight own files; one more is refused with the limit 
     ctx.onSubtitleFile(file(n));
     await waitFor(() => video.trackLabelled(`own-${n}.srt`)?.track.mode === "showing", `file ${n} shows`);
   }
-  const toasts = state.toasts.length;
+  const notices = state.notices.length;
   ctx.onSubtitleFile(file(8));
-  await waitFor(() => state.toasts.length === toasts + 1, "the ninth file is answered");
-  assert.equal(state.toasts.at(-1), TIMING_COPY.N_SUB_LIMIT);
+  await waitFor(() => state.notices.length === notices + 1, "the ninth file is answered");
+  assert.equal(state.notices.at(-1), TIMING_COPY.N_SUB_LIMIT);
   assert.equal(video.children.length, 8, "nothing more is attached");
   assert.equal(video.trackLabelled("own-7.srt").track.mode, "showing", "the subtitle on screen stays");
   ctx.onSubtitleFile(file(2));
   await waitFor(() => video.trackLabelled("own-2.srt").track.mode === "showing", "a file already kept is shown again");
-  assert.equal(state.toasts.at(-1), TIMING_COPY.N_FILE_ADDED);
+  assert.equal(state.notices.at(-1), TIMING_COPY.N_FILE_ADDED);
   assert.equal(video.children.length, 8);
+  player.close();
+});
+
+test("a notice from the timing machine goes to the timing notice slot, never the stacking toast", async () => {
+  serve("https://subs.test/p/fr.srt", FILE_CUES);
+  await player.play("https://media.test/p.mp4", "P", {
+    subtitles: Promise.resolve([{ id: "fr", lang: "fr", label: "FR", url: "https://subs.test/p/fr.srt" }]),
+  });
+  const video = state.controls.at(-1).video;
+  await waitFor(() => video.children[0]?.track.mode === "showing", "the add-on file shows");
+  const toasts = state.toasts.length;
+  const notices = state.notices.length;
+  assert.equal(hooks.subtitleTimingAction({ type: "toolDelta", tool: "line", deltaSeconds: 0.8 }), true);
+  assert.equal(hooks.subtitleTimingAction({ type: "toolRefused", reason: "N_TAPS_APART" }), true);
+  assert.deepEqual(state.notices.slice(notices), [fill("N_HAND", "+0.8"), TIMING_COPY.N_TAPS_APART]);
+  assert.equal(state.toasts.length, toasts, "no toast");
   player.close();
 });
 
@@ -616,6 +643,7 @@ test("with automatic subtitle timing off the Timing group says so and offers to 
     await waitFor(() => video.children[0]?.track.mode === "showing", "the add-on file shows");
     const cues = await browserLoads(video.children[0]);
     const toasts = state.toasts.length;
+    const notices = state.notices.length;
     assert.equal(status(), TIMING_COPY.ST_ORIGINAL_OFF, "the status line says automatic timing is off");
     assert.equal(cues.reduce((sum, cue) => sum + cue.writes, 0), 0, "nothing automatic touches the file");
 
@@ -625,7 +653,8 @@ test("with automatic subtitle timing off the Timing group says so and offers to 
     assert.equal(rows().includes("R_BACK_AUTO"), false, "no offer of automatic timing the viewer turned off");
     assert.equal(hooks.subtitleTimingAction({ type: "backToAutomatic" }), true);
     assert.equal(status(), TIMING_COPY.ST_ORIGINAL_OFF, "removing the hand timing goes back to the file's own timing");
-    assert.deepEqual(state.toasts.slice(toasts), [], "and claims nothing about automatic timing");
+    assert.deepEqual(state.toasts.slice(toasts), [], "no toast");
+    assert.deepEqual(state.notices.slice(notices), [], "and claims nothing about automatic timing");
     player.close();
 
     updateSettings({ subtitleAutoTiming: true });

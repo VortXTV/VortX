@@ -907,17 +907,17 @@ async function addOwnSubtitleFile(file: SubtitleFileInput): Promise<void> {
   const session = liveSubtitleTiming();
   if (token !== playToken || !session) return;
   if (!result.ok) {
-    controller?.toast(result.reason === "tooBig" ? TIMING_COPY.N_FILE_TOO_BIG : TIMING_COPY.N_FILE_UNREADABLE);
+    controller?.timingNotice(result.reason === "tooBig" ? TIMING_COPY.N_FILE_TOO_BIG : TIMING_COPY.N_FILE_UNREADABLE);
     return;
   }
   const own = session.ownFiles.find((kept) => kept.key === result.sub.key);
   if (!own && session.ownFiles.length >= OWN_FILES_PER_TITLE_MAX) {
-    controller?.toast(TIMING_COPY.N_SUB_LIMIT);
+    controller?.timingNotice(TIMING_COPY.N_SUB_LIMIT);
     return;
   }
   if (!own) subtitleTiming = { ...session, ownFiles: [...session.ownFiles, result.sub] };
   sourceOwnFileSink?.(own ?? result.sub);
-  controller?.toast(TIMING_COPY.N_FILE_ADDED);
+  controller?.timingNotice(TIMING_COPY.N_FILE_ADDED);
 }
 
 /** Attach an own file's track to a source's video, after every add-on track, starting disabled. Its source is
@@ -1061,7 +1061,7 @@ function dispatchTiming(event: TimingEvent): void {
 }
 
 /** One effect on the web player: delay and mount change what the rewrite applies; save and forget go to
- *  the profile's timing store; a notice is a toast. Attempts and community posting cannot occur here. */
+ *  the profile's timing store; a notice goes to the timing notice slot. Attempts and community posting cannot occur here. */
 function runTimingEffect(session: SubtitleTimingSession, effect: TimingEffect): SubtitleTimingSession {
   switch (effect.effect) {
     case "resetDelay":
@@ -1076,7 +1076,7 @@ function runTimingEffect(session: SubtitleTimingSession, effect: TimingEffect): 
       return ratio ? { ...session, mount: { key: effect.subtitleKey, ratioId: ratio.id } } : session;
     }
     case "showNotice":
-      controller?.toast(effect.text);
+      controller?.timingNotice(effect.text);
       return session;
     case "save":
       saveTiming(timingKey(session.resumeId, effect.subtitleKey), effect.record);

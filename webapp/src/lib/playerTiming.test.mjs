@@ -28,7 +28,7 @@ globalThis.window = { setTimeout: () => 0, clearTimeout: () => {} };
 
 const { mountControls } = await import("./playerControls.ts");
 const { initialTiming, reduceTiming, statusText } = await import("./subtitleTiming.ts");
-const { TIMING_COPY } = await import("./subtitleTimingContract.ts");
+const { NOTICE_SECONDS, TIMING_COPY } = await import("./subtitleTimingContract.ts");
 
 const CONTEXT = { settingOn: true, communityGate: false, playerCanCheck: false, delayAvailable: true, postsCommunity: false };
 const fill = (id, values) => Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, value), TIMING_COPY[id]);
@@ -74,6 +74,8 @@ function mount(cues, { key = "addon:one", onSubtitleFile } = {}) {
     setActive(next) { active = next; },
     status: () => statusText(machine),
     toasts: () => host.querySelectorAll(".pl-flash").map((toast) => toast.textContent),
+    /** The timing notices on screen: the one slot's text while it shows. */
+    timingNotices: () => host.querySelectorAll(".pl-timing-notice:not([hidden])").map((notice) => notice.textContent),
     openMenu() { if (menu.hidden) host.querySelector("#pl-subs-btn").click(); },
     row: (id) => menu.querySelector(`[data-action="player-timing"][data-value="${id}"]`),
     rows: () => menu.querySelectorAll('[data-action="player-timing"]').map((row) => row.dataset.value),
@@ -216,7 +218,8 @@ test("two matched lines far enough apart apply the frame rate fix they measure, 
   ui.line(1).click();
   assert.deepEqual(ui.actions.slice(1), [{ type: "chooseRatio", ratioId: "r25_24" }, { type: "step", deltaSeconds: -4.2 }]);
   assert.equal(ui.status(), fill("ST_HAND_RATIO", { d: "+0.0", label: "25 to 24 fps" }));
-  assert.deepEqual(ui.toasts(), [fill("N_RATIO", { label: "25 to 24 fps" })]);
+  assert.deepEqual(ui.timingNotices(), [fill("N_RATIO", { label: "25 to 24 fps" })], "the frame rate notice is a timing notice");
+  assert.deepEqual(ui.toasts(), [], "never the frame-grab toast");
 
   ui.openMenu();
   ui.row("R_RATIO").click();
@@ -278,6 +281,64 @@ test("the ear bar: two buttons by pointer, Mark and a question by keyboard, refu
   assert.deepEqual(ui.actions.at(-1), { type: "toolRefused", reason: "N_TAPS_APART" }, "a seek between the presses");
   assert.equal(ui.notices.filter((text) => text === TIMING_COPY.N_TAPS_APART).length, 2);
   ui.dispose();
+});
+
+/** A clock for window timers: `advance(ms)` runs every timer that falls due, in order. */
+function withClock(run) {
+  const realWindow = globalThis.window;
+  const timers = new Map();
+  let now = 0;
+  let nextId = 1;
+  globalThis.window = {
+    setTimeout(callback, delay = 0) { const id = nextId++; timers.set(id, { at: now + delay, callback }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  const advance = (ms) => {
+    const until = now + ms;
+    for (;;) {
+      const due = [...timers.entries()].filter(([, timer]) => timer.at <= until).sort(([, a], [, b]) => a.at - b.at)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      now = due[1].at;
+      due[1].callback();
+    }
+    now = until;
+  };
+  try {
+    run(advance);
+  } finally {
+    globalThis.window = realWindow;
+  }
+}
+
+test("timing notices share one quiet slot: the newest replaces the older, and each shows for NOTICE_SECONDS", () => {
+  withClock((advance) => {
+    const ui = mount(LINES);
+    const slots = () => ui.host.querySelectorAll(".pl-timing-notice");
+    assert.equal(slots().length, 1, "one slot, built with the controls");
+    const slot = slots()[0];
+    assert.equal(slot.getAttribute("role"), "status");
+    assert.equal(slot.getAttribute("aria-live"), "polite");
+    assert.equal(slot.hidden, true, "nothing to say yet");
+
+    ui.controller.timingNotice(TIMING_COPY.N_FILE_ADDED);
+    assert.deepEqual(ui.timingNotices(), [TIMING_COPY.N_FILE_ADDED]);
+    advance(1_000);
+    ui.controller.timingNotice(fill("N_HAND", { d: "+0.8" }));
+    assert.equal(slots().length, 1, "a second notice never adds an element");
+    assert.deepEqual(ui.timingNotices(), [fill("N_HAND", { d: "+0.8" })], "the newer notice replaces the older one");
+    assert.deepEqual(ui.toasts(), [], "no stacking toast");
+    advance(NOTICE_SECONDS * 1000 - 1);
+    assert.equal(slot.hidden, false, "the older notice's timer no longer runs: the newer one gets its full time");
+    advance(1);
+    assert.equal(slot.hidden, true, "gone after NOTICE_SECONDS");
+    assert.deepEqual(ui.timingNotices(), []);
+
+    ui.controller.timingNotice(TIMING_COPY.N_TAPS_APART);
+    ui.dispose();
+    advance(NOTICE_SECONDS * 1000);
+    assert.equal(slot.hidden, true, "closed controls leave no notice behind");
+  });
 });
 
 test("a timing tool opened for one subtitle closes with no change when another shows", () => {

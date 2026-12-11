@@ -29,7 +29,7 @@ const mocks = {
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
   "./playerControls": `export function mountControls(host, video, ctx) {
-    const control = { ctx, video, hls: undefined, disposed: false, setHls(value) { this.hls = value; }, dispose() { this.disposed = true; }, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {}, consumeAutoMuted() { return false; }, toast() {}, notice() {}, setSkipSegments() {} };
+    const control = { ctx, video, hls: undefined, disposed: false, setHls(value) { this.hls = value; }, dispose() { this.disposed = true; }, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {}, consumeAutoMuted() { return false; }, toast() {}, timingNotice() {}, notice() {}, setSkipSegments() {} };
     globalThis.__playerSourceFence.controls.push(control); return control;
   }`,
 };

@@ -241,7 +241,8 @@ export interface TimingSurfaceOptions {
   readonly snapshot: () => TimingSnapshot | null;
   /** Ask the player for a timing change; false when nothing changed. */
   readonly act: (action: TimingAction) => boolean;
-  readonly toast: (text: string) => void;
+  /** Show a timing notice in the player's notice slot. */
+  readonly notice: (text: string) => void;
   /** Redraw the Subtitles menu if it is open. */
   readonly renderMenu: () => void;
   readonly closeMenus: () => void;
@@ -391,7 +392,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     if (!options.act({ type: "chooseRatio", ratioId: ratio.id })) return false;
     const kept = tenthsOf(handOf(options.snapshot()?.state ?? snapshot.state));
     options.act({ type: "step", deltaSeconds: (target - kept) / 10 });
-    options.toast(copyText("N_RATIO", { label: ratio.label }));
+    options.notice(copyText("N_RATIO", { label: ratio.label }));
     return true;
   }
 

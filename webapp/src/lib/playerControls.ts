@@ -4,7 +4,7 @@ import { escapeHtml } from "./dom";
 import { getSettings, updateSettings } from "./settings";
 import { skipLabel } from "./skip";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
-import { TIMING_COPY } from "./subtitleTimingContract";
+import { NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
 
 // A full custom control chrome for the web player's <video>, replacing the bare native controls. Built in
 // the app's vanilla-DOM idiom (no player library, so ~0 extra bundle and it matches the design tokens):
@@ -49,6 +49,8 @@ const SUB_SIZES: Array<{ label: string; scale: number }> = [
   { label: "Huge", scale: 1.6 },
 ];
 const HIDE_AFTER_MS = 3000;
+/** How long a subtitle timing notice stays on screen (design 5.10). */
+const TIMING_NOTICE_MS = NOTICE_SECONDS * 1000;
 
 /** A known segment in seconds. Its kind controls the skip button label, not playback completion. */
 export interface SkipSegment {
@@ -88,6 +90,9 @@ export interface PlayerController {
   consumeAutoMuted(): boolean;
   /** Show a transient toast (e.g. an honest "switched source" message). */
   toast(msg: string): void;
+  /** Show a subtitle timing notice (design 5.10) in its one quiet slot for NOTICE_SECONDS. A newer notice
+   *  replaces the one showing and gets its own full time. */
+  timingNotice(text: string): void;
   /** Update the Timing group's status line, and close a timing tool opened for a subtitle no longer showing. */
   setTimingStatus(text: string): void;
   /** Show (or update) a persistent on-player notice - the honest "browser can't decode this audio" message. */
@@ -197,6 +202,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-menu" id="pl-menu-settings" role="menu" hidden></div>
       <div class="pl-menu" id="pl-menu-subs" role="menu" hidden></div>
       <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>
+      <div class="pl-timing-notice" id="pl-timing-notice" role="status" aria-live="polite" hidden></div>
       ${ctx.onSubtitleFile ? '<input class="pl-subfile" id="pl-subfile" type="file" hidden tabindex="-1" aria-hidden="true">' : ""}`;
   host.appendChild(stageRoot);
   // Set the (untrusted, add-on-supplied) title as plain text so it can never be reinterpreted as HTML.
@@ -213,6 +219,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const settingsMenu = $("pl-menu-settings")!;
   const subsMenu = $("pl-menu-subs")!;
   const earBar = $("pl-earbar")!;
+  const timingNoticeEl = $("pl-timing-notice")!;
 
   const PLAY = icon("play") || "►";
   const PAUSE = icon("pause") || "❚❚";
@@ -458,7 +465,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     earBar,
     snapshot: () => ctx.timing?.() ?? null,
     act: (action) => ctx.onTimingAction?.(action) ?? false,
-    toast: (text) => flash(text),
+    notice: (text) => showTimingNotice(text),
     renderMenu: () => {
       if (openMenu === "subs") buildSubsMenu();
     },
@@ -620,6 +627,23 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     window.setTimeout(() => n.remove(), 2600);
   };
 
+  // ---- subtitle timing notice (design 5.10) ----
+  // One quiet slot, set as plain text: a newer notice replaces the one showing and restarts the one timer, so
+  // two notices close together never draw on top of each other.
+  let timingNoticeTimer = 0;
+  const hideTimingNotice = () => {
+    window.clearTimeout(timingNoticeTimer);
+    timingNoticeTimer = 0;
+    timingNoticeEl.hidden = true;
+    timingNoticeEl.textContent = "";
+  };
+  const showTimingNotice = (text: string) => {
+    window.clearTimeout(timingNoticeTimer);
+    timingNoticeEl.textContent = text;
+    timingNoticeEl.hidden = false;
+    timingNoticeTimer = window.setTimeout(hideTimingNotice, TIMING_NOTICE_MS);
+  };
+
   // ---- persistent notice (D honesty floor) ----
   // A centered, non-blocking card that stays put (unlike the transient toast) - used when every source left
   // in the chain plays silently, so we're honest instead of running on in silence. Set as plain text.
@@ -774,6 +798,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     toast(msg: string) {
       flash(msg);
     },
+    timingNotice(text: string) {
+      showTimingNotice(text);
+    },
     setTimingStatus(text: string) {
       timing.setStatus(text);
     },
@@ -788,6 +815,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.clearTimeout(hideTimer);
       window.clearTimeout(sleepTimer);
       window.clearTimeout(tapTimer);
+      hideTimingNotice();
       document.removeEventListener("keydown", onDocKeydown, true);
       subtitleFileInput?.removeEventListener("change", onSubtitleFilePicked);
       host.removeEventListener("dragover", onFileDragOver);
