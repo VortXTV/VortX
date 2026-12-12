@@ -10,9 +10,10 @@ import os
 /// on the app-owned add-on NAME (`manifest.name`, identical in the preload's groups and the engine's) rather
 /// than on `bingeGroup` structure, which `SourceIndexContract` forbids parsing.
 ///
-/// An automatic episode transition must respect the known add-on, release and source class.
-/// A manual source choice can replace them. When playback starts without a remembered
-/// selection, seed it from the accepted file. Never learn a different release from failover.
+/// An automatic episode transition must respect the known add-on, release and source class. Every accepted
+/// first frame anchors them to the source on screen: a viewer's pick seeds the add-on, release, class and
+/// floor, and an automatic first frame from another add-on or release (a fallback, a failover hop, Watch Now)
+/// re-anchors them, so the binge follows what is actually watched (`recordWatchedClass`).
 /// Audio and decoded dimensions also come from accepted playback. Writes here
 /// deliberately do NOT call `StreamRanking.invalidateCaches()`: the sticky preference is applied OUTSIDE the
 /// score memo, so the memo stays valid and the 32768-entry cache that exists to keep re-ranks off the main
@@ -210,10 +211,12 @@ enum SeriesSourceSticky {
 
     /// Capture the accepted episode in one owner turn: the binge follows what is on screen. A first frame
     /// from another add-on or release, automatic or chosen, re-anchors the add-on, release, class and floor
-    /// to that source, so a stale remembered pick never steers the next episode away from it. The new
-    /// anchor's floor is its label, raised by its decoded picture (a viewer's pick takes the decoded picture
-    /// outright). On the anchored release, decoded dimensions override a chosen label, and an automatic
-    /// episode may raise the floor but never lower it. A source with no known add-on is not anchorable: it
+    /// to that source, so a stale remembered pick never steers the next episode away from it. A viewer's pick
+    /// takes its decoded picture as the floor (its label when the size is unknown). An automatic anchor's
+    /// floor is the picture actually watched, never above its own label, so the release on screen stays
+    /// admissible and passes the decoded check on its next episode; with no known size it keeps the watched
+    /// floor and only a first anchor takes its label. On the anchored release an automatic episode may raise
+    /// the floor, up to its label, but never lower it. A source with no known add-on is not anchorable: it
     /// can record its class under the class rule, but an automatic one never moves the floor.
     @MainActor @discardableResult
     static func recordWatchedClass(seriesKey: String, watchedClass: WatchedClass, explicit: Bool,
@@ -224,14 +227,15 @@ enum SeriesSourceSticky {
         let previous = existing[seriesKey]
         var choice = previous ?? Choice(addon: nil, bingeGroup: nil, ts: Date())
         let decoded = decodedResolution.flatMap { $0 > 0 ? $0 : nil }
+        let label = labelResolution.flatMap { $0 > 0 ? $0 : nil }
         let release = bingeGroup.flatMap { $0.isEmpty ? nil : $0 }
         switch anchorChange(choice, addon: addon, bingeGroup: release) {
         case .reanchor(let addon):
             choice.addon = addon
             choice.bingeGroup = release
             choice.watchedClass = watchedClass
-            let label = labelResolution.flatMap { $0 > 0 ? $0 : nil }
-            choice.resolution = decoded.map { explicit || $0 > floorLines(label) ? $0 : label } ?? label
+            choice.resolution = explicit ? (decoded ?? label)
+                : anchoredFloor(decoded: decoded, label: label, watched: choice.resolution)
         case .sameSource:
             if choice.bingeGroup?.isEmpty != false, let release { choice.bingeGroup = release }
             fallthrough
@@ -240,8 +244,9 @@ enum SeriesSourceSticky {
                 choice.watchedClass = watchedClass
             }
             let anchored = explicit || addon.map { !$0.isEmpty } == true
-            if anchored, let decoded, explicit || decoded > floorLines(choice.resolution) {
-                choice.resolution = decoded
+            let watched = explicit ? decoded : decoded.map { lower($0, label) }
+            if anchored, let watched, explicit || floorLines(watched) > floorLines(choice.resolution) {
+                choice.resolution = watched
             }
         }
         guard previous?.watchedClass != choice.watchedClass || previous?.resolution != choice.resolution
@@ -272,6 +277,20 @@ enum SeriesSourceSticky {
     /// Lines of a recorded floor, with the 4000 sentinel read as 2160 and no floor as zero.
     private static func floorLines(_ resolution: Int?) -> Int {
         resolution == 4000 ? 2160 : (resolution ?? 0)
+    }
+
+    /// The lower of a resolution and an optional cap, by lines; no cap leaves it as is.
+    private static func lower(_ resolution: Int, _ cap: Int?) -> Int {
+        guard let cap else { return resolution }
+        return floorLines(cap) < floorLines(resolution) ? cap : resolution
+    }
+
+    /// An automatic new anchor's floor: its decoded picture capped at its label; with no known size, the
+    /// watched floor capped at its label, or the label alone when nothing was watched yet.
+    private static func anchoredFloor(decoded: Int?, label: Int?, watched: Int?) -> Int? {
+        if let decoded { return lower(decoded, label) }
+        guard let watched else { return label }
+        return lower(watched, label)
     }
 
     /// The remembered pick for `seriesKey`, in the shape `StreamRanking.best` / `rankedCandidates` take.
