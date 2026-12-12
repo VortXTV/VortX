@@ -23,3 +23,8 @@ xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors 
   app/Tests/PreparedTransportPolicyTests.swift \
   -o "$test_dir/policy"
 "$test_dir/policy"
+
+xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  app/Tests/BingeFinalTransportWiringTests.swift \
+  -o "$test_dir/wiring"
+"$test_dir/wiring"

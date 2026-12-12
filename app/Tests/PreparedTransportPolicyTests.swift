@@ -136,6 +136,13 @@ struct PreparedTransportPolicyTests {
                                                                     requestHeaders: nil, rawTorrent: false),
                "raw torrents, headered links, local links and files are not")
 
+        // Apple TV refreshes once near the credits unless the warm captured moments ago.
+        expect(PreparedTransportPolicy.nearCreditsRefreshDue(capturedAt: nil, now: now)
+                   && PreparedTransportPolicy.nearCreditsRefreshDue(capturedAt: now.addingTimeInterval(-120), now: now)
+                   && PreparedTransportPolicy.nearCreditsRefreshDue(capturedAt: now.addingTimeInterval(5), now: now)
+                   && !PreparedTransportPolicy.nearCreditsRefreshDue(capturedAt: now.addingTimeInterval(-119), now: now),
+               "a capture under two minutes old is fresh; none, older or from a moved clock is refreshed")
+
         // One fallback to the add-on link, only for the load that opened the captured URL.
         var fallback = PreparedTransportFallback<Int>()
         expect(!fallback.takeFallback(failedOwner: 1, hasStartedPlaying: false), "nothing armed, no fallback")

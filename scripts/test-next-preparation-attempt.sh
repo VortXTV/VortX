@@ -6,6 +6,12 @@ mkdir -p app/build
 test_dir=$(mktemp -d app/build/next-preparation-attempt.XXXXXX)
 
 test_source=app/Tests/NextEpisodePreparationAttemptTests.swift
+# Pure shared helpers the preparer calls. The test doubles BoundedRangeWarmup, so no request leaves the process.
+shared_sources=(
+  app/Sources/Player/StreamRequestHeaderPolicy.swift
+  app/Sources/Player/PlayerMediaRequestIdentity.swift
+  app/SourcesShared/PreparedTransportPolicy.swift
+)
 owner_source=app/SourcesShared/NextEpisodePreparationAttemptOwner.swift
 current_source=app/SourcesiOS/iOSNextEpisodePreparer.swift
 baseline_source="$test_dir/iOSNextEpisodePreparer.baseline.swift"
@@ -38,7 +44,7 @@ git show f9c45518b:app/SourcesiOS/iOSNextEpisodePreparer.swift \
   >"$baseline_source"
 
 printf '%s\n' '--- baseline negative control (f9c45518b) ---'
-compile "$test_dir/baseline" "$baseline_source" "$test_source"
+compile "$test_dir/baseline" "$baseline_source" "${shared_sources[@]}" "$test_source"
 if run_test "$test_dir/baseline"; then
   printf '%s\n' 'FAIL baseline unexpectedly passed the held-cancellation race'
   exit 1
@@ -51,6 +57,6 @@ fi
 printf '%s\n' 'PASS baseline fails the ownership regression as expected'
 
 printf '%s\n' '--- current production implementation ---'
-compile "$test_dir/current" "$owner_source" "$current_source" "$test_source"
+compile "$test_dir/current" "$owner_source" "$current_source" "${shared_sources[@]}" "$test_source"
 run_test "$test_dir/current"
 printf 'Receipts: %s\n' "$test_dir"

@@ -67,11 +67,16 @@ struct PlaybackMeta: Sendable {
     let episode: Int?
 }
 
+struct CoreStreamBehaviorHints: Sendable, Equatable {
+    var videoSize: Int64? = nil
+}
+
 struct CoreStream: Sendable, Equatable {
     let id: String
     let url: URL?
     let requestHeaders: [String: String]?
     let fixtureVideoID: String
+    var behaviorHints: CoreStreamBehaviorHints? = nil
 }
 
 struct CoreStreamSourceGroup: Sendable {
@@ -116,6 +121,7 @@ struct PlayerEpisodeStream: Sendable {
     // Mirrors production: a defaulted last field, so the baseline preparer's initializer still compiles.
     var supplyingAddon: String? = nil
     var preparedAlternatives: [CoreStreamSourceGroup] = []
+    var transport: PreparedTransport? = nil
 }
 
 enum PreparedEpisodeRewarm: Sendable {
@@ -641,9 +647,29 @@ enum BoundedRangeWarmup {
     }
     enum WarmupError: Error, Equatable {
         case rangeNotHonored(statusCode: Int)
+        case transport
     }
     struct Receipt: Sendable {
+        struct Hop: Sendable {
+            let statusCode: Int
+            let fromHost: String
+            let toHost: String
+        }
+        var statusCode: Int? = nil
+        var hops: [Hop] = []
+        var finalURL: URL? = nil
+        var contentType: String? = nil
+        var totalLength: Int? = nil
         var logFields: String { "-" }
+        static func mediaType(_ raw: String?) -> String? { raw }
+    }
+    struct Probe: Sendable {
+        let result: Swift.Result<Result, WarmupError>
+        let receipt: Receipt
+    }
+    // Inert: the fixture never warms a real link, so every probe proves nothing.
+    static func probe(_ request: URLRequest, limit: Int) async -> Probe {
+        Probe(result: .failure(.transport), receipt: Receipt())
     }
     static func fetch(_ request: URLRequest, limit: Int,
                       report: (@Sendable (Receipt) -> Void)? = nil) async throws -> Result { .init() }
