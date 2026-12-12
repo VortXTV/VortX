@@ -9068,13 +9068,25 @@ struct PlayerScreen: View {
                 invalidatePreparedEpisode(reason: "raw torrent rewarm refused", resetAttemptPolicy: false)
                 return
             }
-            if attempt.refreshesReadyValue, let status = rewarmOutcome?.failureStatus,
-               PreparedEpisodeRewarmPolicy.provesDeadLink(statusCode: status) {
-                // The retained link answered with a definite HTTP error. Drop it so the advance resolves cold
-                // instead of loading a dead link; no new preparation runs for this target.
-                nextEpisodeAttemptPolicy.retainedValueDied()
-                invalidatePreparedEpisode(reason: "rewarm dead link status=\(status)", resetAttemptPolicy: false)
-                return
+            if attempt.refreshesReadyValue, let status = rewarmOutcome?.failureStatus {
+                let target = VXProbeRedaction.identityToken(nextID)
+                switch nextEpisodeAttemptPolicy.rewarmRefused(attempt, statusCode: status,
+                                                              now: ProcessInfo.processInfo.systemUptime) {
+                case .deadLink:
+                    // The server says the retained link is gone (404, 410, or a 403 its second probe
+                    // repeated). Drop it so the advance resolves cold instead of loading a dead link; no new
+                    // preparation runs for this target.
+                    nextEpisodeAttemptPolicy.retainedValueDied()
+                    invalidatePreparedEpisode(reason: "rewarm dead link status=\(status)", resetAttemptPolicy: false)
+                    return
+                case .retryScheduled(let at):
+                    // A busy or failing server (or a first 403) says nothing about the link: keep the value
+                    // and warm it once more after the backoff.
+                    let retryIn = Int((at - ProcessInfo.processInfo.systemUptime).rounded())
+                    DiagnosticsLog.log("binge", "next prepare rewarm transient status=\(status) target=\(target) attempt=\(attempt.sequence) retryInS=\(retryIn)")
+                case .kept:
+                    DiagnosticsLog.log("binge", "next prepare rewarm kept status=\(status) target=\(target) attempt=\(attempt.sequence)")
+                }
             }
             guard accepted, completion == .ready, let result else {
                 retirePreparedTorrentEngine(result?.torrentPreparationLease, reason: "rejected completion")

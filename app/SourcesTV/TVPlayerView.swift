@@ -11791,6 +11791,10 @@ struct TVPlayerView: View {
         var torrentWarmed = false
         /// Its one near-credits keep warm has been issued.
         var torrentKeptWarm = false
+        /// The one retry of a transport warm that a busy server (or a first 403) refused.
+        var warmRefusalRetry = PreparedEpisodeRewarmPolicy.RetryBudget()
+        /// The warm in flight is the second probe of a 403.
+        var warmConfirmsForbidden = false
     }
 
     private struct PreloadResolution: Sendable {
@@ -12355,7 +12359,15 @@ struct TVPlayerView: View {
             position: currentTime,
             duration: duration
         ) else { return }
-        guard let pre = preloaded, warmedID != pre.episodeID else { return }
+        guard var held = preloaded else { return }
+        if warmedID == held.episodeID {
+            // A refused warm left one retry behind it; run it once its backoff has passed.
+            let now = ProcessInfo.processInfo.systemUptime
+            guard let confirmsForbidden = held.warmRefusalRetry.takeDueRetry(now: now) else { return }
+            held.warmConfirmsForbidden = confirmsForbidden
+            preloaded = held
+        }
+        let pre = held
         guard preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else {
             invalidateNextEpisodePreparation(reason: "retained warm owner changed")
             return
@@ -12528,9 +12540,25 @@ struct TVPlayerView: View {
                     discardPreparedEpisode(pre, reason: "failed raw torrent warm")
                     if reopened { preloadNextIfNeeded() }
                 } else if case BoundedRangeWarmup.WarmupError.rangeNotHonored(let status) = error,
-                          PreparedEpisodeRewarmPolicy.provesDeadLink(statusCode: status) {
-                    // Leave selection spent. Only a cold advance may resolve another URL.
-                    discardPreparedEpisode(pre, reason: "dead prepared link")
+                          var held = preloaded {
+                    switch held.warmRefusalRetry.refused(statusCode: status,
+                                                         confirmingForbidden: pre.warmConfirmsForbidden,
+                                                         now: ProcessInfo.processInfo.systemUptime) {
+                    case .deadLink:
+                        // 404, 410, or a 403 its second probe repeated. Leave selection spent. Only a cold
+                        // advance may resolve another URL.
+                        discardPreparedEpisode(pre, reason: "dead prepared link")
+                    case .retryScheduled(let at):
+                        // A busy or failing server (or a first 403) says nothing about the link. Keep the pick
+                        // and warm it once more after the backoff (the tick calls warmNextIfReady).
+                        preloaded = held
+                        let retryIn = Int((at - ProcessInfo.processInfo.systemUptime).rounded())
+                        DiagnosticsLog.log("binge", "preload warm transient status=\(status) target=\(id) retryInS=\(retryIn)")
+                    case .kept:
+                        held.warmConfirmsForbidden = false
+                        preloaded = held
+                        DiagnosticsLog.log("binge", "preload warm kept status=\(status) target=\(id)")
+                    }
                 }
                 // A timeout or ignored Range cannot disprove a direct link. Leave the pick in place.
             }

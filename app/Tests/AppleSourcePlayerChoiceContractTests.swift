@@ -283,7 +283,8 @@ private enum AppleSourcePlayerChoiceContractTests {
               ordered([
                 "private func warmNextIfReady()",
                 "NextEpisodePreloadPolicy.isTransportWarmEligible(",
-                "guard let pre = preloaded, warmedID != pre.episodeID else { return }",
+                "guard var held = preloaded else { return }",
+                "guard let confirmsForbidden = held.warmRefusalRetry.takeDueRetry(now: now) else { return }",
                 "warmedID = pre.episodeID"
               ], in: tvPlayer))
         let tvStall = section(tvPlayer, from: "private func recoverFromStall", to: "private func reloadAtPlayhead")

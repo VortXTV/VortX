@@ -116,12 +116,87 @@ struct PreparedSourceIdentity: Equatable, Sendable {
 
 /// Outcome rules for re-warming a retained next-episode value in place.
 enum PreparedEpisodeRewarmPolicy {
-    /// A definite HTTP error on the same-source re-warm proves the retained link dead, so the value is dropped
-    /// and the advance resolves cold. A timeout, a cancellation, a transport error or a server that ignored the
-    /// range (200) proves nothing, and the retained value is kept.
-    static func provesDeadLink(statusCode: Int?) -> Bool {
-        guard let statusCode else { return false }
-        return (400...599).contains(statusCode)
+    /// What one refused warm of a retained link says about that link.
+    enum Verdict: Equatable, Sendable {
+        /// 404 or 410: the link is gone. The value is dropped and the advance resolves cold.
+        case dead
+        /// 403: dead only when a second probe answers 403 again. One refusal can be a busy edge or a rate
+        /// limit that answers 403.
+        case deadIfConfirmed
+        /// 408, 425, 429 or any 5xx: the server is busy or failing, not the link. The value is kept and
+        /// warmed once more after a backoff (2026-12-13: one 429 or 503 on the 75 percent rewarm dropped the
+        /// prepared episode, blocked further preparation, and the advance resolved cold).
+        case transient
+        /// No status (a timeout, a cancellation, a transport error) or any other status, a server that
+        /// ignored the range (200) included: proves nothing, and the value is kept.
+        case inconclusive
+    }
+
+    static func verdict(statusCode: Int?) -> Verdict {
+        guard let statusCode else { return .inconclusive }
+        switch statusCode {
+        case 404, 410: return .dead
+        case 403: return .deadIfConfirmed
+        case 408, 425, 429, 500...599: return .transient
+        default: return .inconclusive
+        }
+    }
+
+    /// What the player does after one refused warm of a retained value.
+    enum Refusal: Equatable, Sendable {
+        /// Drop the value; no further preparation runs for the target.
+        case deadLink
+        /// Keep the value and warm it once more at `at` (policy clock).
+        case retryScheduled(at: TimeInterval)
+        /// Keep the value; nothing else runs.
+        case kept
+    }
+
+    /// The one retry a target gets after a refused warm of its retained value. A transient status and a first
+    /// 403 share it, so a link is never probed more than twice for one target.
+    struct RetryBudget: Equatable, Sendable {
+        /// Backoff before the retry: long enough for a rate limit or a restarting server, short enough to land
+        /// well inside the last three minutes the rewarm window covers.
+        static let delay: TimeInterval = 20
+
+        private(set) var retryAt: TimeInterval?
+        private(set) var retryConfirmsForbidden = false
+        private(set) var spent = false
+
+        /// `confirmingForbidden` says the refused warm was itself the second probe of an earlier 403.
+        mutating func refused(statusCode: Int?, confirmingForbidden: Bool, now: TimeInterval) -> Refusal {
+            switch PreparedEpisodeRewarmPolicy.verdict(statusCode: statusCode) {
+            case .dead:
+                return .deadLink
+            case .deadIfConfirmed:
+                return confirmingForbidden ? .deadLink : scheduleRetry(confirmsForbidden: true, now: now)
+            case .transient:
+                return scheduleRetry(confirmsForbidden: false, now: now)
+            case .inconclusive:
+                return .kept
+            }
+        }
+
+        /// Consumes a retry that is due: true when it is the 403 confirmation, nil when none is due.
+        mutating func takeDueRetry(now: TimeInterval) -> Bool? {
+            guard let retryAt, now >= retryAt else { return nil }
+            self.retryAt = nil
+            return retryConfirmsForbidden
+        }
+
+        /// The retained value died or was replaced: nothing stays scheduled.
+        mutating func cancel() {
+            retryAt = nil
+            retryConfirmsForbidden = false
+        }
+
+        private mutating func scheduleRetry(confirmsForbidden: Bool, now: TimeInterval) -> Refusal {
+            guard !spent else { return .kept }
+            spent = true
+            retryAt = now + Self.delay
+            retryConfirmsForbidden = confirmsForbidden
+            return .retryScheduled(at: now + Self.delay)
+        }
     }
 }
 
@@ -139,6 +214,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         /// True for a re-warm or freshness refresh of a value that is already ready.
         let refreshesReadyValue: Bool
         let deadline: TimeInterval
+        /// True for the second probe of a retained link that answered 403; a second 403 proves it dead.
+        var confirmsForbidden = false
 
         func preparationRequest(
             protectedTorrentHash: String?,
@@ -185,6 +262,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     static let preparedValueMaxAge: TimeInterval = 30 * 60
     static let refreshRetryDelay: TimeInterval = 120
     static let maxRefreshFailures = 2
+    /// Backoff before the one retry of a rewarm that a busy server refused.
+    static let rewarmRetryDelay = PreparedEpisodeRewarmPolicy.RetryBudget.delay
 
     private(set) var targetEpisodeID: String?
     private(set) var activeAttempt: Attempt?
@@ -199,6 +278,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     private(set) var torrentKeepWarmSettled = false
     private(set) var refreshDue = false
     private(set) var refreshFailures = 0
+    /// The one retry this target gets after a refused rewarm (a busy server, or a 403 to confirm).
+    private(set) var rewarmRetry = PreparedEpisodeRewarmPolicy.RetryBudget()
     private var nextSequence = 0
 
     static func isCommitted(position: Double, duration: Double) -> Bool {
@@ -293,6 +374,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     /// for this target, so the advance resolves cold instead of loading a dead link or re-selecting early.
     mutating func retainedValueDied() {
         activeAttempt = nil
+        rewarmRetry.cancel()
         ready = false
         readyAt = nil
         refreshDue = false
@@ -310,6 +392,10 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         now: TimeInterval,
         retainedIsRawTorrent: Bool
     ) -> Attempt? {
+        if let confirmsForbidden = rewarmRetry.takeDueRetry(now: now) {
+            return launch(target: target, nearCredits: false, refresh: true, now: now,
+                          confirmsForbidden: confirmsForbidden)
+        }
         if let nextRetryAt, now < nextRetryAt { return nil }
         // A raw torrent's engine holds no demand once a warm read ends, so its peers idle until the advance
         // opens it. One same-source re-warm inside the near-credits window reads the head again and a bounded
@@ -340,7 +426,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         target: String,
         nearCredits: Bool,
         refresh: Bool,
-        now: TimeInterval
+        now: TimeInterval,
+        confirmsForbidden: Bool = false
     ) -> Attempt {
         nextSequence += 1
         let attempt = Attempt(
@@ -348,10 +435,19 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
             sequence: nextSequence,
             nearCredits: nearCredits,
             refreshesReadyValue: refresh,
-            deadline: now + NextEpisodePreparationBudget.attemptTimeout
+            deadline: now + NextEpisodePreparationBudget.attemptTimeout,
+            confirmsForbidden: confirmsForbidden
         )
         activeAttempt = attempt
         return attempt
+    }
+
+    /// A completed rewarm of the ready value was refused with `statusCode`. A 404 or 410, or a 403 its second
+    /// probe repeated, is a dead link (the caller drops the value with `retainedValueDied`). A busy server or a
+    /// first 403 keeps the value and schedules this target's one retry; anything else keeps it as it is.
+    mutating func rewarmRefused(_ attempt: Attempt, statusCode: Int?, now: TimeInterval) -> PreparedEpisodeRewarmPolicy.Refusal {
+        guard attempt.refreshesReadyValue, targetEpisodeID == attempt.targetEpisodeID, ready else { return .kept }
+        return rewarmRetry.refused(statusCode: statusCode, confirmingForbidden: attempt.confirmsForbidden, now: now)
     }
 
     mutating func complete(
@@ -403,6 +499,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         torrentKeepWarmSettled = false
         refreshDue = false
         refreshFailures = 0
+        rewarmRetry = PreparedEpisodeRewarmPolicy.RetryBudget()
         nextSequence = 0
     }
 
