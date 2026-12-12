@@ -1,8 +1,15 @@
 package com.vortx.android.player
 
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
+import com.vortx.android.sources.SeriesSourceSticky
 import java.io.File
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -31,6 +38,21 @@ class BingeQualityAdmissionTest {
         assertTrue(rejects(640, 480, floor = 576))
         assertFalse(rejects(3840, 1600, floor = 4000))
         assertFalse(rejects(1920, 1080, floor = 1080))
+    }
+
+    @Test
+    fun anUltrawideFileKeepsItsHeightRungAndNeverRaisesTheFloorPastIt() {
+        assertEquals("2560x1080 is a 1080p release, not 1440", 1080, BingeQualityAdmission.decodedResolutionClass(2560, 1080))
+        assertEquals(2160, BingeQualityAdmission.decodedResolutionClass(3840, 1600))
+        assertEquals(720, BingeQualityAdmission.decodedResolutionClass(1280, 534))
+        assertEquals(1440, BingeQualityAdmission.decodedResolutionClass(2560, 1440))
+        assertEquals(480, BingeQualityAdmission.decodedResolutionClass(854, 480))
+        val floor = requireNotNull(SeriesSourceSticky.decodedTier(BingeQualityAdmission.decodedResolutionClass(2560, 1080)))
+        assertEquals(1080, floor)
+        assertFalse("the next 1920x1080 episode still passes", rejects(1920, 1080, floor = floor))
+        val nextEpisode = StreamSource("ultrawide-next", "Aggregator", "Show S01E02 1080p WEB UW", url = "https://debrid.invalid/2")
+        assertTrue("the release's own next episode is still admitted",
+            StreamRanking.admitsBingeSource(nextEpisode, SeriesSourceSticky.Preference("Aggregator", null, floor), true))
     }
 
     @Test
@@ -64,7 +86,7 @@ class BingeQualityAdmissionTest {
     }
 
     @Test
-    fun theHopTakesTheFirstOtherRankedReleaseThatMeetsTheFloorAndKeepsInstantPlaybackOffPeers() {
+    fun theHopTakesTheFirstOtherRankedSourceThatKeepsTheClassAndFloorAndKeepsInstantPlaybackOffPeers() {
         val current = StreamSource("current#a", "Aggregator", "Show S01E02 1080p WEB-DL", url = "https://debrid.invalid/1")
         val sameHandle = StreamSource("current#b", "Other", "Show S01E02 1080p WEB-DL", url = "https://debrid.invalid/1")
         val peer = StreamSource("peer", "Aggregator", "Show S01E02 1080p WEB-DL", isTorrent = true, infoHash = "a".repeat(40))
@@ -73,11 +95,23 @@ class BingeQualityAdmissionTest {
         val good = StreamSource("good", "Aggregator", "Show S01E02 1080p BluRay", url = "https://debrid.invalid/3")
         val options = listOf(current, sameHandle, peer, low, foreign, good)
 
-        assertEquals("good", BingeQualityAdmission.alternate(current, options, floor = 1080, currentIsPeerToPeer = false)?.id)
+        assertEquals("another add-on that keeps the class and floor is a valid hop", "foreign",
+            BingeQualityAdmission.alternate(current, options, floor = 1080, currentIsPeerToPeer = false)?.id)
         assertEquals("a peer series may hop to a peer row", "peer",
             BingeQualityAdmission.alternate(current, options, floor = 1080, currentIsPeerToPeer = true)?.id)
         assertNull("nothing else meets the floor: keep playing",
             BingeQualityAdmission.alternate(current, listOf(current, peer, low), floor = 1080, currentIsPeerToPeer = false))
+    }
+
+    @Test
+    fun theHopPrefersTheWatchedReleaseBeforeOtherRankedSources() {
+        val current = StreamSource("current", "Aggregator", "Show S01E02 1080p WEB-DL", url = "https://debrid.invalid/1",
+            bingeGroup = "aggregator|1080p")
+        val foreign = StreamSource("foreign", "Other", "Show S01E02 2160p WEB-DL", url = "https://foreign.invalid/file")
+        val sibling = StreamSource("sibling", "Aggregator", "Show S01E02 1080p WEB-DL", url = "https://debrid.invalid/4",
+            bingeGroup = "aggregator|1080p")
+        assertEquals("sibling", BingeQualityAdmission.alternate(current, listOf(current, foreign, sibling),
+            floor = 1080, currentIsPeerToPeer = false)?.id)
     }
 
     @Test
@@ -111,7 +145,7 @@ class BingeQualityAdmissionTest {
         val switchCommit = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("suspend fun resolveEpisodeSwitch(")
             .substringAfter("commitAccepted = {")
         assertTrue(switchCommit.contains("val automatic = resolution.automaticSelection"))
-        assertTrue(switchCommit.contains("rememberWatchedClass(stickyWrite, resolved, explicit = !automatic)"))
+        assertTrue(switchCommit.contains("rememberWatchedClass(stickyWrite, resolved, explicit = !automatic,"))
 
         val player = source("player/PlayerScreen.kt")
         val wiring = player.substringAfter("// Decoded-size admission of an automatic binge pick")
@@ -132,6 +166,141 @@ class BingeQualityAdmissionTest {
         assertTrue(check.contains("automatic = !playable.userForcedSource"))
         assertTrue("once per episode", check.contains("latch.value = true"))
         assertFalse("the decoded check never logs a release title", (wiring + check).contains(".title"))
+    }
+
+    @Test
+    fun everyAcceptedPickReAnchorsAndOnlyContinuationsCarryTheWatchedFloor() {
+        val vm = source("ui/viewmodel/DetailViewModel.kt")
+        val anchor = vm.substringAfter("private fun rememberWatchedClass(").substringBefore("/// The opened movie or episode")
+        assertTrue(anchor.contains("val source = lastPlayedSource ?: return false"))
+        assertTrue(anchor.contains("SeriesSourceSticky.anchoredFloor(live, bingePreference(), source.addon, source.bingeGroup,"))
+        assertTrue(anchor.contains("bingeAnchor = BingeAnchor(request, token, playable.url, explicit, continuation && !explicit, choice)"))
+        val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
+        assertTrue(play.contains("explicit = manualPick,\n                    continuation = !manualPick && bingeQualityFloor != null)"))
+        assertTrue(vm.substringAfter("suspend fun resolveEpisodeSwitch(").substringBefore("private fun preparedEpisodeResolution(")
+            .contains("explicit = false, continuation = true)"))
+        assertTrue(vm.substringAfter("private fun preparedEpisodeResolution(").substringBefore("private fun ")
+            .contains("explicit = false, continuation = true)"))
+        assertTrue("Watch Now is a fresh start", vm.substringAfter("private fun playBest(").substringBefore("private suspend fun resolveBestViaFailover(")
+            .contains("explicit = false, continuation = false)"))
+        val dims = vm.substringAfter("fun recordBingeDimensions(").substringBefore("/** Capture the transport")
+        assertTrue("only the anchored picture can move the floor", dims.contains("playable.url != anchor.url"))
+    }
+
+    @Test
+    fun theDecodedCheckJudgesOnlyInPlayerBingeContinuationsNeverAFreshStartOrItsRetries() {
+        val vm = source("ui/viewmodel/DetailViewModel.kt")
+        assertFalse("Watch Now and Up Next from Home are never judged", vm.substringAfter("private fun playBest(")
+            .substringBefore("private suspend fun resolveBestViaFailover(").contains("bingeQualityFloor"))
+        val random = vm.substringAfter("internal fun playRandomEpisode() {").substringBefore("\n    }\n")
+        assertFalse("Random Episode carries no advance hint", random.contains("pendingAdvanceHint = lastPlayedSource"))
+        // A retry inherits the gate only from a playback that was itself a binge continuation.
+        val retries = vm.substringAfter("fun retrySameSource(").substringBefore("fun playerSourceOptions(")
+        assertFalse(retries.contains("bingeQualityFloor = bingePreference()?.resolution"))
+        assertEquals(2, Regex("""bingeQualityFloor = continuationFloor\(\)""").findAll(retries).count())
+        val floor = vm.substringAfter("private fun continuationFloor(").substringBefore("\n    }\n")
+        assertTrue(floor.contains("it.continuation"))
+        val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
+        assertTrue(play.contains("continuation = !manualPick && bingeQualityFloor != null)"))
+        val switchCommit = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("suspend fun resolveEpisodeSwitch(")
+        assertTrue("the player's own hop continues only a binge playback",
+            switchCommit.contains("continuation = automatic && bingeAnchor?.continuation == true)"))
+        assertTrue(vm.substringAfter("private class BingeAnchor(").substringBefore("private var bingeAnchor")
+            .contains("val continuation: Boolean"))
+    }
+
+    @Test
+    fun aRejectedPickWithNoHopLeftSaysWhyAndOpensTheSourceList() {
+        val admission = source("player/BingeQualityAdmission.kt")
+        assertTrue(admission.contains(
+            "const val BELOW_FLOOR_MESSAGE = \"This stream plays below the previous episode's resolution. Pick another source to keep watching.\""))
+        val screen = source("player/PlayerScreen.kt")
+        assertTrue(screen.contains("errorDetail = if (qualityMismatch) BingeQualityAdmission.BELOW_FLOOR_MESSAGE else null,"))
+        val chrome = source("player/PlayerChrome.kt")
+        assertTrue(chrome.contains("detail = errorDetail,"))
+        val overlay = chrome.substringAfter("private fun PlayerErrorOverlay(")
+        assertTrue(overlay.contains("detail ?: \"It may be offline or unsupported. Pick another source to keep watching.\""))
+        assertTrue("the action still opens the source list", chrome.contains("{ openSheet = ControlSheet.SOURCES }"))
+    }
+
+    @Test
+    fun theDecodedSizePollReadsOnlyTheSizeAndMpvReadsItOffTheMainThread() {
+        val effect = source("player/BingeQualityAdmission.kt").substringAfter("internal fun BingeQualityAdmissionEffect(")
+        assertTrue(effect.contains("BingeQualityAdmission.readDecodedSize(engine)"))
+        assertFalse("the full stats list is never built on the composition thread", effect.contains("playbackStats()"))
+        val read = source("player/BingeQualityAdmission.kt").substringAfter("suspend fun readDecodedSize(")
+            .substringBefore("\n    }\n")
+        assertTrue(read.contains("engine.decodedSizeDispatcher"))
+        assertTrue(read.contains("withContext(dispatcher)"))
+        val seam = source("player/PlayerEngine.kt")
+        assertTrue(seam.contains("fun decodedVideoSize(): Pair<Int, Int>?"))
+        assertTrue(seam.contains("val decodedSizeDispatcher: CoroutineDispatcher?"))
+        val mpv = flavorSource("full", "player/mpv/MpvPlayer.kt")
+        assertTrue(mpv.contains("override val decodedSizeDispatcher: CoroutineDispatcher get() = Dispatchers.IO"))
+        val size = mpv.substringAfter("override fun decodedVideoSize(): Pair<Int, Int>? {").substringBefore("\n    }\n")
+        assertTrue(size.contains("video-params/w") && size.contains("video-params/h"))
+        assertFalse("only the size is read", size.contains("video-codec") || size.contains("hwdec") || size.contains("frame-drop"))
+    }
+
+    @Test
+    fun theSizeReadRunsWhereTheEngineSaysAndFailsOpen() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor { Thread(it, "decoded-size-reader") }
+        try {
+            val offMain = SizeEngine(executor.asCoroutineDispatcher(), 1920 to 1080)
+            assertEquals(1920 to 1080, BingeQualityAdmission.readDecodedSize(offMain))
+            assertEquals("decoded-size-reader", offMain.readOn?.substringBefore(" @"))
+            val caller = SizeEngine(null, 1280 to 720)
+            assertEquals(1280 to 720, BingeQualityAdmission.readDecodedSize(caller))
+            assertEquals(Thread.currentThread().name.substringBefore(" @"), caller.readOn?.substringBefore(" @"))
+            assertNull("a failed read is unknown, so the pick stays admitted",
+                BingeQualityAdmission.readDecodedSize(SizeEngine(null, null, fail = true)))
+            assertEquals("the default reads the stats row", 1920 to 800,
+                BingeQualityAdmission.readDecodedSize(StatsEngine(listOf("Video codec" to "hevc", "Resolution" to "1920x800"))))
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    private abstract class FakeEngine : PlayerEngine {
+        override val state = MutableStateFlow(PlayerState())
+        override fun load(playable: Playable) = Unit
+        override fun play() = Unit
+        override fun pause() = Unit
+        override fun togglePause() = Unit
+        override fun seekTo(positionMs: Long) = Unit
+        override fun setPlaybackSpeed(speed: Float) = Unit
+        override fun selectAudioTrack(id: Int) = Unit
+        override fun selectSubtitleTrack(id: Int?) = Unit
+        override fun addExternalSubtitle(url: String) = Unit
+        override fun setSubtitleDelay(seconds: Double) = Unit
+        override fun onEnterBackground() = Unit
+        override fun onEnterForeground() = Unit
+        override fun release() = Unit
+        @androidx.compose.runtime.Composable
+        override fun VideoSurface(modifier: androidx.compose.ui.Modifier, emberArgb: Int, scaleMode: VideoScaleMode) = Unit
+    }
+
+    private class SizeEngine(
+        override val decodedSizeDispatcher: CoroutineDispatcher?,
+        private val size: Pair<Int, Int>?,
+        private val fail: Boolean = false,
+    ) : FakeEngine() {
+        var readOn: String? = null
+        override fun decodedVideoSize(): Pair<Int, Int>? {
+            readOn = Thread.currentThread().name
+            if (fail) error("released")
+            return size
+        }
+    }
+
+    private class StatsEngine(private val stats: List<Pair<String, String>>) : FakeEngine() {
+        override fun playbackStats() = stats
+    }
+
+    private fun flavorSource(flavor: String, path: String): String {
+        val relative = "src/$flavor/kotlin/com/vortx/android/$path"
+        return listOf(File(relative), File("app/$relative"), File("android/app/$relative"))
+            .firstOrNull(File::isFile)?.readText() ?: error("Missing $relative")
     }
 
     private fun source(path: String): String {

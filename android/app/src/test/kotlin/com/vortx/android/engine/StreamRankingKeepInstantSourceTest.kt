@@ -14,7 +14,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Continuation stays on the selected release. The viewer can still choose another source. */
+/**
+ * Binge continuation: the watched add-on and release lead; when they have no next episode any source that keeps
+ * the watched class (never instant to raw peer to peer) and the quality floor follows; only when nothing
+ * qualifies does the automatic pick come back empty so the viewer chooses.
+ */
 class StreamRankingKeepInstantSourceTest {
     private val prefs = SourcePrefsSnapshot.DEFAULT
 
@@ -53,8 +57,8 @@ class StreamRankingKeepInstantSourceTest {
     }
 
     @Test
-    fun conflictingPinAddonOrderOrHigherScoreCannotChangeTheChosenFamily() {
-        val other = direct.copy(title = "Show 2160p WEB-DL", bingeGroup = peer.bingeGroup)
+    fun theWatchedReleaseLeadsOverPinsAddonOrderAndHigherScores() {
+        val other = direct.copy(id = "other-4k", title = "Show 2160p WEB-DL", bingeGroup = peer.bingeGroup)
         val wrong = cachedHash.copy(id = "wrong", bingeGroup = "different")
         val lower = cachedHash.copy(id = "low", title = "Show 720p WEB-DL ⚡")
         val groups = listOf(StreamGroup("Other", listOf(other)),
@@ -67,12 +71,40 @@ class StreamRankingKeepInstantSourceTest {
             val ranked = StreamRanking.rankedCandidates(groups, continuity = "1080p", pin = pin,
                 sticky = instantSticky, prefs = settings, keepInstantSource = true)
             assertEquals("cached-hash", pick?.id)
-            assertEquals(listOf("cached-hash"), ranked.map { it.id })
+            assertEquals("the watched release first, then every source that keeps the class and floor",
+                listOf("cached-hash", "other-4k", "wrong"), ranked.map { it.id })
         }
     }
 
     @Test
-    fun noMatchingSourceMeansNoAutomaticPickOrRetry() {
+    fun aMissingWatchedReleaseFallsBackToAQualifyingSourceInsteadOfTheSourceList() {
+        // The watched add-on only has a raw torrent for the next episode; another add-on has a 1080p link.
+        val groups = listOf(StreamGroup("Aggregator", listOf(peer)), StreamGroup("Other", listOf(direct)))
+        for (order in listOf(false, true)) {
+            val settings = prefs.copy(useAddonOrder = order)
+            assertEquals("direct", StreamRanking.best(groups, continuity = "1080p", binge = peer.bingeGroup,
+                sticky = instantSticky, prefs = settings, keepInstantSource = true)?.id)
+            assertEquals(listOf("direct"), StreamRanking.rankedCandidates(groups, continuity = "1080p",
+                binge = peer.bingeGroup, sticky = instantSticky, prefs = settings, keepInstantSource = true).map { it.id })
+        }
+        // The same fallback through the cold advance's own assembly.
+        val state = SourceListModel.assemble(
+            raw = groups, torboxStreams = emptyList(), singularityStreams = emptyList(),
+            communityJsGroups = emptyList(), mediaServerGroups = emptyList(),
+            ctx = SourceListModel.Context(metaId = "show", streamId = "show:1:2", continuity = "1080p",
+                binge = peer.bingeGroup, sticky = instantSticky, prefs = prefs,
+                keepInstantSource = true, automaticBinge = true),
+        )
+        assertEquals("direct", state.best?.id)
+        // Usenet is instant too, and a cached hash from another add-on is not the watched release but qualifies.
+        val usenetOnly = listOf(StreamGroup("Aggregator", listOf(peer)), StreamGroup("Usenet", listOf(usenet)))
+        assertEquals("usenet", StreamRanking.best(usenetOnly, continuity = "1080p", sticky = instantSticky,
+            prefs = prefs, keepInstantSource = true)?.id)
+    }
+
+    @Test
+    fun nothingThatKeepsTheClassAndFloorMeansNoAutomaticPickOrRetry() {
+        // A 720p debrid link is below the 1080p floor and the raw torrent would leave instant playback.
         val groups = listOf(StreamGroup("Other", listOf(debrid)), StreamGroup("Aggregator", listOf(peer)))
         for (order in listOf(false, true)) {
             val settings = prefs.copy(useAddonOrder = order)
@@ -83,20 +115,54 @@ class StreamRankingKeepInstantSourceTest {
         }
         assertNull(StreamRanking.best(listOf(StreamGroup("Aggregator", listOf(peer))), continuity = null,
             prefs = prefs, keepInstantSource = true))
-        assertFalse(StreamRanking.admitsBingeSource(cachedHash.copy(bingeGroup = null), "Aggregator", instantSticky, true))
-        assertFalse(StreamRanking.admitsBingeSource(cachedHash, "Other", instantSticky, true))
-        assertTrue(StreamRanking.admitsBingeSource(cachedHash, "aggregator", instantSticky, true))
-        assertTrue(StreamRanking.admitsBingeSource(cachedHash.copy(title = "Show ⚡"), "Aggregator", instantSticky, true))
     }
 
     @Test
-    fun peerSeriesMayContinueOnItsOwnReleaseButNeverAnotherAddon() {
+    fun admissionIsTheClassRuleAndTheFloorNotTheAddonOrRelease() {
+        assertTrue("another release of the watched add-on", StreamRanking.admitsBingeSource(
+            cachedHash.copy(bingeGroup = null), instantSticky, true))
+        assertTrue("another add-on", StreamRanking.admitsBingeSource(cachedHash.copy(addon = "Other"), instantSticky, true))
+        assertTrue("an unlabelled row is checked by the player after its first frame",
+            StreamRanking.admitsBingeSource(cachedHash.copy(id = "unlabelled", title = "Show ⚡"), instantSticky, true))
+        assertFalse("never instant to raw peer to peer", StreamRanking.admitsBingeSource(peer, instantSticky, true))
+        assertFalse("never below the watched resolution", StreamRanking.admitsBingeSource(debrid, instantSticky, true))
+        assertTrue("a higher resolution keeps the floor", StreamRanking.admitsBingeSource(
+            direct.copy(id = "direct-4k", title = "Show 2160p WEB-DL"), instantSticky, true))
+    }
+
+    @Test
+    fun peerSeriesKeepsItsOwnReleaseFirstAndMayFallBackToAnyQualifyingSource() {
         val sticky = instantSticky.copy(watchedClass = SeriesSourceSticky.WatchedClass.PEER_TO_PEER)
         val groups = listOf(StreamGroup("Other", listOf(direct)), StreamGroup("Aggregator", listOf(peer)))
         assertEquals("peer", StreamRanking.best(groups, continuity = null, prefs = prefs,
             sticky = sticky, automaticBinge = true)?.id)
-        assertNull(StreamRanking.best(groups.take(1), continuity = null, prefs = prefs,
+        assertEquals("direct", StreamRanking.best(groups.take(1), continuity = null, prefs = prefs,
+            sticky = sticky, automaticBinge = true)?.id)
+        val lowerPeer = peer.copy(id = "lower-peer", title = "Show S01E02 720p WEB-DL", bingeGroup = "other")
+        assertNull("the floor holds for a peer series too", StreamRanking.best(
+            listOf(StreamGroup("Other", listOf(lowerPeer))), continuity = null, prefs = prefs,
             sticky = sticky, automaticBinge = true))
+    }
+
+    @Test
+    fun withoutABingeGroupTheWatchedAddonsMatchingReleaseSignatureLeads() {
+        val watched = StreamSource(id = "watched-signature", addon = "Aggregator", title = "Show S01E01 1080p WEB-DL x265 ⚡",
+            isTorrent = true, infoHash = "d".repeat(40))
+        val sameRelease = watched.copy(id = "same", title = "Show S01E02 1080p WEB-DL x265 ⚡", infoHash = "e".repeat(40))
+        val otherRelease = watched.copy(id = "other-release", title = "Show S01E02 2160p BluRay REMUX HDR x265 ⚡",
+            infoHash = "f".repeat(40))
+        val foreignSame = sameRelease.copy(id = "foreign-same", addon = "Other", infoHash = "9".repeat(40))
+        val sticky = SeriesSourceSticky.Preference(addon = "Aggregator", bingeGroup = null, resolution = 1080,
+            watchedClass = SeriesSourceSticky.WatchedClass.INSTANT)
+        val groups = listOf(StreamGroup("Other", listOf(foreignSame)), StreamGroup("Aggregator", listOf(otherRelease, sameRelease)))
+        val hint = StreamRanking.signature(watched)
+        for (order in listOf(false, true)) {
+            val settings = prefs.copy(useAddonOrder = order)
+            assertEquals("same", StreamRanking.best(groups, continuity = hint, sticky = sticky, prefs = settings,
+                keepInstantSource = true)?.id)
+            assertEquals("same", StreamRanking.rankedCandidates(groups, continuity = hint, sticky = sticky,
+                prefs = settings, keepInstantSource = true).first().id)
+        }
     }
 
     @Test

@@ -3215,6 +3215,7 @@ fun PlayerScreen(
                 cancelAddonSubtitlePreparation()
                 currentOnError()
             },
+            errorDetail = if (qualityMismatch) BingeQualityAdmission.BELOW_FLOOR_MESSAGE else null,
             sourceOptions = if (currentOnSwitchSource != null) sourceOptions else emptyList(),
             qualityOptions = if (currentOnSwitchSource != null) qualityOptions else emptyList(),
             episodeOptions = if (currentOnSwitchEpisode != null) episodeOptions else emptyList(),

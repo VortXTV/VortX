@@ -13,10 +13,20 @@ internal suspend fun awaitEpisodeSourceSettlement(state: StateFlow<EpisodeSource
 /** Monotonic target-owned budget. Queue/source settlement and candidate preparation cannot restart it. */
 internal class EpisodeResolutionBudget(
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
-    private val outerMs: Long = 65_000L,
-    private val sourceMs: Long = 20_000L,
-    private val candidateMs: Long = 35_000L,
+    private val outerMs: Long = OUTER_MS,
+    private val sourceMs: Long = SOURCE_MS,
+    private val candidateMs: Long = CANDIDATE_MS,
 ) {
+    companion object {
+        const val OUTER_MS = 65_000L
+        const val SOURCE_MS = 20_000L
+        const val CANDIDATE_MS = 35_000L
+        // A cold advance (nothing prepared) waits at most this long for the remembered add-on, so at least
+        // 35 s of the 65 s stay for resolving and starting the pick. Background preparation keeps its own
+        // longer window (NextEpisodePreloadPolicy.selectionWindowMs).
+        const val WANTED_ADDON_SOURCE_MS = 25_000L
+    }
+
     private val started = nowMs()
     fun remainingMs(): Long = (outerMs - (nowMs() - started).coerceAtLeast(0L)).coerceAtLeast(0L)
     fun sourceRemainingMs(): Long = minOf(remainingMs(), (sourceMs - (nowMs() - started).coerceAtLeast(0L)).coerceAtLeast(0L))

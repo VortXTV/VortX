@@ -39,11 +39,16 @@ class PlayerSourceSwitchingTest {
                 .also { resolved.discard() }
         }
         assertEquals(now, switch(other, peer = true, automatic = true).state.playable)
-        assertEquals(now, switch(other.copy(addon = "B"), peer = false, automatic = true).state.playable)
-        assertEquals(now, switch(other.copy(bingeGroup = "other"), peer = false, automatic = true).state.playable)
+        assertEquals("never below the floor", now,
+            switch(other.copy(id = "low-720p", title = "Show 720p"), peer = false, automatic = true).state.playable)
         val admitted = switch(other, peer = false, automatic = true).state
         assertEquals(other, admitted.currentSource)
         assertEquals(1080, admitted.playable.bingeQualityFloor)
+        for (fallback in listOf(other.copy(addon = "B"), other.copy(bingeGroup = "other"))) {
+            val state = switch(fallback, peer = false, automatic = true).state
+            assertEquals("another add-on or release that keeps the class and floor is admitted", fallback, state.currentSource)
+            assertEquals(1080, state.playable.bingeQualityFloor)
+        }
         val manual = switch(other.copy(addon = "B"), peer = true, automatic = false).state.playable
         assertTrue(manual.userForcedSource && manual.isTorrent && manual.bingeQualityFloor == null)
     }

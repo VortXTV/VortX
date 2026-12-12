@@ -11,6 +11,7 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.SeriesSourceSticky
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * The decoded-size check of an automatic binge pick at its first frame. A release label is only a claim (the
@@ -21,6 +22,9 @@ import kotlinx.coroutines.delay
  * dimensions always pass. Mirrors Apple `EpisodicAssetSanityPolicy.qualityVerdict`.
  */
 internal object BingeQualityAdmission {
+    /** The error overlay's reason once a rejected pick has no qualifying hop left. */
+    const val BELOW_FLOOR_MESSAGE = "This stream plays below the previous episode's resolution. Pick another source to keep watching."
+
     fun rejects(width: Int, height: Int, floor: Int?, automatic: Boolean, isLive: Boolean, isTrailer: Boolean): Boolean {
         if (!automatic || floor == null || floor <= 0 || isLive || isTrailer || width <= 0 || height <= 0) return false
         val lines = decodedResolutionClass(width, height)
@@ -28,8 +32,19 @@ internal object BingeQualityAdmission {
         return lines.toLong() * 105 / 100 < (if (floor == 4000) 2160 else floor)
     }
 
-    /** The larger of the height and the 16:9 height of the width: 1920x800 scope and 1440x1080 4:3 are both 1080. */
-    fun decodedResolutionClass(width: Int, height: Int): Int = maxOf(height, (width.toLong() * 9 / 16).toInt())
+    /**
+     * The larger of the height and the width's rung: 1920x800 scope and 1440x1080 4:3 are both 1080. Width maps only
+     * to the 2160, 1080 and 720 rungs, never 1440, so a 2560x1080 ultrawide stays a 1080p release and cannot lift
+     * the floor above its own next episode.
+     */
+    fun decodedResolutionClass(width: Int, height: Int): Int = maxOf(height, widthRung(width))
+
+    private fun widthRung(width: Int): Int = when {
+        width >= 3200 -> 2160
+        width >= 1800 -> 1080
+        width >= 1200 -> 720
+        else -> 0
+    }
 
     /** The resolution rungs the ranker's one-tier-drop cap uses: 2160 is 4, 1440 and 1080 are 3, 720 is 2, 480 is 1. */
     fun qualityStep(lines: Int): Int = StreamRanking.resolutionTierStep(lines)
@@ -42,24 +57,36 @@ internal object BingeQualityAdmission {
         return if (width > 0 && height > 0) width to height else null
     }
 
+    /** The engine's decoded size, read where the engine says its reads belong; a failed read is unknown. */
+    suspend fun readDecodedSize(engine: PlayerEngine): Pair<Int, Int>? {
+        val dispatcher = engine.decodedSizeDispatcher
+        val read = { runCatching { engine.decodedVideoSize() }.getOrNull() }
+        return if (dispatcher == null) read() else withContext(dispatcher) { read() }
+    }
+
     /** Only a rendered picture is first-frame evidence; audio-only and remounts carry no decoded size to judge. */
     fun rendersPicture(evidence: PlaybackStartupEvidence): Boolean =
         evidence == PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME ||
             evidence == PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK
 
     /**
-     * The first ranked release other than the current one whose label meets the floor. A playback that is not
-     * peer to peer never hops onto a raw P2P torrent (the binge source-class rule). An unknown source cannot
-     * safely supply an automatic replacement. The player then offers manual selection.
+     * The hop target, by the binge rule: another row of the current add-on and release first, else the first other
+     * ranked source whose label meets the floor. A playback that is not peer to peer never hops onto a raw P2P
+     * torrent (the binge source-class rule). An unknown source cannot safely supply an automatic replacement; the
+     * player then offers manual selection.
      */
     fun alternate(current: StreamSource?, options: List<StreamSource>, floor: Int, currentIsPeerToPeer: Boolean): StreamSource? {
         if (current == null) return null
         val preference = SeriesSourceSticky.Preference(current.addon, current.bingeGroup, floor)
-        return options.firstOrNull { option ->
+        val qualifying = options.filter { option ->
             !playerSourceIsCurrent(option, current) &&
                 StreamRanking.meetsQualityFloor(option, floor) &&
-                StreamRanking.admitsBingeSource(option, option.addon, preference, keepInstantSource = !currentIsPeerToPeer)
+                StreamRanking.admitsBingeSource(option, preference, keepInstantSource = !currentIsPeerToPeer)
         }
+        val watched = StreamRanking.signature(current)
+        return qualifying.firstOrNull {
+            StreamRanking.continuesWatchedRelease(it, it.addon, preference, current.bingeGroup, watched)
+        } ?: qualifying.firstOrNull()
     }
 }
 
@@ -95,7 +122,7 @@ internal fun BingeQualityAdmissionEffect(
         // Either engine may publish the decoded size a moment after the first frame; unknown stays admitted.
         var size: Pair<Int, Int>? = null
         for (attempt in 0 until BINGE_QUALITY_SIZE_POLLS) {
-            size = BingeQualityAdmission.decodedSize(runCatching { engine.playbackStats() }.getOrDefault(emptyList()))
+            size = BingeQualityAdmission.readDecodedSize(engine)
             if (size != null) break
             delay(BINGE_QUALITY_SIZE_POLL_MS)
         }

@@ -61,6 +61,25 @@ class WantedAddonPreparationBudgetTest {
     }
 
     @Test
+    fun aColdAdvanceWaitsForTheWantedAddonAtMostTwentyFiveSecondsAndKeepsThirtyFiveToStart() {
+        var now = 0L
+        val budget = EpisodeResolutionBudget(nowMs = { now }, sourceMs = EpisodeResolutionBudget.WANTED_ADDON_SOURCE_MS)
+        assertEquals(25_000L, budget.sourceRemainingMs())
+        now = 25_000L
+        assertEquals("the wanted add-on wait is over", 0L, budget.sourceRemainingMs())
+        assertTrue("at least 35 s of the 65 s stay for resolving and starting", budget.remainingMs() >= 35_000L)
+        assertEquals("the outer bound is unchanged", 65_000L, EpisodeResolutionBudget.OUTER_MS)
+        assertEquals("the candidate bound is unchanged", 35_000L, EpisodeResolutionBudget.CANDIDATE_MS)
+        // Background preparation keeps its longer wanted-add-on window and attempt timeout.
+        assertEquals(50_000L, NextEpisodePreloadPolicy.attemptTimeoutMs(hasWantedAddon = true))
+        assertEquals(40_000L, NextEpisodePreloadPolicy.selectionWindowMs(50_000L))
+        val vm = source("ui/viewmodel/DetailViewModel.kt")
+        val cold = vm.substringAfter("private fun episodeBudget(): EpisodeResolutionBudget =").substringBefore("private fun ")
+        assertTrue(cold.contains("EpisodeResolutionBudget(sourceMs = EpisodeResolutionBudget.WANTED_ADDON_SOURCE_MS)"))
+        assertFalse("the foreground wait never borrows the background window", cold.contains("selectionWindowMs"))
+    }
+
+    @Test
     fun theAttemptDeadlineFollowsTheAdmittedBudget() {
         val target = NextEpisodePreloadPolicy.Target("episode-2", 1L)
         val plain = requireNotNull(NextEpisodePreloadPolicy().evaluate(target, 200_000L, 400_000L, nowMs = 1_000L))

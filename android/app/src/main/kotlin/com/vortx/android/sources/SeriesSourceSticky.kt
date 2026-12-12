@@ -279,6 +279,31 @@ class SeriesSourceSticky internal constructor(
             else -> null
         }
 
+        /**
+         * The resolution floor a newly accepted playback anchors the binge to. [live] is the anchor of what was
+         * being watched in this session, [remembered] the series preference the binge reads ([live] first, else the
+         * stored pick), [label] the accepted source's own resolution label.
+         *
+         * The viewer's own pick takes its label. An automatic continuation (advance, prepared handoff, retry or
+         * player hop) keeps the floor of what was being watched: a fallback's label can neither raise it nor, when
+         * missing, drop it, and only the anchored source's decoded picture moves it afterwards. A fresh automatic
+         * start keeps a remembered floor only for the same add-on and release, so a stale stored pick never steers.
+         */
+        fun anchoredFloor(
+            live: Preference?,
+            remembered: Preference?,
+            addon: String,
+            bingeGroup: String?,
+            label: Int?,
+            explicit: Boolean,
+            continuation: Boolean,
+        ): Int? {
+            if (explicit) return label
+            if (continuation) live?.resolution?.let { return it }
+            val sameRelease = remembered?.takeIf { it.addon.equals(addon, ignoreCase = true) && it.bingeGroup == bingeGroup }
+            return sameRelease?.resolution ?: label
+        }
+
         /** The class of the file that published: only a raw torrent the torrent engine serves is peer to peer. */
         fun watchedClass(servedPeerToPeer: Boolean): WatchedClass =
             if (servedPeerToPeer) WatchedClass.PEER_TO_PEER else WatchedClass.INSTANT
