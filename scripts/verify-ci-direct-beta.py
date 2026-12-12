@@ -47,6 +47,8 @@ NATIVE_BETA14_TAG = "v0.5.6-beta.14"
 NATIVE_BETA15_TAG = "v0.5.6-beta.15"
 # 0.5.8 Beta 1 is the first hosted beta on a newer engine pin. Every earlier tag keeps NATIVE_BETA7_ENGINE.
 NATIVE_058_BETA1_TAG = "v0.5.8-beta.1"
+NATIVE_058_BETA2_TAG = "v0.5.8-beta.2"
+NATIVE_058_TAGS = (NATIVE_058_BETA1_TAG, NATIVE_058_BETA2_TAG)
 NATIVE_058_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
 # Final tag -> exact build tag, cross-platform build, local preflight receipt mode.
 PROTECTED_RELEASES = {
@@ -56,11 +58,12 @@ PROTECTED_RELEASES = {
     NATIVE_BETA15_TAG: ("v0.5.6-beta.15-candidate.6", "301", "beta15-candidate-preflight"),
     # Candidate 1 was cancelled and candidate 2 failed its tvOS build. Only candidate 3 can back Build 303.
     NATIVE_058_BETA1_TAG: ("v0.5.8-beta.1-candidate.3", "303", "beta058-1-candidate-preflight"),
+    NATIVE_058_BETA2_TAG: ("v0.5.8-beta.2-candidate.1", "304", "beta058-2-candidate-preflight"),
 }
-NATIVE_BACKUP_CAS_TAGS = (NATIVE_BETA13_TAG, NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, NATIVE_058_BETA1_TAG)
-NATIVE_ACCOUNT_REGRESSION_TAGS = (NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, NATIVE_058_BETA1_TAG)
+NATIVE_BACKUP_CAS_TAGS = (NATIVE_BETA13_TAG, NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
+NATIVE_ACCOUNT_REGRESSION_TAGS = (NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
 # Tags whose Apple build runs the Beta 15 update, trailer, short history and host preference gates.
-BETA15_APPLE_TAGS = (NATIVE_BETA15_TAG, NATIVE_058_BETA1_TAG)
+BETA15_APPLE_TAGS = (NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
 NATIVE_TAGS = (NATIVE_BETA7_TAG, NATIVE_BETA11_TAG, *PROTECTED_RELEASES)
 NATIVE_TARGETS = ("VortXiOSNative", "VortXMac", "VortXTV", "VortXTopShelf", "VortXTVLite")
 NATIVE_TAG_TARGETS = {tag: NATIVE_TARGETS + (() if tag == NATIVE_BETA7_TAG else ("VortXAetherKit",)) for tag in NATIVE_TAGS}
@@ -405,7 +408,7 @@ def build_tag(tag):
 
 def expected_engine(tag):
     # Exact reviewed tag interpretation, never a caller-supplied/fallback engine pin.
-    if tag == NATIVE_058_BETA1_TAG:
+    if tag in NATIVE_058_TAGS:
         return NATIVE_058_ENGINE
     if tag in NATIVE_TAGS:
         return NATIVE_BETA7_ENGINE
@@ -419,7 +422,7 @@ def expected_engine(tag):
 
 def jni_tables(tag):
     """Exact hosted Android JNI roster for a protected tag: classes, real JNI subset, executed and real totals."""
-    classes, subset = ((BETA058_JNI_CLASSES, BETA058_JNI_SUBSET) if tag == NATIVE_058_BETA1_TAG
+    classes, subset = ((BETA058_JNI_CLASSES, BETA058_JNI_SUBSET) if tag in NATIVE_058_TAGS
                        else (BETA12_JNI_CLASSES, BETA12_JNI_SUBSET))
     return classes, subset, sum(classes.values()), sum(subset.values())
 
@@ -427,10 +430,10 @@ def jni_tables(tag):
 def aether_resolutions(tag):
     """Every exact Aether resolution a protected tag admits: (packages, traitGatedPackages or None).
 
-    The published tags keep their frozen two-pin receipt with no traitGatedPackages record. 0.5.8 Beta 1 binds
-    the whole AetherEngine 7.53.0 graph and records LibTrueHD absent; nothing else passes for it.
+    The earlier tags keep their frozen two-pin receipt with no traitGatedPackages record. Both 0.5.8 betas
+    bind the whole AetherEngine 7.53.0 graph and record LibTrueHD absent.
     """
-    if tag == NATIVE_058_BETA1_TAG:
+    if tag in NATIVE_058_TAGS:
         return ((BETA058_AETHER_PACKAGES, BETA058_AETHER_TRAIT_GATED),)
     return ((BETA12_AETHER_PACKAGES, None),)
 
@@ -649,7 +652,8 @@ def unique_step_marker(log, step, prefix, pattern):
 def android_regression_proof(log, step, tag):
     suites = {}
     expected_suites = {NATIVE_BETA14_TAG: BETA14_ANDROID_SUITES, NATIVE_BETA15_TAG: BETA15_ANDROID_SUITES,
-                       NATIVE_058_BETA1_TAG: BETA058_ANDROID_SUITES}[tag]
+                       NATIVE_058_BETA1_TAG: BETA058_ANDROID_SUITES,
+                       NATIVE_058_BETA2_TAG: BETA058_ANDROID_SUITES}[tag]
     for suite in expected_suites:
         prefix = f"Verified protected Android regression: {suite} "
         pattern = re.escape(prefix) + r"\(([1-9][0-9]{0,3}) cases\); XML SHA256 ([0-9a-f]{64})"

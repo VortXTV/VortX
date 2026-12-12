@@ -29,10 +29,12 @@ VERIFIER = load("protected_apple_aether", "scripts/verify-protected-apple-aether
 CHECKER = load("ci_direct_beta", "scripts/verify-ci-direct-beta.py")
 SOURCE = "a" * 40
 CANDIDATE = "refs/tags/v0.5.8-beta.1-candidate.3"
+BETA2 = "refs/tags/v0.5.8-beta.2-candidate.1"
 # Earlier candidates retain their own maps even when the hosted checker moves to a new build.
 PRIOR = ("refs/tags/v0.5.8-beta.1-candidate.1", "refs/tags/v0.5.8-beta.1-candidate.2")
 # Unreviewed refs that must fail closed in every gate.
-UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.1")
+UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.2",
+              "refs/tags/v0.5.8-beta.2", "refs/tags/v0.5.8-beta.3-candidate.1")
 HISTORICAL = ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
               "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
               "refs/tags/v0.5.7")
@@ -151,6 +153,17 @@ class ProtectedResolution(ResolutionCase):
         (admitted, trait_gated), = CHECKER.aether_resolutions("v0.5.8-beta.1")
         self.assertEqual((receipt["packages"], receipt["traitGatedPackages"]), (admitted, trait_gated))
 
+    def test_beta_2_keeps_the_reviewed_graph_with_its_own_identity(self):
+        self.assertEqual("refs/tags/" + CHECKER.build_tag("v0.5.8-beta.2"), BETA2)
+        receipt = self.resolve(BETA2, self.GRAPH)
+        self.assertEqual(receipt["ref"], BETA2)
+        self.assertEqual(receipt["packages"], receipt_packages(GRAPH_PINS))
+        self.assertEqual(receipt["traitGatedPackages"], {"libtruehd": "absent"})
+        self.assertEqual(CHECKER.aether_resolutions("v0.5.8-beta.2"),
+                         ((receipt["packages"], receipt["traitGatedPackages"]),))
+        with self.assertRaisesRegex(ValueError, "LibTrueHD is pinned but reviewed absent"):
+            self.resolve(BETA2, self.GRAPH + [LIBTRUEHD_3_1_0])
+
     def test_every_graph_pin_stays_mandatory(self):
         for key, row in GRAPH_PINS.items():
             name = row[0]
@@ -189,7 +202,7 @@ class ProtectedResolution(ResolutionCase):
 
     def test_a_resolve_that_floats_to_the_next_engine_or_libdovi_fails(self):
         for key, changed in (("aetherengine", NEXT_ENGINE), ("libdovi", NEXT_LIBDOVI)):
-            for ref in (CANDIDATE, *PRIOR, *HISTORICAL):
+            for ref in (CANDIDATE, BETA2, *PRIOR, *HISTORICAL):
                 with self.subTest(package=changed[0], ref=ref), self.assertRaisesRegex(ValueError, changed[0]):
                     self.resolve(ref, self.without(key) + [changed])
 
@@ -338,7 +351,7 @@ class FailClosedReleaseRefs(unittest.TestCase):
             return VERIFIER.release_build_mode()
 
     def test_every_listed_ref_is_protected(self):
-        for ref in (*HISTORICAL, *PRIOR, CANDIDATE):
+        for ref in (*HISTORICAL, *PRIOR, CANDIDATE, BETA2):
             with self.subTest(ref=ref):
                 self.assertEqual(self.mode(ref, "v0.5.7" if ref == "refs/tags/v0.5.7" else ""), "protected")
 
@@ -457,11 +470,12 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertIs(VERIFIER.PACKAGES_BY_REF[CANDIDATE], VERIFIER.CURRENT_PACKAGES)
 
     def test_every_protected_ref_reaches_a_reviewed_7_53_0_map(self):
-        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, *PRIOR, CANDIDATE})
+        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), {*HISTORICAL, *PRIOR, CANDIDATE, BETA2})
         for ref in HISTORICAL:
             with self.subTest(ref=ref):
                 self.assertIs(VERIFIER.PACKAGES_BY_REF[ref], VERIFIER.AETHER_7_53)
         self.assertIs(VERIFIER.PACKAGES_BY_REF[CANDIDATE], VERIFIER.AETHER_7_53_GRAPH)
+        self.assertIs(VERIFIER.PACKAGES_BY_REF[BETA2], VERIFIER.AETHER_7_53_GRAPH)
         for previous in PRIOR:
             self.assertIs(VERIFIER.PACKAGES_BY_REF[previous], VERIFIER.AETHER_7_53_GRAPH)
         # The graph map keeps the published refs' two pins byte for byte.

@@ -735,11 +735,13 @@ class NativeBeta058Contract(NativeBeta12Contract):
     Candidate 1 was cancelled and candidate 2 failed the tvOS smoke build. Candidate 3 retains Build 303.
     """
     tag = "v0.5.8-beta.1"
+    dispatch_step = "Verify protected Beta 1 artifact-only dispatch"
     candidate = "v0.5.8-beta.1-candidate.3"
     prior = {
         "v0.5.8-beta.1-candidate.1": "7b7d2a1211afb30351f049ed2e6190a47c284b1c",
         "v0.5.8-beta.1-candidate.2": "0a8fa15b1008bf7f3b5a3b658e54a7b09b40debe",
     }
+    frozen_source = "b9a01645ee341035e2e0c798d60234ac924b6ccb"
     build = "303"
     version = "0.5.8"
     engine = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
@@ -763,11 +765,12 @@ class NativeBeta058Contract(NativeBeta12Contract):
         self.assertEqual(MODULE.tag_version(self.tag), self.version)
         self.assertEqual(MODULE.PROTECTED_RELEASES[self.tag], (self.candidate, self.build, self.preflight_mode))
         self.assertEqual(MODULE.source_versions(self.project(), self.gradle(), self.version, self.tag), self.build)
-        for build, version, message in (("302", None, "exact cross-platform build"), ("304", None, "exact cross-platform build"),
+        for build, version, message in ((str(int(self.build) - 1), None, "exact cross-platform build"),
+                                        (str(int(self.build) + 1), None, "exact cross-platform build"),
                                         (None, "0.5.7", "source version differs|must agree")):
             with self.subTest(build=build, version=version), self.assertRaisesRegex(ValueError, message):
                 MODULE.source_versions(self.project(build, version), self.gradle(build, version), version or self.version, self.tag)
-        for tag in (self.candidate, "v0.5.8-beta.2", "v0.5.8-beta.2-candidate.1", "v0.5.8", "v0.5.9-beta.1",
+        for tag in (self.candidate, "v0.5.8-beta.3", "v0.5.8-beta.3-candidate.1", "v0.5.8", "v0.5.9-beta.1",
                     *(self.tag + "-candidate." + suffix for suffix in self.rejected_candidates)):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 MODULE.expected_engine(tag)
@@ -776,14 +779,26 @@ class NativeBeta058Contract(NativeBeta12Contract):
             self.assertEqual(MODULE.expected_engine(tag), MODULE.NATIVE_BETA7_ENGINE)
         self.assertNotEqual(MODULE.NATIVE_BETA7_ENGINE, self.engine)
 
-    def test_release_tree_carries_build_303_on_every_pair(self):
-        # Before the candidate tag exists this reads HEAD; afterwards it reads the frozen candidate.
+    def test_release_tree_carries_exact_build_on_every_pair(self):
+        # Before cutting the new candidate, check the local version edit. Once cut, check the frozen source.
         root = Path(__file__).resolve().parents[2]
-        exists = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{self.candidate}"],
-                                cwd=root, capture_output=True).returncode == 0
-        ref = self.candidate if exists else "HEAD"
-        project = subprocess.check_output(["git", "show", f"{ref}:app/project.yml"], cwd=root, text=True)
-        gradle = subprocess.check_output(["git", "show", f"{ref}:android/app/build.gradle.kts"], cwd=root, text=True)
+        ref = f"refs/tags/{self.candidate}"
+        exists = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", ref],
+                                capture_output=True).returncode == 0
+        if not exists and self.frozen_source:
+            # A tagless full checkout still contains the reviewed Beta 1 tree. A shallow
+            # checkout may contain only the current Beta 2 build, which cannot represent it.
+            ref = self.frozen_source
+            exists = subprocess.run(["git", "-C", str(root), "cat-file", "-e", ref + "^{commit}"],
+                                    capture_output=True).returncode == 0
+            if not exists:
+                self.skipTest(f"historical {self.candidate} source is unavailable in this checkout")
+        def read_source(path):
+            if exists:
+                return subprocess.check_output(["git", "-C", str(root), "show", f"{ref}:{path}"], text=True)
+            return (root / path).read_text()
+        project = read_source("app/project.yml")
+        gradle = read_source("android/app/build.gradle.kts")
         self.assertEqual(MODULE.source_versions(project, gradle, self.version, self.tag), self.build)
         self.assertEqual(len(MODULE.NATIVE_TAG_TARGETS[self.tag]), 6)
 
@@ -804,7 +819,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
         MODULE.validate_android_evidence(evidence, self.pointer, self.tag, self.source, self.version, self.build)
         for label, value in (*(("release tag", ref) for ref in self.prior), ("release tag", self.tag + "-candidate.4"),
                              ("release tag", self.tag),
-                             ("native engine source commit", MODULE.NATIVE_BETA7_ENGINE), ("Android versionCode", "302")):
+                             ("native engine source commit", MODULE.NATIVE_BETA7_ENGINE), ("Android versionCode", str(int(self.build) - 1))):
             changed = [f"{label}: {value}" if line.startswith(label + ": ") else line for line in evidence]
             with self.subTest(label=label, value=value), \
                     self.assertRaisesRegex(ValueError, f"original Android evidence identity differs: {label}"):
@@ -823,7 +838,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                     self.assertEqual(names.count(name), 1)
         apple, _ = MODULE.job_contract("apple", self.tag)
         android, android_skipped = MODULE.job_contract("android", self.tag)
-        for name in ("Verify protected Beta 1 artifact-only dispatch", "Verify protected Apple legacy archive recovery",
+        for name in (self.dispatch_step, "Verify protected Apple legacy archive recovery",
                      MODULE.BETA15_APPLE_UPDATE, MODULE.BETA15_APPLE_TRAILER, MODULE.BETA15_APPLE_SHORT_HISTORY,
                      MODULE.BETA12_AETHER_RESOLVE, MODULE.BETA12_AETHER_VERIFY, MODULE.BETA12_AETHER_EVIDENCE):
             self.assertIn(name, apple)
@@ -845,9 +860,9 @@ class NativeBeta058Contract(NativeBeta12Contract):
                      MODULE.BETA12_AETHER_EVIDENCE, "Final-sign macOS before native app acceptance"):
             with self.subTest(name=name):
                 self.assertEqual(step("release-tvos.yml", name).count(ref), 1)
-        dispatch = step("release-tvos.yml", "Verify protected Beta 1 artifact-only dispatch")
+        dispatch = step("release-tvos.yml", self.dispatch_step)
         self.assertEqual(dispatch.count(f'test "$GITHUB_REF" = {ref}'), 1)
-        self.assertIn("refs/tags/v0.5.8-beta.1:*|*:v0.5.8-beta.1)", dispatch)
+        self.assertIn(f"refs/tags/{self.tag}:*|*:{self.tag})", dispatch)
         binding = step("android-release.yml", "Bind the build to the requested release tag (fail closed)")
         self.assertEqual(binding.count(f"{ref}:{self.candidate}"), 1)
         self.assertEqual(step("android-release.yml", MODULE.BETA13_ANDROID_BACKUP_CAS).count(ref), 1)
@@ -856,11 +871,14 @@ class NativeBeta058Contract(NativeBeta12Contract):
         self.assertEqual(MODULE.BETA058_ANDROID_SUITES,
                          MODULE.BETA15_ANDROID_SUITES + ("com.vortx.android.player.PlayerTvExitContractTest",))
         draft = step("android-release.yml", MODULE.ANDROID_DRAFT_STEP)
-        self.assertIn("!startsWith(github.ref, 'refs/tags/v0.5.8-beta.1-candidate.')", draft)
-        self.assertIn("!startsWith(inputs.release_tag, 'v0.5.8-beta.1-candidate.')", draft)
+        attach = (root / ".github/workflows/release-tvos.yml").read_text().split("\n  attach-release:\n", 1)[1]
+        for guard in (draft, attach.split("\n    concurrency:", 1)[0]):
+            self.assertIn(f"github.ref != 'refs/tags/{self.tag}' && inputs.release_tag != '{self.tag}'", guard)
+            self.assertIn(f"!startsWith(github.ref, 'refs/tags/{self.tag}-candidate.')", guard)
+            self.assertIn(f"!startsWith(inputs.release_tag, '{self.tag}-candidate.')", guard)
 
     def test_workflow_ref_guards_admit_this_candidate_and_reject_unreviewed_refs(self):
-        # Each earlier tag runs its own workflow. Only candidate 3 can supply the final tag's evidence.
+        # Each earlier tag runs its own workflow. Only the selected candidate can supply the final tag's evidence.
         # Exercise the real shell guards against future candidates and the final tag itself.
         root = Path(__file__).resolve().parents[2]
         source = self.source
@@ -873,7 +891,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
             self.assertIsNotNone(match, name)
             return textwrap.dedent(match.group(0))
 
-        apple = block("release-tvos.yml", "Verify protected Beta 1 artifact-only dispatch",
+        apple = block("release-tvos.yml", self.dispatch_step,
                       r'^ *test "\$GITHUB_EVENT_NAME" = workflow_dispatch .*?\|\| exit 1$')
         android = block("android-release.yml", "Bind the build to the requested release tag (fail closed)",
                         r'^( *)case "\$GITHUB_REF:\$RELEASE_TAG" in\n.*?^\1esac$')
@@ -888,7 +906,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
         current = "refs/tags/" + self.candidate
         self.assertTrue(admitted(apple, current, ""))
         self.assertTrue(admitted(android, current, self.candidate))
-        for tail in ("-candidate.4", "-candidate.10", "-candidate.3x", ""):
+        for tail in ("-candidate.4", "-candidate.10", self.candidate.removeprefix(self.tag) + "x", ""):
             ref = "refs/tags/" + self.tag + tail
             with self.subTest(ref=ref):
                 self.assertFalse(admitted(apple, ref, ""))
@@ -902,7 +920,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
             self.assertFalse(admitted(android, "refs/tags/" + previous, self.candidate))
 
     def test_earlier_candidates_cannot_supply_either_original_build(self):
-        # All candidates carry Build 303. An earlier APK or Apple receipt still fails identity checks.
+        # An earlier APK or Apple receipt fails identity checks even when its version is identical.
         for ref, source in self.prior.items():
             with self.subTest(ref=ref):
                 self.assert_previous_build_rejected(ref, source)
@@ -943,7 +961,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                                              self.pointer, self.tag, self.source, Path(temporary))
 
     def test_update_playback_and_recovery_gates_cannot_be_skipped(self):
-        for lane, gate in (("apple", "Verify protected Beta 1 artifact-only dispatch"),
+        for lane, gate in (("apple", self.dispatch_step),
                            ("apple", "Verify protected Apple legacy archive recovery"),
                            ("apple", MODULE.BETA15_APPLE_UPDATE), ("apple", MODULE.BETA15_APPLE_TRAILER),
                            ("apple", MODULE.BETA15_APPLE_SHORT_HISTORY), ("apple", MODULE.BETA12_LIVE_ABI),
@@ -1089,7 +1107,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(verifier, "run", return_value=self.source):
             self.assertEqual(verifier.identity()["ref"], "refs/tags/" + self.candidate)
             self.assertEqual(verifier.release_build_mode(), "protected")
-            for ref in (self.tag, self.tag + "-candidate.4", "v0.5.8-beta.2-candidate.1"):
+            for ref in (self.tag, self.tag + "-candidate.4", "v0.5.8-beta.3-candidate.1"):
                 with self.subTest(ref=ref), mock.patch.dict(os.environ, {"GITHUB_REF": "refs/tags/" + ref}):
                     with self.assertRaisesRegex(ValueError, "exact candidate"):
                         verifier.identity()
@@ -1130,7 +1148,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
             return MODULE.protected_aether_gate(contents, self.pointer, tag, self.source, handoff)
 
     def test_aether_sidecar_binds_every_original_native_receipt(self):
-        # Beta 1's own receipt shape (the whole 7.53.0 graph, LibTrueHD absent) replaces the frozen one here.
+        # Both 0.5.8 betas use the whole 7.53.0 graph and require LibTrueHD absent.
         graph, absent = MODULE.BETA058_AETHER_PACKAGES, {"libtruehd": "absent"}
         proof = self.check_aether(graph, absent)
         self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
@@ -1209,6 +1227,29 @@ class NativeBeta058Contract(NativeBeta12Contract):
         with mock.patch.object(MODULE, "aether_resolutions", return_value=((frozen, None), (dict(frozen), None))):
             with self.assertRaisesRegex(ValueError, "resolution source or pins"):
                 self.check_aether(frozen, None)
+
+
+class NativeBeta058Beta2Contract(NativeBeta058Contract):
+    """Replay every protected 0.5.8 gate for Build 304 and reject cross-beta receipts."""
+
+    tag = "v0.5.8-beta.2"
+    dispatch_step = "Verify protected Beta 2 artifact-only dispatch"
+    candidate = "v0.5.8-beta.2-candidate.1"
+    prior = {**NativeBeta058Contract.prior,
+             NativeBeta058Contract.candidate: NativeBeta058Contract.frozen_source}
+    frozen_source = None
+    build = "304"
+    preflight_mode = "beta058-2-candidate-preflight"
+    rejected_candidates = ("2", "3", "4", "9")
+
+    def test_beta_1_and_2_require_their_own_dispatch_and_preflight(self):
+        for current, other in ((self, NativeBeta058Contract), (NativeBeta058Contract, self)):
+            required, _ = MODULE.job_contract("apple", current.tag)
+            self.assertIn(current.dispatch_step, required)
+            self.assertNotIn(other.dispatch_step, required)
+            self.assertNotEqual(MODULE.build_tag(current.tag), other.candidate)
+            self.assertNotEqual(MODULE.candidate_receipt({"tag": current.tag})["mode"], other.preflight_mode)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,16 @@ Notable VortX changes, newest first, for Apple TV, iPhone, iPad, Mac and Android
 
 What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or report a bug, start a [GitHub Discussion](https://github.com/VortXTV/VortX/discussions) or [open an issue](https://github.com/VortXTV/VortX/issues).
 
+## 0.5.8 beta 2 - Next episode and Sync Now
+
+Build 304 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs.
+
+### Fixed
+
+- **Next episode stays with your source.** When the player knows your add-on and release group, it looks for that combination again. It gives slower add-ons more time to respond. If you were watching a cached or direct stream, autoplay won’t start a peer-to-peer torrent. You can still pick another source yourself.
+- **The player checks picture quality.** When the decoder reports the picture size, the player checks it against the previous episode. If a file labelled 1080p actually plays at 480p, the player can try one matching alternative. If it can’t find one, you can choose another source.
+- **Sync Now handles uploads already in progress.** If your changes are still queued, Settings shows that sync is waiting. The upload can finish without another tap.
+
 ## 0.5.8 beta 1 - Subtitle timing, usenet memory and a Top Shelf spotlight - 2026-12-11
 
 Build 303 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. This beta shows and fixes subtitle timing, remembers which usenet releases work, brings a spotlight to the Apple TV Top Shelf and gives source rows clearer quality, range and audio details. The web app gets the matching changes with its next update.
