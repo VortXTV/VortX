@@ -45,7 +45,7 @@ struct MPVDemuxerCacheSnapshot {
             }
             let value = list.pointee.values[index]
             switch key {
-            case "fw-bytes", "debug-low-level-seeks":
+            case "fw-bytes", "debug-low-level-seeks", "debug-byte-level-seeks":
                 if value.format == MPV_FORMAT_INT64, value.u.int64 >= 0,
                    let integer = Int(exactly: value.u.int64) { integers[key] = integer }
             case "debug-seeking":

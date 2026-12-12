@@ -22,6 +22,33 @@ enum BoundedRangeWarmup {
         }
     }
 
+    /// What one warm did on the network, for the release log: the status of the last answer, the redirect
+    /// hops followed, the host that answered, time to that answer, total time and the bytes kept. No path,
+    /// query or header is kept, because a media URL can carry a token in any of them.
+    struct Receipt: Equatable, Sendable {
+        enum Outcome: String, Sendable {
+            case ok
+            case refused
+            case transport
+            case canceled
+            case empty
+            case invalid
+        }
+
+        let outcome: Outcome
+        let statusCode: Int?
+        let redirectHops: Int
+        let finalHost: String?
+        let ttfbMs: Int?
+        let totalMs: Int
+        let byteCount: Int
+
+        var logFields: String {
+            "status=\(statusCode.map(String.init) ?? "-") hops=\(redirectHops) host=\(finalHost ?? "-") "
+                + "ttfbMs=\(ttfbMs.map(String.init) ?? "-") totalMs=\(totalMs) bytes=\(byteCount) outcome=\(outcome.rawValue)"
+        }
+    }
+
     enum WarmupError: Error, Equatable {
         case invalidResponse
         case rangeNotHonored(statusCode: Int)
@@ -162,10 +189,11 @@ enum BoundedRangeWarmup {
     static func fetch(
         _ request: URLRequest,
         limit: Int = defaultLimit,
-        configuration: URLSessionConfiguration = .ephemeral
+        configuration: URLSessionConfiguration = .ephemeral,
+        report: (@Sendable (Receipt) -> Void)? = nil
     ) async throws -> Result {
         guard limit > 0 else { throw WarmupError.emptyResponse }
-        let loader = BoundedRangeLoader(start: 0, limit: limit, configuration: configuration)
+        let loader = BoundedRangeLoader(start: 0, limit: limit, configuration: configuration, report: report)
         return try await loader.run(request)
     }
 
@@ -174,12 +202,14 @@ enum BoundedRangeWarmup {
     static func fetch(
         _ request: URLRequest,
         range: ClosedRange<Int>,
-        configuration: URLSessionConfiguration = .ephemeral
+        configuration: URLSessionConfiguration = .ephemeral,
+        report: (@Sendable (Receipt) -> Void)? = nil
     ) async throws -> Result {
         guard range.lowerBound >= 0 else { throw WarmupError.emptyResponse }
         var ranged = request
         ranged.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
-        let loader = BoundedRangeLoader(start: range.lowerBound, limit: range.count, configuration: configuration)
+        let loader = BoundedRangeLoader(start: range.lowerBound, limit: range.count, configuration: configuration,
+                                        report: report)
         return try await loader.run(ranged)
     }
 }
@@ -188,6 +218,7 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
     private let start: Int
     private let limit: Int
     private let configuration: URLSessionConfiguration
+    private let report: (@Sendable (BoundedRangeWarmup.Receipt) -> Void)?
     private let lock = NSLock()
     private var continuation: CheckedContinuation<BoundedRangeWarmup.Result, Error>?
     private var session: URLSession?
@@ -198,11 +229,18 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
     private var rangeAccepted = false
     private var finished = false
     private var cancelRequested = false
+    private var startedNs: UInt64?
+    private var firstResponseNs: UInt64?
+    private var observedStatus: Int?
+    private var answeringHost: String?
+    private var redirectHops = 0
 
-    init(start: Int, limit: Int, configuration: URLSessionConfiguration) {
+    init(start: Int, limit: Int, configuration: URLSessionConfiguration,
+         report: (@Sendable (BoundedRangeWarmup.Receipt) -> Void)?) {
         self.start = start
         self.limit = limit
         self.configuration = configuration
+        self.report = report
     }
 
     func run(_ request: URLRequest) async throws -> BoundedRangeWarmup.Result {
@@ -227,6 +265,7 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
                 self.continuation = continuation
                 self.session = session
                 self.task = task
+                startedNs = DispatchTime.now().uptimeNanoseconds
                 let wasCanceled = cancelRequested
                 lock.unlock()
 
@@ -256,6 +295,11 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
             return
         }
         let redirect = BoundedRangeWarmup.redirectRequest(from: source, to: request)
+        if redirect != nil {
+            lock.lock()
+            redirectHops += 1
+            lock.unlock()
+        }
         completionHandler(redirect)
         if redirect == nil {
             finish(.failure(BoundedRangeWarmup.WarmupError.transport))
@@ -286,10 +330,45 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
         self.continuation = nil
         self.task = nil
         self.session = nil
+        let receipt = report == nil ? nil : receiptLocked(for: result)
         lock.unlock()
 
         session?.invalidateAndCancel()
+        if let receipt { report?(receipt) }
         continuation?.resume(with: result)
+    }
+
+    /// Caller holds `lock`.
+    private func receiptLocked(
+        for result: Result<BoundedRangeWarmup.Result, Error>
+    ) -> BoundedRangeWarmup.Receipt {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let began = startedNs ?? now
+        let outcome: BoundedRangeWarmup.Receipt.Outcome
+        let bytes: Int
+        switch result {
+        case .success(let value):
+            outcome = .ok
+            bytes = value.byteCount
+        case .failure(let error):
+            bytes = 0
+            switch error as? BoundedRangeWarmup.WarmupError {
+            case .rangeNotHonored?: outcome = .refused
+            case .canceled?: outcome = .canceled
+            case .emptyResponse?: outcome = .empty
+            case .invalidResponse?: outcome = .invalid
+            case .transport?, nil: outcome = .transport
+            }
+        }
+        return BoundedRangeWarmup.Receipt(
+            outcome: outcome,
+            statusCode: observedStatus,
+            redirectHops: redirectHops,
+            finalHost: answeringHost,
+            ttfbMs: firstResponseNs.map { Int(($0 > began ? $0 - began : 0) / 1_000_000) },
+            totalMs: Int((now > began ? now - began : 0) / 1_000_000),
+            byteCount: bytes
+        )
     }
 
     func urlSession(
@@ -298,6 +377,11 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
+        lock.lock()
+        if firstResponseNs == nil { firstResponseNs = DispatchTime.now().uptimeNanoseconds }
+        observedStatus = (response as? HTTPURLResponse)?.statusCode
+        answeringHost = response.url?.host?.lowercased()
+        lock.unlock()
         guard let response = response as? HTTPURLResponse else {
             completionHandler(.cancel)
             finish(.failure(BoundedRangeWarmup.WarmupError.invalidResponse))

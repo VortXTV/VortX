@@ -3983,6 +3983,8 @@ struct PlayerScreen: View {
                             autoSkipDelaySeconds > 0 ? "on" : "off"
                         )
                     )
+                    BingeHandoff.recorder.mark(.frame, owner: event.loadToken)
+                    scheduleBingeHandoffFinish(owner: event.loadToken)
                     // [src-probe] FIRST FRAME: the overlay/spinner is about to clear and real playback begins.
                     // The gap between LOAD START and this line is the true startup latency; if a reconnect/hop
                     // message showed during that window (see the overlay-set probes) it was a transient shown
@@ -4579,6 +4581,7 @@ struct PlayerScreen: View {
                 if stillWatchingPromptEnabled, consecutiveAutoAdvances >= max(1, stillWatchingAfterEpisodes) {
                     presentStillWatching(pendingNext: allEpisodeRefs[i + 1].id)
                 } else {
+                    BingeHandoff.recorder.armAtEOF()
                     goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)
                 }
             } else if hasNext, !skipEditActive {
@@ -5274,6 +5277,7 @@ struct PlayerScreen: View {
                 pendingAdvance?.deferredSeekable = nil
                 supersededAdvance = nil
                 admitEpisodeResolutionIfCurrent(loadToken: issuedToken)
+                BingeHandoff.recorder.bind(owner: issuedToken)
             }
         } else if let issuedToken {
             committedLoadToken = issuedToken
@@ -9717,6 +9721,16 @@ struct PlayerScreen: View {
             }
         }
         return true
+    }
+
+    /// The AVPlayer lane has no audio-output receipt, so its handoff line is written this long after the first
+    /// frame. The mpv lane writes it at its audio mark, normally well before.
+    private static let bingeHandoffFinishSeconds: Double = 6
+
+    private func scheduleBingeHandoffFinish(owner: PlayerLoadToken) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.bingeHandoffFinishSeconds) {
+            BingeHandoff.recorder.finish(owner: owner)
+        }
     }
 
     /// FIRST-FRAME COMMIT of a binge advance (mirror of TVPlayerView.commitPendingAdvanceOnFirstFrame):

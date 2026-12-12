@@ -76,7 +76,7 @@ private enum BingeHandoffTraceTests {
                "the demuxer name keeps only short plain characters")
         expect(PlayerLoadDiagnostics.sanitizedFormat(String(repeating: "a", count: 80)).count == 32,
                "the demuxer name is capped")
-        expect(PlayerLoadDiagnostics.elapsedMs(fromNs: 1_000_000_000, toNs: 1_006_700_000) == 6700
+        expect(PlayerLoadDiagnostics.elapsedMs(fromNs: 1_000_000_000, toNs: 7_700_000_000) == 6700
                    && PlayerLoadDiagnostics.elapsedMs(fromNs: 5_000_000, toNs: 1_000_000) == 0,
                "elapsed milliseconds never go negative")
 

@@ -1009,6 +1009,10 @@ struct PlayerLoadToken: Hashable, Sendable {
     private let value = UUID()
 
     init() {}
+
+    /// Names this load in a diagnostics line so the lines of one load can be read together. Random per load
+    /// and never used for ownership.
+    var diagnosticLabel: String { String(value.uuidString.prefix(6)).lowercased() }
 }
 
 /// A play-head sample with the exact logical load that produced it. URL equality is deliberately absent:

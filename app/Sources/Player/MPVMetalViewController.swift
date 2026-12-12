@@ -588,10 +588,18 @@ private struct MPVCacheReanchorEventWitness: Equatable, Sendable {
 /// transaction retains the existing command/dequeue admission boundary while individual
 /// accesses use a checked lock. Recursion is solely for accessors inside that transaction;
 /// the unfair storage lock is never held across native calls or arbitrary callbacks.
+/// When one accepted `loadfile` was issued, so START_FILE and FILE_LOADED can say how long the open took.
+private struct MPVLoadfileIssue: Sendable {
+    let token: PlayerLoadToken
+    let entryID: Int64
+    let uptimeNs: UInt64
+}
+
 private final class MPVNativeState: Sendable {
     struct State: Sendable {
         var context: MPVNativeHandle?
         var loadProvenance = PlayerLoadProvenanceState()
+        var loadfileIssue: MPVLoadfileIssue?
         var contributionLoad: SubtitlePoolClient.ContributionLoad?
         var initializationFailure = MPVInitializationFailureState<PlayerLoadToken>()
         var requestedFreshOrigin: Double?
@@ -1013,6 +1021,9 @@ final class MPVMetalViewController: PlatformViewController {
     /// not. Compared through `description` because `StaticString` is not `Equatable`; every call site below is
     /// an event (load, pause, buffering, duration) or already coalesced to a few Hz, so the cost is noise.
     private nonisolated var ownsSharedProbeState: Bool { probeChannel.description == "player" }
+    /// Load timing goes to the always-on log for the real playback surface only. A trailer or a muted hero
+    /// preview reloads often and would crowd out the lines that explain a slow episode open.
+    private nonisolated var narratesLoadDiagnostics: Bool { ownsSharedProbeState && !startMuted }
     private nonisolated let mpvLog = Logger(subsystem: "com.stremiox.app", category: "mpv")
     /// What the app/user asked mpv to use. This intentionally differs from `hwdec-current`, which is the
     /// negotiated truth and can silently become `no` when VideoToolbox cannot decode the stream.
@@ -2190,6 +2201,38 @@ final class MPVMetalViewController: PlatformViewController {
         loadProvenance.markFileLoaded()
     }
 
+    /// `[player] start-file`: mpv began opening the entry, and how long after its loadfile.
+    private nonisolated func narrateStartFile(entryID: Int64) {
+        guard narratesLoadDiagnostics else { return }
+        let token = loadToken(forEntryID: entryID)
+        let issue = native.read { $0.loadfileIssue }
+        let since = issue.flatMap { issue in
+            issue.entryID == entryID
+                ? PlayerLoadDiagnostics.elapsedMs(fromNs: issue.uptimeNs, toNs: DispatchTime.now().uptimeNanoseconds)
+                : nil
+        }
+        if let token { BingeHandoff.recorder.mark(.startFile, owner: token) }
+        DiagnosticsLog.log("player", PlayerLoadDiagnostics.startFileLine(
+            token: token?.diagnosticLabel, entryID: entryID, sinceLoadfileMs: since))
+    }
+
+    /// `[player] open stats` at FILE_LOADED: the demuxer mpv chose, the time from loadfile, and how many
+    /// byte-level seeks the open needed (each one is a new HTTP range request on a remote file).
+    private nonisolated func narrateOpenStats(loadToken: PlayerLoadToken, handle: OpaquePointer) {
+        guard narratesLoadDiagnostics else { return }
+        let issue = native.read { $0.loadfileIssue }
+        let openMs = issue.flatMap { issue in
+            issue.token == loadToken
+                ? PlayerLoadDiagnostics.elapsedMs(fromNs: issue.uptimeNs, toNs: DispatchTime.now().uptimeNanoseconds)
+                : nil
+        }
+        BingeHandoff.recorder.mark(.loaded, owner: loadToken)
+        let byteSeeks = MPVDemuxerCacheSnapshot.read(from: handle).integer("debug-byte-level-seeks")
+        DiagnosticsLog.log("player", PlayerLoadDiagnostics.openStatsLine(
+            token: loadToken.diagnosticLabel, fileFormat: self.getString("file-format", handle: handle),
+            openMs: openMs, byteSeeks: byteSeeks))
+    }
+
     private nonisolated func loadToken(forEntryID entryID: Int64) -> PlayerLoadToken? {
         loadTokenLock.lock(); defer { loadTokenLock.unlock() }
         return loadProvenance.token(forEntryID: entryID)
@@ -2694,6 +2737,7 @@ final class MPVMetalViewController: PlatformViewController {
         // a racing event can bind. Reading playlist/0 afterward is racy because redirects and START_FILE may
         // mutate index zero as soon as the mpv core releases its own lock.
         loadTokenLock.lock()
+        let loadfileIssuedNs = DispatchTime.now().uptimeNanoseconds
         var commandNode = mpv_node()
         let commandResult = commandReturningNode("loadfile", args: args, result: &commandNode)
         let entryID: Int64
@@ -2713,6 +2757,12 @@ final class MPVMetalViewController: PlatformViewController {
         )
         if loadProvenance.activeToken == issuedToken {
             native.publishContributionLoad(for: issuedToken)
+        }
+        let narratesLoad = commandResult >= 0 && narratesLoadDiagnostics
+        if narratesLoad {
+            // Stamped under the lock START_FILE takes, so its narration always sees this load's issue time.
+            native.update { $0.loadfileIssue = MPVLoadfileIssue(token: issuedToken, entryID: entryID, uptimeNs: loadfileIssuedNs) }
+            BingeHandoff.recorder.mark(.loadfile, owner: issuedToken)
         }
         if commandResult >= 0 {
             loadStartOrigin = loadStart.map { (owner: issuedToken, seconds: $0) }
@@ -2735,6 +2785,12 @@ final class MPVMetalViewController: PlatformViewController {
         }
         #endif
         loadTokenLock.unlock()
+        if narratesLoad {
+            DiagnosticsLog.log("player", PlayerLoadDiagnostics.issuedLine(
+                token: issuedToken.diagnosticLabel, entryID: entryID,
+                kind: PlayerLoadTransportKind.classify(playURL),
+                url: playURL, start: loadStart))
+        }
         if commandResult >= 0 {
             if !preservingSeekEOFRecovery {
                 seekEOFRecoveryTimeout?.cancel(); seekEOFRecoveryTimeout = nil
@@ -7332,6 +7388,7 @@ final class MPVMetalViewController: PlatformViewController {
                     if let data = event!.pointee.data {
                         let start = UnsafePointer<mpv_event_start_file>(OpaquePointer(data)).pointee
                         self.bindStartFile(entryID: start.playlist_entry_id)
+                        self.narrateStartFile(entryID: start.playlist_entry_id)
                     }
                 case MPV_EVENT_FILE_LOADED:
                     self.markActiveFileLoaded()
@@ -7345,6 +7402,7 @@ final class MPVMetalViewController: PlatformViewController {
                         VXProbeState.shared.setPlayer(state: "playing", source: loadedHost, engine: "mpv")
                     }
                     VXProbe.event(self.probeChannel, "loaded \(loadedHost)")
+                    self.narrateOpenStats(loadToken: loadedToken, handle: handle)
                     self.probeEnhancementLayer(handle: handle)
                     #if os(tvOS)
                     DispatchQueue.main.async { [weak self] in
@@ -7520,6 +7578,8 @@ final class MPVMetalViewController: PlatformViewController {
                 self.pollNegotiatedAudio(loadToken: loadToken, attemptsRemaining: attemptsRemaining - 1)
                 return
             }
+            // The handoff's audio point: the first poll that finds an open output (0.5 s granularity).
+            if ao != nil { BingeHandoff.recorder.mark(.audio, owner: loadToken) }
             let dec = "\(self.getString("audio-params/hr-channels") ?? self.getString("audio-params/channel-count") ?? "?")@\(self.getString("audio-params/samplerate") ?? "?")"
             let out = "\(self.getString("audio-out-params/hr-channels") ?? self.getString("audio-out-params/channel-count") ?? "?")@\(self.getString("audio-out-params/samplerate") ?? "?")"
             let aoName = ao ?? "?"

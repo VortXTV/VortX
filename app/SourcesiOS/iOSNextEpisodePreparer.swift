@@ -162,10 +162,14 @@ final class iOSNextEpisodePreparer: ObservableObject {
         var attachment: VortXPreparedRemuxAttachment?
         if VortXPreparedRemuxCallerPolicy.transportWarmPath(preparedMode: remuxMode) == .prefixRange {
             let headStarted = ProcessInfo.processInfo.systemUptime
+            let warmTarget = VXProbeRedaction.identityToken(request.episodeID)
+            let warmAttempt = request.attemptSequence
             let warm: RetainedRangeWarm? = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
                 () async -> RetainedRangeWarm in
                 do {
-                    return .warmed(try await BoundedRangeWarmup.fetch(snapshot, limit: 8 * 1_024 * 1_024))
+                    return .warmed(try await BoundedRangeWarmup.fetch(snapshot, limit: 8 * 1_024 * 1_024) { receipt in
+                        DiagnosticsLog.log("binge", "next prepare warm kind=rewarm target=\(warmTarget) attempt=\(warmAttempt) \(receipt.logFields)")
+                    })
                 } catch BoundedRangeWarmup.WarmupError.rangeNotHonored(let statusCode) {
                     return .refused(statusCode: statusCode)
                 } catch {
@@ -321,7 +325,13 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let warm: BoundedRangeWarmup.Result?
         let warmStarted = ProcessInfo.processInfo.systemUptime
         if VortXPreparedRemuxCallerPolicy.transportWarmPath(preparedMode: remuxMode) == .prefixRange {
-            warm = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) { try? await BoundedRangeWarmup.fetch(snapshot, limit: 8 * 1_024 * 1_024) } ?? nil
+            let warmTarget = VXProbeRedaction.identityToken(video.id)
+            let warmAttempt = request.attemptSequence
+            warm = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
+                try? await BoundedRangeWarmup.fetch(snapshot, limit: 8 * 1_024 * 1_024) { receipt in
+                    DiagnosticsLog.log("binge", "next prepare warm kind=prepare target=\(warmTarget) attempt=\(warmAttempt) \(receipt.logFields)")
+                }
+            } ?? nil
         } else { warm = nil }
         let warmElapsed = ProcessInfo.processInfo.systemUptime - warmStarted
         guard admitted() else { return nil }

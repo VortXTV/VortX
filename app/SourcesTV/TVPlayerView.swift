@@ -12430,7 +12430,9 @@ struct TVPlayerView: View {
                 ) == .prefixRange {
                     result = try await BoundedRangeWarmup.fetch(
                         request, limit: Self.nextEpisodeLibmpvWarmPrefixBytes
-                    )
+                    ) { receipt in
+                        DiagnosticsLog.log("binge", "preload warm receipt target=\(id) \(receipt.logFields)")
+                    }
                 } else {
                     result = nil
                 }
