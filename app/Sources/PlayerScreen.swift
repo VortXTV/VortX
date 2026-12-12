@@ -2401,6 +2401,8 @@ struct PlayerScreen: View {
     // `startedFromExplicitPick`, updated on every in-player source/quality pick and auto-hop). An
     // explicit pick is retried in place on a start-timeout instead of hopping to a different source.
     @State private var currentPickWasExplicit = false
+    /// The playing item reached its first frame and anchored the series (`rememberWatchedSourceClass`).
+    @State private var seriesItemAnchored = false
     /// True while the INITIAL source is a Continue-Watching resume (see startedFromResume). Cleared once the
     /// player switches to any other source, so only the first stored-link attempt gets resume-hop treatment.
     @State private var currentPlaybackIsResume = false
@@ -3124,6 +3126,7 @@ struct PlayerScreen: View {
             if curHint == nil { curHint = recordQualityText }   // seed the "playing now" signature from the launch stream
             establishSubtitleTimingScopeIfAvailable()
             currentPickWasExplicit = startedFromExplicitPick   // honor an explicit launch pick on the first start-timeout
+            seriesItemAnchored = false
             if BingeAudioContinuityPolicy.shouldRecordManualSource(
                 explicit: startedFromExplicitPick, resume: startedFromResume, accepted: true
             ) {
@@ -7841,6 +7844,7 @@ struct PlayerScreen: View {
     /// next automatic binge pick keeps a non-P2P series off raw torrents. A downloaded file says nothing about it.
     private func rememberWatchedSourceClass(seriesKey key: String) {
         guard downloadedPlayback == nil else { return }
+        seriesItemAnchored = true
         let observed = SeriesSourceSticky.watchedClass(
             isTorrent: currentStream?.isTorrent == true, debridResolved: curDebridRef != nil,
             servedByTorrentEngine: currentTorrentHash != nil
@@ -7972,8 +7976,17 @@ struct PlayerScreen: View {
     private func nextUntriedStream() -> CoreStream? {
         // This synchronous recovery path never resolves a debrid hash. A cached hash's fallback
         // URL would open the local torrent engine, even if the same row just played over HTTPS.
-        let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         let mountedInstant = currentTorrentHash == nil && (currentStream?.isTorrent != true || curIsTorrent == false)
+        let playing = currentStream
+        let choice = seriesStickyKey.map {
+            SeriesSourceSticky.failoverAnchor(
+                stored: SeriesSourceSticky.currentSnapshot(for: $0), itemAnchored: seriesItemAnchored,
+                bingeContinuation: decodedQualityGateApplies,
+                playing: (addon: playing.flatMap { addonName(for: $0) }, bingeGroup: playing?.behaviorHints?.bingeGroup),
+                label: playing.flatMap { StreamRanking.knownResolution(StreamRanking.signature($0)) },
+                playingClass: mountedInstant ? .instant : .peerToPeer
+            )
+        }
         let keepInstant = (choice?.keepsInstantSource ?? false) || mountedInstant
         let eligible: [CoreStreamSourceGroup]
         if let choice {
@@ -8110,6 +8123,7 @@ struct PlayerScreen: View {
         #endif
         deferredResumeAttempt.invalidate()
         currentPickWasExplicit = explicitPick
+        seriesItemAnchored = false
         currentPlaybackIsResume = false
         nativeDebridFreshLinkRecovery.reset()
         bufferGraceUsed = 0; lastBufferedAtWatchdog = -1

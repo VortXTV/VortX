@@ -62,6 +62,19 @@ enum SeriesSourceSticky {
         servedByTorrentEngine || (isTorrent && !debridResolved) ? .peerToPeer : .instant
     }
 
+    /// The anchor a mid-play failover ranks against. After the playing item's own first frame the stored anchor
+    /// is that item (`recordWatchedClass`). Before it, only a binge continuation was picked against the stored
+    /// anchor; a viewer's pick, a resume or a fresh start follows the source just chosen (its add-on, release,
+    /// label floor and class), never a floor or class an earlier session left behind.
+    static func failoverAnchor(stored: Snapshot, itemAnchored: Bool, bingeContinuation: Bool,
+                               playing: (addon: String?, bingeGroup: String?), label: Int?,
+                               playingClass: WatchedClass) -> Snapshot {
+        if itemAnchored || bingeContinuation { return stored }
+        return Snapshot(seriesKey: stored.seriesKey, profile: stored.profile, addon: playing.addon,
+                        bingeGroup: playing.bingeGroup, audioLanguage: stored.audioLanguage, resolution: label,
+                        watchedClass: playingClass)
+    }
+
     /// An automatic pick must never teach an instant series to leave instant sources.
     /// Only an explicit selection can replace that class with P2P.
     static func shouldRecordWatchedClass(_ observed: WatchedClass, existing: WatchedClass?, explicit: Bool) -> Bool {
