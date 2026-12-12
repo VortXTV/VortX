@@ -608,7 +608,6 @@ function assertVocabulary(step, where) {
 }
 
 const equalState = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const indexOfEffect = (effects, name) => effects.findIndex(effect => effect.effect === name);
 
 test('transition vectors: status lines and notices are the contract copy', () => {
   for (const vector of vectors.transitions) {
