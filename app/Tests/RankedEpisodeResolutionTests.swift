@@ -92,5 +92,22 @@ struct DebridPlaybackRef: Sendable { let url: URL }
         let cancelledResult = await cancelled.value
         precondition(cancelledResult == nil)
         print("PASS production candidate resolver: chosen release, NZB-failure fallback, exact URL, expiry, owner replacement, cancellation; no network/media")
+        // LC-7: the cold end-of-episode advance waits for the remembered add-on at most about 25 s of its
+        // 65 s budget, so at least about 35 s remain for resolving and starting the source. Background
+        // preparation keeps its 40 s window, and no attempt timeout grows to buy budget.
+        let coldWindow = NextEpisodePreparationBudget.sourceWindow(
+            wantedAddon: "AIOStreams", ordinary: SourceSettlementPolicy.maximumWait)
+        precondition(coldWindow <= 25 && coldWindow >= SourceSettlementPolicy.maximumWait,
+                     "the cold advance waits for the remembered add-on at most about 25 s")
+        precondition(EpisodeResolutionBudget.maximumDuration - coldWindow >= 35,
+                     "the cold advance keeps at least about 35 s to resolve and start the source")
+        precondition(NextEpisodePreparationBudget.sourceWindow(wantedAddon: nil, ordinary: 20) == 20
+                     && NextEpisodePreparationBudget.sourceWindow(wantedAddon: "", ordinary: 20) == 20,
+                     "without a remembered add-on the ordinary settlement window applies")
+        precondition(NextEpisodePreparationBudget.wantedAddonFetchBudget == 40
+                     && NextEpisodePreparationBudget.attemptTimeout == 50
+                     && EpisodeResolutionBudget.maximumDuration == 65,
+                     "background preparation keeps its 40 s window and no timeout grows")
+        print("PASS cold advance budget: remembered add-on window \(Int(coldWindow)) s of \(Int(EpisodeResolutionBudget.maximumDuration)) s; background window 40 s")
     }
 }
