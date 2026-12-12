@@ -4204,7 +4204,7 @@ enum PlayerLiveContractTests {
                 "engine.loadFile(",
               ]))
         check("wiring: both surfaces provide a pre-mount origin and tvOS waits for async account resume",
-              playerScreen?.contains(".resumeOrigin(avSurfaceResumeOrigin ?? resumeSeconds)") == true
+              playerScreen?.contains(".resumeOrigin(avSurfaceResumeOrigin ?? episodeResumeOrigin)") == true
                   && tvPlayer?.contains("if let resumeOrigin = initialAVResumeOrigin") == true
                   && tvPlayer?.contains(".resumeOrigin(resumeOrigin)") == true
                   && tvPlayer?.contains("resumeSeconds = await account.resumeOffset(for: m)") == true)

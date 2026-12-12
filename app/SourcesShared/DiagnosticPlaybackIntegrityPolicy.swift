@@ -797,6 +797,18 @@ enum RetryResumeTargetPolicy {
         return requestedResumeSeconds
     }
 
+    /// The requested start of the episode the player owns, for a retry or surface with no owned request. A
+    /// loading advance owns its own start, a committed advance keeps its start, and only the episode the viewer
+    /// opened uses the launch resume (2026-12-13: E16 opened at 865 s, and an ownership gap on E17 would have
+    /// resumed E17 at 865 s).
+    static func episodeOrigin(
+        pendingAdvanceResume: Double?,
+        committedAdvanceResume: Double?,
+        launchResume: Double
+    ) -> Double {
+        pendingAdvanceResume ?? committedAdvanceResume ?? launchResume
+    }
+
     /// A pre-first-frame retry belongs to the active load's requested origin, not necessarily the immutable
     /// launch resume. Source hops and pending episode loads can each carry a different requested origin.
     static func target(

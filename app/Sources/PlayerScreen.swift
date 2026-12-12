@@ -2149,6 +2149,8 @@ struct PlayerScreen: View {
         let title: String
         let binge: String?
         let generation: Int
+        /// This episode's own requested start (0, or its saved progress), never the launch resume.
+        let requestedResume: Double
         var debridRef: DebridPlaybackRef?
         var url: URL? = nil
         var issued = false
@@ -2176,6 +2178,19 @@ struct PlayerScreen: View {
     }
     @State private var pendingAdvance: PendingEpisodeAdvance?
     @State private var supersededAdvance: SupersededEpisodeAdvance?
+    /// The requested start of the last advance that committed at its first frame. nil while the launch
+    /// episode plays, whose start is the immutable `resumeSeconds` input.
+    @State private var committedAdvanceResume: Double?
+    /// The requested start of the episode the player owns: a loading advance's own start, then the committed
+    /// advance's, then the launch resume. Retries and surfaces with no owned request fall back to this, so an
+    /// advanced episode never inherits the launch episode's offset.
+    private var episodeResumeOrigin: Double {
+        RetryResumeTargetPolicy.episodeOrigin(
+            pendingAdvanceResume: pendingAdvance?.requestedResume,
+            committedAdvanceResume: committedAdvanceResume,
+            launchResume: resumeSeconds
+        )
+    }
     @State private var committedLoadToken: PlayerLoadToken?
     @State private var uncommittedIdentityBlocked = false
     @State private var persistenceBlockedForExit = false
@@ -2698,7 +2713,7 @@ struct PlayerScreen: View {
             .play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers,
                   audioSidecar: mpvSurfacePlayback.audioSidecar, isDolbyVision: mpvSurfacePlayback.isDolbyVision)
             .live(mpvSurfacePlayback.live)
-            .resumeOrigin(mpvSurfacePlayback.live ? 0 : (avSurfaceResumeOrigin ?? resumeSeconds))
+            .resumeOrigin(mpvSurfacePlayback.live ? 0 : (avSurfaceResumeOrigin ?? episodeResumeOrigin))
             .initiallyPaused(enginePauseForSurface(engine: .libmpv))
             .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
             .ignoresSafeArea()
@@ -2843,7 +2858,7 @@ struct PlayerScreen: View {
                       isDolbyVision: StreamRanking.isDolbyVision(
                         engineSurfaceUsesActiveTuple ? (curHint ?? recordQualityText ?? "") : (recordQualityText ?? "")))
                 .live(engineSurfaceUsesActiveTuple ? isLive : initialIsLive)
-                .resumeOrigin(avSurfaceResumeOrigin ?? resumeSeconds)
+                .resumeOrigin(avSurfaceResumeOrigin ?? episodeResumeOrigin)
                 .initiallyPaused(enginePauseForSurface(engine: .avPlayer))
                 .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
                 .ignoresSafeArea()
@@ -2866,7 +2881,7 @@ struct PlayerScreen: View {
             // Open a resumed start at its origin instead of at zero plus a post-first-frame seek (~4 s on
             // a resumed 4K start). Same origin the asset-sanity attempt records for this mount, so the
             // duration handler sees an owned origin and skips the deferred libmpv resume seek.
-            .startOrigin(hasStartedPlaying ? nil : (avSurfaceResumeOrigin ?? resumeSeconds))
+            .startOrigin(hasStartedPlaying ? nil : (avSurfaceResumeOrigin ?? episodeResumeOrigin))
             .initiallyPaused(enginePauseForSurface(engine: .libmpv))
             .onPropertyChange { _, name, data, token in handleProperty(name, data, loadToken: token) }
             .ignoresSafeArea()
@@ -3845,7 +3860,7 @@ struct PlayerScreen: View {
             beginAssetSanityAttemptIfNeeded(
                 loadToken: loadToken,
                 requestedResumeOrigin: avSurfaceResumeOrigin
-                    ?? (hasStartedPlaying ? currentTime : resumeSeconds)
+                    ?? (hasStartedPlaying ? currentTime : episodeResumeOrigin)
             )
             if name == MPVProperty.duration, let seconds = data as? Double {
                 completionEvidence.recordDuration(seconds, owner: loadToken)
@@ -5176,8 +5191,10 @@ struct PlayerScreen: View {
         let retiringOwner = recoveryOwner ?? player.activeLoadToken
         clearCachedAudioOutputTruth()
         let requestedResumeOrigin = live ? 0 : (
-            resumeOrigin ?? avSurfaceResumeOrigin ?? (hasStartedPlaying ? currentTime : resumeSeconds)
+            resumeOrigin ?? avSurfaceResumeOrigin ?? (hasStartedPlaying ? currentTime : episodeResumeOrigin)
         )
+        // A load the player does not issue leaves the playing file in place, so its surface origin stays too.
+        let priorSurfaceResumeOrigin = avSurfaceResumeOrigin
         avSurfaceResumeOrigin = requestedResumeOrigin
         player.configureResumeOrigin(seconds: requestedResumeOrigin)
         // Configure on the exact mounted AVPlayer controller immediately before its existing load command.
@@ -5216,6 +5233,7 @@ struct PlayerScreen: View {
             reusing: loadToken
         )
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
+        if issuedToken == nil { avSurfaceResumeOrigin = priorSurfaceResumeOrigin }
         if let issuedToken {
             let coverMetadata = pendingAdvance?.meta ?? curMeta
             firstFrameCover.bind(owner: issuedToken,
@@ -5384,7 +5402,7 @@ struct PlayerScreen: View {
             // position - not this load's origin - is what its retry must resume at (see midPlayFailureResume).
             // nil in every other case, which is every case that existed before, so the policy is unchanged there.
             activeRequestedResumeSeconds: midPlayFailureResume ?? activeRequestedResume,
-            fallbackResumeSeconds: midPlayFailureResume ?? resumeSeconds,
+            fallbackResumeSeconds: midPlayFailureResume ?? episodeResumeOrigin,
             persistenceFloorSeconds: DeferredResumeSeekReconciliationPolicy.recoveryEligibleFloor(
                 currentFloor: suppressedResumeFloor, retirement: retiredResumePersistenceFloor,
                 currentMedia: resumeMediaIdentity(for: activeLoadToken)
@@ -9636,6 +9654,7 @@ struct PlayerScreen: View {
             pendingAdvance = PendingEpisodeAdvance(meta: es.meta, title: es.title,
                                                    binge: es.stream.behaviorHints?.bingeGroup,
                                                    generation: episodeGeneration,
+                                                   requestedResume: es.resume,
                                                    debridRef: es.debridRef,
                                                    url: es.url, issued: false)
             incomingEpisodeChoice = choice
@@ -9719,6 +9738,7 @@ struct PlayerScreen: View {
         let acceptedSubtitleTimingScope = pending.subtitleTimingScope
         pendingAdvance = nil
         supersededAdvance = nil
+        committedAdvanceResume = pending.requestedResume
         committedLoadToken = loadToken
         uncommittedIdentityBlocked = false
         curMetaState = pending.meta
