@@ -903,9 +903,28 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
                                     automatic: true) == .accept,
                    "\(width)x\(height) passes a 1080 floor (scope, 4:3 and slight crops count by their full rung)")
         }
-        expect(P.decodedResolutionClass(width: 1920, height: 800) == 1080
-               && P.decodedResolutionClass(width: 1440, height: 1080) == 1080,
-               "decoded class = max(height, width * 9 / 16)")
+        // Decoded class = max(class by width, class by height). Width buckets: 3200 and wider is 2160, 1800 and
+        // wider is 1080, 1200 and wider is 720. There is no 1440 width bucket, so an ultrawide 1080p frame
+        // stays 1080 and only a real 1440-line picture reaches 1440.
+        for (width, height, expected) in [
+            (1920, 800, 1080), (1916, 796, 1080), (1440, 1080, 1080), (2560, 1080, 1080), (3440, 1080, 2160),
+            (3840, 1600, 2160), (3840, 2160, 2160), (2560, 1440, 1440), (1920, 1080, 1080),
+            (1280, 534, 720), (1276, 534, 720), (1280, 720, 720), (1024, 576, 576), (854, 480, 480), (640, 480, 480)
+        ] {
+            expect(P.decodedResolutionClass(width: width, height: height) == expected,
+                   "decoded class of \(width)x\(height) is \(expected)")
+        }
+        expect(P.decodedFloor(width: 2560, height: 1080) == 1080,
+               "an ultrawide 1080p episode records a 1080 floor, never 1440")
+        let ultrawideFloor = P.decodedFloor(width: 2560, height: 1080)
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 1080), floor: ultrawideFloor,
+                                automatic: true) == .accept
+               && P.qualityVerdict(evidence: evidence(actualWidth: 2560, actualHeight: 1080), floor: 1080,
+                                   automatic: true) == .accept,
+               "after an ultrawide 1080p episode, the same release's 1920x1080 and 2560x1080 files both pass")
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 2560, actualHeight: 1080), floor: 1440,
+                                automatic: true) == .reject,
+               "an ultrawide 1080p frame does not reach a real 1440 floor")
         for (width, height) in [(1280, 720), (1276, 534), (720, 576), (854, 480), (640, 360)] {
             expect(P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height), floor: 1080,
                                     automatic: true) == .reject,
