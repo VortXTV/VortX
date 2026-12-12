@@ -3,16 +3,21 @@ package com.vortx.android.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -26,10 +31,16 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import com.vortx.android.R
 import com.vortx.android.nzb.NzbIndexerConfig
 import com.vortx.android.nzb.NzbIndexerEndpointPolicy
 import com.vortx.android.nzb.NzbIndexerStore
+import com.vortx.android.nzb.NzbIndexerTestReport
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
@@ -46,8 +57,12 @@ internal fun NzbIndexerSettingsScreen(
     store: NzbIndexerStore,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    /** Optional because a host may deliberately offer no network test. It receives only explicit typed key text. */
-    testIndexer: (suspend (NzbIndexerConfig, String) -> Boolean)? = null,
+    /**
+     * Optional because a host may deliberately offer no network test. It receives the draft, the typed key text
+     * (blank means "test the saved key") and the scope this page read, so a host resolves a saved key only for
+     * the account and profile on screen. Stored keys never enter Compose state.
+     */
+    testIndexer: (suspend (draft: NzbIndexerConfig, typedKey: String, scope: NzbIndexerStore.Scope?) -> NzbIndexerTestReport)? = null,
 ) {
     var revision by remember { mutableStateOf(0) }
     var editing by remember { mutableStateOf<NzbIndexerConfig?>(null) }
@@ -108,6 +123,7 @@ internal fun NzbIndexerSettingsScreen(
             initial = initial,
             isNew = document?.indexers?.none { it.id == initial.id } != false,
             testIndexer = testIndexer,
+            testScope = readScope,
             onDismiss = { editing = null },
             onSave = { config, key ->
                 val saved = readScope?.let { scope -> store.saveFromRead(config, key, scope, readRevision) } == true
@@ -138,16 +154,22 @@ internal fun NzbIndexerSettingsScreen(
 private fun NzbIndexerEditor(
     initial: NzbIndexerConfig,
     isNew: Boolean,
-    testIndexer: (suspend (NzbIndexerConfig, String) -> Boolean)?,
+    testIndexer: (suspend (NzbIndexerConfig, String, NzbIndexerStore.Scope?) -> NzbIndexerTestReport)?,
+    testScope: NzbIndexerStore.Scope?,
     onDismiss: () -> Unit,
     onSave: (NzbIndexerConfig, String) -> Unit,
 ) {
+    // Leaves composition with the dialog, so closing the editor cancels a test still waiting on the indexer.
     val scope = rememberCoroutineScope()
     var name by remember(initial.id) { mutableStateOf(initial.name) }
     var endpoint by remember(initial.id) { mutableStateOf(initial.endpoint) }
     var key by remember(initial.id) { mutableStateOf("") }
     var enabled by remember(initial.id) { mutableStateOf(initial.enabled) }
-    var status by remember { mutableStateOf<String?>(null) }
+    var testing by remember { mutableStateOf(false) }
+    var report by remember { mutableStateOf<NzbIndexerTestReport?>(null) }
+    // What a shown result was measured against; editing the address or key hides a result that no longer applies.
+    // The key is kept only as its in-memory hash.
+    var tested by remember { mutableStateOf<Pair<String, Int>?>(null) }
     val draft = NzbIndexerConfig(id = initial.id, name = name, endpoint = endpoint, enabled = enabled)
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -161,14 +183,40 @@ private fun NzbIndexerEditor(
                     singleLine = true, modifier = Modifier.fillMaxWidth(), visualTransformation = PasswordVisualTransformation(),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(enabled, { enabled = it }); Text("Enabled") }
-                status?.let { Text(it, color = VortXTheme.colors.danger) }
+                testIndexer?.let { test ->
+                    val buttonText = stringResource(if (testing) R.string.usenet_test_running else R.string.usenet_test_button)
+                    val hint = stringResource(R.string.usenet_test_hint)
+                    // Never disabled while running, so Android TV focus stays on it; a second press is ignored.
+                    OutlinedButton(
+                        onClick = {
+                            if (testing) return@OutlinedButton
+                            testing = true
+                            report = null
+                            val measured = endpoint to key.hashCode()
+                            scope.launch {
+                                try {
+                                    report = test(draft, key, testScope)
+                                    tested = measured
+                                } finally {
+                                    testing = false
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = if (testing) buttonText else "$buttonText. $hint" },
+                    ) {
+                        if (testing) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(VortXTheme.spacing.xs))
+                        }
+                        Text(buttonText)
+                    }
+                    Text(stringResource(R.string.usenet_test_note), style = VortXTheme.type.label, color = VortXTheme.colors.textSecondary)
+                    report?.takeIf { tested == (endpoint to key.hashCode()) }?.let { NzbIndexerTestResult(it) }
+                }
             }
         },
         confirmButton = {
-            Row {
-                testIndexer?.let { test -> TextButton(onClick = { scope.launch { status = if (test(draft, key)) "Connection succeeded" else "Connection failed" } }) { Text("Test") } }
-                TextButton(onClick = { onSave(draft, key) }) { Text("Save") }
-            }
+            TextButton(onClick = { onSave(draft, key) }) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
