@@ -965,10 +965,21 @@ enum EpisodicAssetSanityPolicy {
         return [2160, 1440, 1080, 720, 576, 540, 480, 360, 240].first { adjusted >= $0 }
     }
 
-    /// The decoded picture's line class: the larger of its height and the 16:9 height of its width, so a
-    /// 1920x800 scope file and a 1440x1080 4:3 file both count as 1080.
+    /// The decoded picture's line class: the larger of its class by width and its height, so a 1920x800 scope
+    /// file and a 1440x1080 4:3 file both count as 1080. Width buckets: 3200 and wider is 2160, 1800 and wider
+    /// is 1080, 1200 and wider is 720. There is no 1440 width bucket: a 2560x1080 ultrawide release is 1080,
+    /// and only a real 1440-line picture reaches 1440. Narrower frames are classed by height alone.
     static func decodedResolutionClass(width: Int, height: Int) -> Int {
-        max(height, width * 9 / 16)
+        max(widthClass(width), height)
+    }
+
+    private static func widthClass(_ width: Int) -> Int {
+        switch width {
+        case 3200...: return 2160
+        case 1800...: return 1080
+        case 1200...: return 720
+        default: return 0
+        }
     }
 
     /// The resolution rungs, in lockstep with `StreamRanking.resolutionTierStep` (kept here so this policy
