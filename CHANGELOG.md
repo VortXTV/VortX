@@ -55,7 +55,7 @@ Build 303 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. T
 - **Far seeks in Dolby Vision MKVs are faster** when AVPlayer plays them on Apple devices, and a slow server no longer drops the picture to HDR10 after a seek.
 - **Smoother Mac playback.** The player redraws less, Home stays still behind the player, and the High Quality preset uses lighter scaling on 4K.
 - **Top Shelf rows are back on more Apple TVs.** If your re-signed copy has shown only the static Top Shelf banner since 0.5.6 beta 14, your rows show again. The app icon on iPhone, iPad, Mac and Apple TV and the Top Shelf art show the whole X ([#303](https://github.com/VortXTV/VortX/issues/303)).
-- **Website-made account backups open on Android**, and the failed-sync notice appears only for real problems.
+- **Signing in on Android phones and TVs finishes again** for accounts whose backup was made on vortx.tv, such as a new account that created or joined a family group there. Before, every merge choice failed and Android kept asking you to try again. The failed-sync notice now appears only for real problems.
 - **The web app ranks sources by your saved source-type order** (Debrid, Usenet, Torrent and Direct), and Compact source rows now works on Android TV.
 - **Source details read more accurately.** Your own media server rows read Direct, never Cached, release names read HDR10+, DTS-HD MA, H.264 and channel counts correctly, and audio languages ignore title words and subtitle tags.
 - **Web player update.** In HLS streams, subtitles no longer stop loading for the rest of a session after one subtitle segment fails, some live-stream and seeking stalls are fixed, and Escape closes one open menu at a time before closing the player.
