@@ -162,6 +162,13 @@ private final class WarmupTailProbeURLProtocol: URLProtocol, @unchecked Sendable
     override func stopLoading() {}
 }
 
+private final class WarmupReceiptBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var receipts: [BoundedRangeWarmup.Receipt] = []
+    func append(_ receipt: BoundedRangeWarmup.Receipt) { lock.lock(); receipts.append(receipt); lock.unlock() }
+    var all: [BoundedRangeWarmup.Receipt] { lock.lock(); defer { lock.unlock() }; return receipts }
+}
+
 @main
 private enum BoundedRangeWarmupTests {
     nonisolated(unsafe) private static var passed = 0
@@ -246,6 +253,7 @@ private enum BoundedRangeWarmupTests {
         testTailRangePolicy()
         await testEmpiricalCrossOriginRedirect()
         await testEmpiricalTailRead()
+        await testWarmReceipt()
         print("BoundedRangeWarmupTests: \(passed)/\(passed) passed")
     }
 
@@ -465,6 +473,54 @@ private enum BoundedRangeWarmupTests {
             refusedStatus == 206 && WarmupTailProbeURLProtocol.observedRange() == "bytes=900-999",
             "a server that answers a tail read with the prefix is refused before its body is kept"
         )
+    }
+
+    /// Every warm reports what the network did, so a slow handoff can be read from the log: the status, the
+    /// redirect hops, the host that answered, time to the first response, total time and bytes.
+    private static func testWarmReceipt() async {
+        expect(
+            BoundedRangeWarmup.Receipt(outcome: .ok, statusCode: 206, redirectHops: 1, finalHost: "cdn.example.test",
+                                       ttfbMs: 40, totalMs: 120, byteCount: 8_388_608).logFields
+                == "status=206 hops=1 host=cdn.example.test ttfbMs=40 totalMs=120 bytes=8388608 outcome=ok",
+            "a warm receipt prints its fields in one fixed order"
+        )
+        expect(
+            BoundedRangeWarmup.Receipt(outcome: .transport, statusCode: nil, redirectHops: 0, finalHost: nil,
+                                       ttfbMs: nil, totalMs: 9, byteCount: 0).logFields
+                == "status=- hops=0 host=- ttfbMs=- totalMs=9 bytes=0 outcome=transport",
+            "a warm that never got a response prints dashes"
+        )
+
+        WarmupRedirectProbeURLProtocol.reset()
+        let redirectConfiguration = URLSessionConfiguration.ephemeral
+        redirectConfiguration.protocolClasses = [WarmupRedirectProbeURLProtocol.self]
+        var redirected = URLRequest(url: URL(string: "https://warmup-source.test/start?token=private")!)
+        redirected.setValue("bytes=0-3", forHTTPHeaderField: "Range")
+        let redirectReceipts = WarmupReceiptBox()
+        _ = try? await BoundedRangeWarmup.fetch(redirected, limit: 4, configuration: redirectConfiguration,
+                                                report: { redirectReceipts.append($0) })
+        let ok = redirectReceipts.all
+        expect(ok.count == 1 && ok[0].outcome == .ok && ok[0].statusCode == 206 && ok[0].redirectHops == 1
+                   && ok[0].finalHost == "warmup-target.test" && ok[0].byteCount == 4,
+               "a redirected warm reports one hop, the answering host, its status and bytes: \(ok)")
+        expect(ok.count == 1 && ok[0].ttfbMs != nil && (ok[0].ttfbMs ?? .max) <= ok[0].totalMs && ok[0].totalMs >= 0,
+               "the first response arrives no later than the warm ends")
+        expect(ok.count == 1 && !ok[0].logFields.contains("private") && !ok[0].logFields.contains("/start"),
+               "the receipt carries the host only, never the path or query")
+
+        let refusedConfiguration = URLSessionConfiguration.ephemeral
+        refusedConfiguration.protocolClasses = [WarmupTailProbeURLProtocol.self]
+        WarmupTailProbeURLProtocol.reset()
+        var prefixOnly = URLRequest(url: URL(string: "https://warmup-prefix.test/media")!)
+        prefixOnly.setValue("bytes=0-99", forHTTPHeaderField: "Range")
+        let refusedReceipts = WarmupReceiptBox()
+        _ = try? await BoundedRangeWarmup.fetch(prefixOnly, range: 900...999, configuration: refusedConfiguration,
+                                                report: { refusedReceipts.append($0) })
+        let refused = refusedReceipts.all
+        expect(refused.count == 1 && refused[0].outcome == .refused && refused[0].statusCode == 206
+                   && refused[0].redirectHops == 0 && refused[0].finalHost == "warmup-prefix.test"
+                   && refused[0].byteCount == 0,
+               "a refused range reports the refusing status and keeps no bytes: \(refused)")
     }
 
     private static func expect(

@@ -14,5 +14,10 @@ swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
 "$build_dir/deferred-resume"
 
 swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/VXProbeRedaction.swift app/SourcesShared/BingeHandoffTrace.swift \
+  app/Tests/BingeHandoffTraceTests.swift -o "$build_dir/trace"
+"$build_dir/trace"
+
+swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Tests/BingeHandoffWiringTests.swift -o "$build_dir/wiring"
 "$build_dir/wiring" "$repo_root"

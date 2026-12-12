@@ -90,6 +90,77 @@ private enum BingeHandoffWiringTests {
             "the first-frame line prints the issued load's requested start, not the launch resume"
         )
 
+        // Release diagnostics that time the next episode's open (2026-12-13: an advance took 7.1 s on a Mac,
+        // 6.7 s of it between loadfile and FILE_LOADED, and no line said where the time went).
+        let controller = source(root, "app/Sources/Player/MPVMetalViewController.swift")
+        let models = source(root, "app/SourcesShared/CoreModels.swift")
+        let shared = source(root, "app/SourcesShared/BingeHandoffLog.swift")
+        let snapshot = source(root, "app/Sources/Player/MPVDemuxerCacheSnapshot.swift")
+        expect(!controller.isEmpty && !models.isEmpty && !snapshot.isEmpty, "the controller sources are readable")
+        expect(models.contains("var diagnosticLabel: String {"), "a load token has a short diagnostic label")
+        expect(shared.contains("static let recorder = BingeHandoffRecorder<PlayerLoadToken>(")
+                   && shared.contains("DiagnosticsLog.log(\"binge\""),
+               "one shared handoff recorder writes to the always-on binge channel")
+        expect(controller.contains("private nonisolated var narratesLoadDiagnostics: Bool {")
+                   && controller.contains("ownsSharedProbeState && !startMuted"),
+               "only the real playback surface narrates load timing; trailers and muted previews stay quiet")
+        let loadCommand = region(controller, from: "let commandResult = commandReturningNode(\"loadfile\"",
+                                 to: "/// Decode only the command result map promised by mpv")
+        expect(precedes(loadCommand, "if commandResult >= 0 {", "PlayerLoadDiagnostics.issuedLine(")
+                   && loadCommand.contains("token: issuedToken.diagnosticLabel")
+                   && loadCommand.contains("entryID: entryID")
+                   && loadCommand.contains("kind: PlayerLoadTransportKind.classify(playURL)")
+                   && loadCommand.contains("url: playURL, start: loadStart")
+                   && loadCommand.contains("BingeHandoff.recorder.mark(.loadfile, owner: issuedToken)")
+                   && loadCommand.contains("$0.loadfileIssue = MPVLoadfileIssue("),
+               "an accepted loadfile logs its token, entry, transport, redacted host and start, and stamps its time")
+        let startFile = region(controller, from: "case MPV_EVENT_START_FILE:", to: "case MPV_EVENT_FILE_LOADED:")
+        expect(precedes(startFile, "self.bindStartFile(entryID: start.playlist_entry_id)", "self.narrateStartFile(entryID: start.playlist_entry_id)"),
+               "START_FILE is narrated after its entry is bound")
+        let narrateStart = region(controller, from: "private nonisolated func narrateStartFile(entryID: Int64)", to: "private nonisolated func narrateOpenStats(")
+        expect(narrateStart.contains("PlayerLoadDiagnostics.startFileLine(")
+                   && narrateStart.contains("BingeHandoff.recorder.mark(.startFile, owner: token)")
+                   && narrateStart.contains("DiagnosticsLog.log(\"player\""),
+               "the start-file line and mark name the bound load")
+        let fileLoaded = region(controller, from: "case MPV_EVENT_FILE_LOADED:", to: "self.probeEnhancementLayer(handle: handle)")
+        expect(fileLoaded.contains("self.narrateOpenStats(loadToken: loadedToken, handle: handle)"),
+               "FILE_LOADED narrates the open stats of the loaded token")
+        let openStats = region(controller, from: "private nonisolated func narrateOpenStats(", to: "private nonisolated func loadToken(forEntryID")
+        expect(openStats.contains("self.getString(\"file-format\", handle: handle)")
+                   && openStats.contains("MPVDemuxerCacheSnapshot.read(from: handle).integer(\"debug-byte-level-seeks\")")
+                   && openStats.contains("PlayerLoadDiagnostics.openStatsLine(")
+                   && openStats.contains("BingeHandoff.recorder.mark(.loaded, owner: loadToken)")
+                   && openStats.contains("DiagnosticsLog.log(\"player\""),
+               "open stats carry the demuxer, the open time from loadfile and the byte-level seek count")
+        expect(snapshot.contains("case \"fw-bytes\", \"debug-low-level-seeks\", \"debug-byte-level-seeks\":"),
+               "the cache snapshot reads the byte-level seek counter")
+        let audio = region(controller, from: "private nonisolated func pollNegotiatedAudio(", to: "private nonisolated func checkError(")
+        expect(precedes(audio, "let ao = self.getString(\"current-ao\")", "if ao != nil { BingeHandoff.recorder.mark(.audio, owner: loadToken) }"),
+               "the first open audio output marks the handoff's audio")
+
+        let eof = region(player, from: "} else if canNextEpisode, let i = episodeIndex, !skipEditActive {", to: "} else if hasNext, !skipEditActive {")
+        expect(precedes(eof, "} else {\n                    BingeHandoff.recorder.armAtEOF()", "goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)"),
+               "an end-of-episode auto-advance arms the handoff summary")
+        let bind = region(player, from: "if pendingAdvance != nil {\n            pendingAdvance?.loadToken = issuedToken", to: "return issuedToken")
+        expect(bind.contains("BingeHandoff.recorder.bind(owner: issuedToken)"), "an issued advance load binds the handoff")
+        let frame = region(player, from: "format: \"first frame position=%.3fs", to: "hasStartedPlaying = true\n")
+        expect(frame.contains("BingeHandoff.recorder.mark(.frame, owner: event.loadToken)")
+                   && frame.contains("scheduleBingeHandoffFinish(owner: event.loadToken)"),
+               "the first frame marks the handoff and schedules its deadline")
+        let finish = region(player, from: "private func scheduleBingeHandoffFinish(owner: PlayerLoadToken)", to: "\n    }\n")
+        expect(finish.contains("DispatchQueue.main.asyncAfter(") && finish.contains("BingeHandoff.recorder.finish(owner: owner)"),
+               "a lane without an audio mark still writes its handoff line")
+
+        // The HTTP warm result of every prepare and rewarm.
+        let preparer = source(root, "app/SourcesiOS/iOSNextEpisodePreparer.swift")
+        expect(preparer.contains("\"next prepare warm kind=rewarm target=")
+                   && preparer.contains("\"next prepare warm kind=prepare target=")
+                   && preparer.components(separatedBy: "receipt.logFields").count == 3,
+               "iOS and macOS log the receipt of both the prepare warm and the rewarm")
+        let tv = source(root, "app/SourcesTV/TVPlayerView.swift")
+        expect(tv.contains("\"preload warm receipt target=") && tv.contains("receipt.logFields"),
+               "tvOS logs the receipt of its next-episode warm")
+
         print(failed == 0 ? "ALL PASS (\(passed) checks)" : "FAILED \(failed) of \(passed + failed) checks")
         if failed > 0 { exit(1) }
     }
