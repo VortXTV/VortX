@@ -50,7 +50,7 @@ class NzbIndexerClientCapsTest {
             assertEquals("$name: outcome", scenario.getString("outcome"), report.outcome.key)
             assertEquals("$name: refusal code", scenario.optInteger("code"), report.outcome.code)
             assertEquals("$name: HTTP status", scenario.optInteger("status"), report.outcome.status)
-            assertEquals("$name: capabilities", scenario.optString("capabilities", null), report.outcome.capabilities?.key)
+            assertEquals("$name: capabilities", scenario.takeIf { it.has("capabilities") }?.getString("capabilities"), report.outcome.capabilities?.key)
             assertEquals("$name: time taken only when a request was made", urls.isEmpty(), report.elapsedMs == null)
         }
     }
