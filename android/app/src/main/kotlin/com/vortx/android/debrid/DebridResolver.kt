@@ -4,6 +4,9 @@ import com.vortx.android.diagnostics.DiagnosticsLog
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -79,17 +82,20 @@ internal object DebridFileSelection {
 /// so the caller falls back to today's path and the user is never left unable to play. All network work
 /// runs on [Dispatchers.IO]; the poll loops honor coroutine cancellation so a bounded resolve stops
 /// promptly.
-internal class DebridResolver(private val keys: DebridKeys) {
+/** [usenetBase] is TorBox's usenet API; tests point it at a 127.0.0.1 fixture. */
+internal class DebridResolver(private val keys: DebridKeys, private val usenetBase: String = USENET_BASE) {
 
     /// Which errors a resolve can surface. Mirrors the Apple `DebridError`.
-    sealed class DebridException(message: String) : Exception(message) {
+    sealed class DebridException(message: String, cause: Throwable? = null) : Exception(message, cause) {
         object NoKey : DebridException("no debrid key configured")
         object OwnerChanged : DebridException("debrid account changed during resolve")
         object InvalidKey : DebridException("debrid key rejected (401/403)")
         object NotCached : DebridException("torrent not cached on this account")
         object NoMatchingFile : DebridException("no playable file in the torrent")
         object NotReady : DebridException("torrent added but not ready in time")
-        class Provider(detail: String) : DebridException("provider error: $detail")
+        /** The viewer stopped waiting for TorBox (Back). The TorBox job carries on in the account. */
+        object WaitStopped : DebridException("stopped waiting for TorBox; the job carries on")
+        class Provider(detail: String, cause: Throwable? = null) : DebridException("provider error: $detail", cause)
     }
 
     /// One file inside a debrid torrent. [id] is the provider's file id used to request the stream link.
@@ -859,7 +865,7 @@ internal class DebridResolver(private val keys: DebridKeys) {
                     coroutineContext.ensureActive()
                     val env = requestForOwner(owner) {
                         getJson(
-                            "$USENET_BASE/checkcached?hash=${enc(chunk.joinToString(","))}&format=list&list_files=true",
+                            "$usenetBase/checkcached?hash=${enc(chunk.joinToString(","))}&format=list&list_files=true",
                             apiKey,
                         )
                     }
@@ -893,65 +899,207 @@ internal class DebridResolver(private val keys: DebridKeys) {
         expectedOwner: DebridOwnerToken? = null,
         /** False when the user has their own NNTP providers: reuse an existing TorBox job, never start one. */
         allowCreate: Boolean = true,
+        /**
+         * A viewer waiting for an uncached NZB (an explicit play only): the resolve then follows the job up to the
+         * wait's limit with live progress instead of the bounded check. Its token stops the wait (Back) and keeps
+         * the job, so the next play of the same release continues it.
+         */
+        wait: TorBoxUsenetWait? = null,
+        /** Runs once TorBox acknowledged a create, so a caller can spend the one fallback download it claimed. */
+        onCreateAcknowledged: () -> Unit = {},
     ): String = withContext(Dispatchers.IO) {
+        if (wait?.token?.isStopped == true) throw DebridException.WaitStopped
         val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridException.NoKey
         if (!keys.isCurrent(owner)) throw DebridException.OwnerChanged
         val apiKey = keys.key(DebridService.TOR_BOX, owner)
         if (apiKey.isEmpty()) throw DebridException.NoKey
-        val base = USENET_BASE
-        // The breaker source is the stream's stable usenet identity (the authoritative NZB md5 when its
-        // emitter carried one, else the nzb link), matching the Apple `breakerSource = knownHash ?? nzbUrl`.
-        withBreaker(DebridService.TOR_BOX.id, knownHash ?: nzbUrl, ProviderCircuitBreaker.Phase.RESOLVE) {
-            // 0. With own providers configured, only a job TorBox already holds may be used.
-            if (!allowCreate) {
-                val existing = usenetExisting(base, apiKey, knownHash?.lowercase() ?: usenetIdentifier(nzbUrl), owner)
-                    ?: throw DebridException.NotCached
-                if (!torBoxReady(existing)) throw DebridException.NotReady
-                val id = existing.optIntOrNull("id") ?: throw DebridException.NotCached
-                val pick = pickUsenetFile(torBoxFiles(existing), fileMustInclude, fileIdx, episode)
+        val base = usenetBase
+        val hash = knownHash?.lowercase() ?: usenetIdentifier(nzbUrl)
+        try {
+            // The breaker source is the stream's stable usenet identity (the authoritative NZB md5 when its
+            // emitter carried one, else the nzb link), matching the Apple `breakerSource = knownHash ?? nzbUrl`.
+            // A job still preparing, or a viewer who stopped waiting, is healthy TorBox work (as on Apple).
+            withBreaker(
+                DebridService.TOR_BOX.id,
+                knownHash ?: nzbUrl,
+                ProviderCircuitBreaker.Phase.RESOLVE,
+                isHealthyWork = { it === DebridException.NotReady || it === DebridException.WaitStopped },
+            ) {
+                val (id, files) = if (!allowCreate) {
+                    // 0. With own providers configured, only a job TorBox already holds may be used.
+                    val existing = usenetExisting(base, apiKey, hash, owner) ?: throw DebridException.NotCached
+                    val existingId = existing.optIntOrNull("id") ?: throw DebridException.NotCached
+                    val look = usenetLook(existing, wait)
+                    when {
+                        look.files != null -> existingId to look.files
+                        wait != null -> usenetWaitForJob(base, apiKey, existingId, hash, owner, wait, seen = look.progress)
+                        else -> throw DebridException.NotReady
+                    }
+                } else {
+                    // 1. Add the nzb (JSON body; post_processing default -1). Idempotent: TorBox returns the
+                    //    existing download id if the same nzb is already in the user's usenet list.
+                    val created = requestForOwner(owner) {
+                        postJson(
+                            "$base/createusenetdownload",
+                            apiKey,
+                            JSONObject().put("link", nzbUrl).put("post_processing", -1),
+                        )
+                    }
+                    // A refused create is an error, never a job still preparing.
+                    if (!created.optBoolean("success", true)) throw DebridException.Provider(CREATE_REFUSED)
+                    onCreateAcknowledged()
+                    val usenetId = created.optJSONObject("data")?.optIntOrNull("usenetdownload_id")
+
+                    // 2. One look at once (a cached NZB is ready here), then the wait or the bounded check.
+                    val immediate = usenetId?.let { id -> optionalRequestForOwner(owner) { usenetItem(base, apiKey, id) } }
+                        ?.takeIf { it.has("id") }
+                    val look = immediate?.let { usenetLook(it, wait) }
+                    val ready = look?.files
+                    when {
+                        ready != null && usenetId != null -> usenetId to ready
+                        wait != null -> usenetWaitForJob(base, apiKey, usenetId, hash, owner, wait, seen = look?.progress)
+                        else -> usenetPollByHash(base, apiKey, usenetId, hash, owner)
+                            .let { (polledId, polled) -> (polledId ?: throw DebridException.NotReady) to polled }
+                    }
+                }
+
+                // 3. Pick the file, honoring fileMustInclude, then the shared semantic episode/movie heuristic.
+                val pick = pickUsenetFile(files, fileMustInclude, fileIdx, episode)
                     ?: throw DebridException.NoMatchingFile
-                return@withBreaker requestForOwner(owner) { usenetRequestDl(base, apiKey, id, pick.id) }
-            }
-            // 1. Add the nzb (JSON body; post_processing default -1). Idempotent: TorBox returns the existing
-            //    download id if the same nzb is already in the user's usenet list.
-            val created = requestForOwner(owner) {
-                postJson(
-                    "$base/createusenetdownload",
-                    apiKey,
-                    JSONObject().put("link", nzbUrl).put("post_processing", -1),
-                )
-            }
-            var usenetId = created.optJSONObject("data")?.optIntOrNull("usenetdownload_id")
 
-            // 2. Poll mylist until the download is finished + present (cached should be ~1 poll).
-            var files = emptyList<DebridFile>()
-            val immediate = usenetId?.let { id ->
-                optionalRequestForOwner(owner) { usenetItem(base, apiKey, id) }
-                    ?.takeIf(::torBoxReady)
+                // 4. Request the direct stream URL. The ready callback runs once the link exists.
+                requestForOwner(owner) { usenetRequestDl(base, apiKey, id, pick.id) }
+                    .also { wait?.onUpdate(TorBoxUsenetWait.Update.Ready) }
             }
-            if (immediate != null) {
-                files = torBoxFiles(immediate)
-            } else {
-                val polled = usenetPollByHash(
-                    base,
-                    apiKey,
-                    usenetId,
-                    knownHash?.lowercase() ?: usenetIdentifier(nzbUrl),
-                    owner,
-                )
-                usenetId = polled.first
-                files = polled.second
-            }
-            val id = usenetId ?: throw DebridException.NotReady
-
-            // 3. Pick the file, honoring fileMustInclude, then the shared semantic episode/movie heuristic.
-            val pick = pickUsenetFile(files, fileMustInclude, fileIdx, episode)
-                ?: throw DebridException.NoMatchingFile
-
-            // 4. Request the direct stream URL.
-            requestForOwner(owner) { usenetRequestDl(base, apiKey, id, pick.id) }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            if (wait != null && isTorBoxFailure(error)) wait.onUpdate(TorBoxUsenetWait.Update.Failed)
+            throw error
         }
     }
+
+    /** What one look at a TorBox usenet job found: its progress, and its files once it is ready to play. */
+    private class UsenetLook(val progress: TorBoxUsenetProgress, val files: List<DebridFile>?)
+
+    /** One look at a job: retires a failed one and tells a waiting viewer what TorBox reports. */
+    private fun usenetLook(item: JSONObject, wait: TorBoxUsenetWait?): UsenetLook {
+        val files = torBoxFiles(item)
+        val ready = torBoxReady(item) && files.isNotEmpty()
+        val progress = usenetProgress(item, ready)
+        if (progress.stage == TorBoxUsenetProgress.Stage.FAILED) throw DebridException.Provider(JOB_FAILED)
+        wait?.onUpdate(TorBoxUsenetWait.Update.Progress(progress))
+        return UsenetLook(progress, files.takeIf { ready })
+    }
+
+    private fun usenetProgress(item: JSONObject, ready: Boolean): TorBoxUsenetProgress = TorBoxUsenetProgress.observe(
+        item.optStringOrNull("download_state"),
+        item.optDouble("progress", Double.NaN).takeUnless { it.isNaN() },
+        item.optDouble("eta", Double.NaN).takeUnless { it.isNaN() },
+        ready,
+    )
+
+    /**
+     * Follows the job while a viewer waits, stopping at once on Back: the looks run in a child that the wait's token
+     * cancels, so even a request in flight or a pause between looks ends straight away. The TorBox job is kept.
+     * [seen] is what a look just before found, if there was one.
+     */
+    private suspend fun usenetWaitForJob(
+        base: String,
+        apiKey: String,
+        startId: Int?,
+        hash: String,
+        owner: DebridOwnerToken,
+        wait: TorBoxUsenetWait,
+        seen: TorBoxUsenetProgress?,
+    ): Pair<Int, List<DebridFile>> = coroutineScope {
+        val following = async { usenetFollowJob(base, apiKey, startId, hash, owner, wait, seen) }
+        val handler = wait.token.onStop { following.cancel(CancellationException("stopped waiting for TorBox")) }
+        try {
+            following.await()
+        } catch (cancel: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (wait.token.isStopped) throw DebridException.WaitStopped
+            throw cancel
+        } finally {
+            wait.token.removeHandler(handler)
+        }
+    }
+
+    private suspend fun usenetFollowJob(
+        base: String,
+        apiKey: String,
+        startId: Int?,
+        hash: String,
+        owner: DebridOwnerToken,
+        wait: TorBoxUsenetWait,
+        seen: TorBoxUsenetProgress?,
+    ): Pair<Int, List<DebridFile>> {
+        val deadline = System.nanoTime() + wait.limitMs * 1_000_000
+        var id = startId
+        var looks = if (seen != null) 1 else 0
+        var missing = 0
+        var blips = 0
+        var last = seen
+        while (true) {
+            if (looks > 0) {
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000
+                if (remainingMs <= 0) break
+                delayForOwner(owner, minOf(wait.schedule.pauseAfter(looks), remainingMs))
+            }
+            val item = try {
+                usenetJob(base, apiKey, id, hash, owner).also { blips = 0 }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                looks++
+                if (!isBlip(error) || ++blips >= BLIPS_BEFORE_GIVING_UP) throw error
+                Log.d(TAG, "usenet wait look $looks blip $blips")
+                continue
+            }
+            looks++
+            if (item == null) {
+                // TorBox lists a new job within seconds, so a longer absence means it was removed.
+                if (++missing >= MISSING_LOOKS_BEFORE_GIVING_UP) throw DebridException.Provider(JOB_MISSING)
+                continue
+            }
+            missing = 0
+            id = item.optIntOrNull("id") ?: id
+            val look = usenetLook(item, wait)
+            val readyId = id
+            if (look.files != null && readyId != null) return readyId to look.files
+            last = look.progress
+            if (System.nanoTime() >= deadline) break
+        }
+        Log.d(TAG, "usenet wait reached its limit after $looks looks; job kept")
+        wait.onUpdate(TorBoxUsenetWait.Update.StillPreparing(last))
+        throw DebridException.NotReady
+    }
+
+    /** The job by its id, else by hash in the list. Null when TorBox does not list it. */
+    private suspend fun usenetJob(base: String, apiKey: String, id: Int?, hash: String, owner: DebridOwnerToken): JSONObject? {
+        if (id != null) return requestForOwner(owner) { usenetItem(base, apiKey, id) }.takeIf { it.has("id") }
+        val list = requestForOwner(owner) { getJson("$base/mylist?bypass_cache=true", apiKey) }.optJSONArray("data")
+            ?: return null
+        return (0 until list.length()).asSequence().mapNotNull(list::optJSONObject)
+            .firstOrNull { it.optString("hash").lowercase() == hash }
+    }
+
+    /**
+     * A busy TorBox (429), a TorBox server error, or a dropped connection: worth another look during a wait. A refused
+     * key, a failed job or an owner change never is.
+     */
+    private fun isBlip(error: Exception): Boolean = when (error) {
+        is IOException -> true
+        is DebridException.Provider -> error.cause is IOException ||
+            httpStatus(error)?.let { it == 429 || it in 500..599 } == true
+        else -> false
+    }
+
+    /** Whether an error means TorBox itself could not deliver, not that it was never asked or the wait ended. */
+    private fun isTorBoxFailure(error: Exception): Boolean = error !== DebridException.NoKey &&
+        error !== DebridException.NotCached && error !== DebridException.OwnerChanged &&
+        error !== DebridException.NotReady && error !== DebridException.WaitStopped
 
     /// File pick with the usenet-specific [mustInclude] regex applied FIRST (when present + it matches a
     /// video), then the shared provider-array policy. The raw [fileIdx] is provenance only and is never used
@@ -1016,6 +1164,9 @@ internal class DebridResolver(private val keys: DebridKeys) {
             val known = id
             if (known != null) {
                 val item = optionalRequestForOwner(owner) { usenetItem(base, apiKey, known) }
+                if (TorBoxUsenetProgress.isTerminalFailure(item?.optStringOrNull("download_state"))) {
+                    throw DebridException.Provider(JOB_FAILED)
+                }
                 if (item != null && torBoxReady(item)) {
                     val f = torBoxFiles(item)
                     if (f.isNotEmpty()) return known to f
@@ -1029,6 +1180,9 @@ internal class DebridResolver(private val keys: DebridKeys) {
             for (i in 0 until list.length()) {
                 val item = list.optJSONObject(i) ?: continue
                 val itemHash = item.optString("hash").lowercase()
+                if (itemHash == hash && TorBoxUsenetProgress.isTerminalFailure(item.optStringOrNull("download_state"))) {
+                    throw DebridException.Provider(JOB_FAILED)
+                }
                 val f = torBoxFiles(item)
                 if (itemHash == hash && torBoxReady(item) && f.isNotEmpty()) {
                     id = item.optIntOrNull("id")
@@ -1358,6 +1512,8 @@ internal class DebridResolver(private val keys: DebridKeys) {
         provider: String,
         sourceId: String,
         phase: ProviderCircuitBreaker.Phase,
+        /** Outcomes that are healthy provider work rather than a failure, such as a TorBox job still preparing. */
+        isHealthyWork: (Exception) -> Boolean = { false },
         block: suspend () -> T,
     ): T {
         if (!ProviderCircuitBreaker.shared.shouldAttempt(provider, sourceId)) {
@@ -1368,7 +1524,7 @@ internal class DebridResolver(private val keys: DebridKeys) {
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Exception) {
-            if (error !== DebridException.OwnerChanged) {
+            if (error !== DebridException.OwnerChanged && !isHealthyWork(error)) {
                 ProviderCircuitBreaker.shared.recordFailure(provider, sourceId, phase, breakerReason(error))
             }
             throw error
@@ -1382,14 +1538,16 @@ internal class DebridResolver(private val keys: DebridKeys) {
     /// numeric suffix is parsed back into a status code; anything else (a transport failure, invalid key,
     /// not-ready, no-file, decode failure, ...) falls to a best-effort text bucket. Pure + total: never
     /// throws, always returns SOME reason. Mirrors the Apple `breakerReason(for:)`.
-    private fun breakerReason(error: Exception): ProviderCircuitBreaker.FailureReason {
+    private fun breakerReason(error: Exception): ProviderCircuitBreaker.FailureReason =
+        httpStatus(error)?.let(ProviderCircuitBreaker.FailureReason::HttpStatus)
+            ?: ProviderCircuitBreaker.FailureReason.Other(error::class.simpleName ?: "error")
+
+    /** The status a non-2xx reply carried, parsed back out of `Provider("HTTP <code>")`. */
+    private fun httpStatus(error: Exception): Int? {
         val message = error.message.orEmpty()
         val marker = message.indexOf("HTTP ")
-        if (marker >= 0) {
-            val code = message.substring(marker + "HTTP ".length).takeWhile { it.isDigit() }.toIntOrNull()
-            if (code != null) return ProviderCircuitBreaker.FailureReason.HttpStatus(code)
-        }
-        return ProviderCircuitBreaker.FailureReason.Other(error::class.simpleName ?: "error")
+        if (marker < 0) return null
+        return message.substring(marker + "HTTP ".length).takeWhile { it.isDigit() }.toIntOrNull()
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -1584,7 +1742,7 @@ internal class DebridResolver(private val keys: DebridKeys) {
     }
 
     private fun HttpURLConnection.responseCodeSafe(): Int =
-        try { responseCode } catch (io: IOException) { throw DebridException.Provider(io.message ?: "io") }
+        try { responseCode } catch (io: IOException) { throw DebridException.Provider(io.message ?: "io", io) }
 
     private fun formBody(fields: Map<String, String>): String =
         fields.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
@@ -1621,6 +1779,14 @@ internal class DebridResolver(private val keys: DebridKeys) {
         // TorBox poll: up to 10 attempts, 3s apart (~30s streaming budget), matching the Apple resolver.
         const val POLL_ATTEMPTS = 10
         const val POLL_INTERVAL_MS = 3_000L
+
+        // A viewer's TorBox usenet wait (TorBoxUsenetWait): brief blips ridden out in a row, and looks a job
+        // may be missing from the list before the wait gives up on it (about half a minute at the quick pace).
+        const val BLIPS_BEFORE_GIVING_UP = 3
+        const val MISSING_LOOKS_BEFORE_GIVING_UP = 10
+        const val CREATE_REFUSED = "TorBox rejected the Usenet create request"
+        const val JOB_FAILED = "TorBox Usenet job failed"
+        const val JOB_MISSING = "TorBox Usenet job missing"
 
         // Real-Debrid poll: up to 12 attempts, 2s apart, matching the Apple resolver.
         const val RD_ATTEMPTS = 12

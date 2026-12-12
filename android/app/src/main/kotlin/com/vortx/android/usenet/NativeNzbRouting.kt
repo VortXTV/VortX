@@ -13,10 +13,13 @@ import kotlinx.coroutines.withTimeout
 
 /** One request per ordered provider array: article fallback belongs to Rust, not host-level singletons. */
 internal object NativeNzbRouting {
+    /** The whole route's budget: own providers first, then TorBox's bounded check. */
+    const val DEFAULT_TIMEOUT_MS = 110_000L
+
     suspend fun resolve(
         mirrors: List<String>, addonServers: List<String>, savedServers: List<String>,
         confirmedCached: Set<String>?, torBoxConfigured: Boolean,
-        timeoutMs: Long = 110_000, isCurrent: () -> Boolean,
+        timeoutMs: Long = DEFAULT_TIMEOUT_MS, isCurrent: () -> Boolean,
         local: suspend (List<String>, List<String>) -> NativeNzbPlayback,
         /**
          * The cloud leg; `allowCreate` false means reuse an existing TorBox job only, never start a download.

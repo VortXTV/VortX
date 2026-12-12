@@ -361,6 +361,8 @@ internal class DebridCoordinator(
         expectedOwner: DebridOwnerToken? = null,
         playbackIsCurrent: () -> Boolean = { true },
         playbackLifetimeIsCurrent: () -> Boolean = { true },
+        /** A viewer waiting on TorBox for this tapped NZB, with live progress (TorBoxUsenetWaitBoard.begin). */
+        usenetWait: TorBoxUsenetWait? = null,
         permitsUsenetFallbackCreate: Boolean = false,
     ): DebridPlaybackRef? {
         val owner = expectedOwner ?: keys.ownerToken() ?: return null
@@ -391,6 +393,7 @@ internal class DebridCoordinator(
                     savedServers = NativeNzbInputs.saved((providerRead as? UsenetProviderRead.Available)?.servers?.servers.orEmpty()),
                     confirmedCached = confirmedUsenetURLs,
                     torBoxConfigured = keys.isConfigured(DebridService.TOR_BOX, owner),
+                    timeoutMs = usenetRouteTimeoutMs(usenetWait),
                     isCurrent = current,
                     local = { urls, providers ->
                         releaseAttempts.begin()
@@ -408,7 +411,7 @@ internal class DebridCoordinator(
                     torBox = { url, allowCreate ->
                         try {
                             resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
-                                episode, owner, allowCreate = allowCreate)
+                                episode, owner, allowCreate = allowCreate, wait = usenetWait)
                         } catch (notCached: DebridResolver.DebridException.NotCached) {
                             // No TorBox job and none may start: the route reports the own providers' failure instead.
                             if (allowCreate) throw notCached else null
@@ -871,3 +874,10 @@ internal class DebridCoordinator(
         const val FRESH_LINK_WINDOW_MS = 20L * 60L * 1_000L
     }
 }
+
+/**
+ * The usenet route's whole budget: own providers and TorBox's bounded check, plus a viewer's TorBox wait when one
+ * was passed, so the route never cuts a wait short of its own limit.
+ */
+internal fun usenetRouteTimeoutMs(wait: TorBoxUsenetWait?): Long =
+    NativeNzbRouting.DEFAULT_TIMEOUT_MS + (wait?.limitMs ?: 0L)

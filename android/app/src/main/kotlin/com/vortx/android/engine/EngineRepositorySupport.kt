@@ -320,8 +320,14 @@ internal fun usenetPlaybackFailure(error: Throwable): Throwable = when (error) {
         IllegalStateException("TorBox rejected the configured debrid key.", error)
     DebridResolver.DebridException.NoMatchingFile ->
         IllegalStateException("No playable video matched this Usenet source.", error)
-    DebridResolver.DebridException.NotReady ->
-        IllegalStateException("This Usenet source is still preparing in TorBox.", error)
+    DebridResolver.DebridException.NotReady -> IllegalStateException(
+        "TorBox is still preparing this NZB. It carries on in your account, so select this source again later to play it without starting over.",
+        error,
+    )
+    DebridResolver.DebridException.WaitStopped -> IllegalStateException(
+        "Stopped waiting. TorBox carries on preparing this NZB in your account, so select this source again later to play it.",
+        error,
+    )
     DebridResolver.DebridException.NotCached ->
         IllegalStateException("This Usenet source is not available in TorBox yet.", error)
     DebridResolver.DebridException.OwnerChanged ->
