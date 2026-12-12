@@ -72,7 +72,8 @@ jobs:
                 refs/tags/v0.5.6-beta.14-candidate.4:v0.5.6-beta.14-candidate.4|\
                 refs/tags/v0.5.6-beta.15-candidate.6:v0.5.6-beta.15-candidate.6|\
                 refs/tags/v0.5.8-beta.1-candidate.1:v0.5.8-beta.1-candidate.1|\
-                refs/tags/v0.5.8-beta.1-candidate.2:v0.5.8-beta.1-candidate.2) ;;
+                refs/tags/v0.5.8-beta.1-candidate.2:v0.5.8-beta.1-candidate.2|\
+                refs/tags/v0.5.8-beta.1-candidate.3:v0.5.8-beta.1-candidate.3) ;;
                 *) echo "::error::Protected candidate ref and input must match an exact reviewed pair"; exit 1 ;;
               esac
               [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REPOSITORY" == VortXTV/VortX &&
@@ -244,7 +245,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' ||
           github.ref == 'refs/tags/v0.5.7' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
-          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2'
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3'
         working-directory: android
         timeout-minutes: 15
         env:
@@ -286,7 +288,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' ||
           github.ref == 'refs/tags/v0.5.7' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
-          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2'
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3'
         working-directory: android
         timeout-minutes: 20
         env:
@@ -313,7 +316,8 @@ jobs:
                 "$GITHUB_REF" == refs/tags/v0.5.6-beta.15-candidate.6 ||
                 "$GITHUB_REF" == refs/tags/v0.5.7 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.1 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.2 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.2 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.3 ]]; then
             suites+=(
               diagnostics.DiagnosticExportTest
               profile.ProfileSelectionWiringTest
@@ -328,7 +332,8 @@ jobs:
           fi
           if [[ "$GITHUB_REF" == refs/tags/v0.5.6-beta.15-candidate.6 || "$GITHUB_REF" == refs/tags/v0.5.7 ||
                 "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.1 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.2 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.2 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.3 ]]; then
             test -s "$VORTX_JNI_LIBRARY" && test ! -L "$VORTX_JNI_LIBRARY"
             test "$(sha256sum "$VORTX_JNI_LIBRARY" | cut -d' ' -f1)" = "$VORTX_JNI_EXPECTED_SHA256"
             export VORTX_JNI_SYNC=1
@@ -338,7 +343,8 @@ jobs:
             )
           fi
           if [[ "$GITHUB_REF" == refs/tags/v0.5.7 || "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.1 ||
-                "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.2 ]]; then
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.2 ||
+                "$GITHUB_REF" == refs/tags/v0.5.8-beta.1-candidate.3 ]]; then
             suites+=(player.PlayerTvExitContractTest)
           fi
           reports=app/build/test-results/testPlayDebugUnitTest

@@ -85,7 +85,9 @@ Path(sys.argv[1]).write_text("import Foundation\n\n" + addon + "\nenum SubtitleP
                              encoding="utf-8")
 PY
 
-compile "$out/engine-double.swift" \
+# Exercise the same optimization boundary as the tvOS release build. In Swift 6.3.3 the
+# ownership verifier crashed during optimized compilation of the coordinator's resetFailed().
+compile -O -whole-module-optimization "$out/engine-double.swift" \
   app/SourcesShared/SubtitleReferenceNativeQuery.swift \
   app/SourcesShared/SubtitleTimingContract.swift \
   app/SourcesShared/SubtitleTimingMath.swift \

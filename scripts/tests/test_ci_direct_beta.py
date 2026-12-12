@@ -732,16 +732,19 @@ class NativeBeta15Contract(NativeBeta12Contract):
 class NativeBeta058Contract(NativeBeta12Contract):
     """0.5.8 Beta 1: new engine pin, Build 303, AetherEngine 7.53.0 and the eleven class hosted JNI roster.
 
-    candidate.1 was cut and cancelled before publication; candidate.2 rebuilds the same Build 303 from a new head.
+    Candidate 1 was cancelled and candidate 2 failed the tvOS smoke build. Candidate 3 retains Build 303.
     """
     tag = "v0.5.8-beta.1"
-    candidate = "v0.5.8-beta.1-candidate.2"
-    cancelled = "v0.5.8-beta.1-candidate.1"
+    candidate = "v0.5.8-beta.1-candidate.3"
+    prior = {
+        "v0.5.8-beta.1-candidate.1": "7b7d2a1211afb30351f049ed2e6190a47c284b1c",
+        "v0.5.8-beta.1-candidate.2": "0a8fa15b1008bf7f3b5a3b658e54a7b09b40debe",
+    }
     build = "303"
     version = "0.5.8"
     engine = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
     preflight_mode = "beta058-1-candidate-preflight"
-    rejected_candidates = ("1", "3", "9")
+    rejected_candidates = ("1", "2", "4", "9")
 
     @classmethod
     def project(cls, build=None, version=None):
@@ -789,7 +792,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                    "sourceCommit": self.source, "workflowCommit": self.source, "runId": 5, "attempt": 1,
                    "inputs": MODULE.APPLE_INPUTS}
         MODULE.validate_dispatch(receipt, self.pointer, self.tag, self.source)
-        for ref in (self.tag, self.cancelled, self.tag + "-candidate.3", NativeBeta15Contract.candidate):
+        for ref in (self.tag, *self.prior, self.tag + "-candidate.4", NativeBeta15Contract.candidate):
             with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "original typed Apple dispatch inputs"):
                 MODULE.validate_dispatch({**receipt, "ref": "refs/tags/" + ref}, self.pointer, self.tag, self.source)
         evidence = [f"{name}: {value}" for name, value in (
@@ -799,7 +802,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
             ("Android versionCode", self.build), ("Android versionName", self.version),
         )]
         MODULE.validate_android_evidence(evidence, self.pointer, self.tag, self.source, self.version, self.build)
-        for label, value in (("release tag", self.cancelled), ("release tag", self.tag + "-candidate.3"),
+        for label, value in (*(("release tag", ref) for ref in self.prior), ("release tag", self.tag + "-candidate.4"),
                              ("release tag", self.tag),
                              ("native engine source commit", MODULE.NATIVE_BETA7_ENGINE), ("Android versionCode", "302")):
             changed = [f"{label}: {value}" if line.startswith(label + ": ") else line for line in evidence]
@@ -857,9 +860,8 @@ class NativeBeta058Contract(NativeBeta12Contract):
         self.assertIn("!startsWith(inputs.release_tag, 'v0.5.8-beta.1-candidate.')", draft)
 
     def test_workflow_ref_guards_admit_this_candidate_and_reject_unreviewed_refs(self):
-        # Runs the guards' own shell text. The cancelled candidate.1 stays listed as it was cut, which is inert
-        # (a dispatch at that tag runs that tag's own workflow); the hosted checker binds the final tag to
-        # candidate.2 alone (build_tag), and an unreviewed candidate.3 or the final tag itself stays refused.
+        # Each earlier tag runs its own workflow. Only candidate 3 can supply the final tag's evidence.
+        # Exercise the real shell guards against future candidates and the final tag itself.
         root = Path(__file__).resolve().parents[2]
         source = self.source
 
@@ -886,30 +888,35 @@ class NativeBeta058Contract(NativeBeta12Contract):
         current = "refs/tags/" + self.candidate
         self.assertTrue(admitted(apple, current, ""))
         self.assertTrue(admitted(android, current, self.candidate))
-        for tail in ("-candidate.3", "-candidate.10", "-candidate.2x", ""):
+        for tail in ("-candidate.4", "-candidate.10", "-candidate.3x", ""):
             ref = "refs/tags/" + self.tag + tail
             with self.subTest(ref=ref):
                 self.assertFalse(admitted(apple, ref, ""))
                 self.assertFalse(admitted(android, ref, self.tag + tail))
         # The Apple candidate takes no release tag; the Android candidate must name exactly its own ref.
         self.assertFalse(admitted(apple, current, self.candidate))
-        for release_tag in ("", self.cancelled, self.tag, self.tag + "-candidate.3"):
+        for release_tag in ("", *self.prior, self.tag, self.tag + "-candidate.4"):
             with self.subTest(release_tag=release_tag):
                 self.assertFalse(admitted(android, current, release_tag))
-        self.assertFalse(admitted(android, "refs/tags/" + self.cancelled, self.candidate))
+        for previous in self.prior:
+            self.assertFalse(admitted(android, "refs/tags/" + previous, self.candidate))
 
-    def test_cancelled_candidate_cannot_supply_either_original_build(self):
-        # candidate.1 carried the same Build 303 on another commit; only candidate.2's runs may back the final tag.
+    def test_earlier_candidates_cannot_supply_either_original_build(self):
+        # All candidates carry Build 303. An earlier APK or Apple receipt still fails identity checks.
+        for ref, source in self.prior.items():
+            with self.subTest(ref=ref):
+                self.assert_previous_build_rejected(ref, source)
+
+    def assert_previous_build_rejected(self, previous, previous_source):
         self.assertEqual(MODULE.build_tag(self.tag), self.candidate)
         receipt = {"schemaVersion": 1, "event": "workflow_dispatch", "ref": "refs/tags/" + self.candidate,
                    "sourceCommit": self.source, "workflowCommit": self.source, "runId": 5, "attempt": 1,
                    "inputs": MODULE.APPLE_INPUTS}
         MODULE.validate_dispatch(receipt, self.pointer, self.tag, self.source)
-        cancelled_source = "7b7d2a1211afb30351f049ed2e6190a47c284b1c"
-        for changed in ({"ref": "refs/tags/" + self.cancelled},
-                        {"sourceCommit": cancelled_source, "workflowCommit": cancelled_source},
-                        {"ref": "refs/tags/" + self.cancelled, "sourceCommit": cancelled_source,
-                         "workflowCommit": cancelled_source}):
+        for changed in ({"ref": "refs/tags/" + previous},
+                        {"sourceCommit": previous_source, "workflowCommit": previous_source},
+                        {"ref": "refs/tags/" + previous, "sourceCommit": previous_source,
+                         "workflowCommit": previous_source}):
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "original typed Apple dispatch inputs"):
                 MODULE.validate_dispatch({**receipt, **changed}, self.pointer, self.tag, self.source)
         evidence = [f"{name}: {value}" for name, value in (
@@ -919,15 +926,15 @@ class NativeBeta058Contract(NativeBeta12Contract):
             ("Android versionCode", self.build), ("Android versionName", self.version),
         )]
         MODULE.validate_android_evidence(evidence, self.pointer, self.tag, self.source, self.version, self.build)
-        for label, value in (("release tag", self.cancelled), ("release tag commit", cancelled_source),
-                             ("source commit", cancelled_source)):
+        for label, value in (("release tag", previous), ("release tag commit", previous_source),
+                             ("source commit", previous_source)):
             changed = [f"{label}: {value}" if line.startswith(label + ": ") else line for line in evidence]
             with self.subTest(label=label), \
                     self.assertRaisesRegex(ValueError, f"original Android evidence identity differs: {label}"):
                 MODULE.validate_android_evidence(changed, self.pointer, self.tag, self.source, self.version, self.build)
-        # An Aether receipt cut at the cancelled candidate does not satisfy the final tag either.
+        # An Aether receipt cut at an earlier candidate does not satisfy the final tag either.
         contents, natives = self.aether_contents(MODULE.BETA058_AETHER_PACKAGES, {"libtruehd": "absent"}, self.tag)
-        stale = {**json.loads(contents["aether-resolved.json"]), "ref": "refs/tags/" + self.cancelled}
+        stale = {**json.loads(contents["aether-resolved.json"]), "ref": "refs/tags/" + previous}
         with tempfile.TemporaryDirectory() as temporary:
             for key, raw in natives.items():
                 (Path(temporary) / f"native-{key}.json").write_bytes(raw)
@@ -1066,8 +1073,8 @@ class NativeBeta058Contract(NativeBeta12Contract):
         spec.loader.exec_module(verifier)
         reviewed = verifier.PACKAGES_BY_REF["refs/tags/" + self.candidate]
         self.assertIs(reviewed, verifier.AETHER_7_53_GRAPH)
-        # The cancelled candidate keeps the map it was cut with; a new candidate gets its own entry.
-        self.assertIs(verifier.PACKAGES_BY_REF["refs/tags/" + self.cancelled], verifier.AETHER_7_53_GRAPH)
+        for previous in self.prior:
+            self.assertIs(verifier.PACKAGES_BY_REF["refs/tags/" + previous], verifier.AETHER_7_53_GRAPH)
         as_receipt = {key: {"version": version, "revision": revision, "location": url}
                       for key, (_, url, version, revision) in reviewed.items() if revision is not None}
         self.assertEqual(as_receipt, MODULE.BETA058_AETHER_PACKAGES)
@@ -1082,7 +1089,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(verifier, "run", return_value=self.source):
             self.assertEqual(verifier.identity()["ref"], "refs/tags/" + self.candidate)
             self.assertEqual(verifier.release_build_mode(), "protected")
-            for ref in (self.tag, self.tag + "-candidate.3", "v0.5.8-beta.2-candidate.1"):
+            for ref in (self.tag, self.tag + "-candidate.4", "v0.5.8-beta.2-candidate.1"):
                 with self.subTest(ref=ref), mock.patch.dict(os.environ, {"GITHUB_REF": "refs/tags/" + ref}):
                     with self.assertRaisesRegex(ValueError, "exact candidate"):
                         verifier.identity()
@@ -1179,7 +1186,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 ("an extra package", {**graph, "unrelated": graph["smbclient"]}, absent)):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "resolution source or pins"):
                 self.check_aether(packages, trait_gated)
-        for other in (self.cancelled, self.tag + "-candidate.3"):
+        for other in (*self.prior, self.tag + "-candidate.4"):
             wrong_ref, natives = self.aether_contents(graph, absent, self.tag)
             wrong_ref["aether-resolved.json"] = MODULE.canonical(
                 {**json.loads(wrong_ref["aether-resolved.json"]), "ref": "refs/tags/" + other})
