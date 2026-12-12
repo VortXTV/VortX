@@ -113,6 +113,7 @@ enum NZBIndexerConnectionTest {
         guard case .success(let url) = NZBIndexerEndpointPolicy.validate(endpoint) else {
             return Report(outcome: .invalidAddress, elapsedMilliseconds: nil, requests: [])
         }
+        let apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let capsURL = NZBIndexerClient.capsURL(endpoint: url, apiKey: apiKey),
               let searchURL = NZBIndexerClient.testSearchURL(endpoint: url, apiKey: apiKey) else {
             return Report(outcome: .missingKey, elapsedMilliseconds: nil, requests: [])
