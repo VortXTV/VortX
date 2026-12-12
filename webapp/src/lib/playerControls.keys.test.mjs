@@ -303,6 +303,13 @@ test("the wheel seeks by the skip step, Shift and the wheel changes the volume, 
   assert.equal(ui.video.muted, true);
   ui.wheel({ deltaY: -100, shiftKey: true });
   assert.equal(ui.video.muted, false, "turning it up unmutes");
+  ui.video.volume = 0.8;
+  ui.video.muted = true;
+  ui.wheel({ deltaY: 100, shiftKey: true });
+  assert.equal(ui.video.volume, 0.75);
+  assert.equal(ui.video.muted, true, "turning a muted video down keeps it muted, as the volume keys do");
+  ui.wheel({ deltaY: -100, shiftKey: true });
+  assert.equal(ui.video.muted, false, "turning it up brings the sound back");
 
   ui.wheel({ deltaY: -100, ctrlKey: true });
   assert.equal(ui.video.currentTime, 580, "Ctrl and the wheel stay the browser's zoom");
