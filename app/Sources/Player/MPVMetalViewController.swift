@@ -1025,7 +1025,8 @@ final class MPVMetalViewController: PlatformViewController {
         get { native.read { $0.decoderFailureReceipts } }
         set { native.update { $0.decoderFailureReceipts = newValue } }
     }
-    /// Event-queue owned, bounded for the controller lifetime: distinct audio-output error receipts.
+    /// Event-queue owned: distinct audio-output error receipts, bounded per load. Every accepted load clears
+    /// it, because a binge reopens the audio output per episode and a repeated CoreAudio failure must show again.
     private nonisolated var audioOutputReceipts: Set<String> {
         get { native.read { $0.audioOutputReceipts } }
         set { native.update { $0.audioOutputReceipts = newValue } }
@@ -2463,6 +2464,7 @@ final class MPVMetalViewController: PlatformViewController {
         setString("referrer", referrer)
         finishCacheFlushFlight(cacheFlushFlight.reset())
         loggedHardwareDecoderNegotiation = false
+        audioOutputReceipts = []
         // Re-arm HDR detection for THIS file. appliedDynamicRange otherwise persists from the previous
         // file, so an in-place episode / source switch left it stale and the guard SKIPPED re-applying the
         // colorspace; the new (HDR) episode then kept rendering in the previous SDR output (dull) until a
