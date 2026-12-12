@@ -186,6 +186,7 @@ private fun HomeContent(
     } == true)
     val hubShown = collections.isVisible && !hubHidden
     val forYouUi by viewModel.forYouUi.collectAsStateWithLifecycle()
+    val catalogLayoutNote by viewModel.catalogLayoutNote.collectAsStateWithLifecycle()
     // Capture the rendered load at opening; recomposition must not replace its authority.
     var interestsPicker by remember { mutableStateOf<Pair<com.vortx.android.foryou.ForYouEditSession, Boolean>?>(null) }
     fun openInterests(firstRun: Boolean) {
@@ -219,6 +220,14 @@ private fun HomeContent(
         contentPadding = PaddingValues(bottom = VortXTheme.spacing.xl),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xl),
     ) {
+        if (catalogLayoutNote) {
+            item(key = "vortx.home.catalogLayoutNote") {
+                com.vortx.android.ui.components.CatalogLayoutNote(
+                    onDismiss = viewModel::dismissCatalogLayoutNote,
+                    modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                )
+            }
+        }
         // A single explicit doorway keeps Home and Discover connected without duplicating Discover's
         // filters or creating a second navigation owner. It is optional for callers such as previews.
         item(key = "vortx.home.surprise") {

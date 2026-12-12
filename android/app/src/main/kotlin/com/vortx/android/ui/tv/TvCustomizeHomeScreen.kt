@@ -21,16 +21,27 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
+import com.vortx.android.R
 import com.vortx.android.home.HomeRail
 import com.vortx.android.home.HomeCatalogLayout
 import com.vortx.android.home.HomeRailPreferences
 import com.vortx.android.home.HomeRailSurface
+import com.vortx.android.ui.components.CatalogLayoutEditorState
+import com.vortx.android.ui.components.catalogLayoutChangeMessage
+import com.vortx.android.ui.components.catalogLayoutTitle
+import com.vortx.android.ui.components.rememberCatalogLayoutEditorState
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 
@@ -44,6 +55,7 @@ fun TvCustomizeHomeScreen(
     BackHandler(onBack = onBack)
     val layout by preferences.state.collectAsStateWithLifecycle()
     val rails = remember(layout) { preferences.ordered(HomeRailSurface.TV) }
+    val catalogs = rememberCatalogLayoutEditorState()
 
     LazyColumn(
         modifier = modifier.fillMaxSize().background(VortXTheme.colors.canvas),
@@ -122,7 +134,105 @@ fun TvCustomizeHomeScreen(
                 )
             }
         }
+        catalogs?.let { catalogLayoutItems(it) }
         item { Spacer(Modifier.width(1.dp)) }
+    }
+}
+
+/** Per-catalog hide and order for this profile, the same synced layout Apple's catalog editor writes. */
+private fun androidx.compose.foundation.lazy.LazyListScope.catalogLayoutItems(editor: CatalogLayoutEditorState) {
+    item(key = "catalog-layout-header") {
+        Column(
+            modifier = Modifier.padding(top = VortXTheme.spacing.lg),
+            verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+        ) {
+            Text(
+                stringResource(R.string.catalog_layout_section_title),
+                style = VortXTheme.type.sectionTitle,
+                modifier = Modifier.semantics { heading() },
+            )
+            Text(
+                stringResource(R.string.catalog_layout_section_body),
+                style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
+            )
+            val status = when {
+                editor.addons == null && editor.loadFailed -> R.string.catalog_layout_load_failed
+                editor.addons == null -> R.string.catalog_layout_loading
+                editor.entries.isEmpty() -> R.string.catalog_layout_empty
+                else -> null
+            }
+            if (status != null) {
+                Text(stringResource(status), style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary))
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                    TvHomeEditorAction(stringResource(R.string.catalog_layout_group), enabled = true,
+                        onClick = editor::groupByAddon)
+                    TvHomeEditorAction(stringResource(R.string.catalog_layout_reset), enabled = editor.hasSavedOrder,
+                        onClick = editor::resetOrder)
+                }
+            }
+            editor.lastChange?.let { change ->
+                // Inline, not a snackbar: on TV the Undo button has to be reachable with the remote.
+                val message = catalogLayoutChangeMessage(change)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                ) {
+                    Text(
+                        message,
+                        style = VortXTheme.type.body,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                    TvHomeEditorAction(
+                        label = stringResource(R.string.catalog_layout_undo),
+                        description = stringResource(R.string.catalog_layout_undo_description, message),
+                        enabled = true,
+                        onClick = editor::undo,
+                    )
+                }
+            }
+        }
+    }
+    val entries = editor.entries
+    itemsIndexed(entries, key = { _, entry -> "catalog:${entry.key}" }) { index, entry ->
+        val title = catalogLayoutTitle(entry)
+        val shown = !entry.hidden
+        Row(
+            modifier = Modifier.fillMaxWidth().focusGroup().padding(vertical = VortXTheme.spacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+        ) {
+            Text("${index + 1}", style = VortXTheme.type.label, modifier = Modifier.width(36.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = VortXTheme.type.cardTitle.copy(
+                        color = if (shown) VortXTheme.colors.textPrimary else VortXTheme.colors.textTertiary,
+                    ),
+                )
+                Text(entry.addonName, style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary))
+            }
+            TvHomeEditorAction(
+                label = stringResource(if (shown) R.string.catalog_layout_shown_label else R.string.catalog_layout_hidden_label),
+                description = stringResource(
+                    if (shown) R.string.catalog_layout_hide_description else R.string.catalog_layout_show_description, title,
+                ),
+                enabled = true,
+                onClick = { editor.toggle(entry) },
+            )
+            TvHomeEditorAction(
+                label = stringResource(R.string.catalog_layout_move_up),
+                description = stringResource(R.string.catalog_layout_move_up_description, title),
+                enabled = index > 0,
+                onClick = { editor.move(index, -1) },
+            )
+            TvHomeEditorAction(
+                label = stringResource(R.string.catalog_layout_move_down),
+                description = stringResource(R.string.catalog_layout_move_down_description, title),
+                enabled = index < entries.lastIndex,
+                onClick = { editor.move(index, 1) },
+            )
+        }
     }
 }
 
@@ -132,12 +242,14 @@ private fun TvHomeEditorAction(
     label: String,
     enabled: Boolean,
     selected: Boolean = false,
+    description: String? = null,
     onClick: () -> Unit,
 ) {
     val colors = VortXTheme.colors
     Surface(
         onClick = onClick,
         enabled = enabled,
+        modifier = if (description == null) Modifier else Modifier.semantics { contentDescription = description },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = if (selected) colors.accent else colors.surface1,

@@ -102,6 +102,7 @@ fun TvHomeScreen(
     val hubOrder by viewModel.collectionsHubOrder.collectAsStateWithLifecycle()
     val hubHidden by viewModel.collectionsHubHidden.collectAsStateWithLifecycle()
     val forYouUi by viewModel.forYouUi.collectAsStateWithLifecycle()
+    val catalogLayoutNote by viewModel.catalogLayoutNote.collectAsStateWithLifecycle()
     // Capture the rendered load at opening; recomposition must not replace its authority.
     var interestsPicker by remember { mutableStateOf<Pair<com.vortx.android.foryou.ForYouEditSession, Boolean>?>(null) }
     fun openInterests(firstRun: Boolean) {
@@ -113,6 +114,7 @@ fun TvHomeScreen(
     interestsPicker?.let { open ->
         com.vortx.android.ui.foryou.ForYouPickerDialog(open.first, open.second, tvForYouChip, TvDimens.edge) { open.first.close(); if (interestsPicker === open) interestsPicker = null }
     }
+    if (catalogLayoutNote && interestsPicker == null) TvCatalogLayoutNote(onDismiss = viewModel::dismissCatalogLayoutNote)
     if (collectionBrowse.target != null) {
         TvCollectionsBrowseScreen(
             state = collectionBrowse,
