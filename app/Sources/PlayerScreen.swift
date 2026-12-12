@@ -3977,7 +3977,9 @@ struct PlayerScreen: View {
                             format: "first frame position=%.3fs lane=%@ resume=%.3fs autoSkip=%@",
                             d,
                             isAVPlayerActive ? "avplayer" : "libmpv",
-                            resumeSeconds,
+                            // The framed load's own requested start; the launch resume belongs to the
+                            // episode the viewer opened, not to an advanced one.
+                            avSurfaceResumeOrigin ?? episodeResumeOrigin,
                             autoSkipDelaySeconds > 0 ? "on" : "off"
                         )
                     )
