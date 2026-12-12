@@ -38,6 +38,24 @@ enum TorBoxUsenetWire {
         }
     }
 
+    /// A number TorBox may send as an integer, a decimal, numeric text or null. Never fails the surrounding
+    /// decode; anything unreadable is nil.
+    struct LenientNumber: Decodable, Sendable, Equatable {
+        let value: Double?
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let number = try? container.decode(Double.self), number.isFinite {
+                value = number
+            } else if let text = try? container.decode(String.self),
+                      let number = Double(text.trimmingCharacters(in: .whitespaces)), number.isFinite {
+                value = number
+            } else {
+                value = nil
+            }
+        }
+    }
+
     static func createRequest(base: String, apiKey: String, nzbURL: String,
                               boundary: String = "vortx-\(UUID().uuidString)") -> URLRequest? {
         guard let url = URL(string: "\(base)/createusenetdownload"),
