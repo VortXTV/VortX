@@ -167,18 +167,59 @@ import Foundation
         precondition(thirdAnchor.addon == "Z" && thirdAnchor.bingeGroup == nil && thirdAnchor.resolution == 720
                      && thirdAnchor.watchedClass == .peerToPeer,
                      "the new anchor drops the old release and takes the watched class and real resolution")
+        // The floor is the picture actually watched, never above the anchor's own label, so the release that
+        // is playing stays admissible (by label) and passes the decoded check (by picture) on the next episode.
         precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
             explicit: false, labelResolution: 1080, addon: "W", bingeGroup: "RW")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).addon == "W"
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "an automatic new anchor with unknown dimensions keeps the watched floor rather than its higher label")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 1080, addon: "T", bingeGroup: "RT")
             && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 1080,
-            "a new anchor with unknown dimensions takes its label as the floor")
+            "fixture: an automatic new anchor at a real 1080 raises the floor to it")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 2160, addon: "S", bingeGroup: "RS")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).addon == "S"
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 1080,
+            "an automatic fallback labelled 2160 that decodes 1080 anchors the 1080 actually watched")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 2160, addon: "S", bingeGroup: "RS")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 1080,
+            "the same mislabelled release keeps the 1080 floor its next episode decodes at")
         precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
             explicit: false, decodedResolution: 720, labelResolution: 1080, addon: "U", bingeGroup: "RU")
-            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 1080,
-            "an automatic new anchor keeps its label floor when it decodes lower")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "an automatic new anchor that decodes below its label anchors the picture actually watched")
         precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
             explicit: false, addon: "V", bingeGroup: "RV")
-            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == nil,
-            "a new anchor with no known size carries no floor from the old source")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).addon == "V"
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "an automatic new anchor with no known size keeps the watched floor")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 720, addon: "L", bingeGroup: "RL")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "an automatic new anchor never sets a floor above its own label")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, labelResolution: 720, addon: "L", bingeGroup: "RL")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 720,
+            "the anchored release's decoded picture never lifts the floor above its own label")
+        let freshSeries = "fixture-fresh-anchor-series"
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: freshSeries, watchedClass: .instant,
+            explicit: false, labelResolution: 1080, addon: "W", bingeGroup: "RW")
+            && SeriesSourceSticky.currentSnapshot(for: freshSeries).resolution == 1080,
+            "with no watched floor yet, an automatic new anchor of unknown size takes its label")
+        // Same add-on, another release: an automatic fallback inside the watched add-on is a new anchor too.
+        let releaseSeries = "fixture-release-anchor-series"
+        SeriesSourceSticky.record(seriesKey: releaseSeries, addon: "X", bingeGroup: "RX", resolution: 1080)
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: releaseSeries, watchedClass: .instant,
+            explicit: true, decodedResolution: 1080, addon: "X", bingeGroup: "RX"))
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: releaseSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 720, labelResolution: 720, addon: "x", bingeGroup: "RY"),
+            "an automatic first frame from another release of the watched add-on re-anchors")
+        let releaseAnchor = SeriesSourceSticky.currentSnapshot(for: releaseSeries)
+        precondition(releaseAnchor.addon == "x" && releaseAnchor.bingeGroup == "RY" && releaseAnchor.resolution == 720,
+                     "the add-on keeps, the release and floor move to the one on screen")
         let classSeries = "fixture-class-series"
         precondition(SeriesSourceSticky.snapshot(for: classSeries).watchedClass == nil
                      && !SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource, "no record keeps no class")
