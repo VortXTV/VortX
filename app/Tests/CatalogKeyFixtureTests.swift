@@ -77,6 +77,25 @@ private enum CatalogKeyFixtureTests {
         expect(preferences.contains("CatalogLayoutContract.groupedByAddon("),
                "the catalog editor groups through the shared contract")
 
+        // Copying another profile's layout writes only the two existing synced fields. A profile that never
+        // saved a layout copies as the add-on order with nothing hidden.
+        let copied = CatalogLayoutContract.copiedLayout(hidden: ["b", "a", "b"], order: ["c", "a", "c"])
+        expect(copied.hidden == ["b", "a"] && copied.order == ["c", "a"], "a copied layout drops repeated keys, first copy wins")
+        let blank = CatalogLayoutContract.copiedLayout(hidden: nil, order: nil)
+        expect(blank.hidden.isEmpty && blank.order.isEmpty, "a profile with no saved layout copies as the add-on order")
+
+        // Reset and copy live in the shared editor on every Apple platform and write the existing fields once.
+        expect(preferences.contains("layoutChip(\"Reset to add-on order\""), "the editor offers Reset to add-on order")
+        expect(preferences.contains("layoutChip(\"Copy layout from another profile\""), "the editor offers Copy layout from another profile")
+        expect(preferences.contains("prefs.reorder([])"), "reset clears only the saved order")
+        expect(preferences.contains("guard profileStore.active?.isKids != true else { return [] }"),
+               "a Kids profile is never offered another profile's layout")
+        expect(preferences.contains("""
+            ProfileDiscoveryPreferencesStore.setHiddenCatalogs(hidden)
+                    ProfileDiscoveryPreferencesStore.setCatalogOrder(order)
+                    ProfileStore.shared.captureDiscovery()
+            """), "a copied layout writes hidden and order together and captures the profile once")
+
         print("\(checks - failures)/\(checks) checks passed")
         if failures > 0 { exit(1) }
     }
