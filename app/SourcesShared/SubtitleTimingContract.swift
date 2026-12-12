@@ -206,6 +206,9 @@ enum SubtitleTimingContract {
     static let T_LINE_TITLE = Copy("T_LINE_TITLE", .tool, "Which line did you just hear?")
     static let T_LINE_PROMPT = Copy("T_LINE_PROMPT", .tool, "Pause right as a line starts")
     static let T_LINE_PAUSE = Copy("T_LINE_PAUSE", .tool, "Pause")
+    static let T_LINE_SEARCH = Copy("T_LINE_SEARCH", .tool, "Search lines")
+    static let T_LINE_SEARCH_CLEAR = Copy("T_LINE_SEARCH_CLEAR", .tool, "Clear search")
+    static let T_LINE_NO_MATCH = Copy("T_LINE_NO_MATCH", .tool, "No lines match your search")
     static let T_EAR_HEAR = Copy("T_EAR_HEAR", .tool, "I hear it")
     static let T_EAR_SEE = Copy("T_EAR_SEE", .tool, "I see it")
     static let T_EAR_PROMPT_TOUCH = Copy("T_EAR_PROMPT_TOUCH", .tool, "Press each once on the same line")
@@ -232,7 +235,8 @@ enum SubtitleTimingContract {
         R_BACK_AUTO, R_REMOVE_HAND, R_USE_ORIGINAL, R_LINE, R_TAP, R_RATIO, R_RATIO_OFF, R_ADD_FILE,
         R_STEP_EARLIER_COARSE, R_STEP_LATER_COARSE, R_STEP_EARLIER_FINE, R_STEP_LATER_FINE,
         I_OWN_FILES_TV, B_FITS, H_TIMING,
-        T_LINE_TITLE, T_LINE_PROMPT, T_LINE_PAUSE, T_EAR_HEAR, T_EAR_SEE, T_EAR_PROMPT_TOUCH, T_EAR_MARK,
+        T_LINE_TITLE, T_LINE_PROMPT, T_LINE_PAUSE, T_LINE_SEARCH, T_LINE_SEARCH_CLEAR, T_LINE_NO_MATCH,
+        T_EAR_HEAR, T_EAR_SEE, T_EAR_PROMPT_TOUCH, T_EAR_MARK,
         T_EAR_PROMPT_REMOTE, T_EAR_QUESTION, T_EAR_SOUND, T_EAR_SUBTITLE,
         S_NAME, S_DESCRIPTION, S_WEB_EXTRA,
     ]

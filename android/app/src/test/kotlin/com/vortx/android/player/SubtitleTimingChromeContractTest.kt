@@ -19,7 +19,8 @@ import org.junit.Test
 class SubtitleTimingChromeContractTest {
     private val contract = JSONObject(SubtitleTimingFixtures.file("subtitle-timing-contract.json").readText())
     private val copy = contract.getJSONObject("copy")
-    private val strings = source("src/main/res/values/strings.xml")
+    /** strings.xml, plus the line search words kept in a resource file of their own. */
+    private val strings = source("src/main/res/values/strings.xml") + source("src/main/res/values/strings_subtitle_line_search.xml")
     private val chrome = source("src/main/kotlin/com/vortx/android/player/PlayerChrome.kt")
     private val timingChrome = source("src/main/kotlin/com/vortx/android/player/SubtitleTimingChrome.kt")
     private val earBar = source("src/main/kotlin/com/vortx/android/player/SubtitleEarTimingBar.kt")

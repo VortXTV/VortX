@@ -149,8 +149,9 @@ const REQUIRED_COPY = {
   info: ['I_OWN_FILES_TV'],
   badge: ['B_FITS'],
   header: ['H_TIMING'],
-  tool: ['T_LINE_TITLE', 'T_LINE_PROMPT', 'T_LINE_PAUSE', 'T_EAR_HEAR', 'T_EAR_SEE', 'T_EAR_PROMPT_TOUCH',
-    'T_EAR_MARK', 'T_EAR_PROMPT_REMOTE', 'T_EAR_QUESTION', 'T_EAR_SOUND', 'T_EAR_SUBTITLE'],
+  tool: ['T_LINE_TITLE', 'T_LINE_PROMPT', 'T_LINE_PAUSE', 'T_LINE_SEARCH', 'T_LINE_SEARCH_CLEAR', 'T_LINE_NO_MATCH',
+    'T_EAR_HEAR', 'T_EAR_SEE', 'T_EAR_PROMPT_TOUCH', 'T_EAR_MARK', 'T_EAR_PROMPT_REMOTE', 'T_EAR_QUESTION',
+    'T_EAR_SOUND', 'T_EAR_SUBTITLE'],
   setting: ['S_NAME', 'S_DESCRIPTION', 'S_WEB_EXTRA'],
 };
 const CAP_BY_ROLE = {
@@ -746,6 +747,11 @@ const SOURCE_KINDS = ['apple', 'android', 'web'];
 const COPY_IDS = Object.keys(copy);
 const DETAIL_IDS = COPY_IDS.filter(id => copy[id].detail !== undefined);
 const TIMING_STRING = /<string name="subtitle_timing_([a-z0-9_]+)">([^]*?)<\/string>/gu;
+// Android keeps the timing copy in strings.xml, and the line search copy in a resource file of its own.
+const ANDROID_STRING_FILES = [PLATFORM.androidStrings, PLATFORM.androidStringsLineSearch];
+/** The subtitle timing string elements of every Android resource file that holds them, as one text. */
+const androidTimingStrings = () =>
+  ANDROID_STRING_FILES.map(path => [...readPlatform(path).matchAll(TIMING_STRING)].map(match => match[0]).join('\n')).join('\n');
 
 function readPlatform(path) {
   assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), `platform contract file missing: ${path}`);
@@ -874,7 +880,7 @@ test('every platform carries the viewer copy word for word, by id, and no copy o
   for (const id of COPY_IDS) assert.equal(android.get(id), copy[id].text, `android ${id}`);
   for (const id of DETAIL_IDS) assert.equal(android.get(`${id}_DETAIL`), copy[id].detail, `android ${id}_DETAIL`);
 
-  const resources = androidStrings(readPlatform(PLATFORM.androidStrings));
+  const resources = androidStrings(androidTimingStrings());
   const resourceNames = androidNames.map(name => name.toLowerCase());
   assert.deepEqual([...resources.keys()].sort(), resourceNames.sort(), 'strings.xml subtitle_timing_ names');
   for (const id of COPY_IDS) assert.equal(resources.get(id.toLowerCase()), copy[id].text, `strings.xml ${id}`);
@@ -948,9 +954,9 @@ const EARLIER_STEP_LINE = /R_STEP_EARLIER_(COARSE|FINE)|subtitle_timing_r_step_e
 
 test('no long dash in any platform contract file; the minus sign only on the earlier step labels', () => {
   for (const kind of [...SOURCE_KINDS, 'androidStrings']) {
-    let text = readPlatform(PLATFORM[kind]);
-    // strings.xml is shared with the rest of the Android app; the rule covers its subtitle timing strings.
-    if (kind === 'androidStrings') text = [...text.matchAll(TIMING_STRING)].map(match => match[0]).join('\n');
+    // strings.xml is shared with the rest of the Android app; the rule covers its subtitle timing strings,
+    // with those of the line search resource file.
+    const text = kind === 'androidStrings' ? androidTimingStrings() : readPlatform(PLATFORM[kind]);
     assert.ok(!LONG_DASHES.test(text), `${PLATFORM[kind]} contains a long dash`);
     assert.ok(!ESCAPED_LONG_DASH_FORMS.test(text), `${PLATFORM[kind]} contains an escaped long dash`);
     const minusLines = text.split('\n').filter(line => MINUS_SIGN_FORMS.test(line));
