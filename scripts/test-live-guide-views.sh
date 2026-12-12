@@ -13,6 +13,9 @@ trap 'rm -rf "$dir"' EXIT
   printf '%s\n' 'enum VortxNativeHostPreferences {'
   sed -n '/^    static let forYouPrefix = /,/^    }$/p' app/SourcesShared/VortxNativeHostPreferences.swift
   printf '%s\n' '}'
+  # ForYouViewStubs.swift names these For You and curation types; the guide never uses them, so empty
+  # shapes are enough here (scripts/test-for-you-views.sh compiles the real ones).
+  printf '%s\n' 'struct ForYouInterests {}' 'struct SmartCollection {}' 'struct CurationNativeEdit {}' 'struct VortxNativeHostFieldEdit {}'
 } > "$dir/support.swift"
 shared=(
   "$dir/support.swift" app/Tests/ForYouViewStubs.swift app/Tests/NetworkShareViewStubs.swift app/Tests/LiveGuideViewStubs.swift
