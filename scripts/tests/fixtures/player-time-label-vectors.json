@@ -1,0 +1,1483 @@
+{
+  "schema": "vortx.player-time-label.vectors",
+  "version": 1,
+  "conventions": {
+    "times": "positionSeconds and durationSeconds are media seconds (null stands for an unknown or non-finite value). nowMs and every result ending in Ms are Unix epoch milliseconds.",
+    "mode": "parseMode keeps an exact total, remaining or endsAt and reads anything else as total. nextMode cycles total, remaining, endsAt, total.",
+    "showClock": "parseShowClock keeps a real boolean and reads anything else as false.",
+    "holdSpeed": "parseHoldSpeed keeps a number within 0.001 of a choice (as that choice) and reads anything else as the default 2.0.",
+    "knownDuration": "A duration is known when it is finite and above zero. A label needs a known duration; otherwise there is no label (null).",
+    "rate": "The effective rate is the playback rate when it is finite and above zero, otherwise 1. Paused players pass their chosen rate.",
+    "position": "The effective position is the position clamped into [0, duration]; an unknown position is 0.",
+    "formatMediaTime": "s = floor(seconds) (unknown or negative is 0). m:ss below an hour, h:mm:ss from an hour; minutes and seconds two digits after a colon.",
+    "spokenDuration": "s = floor(seconds) (unknown or negative is 0), h = s / 3600, m = (s / 60) mod 60, x = s mod 60. With hours: 'h hour(s)' then ' m minute(s)' when m > 0 (seconds dropped). Else with minutes: 'm minute(s)' then ' x second(s)' when x > 0. Else 'x second(s)'. Singular only for exactly 1.",
+    "remainingSeconds": "floor(duration) - floor(effective position), never below 0, so the position plus the time left always adds up to the total shown. null when the duration is unknown.",
+    "endsAtMs": "nowMs + floor((duration - effective position) x 1000 / effective rate + 0.5). null when the duration is unknown. It moves with nowMs, so a paused player's end time keeps moving.",
+    "displayMinute": "A wall-clock result is shown at the nearest minute: minuteMs = floor((ms + 30000) / 60000) x 60000. The current-time clock shows the minute it is in: floor(nowMs / 60000) x 60000.",
+    "localTime": "Platforms turn a minuteMs into a local hour and minute with the device calendar. Vectors use a fixed UTC offset: t = floor(minuteMs / 60000) + utcOffsetMinutes, minuteOfDay = t mod 1440 (mathematical), hour = minuteOfDay / 60, minute = minuteOfDay mod 60.",
+    "formatClock": "24 hour: two-digit hour, ':', two-digit minute. 12 hour: hour mod 12 (0 shows as 12) without padding, ':', two-digit minute, with the locale's am symbol before noon or pm symbol from noon: after the time with a space, or before it with a space when periodBefore is true. An empty symbol adds nothing, not even the space.",
+    "creditsStart": "The smallest start among segments of kind credits whose start is finite, later than the effective position and earlier than the duration. null when none.",
+    "creditsAtMs": "nowMs + floor((creditsStart - effective position) x 1000 / effective rate + 0.5).",
+    "label": "total: text formatMediaTime(duration), accessibility TOTAL_A11Y with spokenDuration(duration). remaining: text '-' then formatMediaTime(remainingSeconds), accessibility REMAINING_A11Y with spokenDuration(remainingSeconds). endsAt: t = formatClock of the display minute of endsAtMs, text ENDS, accessibility ENDS_A11Y; with a creditsStart also credits CREDITS and creditsAccessibility CREDITS_A11Y from creditsAtMs. credits and creditsAccessibility are null in every other case.",
+    "clock": "text formatClock of floor(nowMs / 60000) x 60000 in local time, accessibility CLOCK_A11Y.",
+    "holdPill": "HOLD_PILL with s = the speed with trailing zeros removed (2 is 2, 1.5 is 1.5)."
+  },
+  "keys": {
+    "timeLabelMode": {
+      "native": "vortx.player.timeLabelMode",
+      "web": "timeLabelMode",
+      "default": "total",
+      "values": [
+        "total",
+        "remaining",
+        "endsAt"
+      ]
+    },
+    "showClock": {
+      "native": "vortx.player.showClock",
+      "web": "showClock",
+      "default": false
+    },
+    "holdSpeed": {
+      "native": "vortx.player.holdSpeed",
+      "web": "holdSpeed",
+      "default": 2.0,
+      "choices": [
+        1.5,
+        2.0,
+        2.5,
+        3.0
+      ]
+    }
+  },
+  "copy": {
+    "MODE_TOTAL": "Total",
+    "MODE_REMAINING": "Time left",
+    "MODE_ENDS_AT": "Ends at",
+    "TOTAL_A11Y": "Total time {d}",
+    "REMAINING_A11Y": "Time left {d}",
+    "ENDS": "Ends {t}",
+    "ENDS_A11Y": "Ends at {t}",
+    "CREDITS": "Credits {t}",
+    "CREDITS_A11Y": "Credits start at {t}",
+    "CLOCK_A11Y": "Current time {t}",
+    "LABEL_HINT": "Switches between total time, time left and the time it ends",
+    "HOLD_PILL": "{s}x",
+    "HOLD_PILL_A11Y": "Playing at {s} times speed",
+    "SETTING_TIME_LABEL": "Time label",
+    "SETTING_TIME_LABEL_DESCRIPTION": "What the time beside the progress bar shows. Select the time in the player to switch.",
+    "SETTING_CLOCK": "Show clock",
+    "SETTING_CLOCK_DESCRIPTION": "Shows the time of day in the player controls.",
+    "SETTING_HOLD_SPEED": "Hold to speed up",
+    "SETTING_HOLD_SPEED_DESCRIPTION": "Press and hold the picture to play faster. Let go to return to your speed."
+  },
+  "parseMode": [
+    {
+      "id": "M01",
+      "raw": "total",
+      "mode": "total"
+    },
+    {
+      "id": "M02",
+      "raw": "remaining",
+      "mode": "remaining"
+    },
+    {
+      "id": "M03",
+      "raw": "endsAt",
+      "mode": "endsAt"
+    },
+    {
+      "id": "M04",
+      "raw": "ENDSAT",
+      "mode": "total"
+    },
+    {
+      "id": "M05",
+      "raw": "ends_at",
+      "mode": "total"
+    },
+    {
+      "id": "M06",
+      "raw": "Total",
+      "mode": "total"
+    },
+    {
+      "id": "M07",
+      "raw": "",
+      "mode": "total"
+    },
+    {
+      "id": "M08",
+      "raw": null,
+      "mode": "total"
+    },
+    {
+      "id": "M09",
+      "raw": 1,
+      "mode": "total"
+    },
+    {
+      "id": "M10",
+      "raw": true,
+      "mode": "total"
+    }
+  ],
+  "nextMode": [
+    {
+      "mode": "total",
+      "next": "remaining"
+    },
+    {
+      "mode": "remaining",
+      "next": "endsAt"
+    },
+    {
+      "mode": "endsAt",
+      "next": "total"
+    }
+  ],
+  "parseShowClock": [
+    {
+      "id": "C01",
+      "raw": true,
+      "showClock": true
+    },
+    {
+      "id": "C02",
+      "raw": false,
+      "showClock": false
+    },
+    {
+      "id": "C03",
+      "raw": "true",
+      "showClock": false
+    },
+    {
+      "id": "C04",
+      "raw": 1,
+      "showClock": false
+    },
+    {
+      "id": "C05",
+      "raw": 0,
+      "showClock": false
+    },
+    {
+      "id": "C06",
+      "raw": null,
+      "showClock": false
+    }
+  ],
+  "parseHoldSpeed": [
+    {
+      "id": "H01",
+      "raw": 1.5,
+      "holdSpeed": 1.5
+    },
+    {
+      "id": "H02",
+      "raw": 2,
+      "holdSpeed": 2.0
+    },
+    {
+      "id": "H03",
+      "raw": 2.5,
+      "holdSpeed": 2.5
+    },
+    {
+      "id": "H04",
+      "raw": 3,
+      "holdSpeed": 3.0
+    },
+    {
+      "id": "H05",
+      "raw": 2.0004,
+      "holdSpeed": 2.0
+    },
+    {
+      "id": "H06",
+      "raw": 2.9995,
+      "holdSpeed": 3.0
+    },
+    {
+      "id": "H07",
+      "raw": 1.75,
+      "holdSpeed": 2.0
+    },
+    {
+      "id": "H08",
+      "raw": 4,
+      "holdSpeed": 2.0
+    },
+    {
+      "id": "H09",
+      "raw": 1,
+      "holdSpeed": 2.0
+    },
+    {
+      "id": "H10",
+      "raw": 0,
+      "holdSpeed": 2.0
+    },
+    {
+      "id": "H11",
+      "raw": -2,
+      "holdSpeed": 2.0
+    },
+    {
+      "id": "H12",
+      "raw": "3",
+      "holdSpeed": 2.0
+    },
+    {
+      "id": "H13",
+      "raw": null,
+      "holdSpeed": 2.0
+    },
+    {
+      "id": "H14",
+      "raw": true,
+      "holdSpeed": 2.0
+    }
+  ],
+  "holdPill": [
+    {
+      "speed": 1.5,
+      "text": "1.5x",
+      "accessibility": "Playing at 1.5 times speed"
+    },
+    {
+      "speed": 2.0,
+      "text": "2x",
+      "accessibility": "Playing at 2 times speed"
+    },
+    {
+      "speed": 2.5,
+      "text": "2.5x",
+      "accessibility": "Playing at 2.5 times speed"
+    },
+    {
+      "speed": 3.0,
+      "text": "3x",
+      "accessibility": "Playing at 3 times speed"
+    }
+  ],
+  "formatMediaTime": [
+    {
+      "id": "F01",
+      "seconds": 0,
+      "text": "0:00"
+    },
+    {
+      "id": "F02",
+      "seconds": 9.99,
+      "text": "0:09"
+    },
+    {
+      "id": "F03",
+      "seconds": 59.999,
+      "text": "0:59"
+    },
+    {
+      "id": "F04",
+      "seconds": 60,
+      "text": "1:00"
+    },
+    {
+      "id": "F05",
+      "seconds": 754.2,
+      "text": "12:34"
+    },
+    {
+      "id": "F06",
+      "seconds": 3599.9,
+      "text": "59:59"
+    },
+    {
+      "id": "F07",
+      "seconds": 3600,
+      "text": "1:00:00"
+    },
+    {
+      "id": "F08",
+      "seconds": 3661,
+      "text": "1:01:01"
+    },
+    {
+      "id": "F09",
+      "seconds": 36000,
+      "text": "10:00:00"
+    },
+    {
+      "id": "F10",
+      "seconds": 360000,
+      "text": "100:00:00"
+    },
+    {
+      "id": "F11",
+      "seconds": -3,
+      "text": "0:00"
+    },
+    {
+      "id": "F12",
+      "seconds": null,
+      "text": "0:00"
+    }
+  ],
+  "spokenDuration": [
+    {
+      "id": "S01",
+      "seconds": 0,
+      "text": "0 seconds"
+    },
+    {
+      "id": "S02",
+      "seconds": 1,
+      "text": "1 second"
+    },
+    {
+      "id": "S03",
+      "seconds": 59,
+      "text": "59 seconds"
+    },
+    {
+      "id": "S04",
+      "seconds": 60,
+      "text": "1 minute"
+    },
+    {
+      "id": "S05",
+      "seconds": 61,
+      "text": "1 minute 1 second"
+    },
+    {
+      "id": "S06",
+      "seconds": 125,
+      "text": "2 minutes 5 seconds"
+    },
+    {
+      "id": "S07",
+      "seconds": 3600,
+      "text": "1 hour"
+    },
+    {
+      "id": "S08",
+      "seconds": 3601,
+      "text": "1 hour"
+    },
+    {
+      "id": "S09",
+      "seconds": 3660,
+      "text": "1 hour 1 minute"
+    },
+    {
+      "id": "S10",
+      "seconds": 3725,
+      "text": "1 hour 2 minutes"
+    },
+    {
+      "id": "S11",
+      "seconds": 7322.9,
+      "text": "2 hours 2 minutes"
+    },
+    {
+      "id": "S12",
+      "seconds": -4,
+      "text": "0 seconds"
+    },
+    {
+      "id": "S13",
+      "seconds": null,
+      "text": "0 seconds"
+    }
+  ],
+  "remainingSeconds": [
+    {
+      "id": "R01",
+      "positionSeconds": 10.4,
+      "durationSeconds": 100.0,
+      "remainingSeconds": 90
+    },
+    {
+      "id": "R02",
+      "positionSeconds": 0,
+      "durationSeconds": 100.9,
+      "remainingSeconds": 100
+    },
+    {
+      "id": "R03",
+      "positionSeconds": 150,
+      "durationSeconds": 100,
+      "remainingSeconds": 0
+    },
+    {
+      "id": "R04",
+      "positionSeconds": null,
+      "durationSeconds": 60,
+      "remainingSeconds": 60
+    },
+    {
+      "id": "R05",
+      "positionSeconds": -5,
+      "durationSeconds": 60,
+      "remainingSeconds": 60
+    },
+    {
+      "id": "R06",
+      "positionSeconds": 59.99,
+      "durationSeconds": 60,
+      "remainingSeconds": 1
+    },
+    {
+      "id": "R07",
+      "positionSeconds": 30,
+      "durationSeconds": null,
+      "remainingSeconds": null
+    },
+    {
+      "id": "R08",
+      "positionSeconds": 30,
+      "durationSeconds": 0,
+      "remainingSeconds": null
+    },
+    {
+      "id": "R09",
+      "positionSeconds": 30,
+      "durationSeconds": -1,
+      "remainingSeconds": null
+    }
+  ],
+  "formatClock": [
+    {
+      "id": "K01",
+      "hour": 0,
+      "minute": 5,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "00:05"
+    },
+    {
+      "id": "K02",
+      "hour": 9,
+      "minute": 5,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "09:05"
+    },
+    {
+      "id": "K03",
+      "hour": 23,
+      "minute": 59,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "23:59"
+    },
+    {
+      "id": "K04",
+      "hour": 12,
+      "minute": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "12:00"
+    },
+    {
+      "id": "K05",
+      "hour": 0,
+      "minute": 5,
+      "clock": {
+        "uses24Hour": false,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "12:05 AM"
+    },
+    {
+      "id": "K06",
+      "hour": 12,
+      "minute": 0,
+      "clock": {
+        "uses24Hour": false,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "12:00 PM"
+    },
+    {
+      "id": "K07",
+      "hour": 11,
+      "minute": 59,
+      "clock": {
+        "uses24Hour": false,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "11:59 AM"
+    },
+    {
+      "id": "K08",
+      "hour": 13,
+      "minute": 7,
+      "clock": {
+        "uses24Hour": false,
+        "am": "am",
+        "pm": "pm",
+        "periodBefore": false
+      },
+      "text": "1:07 pm"
+    },
+    {
+      "id": "K09",
+      "hour": 23,
+      "minute": 0,
+      "clock": {
+        "uses24Hour": false,
+        "am": "am",
+        "pm": "pm",
+        "periodBefore": false
+      },
+      "text": "11:00 pm"
+    },
+    {
+      "id": "K10",
+      "hour": 15,
+      "minute": 30,
+      "clock": {
+        "uses24Hour": false,
+        "am": "",
+        "pm": "",
+        "periodBefore": false
+      },
+      "text": "3:30"
+    },
+    {
+      "id": "K11",
+      "hour": 15,
+      "minute": 7,
+      "clock": {
+        "uses24Hour": false,
+        "am": "오전",
+        "pm": "오후",
+        "periodBefore": true
+      },
+      "text": "오후 3:07"
+    },
+    {
+      "id": "K12",
+      "hour": 9,
+      "minute": 30,
+      "clock": {
+        "uses24Hour": false,
+        "am": "오전",
+        "pm": "오후",
+        "periodBefore": true
+      },
+      "text": "오전 9:30"
+    },
+    {
+      "id": "K13",
+      "hour": 15,
+      "minute": 7,
+      "clock": {
+        "uses24Hour": false,
+        "am": "",
+        "pm": "",
+        "periodBefore": true
+      },
+      "text": "3:07"
+    },
+    {
+      "id": "K14",
+      "hour": 21,
+      "minute": 45,
+      "clock": {
+        "uses24Hour": true,
+        "am": "",
+        "pm": "",
+        "periodBefore": true
+      },
+      "text": "21:45"
+    }
+  ],
+  "endsAtMs": [
+    {
+      "id": "E01",
+      "nowMs": 1797195600000,
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 1,
+      "endsAtMs": 1797198000000
+    },
+    {
+      "id": "E02",
+      "nowMs": 1797195600000,
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 1.5,
+      "endsAtMs": 1797197200000
+    },
+    {
+      "id": "E03",
+      "nowMs": 1797195600000,
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 2,
+      "endsAtMs": 1797196800000
+    },
+    {
+      "id": "E04",
+      "nowMs": 1797195600000,
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 0.5,
+      "endsAtMs": 1797200400000
+    },
+    {
+      "id": "E05",
+      "nowMs": 1797195600000,
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 0,
+      "endsAtMs": 1797198000000
+    },
+    {
+      "id": "E06",
+      "nowMs": 1797195600000,
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": null,
+      "endsAtMs": 1797198000000
+    },
+    {
+      "id": "E07",
+      "nowMs": 1797195600000,
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": -2,
+      "endsAtMs": 1797198000000
+    },
+    {
+      "id": "E08",
+      "nowMs": 1797195600000,
+      "positionSeconds": 3200,
+      "durationSeconds": 3000,
+      "rate": 1,
+      "endsAtMs": 1797195600000
+    },
+    {
+      "id": "E09",
+      "nowMs": 1797195600000,
+      "positionSeconds": null,
+      "durationSeconds": 3000,
+      "rate": 1,
+      "endsAtMs": 1797198600000
+    },
+    {
+      "id": "E10",
+      "nowMs": 1797195600000,
+      "positionSeconds": 600,
+      "durationSeconds": null,
+      "rate": 1,
+      "endsAtMs": null
+    },
+    {
+      "id": "E11",
+      "nowMs": 1797195600000,
+      "positionSeconds": 599.9996,
+      "durationSeconds": 600,
+      "rate": 1,
+      "endsAtMs": 1797195600000
+    },
+    {
+      "id": "E12",
+      "nowMs": 1797195690000,
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 1,
+      "endsAtMs": 1797198090000
+    }
+  ],
+  "creditsStart": [
+    {
+      "id": "P01",
+      "segments": [
+        {
+          "kind": "intro",
+          "start": 60,
+          "end": 150
+        },
+        {
+          "kind": "credits",
+          "start": 2520,
+          "end": 2610
+        }
+      ],
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "creditsStart": 2520
+    },
+    {
+      "id": "P02",
+      "segments": [
+        {
+          "kind": "intro",
+          "start": 60,
+          "end": 150
+        },
+        {
+          "kind": "credits",
+          "start": 2520,
+          "end": 2610
+        }
+      ],
+      "positionSeconds": 2520,
+      "durationSeconds": 3000,
+      "creditsStart": null
+    },
+    {
+      "id": "P03",
+      "segments": [
+        {
+          "kind": "intro",
+          "start": 60,
+          "end": 150
+        },
+        {
+          "kind": "credits",
+          "start": 2520,
+          "end": 2610
+        }
+      ],
+      "positionSeconds": 2600,
+      "durationSeconds": 3000,
+      "creditsStart": null
+    },
+    {
+      "id": "P04",
+      "segments": [],
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "creditsStart": null
+    },
+    {
+      "id": "P05",
+      "segments": [
+        {
+          "kind": "credits",
+          "start": 3000,
+          "end": 3100
+        }
+      ],
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "creditsStart": null
+    },
+    {
+      "id": "P06",
+      "segments": [
+        {
+          "kind": "credits",
+          "start": 2800,
+          "end": 2900
+        },
+        {
+          "kind": "credits",
+          "start": 2500,
+          "end": 2600
+        }
+      ],
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "creditsStart": 2500
+    },
+    {
+      "id": "P07",
+      "segments": [
+        {
+          "kind": "preview",
+          "start": 2900,
+          "end": 3000
+        }
+      ],
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "creditsStart": null
+    },
+    {
+      "id": "P08",
+      "segments": [
+        {
+          "kind": "credits",
+          "start": 2500,
+          "end": 2600
+        }
+      ],
+      "positionSeconds": 600,
+      "durationSeconds": null,
+      "creditsStart": 2500
+    },
+    {
+      "id": "P09",
+      "segments": [
+        {
+          "kind": "credits",
+          "start": 100,
+          "end": 200
+        },
+        {
+          "kind": "credits",
+          "start": 2700,
+          "end": 2800
+        }
+      ],
+      "positionSeconds": 150,
+      "durationSeconds": 3000,
+      "creditsStart": 2700
+    }
+  ],
+  "label": [
+    {
+      "id": "L01",
+      "mode": "total",
+      "positionSeconds": 754.2,
+      "durationSeconds": 6130.7,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "1:42:10",
+        "accessibility": "Total time 1 hour 42 minutes",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L02",
+      "mode": "remaining",
+      "positionSeconds": 754.2,
+      "durationSeconds": 6130.7,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "-1:29:36",
+        "accessibility": "Time left 1 hour 29 minutes",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L03",
+      "mode": "endsAt",
+      "positionSeconds": 754.2,
+      "durationSeconds": 6130.7,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "Ends 22:30",
+        "accessibility": "Ends at 22:30",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L04",
+      "mode": "endsAt",
+      "positionSeconds": 754.2,
+      "durationSeconds": 6130.7,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 330,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "Ends 04:00",
+        "accessibility": "Ends at 04:00",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L05",
+      "mode": "endsAt",
+      "positionSeconds": 754.2,
+      "durationSeconds": 6130.7,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": -300,
+      "clock": {
+        "uses24Hour": false,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "Ends 5:30 PM",
+        "accessibility": "Ends at 5:30 PM",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L06",
+      "mode": "endsAt",
+      "positionSeconds": 754.2,
+      "durationSeconds": 6130.7,
+      "rate": 1.5,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "Ends 22:00",
+        "accessibility": "Ends at 22:00",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L07",
+      "mode": "endsAt",
+      "positionSeconds": 754.2,
+      "durationSeconds": 6130.7,
+      "rate": 1.5,
+      "nowMs": 1797195720000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "Ends 22:02",
+        "accessibility": "Ends at 22:02",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L08",
+      "mode": "endsAt",
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [
+        {
+          "kind": "intro",
+          "start": 60,
+          "end": 150
+        },
+        {
+          "kind": "credits",
+          "start": 2520,
+          "end": 2610
+        }
+      ],
+      "label": {
+        "text": "Ends 21:40",
+        "accessibility": "Ends at 21:40",
+        "credits": "Credits 21:32",
+        "creditsAccessibility": "Credits start at 21:32"
+      }
+    },
+    {
+      "id": "L09",
+      "mode": "endsAt",
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 2,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 60,
+      "clock": {
+        "uses24Hour": false,
+        "am": "am",
+        "pm": "pm",
+        "periodBefore": false
+      },
+      "segments": [
+        {
+          "kind": "intro",
+          "start": 60,
+          "end": 150
+        },
+        {
+          "kind": "credits",
+          "start": 2520,
+          "end": 2610
+        }
+      ],
+      "label": {
+        "text": "Ends 10:20 pm",
+        "accessibility": "Ends at 10:20 pm",
+        "credits": "Credits 10:16 pm",
+        "creditsAccessibility": "Credits start at 10:16 pm"
+      }
+    },
+    {
+      "id": "L10",
+      "mode": "endsAt",
+      "positionSeconds": 2600,
+      "durationSeconds": 3000,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [
+        {
+          "kind": "intro",
+          "start": 60,
+          "end": 150
+        },
+        {
+          "kind": "credits",
+          "start": 2520,
+          "end": 2610
+        }
+      ],
+      "label": {
+        "text": "Ends 21:07",
+        "accessibility": "Ends at 21:07",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L11",
+      "mode": "total",
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [
+        {
+          "kind": "intro",
+          "start": 60,
+          "end": 150
+        },
+        {
+          "kind": "credits",
+          "start": 2520,
+          "end": 2610
+        }
+      ],
+      "label": {
+        "text": "50:00",
+        "accessibility": "Total time 50 minutes",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L12",
+      "mode": "remaining",
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [
+        {
+          "kind": "intro",
+          "start": 60,
+          "end": 150
+        },
+        {
+          "kind": "credits",
+          "start": 2520,
+          "end": 2610
+        }
+      ],
+      "label": {
+        "text": "-40:00",
+        "accessibility": "Time left 40 minutes",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L13",
+      "mode": "remaining",
+      "positionSeconds": 59.99,
+      "durationSeconds": 60,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "-0:01",
+        "accessibility": "Time left 1 second",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L14",
+      "mode": "remaining",
+      "positionSeconds": 3601,
+      "durationSeconds": 3601,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "-0:00",
+        "accessibility": "Time left 0 seconds",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L15",
+      "mode": "total",
+      "positionSeconds": 30,
+      "durationSeconds": 59,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "0:59",
+        "accessibility": "Total time 59 seconds",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L16",
+      "mode": "endsAt",
+      "positionSeconds": 0,
+      "durationSeconds": 10800,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 180,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "Ends 03:00",
+        "accessibility": "Ends at 03:00",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L17",
+      "mode": "endsAt",
+      "positionSeconds": 10,
+      "durationSeconds": 100,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "Ends 21:02",
+        "accessibility": "Ends at 21:02",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L18",
+      "mode": "total",
+      "positionSeconds": 10,
+      "durationSeconds": null,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": null
+    },
+    {
+      "id": "L19",
+      "mode": "endsAt",
+      "positionSeconds": 10,
+      "durationSeconds": 0,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": null
+    },
+    {
+      "id": "L20",
+      "mode": "remaining",
+      "positionSeconds": null,
+      "durationSeconds": 3725,
+      "rate": null,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "segments": [],
+      "label": {
+        "text": "-1:02:05",
+        "accessibility": "Time left 1 hour 2 minutes",
+        "credits": null,
+        "creditsAccessibility": null
+      }
+    },
+    {
+      "id": "L21",
+      "mode": "endsAt",
+      "positionSeconds": 600,
+      "durationSeconds": 3000,
+      "rate": 1,
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 540,
+      "clock": {
+        "uses24Hour": false,
+        "am": "오전",
+        "pm": "오후",
+        "periodBefore": true
+      },
+      "segments": [
+        {
+          "kind": "intro",
+          "start": 60,
+          "end": 150
+        },
+        {
+          "kind": "credits",
+          "start": 2520,
+          "end": 2610
+        }
+      ],
+      "label": {
+        "text": "Ends 오전 6:40",
+        "accessibility": "Ends at 오전 6:40",
+        "credits": "Credits 오전 6:32",
+        "creditsAccessibility": "Credits start at 오전 6:32"
+      }
+    }
+  ],
+  "clock": [
+    {
+      "id": "T01",
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "21:00",
+      "accessibility": "Current time 21:00"
+    },
+    {
+      "id": "T02",
+      "nowMs": 1797195659999,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "21:00",
+      "accessibility": "Current time 21:00"
+    },
+    {
+      "id": "T03",
+      "nowMs": 1797195660000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "21:01",
+      "accessibility": "Current time 21:01"
+    },
+    {
+      "id": "T04",
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 330,
+      "clock": {
+        "uses24Hour": true,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "02:30",
+      "accessibility": "Current time 02:30"
+    },
+    {
+      "id": "T05",
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": -300,
+      "clock": {
+        "uses24Hour": false,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "4:00 PM",
+      "accessibility": "Current time 4:00 PM"
+    },
+    {
+      "id": "T06",
+      "nowMs": 1797206400000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": false,
+        "am": "am",
+        "pm": "pm",
+        "periodBefore": false
+      },
+      "text": "12:00 am",
+      "accessibility": "Current time 12:00 am"
+    },
+    {
+      "id": "T07",
+      "nowMs": 1797120000000,
+      "utcOffsetMinutes": 0,
+      "clock": {
+        "uses24Hour": false,
+        "am": "AM",
+        "pm": "PM",
+        "periodBefore": false
+      },
+      "text": "12:00 AM",
+      "accessibility": "Current time 12:00 AM"
+    },
+    {
+      "id": "T08",
+      "nowMs": 1797195600000,
+      "utcOffsetMinutes": 540,
+      "clock": {
+        "uses24Hour": false,
+        "am": "오전",
+        "pm": "오후",
+        "periodBefore": true
+      },
+      "text": "오전 6:00",
+      "accessibility": "Current time 오전 6:00"
+    }
+  ]
+}
