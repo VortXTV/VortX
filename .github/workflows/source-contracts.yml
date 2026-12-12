@@ -379,6 +379,7 @@ jobs:
       # The checkout is shallow and tagless. scripts/tests/test_ci_direct_beta.py (FROZEN_SOURCES) reads these
       # protected release trees and fails, never skips, when one is missing.
       - name: Fetch the frozen release trees the hosted checker contracts read
+        timeout-minutes: 5
         run: |
           git fetch --no-tags --depth=1 origin 147390ef7af555c07e56d6095362518e4bc38b54
           git fetch --no-tags --depth=1 origin 44c1fe53ed4012561f5326baba6e2d5951af18d4
