@@ -7,9 +7,16 @@ import Foundation
 enum WhatsNew {
     static let version = "0.5.8"
     static let highlights: [String] = [
-        "Next episode stays with your chosen add-on and release when known. Autoplay won’t switch a cached stream to a peer-to-peer torrent.",
-        "The player checks the picture size and can retry a mislabeled episode once.",
-        "Sync Now tells you when your changes are waiting for an upload to finish."
+        "Beta 2: Autoplay and Next look first for the add-on and release you were watching, then for another source of the same kind at your resolution or higher. Autoplay won’t switch a cached stream to a peer-to-peer torrent.",
+        "Beta 2: The player checks the picture size of the next episode and can try one other source when a file is mislabelled.",
+        "Beta 2: Sync Now tells you when your changes are waiting for an upload that is already running.",
+        "Automatic subtitle timing that says what it did, in a new Timing section with Match a line I heard, Time it by ear and Frame rate fix.",
+        "Add your own subtitle file, and subtitle choices that carry over to the next episode of a series.",
+        "Usenet releases marked Unavailable or Played fine, with clear reasons when one will not play.",
+        "A Top Shelf spotlight on Apple TV with what you are watching and recommendations.",
+        "Clearer source rows with quality, range and audio pills.",
+        "Player controls hide after 3 seconds, and watch progress syncs when you pause or close the player.",
+        "Subtitles turn on and off without a stall, and sources arrive sooner."
     ]
 
     // Kept as release-history fallback text for older bundled changelogs. The current screen uses

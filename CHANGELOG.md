@@ -4,15 +4,17 @@ Notable VortX changes, newest first, for Apple TV, iPhone, iPad, Mac and Android
 
 What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or report a bug, start a [GitHub Discussion](https://github.com/VortXTV/VortX/discussions) or [open an issue](https://github.com/VortXTV/VortX/issues).
 
-## 0.5.8 beta 2 - Next episode and Sync Now
+## 0.5.8 beta 2 - Next episode and Sync Now - 2026-12-13
 
-Build 304 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs.
+Build 304 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. This beta keeps the next episode on the kind of source you were watching, checks the picture of the next episode in the player and makes Sync Now clearer while an upload is running.
 
 ### Fixed
 
-- **Next episode stays with your source.** When the player knows your add-on and release group, it looks for that combination again. It gives slower add-ons more time to respond. If you were watching a cached or direct stream, autoplay won’t start a peer-to-peer torrent. You can still pick another source yourself.
-- **The player checks picture quality.** When the decoder reports the picture size, the player checks it against the previous episode. If a file labelled 1080p actually plays at 480p, the player can try one matching alternative. If it can’t find one, you can choose another source.
-- **Sync Now handles uploads already in progress.** If your changes are still queued, Settings shows that sync is waiting. The upload can finish without another tap.
+- **Next episode stays with your source.** Autoplay and Next look first for the add-on and release you were watching. If that release has no next episode or its add-on does not answer, VortX takes the best other source of the same kind at your resolution or higher. After a cached, usenet or direct stream, autoplay won’t start a peer-to-peer torrent. The source list opens only when no source qualifies. The add-on you were watching gets extra time to answer: up to 40 seconds while the next episode is prepared in the background, or 25 seconds when it was not prepared ahead. Other add-ons keep their usual time. VortX now remembers the source that is actually playing, so an earlier pick of another release no longer steers the next episode. You can still pick any source yourself.
+- **The player checks picture quality.** When the player moves on to the next episode, at the end of an episode or when you press Next, it checks the picture size against the resolution you were watching. If a file labelled 1080p actually plays at 480p, the player tries one other qualifying source. If none is left, it says why and you can choose another source. Episodes you start with Watch Now, Up Next on Home or Random Episode are not checked, and a 2560x1080 widescreen episode counts as 1080p.
+- **Sync Now handles uploads already in progress.** If an upload is still running when you tap Sync Now, Settings says your changes are still waiting to sync, and the running upload sends them when it finishes.
+- **Pressing Next early on Apple TV keeps a torrent going.** If the next episode's torrent was still getting ready, it keeps the peers it had already found instead of starting again from nothing.
+- **Android sign-in, fixed since beta 1.** Signing in on Android phones and TVs finishes again for accounts whose backup was made on vortx.tv, such as a new account that created or joined a family group there.
 
 ## 0.5.8 beta 1 - Subtitle timing, usenet memory and a Top Shelf spotlight - 2026-12-11
 
