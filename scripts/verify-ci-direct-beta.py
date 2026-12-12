@@ -304,9 +304,19 @@ def api(endpoint):
     return json.loads(subprocess.check_output(["gh", "api", "--method", "GET", "--", f"repos/{REPO}/{endpoint}"]))
 
 
+RAW_ESCAPE_FLAG = "--allow-escape-sequences"
+# Ask the CLI's own flag parser instead of reading its help layout, which changes between releases:
+# gh 2.106.1 on the hosted macOS runner broke the help parser in the Beta 1 post-publish check.
+RAW_ESCAPE_PROBE = ("api", RAW_ESCAPE_FLAG, "--help")
+RAW_ESCAPE_REFUSED = "unknown flag: " + RAW_ESCAPE_FLAG
+# Fixed local metadata commands and the exit codes each may return. A CLI that knows the flag prints the
+# API help and exits 0; an older one refuses the flag before reading --help and exits 1.
+CLI_METADATA = {RAW_ESCAPE_PROBE: (0, 1), ("--version",): (0,)}
+
+
 def gh_metadata(arguments):
     # Local CLI metadata only: no endpoint, authentication request or shell.
-    require(arguments in (("api", "--help"), ("--version",)), "unsupported CLI metadata command")
+    require(arguments in CLI_METADATA, "unsupported CLI metadata command")
     process = subprocess.Popen(["gh", *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     deadline = time.monotonic() + 10
     output = bytearray()
@@ -321,39 +331,42 @@ def gh_metadata(arguments):
                     break
                 output.extend(chunk)
                 require(len(output) <= 65536, "CLI metadata exceeds bound")
-        require(process.wait(timeout=max(0.001, deadline - time.monotonic())) == 0,
-                "CLI metadata command failed")
+        status = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+        require(status in CLI_METADATA[arguments], "CLI metadata command failed")
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
         process.stdout.close()
     require(output, "CLI metadata is empty")
-    return bytes(output)
+    return status, bytes(output)
 
 
 @functools.lru_cache(maxsize=1)
 def gh_raw_options():
     # Probe once before any raw response. Never retry a failed raw download with
     # different flags, and do not change api()'s JSON metadata command.
-    help_raw = gh_metadata(("api", "--help"))
-    version_raw = gh_metadata(("--version",))
-    help_text, version_text = (value.decode("utf-8") for value in (help_raw, version_raw))
-    require(not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", help_text + version_text),
+    probe_status, probe_raw = gh_metadata(RAW_ESCAPE_PROBE)
+    version_status, version_raw = gh_metadata(("--version",))
+    require(version_status == 0, "CLI metadata command failed")
+    probe_text, version_text = (value.decode("utf-8") for value in (probe_raw, version_raw))
+    require(not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", probe_text + version_text),
             "CLI metadata contains control bytes")
-    require(all(re.search(pattern, help_text, re.M) for pattern in
-                (r"^USAGE\r?$", r"^  gh api <endpoint> \[flags\]\r?$", r"^FLAGS\r?$", r"^LEARN MORE\r?$")),
-            "unrecognized API help metadata")
-    advertised = re.findall(r"^[ \t]+--allow-escape-sequences[ \t]{2,}[^\r\n]+\r?$", help_text, re.M)
-    require(help_text.count("--allow-escape-sequences") == len(advertised) <= 1,
-            "malformed raw escape capability metadata")
     version_lines = version_text.splitlines()
     require(version_lines and re.fullmatch(r"gh version [0-9]+\.[0-9]+\.[0-9]+(?: [^\r\n]+)?", version_lines[0]),
             "unrecognized CLI version metadata")
-    options = ("--allow-escape-sequences",) if advertised else ()
-    receipt = {"schemaVersion": 1, "version": version_lines[0],
+    if probe_status == 0:
+        options = (RAW_ESCAPE_FLAG,)
+    else:
+        # Only the parser's own refusal of this exact flag means "older CLI". Any other failure stops here.
+        refusal = probe_text.splitlines()
+        require(probe_status == 1 and refusal and refusal[0] == RAW_ESCAPE_REFUSED,
+                "unrecognized raw escape capability probe")
+        options = ()
+    receipt = {"schemaVersion": 2, "version": version_lines[0],
                "versionSha256": hashlib.sha256(version_raw).hexdigest(),
-               "apiHelpSha256": hashlib.sha256(help_raw).hexdigest(), "apiHelpBytes": len(help_raw),
+               "probe": ["gh", *RAW_ESCAPE_PROBE], "probeExit": probe_status,
+               "probeSha256": hashlib.sha256(probe_raw).hexdigest(), "probeBytes": len(probe_raw),
                "rawOptions": list(options)}
     print("GitHub raw transport capability: " + json.dumps(receipt, sort_keys=True), file=sys.stderr)
     return options
