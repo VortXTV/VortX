@@ -71,6 +71,27 @@ class SeriesSourceStickyWatchedClassTest {
     }
 
     @Test
+    fun decodedFloorIsCanonicalAndCannotReplaceANewerChoice() {
+        assertEquals(1080, SeriesSourceSticky.decodedTier(1078))
+        assertEquals(4000, SeriesSourceSticky.decodedTier(2160))
+        assertEquals(480, SeriesSourceSticky.decodedTier(480))
+        assertNull(SeriesSourceSticky.decodedTier(0))
+        val store = SeriesSourceSticky(MemoryPersistence(), activeProfileId = { "profile" })
+        val token = requireNotNull(store.capture("series"))
+        assertTrue(store.record(token, "A", "release", 720))
+        val first = requireNotNull(store.preference("series"))
+        assertTrue(store.recordDecodedResolution(token, first, 1080))
+        val measured = requireNotNull(store.preference("series"))
+        assertEquals(1080, measured.resolution)
+        assertTrue(store.record(token, "B", "new release", 720))
+        assertFalse(store.recordDecodedResolution(token, measured, 4000))
+        assertEquals("B", store.preference("series")?.addon)
+        assertEquals(720, store.preference("series")?.resolution)
+        store.onProfileChanged()
+        assertFalse(store.recordDecodedResolution(token, requireNotNull(store.preference("series")), 4000))
+    }
+
+    @Test
     fun aClassWriteFromAnotherProfileSessionIsRejected() {
         var profile = "profile-a"
         val sticky = SeriesSourceSticky(MemoryPersistence(), activeProfileId = { profile })

@@ -947,16 +947,22 @@ enum EpisodicAssetSanityPolicy {
         return .reject
     }
 
-    /// RC4: an automatic binge pick whose decoded picture sits two or more rungs below the chosen resolution
-    /// floor is rejected, whatever its label claimed (the incident's "1080p" torrent decoded 640x480). With a
-    /// 1080 floor that rejects 576 and below while 720 passes. Fail open: a manual pick, no floor, live,
-    /// trailers and unknown dimensions always pass. The caller routes a rejection through `recovery`.
+    /// Use the actual decoded picture. Normalize the marketing 4K rank and allow
+    /// a small crop while rejecting even a one-tier drop on an automatic pick.
     static func qualityVerdict(evidence: Evidence, floor: Int?, automatic: Bool) -> Verdict {
         guard automatic, let floor, floor > 0, !evidence.isLive, !evidence.isTrailer,
               evidence.actualWidth > 0, evidence.actualHeight > 0 else { return .accept }
         let lines = decodedResolutionClass(width: evidence.actualWidth, height: evidence.actualHeight)
-        // A few percent of crop (1916x796, 1276x534) still reaches its full rung.
-        return qualityStep(floor) - qualityStep(lines + lines / 20) >= 2 ? .reject : .accept
+        return lines + lines / 20 < (floor == 4000 ? 2160 : floor) ? .reject : .accept
+    }
+
+    /// The outgoing decoded frame sets the next episode's floor, even when the
+    /// add-on omitted a label. Do not store partial or unknown video dimensions.
+    static func decodedFloor(width: Int, height: Int) -> Int? {
+        guard width > 0, height > 0 else { return nil }
+        let lines = decodedResolutionClass(width: width, height: height)
+        let adjusted = lines + lines / 20
+        return [2160, 1440, 1080, 720, 576, 540, 480, 360, 240].first { adjusted >= $0 }
     }
 
     /// The decoded picture's line class: the larger of its height and the 16:9 height of its width, so a
@@ -1038,7 +1044,8 @@ struct EpisodicAssetSanityAttempt<Token: Equatable> {
 
     mutating func evaluate(
         owner callbackOwner: Token,
-        evidence: EpisodicAssetSanityPolicy.Evidence
+        evidence: EpisodicAssetSanityPolicy.Evidence,
+        awaitingPicture: Bool = false
     ) -> Evaluation {
         guard callbackOwner == owner else { return .stale }
         if let verdict { return .settled(verdict) }
@@ -1046,6 +1053,10 @@ struct EpisodicAssetSanityAttempt<Token: Equatable> {
         case .wait:
             return .waiting
         case .accept:
+            // The first time-position callback can precede the decoder dimensions, particularly
+            // on AVPlayer. Keep the exact load pending until telemetry or the existing grace timer.
+            if awaitingPicture && !evidence.isTrailer && !evidence.isLive &&
+                (evidence.actualWidth <= 0 || evidence.actualHeight <= 0) { return .waiting }
             verdict = .accept
             return .accepted
         case .reject:

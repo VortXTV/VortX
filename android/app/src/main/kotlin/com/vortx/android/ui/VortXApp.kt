@@ -1272,6 +1272,11 @@ fun VortXApp(
                     // the next episode's source off the fence and report the outcome back to the policy. All
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
+                    onBingeDimensions = { video, width, height ->
+                        if (playing === playable && repo.continueWatchingOwner() == historyOwnerToken) {
+                            advanceVm?.recordBingeDimensions(video, width, height)
+                        }
+                    },
                     onWarmNext = onWarmNext@{ pos, dur ->
                         val vm = advanceVm ?: return@onWarmNext
                         val next = vm.nextEpisode() ?: return@onWarmNext

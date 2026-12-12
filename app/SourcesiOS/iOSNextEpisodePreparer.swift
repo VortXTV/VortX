@@ -143,7 +143,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         defer { if let lease, !retainLease { retireWarmTorrentEngine(lease, reason: "rewarm did not retain value") } }
         if rawTorrent {
             guard let prepared = await prepareWarmTorrentEngine(retained.stream, request: request) else {
-                return unconfirmed
+                return admitted() ? .rejectedTorrent : unconfirmed
             }
             lease = prepared
             guard admitted() else { return unconfirmed }
@@ -176,14 +176,16 @@ final class iOSNextEpisodePreparer: ObservableObject {
             guard admitted() else { return unconfirmed }
             switch warm {
             case .warmed(let head)?:
+                guard PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: rawTorrent,
+                    bytes: head.byteCount, elapsed: headElapsed) else { return .rejectedTorrent }
                 if rawTorrent, request.nearCredits {
                     await keepTorrentTailWarm(after: head, headElapsed: headElapsed, of: snapshot, request: request)
                     guard admitted() else { return unconfirmed }
                 }
             case .refused(let statusCode)?:
-                return .unconfirmed(failureStatus: statusCode)
+                return rawTorrent ? .rejectedTorrent : .unconfirmed(failureStatus: statusCode)
             case .unconfirmed?, nil:
-                return unconfirmed
+                return rawTorrent ? .rejectedTorrent : unconfirmed
             }
         } else if let remuxMode {
             let owner = VortXPreparedRemuxOwnerIdentity(mediaID: retained.meta.videoId,
@@ -201,7 +203,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         return .refreshed(PlayerEpisodeStream(stream: stream, url: url, meta: retained.meta, title: retained.title,
             resume: retained.resume, debridRef: ref, engineAddonBase: retained.engineAddonBase,
             preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
-            supplyingAddon: retained.supplyingAddon))
+            supplyingAddon: retained.supplyingAddon, preparedAlternatives: retained.preparedAlternatives))
     }
 
     /// The near-credits keep warm of a retained raw torrent: after the head, one bounded read of the file's
@@ -285,14 +287,14 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let candidates = StreamRanking.rankedCandidates(displayGroups, continuity: context.continuity,
             binge: context.binge, pin: context.pin, sticky: sticky, stickyAuthoritative: false,
             preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
-            keepInstantSource: choice.keepsInstantSource,
+            keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }, debridCachedHashes: context.cachedHashes)
             .filter { !StreamRanking.continuityLanguageMismatch($0, desired: choice.audioLanguage) }
         guard !candidates.isEmpty, admitted() else { return nil }
         let episodeHint = targetSeason >= 0 && (targetEpisode ?? -1) >= 0
             ? DebridEpisode(season: targetSeason, episode: targetEpisode ?? 0) : nil
         guard let selected = await iOSResolveRankedEpisodeCandidate(candidates, episode: episodeHint,
-            waitForLocalUsenetNode: true, deadline: request.deadline, stillCurrent: admitted), admitted() else { return nil }
+            requireInstant: choice.keepsInstantSource, waitForLocalUsenetNode: true, deadline: request.deadline, stillCurrent: admitted), admitted() else { return nil }
         let (best, url, ref) = (selected.stream, selected.url, selected.ref)
         let rawTorrent = ref == nil && best.url == nil
         var lease: PreparedTorrentEngineLease?
@@ -365,7 +367,9 @@ final class iOSNextEpisodePreparer: ObservableObject {
             title: "\(context.seriesName)  ·  S\(video.season ?? context.defaultSeason)E\(video.episodeNumber)",
             resume: resume, debridRef: ref, engineAddonBase: iOSEngineAddonBase(for: best, in: displayGroups),
             preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
-            supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: displayGroups, chosenAddon: sticky.addon))
+            supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: displayGroups, chosenAddon: sticky.addon),
+            preparedAlternatives: StreamRanking.episodeAlternatives(displayGroups, ranked: candidates,
+                selected: best, chosenAddon: sticky.addon))
     }
 
     private struct AuxiliarySnapshot {

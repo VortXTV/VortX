@@ -436,6 +436,8 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
             deadline: ProcessInfo.processInfo.systemUptime + 20, fetch: refused)
         check(DiagnosticsLog.capture.drain().isEmpty, "no remembered add-on means no wanted add-on line")
 
+        check(NextEpisodePreparationBudget.attemptTimeout - NextEpisodePreparationBudget.wantedAddonResolutionReserve >= 40,
+              "a 36-second aggregator response fits before the playback-link reserve")
         check(NextEpisodePreparationBudget.wantedAddonResolutionReserve > 0
               && NextEpisodePreparationBudget.attemptTimeout - NextEpisodePreparationBudget.wantedAddonResolutionReserve
                  > NextEpisodePreparationBudget.addonFetchBudget,

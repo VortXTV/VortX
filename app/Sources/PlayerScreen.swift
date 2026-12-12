@@ -62,8 +62,10 @@ struct PlayerEpisodeStream {
     var preparationRequest: NextEpisodePreparationRequest? = nil
     var torrentPreparationLease: PreparedTorrentEngineLease? = nil
     var preparedRemux: VortXPreparedRemuxAttachment? = nil
-    /// The add-on whose row a next-episode preparation picked. Diagnostics only; nil for every other caller.
+    /// The original group that supplied the prepared winner, retained across link refreshes.
     var supplyingAddon: String? = nil
+    /// Bounded, already ranked alternatives for the first frame, before source hydration can run.
+    var preparedAlternatives: [CoreStreamSourceGroup] = []
 }
 
 extension PlayerEpisodeStream {
@@ -93,6 +95,8 @@ extension PlayerEpisodeStream {
 enum PreparedEpisodeRewarm {
     /// The retained source answered again; the value carries its renewed link and transport.
     case refreshed(PlayerEpisodeStream)
+    /// The retained raw source no longer meets the bounded warm requirement.
+    case rejectedTorrent
     /// Nothing was proved. `failureStatus` is the HTTP status of a refused range warm; nil for a timeout, a
     /// cancellation, a transport error or a source that could not be re-resolved.
     case unconfirmed(failureStatus: Int?)
@@ -2400,8 +2404,7 @@ struct PlayerScreen: View {
     /// True while the INITIAL source is a Continue-Watching resume (see startedFromResume). Cleared once the
     /// player switches to any other source, so only the first stored-link attempt gets resume-hop treatment.
     @State private var currentPlaybackIsResume = false
-    /// RC4: an automatic pick decoding far below the chosen resolution floor hops at most once per advance or
-    /// manual pick. Only those reset it; the hop itself never does.
+    /// One automatic quality replacement per episode, including any language retry of that advance.
     @State private var qualityFloorHopUsed = false
     /// True once a resume has already re-selected its SAME source (re-resolved a fresh link for the same file)
     /// after a stale-link failure, so a second failure hops to a DIFFERENT source instead of looping on it.
@@ -3639,7 +3642,9 @@ struct PlayerScreen: View {
                (pendingAdvance?.issued == true && pendingAdvance?.loadToken == loadToken)) else { return false }
         let outcome = assetSanityAttempt.evaluate(
             owner: loadToken,
-            evidence: assetSanityEvidence(loadToken: loadToken, metadata: metadata)
+            evidence: assetSanityEvidence(loadToken: loadToken, metadata: metadata),
+            awaitingPicture: !currentPickWasExplicit && !currentPlaybackIsResume
+                && seriesStickyKey.flatMap { SeriesSourceSticky.currentSnapshot(for: $0).resolution } != nil
         )
         switch outcome {
         case .stale:
@@ -3682,41 +3687,55 @@ struct PlayerScreen: View {
                        loadToken: loadToken)
     }
 
-    /// RC4: an automatic pick whose decoded picture sits two or more rungs below the chosen resolution floor
-    /// hops once per advance to the next candidate, at the accepted-frame transition. Fail open: a manual pick,
-    /// a Continue Watching resume, no floor, unknown dimensions, a used hop or no alternative keeps playing
-    /// what rendered. Returns true only when the hop replaced this file.
+    /// Check the accepted decoder evidence before publishing this file as the next episode.
+    /// Only an eligible, untried source can replace it. A second downgrade needs a viewer choice.
     private func hopIfBelowQualityFloor(loadToken: PlayerLoadToken, metadata: PlaybackMeta?) -> Bool {
-        guard !qualityFloorHopUsed, loadToken == coordinator.player?.activeLoadToken else { return false }
-        let floor = seriesStickyKey.flatMap { SeriesSourceSticky.currentSnapshot(for: $0).resolution }
+        guard loadToken == coordinator.player?.activeLoadToken, downloadedPlayback == nil,
+              !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let key = seriesStickyKey else { return false }
+        let floor = SeriesSourceSticky.currentSnapshot(for: key).resolution
         let evidence = assetSanityEvidence(loadToken: loadToken, metadata: metadata)
         guard EpisodicAssetSanityPolicy.qualityVerdict(
             evidence: evidence, floor: floor, automatic: !currentPickWasExplicit && !currentPlaybackIsResume
         ) == .reject else { return false }
-        let hasAlternative = nextUntriedStream() != nil
+        let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil
         let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
             width: evidence.actualWidth, height: evidence.actualHeight
         )
         DiagnosticsLog.log("binge", "decoded quality below floor decoded=\(decoded) floor=\(floor ?? 0) alternative=\(hasAlternative)")
-        guard case .hop(let requestedResume) = EpisodicAssetSanityPolicy.recovery(
+        // A rejected frame must not backfill history, reveal the cover or act as an accepted exit.
+        assetSanityAttempt.invalidate()
+        assetSanityDeferredStartToken = nil
+        invalidateLocalTrickplayCapture()
+        cancelAssetSanityObservationDeadline()
+        loadTimeout?.cancel()
+        recoveryDeadline?.cancel(); recoveryDeadline = nil
+        hasStartedPlaying = false
+        if case .hop(let requestedResume) = EpisodicAssetSanityPolicy.recovery(
             explicitPick: currentPickWasExplicit,
             continueWatching: currentPlaybackIsResume,
             hasAlternative: hasAlternative,
             originalResumeSeconds: assetSanityRequestedResume
-        ) else { return false }
-        qualityFloorHopUsed = true
-        let viewerWasPaused = isPaused
-        // The replacement earns a fresh overall start cap (its load re-arms it); a refused hop keeps playing
-        // the rendered file, whose first frame retires the cap anyway.
-        recoveryDeadline?.cancel(); recoveryDeadline = nil
-        guard hopToNextSource(
-            reason: "decoded picture below the chosen quality",
-            resumeOverride: requestedResume,
-            allowBeyondFailureBudget: true
-        ) else { return false }
-        invalidateLocalTrickplayCapture()
-        assetSanityDeferredStartToken = nil
-        if viewerWasPaused { coordinator.player?.pause() }
+        ) {
+            qualityFloorHopUsed = true
+            let viewerWasPaused = playbackDeadlineClock.isPaused
+            currentTime = 0
+            if hopToNextSource(
+                reason: "decoded picture below the chosen quality",
+                resumeOverride: requestedResume,
+                allowBeyondFailureBudget: true
+            ) {
+                if viewerWasPaused { coordinator.player?.pause() }
+                return true
+            }
+        }
+        // A refused replacement may already have retired this load.
+        guard coordinator.player?.activeLoadToken == loadToken else { return true }
+        coordinator.player?.pause()
+        pendingAdvance?.terminal = true
+        if pendingAdvance != nil { uncommittedIdentityBlocked = true }
+        loadErrorMsg = "This stream plays below the previous episode’s resolution. Choose another source."
+        presentTerminalLoadFailure()
         return true
     }
 
@@ -7815,8 +7834,16 @@ struct PlayerScreen: View {
             isTorrent: currentStream?.isTorrent == true, debridResolved: curDebridRef != nil,
             servedByTorrentEngine: currentTorrentHash != nil
         )
-        guard SeriesSourceSticky.recordWatchedClass(seriesKey: key, watchedClass: observed,
-                                                    explicit: currentPickWasExplicit) else { return }
+        let summary = coordinator.player?.mediaSummary()
+        let decoded = EpisodicAssetSanityPolicy.decodedFloor(
+            width: summary?.width ?? 0, height: summary?.height ?? 0
+        )
+        let stream = currentStream
+        guard SeriesSourceSticky.recordWatchedClass(
+            seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,
+            decodedResolution: decoded, addon: stream.flatMap { addonName(for: $0) },
+            bingeGroup: stream?.behaviorHints?.bingeGroup
+        ) else { return }
         invalidatePreparedEpisode(reason: "watched source class changed")
         DiagnosticsLog.log("binge", "accepted continuity class=\(observed.rawValue) manualSource=\(currentPickWasExplicit)")
     }
@@ -7929,8 +7956,25 @@ struct PlayerScreen: View {
     /// if that leaves nothing untried do we fall back to the unfiltered ranking, so a title whose only
     /// remaining sources are low-res still plays the best it has rather than dead-ending.
     private func nextUntriedStream() -> CoreStream? {
-        let remaining = currentSourceGroups.map { group in
+        // This synchronous recovery path never resolves a debrid hash. A cached hash's fallback
+        // URL would open the local torrent engine, even if the same row just played over HTTPS.
+        let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
+        let eligible: [CoreStreamSourceGroup]
+        if let choice {
+            let mountedInstant = currentTorrentHash == nil && (currentStream?.isTorrent != true || curIsTorrent == false)
+            eligible = StreamRanking.automaticEpisodeGroups(
+                currentSourceGroups, sticky: choice.source, qualityFloor: choice.resolution,
+                keepInstantSource: choice.keepsInstantSource || mountedInstant, allowDebridResolution: false
+            )
+        } else {
+            eligible = currentSourceGroups
+        }
+        let remaining = eligible.map { group in
             CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter { s in
+                if let choice {
+                    guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
+                          !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage) else { return false }
+                }
                 guard let u = playableURL(for: s) else { return false }
                 return u != curURL && !exhaustedURLs.contains(u)
             })
@@ -8872,12 +8916,24 @@ struct PlayerScreen: View {
             retainedIsRawTorrent: preparedEpisode?.meta.videoId == nextID && preparedEpisode?.isRawTorrent == true
         )
         guard attempt != nil || evaluated != nextEpisodeAttemptPolicy else { return }
-        let sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
+        let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
+        let sourceOwner: EpisodeSourceOwner
+        if attempt?.refreshesReadyValue == true {
+            // Never stamp a retained URL and its headers with a newly captured account or inventory.
+            guard let retainedOwner = preparedEpisodeSourceOwner, retainedOwner.isCurrent,
+                  preparedEpisodeChoice == choice, preparedEpisode?.meta.videoId == nextID else {
+                invalidatePreparedEpisode(reason: "retained preparation owner changed")
+                return
+            }
+            sourceOwner = retainedOwner
+        } else {
+            sourceOwner = EpisodeSourceOwner(core: core, account: account)
+        }
         guard sourceOwner.isCurrent else { return }
         nextEpisodeAttemptPolicy = evaluated
         guard let attempt else { return }
         let originID = curMeta?.videoId
-        let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         let generation = nextEpisodePreparationGeneration
         let mountIsOnDevice: Bool
         if case .onDevice = VortXExternalEngine.shared.mountPlan {
@@ -8966,6 +9022,11 @@ struct PlayerScreen: View {
                 succeeded: accepted && admitted,
                 now: ProcessInfo.processInfo.systemUptime
             )
+            if case .rejectedTorrent? = rewarmOutcome {
+                nextEpisodeAttemptPolicy.retainedValueDied()
+                invalidatePreparedEpisode(reason: "raw torrent rewarm refused", resetAttemptPolicy: false)
+                return
+            }
             if attempt.refreshesReadyValue, let status = rewarmOutcome?.failureStatus,
                PreparedEpisodeRewarmPolicy.provesDeadLink(statusCode: status) {
                 // The retained link answered with a definite HTTP error. Drop it so the advance resolves cold
@@ -9071,7 +9132,8 @@ struct PlayerScreen: View {
             debridService: ref?.service.rawValue, debridFileId: ref?.fileId, debridTorrentId: ref?.torrentId,
             preparedAt: Date(),
             stickyAddon: choice.addon, stickyBingeGroup: choice.bingeGroup,
-            stickyAudioLanguage: choice.audioLanguage, stickyResolution: choice.resolution
+            stickyAudioLanguage: choice.audioLanguage, stickyResolution: choice.resolution,
+            supplyingAddon: prepared.supplyingAddon, watchedClass: choice.watchedClass?.rawValue
         ), profileID: ProfileStore.shared.activeID)
     }
 
@@ -9538,6 +9600,7 @@ struct PlayerScreen: View {
                     sourceSignature: StreamRanking.signature(es.stream)
                 )
             }
+            let preserveQualityHop = origin == .languageRecovery && qualityFloorHopUsed
             let issued = switchStream(
                 to: es.stream, url: es.url, userInitiated: true,
                 resumeOverride: es.resume, debridRef: es.debridRef,
@@ -9549,11 +9612,15 @@ struct PlayerScreen: View {
             )
             admissionCommandIssued = issued
             if issued {
-                let fallback = [CoreStreamSourceGroup(id: es.engineAddonBase ?? "prepared",
-                    addon: choice?.addon ?? "", streams: [es.stream])]
+                if preserveQualityHop { qualityFloorHopUsed = true }
+                let baseID = es.engineAddonBase ?? "prepared"
+                let siblings = es.preparedAlternatives.filter { $0.id == baseID }.flatMap(\.streams)
+                let winner = CoreStreamSourceGroup(id: baseID, addon: es.supplyingAddon ?? choice?.addon ?? "",
+                                                   streams: [es.stream] + siblings)
+                let fallback = [winner] + es.preparedAlternatives.filter { $0.id != baseID }
                 retainEpisodeSources(sourceReceipt.groups ?? fallback, videoID: es.meta.videoId, owner: sourceOwner)
-                // Prepared admission has no alternates yet. Collect them after the first frame (or at the first
-                // load failure, where failover needs them) instead of racing the incoming file's cold open.
+                // Keep the small prepared set through first-frame validation. Fetch the full panel only
+                // after commit or load failure so it never competes with the incoming file's cold open.
                 deferredEpisodeSourceHydration = sourceReceipt.groups == nil ? (meta: es.meta, owner: sourceOwner) : nil
             }
             if issued, resumeAfterLanguageRetry {

@@ -182,7 +182,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     guard let groups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
         season: v.season ?? defaultSeason, episode: v.episode, title: seriesName,
         providers: sourceOwner.providers(seriesID: seriesId, videoID: v.id), wantedAddon: wantedAddon,
-        deadline: resolutionBudget.startedAt + SourceSettlementPolicy.maximumWait,
+        deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
         isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
     let pin = SourcePinStore.shared.effectivePin(SourcePinContext(metaId: seriesId, isSeries: true))
     // The SAME sticky (read above) + provider-health terms the player and the preload rank with (diag-21). This
@@ -191,16 +191,14 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     // episode later, ranked by the remembered pick - the exact "it switched my source again" report. `seriesId`
     // is the show id, the same key `pin` above uses, and this whole function is series-only by construction
     // (`loadMeta(type: "series", …)`). @MainActor, so reading the main-actor store here needs no snapshot.
-    // Launch (Continue-Watching resume) / advance lane: the remembered pick must YIELD to a MATERIALLY better
-    // source for THIS episode (a higher source-type tier or a cache hit) rather than sticking to a hand-picked
-    // source over a better debrid/usenet on a later episode. Soft sticky still floats the pick among
-    // near-identical releases, so a binge stays consistent without thrashing for marginal gains (diag-21).
+    // The resume player's automatic successor follows the same source constraints as its warm pick.
     let candidates = StreamRanking.rankedCandidates(groups, continuity: continuity, binge: binge, pin: pin,
                                         sticky: sticky, stickyAuthoritative: false,
                                         preserveChosenRelease: preserveChosenRelease,
                                         desiredAudioLanguage: SeriesSourceSticky.resolvingChoice?.audioLanguage,
                                         qualityFloor: choice.resolution,
                                         keepInstantSource: preserveChosenRelease && choice.keepsInstantSource,
+                                        strictEpisode: preserveChosenRelease,
                                         providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                         debridCachedHashes: cachedHashes)
         .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
@@ -214,6 +212,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         ? DebridEpisode(season: targetSeason, episode: targetEpisode ?? 0) : nil
     guard let selected = await iOSResolveRankedEpisodeCandidate(
         candidates, episode: episodeHint, cachedHashes: cachedHashes.isEmpty ? nil : cachedHashes,
+        requireInstant: preserveChosenRelease && choice.keepsInstantSource,
         deadline: resolutionBudget.candidateDeadline,
         stillCurrent: admitted
     ) else { return nil }
@@ -237,7 +236,10 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     if ref == nil { _ = prepareTorrentStream(best) }   // fire-and-forget prime; self-terminating backoff
     return PlayerEpisodeStream(
         stream: best, url: url, meta: pm, title: title, resume: resume,
-        debridRef: ref, engineAddonBase: iOSEngineAddonBase(for: best, in: groups)
+        debridRef: ref, engineAddonBase: iOSEngineAddonBase(for: best, in: groups),
+        supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: groups, chosenAddon: sticky.addon),
+        preparedAlternatives: StreamRanking.episodeAlternatives(groups, ranked: candidates, selected: best,
+            chosenAddon: sticky.addon)
     )
 }
 
@@ -245,7 +247,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
 /// This does not reuse the outgoing episode's URL or alter its saved manual source preference.
 @MainActor func iOSResolveRankedEpisodeCandidate(
     _ candidates: [CoreStream], episode: DebridEpisode?, cachedHashes: Set<String>? = nil,
-    waitForLocalUsenetNode: Bool = false,
+    requireInstant: Bool = false, waitForLocalUsenetNode: Bool = false,
     deadline: TimeInterval? = nil, stillCurrent: () -> Bool = { true }
 ) async -> (stream: CoreStream, url: URL, ref: DebridPlaybackRef?, index: Int)? {
     let overallDeadline = deadline ?? EpisodeResolutionBudget.current?.candidateDeadline
@@ -268,6 +270,9 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             } ?? nil
         }
         guard !Task.isCancelled, stillCurrent(), ProcessInfo.processInfo.systemUptime < overallDeadline else { return nil }
+        // A hash is safe only when the debrid resolver actually supplied a link. A cache
+        // marker, an account snapshot or a resolver timeout must never open the local engine.
+        if requireInstant, stream.isTorrent, ref == nil { continue }
         guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: stream.isUsenet, resolvedURL: ref?.url,
             fallbackURL: stream.playableURL(isEpisode: true)) else { continue }
@@ -6974,16 +6979,15 @@ struct iOSEpisodeStreams: View {
             season: v.season ?? season, episode: v.episode, title: meta.name,
             defaultVideoID: meta.behaviorHints?.defaultVideoId,
             providers: sourceOwner.providers(seriesID: meta.id, videoID: v.id), wantedAddon: wantedAddon,
-            deadline: resolutionBudget.startedAt + SourceSettlementPolicy.maximumWait,
+            deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
             isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
-        // Next / Prev / list / binge preserve the chosen release when present. Keep the full filtered
-        // candidate set for fallback rather than turning the preference into a source exclusion.
+        // A source selected automatically for a different episode must still match the watched release.
         let candidates = StreamRanking.rankedCandidates(groups, continuity: rememberedQuality, binge: lastBinge, pin: sourcePin,
                                             sticky: sticky, stickyAuthoritative: false,
                                             preserveChosenRelease: true,
                                             desiredAudioLanguage: choice.audioLanguage,
                                             qualityFloor: choice.resolution,
-                                            keepInstantSource: choice.keepsInstantSource,
+                                            keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
                                             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                             debridCachedHashes: debridCache.cachedHashes)
             .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
@@ -6994,8 +6998,8 @@ struct iOSEpisodeStreams: View {
         let episodeHint = targetSeason >= 0 && (targetEpisode ?? -1) >= 0
             ? DebridEpisode(season: targetSeason, episode: targetEpisode ?? 0) : nil
         guard let selected = await iOSResolveRankedEpisodeCandidate(
-            candidates, episode: episodeHint, waitForLocalUsenetNode: true,
-            deadline: resolutionBudget.candidateDeadline,
+            candidates, episode: episodeHint, requireInstant: choice.keepsInstantSource,
+            waitForLocalUsenetNode: true, deadline: resolutionBudget.candidateDeadline,
             stillCurrent: admitted
         ) else { return nil }
         let (best, url, ref) = (selected.stream, selected.url, selected.ref)
@@ -7013,7 +7017,10 @@ struct iOSEpisodeStreams: View {
         torrentPrime?.cancel(); torrentPrime = ref == nil ? prepareTorrentStream(best) : nil
         return PlayerEpisodeStream(
             stream: best, url: url, meta: pm, title: title, resume: resolvedResume,
-            debridRef: ref, engineAddonBase: iOSEngineAddonBase(for: best, in: groups)
+            debridRef: ref, engineAddonBase: iOSEngineAddonBase(for: best, in: groups),
+            supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: groups, chosenAddon: sticky.addon),
+            preparedAlternatives: StreamRanking.episodeAlternatives(groups, ranked: candidates, selected: best,
+                chosenAddon: sticky.addon)
         )
     }
 

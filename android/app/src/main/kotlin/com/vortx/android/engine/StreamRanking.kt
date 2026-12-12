@@ -170,14 +170,12 @@ object StreamRanking {
         prefs: SourcePrefsSnapshot = installedReading,
         releases: UsenetReleaseMemory.Snapshot = installedReleases,
         keepInstantSource: Boolean = false,
+        automaticBinge: Boolean = keepInstantSource,
     ): StreamSource? {
-        if (keepInstantSource) {
-            // Same ranking inside each class, so the winner equals rankedCandidates' first row.
-            val (instant, _) = partitionPeerToPeer(groups)
-            return best(instant, continuity, binge, pin, sticky, providerPenalty, prefs, releases)
-                ?: best(groups, continuity, binge, pin, sticky, providerPenalty, prefs, releases)
-        }
-        val filtered = applyUserFilters(groups, prefs)
+        val filtered = applyUserFilters(
+            if (automaticBinge || keepInstantSource) bingeGroups(groups, sticky, keepInstantSource) else groups,
+            prefs,
+        )
         if (prefs.useAddonOrder) {
             if (pin != null) firstPinned(filtered, pin)?.let { return it }
             return firstPlayable(filtered, releases)
@@ -186,7 +184,7 @@ object StreamRanking {
         val hasBinge = !binge.isNullOrEmpty()
         val hasSticky = !sticky?.addon.isNullOrEmpty() || !sticky?.bingeGroup.isNullOrEmpty()
         if (!hasHint && !hasBinge && pin == null && !hasSticky && providerPenalty == null) {
-            return best(groups, prefs, pin, releases)
+            return best(filtered, prefs, pin, releases)
         }
         return playablePairs(filtered).maxByOrNull {
             score(it.stream, prefs) +
@@ -211,15 +209,12 @@ object StreamRanking {
         prefs: SourcePrefsSnapshot = installedReading,
         releases: UsenetReleaseMemory.Snapshot = installedReleases,
         keepInstantSource: Boolean = false,
+        automaticBinge: Boolean = keepInstantSource,
     ): List<StreamSource> {
-        if (keepInstantSource) {
-            val (instant, peer) = partitionPeerToPeer(groups)
-            val seen = HashSet<String>()
-            return (rankedCandidates(instant, continuity, binge, pin, sticky, providerPenalty, prefs, releases) +
-                rankedCandidates(peer, continuity, binge, pin, sticky, providerPenalty, prefs, releases))
-                .filter { seen.add(handleOf(it)) }
-        }
-        val filtered = applyUserFilters(groups, prefs)
+        val filtered = applyUserFilters(
+            if (automaticBinge || keepInstantSource) bingeGroups(groups, sticky, keepInstantSource) else groups,
+            prefs,
+        )
         val pairs = playablePairs(filtered)
         val ordered: List<StreamSource> = if (prefs.useAddonOrder) {
             val inOrder = knownDeadLast(pairs.map { it.stream }, releases)
@@ -435,15 +430,33 @@ object StreamRanking {
 
     private data class PlayablePair(val addon: String, val stream: StreamSource)
 
-    /// The owner's source-class rule for automatic binge picks (`keepInstantSource`): the episode being watched
-    /// played from a non-P2P source, so every non-P2P row ranks ahead of every raw P2P torrent, above the pin and
-    /// in add-on-order mode too. A preference partition, never a filter: groups and their order are kept, and with
-    /// no non-P2P row the torrents rank exactly as before. Mirrors Apple's `instant` precedence key.
-    private fun partitionPeerToPeer(groups: List<StreamGroup>): Pair<List<StreamGroup>, List<StreamGroup>> {
-        fun keep(peer: Boolean) = groups.mapNotNull { group ->
-            group.streams.filter { isPeerToPeer(it) == peer }.takeIf { it.isNotEmpty() }?.let { group.copy(streams = it) }
-        }
-        return keep(peer = false) to keep(peer = true)
+    /** Apply continuity before pins, source type weights, add-on order and retry deduplication.
+     * A missing match returns control to the viewer. Manual lists never go through this filter.
+     * Unknown labels can still be checked by the player after the first frame.
+     */
+    fun admitsBingeSource(
+        source: StreamSource,
+        addon: String,
+        sticky: SeriesSourceSticky.Preference?,
+        keepInstantSource: Boolean,
+    ): Boolean {
+        if ((keepInstantSource || sticky?.keepsInstantSource == true) && isPeerToPeer(source)) return false
+        val wanted = sticky?.addon?.trim()?.takeIf { it.isNotEmpty() }
+        if (wanted != null && (!wanted.equals(addon.trim(), true) || !wanted.equals(source.addon.trim(), true))) return false
+        val group = sticky?.bingeGroup?.takeIf { it.isNotBlank() }
+        if (group != null && source.bingeGroup != group) return false
+        val floor = sticky?.resolution ?: return true
+        val label = knownResolution(source) ?: return true
+        return label >= floor
+    }
+
+    private fun bingeGroups(
+        groups: List<StreamGroup>,
+        sticky: SeriesSourceSticky.Preference?,
+        keepInstantSource: Boolean,
+    ): List<StreamGroup> = groups.mapNotNull { group ->
+        val accepted = group.streams.filter { admitsBingeSource(it, group.addon, sticky, keepInstantSource) }
+        if (accepted.isEmpty()) null else group.copy(streams = accepted)
     }
 
     // ---- Display helpers (labels the source UI renders) ----

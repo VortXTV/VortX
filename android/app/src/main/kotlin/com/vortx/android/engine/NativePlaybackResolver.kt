@@ -12,6 +12,23 @@ import com.vortx.android.usenet.UsenetProviderStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+/** Resolution-scoped and inherited by provider coroutines. Never attached to a source row or persisted. */
+private object InstantBinge : AbstractCoroutineContextElement(Key) {
+    object Key : CoroutineContext.Key<InstantBinge>
+}
+
+internal suspend fun <T> withBingeTransport(instantOnly: Boolean, resolve: suspend () -> T): T =
+    if (instantOnly) withContext(InstantBinge) { resolve() } else resolve()
+
+internal suspend fun requirePeerFallbackAllowed() {
+    check(currentCoroutineContext()[InstantBinge.Key] == null) {
+        "This episode has no matching cached link. Choose a source to continue."
+    }
+}
 
 /** Platform resolution only. Credentials stay in their existing owner-scoped secure stores. */
 internal fun interface NativePlaybackResolver {
@@ -109,6 +126,8 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                 val url = resolver.resolve(infoHash = target.infoHash, episode = target.episode, fileIdx = target.fileIdx)
                 if (url != null) Playable(url, source.title)
                 else {
+                    // A "cached" marker is only a hint. Never create a P2P route on an automatic cache miss.
+                    requirePeerFallbackAllowed()
                     val fallbackFileIdx = checkNotNull(nativeTorrentFallbackFileIndex(target.fileIdx, episode != null)) {
                         "This source could not be resolved for the selected episode. Choose another source or check your debrid account."
                     }

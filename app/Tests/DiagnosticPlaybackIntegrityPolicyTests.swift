@@ -871,12 +871,25 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
         )
     }
 
-    /// T8 (RC4): an automatic binge pick whose decoded picture sits two or more rungs below the chosen
+    /// An automatic binge pick whose decoded picture falls below the chosen
     /// resolution floor is rejected at its first frame. The incident file claimed 1080p and decoded 640x480.
     private static func testAutomaticPickQualityFloor() {
         typealias P = EpisodicAssetSanityPolicy
         let incident = evidence(claimedResolutionRank: 1080, actualWidth: 640, actualHeight: 480,
                                 framesPerSecond: 23.976, durationSeconds: 1414, audioTrackCount: 2)
+        var late = EpisodicAssetSanityAttempt<Int>()
+        late.begin(owner: 8)
+        let unknown = evidence(claimedResolutionRank: 0, actualWidth: 0, actualHeight: 0)
+        expect(late.evaluate(owner: 8, evidence: unknown, awaitingPicture: true) == .waiting,
+               "an unlabelled automatic pick with a floor waits for its decoded dimensions")
+        expect(late.evaluate(owner: 7, evidence: incident, awaitingPicture: true) == .stale,
+               "a previous load cannot settle the incoming frame")
+        expect(late.evaluate(owner: 8, evidence: incident, awaitingPicture: true) == .accepted,
+               "the first known size reaches the quality gate exactly once")
+        late.begin(owner: 9)
+        expect(late.evaluate(owner: 9, evidence: unknown, awaitingPicture: true) == .waiting
+               && late.acceptIncompleteEvidence(owner: 9) == .accepted,
+               "a genuinely unknown size still times out on the current load")
         expect(P.verdict(for: incident) == .accept, "fixture: the preview check alone accepts the incident file")
         expect(P.qualityVerdict(evidence: incident, floor: 1080, automatic: true) == .reject,
                "an automatic pick decoding 640x480 under a 1080 floor is rejected")
@@ -885,7 +898,7 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
         expect(P.qualityVerdict(evidence: incident, floor: nil, automatic: true) == .accept
                && P.qualityVerdict(evidence: incident, floor: 0, automatic: true) == .accept,
                "no floor, no check")
-        for (width, height) in [(1440, 1080), (1920, 800), (1280, 720), (1916, 796), (1276, 534)] {
+        for (width, height) in [(1440, 1080), (1920, 800), (1916, 796)] {
             expect(P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height), floor: 1080,
                                     automatic: true) == .accept,
                    "\(width)x\(height) passes a 1080 floor (scope, 4:3 and slight crops count by their full rung)")
@@ -893,16 +906,22 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
         expect(P.decodedResolutionClass(width: 1920, height: 800) == 1080
                && P.decodedResolutionClass(width: 1440, height: 1080) == 1080,
                "decoded class = max(height, width * 9 / 16)")
-        for (width, height) in [(720, 576), (854, 480), (640, 360)] {
+        for (width, height) in [(1280, 720), (1276, 534), (720, 576), (854, 480), (640, 360)] {
             expect(P.qualityVerdict(evidence: evidence(actualWidth: width, actualHeight: height), floor: 1080,
                                     automatic: true) == .reject,
-                   "\(width)x\(height) is two or more rungs below a 1080 floor")
+                   "\(width)x\(height) is below a 1080 floor")
         }
-        expect(P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 1080), floor: 4000, automatic: true) == .accept
-               && P.qualityVerdict(evidence: evidence(actualWidth: 1280, actualHeight: 720), floor: 4000, automatic: true) == .reject,
-               "a 4K floor passes 1080 and rejects 720")
-        expect(P.qualityVerdict(evidence: evidence(actualWidth: 854, actualHeight: 480), floor: 720, automatic: true) == .accept,
-               "a 720 floor passes 480, one rung below")
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 1920, actualHeight: 1080), floor: 4000, automatic: true) == .reject
+               && P.qualityVerdict(evidence: evidence(actualWidth: 3840, actualHeight: 1600), floor: 4000, automatic: true) == .accept,
+               "a 4K floor requires 2160-line equivalent video")
+        expect(P.qualityVerdict(evidence: evidence(actualWidth: 854, actualHeight: 480), floor: 720, automatic: true) == .reject,
+               "a 720 floor rejects a 480 file")
+        expect(P.decodedFloor(width: 1440, height: 1080) == 1080
+            && P.decodedFloor(width: 1916, height: 796) == 1080
+            && P.decodedFloor(width: 1276, height: 534) == 720
+            && P.decodedFloor(width: 640, height: 480) == 480
+            && P.decodedFloor(width: 0, height: 1080) == nil,
+            "the outgoing frame sets a crop-tolerant floor only with known dimensions")
         expect(P.qualityVerdict(evidence: evidence(actualWidth: 0, actualHeight: 0), floor: 1080, automatic: true) == .accept,
                "unknown dimensions fail open")
         expect(P.qualityVerdict(evidence: evidence(isLive: true, actualWidth: 640, actualHeight: 480), floor: 1080, automatic: true) == .accept
@@ -916,11 +935,11 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
                "the rejection reuses the existing recovery hop for an automatic pick with an alternative")
         expect(P.recovery(explicitPick: false, continueWatching: false, hasAlternative: false,
                           originalResumeSeconds: 0) == .showMismatch,
-               "fixture: with no alternative the recovery has no hop (the quality gate then keeps playing)")
+               "with no alternative the recovery requests a manual choice")
     }
 
     /// The quality floor runs at the one accepted-frame transition on both Apple players, hops at most once
-    /// per advance or manual pick, and never ends playback with the mismatch error.
+    /// per advance or manual pick, and never commits a rejected episode.
     private static func testQualityFloorHopWiring() {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         for path in ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift"] {
@@ -931,13 +950,18 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
             expect(gate.contains("EpisodicAssetSanityPolicy.qualityVerdict(")
                    && gate.contains("automatic: !currentPickWasExplicit && !currentPlaybackIsResume"),
                    "\(path): only automatic picks are checked; a manual pick and a Continue Watching resume are exempt")
-            expect(gate.contains("guard !qualityFloorHopUsed") && gate.contains("qualityFloorHopUsed = true"),
+            expect(gate.contains("let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil")
+                   && gate.contains("qualityFloorHopUsed = true"),
                    "\(path): at most one quality hop per advance")
             expect(gate.contains("EpisodicAssetSanityPolicy.recovery(") && gate.contains("hasAlternative: hasAlternative")
                    && gate.contains("allowBeyondFailureBudget: true"),
                    "\(path): the rejection goes through the existing recovery hop")
-            expect(!gate.contains("presentTerminalLoadFailure") && !gate.contains("loadErrorMsg"),
-                   "\(path): the quality gate fails open, never into the mismatch error")
+            expect(gate.contains("assetSanityAttempt.invalidate()") && gate.contains("presentTerminalLoadFailure()")
+                   && gate.contains("pendingAdvance?.terminal = true") && gate.contains("playbackDeadlineClock.isPaused"),
+                   "\(path): refused or exhausted quality recovery cannot commit a known downgrade")
+            expect(source.contains("let decoded = EpisodicAssetSanityPolicy.decodedFloor(")
+                   && source.contains("decodedResolution: decoded"),
+                   "\(path): the accepted decoder sets the next episode's baseline")
             expect(!gate.contains("VXProbeRedaction") || gate.contains("VXProbeRedaction.identityToken"),
                    "\(path): diagnostics carry no raw identity")
             let settle = source.components(separatedBy: "private func settleAssetSanityIfPossible").last!

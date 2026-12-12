@@ -756,6 +756,11 @@ fun TvApp(
                         acceptedRevision = acceptedRevision,
                     )
                 },
+                onBingeDimensions = { video, width, height ->
+                    if (playing === playable && launchedPlayerViewModel === playerVm && launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken) {
+                        playerVm?.recordBingeDimensions(video, width, height)
+                    }
+                },
                 onWarmNext = onWarmNext@{ positionMs, durationMs ->
                     if (advancingEpisode || retryingSource) return@onWarmNext
                     if (launchedPlayerViewModel !== playerVm) return@onWarmNext

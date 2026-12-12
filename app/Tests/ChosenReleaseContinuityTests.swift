@@ -77,7 +77,8 @@ import Foundation
         // Every automatic binge lane ranks with the watched source class: prepare, the cold advance, the
         // preload, the episode panel and the Continue Watching resolver. Fresh picks and downloads never do.
         let tvPlayer = try String(contentsOfFile: paths[0], encoding: .utf8)
-        precondition(tvPlayer.components(separatedBy: "keepInstantSource: choice?.keepsInstantSource == true").count == 3
+        precondition(tvPlayer.components(separatedBy: "keepInstantSource: choice?.keepsInstantSource == true").count >= 3
+                     && tvPlayer.components(separatedBy: "strictEpisode: true").count >= 3
                      && tvPlayer.contains("keepInstantSource: keepInstantSource,"),
                      "tvOS cold advance and preload keep the watched source class")
         precondition(detail.contains("keepInstantSource: preserveChosenRelease && choice.keepsInstantSource")
@@ -85,7 +86,11 @@ import Foundation
                      "iOS Continue Watching resolver and detail advance keep the watched source class")
         let preparer = try String(contentsOfFile: "app/SourcesiOS/iOSNextEpisodePreparer.swift", encoding: .utf8)
         let panel = try String(contentsOfFile: "app/SourcesTV/TVEpisodePanel.swift", encoding: .utf8)
-        precondition(preparer.contains("keepInstantSource: choice.keepsInstantSource")
+        precondition(preparer.contains("strictEpisode: true") && panel.contains("strictEpisode: true")
+                     && detail.contains("strictEpisode: preserveChosenRelease")
+                     && detail.contains("strictEpisode: true")
+                     && preparer.contains("requireInstant: choice.keepsInstantSource")
+                     && preparer.contains("keepInstantSource: choice.keepsInstantSource")
                      && panel.contains("keepInstantSource: choice.keepsInstantSource"),
                      "the next-episode preparer and the tvOS episode panel keep the watched source class")
         let batch = try String(contentsOfFile: paths[2], encoding: .utf8)

@@ -226,6 +226,11 @@ jobs:
           --tests com.vortx.android.sources.SeriesSourceStickyWatchedClassTest
           --tests com.vortx.android.ui.viewmodel.WantedAddonPreparationBudgetTest
           --tests com.vortx.android.player.BingeQualityAdmissionTest
+          --tests com.vortx.android.player.PlayerScreenAutoSkipContractTest
+          --tests com.vortx.android.player.PlayerSourceSwitchingTest
+          --tests com.vortx.android.player.NextEpisodePreloadPolicyTest
+          --tests com.vortx.android.ui.viewmodel.PreparedEpisodeSlotTest
+          --tests com.vortx.android.engine.StreamingServerSelectionTest
           --tests com.vortx.android.ui.viewmodel.PreparedSlotFreshnessAtCreditsTest
           --tests com.vortx.android.engine.SourceListVerdictLabelsTest
           --tests com.vortx.android.ui.components.SourceRowSpokenStateTest

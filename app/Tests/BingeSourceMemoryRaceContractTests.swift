@@ -317,6 +317,7 @@ enum BingeSourceMemoryRaceContractTests {
         chosenAddonAnsweredKeepsTheBinge()
         floorStaysInsideTheChosenAddon()
         instantEpisodeNeverBingesOntoP2P()
+        automaticEpisodeAdmission()
         for rung in [4000, 2160, 1440, 1080, 720, 576, 540, 480, 360, 0] {
             expect(EpisodicAssetSanityPolicy.qualityStep(rung) == StreamRanking.resolutionTierStep(rung),
                    "the first-frame quality floor and the failover quality cap share one ladder at \(rung)")
@@ -464,11 +465,12 @@ enum BingeSourceMemoryRaceContractTests {
             .joined(separator: "\n")
         let collector = (try? String(contentsOfFile: "app/SourcesShared/EpisodeSourceCollection.swift", encoding: .utf8)) ?? ""
         expect(callerSource.components(separatedBy: "EpisodeSourceCollection.collect(").count - 1 == 7
-               && collector.contains("deadlineExpired: ProcessInfo.processInfo.systemUptime >= deadline"),
+               && collector.contains("deadlineExpired: ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline")
+               && collector.contains("let auxiliaryDeadline = min(deadline,"),
                "caller clock: episode/CW/refind collection uses an owned absolute settlement deadline")
         expect(!callerSource.contains("secondsSinceFirstPlayable"),
                "caller clock: no production raw settle loop retains the first-playable reset")
-        expect(callerSource.components(separatedBy: ".startedAt + SourceSettlementPolicy.maximumWait").count - 1 == 5
+        expect(callerSource.components(separatedBy: ".startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon:").count - 1 == 5
                && callerSource.contains("slotPolicy.settlementStartedAt")
                && collector.contains("deadline - ProcessInfo.processInfo.systemUptime"),
                "caller clock: raw requests and batch slot own an absolute settlement start")
@@ -477,7 +479,7 @@ enum BingeSourceMemoryRaceContractTests {
         ).count - 1
         expect(directDeadlineBreaks == 1 && collector.contains("timeoutNanoseconds: UInt64(remaining * 1_000_000_000)")
                && callerSource.contains("now - slotPolicy.startedAt >= slotPolicy.maximumDuration"),
-               "caller clock: every raw loop hard-stops on the same twenty-second request deadline")
+               "caller clock: the shared batch and direct loops retain their own hard deadlines")
 
         print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
         exit(failures == 0 ? 0 : 1)
@@ -555,9 +557,42 @@ enum BingeSourceMemoryRaceContractTests {
         SourcePreferences.stub = StubPrefs()
     }
 
-    /// Owner rule, source class: after an episode played from a non-P2P source (cached debrid, usenet, direct
-    /// HTTP), an automatic binge pick never takes a raw P2P torrent while any non-P2P row exists. It is a
-    /// preference partition, never a filter: with only torrents available a torrent is still picked.
+    private static func automaticEpisodeAdmission() {
+        let preferred = (addon: Optional("A"), bingeGroup: Optional("pack"))
+        let best = stream(#"{"url":"https://cdn.invalid/ep5","name":"Show 1080p","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let alternate = stream(#"{"url":"https://cdn.invalid/alternate","name":"Show 1080p","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let smaller = stream(#"{"url":"https://cdn.invalid/lower","name":"Show 720p","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let wrong = stream(#"{"url":"https://cdn.invalid/other","name":"Show 4K","behaviorHints":{"bingeGroup":"other"}}"#)
+        let unknown = stream(#"{"url":"https://cdn.invalid/unknown","name":"Show","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let raw = stream(#"{"infoHash":"\#(String(repeating: "c3", count: 20))","fileIdx":5,"name":"[RD+] Show 1080p","behaviorHints":{"bingeGroup":"pack"}}"#)
+        expect(StreamRanking.isPeerToPeer(raw), "a cache marker alone never proves a hash resolved")
+        for addonOrder in [true, false] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            func strict(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
+                StreamRanking.rankedCandidates(groups, continuity: nil, pin: ResolvedPin(addon: "B"),
+                    sticky: preferred, preserveChosenRelease: true, desiredAudioLanguage: "en",
+                    qualityFloor: 1080, keepInstantSource: true, strictEpisode: true,
+                    providerPenalty: { $0 == "A" })
+            }
+            let rivals = [group("B", [best]), group("A", [wrong, smaller])]
+            expect(strict(rivals).isEmpty, "absent supplier/release or lower label leaves a manual choice")
+            let good = [group("a", [smaller, best, alternate, wrong, unknown])]
+            let candidates = strict(good)
+            expect(Set(candidates.map(\.id)) == Set([best.id, alternate.id, unknown.id]),
+                   "only the chosen release at or above the floor or unlabelled remains")
+            let held = StreamRanking.episodeAlternatives(good, ranked: candidates, selected: best, chosenAddon: "A")
+            expect(Set(held.flatMap(\.streams).map(\.id)) == Set([alternate.id, unknown.id]),
+                   "the first frame can retry an eligible direct link before live rows arrive")
+            let directOnly = StreamRanking.automaticEpisodeGroups([group("A", [raw, smaller, best])],
+                sticky: preferred, qualityFloor: 1080, keepInstantSource: true, allowDebridResolution: false)
+            expect(directOnly.flatMap(\.streams) == [best], "synchronous failover cannot open a raw hash")
+        }
+        SourcePreferences.stub = StubPrefs()
+    }
+
+    /// Generic ranking orders candidates for callers that do not request episode admission.
+    /// Only the resolver can tell whether the debrid service supplied a playable URL.
     private static func instantEpisodeNeverBingesOntoP2P() {
         let debridHash = String(repeating: "d4", count: 20)
         let rawHash = String(repeating: "c3", count: 20)

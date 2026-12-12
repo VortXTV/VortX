@@ -115,11 +115,13 @@ struct PlayerEpisodeStream: Sendable {
     let preparedRemux: VortXPreparedRemuxAttachment?
     // Mirrors production: a defaulted last field, so the baseline preparer's initializer still compiles.
     var supplyingAddon: String? = nil
+    var preparedAlternatives: [CoreStreamSourceGroup] = []
 }
 
 enum PreparedEpisodeRewarm: Sendable {
     case refreshed(PlayerEpisodeStream)
     case unconfirmed(failureStatus: Int?)
+    case rejectedTorrent
 }
 
 struct DebridEpisode: Sendable {
@@ -569,11 +571,13 @@ enum StreamRanking {
     static func rankedCandidates(_ groups: [CoreStreamSourceGroup], continuity: String?, binge: String?,
                                  pin: ResolvedPin?, sticky: StickySource, stickyAuthoritative: Bool,
                                  preserveChosenRelease: Bool, desiredAudioLanguage: String?,
-                                 qualityFloor: Int? = nil, keepInstantSource: Bool = false,
+                                 qualityFloor: Int? = nil, keepInstantSource: Bool = false, strictEpisode: Bool = false,
                                  providerPenalty: (String) -> Int, debridCachedHashes: Set<String>) -> [CoreStream] {
         groups.flatMap(\.streams)
     }
 
+    static func episodeAlternatives(_ groups: [CoreStreamSourceGroup], ranked: [CoreStream], selected: CoreStream,
+                                    chosenAddon: String?) -> [CoreStreamSourceGroup] { [] }
     static func continuityLanguageMismatch(_ stream: CoreStream, desired: String?) -> Bool { false }
     static func signature(_ stream: CoreStream) -> String { stream.id }
     static func isDolbyVision(_ signature: String) -> Bool { false }
@@ -599,7 +603,7 @@ enum BingePickDiagnostics {
 
 @MainActor
 func iOSResolveRankedEpisodeCandidate(_ candidates: [CoreStream], episode: DebridEpisode?,
-                                      waitForLocalUsenetNode: Bool, deadline: TimeInterval,
+                                      requireInstant: Bool = false, waitForLocalUsenetNode: Bool, deadline: TimeInterval,
                                       stillCurrent: @escaping () -> Bool)
     async -> (stream: CoreStream, url: URL, ref: String?)? {
     guard let candidate = candidates.first else { return nil }

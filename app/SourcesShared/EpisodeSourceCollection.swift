@@ -269,17 +269,19 @@ enum EpisodeSourceCollection {
             EpisodeSourceProvider(source: $0.source, videoID: $0.videoID, streamID: $0.streamID,
                                   metadataID: $0.metadataID == seriesID ? $0.metadataID : nil)
         }
-        // The cold path keeps the remembered add-on inside its twenty-second batch: the viewer is waiting.
+        // Only the requested provider can use an extended deadline. Other providers and
+        // auxiliary sources retain their ordinary settlement window.
+        let auxiliaryDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait)
         async let raw = rawGroups(providers: exactProviders, episodeID: videoID, wantedAddon: wantedAddon,
                                  deadline: deadline, fetchBudget: SourceSettlementPolicy.maximumWait,
-                                 wantedAddonReserve: nil, fetch: fetch, fetchMetadata: fetchMetadata)
+                                 wantedAddonReserve: 0, fetch: fetch, fetchMetadata: fetchMetadata)
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex, isSignedIn: isSignedIn)
         mediaServers.refresh(imdb: titleID, season: season, episode: episode, title: title, publicationTarget: mediaTarget)
         while !Task.isCancelled && isCurrent() {
             let decision = SourceSettlementPolicy.decide(raw: .terminal, auxiliary: [
                 torbox.settlementState(for: target), sourceIndex.settlementState(for: target),
                 mediaServers.settlementState(for: mediaTarget)
-            ], deadlineExpired: ProcessInfo.processInfo.systemUptime >= deadline)
+            ], deadlineExpired: ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline)
             if decision.isSettled { break }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return nil }
         }

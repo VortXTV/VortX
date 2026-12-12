@@ -5190,6 +5190,8 @@ private func iOSPreparedUpNextEntry(for item: RailItem, profileID pid: UUID?) ->
         stickyMatches: pick.map {
             $0.stickyAddon == sticky.addon && $0.stickyBingeGroup == sticky.bingeGroup
                 && $0.stickyAudioLanguage == sticky.audioLanguage && $0.stickyResolution == sticky.resolution
+                && $0.matchesSource(addon: sticky.addon, release: sticky.bingeGroup,
+                                    sourceClass: sticky.watchedClass?.rawValue)
         } ?? false,
         torrentsDisabled: PlaybackSettings.torrentsDisabled,
         now: Date()
@@ -5553,7 +5555,8 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
                            isTorrent: refreshed ? false : (entry.torrent ?? false),
                            debridRef: explicitDebridRef, sourceStream: launchSource,
                            enginePlayerVideoId: enginePlayerVideoId,
-                           wasExplicitPick: wasExplicitPick, wasResume: true,
+                           wasExplicitPick: !startsPreparedUpNext && wasExplicitPick,
+                           wasResume: !startsPreparedUpNext,
                            episodes: episodes, loadEpisode: loadEpisode,
                            loadEpisodeWithMetadata: loadEpisodeWithMetadata,
                            warmNextEpisode: warmNextEpisode,

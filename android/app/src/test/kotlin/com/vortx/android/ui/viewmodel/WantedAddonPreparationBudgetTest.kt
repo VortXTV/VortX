@@ -26,7 +26,7 @@ import org.junit.Test
 /**
  * Android selects a prepared pick only once every installed add-on's stream leg settles, so an aggregator that
  * answers in 16 to 36 s failed every 15 s preparation attempt and the advance resolved cold. With a remembered
- * (wanted) add-on the attempt takes the Apple bound: 34 s in all, source selection until 10 s before the end,
+ * (wanted) add-on the attempt takes the Apple bound: 50 s in all, source selection until 10 s before the end,
  * the rest to resolve the pick. Without one the attempt keeps its 15 s. The whole set still settles before any
  * pick; a partial set is never selected.
  */
@@ -55,9 +55,9 @@ class WantedAddonPreparationBudgetTest {
     @Test
     fun aWantedAddonGetsTheLongerAttemptAndAResolutionReserve() {
         assertEquals(15_000L, NextEpisodePreloadPolicy.attemptTimeoutMs(hasWantedAddon = false))
-        assertEquals(34_000L, NextEpisodePreloadPolicy.attemptTimeoutMs(hasWantedAddon = true))
+        assertEquals(50_000L, NextEpisodePreloadPolicy.attemptTimeoutMs(hasWantedAddon = true))
         assertEquals(15_000L, NextEpisodePreloadPolicy.selectionWindowMs(15_000L))
-        assertEquals(24_000L, NextEpisodePreloadPolicy.selectionWindowMs(34_000L))
+        assertEquals(40_000L, NextEpisodePreloadPolicy.selectionWindowMs(50_000L))
     }
 
     @Test
@@ -66,22 +66,22 @@ class WantedAddonPreparationBudgetTest {
         val plain = requireNotNull(NextEpisodePreloadPolicy().evaluate(target, 200_000L, 400_000L, nowMs = 1_000L))
         assertEquals(16_000L, plain.deadlineMs)
         val wanted = NextEpisodePreloadPolicy()
-        val attempt = requireNotNull(wanted.evaluate(target, 200_000L, 400_000L, nowMs = 1_000L, attemptTimeoutMs = 34_000L))
-        assertEquals(35_000L, attempt.deadlineMs)
-        assertNull("no second attempt while the long one runs", wanted.evaluate(target, 210_000L, 400_000L, nowMs = 34_999L,
-            attemptTimeoutMs = 34_000L))
+        val attempt = requireNotNull(wanted.evaluate(target, 200_000L, 400_000L, nowMs = 1_000L, attemptTimeoutMs = 50_000L))
+        assertEquals(51_000L, attempt.deadlineMs)
+        assertNull("no second attempt while the long one runs", wanted.evaluate(target, 210_000L, 400_000L, nowMs = 50_999L,
+            attemptTimeoutMs = 50_000L))
     }
 
     @Test
-    fun anAggregatorAnsweringAtTwentySecondsIsPreparedInsideTheWantedWindow() = runTest {
+    fun anAggregatorAnsweringAtThirtySixSecondsIsPreparedInsideTheWantedWindow() = runTest {
         val slot = PreparedEpisodeSlot<Long>({ true }, nowMs = { testScheduler.currentTime })
-        val slow = SlowPreparation(selectionAfterMs = 20_000L, resolveMs = 9_000L)
+        val slow = SlowPreparation(selectionAfterMs = 36_000L, resolveMs = 9_000L)
         var prepared: Boolean? = null
         launch {
             prepared = slot.prepare(slot.begin(1), "episode-2", slow, { it.first().streams.first() },
-                timeoutMs = 34_000L, selectionTimeoutMs = 24_000L)
+                timeoutMs = 50_000L, selectionTimeoutMs = 40_000L)
         }
-        runCurrent(); advanceTimeBy(29_001L); runCurrent()
+        runCurrent(); advanceTimeBy(45_001L); runCurrent()
         assertEquals(true, prepared)
         assertTrue(slot.hasReady("episode-2"))
     }
@@ -100,13 +100,13 @@ class WantedAddonPreparationBudgetTest {
     @Test
     fun selectionStopsAtTheWindowSoTheReserveStaysForResolution() = runTest {
         val slot = PreparedEpisodeSlot<Long>({ true }, nowMs = { testScheduler.currentTime })
-        val late = SlowPreparation(selectionAfterMs = 25_000L)
+        val late = SlowPreparation(selectionAfterMs = 41_000L)
         var prepared: Boolean? = null
         launch {
             prepared = slot.prepare(slot.begin(1), "episode-2", late, { it.first().streams.first() },
-                timeoutMs = 34_000L, selectionTimeoutMs = 24_000L)
+                timeoutMs = 50_000L, selectionTimeoutMs = 40_000L)
         }
-        runCurrent(); advanceTimeBy(24_001L); runCurrent()
+        runCurrent(); advanceTimeBy(40_001L); runCurrent()
         assertEquals(false, prepared)
         assertFalse(slot.hasReady("episode-2"))
         assertEquals(1, late.closes)

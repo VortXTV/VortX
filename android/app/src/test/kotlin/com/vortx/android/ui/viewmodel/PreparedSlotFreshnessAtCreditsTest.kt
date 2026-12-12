@@ -22,15 +22,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * Characterization, not a behavior change: does an end-of-file advance find the prepared slot inside its 120 s
- * freshness window? This replays the shells' per-second tick (warmFailed when the slot went stale, then
- * evaluate, then prepare) against the real policy and slot on a 45 minute episode. The value prepared at the 50%
- * commit always expires long before the end; the one near-credits attempt at 100 s remaining re-prepares it, so
- * at 1x the advance finds a value about 100 s old minus the preparation time. It goes stale when the viewer
- * pauses for roughly 20 s or more inside the last 100 s (less on phone, whose Up Next countdown adds 6 s), and
- * the policy cannot reopen a second near-credits attempt, so that advance resolves cold.
- */
+/** Replay both shells' progress ticks, including wall time while paused and the phone countdown. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PreparedSlotFreshnessAtCreditsTest {
     private class TimedPreparation(private val selectionAfterMs: Long) : SourcePreparation {
@@ -125,19 +117,22 @@ class PreparedSlotFreshnessAtCreditsTest {
     }
 
     @Test
-    fun aPauseOfTwentySecondsKeepsTvFreshButExpiresDuringThePhoneCountdown() = runTest {
-        val outcome = replay(pauseAtRemainingMs = 60_000L, pauseMs = 20_000L)
-        assertTrue(outcome.freshAtEnd)
-        assertFalse(outcome.freshAfterUpNextCountdown)
-        assertFalse("only one near-credits attempt exists: the advance resolves cold", outcome.reopenedAfterEnd)
+    fun pausesInTheLastMinuteStillLeaveTimeForThePhoneCountdown() = runTest {
+        for (pause in listOf(20_000L, 30_000L)) {
+            val outcome = replay(pauseAtRemainingMs = 60_000L, pauseMs = pause)
+            assertEquals(2, outcome.readyAtRemainingMs.size)
+            assertTrue(outcome.freshAtEnd)
+            assertTrue(outcome.freshAfterUpNextCountdown)
+        }
     }
 
     @Test
-    fun aPauseOfThirtySecondsInTheCreditsLeavesTheAdvanceCold() = runTest {
-        val outcome = replay(pauseAtRemainingMs = 60_000L, pauseMs = 30_000L)
+    fun aLongPauseNeverExtendsTheLeaseOrCreatesAnUnboundedRetry() = runTest {
+        val outcome = replay(pauseAtRemainingMs = 40_000L, pauseMs = 150_000L)
         assertFalse(outcome.freshAtEnd)
         assertFalse(outcome.freshAfterUpNextCountdown)
         assertFalse(outcome.reopenedAfterEnd)
+        assertEquals(2, outcome.readyAtRemainingMs.size)
     }
 
     private companion object {

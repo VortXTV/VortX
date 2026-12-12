@@ -32,6 +32,18 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     var stickyBingeGroup: String?
     var stickyAudioLanguage: String?
     var stickyResolution: Int?
+    /// Optional for decoding older device-local picks. A constrained start requires proof.
+    var supplyingAddon: String? = nil
+    var watchedClass: String? = nil
+
+    func matchesSource(addon: String?, release: String?, sourceClass: String?) -> Bool {
+        guard watchedClass == sourceClass else { return false }
+        if sourceClass == "instant" && torrent { return false }
+        if let addon, !addon.isEmpty,
+           supplyingAddon?.caseInsensitiveCompare(addon) != .orderedSame { return false }
+        if let release, !release.isEmpty, bingeGroup != release { return false }
+        return true
+    }
 }
 
 enum PreparedEpisodePickPolicy {

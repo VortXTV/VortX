@@ -21,9 +21,7 @@ private class SharedPreferencesStickyPersistence(
 }
 
 /**
- * Remembers the source a viewer selected by hand for a series. The record is a ranking preference, never a
- * playback lock: a later episode may still fall through to any other provider when the remembered one is absent
- * or unhealthy. Storage uses the same per-profile key and JSON shape as Apple.
+ * Remember the explicit series pick. Only an automatic continuation requires a matching source.
  */
 class SeriesSourceSticky internal constructor(
     private val persistence: SeriesSourceStickyPersistence,
@@ -56,14 +54,14 @@ class SeriesSourceSticky internal constructor(
         val resolution: Int? = null,
         val watchedClass: WatchedClass? = null,
     ) {
-        /** Automatic binge ranking keeps raw P2P torrents behind every non-P2P row. */
+        /** Automatic continuation cannot move an instant playback to P2P. */
         val keepsInstantSource: Boolean get() = watchedClass == WatchedClass.INSTANT
     }
 
     /**
      * The owner's source-class rule: after an episode played from a non-P2P source (cached or uncached debrid,
-     * usenet, a media server, direct HTTP), an automatic binge pick never takes a raw P2P torrent while any
-     * non-P2P row exists for the next episode. Only a raw torrent served peer to peer is [PEER_TO_PEER]. The
+     * usenet, a media server, direct HTTP), an automatic pick never takes a raw torrent.
+     * Only a raw torrent served peer to peer is [PEER_TO_PEER]. The
      * stored values match Apple `SeriesSourceSticky.WatchedClass`.
      */
     enum class WatchedClass(val storageValue: String) {
@@ -187,6 +185,19 @@ class SeriesSourceSticky internal constructor(
         }
     }
 
+    /** Only correct a manual label if another screen has not replaced that pick. */
+    @MainThread
+    internal fun recordDecodedResolution(token: WriteToken, expected: Preference, lines: Int): Boolean {
+        if (lines <= 0 || !tokenIsCurrent(token)) return false
+        return synchronized(processLock) write@{
+            if (!tokenIsCurrent(token)) return@write false
+            val latest = decodeStored(token.profile)
+            val choice = latest[token.seriesKey] ?: return@write false
+            if (choice.preference() != expected || choice.resolution == lines) return@write false
+            persist(token, latest + (token.seriesKey to choice.copy(resolution = lines)))
+        }
+    }
+
     private fun tokenIsCurrent(token: WriteToken): Boolean = synchronized(lock) {
         token.profileGeneration == profileGeneration && token.profile == currentProfileId()
     }
@@ -255,6 +266,18 @@ class SeriesSourceSticky internal constructor(
         private const val APPLE_REFERENCE_UNIX_SECONDS = 978_307_200.0
 
         fun storageKey(profile: String): String = "stremiox.seriesSourceSticky.$profile"
+
+        /** Match the ranker's 4K value and tolerate light cropping of standard video dimensions. */
+        fun decodedTier(lines: Int): Int? = when (lines.toLong() * 105 / 100) {
+            in 2160L..Long.MAX_VALUE -> 4000
+            in 1440L..2159L -> 1440
+            in 1080L..1439L -> 1080
+            in 720L..1079L -> 720
+            in 576L..719L -> 576
+            in 540L..575L -> 540
+            in 480L..539L -> 480
+            else -> null
+        }
 
         /** The class of the file that published: only a raw torrent the torrent engine serves is peer to peer. */
         fun watchedClass(servedPeerToPeer: Boolean): WatchedClass =

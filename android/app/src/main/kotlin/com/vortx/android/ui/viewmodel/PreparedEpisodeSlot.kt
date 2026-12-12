@@ -90,6 +90,8 @@ internal class PreparedEpisodeSlot<C : Any>(
     private val isAuthorityCurrent: (C) -> Boolean,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val freshnessMs: Long = 120_000L,
+    private val warmTorrent: suspend (Playable) -> Boolean =
+        com.vortx.android.engine.StreamingServerTransport::warmPreparedTorrent,
 ) {
     data class Ticket<C>(val generation: Long, val capture: C)
     data class Claim<C>(val ticket: Ticket<C>, val episode: PreparedEpisode)
@@ -142,6 +144,7 @@ internal class PreparedEpisodeSlot<C : Any>(
         choose: (List<StreamGroup>) -> StreamSource?,
         timeoutMs: Long = 15_000L,
         selectionTimeoutMs: Long = timeoutMs,
+        admitResolved: (Playable) -> Boolean = { true },
     ): Boolean {
         var produced: PreparedEpisode? = null
         var retained = false
@@ -154,6 +157,9 @@ internal class PreparedEpisodeSlot<C : Any>(
                 val source = choose(preparation.groups) ?: return@withTimeoutOrNull false
                 val playable = preparation.resolve(source).getOrNull() ?: return@withTimeoutOrNull false
                 val value = PreparedEpisode(episodeId, source, playable, preparation).also { produced = it }
+                currentCoroutineContext().ensureActive()
+                if (!accepts(ticket) || !preparation.isCurrent() || !admitResolved(playable)) return@withTimeoutOrNull false
+                if (playable.isTorrent && !warmTorrent(playable)) return@withTimeoutOrNull false
                 currentCoroutineContext().ensureActive()
                 synchronized(this@PreparedEpisodeSlot) {
                     if (!accepts(ticket) || !preparation.isCurrent() || playable.url.isBlank()) false else {

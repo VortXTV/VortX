@@ -215,6 +215,51 @@ struct PreparedEpisodeRefreshWiringTests {
             "the tvOS keep warm never re-resolves"
         )
 
+        expect(
+            precedes(warmNext, "retainedOwner.isCurrent", "await rewarm(retained, request)")
+                && warmNext.contains("preparedEpisodeChoice == choice")
+                && warmNext.contains("sourceOwner = retainedOwner"),
+            "a refresh cannot renew a retired provider or stamp old headers with a new source owner"
+        )
+        expect(
+            warmNext.contains("if case .rejectedTorrent? = rewarmOutcome")
+                && warmNext.contains("raw torrent rewarm refused")
+                && rewarm.contains(".rejectedTorrent"),
+            "a raw torrent warm that no longer qualifies cannot refresh the ready value"
+        )
+        expect(
+            player.contains("es.preparedAlternatives") && prepare.contains("StreamRanking.episodeAlternatives(")
+                && rewarm.contains("retained.preparedAlternatives")
+                && tv.contains("pre.alternatives") && tv.contains("StreamRanking.episodeAlternatives("),
+            "both prepared players have bounded alternatives before first-frame validation"
+        )
+        let tvPlay = region(tv, from: "private func play(episode", to: "/// FIRST-FRAME COMMIT")
+        expect(
+            precedes(tvPlay, "pre.torrentWarmed", "suspendNextEpisodePreparationForAdmission(")
+                && tvPlay.contains("preloadTorrentLease?.canStartRangeWarmup == true")
+                && tvWarm.contains("failed raw torrent warm") && tvKeepWarm.contains("raw torrent keep warm refused"),
+            "a tvOS raw pick needs an admitted warm and a live lease even when the viewer advances early"
+        )
+        expect(
+            precedes(tvWarm, "preloadedSourceOwner?.isCurrent == true", "let url = pre.url")
+                && precedes(tvKeepWarm, "pre.choice == continuityChoice", "URLRequest(url: pre.url)"),
+            "the tvOS warm and keep-warm both verify retained source ownership before I/O"
+        )
+        expect(
+            tvPlay.contains("choice?.keepsInstantSource == true, candidate.isTorrent, ref == nil { continue }")
+                && tv.contains("if keepInstantSource, candidate.isTorrent, ref == nil { continue }"),
+            "a failed debrid resolution cannot route the tvOS preload or cold advance through raw P2P"
+        )
+        for source in [player, tv] {
+            let fallback = region(source, from: "private func nextUntriedStream()", to: "private func hopToNextSource(")
+            expect(
+                fallback.contains("StreamRanking.automaticEpisodeGroups(")
+                    && fallback.contains("allowDebridResolution: false")
+                    && fallback.contains("!languageRejectedStreams.contains(s.id)"),
+                "synchronous automatic recovery keeps the source, release, quality and language constraints"
+            )
+        }
+
         if failed.isEmpty {
             print("ALL PASS (\(passed) checks)")
         } else {

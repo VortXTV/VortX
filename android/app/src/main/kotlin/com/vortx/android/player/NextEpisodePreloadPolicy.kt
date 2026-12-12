@@ -53,6 +53,7 @@ internal class NextEpisodePreloadPolicy {
         private set
 
     private var nextSequence = 0L
+    private var replacingExpiredValue = false
 
     fun evaluate(
         requestedTarget: Target,
@@ -87,6 +88,9 @@ internal class NextEpisodePreloadPolicy {
 
         if (regularAttempts == 0) return launchRegular(nowMs, attemptTimeoutMs)
 
+        // A successful regular pick expires after 120s of wall time. Refresh a little later
+        // than a failed attempt, leaving room for a pause and the phone's Up Next countdown.
+        if (replacingExpiredValue && durationMs > 0 && durationMs - positionMs > REFRESH_REMAINING_MS) return null
         if (isNearCredits(positionMs, durationMs) && !nearCreditsAttempted) {
             nearCreditsAttempted = true
             nextRetryAtMs = null
@@ -127,6 +131,7 @@ internal class NextEpisodePreloadPolicy {
     fun warmFailed(requestedTarget: Target): Boolean {
         if (target != requestedTarget || !ready || activeAttempt != null || nearCreditsAttempted) return false
         ready = false
+        replacingExpiredValue = true
         regularAttempts = MAX_REGULAR_ATTEMPTS
         nextRetryAtMs = null
         return true
@@ -144,6 +149,7 @@ internal class NextEpisodePreloadPolicy {
         nearCreditsAttempted = false
         nextRetryAtMs = null
         nextSequence = 0L
+        replacingExpiredValue = false
     }
 
     private fun reset(requestedTarget: Target) {
@@ -154,6 +160,7 @@ internal class NextEpisodePreloadPolicy {
         nearCreditsAttempted = false
         nextRetryAtMs = null
         nextSequence = 0L
+        replacingExpiredValue = false
     }
 
     private fun launchRegular(nowMs: Long, attemptTimeoutMs: Long): Attempt {
@@ -177,14 +184,15 @@ internal class NextEpisodePreloadPolicy {
     companion object {
         const val DURATIONLESS_START_MS = 120_000L
         const val NEAR_CREDITS_REMAINING_MS = 100_000L
+        const val REFRESH_REMAINING_MS = 70_000L
         const val DURATIONLESS_NEAR_CREDITS_MS = 300_000L
         const val MAX_REGULAR_ATTEMPTS = 3
         const val ATTEMPT_TIMEOUT_MS = 15_000L
         // Android selects only once every installed add-on's stream leg settles, so an aggregator answering in
         // 16 to 36 s failed every 15 s attempt and the advance resolved cold. With a remembered (wanted) add-on
-        // the attempt takes Apple's 34 s bound: selection may wait until 10 s before the end, which stays
+        // the attempt takes Apple's 50 s bound: selection may wait until 10 s before the end, which stays
         // reserved for resolving the pick. Without one the attempt keeps 15 s.
-        const val WANTED_ADDON_ATTEMPT_TIMEOUT_MS = 34_000L
+        const val WANTED_ADDON_ATTEMPT_TIMEOUT_MS = 50_000L
         const val WANTED_ADDON_RESOLUTION_RESERVE_MS = 10_000L
 
         fun attemptTimeoutMs(hasWantedAddon: Boolean): Long =

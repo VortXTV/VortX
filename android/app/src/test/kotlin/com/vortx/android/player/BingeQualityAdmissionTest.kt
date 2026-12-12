@@ -11,7 +11,7 @@ import org.junit.Test
 
 /**
  * The decoded-size check of an automatic binge pick at its first frame (Apple RC4). The incident's "1080p"
- * torrent decoded 640x480: a decoded class two or more rungs below the chosen floor rejects an automatic pick
+ * torrent decoded 640x480: a decoded class one or more rungs below the chosen floor rejects an automatic pick
  * once per advance, whatever its label claimed, and the player hops through its existing automatic source
  * switch. Manual picks, no floor, live, trailers and unknown dimensions always pass.
  */
@@ -21,12 +21,15 @@ class BingeQualityAdmissionTest {
         BingeQualityAdmission.rejects(width, height, floor, automatic, isLive, isTrailer)
 
     @Test
-    fun aDecodedClassTwoRungsBelowTheFloorRejectsAnAutomaticPick() {
+    fun aDecodedClassBelowTheFloorRejectsAnAutomaticPick() {
         assertTrue("the incident file", rejects(640, 480, floor = 1080))
         assertTrue(rejects(1024, 576, floor = 1080))
         assertTrue(rejects(1280, 720, floor = 2160))
-        assertFalse("one rung below is a fallback, not a lie", rejects(1280, 720, floor = 1080))
-        assertFalse(rejects(1920, 1080, floor = 2160))
+        assertTrue("a known 720p drop needs a different source", rejects(1280, 720, floor = 1080))
+        assertTrue(rejects(1920, 1080, floor = 2160))
+        assertTrue(rejects(1920, 1080, floor = 1440))
+        assertTrue(rejects(640, 480, floor = 576))
+        assertFalse(rejects(3840, 1600, floor = 4000))
         assertFalse(rejects(1920, 1080, floor = 1080))
     }
 
@@ -34,8 +37,8 @@ class BingeQualityAdmissionTest {
     fun scopeAndFourByThreeFilesReachTheirRung() {
         assertEquals(1080, BingeQualityAdmission.decodedResolutionClass(1920, 800))
         assertEquals(1080, BingeQualityAdmission.decodedResolutionClass(1440, 1080))
-        assertFalse(rejects(1916, 796, floor = 2160))
-        assertFalse(rejects(1276, 534, floor = 1080))
+        assertFalse(rejects(1916, 796, floor = 1080))
+        assertFalse(rejects(1276, 534, floor = 720))
         assertEquals(listOf(4, 3, 3, 2, 1, 0), listOf(2160, 1440, 1080, 720, 480, 360).map(BingeQualityAdmission::qualityStep))
     }
 
@@ -66,8 +69,9 @@ class BingeQualityAdmissionTest {
         val sameHandle = StreamSource("current#b", "Other", "Show S01E02 1080p WEB-DL", url = "https://debrid.invalid/1")
         val peer = StreamSource("peer", "Aggregator", "Show S01E02 1080p WEB-DL", isTorrent = true, infoHash = "a".repeat(40))
         val low = StreamSource("low", "Other", "Show S01E02 720p WEB-DL", url = "https://debrid.invalid/2")
-        val good = StreamSource("good", "Other", "Show S01E02 1080p BluRay", url = "https://debrid.invalid/3")
-        val options = listOf(current, sameHandle, peer, low, good)
+        val foreign = StreamSource("foreign", "Other", "1080p", url = "https://foreign.invalid/file")
+        val good = StreamSource("good", "Aggregator", "Show S01E02 1080p BluRay", url = "https://debrid.invalid/3")
+        val options = listOf(current, sameHandle, peer, low, foreign, good)
 
         assertEquals("good", BingeQualityAdmission.alternate(current, options, floor = 1080, currentIsPeerToPeer = false)?.id)
         assertEquals("a peer series may hop to a peer row", "peer",
@@ -101,9 +105,9 @@ class BingeQualityAdmissionTest {
         val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
         assertTrue(play.contains("bingeQualityFloor = bingeQualityFloor.takeUnless { manualPick }"))
         assertTrue(vm.substringAfter("suspend fun resolveEpisodeSwitch(").substringBefore("private fun preparedEpisodeResolution(")
-            .contains("bingeQualityFloor = sourceSticky.preference(id)?.resolution"))
+            .contains("bingeQualityFloor = preference?.resolution"))
         assertTrue(vm.substringAfter("private fun preparedEpisodeResolution(").substringBefore("rollback = {")
-            .contains("bingeQualityFloor = sourceSticky.preference(id)?.resolution"))
+            .contains("bingeQualityFloor = preference?.resolution"))
         val switchCommit = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("suspend fun resolveEpisodeSwitch(")
             .substringAfter("commitAccepted = {")
         assertTrue(switchCommit.contains("val automatic = resolution.automaticSelection"))
@@ -118,6 +122,11 @@ class BingeQualityAdmissionTest {
         assertTrue(wiring.contains("beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)"))
         val check = source("player/BingeQualityAdmission.kt").substringAfter("internal fun BingeQualityAdmissionEffect(")
         assertTrue(check.contains("playable.bingeQualityFloor"))
+        assertTrue(check.contains("rememberUpdatedState(hop)"))
+        assertTrue(check.indexOf("rejected.value()") in 0 until check.indexOf("if (latch.value)"))
+        for (shell in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
+            assertTrue(source(shell).contains("recordBingeDimensions(video, width, height)"))
+        }
         assertTrue(check.contains("BingeQualityAdmission.rendersPicture(startupEvidence)"))
         assertTrue(check.contains("BingeQualityAdmission.rejects("))
         assertTrue(check.contains("automatic = !playable.userForcedSource"))

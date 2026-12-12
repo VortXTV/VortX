@@ -4,18 +4,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
+import com.vortx.android.sources.SeriesSourceSticky
 import kotlinx.coroutines.delay
 
 /**
  * The decoded-size check of an automatic binge pick at its first frame. A release label is only a claim (the
  * incident's "1080p" torrent decoded 640x480), so once the picture renders, an automatic pick whose decoded class
- * sits two or more rungs below the chosen resolution floor is rejected and the player hops once, through its
+ * sits below the chosen resolution floor is rejected and the player hops once, through its
  * existing automatic source switch, to the first other ranked release that meets the floor. With a 1080 floor that
- * rejects 576 and below while 720 passes. Fail open: a manual pick, no floor, live, trailers and unknown
+ * rejects 720 and below. Fail open: a manual pick, no floor, live, trailers and unknown
  * dimensions always pass. Mirrors Apple `EpisodicAssetSanityPolicy.qualityVerdict`.
  */
 internal object BingeQualityAdmission {
@@ -23,11 +25,11 @@ internal object BingeQualityAdmission {
         if (!automatic || floor == null || floor <= 0 || isLive || isTrailer || width <= 0 || height <= 0) return false
         val lines = decodedResolutionClass(width, height)
         // A few percent of crop (1916x796, 1276x534) still reaches its full rung.
-        return qualityStep(floor) - qualityStep(lines + lines / 20) >= 2
+        return lines.toLong() * 105 / 100 < (if (floor == 4000) 2160 else floor)
     }
 
     /** The larger of the height and the 16:9 height of the width: 1920x800 scope and 1440x1080 4:3 are both 1080. */
-    fun decodedResolutionClass(width: Int, height: Int): Int = maxOf(height, width * 9 / 16)
+    fun decodedResolutionClass(width: Int, height: Int): Int = maxOf(height, (width.toLong() * 9 / 16).toInt())
 
     /** The resolution rungs the ranker's one-tier-drop cap uses: 2160 is 4, 1440 and 1080 are 3, 720 is 2, 480 is 1. */
     fun qualityStep(lines: Int): Int = StreamRanking.resolutionTierStep(lines)
@@ -47,15 +49,16 @@ internal object BingeQualityAdmission {
 
     /**
      * The first ranked release other than the current one whose label meets the floor. A playback that is not
-     * peer to peer never hops onto a raw P2P torrent (the binge source-class rule). Null keeps the current file,
-     * also when the current source is unknown: its own label claimed the floor, so it cannot be told apart.
+     * peer to peer never hops onto a raw P2P torrent (the binge source-class rule). An unknown source cannot
+     * safely supply an automatic replacement. The player then offers manual selection.
      */
     fun alternate(current: StreamSource?, options: List<StreamSource>, floor: Int, currentIsPeerToPeer: Boolean): StreamSource? {
         if (current == null) return null
+        val preference = SeriesSourceSticky.Preference(current.addon, current.bingeGroup, floor)
         return options.firstOrNull { option ->
             !playerSourceIsCurrent(option, current) &&
                 StreamRanking.meetsQualityFloor(option, floor) &&
-                (currentIsPeerToPeer || !StreamRanking.isPeerToPeer(option))
+                StreamRanking.admitsBingeSource(option, option.addon, preference, keepInstantSource = !currentIsPeerToPeer)
         }
     }
 }
@@ -77,12 +80,18 @@ internal fun BingeQualityAdmissionEffect(
     engine: PlayerEngine,
     startupEvidence: PlaybackStartupEvidence,
     exitRequested: Boolean,
+    onAccepted: (Playable, Int, Int) -> Unit,
+    onRejected: () -> Unit,
     hop: (floor: Int) -> Boolean,
 ) {
-    val latch = remember(outerSessionId, playable.watchPartyVideoId) { mutableStateOf(false) }
+    val latch = remember(outerSessionId, playable.watchPartyVideoId ?: playable.mediaRef) { mutableStateOf(false) }
+    val currentHop = rememberUpdatedState(hop)
+    val accepted = rememberUpdatedState(onAccepted)
+    val rejected = rememberUpdatedState(onRejected)
     LaunchedEffect(sessionKey, engine, startupEvidence, exitRequested) {
-        val floor = playable.bingeQualityFloor ?: return@LaunchedEffect
-        if (latch.value || exitRequested || !BingeQualityAdmission.rendersPicture(startupEvidence)) return@LaunchedEffect
+        val floor = playable.bingeQualityFloor
+        if ((floor == null && playable.watchPartyVideoId == null) || playable.isLive || playable.isTrailer ||
+            exitRequested || !BingeQualityAdmission.rendersPicture(startupEvidence)) return@LaunchedEffect
         // Either engine may publish the decoded size a moment after the first frame; unknown stays admitted.
         var size: Pair<Int, Int>? = null
         for (attempt in 0 until BINGE_QUALITY_SIZE_POLLS) {
@@ -91,14 +100,18 @@ internal fun BingeQualityAdmissionEffect(
             delay(BINGE_QUALITY_SIZE_POLL_MS)
         }
         val (width, height) = size ?: return@LaunchedEffect
-        latch.value = true
         val decodedClass = BingeQualityAdmission.decodedResolutionClass(width, height)
-        if (!BingeQualityAdmission.rejects(width, height, floor, automatic = !playable.userForcedSource,
+        if (floor == null || !BingeQualityAdmission.rejects(width, height, floor, automatic = !playable.userForcedSource,
                 isLive = playable.isLive, isTrailer = playable.isTrailer)) {
+            accepted.value(playable, width, height)
+            if (floor == null) return@LaunchedEffect
             DiagnosticsLog.log("binge", "decoded size admitted class=$decodedClass floor=$floor")
             return@LaunchedEffect
         }
-        val hopped = hop(floor)
+        rejected.value()
+        if (latch.value) return@LaunchedEffect
+        latch.value = true
+        val hopped = currentHop.value(floor)
         DiagnosticsLog.log("binge", "decoded size rejected class=$decodedClass floor=$floor hop=$hopped")
     }
 }

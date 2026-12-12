@@ -119,6 +119,19 @@ import Foundation
                 }
             }
         }
+        let observedSeries = "fixture-decoded-series"
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, addon: "Source", bingeGroup: "pack"))
+        let observed = SeriesSourceSticky.snapshot(for: observedSeries)
+        precondition(observed.resolution == 1080 && observed.addon == "Source" && observed.bingeGroup == "pack",
+                     "an unlabeled automatic launch captures the actual watched source and resolution")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 480, addon: "Other", bingeGroup: "low")
+            && SeriesSourceSticky.admits(observed), "a fallback cannot reset the floor or the release")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: true, decodedResolution: 720)
+            && SeriesSourceSticky.snapshot(for: observedSeries).resolution == 720,
+            "the viewer may choose a lower resolution and replace a misleading label")
         let classSeries = "fixture-class-series"
         precondition(SeriesSourceSticky.snapshot(for: classSeries).watchedClass == nil
                      && !SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource, "no record keeps no class")
@@ -213,7 +226,8 @@ import Foundation
             precondition(watched.contains("guard downloadedPlayback == nil else { return }")
                          && watched.contains("debridResolved: curDebridRef != nil")
                          && watched.contains("servedByTorrentEngine: currentTorrentHash != nil")
-                         && watched.contains("explicit: currentPickWasExplicit) else { return }"),
+                         && watched.contains("explicit: currentPickWasExplicit,")
+                         && watched.contains("decodedResolution: decoded"),
                          "the class comes from the rendered file, and only the viewer's own pick may record P2P over instant")
         }
         precondition(player.contains("initialSourceAddon"))
