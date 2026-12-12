@@ -1227,6 +1227,7 @@ fun PlayerScreen(
                 sourceSwitchState = accepted
                 acknowledgePublished()
                 acceptedEpisodeReplacement(previous, accepted)?.let { replacement ->
+                    BingeHandoffTrace.recorder.bind(replacement.playable.url)
                     currentOnEpisodeSwitched(replacement.playable, replacement.revision, pending.automatic)
                 }
             },
@@ -1334,6 +1335,7 @@ fun PlayerScreen(
     }
     // The one committed error verdict everything downstream renders and gates on.
     val effectiveError = playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch
+    BingeHandoffFrameEffect(currentPlayable.url, playerState.startupEvidence)
     LaunchedEffect(playerState.hasEnded, effectiveError) {
         playbackIntent.setSourceTerminal(playerState.hasEnded || effectiveError)
     }
@@ -2687,6 +2689,7 @@ fun PlayerScreen(
             queueCompletionAttempted = true
             if (currentOnQueueNaturalEnd?.invoke() == true) return@LaunchedEffect
         }
+        BingeHandoffTrace.recorder.armAtEof()
         currentOnEnded()
     }
 
@@ -3779,6 +3782,10 @@ internal tailrec fun Context.findActivity(): Activity? = when (this) {
 /// playback so casting never bypasses per-profile watch history.
 private const val CAST_PROGRESS_WRITEBACK_MS = 5_000L
 
+/// A lane with no audio mark (ExoPlayer) writes its binge handoff line this long after the first frame, the
+/// same 6 s as the Apple clients.
+private const val BINGE_HANDOFF_FINISH_MS = 6_000L
+
 /// How long the chrome stays up with no interaction while playback is rolling before it auto-hides.
 /// Phones, tablets and TVs wait the same 3 s, the same as the Apple clients.
 private const val CONTROLS_AUTO_HIDE_MS = 3_000L
@@ -3897,6 +3904,22 @@ private fun rememberPlaybackStall(
         }
     }
     return stallError
+}
+
+// Binge handoff: the first presented frame of this file. A lane that never marks audio (ExoPlayer) has its
+// line written at a deadline; the libmpv lane normally writes it at its audio mark first. A new engine starts
+// AWAITING, so the next episode's frame is never the previous file's. Its own composable because PlayerScreen's
+// generated method is at the JVM method size limit.
+@Composable
+private fun BingeHandoffFrameEffect(url: String, startupEvidence: PlaybackStartupEvidence) {
+    val presented = startupEvidence != PlaybackStartupEvidence.AWAITING &&
+        startupEvidence != PlaybackStartupEvidence.UNAVAILABLE
+    LaunchedEffect(url, presented) {
+        if (!presented) return@LaunchedEffect
+        BingeHandoffTrace.recorder.mark(BingeHandoffMark.FRAME, url)
+        delay(BINGE_HANDOFF_FINISH_MS)
+        BingeHandoffTrace.recorder.finish(url)
+    }
 }
 
 @Composable

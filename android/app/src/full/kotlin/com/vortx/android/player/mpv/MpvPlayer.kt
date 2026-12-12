@@ -16,7 +16,11 @@ import com.vortx.android.communityjs.CommunityJsUrlPolicy
 import com.vortx.android.engine.DeadlinePublicDns
 import com.vortx.android.engine.PublicAddressPolicy
 import com.vortx.android.model.TrackPreferencesStore
+import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.player.AudioOutputMode
+import com.vortx.android.player.BingeHandoffMark
+import com.vortx.android.player.BingeHandoffTrace
+import com.vortx.android.player.PlayerLoadTimingLedger
 import com.vortx.android.player.DiskCacheSetting
 import com.vortx.android.player.EngineFallbackReason
 import com.vortx.android.player.EngineFailureCoordinator
@@ -311,6 +315,9 @@ class MpvPlayer private constructor(
     private var memoryShedActive = false
     private var memoryShedPositionMs = 0L
 
+    /** Release timing of each load: loadfile issued, START_FILE and FILE_LOADED open stats. */
+    private val loadTimingLedger = PlayerLoadTimingLedger()
+
     private val observer = object : MPVLib.EventObserver {
         override fun eventProperty(name: String) {
             // Format-less "changed" signal. track-list has no scalar value, so re-read it here.
@@ -398,6 +405,10 @@ class MpvPlayer private constructor(
                 _state.update { it.copy(metadata = com.vortx.android.player.PlaybackMetadata(),
                     sessionAudioPreset = sessionAudioPreset.state) }
             }
+            loadTimingLedger.startFile(entryID)?.let { (line, owner) ->
+                if (owner != null) BingeHandoffTrace.recorder.mark(BingeHandoffMark.START_FILE, owner)
+                DiagnosticsLog.log("player", line)
+            }
         }
 
         override fun event(id: Int) {
@@ -428,11 +439,20 @@ class MpvPlayer private constructor(
                     }
                     refreshTracks()
                     scheduleAudioOutputHealthCheck(replaceExisting = true)
+                    // The demuxer mpv chose, the time from loadfile and the byte-level seeks the open needed.
+                    loadTimingLedger.loaded(mpv.getPropertyString(PROP_FILE_FORMAT), mpv.getPropertyString(PROP_DEMUXER_CACHE_STATE))?.let { (line, owner) ->
+                        if (owner != null) BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADED, owner)
+                        DiagnosticsLog.log("player", line)
+                    }
                 }
                 MPVLib.Event.VIDEO_RECONFIG -> refreshTracks()
                 MPVLib.Event.AUDIO_RECONFIG -> {
                     refreshTracks(rearmHealth = false)
                     scheduleAudioOutputHealthCheck()
+                    // The handoff's audio point: a reconfigure that leaves an audio output open.
+                    if (mpv.getPropertyString(PROP_CURRENT_AO) != null) {
+                        loadTimingLedger.currentOwner()?.let { BingeHandoffTrace.recorder.mark(BingeHandoffMark.AUDIO, it) }
+                    }
                 }
                 MPVLib.Event.QUEUE_OVERFLOW -> synchronized(subtitleGenerationGate) {
                     metadataLoadIdentity.queueOverflow()
@@ -626,15 +646,23 @@ class MpvPlayer private constructor(
         }
 
         // loadfile as an argv array so a URL containing mpv's list/escape chars is one argument.
-        synchronized(subtitleGenerationGate) {
+        val issuedLine = synchronized(subtitleGenerationGate) {
             if (released.get() || subtitleLoadGeneration.get() != loadGeneration) return
             // `sub-visibility` is a global option: start each file visible, as before Off became a visibility
             // switch, so an Off in the previous file cannot hide what this one selects.
             mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
+            // Stamped before the command: START_FILE and FILE_LOADED can arrive before it returns. A trailer
+            // reloads often and is not narrated.
+            if (playable.isTrailer) loadTimingLedger.clear() else {
+                loadTimingLedger.begin(loadGeneration, playable.url, playable.startPositionMs)
+                BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADFILE, playable.url)
+            }
             val metadataEntryID = mpv.loadFileWithEntryID(playable.url)
             metadataLoadIdentity.commandReturned(loadGeneration, metadataEntryID)
             reconcileSessionAudioPresetLocked()
+            loadTimingLedger.issued(metadataEntryID)
         }
+        issuedLine?.let { line -> DiagnosticsLog.log("player", line) }
         // START/FILE_LOADED can precede command return. Reconcile both arrival orders without
         // republishing tracks, rearming audio health, or issuing another native load command.
         refreshTracks(rearmHealth = false, metadataOnly = true)
@@ -2027,6 +2055,8 @@ class MpvPlayer private constructor(
         private const val PROP_PAUSE = "pause"
         private const val PROP_PAUSED_FOR_CACHE = "paused-for-cache"
         private const val PROP_DEMUXER_CACHE_TIME = "demuxer-cache-time"
+        private const val PROP_FILE_FORMAT = "file-format"
+        private const val PROP_DEMUXER_CACHE_STATE = "demuxer-cache-state"
         private const val PROP_TRACK_LIST = "track-list"
 
         // Runtime property names.

@@ -34,5 +34,6 @@ class BingeHandoffWiringContractTest {
         assertTrue(frame.contains("BingeHandoffTrace.recorder.mark(BingeHandoffMark.FRAME, url)"))
         assertTrue(frame.contains("delay(BINGE_HANDOFF_FINISH_MS)"))
         assertTrue(frame.contains("BingeHandoffTrace.recorder.finish(url)"))
+        assertTrue(screen.contains("    BingeHandoffFrameEffect(currentPlayable.url, playerState.startupEvidence)\n"))
     }
 }
