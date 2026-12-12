@@ -274,7 +274,14 @@ enum BingeSourceMemoryRaceContractTests {
                 expect(rank.last?.id == french.id, "known-foreign fallback remains exhaustible")
                 expect(StreamRanking.best(groups, continuity: nil, pin: ResolvedPin(addon: "Chosen"),
                     sticky: preference, preserveChosenRelease: true, desiredAudioLanguage: "en")?.id == rank.first?.id,
-                    "prepare and advance have the same language-compatible winner")
+                    "the release-preserving best and its ranked list share the language-compatible winner")
+                // Every automatic lane (prepare, preload, cold advance, episode panel, failover) ranks strictly.
+                let automatic = automaticNext(groups, anchor: preference, floor: nil, keep: false,
+                                              pin: ResolvedPin(addon: "Chosen"))
+                expect(automatic.first?.id == alternative.id,
+                       "automatic binge: the chosen audio language precedes the watched release and the pin, addonOrder=\(addonOrder)")
+                expect(automatic.last?.id == french.id,
+                       "automatic binge: the watched release in a foreign language stays a last fallback, addonOrder=\(addonOrder)")
                 expect(StreamRanking.best(groups, continuity: nil, pin: ResolvedPin(addon: "Chosen"),
                     sticky: preference)?.id == french.id, "fresh and explicit saved-pin selection remains unchanged")
             }
@@ -309,6 +316,8 @@ enum BingeSourceMemoryRaceContractTests {
         expect(nextEpisode([group("Debrid", [ep720, ep480])], floor: 1080).isEmpty,
                "with nothing at the floor, the viewer chooses from the source list")
         watchedReleaseKeepsTheBinge()
+        watchedHashReleaseKeepsTheBinge()
+        staleReleaseHintNeverOverridesTheAnchor()
         automaticFallbackKeepsClassAndFloor()
         automaticEpisodeAdmission()
         sameAddonSignatureStandsInForTheRelease()
@@ -480,10 +489,10 @@ enum BingeSourceMemoryRaceContractTests {
     }
 
     /// Owner rule, automatic binge: when the add-on and release being watched have the next episode, that row
-    /// leads every other add-on, whatever its cache state, source type, resolution, opaque group, add-on order or
-    /// continuity text. Only the viewer's own pin and a known foreign-audio claim come first. When the watched
-    /// release is missing, the binge falls back to the best qualifying source instead of stranding at the
-    /// source list, and add-on loyalty gives the watched add-on's other releases no special lead there.
+    /// leads every other add-on, whatever its cache state, source type, resolution, opaque group, add-on order,
+    /// pin or continuity text. Only a known foreign-audio claim comes first. When the watched release is missing,
+    /// the binge falls back to the best qualifying source instead of stranding at the source list, the viewer's
+    /// pin leads that fallback, and add-on loyalty gives the watched add-on's other releases no special lead.
     private static func watchedReleaseKeepsTheBinge() {
         let anchor = (addon: Optional("AIOStreams"), bingeGroup: Optional("rel-A"))
         let sameRelease = stream(#"{"url":"https://cdn.invalid/rel-a-1080.mkv","name":"Show S02E16 1080p WEB","behaviorHints":{"bingeGroup":"rel-A"}}"#)
@@ -505,8 +514,8 @@ enum BingeSourceMemoryRaceContractTests {
                        "owner rule: the watched add-on and release lead every other row, addonOrder=\(addonOrder)")
                 expect(ranked.count == 5, "every qualifying row stays reachable behind it, addonOrder=\(addonOrder)")
                 expect(automaticNext(groups, anchor: anchor, floor: 1080, keep: true, hint: hint,
-                                     pin: ResolvedPin(addon: "Comet"), cached: [cachedHash]).first?.id == hinted1080.id,
-                       "the viewer's own pin stays authoritative, addonOrder=\(addonOrder)")
+                                     pin: ResolvedPin(addon: "Comet"), cached: [cachedHash]).first?.id == sameRelease.id,
+                       "a pin on another add-on never pulls the binge off the watched release, addonOrder=\(addonOrder)")
                 if !addonOrder {
                     expect(automaticNext(groups, anchor: anchor, floor: 1080, keep: true, hint: hint,
                                          cached: [cachedHash], unhealthy: ["AIOStreams"]).first?.id == cached2160.id,
@@ -521,8 +530,66 @@ enum BingeSourceMemoryRaceContractTests {
                 expect(missing.first?.id == cached2160.id,
                        "watched release missing: source-type tier and cache order pick the fallback, not add-on loyalty")
             }
+            expect(automaticNext(rivals + [group("AIOStreams", [otherRelease])], anchor: anchor, floor: 1080, keep: true,
+                                 hint: hint, pin: ResolvedPin(addon: "Comet"), cached: [cachedHash]).first?.id == hinted1080.id,
+                   "watched release missing: the viewer's pin leads the fallback, addonOrder=\(addonOrder)")
             expect(automaticNext(rivals, anchor: anchor, floor: 1080, keep: true, cached: [cachedHash]).count == 3,
                    "watched add-on silent: the binge falls back instead of stranding, addonOrder=\(addonOrder)")
+        }
+        SourcePreferences.stub = StubPrefs()
+    }
+
+    /// The watched release often reaches the ranker as a hash row whose cache state is unknown: the next episode's
+    /// debrid check has not run, so the row looks like a raw torrent. It still leads; the resolver must prove its
+    /// debrid link (an uncached hash is refused) and the next qualifying row plays instead. A hash outside the
+    /// watched release still follows every non-P2P row.
+    private static func watchedHashReleaseKeepsTheBinge() {
+        let watchedHash = String(repeating: "a1", count: 20)
+        let watched = stream(#"{"infoHash":"\#(watchedHash)","fileIdx":6,"name":"Show S01E07 1080p WEB-DL","behaviorHints":{"bingeGroup":"R"}}"#)
+        let rivalDirect = stream(#"{"url":"https://debrid.invalid/b-1080.mkv","name":"[RD+] Show S01E07 1080p WEB-DL"}"#)
+        let otherHash = stream(#"{"infoHash":"\#(String(repeating: "c7", count: 20))","fileIdx":6,"name":"Show S01E07 1080p WEB-DL","behaviorHints":{"bingeGroup":"Q"}}"#)
+        let anchor = (addon: Optional("A"), bingeGroup: Optional("R"))
+        expect(StreamRanking.isPeerToPeer(watched), "fixture: with no cache state the watched hash looks peer to peer")
+        for addonOrder in [false, true] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            for groups in [[group("B", [rivalDirect]), group("A", [watched])],
+                           [group("A", [watched]), group("B", [rivalDirect])]] {
+                expect(automaticNext(groups, anchor: anchor, floor: 1080, keep: true).map(\.id) == [watched.id, rivalDirect.id],
+                       "the watched release leads as a hash of unknown cache state, the other add-on stays next, addonOrder=\(addonOrder)")
+                expect(automaticNext(groups, anchor: anchor, floor: 1080, keep: true, cached: [watchedHash]).first?.id == watched.id,
+                       "the watched release leads as a confirmed cached hash, addonOrder=\(addonOrder)")
+                expect(automaticNext(groups, anchor: anchor, floor: 1080, keep: true,
+                                     pin: ResolvedPin(addon: "B")).first?.id == watched.id,
+                       "a pin on another add-on never pulls the binge off a watched hash release, addonOrder=\(addonOrder)")
+            }
+            expect(automaticNext([group("C", [otherHash]), group("B", [rivalDirect])], anchor: anchor, floor: 1080,
+                                 keep: true).map(\.id) == [rivalDirect.id, otherHash.id],
+                   "a hash outside the watched release still follows every non-P2P row, addonOrder=\(addonOrder)")
+        }
+        SourcePreferences.stub = StubPrefs()
+    }
+
+    /// A release hint the detail page or Continue Watching remembered from before an in-player switch must never
+    /// name the watched release when the anchored add-on carries no such group, and it earns no bonus there.
+    private static func staleReleaseHintNeverOverridesTheAnchor() {
+        let hint = "show s01e07 1080p web"
+        let anchored = stream(#"{"url":"https://cdn.invalid/a-1080.mkv","name":"Show S01E08 1080p WEB"}"#)
+        let left = stream(#"{"url":"https://cdn.invalid/b-1080.mkv","name":"Show S01E08 1080p WEB","behaviorHints":{"bingeGroup":"B|old"}}"#)
+        let ownGroup = stream(#"{"url":"https://cdn.invalid/a-pack-1080.mkv","name":"Show S01E08 1080p WEB","behaviorHints":{"bingeGroup":"A|pack"}}"#)
+        let ownRemux = stream(#"{"url":"https://cdn.invalid/a-remux-2160.mkv","name":"Show S01E08 2160p REMUX"}"#)
+        let anchor = (addon: Optional("A"), bingeGroup: String?.none)
+        for addonOrder in [false, true] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            for groups in [[group("B", [left]), group("A", [anchored])], [group("A", [anchored]), group("B", [left])]] {
+                expect(automaticNext(groups, anchor: anchor, floor: 1080, keep: true, hint: hint,
+                                     binge: "B|old").first?.id == anchored.id,
+                       "a stale release hint from an add-on the viewer left never outranks the anchored add-on, addonOrder=\(addonOrder)")
+            }
+            expect(automaticNext([group("A", [ownRemux, ownGroup])], anchor: anchor, floor: 1080, keep: true,
+                                 binge: "A|pack").first?.id == ownGroup.id,
+                   "a release hint the anchored add-on carries still names its release, addonOrder=\(addonOrder)")
         }
         SourcePreferences.stub = StubPrefs()
     }

@@ -54,8 +54,8 @@ import Foundation
                                 languageCompatible: false, otherLanguageCompatible: true,
                                 instant: true, otherInstant: false),
                      "the chosen audio language still comes first")
-        // Automatic next-episode order: the watched add-on and release lead the generic rank, but only after the
-        // chosen audio language, the watched source class and the viewer's pin.
+        // Automatic next-episode order: after the chosen audio language, the watched add-on and release lead the
+        // watched source class, the viewer's pin and the generic rank. Android ranks in the same order.
         func automatic(_ a: (language: Bool, instant: Bool, pinned: Bool, watched: Bool, rank: Int, offset: Int),
                        _ b: (language: Bool, instant: Bool, pinned: Bool, watched: Bool, rank: Int, offset: Int)) -> Bool {
             P.precedesAutomatic(languageCompatible: a.language, instant: a.instant, pinned: a.pinned, watched: a.watched,
@@ -67,10 +67,14 @@ import Foundation
                      "the watched release beats any generic cache, tier or quality score")
         precondition(automatic((true, true, false, false, 2, 1), (true, true, false, false, 1, 0)),
                      "without the watched release the generic rank decides")
-        precondition(automatic((true, true, true, false, 1, 1), (true, true, false, true, 1, 0)),
-                     "the viewer's pin stays authoritative")
-        precondition(automatic((true, true, false, false, 1, 1), (true, false, true, true, 100_000, 0)),
-                     "after a non-P2P episode a non-P2P row beats a pinned, watched raw torrent")
+        precondition(automatic((true, true, false, true, 1, 1), (true, true, true, false, 1, 0)),
+                     "the watched release leads the viewer's pin on another add-on")
+        precondition(automatic((true, true, true, false, 1, 1), (true, true, false, false, 100_000, 0)),
+                     "the viewer's pin leads the fallback")
+        precondition(automatic((true, false, false, true, 1, 1), (true, true, false, false, 100_000, 0)),
+                     "the watched release leads as a hash of unknown cache state; the resolver proves its debrid link")
+        precondition(automatic((true, true, false, false, 1, 1), (true, false, true, false, 100_000, 0)),
+                     "after a non-P2P episode a non-P2P row beats a pinned raw torrent outside the watched release")
         precondition(automatic((true, false, false, false, 1, 1), (false, true, true, true, 100_000, 0)),
                      "the chosen audio language comes first")
         precondition(automatic((true, true, false, true, 1, 0), (true, true, false, true, 1, 1)),
