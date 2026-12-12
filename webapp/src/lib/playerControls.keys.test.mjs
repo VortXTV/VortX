@@ -160,6 +160,22 @@ test("Ends at follows the playback rate and keeps moving while paused; credits a
   ui.dispose();
 });
 
+test("playback updates leave an unchanged label alone, so a focused label is not read out again", () => {
+  reset();
+  const ui = mount();
+  const button = ui.label();
+  const writes = [];
+  const setAttribute = button.setAttribute.bind(button);
+  button.setAttribute = (name, value) => { writes.push(name); setAttribute(name, value); };
+  for (const time of [601, 602, 603]) {
+    ui.video.currentTime = time;
+    ui.video.dispatchEvent(new Event("timeupdate"));
+  }
+  assert.deepEqual(writes, [], "the total and its spoken form did not change");
+  assert.equal(button.getAttribute("aria-label"), "Total time 50 minutes");
+  ui.dispose();
+});
+
 test("a live stream keeps a plain label", () => {
   reset();
   const ui = mount({ duration: Number.POSITIVE_INFINITY });

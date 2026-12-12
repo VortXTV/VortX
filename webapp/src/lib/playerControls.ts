@@ -144,6 +144,18 @@ function refocus(menu: HTMLElement, item: { action: string; value: string } | nu
     ?.focus({ preventScroll: true });
 }
 
+/** Set an element's text only when it changed. */
+function setText(node: HTMLElement, text: string): void {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+/** Set (or, for null, remove) an element's accessible name only when it changed. */
+function setLabel(node: HTMLElement, label: string | null): void {
+  if (node.getAttribute("aria-label") === label) return;
+  if (label === null) node.removeAttribute("aria-label");
+  else node.setAttribute("aria-label", label);
+}
+
 /** mm:ss, or h:mm:ss past an hour. NaN/Infinity render as a stable placeholder. */
 function fmt(sec: number): string {
   if (!isFinite(sec) || sec < 0) return "0:00";
@@ -229,7 +241,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-menu" id="pl-menu-subs" role="menu" hidden></div>
       <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>
       <div class="pl-timing-notice" id="pl-timing-notice" role="status" aria-live="polite" hidden></div>
-      <div class="pl-rate-pill" id="pl-rate" role="status" aria-live="polite" style="position:absolute;top:1.5rem;left:50%;transform:translateX(-50%);z-index:5;padding:0.4rem 0.9rem;border-radius:999px;background:rgba(20,18,16,0.92);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:0.9rem;font-variant-numeric:tabular-nums;pointer-events:none" hidden></div>
+      <div class="pl-rate-pill" id="pl-rate" role="status" aria-live="polite" style="position:absolute;top:4.5rem;left:50%;transform:translateX(-50%);z-index:5;padding:0.4rem 0.9rem;border-radius:999px;background:rgba(20,18,16,0.92);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:0.9rem;font-variant-numeric:tabular-nums;pointer-events:none" hidden></div>
       ${ctx.onSubtitleFile ? '<input class="pl-subfile" id="pl-subfile" type="file" hidden tabindex="-1" aria-hidden="true">' : ""}`;
   host.appendChild(stageRoot);
   // Set the (untrusted, add-on-supplied) title as plain text so it can never be reinterpreted as HTML.
@@ -377,21 +389,21 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       clockStyle,
       deviceLocalTime,
     );
-    timeLabelEl.textContent = label?.text ?? fmt(video.duration);
-    if (label) timeLabelEl.setAttribute("aria-label", label.accessibility);
-    else timeLabelEl.removeAttribute("aria-label");
+    // Written only on a change: this runs several times a second, and a screen reader may read a focused
+    // control again whenever its name is rewritten.
+    setText(timeLabelEl, label?.text ?? fmt(video.duration));
+    setLabel(timeLabelEl, label?.accessibility ?? null);
     creditsEl.hidden = !label?.credits;
-    creditsEl.textContent = label?.credits ?? "";
-    if (label?.creditsAccessibility) creditsEl.setAttribute("aria-label", label.creditsAccessibility);
-    else creditsEl.removeAttribute("aria-label");
+    setText(creditsEl, label?.credits ?? "");
+    setLabel(creditsEl, label?.creditsAccessibility ?? null);
   };
   const renderClock = () => {
     const on = getSettings().showClock;
     clockEl.hidden = !on;
     if (!on) return;
     const clock = clockLabel(Date.now(), clockStyle, deviceLocalTime);
-    clockEl.textContent = clock.text;
-    clockEl.setAttribute("aria-label", clock.accessibility);
+    setText(clockEl, clock.text);
+    setLabel(clockEl, clock.accessibility);
   };
   // Ends at and the clock follow the wall clock, so while either shows they are redrawn every second (playback's
   // own time updates stop while paused).
