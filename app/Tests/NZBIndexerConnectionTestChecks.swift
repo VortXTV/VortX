@@ -165,10 +165,11 @@ private actor FixtureIndexer {
         let rss = Data((bodies["rssOne"] as? String ?? "").utf8)
         let indexer = FixtureIndexer([.http(status: 200, body: caps), .http(status: 200, body: rss)])
         let secret = "super-secret-key-123"
+        let earlier = DiagnosticsLog.lines.count
         _ = try await NZBIndexerConnectionTest.run(endpoint: "https://indexer.example/api", apiKey: secret) { url, _ in await indexer.answer(url) }
-        let lines = DiagnosticsLog.lines.filter { $0.contains("indexer test") }
-        check(lines.count >= 1 && lines.allSatisfy { $0.contains("host=indexer.example") && $0.contains("result=working") },
-              "diagnostics name the host and the result")
+        let lines = DiagnosticsLog.lines.dropFirst(earlier)
+        check(lines.count == 1 && lines.allSatisfy { $0.contains("indexer test host=indexer.example result=working requests=caps,search") },
+              "one diagnostics line names the host, the result and the requests")
         check(DiagnosticsLog.lines.allSatisfy { !$0.contains(secret) && !$0.contains("apikey") && !$0.contains("/api?") },
               "diagnostics never carry the key or a request URL")
 
@@ -186,7 +187,8 @@ private actor FixtureIndexer {
         do { _ = try await task.value; check(false, "a cancelled test reports nothing") }
         catch is CancellationError { check(true, "a cancelled test reports nothing") }
         catch { check(false, "a cancelled test reports nothing (\(error))") }
-        check(await slow.urls.count == 1, "a cancelled test sends no further request")
+        let slowRequests = await slow.urls.count
+        check(slowRequests == 1, "a cancelled test sends no further request")
 
         // The whole test shares one time budget: a request that would start after it has run out is never sent.
         let budget = FixtureIndexer([.http(status: 503, body: Data()), .http(status: 200, body: rss)])
@@ -195,7 +197,8 @@ private actor FixtureIndexer {
             try await Task.sleep(for: .milliseconds(120))
             return reply
         }
-        check(report.outcome == .timedOut && (await budget.urls.count) == 1, "the time budget is shared by both requests")
+        let budgetRequests = await budget.urls.count
+        check(report.outcome == .timedOut && budgetRequests == 1, "the time budget is shared by both requests")
     }
 
     // MARK: - Helpers
