@@ -184,7 +184,7 @@ internal class NativeCatalogRepository(
         val type: String get() = catalog.getString("type")
         val id: String get() = catalog.getString("id")
         val title: String get() = catalog.optString("name", id)
-        val key: String get() = "${addon.transportUrl}|$type|$id"
+        val key: String get() = com.vortx.android.home.CatalogLayoutKey.of(addon.transportUrl, type, id)
         val extras: List<JSONObject> get() = catalog.optJSONArray("extra").objects()
         fun accepts(name: String) = extras.any { it.getString("name") == name }
         fun request(extra: List<Pair<String, String>> = emptyList()) = VortxResourceRequest(VortxResourceRequest.Resource.CATALOG, type, id, extra)

@@ -38,6 +38,48 @@ enum CatalogRowMutationContract {
     }
 }
 
+/// The one Home catalog identity every platform shares (test-fixtures/catalog-key.json): the add-on's
+/// transport URL, the catalog type and the catalog id joined by `separator`, kept exactly as the add-on
+/// wrote them. CoreBridge.catalogKey builds the same string; Android builds it in CatalogLayoutKey.of.
+enum CatalogLayoutKey {
+    static let separator = "|"
+
+    static func make(base: String, type: String, id: String) -> String {
+        "\(base)\(separator)\(type)\(separator)\(id)"
+    }
+
+    /// The index in `bases` of the add-on that owns `key`: the longest transport URL the key starts with
+    /// and the separator follows. Splitting on the first separator is wrong, because configured add-on
+    /// URLs can hold the separator themselves.
+    static func ownerIndex(of key: String, bases: [String]) -> Int? {
+        var best: (index: Int, length: Int)?
+        for (index, base) in bases.enumerated() where !base.isEmpty && key.hasPrefix(base + separator) {
+            if best == nil || base.count > (best?.length ?? 0) { best = (index, base.count) }
+        }
+        return best?.index
+    }
+}
+
+/// Pure layout rules shared by the Home board, the catalog editor and the Android port.
+enum CatalogLayoutContract {
+    /// Hidden keys drop out; saved keys lead in saved order (the first copy wins); the rest keep `keys` order.
+    static func arranged(_ keys: [String], hidden: Set<String>, order: CatalogOrderSnapshot) -> [String] {
+        keys.filter { !hidden.contains($0) }.enumerated().sorted { lhs, rhs in
+            let left = order.rank(lhs.element), right = order.rank(rhs.element)
+            return left != right ? left < right : lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    /// Each add-on's catalogs together in add-on order; catalogs of an add-on that is gone keep their order last.
+    static func groupedByAddon(_ keys: [String], bases: [String]) -> [String] {
+        keys.enumerated().sorted { lhs, rhs in
+            let left = CatalogLayoutKey.ownerIndex(of: lhs.element, bases: bases) ?? Int.max
+            let right = CatalogLayoutKey.ownerIndex(of: rhs.element, bases: bases) ?? Int.max
+            return left != right ? left < right : lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+}
+
 #if !PORTRAIT_ADAPTIVE_LAYOUT_CONTRACT_ONLY
 
 /// Per-device catalog customization (#0.3.8 add-on manager): which catalog rows show on Home and in
@@ -673,20 +715,10 @@ struct CatalogManagerView: View {
     /// Reorder every catalog grouped by its add-on, in the add-on (priority) order, so each add-on's
     /// catalogs sit together. Catalogs of an add-on not currently installed keep their relative order at
     /// the end. (Owner request: rearrange catalogs based on add-on order.)
+    /// Ownership matches the whole transport URL, so a configured add-on whose URL holds the key separator
+    /// still groups with its own catalogs.
     private func groupByAddonOrder() {
-        var addonIndex: [String: Int] = [:]
-        for (i, addon) in core.addons.enumerated() { addonIndex[addon.transportUrl] = i }
-        let sorted = ordered.enumerated().sorted { a, b in
-            let ia = addonIndex[Self.base(of: a.element.key)] ?? Int.max
-            let ib = addonIndex[Self.base(of: b.element.key)] ?? Int.max
-            return ia != ib ? ia < ib : a.offset < b.offset
-        }.map(\.element.key)
-        prefs.reorder(sorted)
-    }
-
-    /// The add-on transport URL embedded in a catalog key (`base|type|id`).
-    private static func base(of key: String) -> String {
-        key.components(separatedBy: "|").first ?? key
+        prefs.reorder(CatalogLayoutContract.groupedByAddon(ordered.map(\.key), bases: core.addons.map(\.transportUrl)))
     }
 }
 
