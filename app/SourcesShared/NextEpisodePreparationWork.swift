@@ -227,11 +227,17 @@ enum PreloadProviderRotation {
 
 /// Shared source and phase budgets for tvOS and iOS/macOS next-episode preparation.
 enum NextEpisodePreparationBudget {
+    /// Background preparation's window for the remembered add-on, inside its attempt deadline.
     static let wantedAddonFetchBudget: TimeInterval = 40
     static let attemptTimeout = wantedAddonFetchBudget + wantedAddonResolutionReserve
+    /// The viewer is waiting during a cold advance. The remembered add-on gets at most this much of the
+    /// episode resolution budget, so about 40 of its 65 s stay for resolving and starting the source.
+    static let foregroundWantedAddonFetchBudget: TimeInterval = 25
+    /// The settlement window of a foreground (cold) episode resolution. Every caller is a cold advance or an
+    /// in-player alternatives fill measured from `EpisodeResolutionBudget.startedAt`.
     static func sourceWindow(wantedAddon: String?, ordinary: TimeInterval) -> TimeInterval {
         guard let wantedAddon, !wantedAddon.isEmpty else { return ordinary }
-        return max(ordinary, wantedAddonFetchBudget)
+        return max(ordinary, foregroundWantedAddonFetchBudget)
     }
 
     static let addonConcurrencyLimit = 5
