@@ -1,0 +1,307 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
+
+// The web player chrome's time label, clock, keyboard reveal, press and hold speed and wheel, driven through
+// the real controls on a small DOM with a hand-run timer queue and a fixed clock (UTC), so each test checks
+// what the viewer sees and what the video is asked to do.
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+      const candidate = new URL(specifier + ".ts", context.parentURL);
+      if (existsSync(fileURLToPath(candidate))) return { url: candidate.href, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+
+process.env.TZ = "UTC";
+const NOW = Date.UTC(2026, 11, 13, 21, 0, 0);
+let now = NOW;
+Date.now = () => now;
+
+globalThis.HTMLElement = class extends EventTarget {};
+const dom = createFakeDom({ Base: globalThis.HTMLElement });
+globalThis.document = dom.document;
+dom.document.documentElement.style = { setProperty() {}, removeProperty() {} };
+const store = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (store.has(k) ? store.get(k) : null),
+  setItem: (k, v) => store.set(k, String(v)),
+  removeItem: (k) => store.delete(k),
+};
+
+/** Timers run only when a test says so. */
+let timers = new Map();
+let nextTimer = 1;
+globalThis.window = {
+  setTimeout(fn, ms) { const id = nextTimer++; timers.set(id, { fn, ms }); return id; },
+  clearTimeout(id) { timers.delete(id); },
+};
+const pending = (ms) => [...timers.entries()].filter(([, t]) => ms === undefined || t.ms === ms);
+const fire = (ms) => {
+  const due = pending(ms);
+  assert.ok(due.length > 0, `a ${ms} ms timer is waiting`);
+  for (const [id, t] of due) { timers.delete(id); t.fn(); }
+};
+/** Fire every waiting timer of no more than a second, as a second of wall time passing does. */
+const tick = () => { for (const [id, t] of pending()) if (t.ms <= 1000) { timers.delete(id); t.fn(); } };
+
+const { mountControls } = await import("./playerControls.ts");
+const { getSettings, updateSettings } = await import("./settings.ts");
+const label = await import("./playerTimeLabel.ts");
+const style = label.clockStyleFor();
+const at = (hour, minute) => label.formatClock(hour, minute, style);
+
+class FakeVideo extends EventTarget {
+  currentTime = 600; duration = 3000; paused = false; muted = false; volume = 0.5; playbackRate = 1; style = {};
+  textTracks = [];
+  buffered = { length: 0, start: () => 0, end: () => 0 };
+  play() { this.paused = false; this.dispatchEvent(new Event("play")); return Promise.resolve(); }
+  pause() { if (this.paused) return; this.paused = true; this.dispatchEvent(new Event("pause")); }
+}
+
+function mount({ segments = [], paused = false, duration = 3000 } = {}) {
+  timers = new Map();
+  now = NOW;
+  store.delete("vortx.web.player.volume.v2");
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  const video = new FakeVideo();
+  video.paused = paused;
+  video.duration = duration;
+  const controller = mountControls(host, video, { title: "Clock", skipStep: 10, skipSegments: segments, onSelectSubtitle() {} });
+  const stage = host.querySelector("#pl-stage");
+  return {
+    host, video, controller, stage,
+    label: () => host.querySelector("#pl-dur"),
+    credits: () => host.querySelector("#pl-credits"),
+    clock: () => host.querySelector("#pl-clock"),
+    pill: () => host.querySelector("#pl-rate"),
+    hidden: () => stage.classList.contains("pl-hidden"),
+    pointer(type, init = {}) {
+      const event = new FakeEvent(type, { bubbles: true, button: 0, isPrimary: true, pointerId: 1, clientX: 50, clientY: 50, ...init });
+      (init.target ?? stage).dispatchEvent(event);
+      return event;
+    },
+    wheel(init) {
+      const event = new FakeEvent("wheel", { bubbles: true, deltaX: 0, deltaY: 0, deltaMode: 0, ...init });
+      (init.target ?? stage).dispatchEvent(event);
+      return event;
+    },
+    dispose() { controller.dispose(); host.remove(); },
+  };
+}
+
+function reset() {
+  updateSettings({ timeLabelMode: "total", showClock: false, holdSpeed: 2 });
+}
+
+test("the time label is a button that cycles Total, Time left and Ends at, and remembers the choice", () => {
+  reset();
+  const ui = mount();
+  const button = ui.label();
+  assert.equal(button.localName, "button", "Enter and the remote's OK press it like any control");
+  assert.equal(button.getAttribute("type"), "button");
+  assert.equal(button.getAttribute("title"), label.TIME_LABEL_COPY.LABEL_HINT);
+  assert.equal(button.textContent, "50:00");
+  assert.equal(button.getAttribute("aria-label"), "Total time 50 minutes");
+
+  button.click();
+  assert.equal(button.textContent, "-40:00");
+  assert.equal(button.getAttribute("aria-label"), "Time left 40 minutes");
+  assert.equal(getSettings().timeLabelMode, "remaining");
+
+  button.click();
+  assert.equal(button.textContent, `Ends ${at(21, 40)}`);
+  assert.equal(button.getAttribute("aria-label"), `Ends at ${at(21, 40)}`);
+  assert.equal(getSettings().timeLabelMode, "endsAt");
+
+  button.click();
+  assert.equal(button.textContent, "50:00");
+  assert.equal(getSettings().timeLabelMode, "total");
+  ui.dispose();
+
+  updateSettings({ timeLabelMode: "remaining" });
+  const again = mount();
+  assert.equal(again.label().textContent, "-40:00", "a new player opens on the remembered mode");
+  again.dispose();
+});
+
+test("Ends at follows the playback rate and keeps moving while paused; credits ahead get their own time", () => {
+  reset();
+  updateSettings({ timeLabelMode: "endsAt" });
+  const ui = mount({ segments: [{ kind: "intro", start: 30, end: 90 }, { kind: "credits", start: 2520, end: 2600 }] });
+  assert.equal(ui.label().textContent, `Ends ${at(21, 40)}`);
+  assert.equal(ui.credits().hidden, false);
+  assert.equal(ui.credits().textContent, `Credits ${at(21, 32)}`);
+  assert.equal(ui.credits().getAttribute("aria-label"), `Credits start at ${at(21, 32)}`);
+
+  ui.video.playbackRate = 2;
+  ui.video.dispatchEvent(new Event("ratechange"));
+  assert.equal(ui.label().textContent, `Ends ${at(21, 20)}`, "at double speed it ends sooner");
+  assert.equal(ui.credits().textContent, `Credits ${at(21, 16)}`);
+
+  ui.video.pause();
+  now += 5 * 60_000;
+  tick();
+  assert.equal(ui.label().textContent, `Ends ${at(21, 25)}`, "paused, the end time moves with the clock");
+
+  ui.video.currentTime = 2600;
+  ui.video.dispatchEvent(new Event("timeupdate"));
+  assert.equal(ui.credits().hidden, true, "no credits time once the credits have started");
+
+  ui.label().click();
+  assert.equal(ui.credits().hidden, true, "Total shows no credits time");
+  ui.dispose();
+});
+
+test("a live stream keeps a plain label", () => {
+  reset();
+  const ui = mount({ duration: Number.POSITIVE_INFINITY });
+  assert.equal(ui.label().textContent, "0:00");
+  ui.dispose();
+});
+
+test("the clock shows the time of day when it is on, and follows the setting", () => {
+  reset();
+  const ui = mount();
+  assert.equal(ui.clock().hidden, true, "off by default");
+  updateSettings({ showClock: true });
+  assert.equal(ui.clock().hidden, false);
+  assert.equal(ui.clock().textContent, at(21, 0));
+  assert.equal(ui.clock().getAttribute("aria-label"), `Current time ${at(21, 0)}`);
+  now += 61_000;
+  tick();
+  assert.equal(ui.clock().textContent, at(21, 1), "it keeps time");
+  updateSettings({ showClock: false });
+  assert.equal(ui.clock().hidden, true);
+  ui.dispose();
+});
+
+test("any key shows the bar and restarts the three second wait; a key another layer handled does not", () => {
+  reset();
+  const ui = mount();
+  fire(3000);
+  assert.equal(ui.hidden(), true, "the bar hides after three seconds of playback");
+
+  dom.document.body.dispatchEvent(keydown("x"));
+  assert.equal(ui.hidden(), false, "a key shows it");
+  assert.equal(pending(3000).length, 1, "and starts one new wait");
+  fire(3000);
+  assert.equal(ui.hidden(), true);
+
+  const handled = keydown("Unidentified", { keyCode: 461 });
+  handled.preventDefault();
+  dom.document.body.dispatchEvent(handled);
+  assert.equal(ui.hidden(), true, "a TV BACK the remote layer already handled leaves the bar hidden");
+  ui.dispose();
+});
+
+test("press and hold plays at the hold speed with a pill, and letting go restores the speed without pausing", () => {
+  reset();
+  const ui = mount();
+  ui.video.playbackRate = 1.25;
+  ui.pointer("pointerdown");
+  assert.equal(ui.video.playbackRate, 1.25, "nothing changes before the hold delay");
+  fire(450);
+  assert.equal(ui.video.playbackRate, 2);
+  assert.equal(ui.pill().hidden, false);
+  assert.equal(ui.pill().textContent, "2x");
+  assert.equal(ui.pill().getAttribute("aria-label"), "Playing at 2 times speed");
+
+  ui.pointer("pointerup");
+  ui.stage.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+  assert.equal(ui.video.playbackRate, 1.25, "the speed before the hold comes back");
+  assert.equal(ui.pill().hidden, true);
+  assert.equal(ui.video.paused, false, "the click that ends a hold does not pause");
+
+  ui.stage.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+  assert.equal(ui.video.paused, true, "a plain click still pauses");
+  ui.video.play();
+
+  updateSettings({ holdSpeed: 3 });
+  ui.pointer("pointerdown");
+  fire(450);
+  assert.equal(ui.video.playbackRate, 3, "the chosen hold speed");
+  ui.pointer("pointercancel");
+  assert.equal(ui.video.playbackRate, 1.25, "a cancelled pointer also lets go");
+
+  ui.pointer("pointerdown");
+  ui.pointer("pointermove", { clientX: 90 });
+  assert.equal(pending(450).length, 0, "moving away first is not a hold");
+
+  ui.pointer("pointerdown", { button: 2 });
+  assert.equal(pending(450).length, 0, "only the main button holds");
+  ui.pointer("pointerdown", { target: ui.label() });
+  assert.equal(pending(450).length, 0, "a hold on a control is the control's");
+
+  ui.video.pause();
+  ui.pointer("pointerdown");
+  assert.equal(pending(450).length, 0, "not while paused");
+  ui.dispose();
+
+  const live = mount({ duration: Number.POSITIVE_INFINITY });
+  live.pointer("pointerdown");
+  assert.equal(pending(450).length, 0, "not on a live stream");
+  live.dispose();
+});
+
+test("a hold that is still going when the player closes gives the speed back", () => {
+  reset();
+  const ui = mount();
+  ui.pointer("pointerdown");
+  fire(450);
+  assert.equal(ui.video.playbackRate, 2);
+  ui.dispose();
+  assert.equal(ui.video.playbackRate, 1);
+});
+
+test("the wheel seeks by the skip step, Shift and the wheel changes the volume, and an open menu keeps its wheel", () => {
+  reset();
+  const ui = mount();
+  const up = ui.wheel({ deltaY: -100 });
+  assert.equal(up.defaultPrevented, true, "the page does not scroll under the player");
+  assert.equal(ui.video.currentTime, 610, "wheel up goes forward one skip step");
+  ui.wheel({ deltaY: 100, target: ui.host.querySelector("#pl-play") });
+  assert.equal(ui.video.currentTime, 600, "over the bar too");
+  ui.wheel({ deltaY: 3, deltaMode: 1 });
+  assert.equal(ui.video.currentTime, 590, "a line-based wheel notch is one step");
+  for (const delta of [30, 30, 30]) ui.wheel({ deltaY: delta });
+  assert.equal(ui.video.currentTime, 590, "a trackpad's small movements add up first");
+  ui.wheel({ deltaY: 30 });
+  assert.equal(ui.video.currentTime, 580);
+
+  ui.wheel({ deltaY: -100, shiftKey: true });
+  assert.equal(ui.video.volume, 0.55);
+  ui.wheel({ deltaX: 100, shiftKey: true });
+  assert.equal(ui.video.volume, 0.5, "Shift turns some wheels sideways; that still changes the volume");
+  assert.equal(ui.video.currentTime, 580, "and does not seek");
+  ui.video.volume = 0.05;
+  ui.wheel({ deltaY: 100, shiftKey: true });
+  assert.equal(ui.video.volume, 0);
+  assert.equal(ui.video.muted, true);
+  ui.wheel({ deltaY: -100, shiftKey: true });
+  assert.equal(ui.video.muted, false, "turning it up unmutes");
+
+  ui.wheel({ deltaY: -100, ctrlKey: true });
+  assert.equal(ui.video.currentTime, 580, "Ctrl and the wheel stay the browser's zoom");
+
+  ui.host.querySelector("#pl-settings-btn").click();
+  const inMenu = ui.wheel({ deltaY: 100, target: ui.host.querySelector("#pl-menu-settings") });
+  assert.equal(inMenu.defaultPrevented, false, "an open menu scrolls itself");
+  assert.equal(ui.video.currentTime, 580);
+  ui.dispose();
+
+  const live = mount({ duration: Number.POSITIVE_INFINITY });
+  live.video.currentTime = 50;
+  live.wheel({ deltaY: -100 });
+  assert.equal(live.video.currentTime, 50, "a live stream does not seek");
+  live.wheel({ deltaY: -100, shiftKey: true });
+  assert.equal(live.video.volume, 0.55, "but the volume still changes");
+  live.dispose();
+});
