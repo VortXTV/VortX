@@ -172,10 +172,11 @@ object StreamRanking {
         keepInstantSource: Boolean = false,
         automaticBinge: Boolean = keepInstantSource,
     ): StreamSource? {
-        val filtered = applyUserFilters(
-            if (automaticBinge || keepInstantSource) bingeGroups(groups, sticky, keepInstantSource) else groups,
-            prefs,
-        )
+        if (automaticBinge || keepInstantSource) {
+            return rankedCandidates(groups, continuity, binge, pin, sticky, providerPenalty, prefs, releases,
+                keepInstantSource, automaticBinge).firstOrNull()
+        }
+        val filtered = applyUserFilters(groups, prefs)
         if (prefs.useAddonOrder) {
             if (pin != null) firstPinned(filtered, pin)?.let { return it }
             return firstPlayable(filtered, releases)
@@ -211,10 +212,8 @@ object StreamRanking {
         keepInstantSource: Boolean = false,
         automaticBinge: Boolean = keepInstantSource,
     ): List<StreamSource> {
-        val filtered = applyUserFilters(
-            if (automaticBinge || keepInstantSource) bingeGroups(groups, sticky, keepInstantSource) else groups,
-            prefs,
-        )
+        val binged = automaticBinge || keepInstantSource
+        val filtered = applyUserFilters(if (binged) bingeGroups(groups, sticky, keepInstantSource) else groups, prefs)
         val pairs = playablePairs(filtered)
         val ordered: List<StreamSource> = if (prefs.useAddonOrder) {
             val inOrder = knownDeadLast(pairs.map { it.stream }, releases)
@@ -239,7 +238,14 @@ object StreamRanking {
                 .map { it.second }
         }
         val seenHandles = HashSet<String>()
-        return ordered.filter { seenHandles.add(handleOf(it)) }
+        val distinct = ordered.filter { seenHandles.add(handleOf(it)) }
+        if (!binged) return distinct
+        // The watched add-on and release lead; every other admitted source keeps its rank behind them.
+        val watched = pairs.filter { continuesWatchedRelease(it.stream, it.addon, sticky, binge, continuity) }
+            .mapTo(HashSet()) { it.stream }
+        if (watched.isEmpty()) return distinct
+        val (lead, rest) = distinct.partition { it in watched }
+        return lead + rest
     }
 
     /// The full ranked candidate list, best-first, de-duplicated by playable handle and capped per add-on
@@ -430,24 +436,64 @@ object StreamRanking {
 
     private data class PlayablePair(val addon: String, val stream: StreamSource)
 
-    /** Apply continuity before pins, source type weights, add-on order and retry deduplication.
-     * A missing match returns control to the viewer. Manual lists never go through this filter.
-     * Unknown labels can still be checked by the player after the first frame.
+    /**
+     * Whether an automatic binge pick may use [source]: the watched class (instant playback never trades down to a
+     * raw peer-to-peer torrent) and the quality floor (never below the watched resolution). The watched add-on
+     * and release are an order ([continuesWatchedRelease]), not a filter, so a missing release falls back to
+     * any source that keeps the class and floor; only when nothing qualifies does the viewer choose. Manual lists
+     * never go through this. Unknown labels are admitted and checked by the player after the first frame.
      */
     fun admitsBingeSource(
         source: StreamSource,
-        addon: String,
         sticky: SeriesSourceSticky.Preference?,
         keepInstantSource: Boolean,
     ): Boolean {
         if ((keepInstantSource || sticky?.keepsInstantSource == true) && isPeerToPeer(source)) return false
-        val wanted = sticky?.addon?.trim()?.takeIf { it.isNotEmpty() }
-        if (wanted != null && (!wanted.equals(addon.trim(), true) || !wanted.equals(source.addon.trim(), true))) return false
-        val group = sticky?.bingeGroup?.takeIf { it.isNotBlank() }
-        if (group != null && source.bingeGroup != group) return false
         val floor = sticky?.resolution ?: return true
         val label = knownResolution(source) ?: return true
         return label >= floor
+    }
+
+    /**
+     * Whether [source] continues the watched add-on and release: the watched add-on, and the same bingeGroup when
+     * one is known, else the same release signature as the watched [continuity] text (resolution, flavor, codec
+     * and dynamic range). With no watched add-on only a bingeGroup can name the release. Mirrors Apple
+     * `ChosenReleaseContinuityPolicy` priority 3.
+     */
+    fun continuesWatchedRelease(
+        source: StreamSource,
+        addon: String,
+        sticky: SeriesSourceSticky.Preference?,
+        binge: String?,
+        continuity: String?,
+    ): Boolean {
+        val wanted = sticky?.addon?.trim()?.takeIf { it.isNotEmpty() }
+        if (wanted != null && (!wanted.equals(addon.trim(), true) || !wanted.equals(source.addon.trim(), true))) return false
+        val group = sticky?.bingeGroup?.takeIf { it.isNotBlank() } ?: binge?.takeIf { it.isNotBlank() }
+        if (group != null) return source.bingeGroup == group
+        if (wanted == null) return false
+        val watched = releaseSignature(continuity) ?: return true
+        return releaseSignature(qualityText(source)) == watched
+    }
+
+    /** The release traits a bingeGroup-less add-on keeps across episodes; null when the text names no resolution. */
+    private data class ReleaseSignature(val resolution: Int, val flavor: String, val codec: String?, val range: String)
+
+    private fun releaseSignature(text: String?): ReleaseSignature? {
+        val t = text?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        val resolution = knownResolution(t) ?: return null
+        val flavor = when {
+            t.contains("remux") -> "remux"
+            t.contains("bluray") || t.contains("blu-ray") || boundedMatch(t, """b[dr][ .\-_]?rip""") -> "bluray"
+            boundedMatch(t, WEB_CLASS) -> "web"
+            else -> ""
+        }
+        val range = when {
+            isDolbyVisionDisplayText(t) -> "dv"
+            t.contains("hdr") -> "hdr"
+            else -> "sdr"
+        }
+        return ReleaseSignature(resolution, flavor, codecTag(t), range)
     }
 
     private fun bingeGroups(
@@ -455,7 +501,7 @@ object StreamRanking {
         sticky: SeriesSourceSticky.Preference?,
         keepInstantSource: Boolean,
     ): List<StreamGroup> = groups.mapNotNull { group ->
-        val accepted = group.streams.filter { admitsBingeSource(it, group.addon, sticky, keepInstantSource) }
+        val accepted = group.streams.filter { admitsBingeSource(it, sticky, keepInstantSource) }
         if (accepted.isEmpty()) null else group.copy(streams = accepted)
     }
 

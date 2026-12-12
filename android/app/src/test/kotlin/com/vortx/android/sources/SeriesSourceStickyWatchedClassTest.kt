@@ -92,6 +92,42 @@ class SeriesSourceStickyWatchedClassTest {
     }
 
     @Test
+    fun anAutomaticContinuationKeepsTheWatchedFloorWhateverTheFallbackLabelSays() {
+        val watched = SeriesSourceSticky.Preference("Y", "y|1080p", 1080, WatchedClass.INSTANT)
+        assertEquals("a fallback's label cannot raise the floor before its picture is measured", 1080,
+            floor(live = watched, addon = "Z", group = "z|2160p", label = 4000, continuation = true))
+        assertEquals("an unlabelled fallback cannot drop the floor", 1080,
+            floor(live = watched, addon = "Z", group = null, label = null, continuation = true))
+        assertEquals(1080, floor(live = watched, addon = "Y", group = "y|1080p", label = 4000, continuation = true))
+        assertEquals("a continuation with no measured floor takes its label", 720,
+            floor(live = watched.copy(resolution = null), addon = "Z", group = null, label = 720, continuation = true))
+    }
+
+    @Test
+    fun aStaleStoredPickNeverSteersTheAnchoredFloor() {
+        val stale = SeriesSourceSticky.Preference("X", "x|2160p", 4000, WatchedClass.INSTANT)
+        assertEquals("a fresh automatic start on another release takes its own label", 1080,
+            floor(live = null, remembered = stale, addon = "Y", group = "y|1080p", label = 1080, continuation = false))
+        assertEquals("the same release keeps its remembered floor", 4000,
+            floor(live = null, remembered = stale, addon = "x", group = "x|2160p", label = 1080, continuation = false))
+        val live = SeriesSourceSticky.Preference("Y", "y|1080p", 1080, WatchedClass.INSTANT)
+        assertEquals("a continuation onto the stale release keeps what was being watched", 1080,
+            floor(live = live, remembered = live, addon = "X", group = "x|2160p", label = 4000, continuation = true))
+        assertEquals("the viewer's own pick takes its own label", 720,
+            floor(live = live, remembered = live, addon = "Z", group = null, label = 720, explicit = true))
+    }
+
+    private fun floor(
+        live: SeriesSourceSticky.Preference?,
+        remembered: SeriesSourceSticky.Preference? = live,
+        addon: String,
+        group: String?,
+        label: Int?,
+        explicit: Boolean = false,
+        continuation: Boolean = false,
+    ): Int? = SeriesSourceSticky.anchoredFloor(live, remembered, addon, group, label, explicit, continuation)
+
+    @Test
     fun aClassWriteFromAnotherProfileSessionIsRejected() {
         var profile = "profile-a"
         val sticky = SeriesSourceSticky(MemoryPersistence(), activeProfileId = { profile })

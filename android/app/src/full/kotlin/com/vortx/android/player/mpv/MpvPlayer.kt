@@ -60,6 +60,7 @@ import com.vortx.android.player.normalizedExternalSubtitles
 import com.vortx.android.player.recoverNativeFailure
 import com.vortx.android.player.requestEngineFallback
 import com.vortx.android.player.tuning.AdaptiveTuning
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1471,6 +1472,17 @@ class MpvPlayer private constructor(
             ?.let { stats += "Buffer ahead" to String.format("%.1fs", it) }
         return stats
     }
+
+    /// Only the two size reads the binge quality check needs. Every native read is leased by the seam's handle
+    /// gate, so a read racing [release] returns null instead of touching a destroyed handle.
+    override fun decodedVideoSize(): Pair<Int, Int>? {
+        val w = mpv.getPropertyInt("video-params/w") ?: mpv.getPropertyInt("width") ?: return null
+        val h = mpv.getPropertyInt("video-params/h") ?: mpv.getPropertyInt("height") ?: return null
+        return if (w > 0 && h > 0) w to h else null
+    }
+
+    /// Each mpv property read is a synchronous native call; keep the first-frame poll off the main thread.
+    override val decodedSizeDispatcher: CoroutineDispatcher get() = Dispatchers.IO
 
     /// Source frame rate + pixel size for the Match-Frame-Rate display switch, from mpv's demuxer
     /// properties. Null until the container rate is known (a beat after the first frames), which is the

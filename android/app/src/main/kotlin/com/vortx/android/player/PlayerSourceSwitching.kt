@@ -549,7 +549,7 @@ internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSour
     val preference = SeriesSourceSticky.Preference(
         current.addon, current.bingeGroup, playable.bingeQualityFloor ?: StreamRanking.knownResolution(current),
     )
-    return StreamRanking.admitsBingeSource(candidate, candidate.addon, preference, keepInstantSource = !playable.isTorrent)
+    return StreamRanking.admitsBingeSource(candidate, preference, keepInstantSource = !playable.isTorrent)
 }
 
 /**

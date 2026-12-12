@@ -198,6 +198,8 @@ internal fun PlayerChrome(
     /// toggle so the third (Stretch) mode is reachable. See [VideoScaleMode].
     onSelectScaleMode: (VideoScaleMode) -> Unit,
     onErrorRetry: () -> Unit,
+    /// Why the error overlay is up when the host knows better than a generic failure; null keeps the default.
+    errorDetail: String? = null,
     /// Player Lock: engages the host's touch-lock (controls hidden, taps/gestures ignored until the
     /// unlock affordance is used). Null hides the lock control entirely, keeping the chrome usable
     /// in isolation and on hosts that opt out (the TV shell, where D-pad focus makes a touch-lock
@@ -1485,6 +1487,7 @@ internal fun PlayerChrome(
                     onErrorRetry
                 },
                 onBack = onBack,
+                detail = errorDetail,
             )
         }
     }
@@ -2327,6 +2330,7 @@ private fun PlayerErrorOverlay(
     isTvPlayer: Boolean,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    detail: String? = null,
 ) {
     val recoveryFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -2346,7 +2350,7 @@ private fun PlayerErrorOverlay(
         ) {
             Text("This source didn't play", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(
-                "It may be offline or unsupported. Pick another source to keep watching.",
+                detail ?: "It may be offline or unsupported. Pick another source to keep watching.",
                 color = Color.White.copy(alpha = 0.75f),
                 fontSize = 14.sp,
             )

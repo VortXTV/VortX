@@ -5,6 +5,7 @@ import androidx.compose.ui.Modifier
 import com.vortx.android.player.subtitles.SubtitleMountBase
 import com.vortx.android.player.subtitles.SubtitleTimingState
 import com.vortx.android.player.subtitles.TimedCue
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -280,6 +281,14 @@ interface PlayerEngine {
     /// A label -> value list of live playback stats (resolution, codecs, bitrate, hwdec) for a stats
     /// overlay. Both engines override with what their API exposes. Mirrors Apple `playbackStats`.
     fun playbackStats(): List<Pair<String, String>> = emptyList()
+
+    /// The decoded picture size (width to height) for the binge quality check, null until known. The default
+    /// reads the "Resolution" stats row; an engine with a cheaper read overrides it.
+    fun decodedVideoSize(): Pair<Int, Int>? = BingeQualityAdmission.decodedSize(playbackStats())
+
+    /// Where [decodedVideoSize] may be read. Null reads on the caller's thread (ExoPlayer's formats are
+    /// main-looper state); an engine whose reads are thread-safe names a background dispatcher.
+    val decodedSizeDispatcher: CoroutineDispatcher? get() = null
 
     /// The live source's frame rate + pixel size for the Match-Frame-Rate display switch ([AfrController]),
     /// or null when the engine has not decoded enough to know its own rate yet. Both concrete engines
