@@ -31,6 +31,8 @@ internal object NativeNzbRouting {
          * (timeout, incomplete or damaged NZB, unsupported archive) may start that one download.
          */
         claimFallbackCreate: (url: String) -> Boolean = { false },
+        /** Gives back a claim the TorBox leg did not spend (its create failed, was refused, or never ran). */
+        releaseFallbackCreate: (url: String) -> Unit = {},
     ): NativeNzbPlayback? {
         var retained: NativeNzbPlayback? = null
         var transferred = false
@@ -79,13 +81,16 @@ internal object NativeNzbRouting {
                             // NZB below; an existing or finished TorBox job for this NZB is still used.
                             val url = cached ?: urls.first()
                             var allowCreate = saved.isEmpty()
+                            var claimed = false
                             // Never for an indexer refusal: TorBox would fetch the same refused link.
                             if (!allowCreate && failedLocal && UsenetLocalFailure.cloudCanRecover(localReason) &&
                                 claimFallbackCreate(url)) {
                                 allowCreate = true
+                                claimed = true
                                 DiagnosticsLog.log("usenet", "route=torbox one download allowed after local reason=$localReason")
                             }
-                            val result = torBox(url, allowCreate)
+                            // Only a create TorBox acknowledged spends the claim; anything else gives it back.
+                            val result = try { torBox(url, allowCreate) } finally { if (claimed) releaseFallbackCreate(url) }
                             current()
                             DiagnosticsLog.log("usenet", "route=torbox allow_create=$allowCreate local_failed=$failedLocal " +
                                 "outcome=${if (result != null) "ready" else "none"}")

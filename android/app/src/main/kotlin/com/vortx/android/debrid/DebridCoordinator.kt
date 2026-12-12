@@ -411,7 +411,8 @@ internal class DebridCoordinator(
                     torBox = { url, allowCreate ->
                         try {
                             resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
-                                episode, owner, allowCreate = allowCreate, wait = usenetWait)
+                                episode, owner, allowCreate = allowCreate, wait = usenetWait,
+                                onCreateAcknowledged = { UsenetFallbackCreates.spend(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url) })
                         } catch (notCached: DebridResolver.DebridException.NotCached) {
                             // No TorBox job and none may start: the route reports the own providers' failure instead.
                             if (allowCreate) throw notCached else null
@@ -420,6 +421,9 @@ internal class DebridCoordinator(
                     claimFallbackCreate = { url ->
                         permitsUsenetFallbackCreate &&
                             UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
+                    },
+                    releaseFallbackCreate = { url ->
+                        UsenetFallbackCreates.release(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)
                     },
                 )
             } catch (cancel: CancellationException) {
