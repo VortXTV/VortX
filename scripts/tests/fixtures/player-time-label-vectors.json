@@ -20,7 +20,7 @@
     "creditsAtMs": "nowMs + floor((creditsStart - effective position) x 1000 / effective rate + 0.5).",
     "label": "total: text formatMediaTime(duration), accessibility TOTAL_A11Y with spokenDuration(duration). remaining: text '-' then formatMediaTime(remainingSeconds), accessibility REMAINING_A11Y with spokenDuration(remainingSeconds). endsAt: t = formatClock of the display minute of endsAtMs, text ENDS, accessibility ENDS_A11Y; with a creditsStart also credits CREDITS and creditsAccessibility CREDITS_A11Y from creditsAtMs. credits and creditsAccessibility are null in every other case.",
     "clock": "text formatClock of floor(nowMs / 60000) x 60000 in local time, accessibility CLOCK_A11Y.",
-    "clockStyle": "Locale data rather than arithmetic: what each platform's own locale data gives for the locale's preferred short time. uses24Hour is true when the preferred hour runs from 0 to 23 (Android takes the device's own 12 or 24 hour choice, so it checks only the side of the period). periodBefore is the side of the am or pm symbol for a 12 hour locale and null for a 24 hour one, which shows no symbol. A flexible day period (pattern letter B, as in zh-TW and hi-IN) or a b is a 12 hour clock with its period, the same as an a.",
+    "clockStyle": "Locale data rather than arithmetic: what each platform's own locale data gives. uses24Hour is true when the locale's preferred hour runs from 0 to 23 (Android takes the device's own 12 or 24 hour choice, so it checks only the side of the period). A flexible day period (pattern letter B, as in zh-TW, hi-IN and ur-PK) or a b is a 12 hour clock, the same as an a. periodBefore is the side the am or pm symbol takes in the locale's 12 hour time, or null where it is not compared: a 24 hour locale shows no symbol, and for hi-IN the platforms' own locale data put it on different sides.",
     "holdPill": "HOLD_PILL with s = the speed with trailing zeros removed (2 is 2, 1.5 is 1.5)."
   },
   "keys": {
@@ -1510,7 +1510,7 @@
       "id": "S05",
       "locale": "hi-IN",
       "uses24Hour": false,
-      "periodBefore": false
+      "periodBefore": null
     },
     {
       "id": "S06",
@@ -1529,6 +1529,12 @@
       "locale": "fr-CA",
       "uses24Hour": true,
       "periodBefore": null
+    },
+    {
+      "id": "S09",
+      "locale": "ur-PK",
+      "uses24Hour": false,
+      "periodBefore": false
     }
   ]
 }

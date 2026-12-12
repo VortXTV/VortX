@@ -77,7 +77,7 @@ private struct LabelVector: Decodable {
 private struct ClockVector: Decodable {
     let id: String; let nowMs: Int64; let utcOffsetMinutes: Int64; let clock: ClockFixture; let text: String; let accessibility: String
 }
-/// Locale data: periodBefore is null for a 24 hour locale, which shows no period.
+/// Locale data: periodBefore is null where it is not compared (a 24 hour locale shows no period).
 private struct ClockStyleVector: Decodable { let id: String; let locale: String; let uses24Hour: Bool; let periodBefore: Bool? }
 
 private struct VectorsFile: Decodable {
@@ -214,6 +214,19 @@ private func segments(_ fixtures: [SegmentFixture]) -> [Core.Segment] {
                 check("\(v.id) \(v.locale) hours", style.uses24Hour == v.uses24Hour)
                 if let before = v.periodBefore { check("\(v.id) \(v.locale) period side", style.periodBefore == before) }
                 if !v.uses24Hour { check("\(v.id) \(v.locale) distinct symbols", !style.am.isEmpty && style.am != style.pm) }
+            }
+            // The hour letter decides: h or K is a 12 hour clock, H or k a 24 hour one; a, b or B is the period, and
+            // quoted text is literal.
+            let patterns: [(pattern: String, uses24Hour: Bool, periodBefore: Bool)] = [
+                ("h:mm a", false, false), ("a h:mm", false, true), ("Bh:mm", false, true), ("B h:mm", false, true),
+                ("h:mm B", false, false), ("bh:mm", false, true), ("K:mm a", false, false), ("HH:mm", true, false),
+                ("H:mm", true, false), ("kk:mm", true, false), ("HH 'h' mm", true, false), ("'kl'. h:mm a", false, false),
+                ("'a' h:mm", false, false), ("'o''clock' a h:mm", false, true), ("mm", true, false),
+            ]
+            for p in patterns {
+                let style = Core.clockStyle(pattern: p.pattern, am: "AM", pm: "PM")
+                check("\(p.pattern) hours", style.uses24Hour == p.uses24Hour)
+                check("\(p.pattern) period side", style.periodBefore == p.periodBefore)
             }
             let american = Core.clockStyle(locale: Locale(identifier: "en_US"))
             check("en_US 12 hour", !american.uses24Hour)

@@ -238,9 +238,8 @@ class VectorOracle(unittest.TestCase):
             self.assertEqual(case["accessibility"], fill(self.v["copy"]["CLOCK_A11Y"], "t", text), case["id"])
 
     def test_clock_styles(self):
-        # Locale data, so the oracle checks only the shape: a 12 hour locale says which side its period goes, a 24
-        # hour one shows no period. The flexible day period locales stay in the group so no twin can read them as
-        # 24 hour again.
+        # Locale data, so the oracle checks only the shape: a 24 hour locale shows no period, so it has no side. The
+        # flexible day period locales stay in the group so no twin can read them as 24 hour again.
         cases = self.v["clockStyle"]
         for case in cases:
             self.assertIsInstance(case["locale"], str, case["id"])
@@ -248,9 +247,9 @@ class VectorOracle(unittest.TestCase):
             if case["uses24Hour"]:
                 self.assertIsNone(case["periodBefore"], case["id"])
             else:
-                self.assertIsInstance(case["periodBefore"], bool, case["id"])
+                self.assertIn(case["periodBefore"], (True, False, None), case["id"])
         twelve = {case["locale"] for case in cases if not case["uses24Hour"]}
-        self.assertTrue({"zh-TW", "hi-IN"} <= twelve, "the flexible day period locales are 12 hour")
+        self.assertTrue({"zh-TW", "hi-IN", "ur-PK"} <= twelve, "the flexible day period locales are 12 hour")
 
     def test_labels(self):
         for case in self.v["label"]:
