@@ -198,7 +198,19 @@ class HomeViewModel internal constructor(
     private val curatedCollections: CuratedCollectionsModel? = null,
     private val forYouStore: com.vortx.android.foryou.ForYouStore? = null,
     private val forYouTitle: (com.vortx.android.foryou.ForYouTitle) -> String = ::englishForYouTitle,
+    private val catalogLayout: com.vortx.android.home.CatalogLayoutStore? = null,
 ) : ViewModel() {
+    private val _catalogLayoutNote = MutableStateFlow(false)
+    /**
+     * True once, when Home first takes add-on catalogs off this device because the profile's synced layout
+     * (made on another device) hides them. Home shows a short note until the viewer dismisses it.
+     */
+    val catalogLayoutNote: StateFlow<Boolean> = _catalogLayoutNote.asStateFlow()
+
+    fun dismissCatalogLayoutNote() {
+        catalogLayout?.markNoteSeen()
+        _catalogLayoutNote.value = false
+    }
     private val _state = MutableStateFlow<UiState<List<Catalog>>>(UiState.Loading)
     val state: StateFlow<UiState<List<Catalog>>> = _state.asStateFlow()
     private val _contentOwnerGeneration = MutableStateFlow(0L)
@@ -367,6 +379,10 @@ class HomeViewModel internal constructor(
                 publishHome()
                 refreshPersonalizedRails()
             }
+        }
+        catalogLayout?.let { layout ->
+            // A synced layout, a profile switch or an edit in Customize Home repaints Home in place.
+            scope.launch { layout.state.drop(1).collectLatest { publishHome() } }
         }
         importedCatalogs?.let { registry ->
             scope.launch {
@@ -819,9 +835,10 @@ class HomeViewModel internal constructor(
         // Editorial rails are spliced last; HomeRailPreferences.arrange re-groups everything by HomeRail and
         // places them at the EDITORIAL_COLLECTIONS slot (phone default order only, so TV drops them).
         val enriched = withEditorialCollectionsRails(calendarRows, editorialRails) + forYouCatalogs
+        val laidOut = applyCatalogLayout(enriched)
         val rows = railPreferences?.let { preferences ->
-            preferences.arrange(enriched, railSurface, preferences.state.value)
-        } ?: enriched
+            preferences.arrange(laidOut, railSurface, preferences.state.value)
+        } ?: laidOut
         val visibleRows = renderedOwner?.let { owner ->
             withoutContinueWatchingItems(rows, pendingContinueWatchingDismissals, owner)
         } ?: rows
@@ -829,6 +846,14 @@ class HomeViewModel internal constructor(
         // Their presentation items cannot manufacture certification lost before this layer.
         val admitted = renderedOwner?.let { repo.admitClientHomeRows(visibleRows, it).getOrNull() } ?: emptyList()
         _state.value = UiState.Success(admitted)
+    }
+
+    /** The profile's synced catalog layout, the same hide and order rule Apple's Home board applies. */
+    private fun applyCatalogLayout(rows: List<Catalog>): List<Catalog> {
+        val store = catalogLayout ?: return rows
+        val applied = com.vortx.android.home.CatalogLayoutPolicy.applyToHome(rows, store.state.value)
+        if (applied.hiddenCount > 0 && !store.noteSeen) _catalogLayoutNote.value = true
+        return applied.rows
     }
 
     fun removeFromContinueWatching(item: MetaItem) {

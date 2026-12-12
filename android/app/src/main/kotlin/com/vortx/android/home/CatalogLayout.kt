@@ -1,5 +1,7 @@
 package com.vortx.android.home
 
+import com.vortx.android.model.Catalog
+
 /**
  * The one Home catalog identity every platform shares (test-fixtures/catalog-key.json): the add-on's
  * transport URL, the catalog type and the catalog id joined by [SEPARATOR], kept exactly as the add-on
@@ -61,9 +63,33 @@ object CatalogLayoutPolicy {
         return (visible + previous.filterNot { it in shown }).distinct()
     }
 
+    /** Home rows after the layout, and how many add-on catalog rows the layout took off Home. */
+    data class Applied(val rows: List<Catalog>, val hiddenCount: Int)
+
+    /**
+     * Apply [layout] to Home. Only add-on catalog rows are hidden or reordered, and they reorder among the
+     * slots add-on catalogs already hold, so Continue Watching and every client rail keep their places.
+     */
+    fun applyToHome(rows: List<Catalog>, layout: CatalogLayout): Applied {
+        if (layout.isEmpty) return Applied(rows, 0)
+        val catalogRows = rows.filter(::isAddonCatalog)
+        val arranged = arrange(catalogRows, layout.hidden, layout.order) { it.id }
+        var next = 0
+        val laidOut = rows.mapNotNull { row -> if (isAddonCatalog(row)) arranged.getOrNull(next++) else row }
+        return Applied(laidOut, catalogRows.size - arranged.size)
+    }
+
+    fun isAddonCatalog(row: Catalog): Boolean =
+        row.id != HomeRail.CONTINUE_CATALOG_ID && HomeRail.forCatalog(row) == HomeRail.ADDON_CATALOGS
+
     private fun ranks(order: List<String>): Map<String, Int> {
         val ranks = HashMap<String, Int>(order.size)
         order.forEachIndexed { index, key -> ranks.putIfAbsent(key, index) }
         return ranks
     }
+}
+
+/** One profile's Home catalog layout: the synced `hiddenCatalogs` and `catalogOrder` fields. */
+data class CatalogLayout(val hidden: Set<String> = emptySet(), val order: List<String> = emptyList()) {
+    val isEmpty: Boolean get() = hidden.isEmpty() && order.isEmpty()
 }
