@@ -834,11 +834,11 @@ class HomeViewModel internal constructor(
         val calendarRows = withReleaseCalendarRails(importedRows, upcomingEpisodes, upcomingMovies)
         // Editorial rails are spliced last; HomeRailPreferences.arrange re-groups everything by HomeRail and
         // places them at the EDITORIAL_COLLECTIONS slot (phone default order only, so TV drops them).
-        val enriched = withEditorialCollectionsRails(calendarRows, editorialRails) + forYouCatalogs
-        val laidOut = applyCatalogLayout(enriched)
+        // The profile's catalog layout first, then the section rails arrange what is left.
+        val enriched = applyCatalogLayout(withEditorialCollectionsRails(calendarRows, editorialRails) + forYouCatalogs)
         val rows = railPreferences?.let { preferences ->
-            preferences.arrange(laidOut, railSurface, preferences.state.value)
-        } ?: laidOut
+            preferences.arrange(enriched, railSurface, preferences.state.value)
+        } ?: enriched
         val visibleRows = renderedOwner?.let { owner ->
             withoutContinueWatchingItems(rows, pendingContinueWatchingDismissals, owner)
         } ?: rows
