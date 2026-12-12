@@ -220,6 +220,27 @@ import Foundation
         let releaseAnchor = SeriesSourceSticky.currentSnapshot(for: releaseSeries)
         precondition(releaseAnchor.addon == "x" && releaseAnchor.bingeGroup == "RY" && releaseAnchor.resolution == 720,
                      "the add-on keeps, the release and floor move to the one on screen")
+        // Mid-play failover ranks against the stored anchor only once the playing item has anchored it at its
+        // own first frame, or when the item was itself picked against it as a binge continuation. A viewer's
+        // pick, a resume or a fresh start that fails before its first frame follows the source just chosen.
+        let stored = SeriesSourceSticky.Snapshot(seriesKey: "fixture-failover", profile: "p", addon: "Old",
+                                                 bingeGroup: "R-old", audioLanguage: "en", resolution: 4000,
+                                                 watchedClass: .instant)
+        let chosen = SeriesSourceSticky.failoverAnchor(stored: stored, itemAnchored: false, bingeContinuation: false,
+                                                       playing: (addon: "New", bingeGroup: "R-new"), label: 1080,
+                                                       playingClass: .peerToPeer)
+        precondition(chosen.addon == "New" && chosen.bingeGroup == "R-new" && chosen.resolution == 1080
+                     && chosen.watchedClass == .peerToPeer && chosen.audioLanguage == "en"
+                     && chosen.seriesKey == stored.seriesKey && chosen.profile == stored.profile,
+                     "a start that fails before its first frame fails over from the source just chosen, not an older floor or class")
+        precondition(SeriesSourceSticky.failoverAnchor(stored: stored, itemAnchored: true, bingeContinuation: false,
+                                                       playing: (addon: "New", bingeGroup: "R-new"), label: 1080,
+                                                       playingClass: .peerToPeer) == stored,
+                     "after its first frame the stored anchor is the playing item")
+        precondition(SeriesSourceSticky.failoverAnchor(stored: stored, itemAnchored: false, bingeContinuation: true,
+                                                       playing: (addon: "New", bingeGroup: "R-new"), label: 1080,
+                                                       playingClass: .peerToPeer) == stored,
+                     "a binge continuation was picked against the stored anchor and fails over against it")
         let classSeries = "fixture-class-series"
         precondition(SeriesSourceSticky.snapshot(for: classSeries).watchedClass == nil
                      && !SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource, "no record keeps no class")
