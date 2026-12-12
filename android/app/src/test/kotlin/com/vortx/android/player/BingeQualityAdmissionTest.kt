@@ -56,6 +56,16 @@ class BingeQualityAdmissionTest {
     }
 
     @Test
+    fun theWidthRungsStartExactlyWhereTheAppleRungsStart() {
+        assertEquals(2160, BingeQualityAdmission.decodedResolutionClass(3200, 1340))
+        assertEquals(1080, BingeQualityAdmission.decodedResolutionClass(3199, 800))
+        assertEquals(1080, BingeQualityAdmission.decodedResolutionClass(1800, 750))
+        assertEquals(720, BingeQualityAdmission.decodedResolutionClass(1799, 700))
+        assertEquals(720, BingeQualityAdmission.decodedResolutionClass(1200, 500))
+        assertEquals(500, BingeQualityAdmission.decodedResolutionClass(1199, 500))
+    }
+
+    @Test
     fun scopeAndFourByThreeFilesReachTheirRung() {
         assertEquals(1080, BingeQualityAdmission.decodedResolutionClass(1920, 800))
         assertEquals(1080, BingeQualityAdmission.decodedResolutionClass(1440, 1080))
@@ -174,7 +184,9 @@ class BingeQualityAdmissionTest {
         val anchor = vm.substringAfter("private fun rememberWatchedClass(").substringBefore("/// The opened movie or episode")
         assertTrue(anchor.contains("val source = lastPlayedSource ?: return false"))
         assertTrue(anchor.contains("SeriesSourceSticky.anchoredFloor(live, bingePreference(), source.addon, source.bingeGroup,"))
-        assertTrue(anchor.contains("bingeAnchor = BingeAnchor(request, token, playable.url, explicit, continuation && !explicit, choice)"))
+        assertTrue(anchor.contains("val reanchored = !explicit && !continuation && SeriesSourceSticky.reanchors(remembered, source.addon, source.bingeGroup)"))
+        assertTrue(anchor.contains("bingeAnchor = BingeAnchor(request, token, playable.url, explicit, continuation && !explicit, choice,\n" +
+            "            label = StreamRanking.knownResolution(source), reanchored = reanchored)"))
         val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
         assertTrue(play.contains("explicit = manualPick,\n                    continuation = !manualPick && bingeQualityFloor != null)"))
         assertTrue(vm.substringAfter("suspend fun resolveEpisodeSwitch(").substringBefore("private fun preparedEpisodeResolution(")
@@ -185,6 +197,51 @@ class BingeQualityAdmissionTest {
             .contains("explicit = false, continuation = false)"))
         val dims = vm.substringAfter("fun recordBingeDimensions(").substringBefore("/** Capture the transport")
         assertTrue("only the anchored picture can move the floor", dims.contains("playable.url != anchor.url"))
+        assertTrue("an automatic picture never lifts the floor above the anchored label", dims.contains(
+            "SeriesSourceSticky.decodedFloor(anchor.choice.resolution, tier, anchor.label, anchor.explicit, anchor.reanchored)"))
+    }
+
+    @Test
+    fun everyAutomaticLaneRanksWithTheBingeRuleAndProvesTheWatchedHash() {
+        val vm = source("ui/viewmodel/DetailViewModel.kt")
+        // Cold advance: the assembly's context and the auto-pick, with the next ranked rows behind a refused hash.
+        val context = vm.substringAfter("private fun buildContext(").substringBefore("private fun bingePreference(")
+        assertTrue(context.contains("automaticBinge = advanceHint != null,"))
+        assertTrue(context.contains("keepInstantSource = advanceHint != null && keepsInstantSource(),"))
+        val cold = vm.substringAfter("val autoPickLease = autoPickIntent.consume(").substringBefore("} catch (cancelled: CancellationException)")
+        assertTrue(cold.contains("keepInstantSource = ctx.keepInstantSource,"))
+        assertTrue(cold.contains("automaticBinge = ctx.automaticBinge,"))
+        assertTrue(cold.contains("fallbacks = bingeFallbacks(rankedGroups, hint, sticky, ctx.prefs)"))
+        val budget = vm.substringAfter("private fun armAutomaticEpisodeBudget(").substringBefore("/**")
+        assertTrue(budget.contains("StreamRanking.admitsBingeSource(candidate, sticky, keepsInstantSource(), allowDebridResolution = true)"))
+        assertTrue(budget.contains("fallbacks = bingeFallbacks(current.groups, null, sticky, current.prefs ?: playbackSourcePreferences())")
+            || budget.contains("fallbacks = bingeFallbacks("))
+        val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
+        assertTrue(play.contains("val instantOnly = !manualPick && !freshPlayback && keepsInstantSource()"))
+        assertTrue(play.contains("BingeCandidates.firstPlayable(candidates, instantOnly)"))
+        assertTrue(play.contains("withBingeTransport(instantOnly)"))
+        // In-player Next.
+        val next = vm.substringAfter("suspend fun resolveEpisodeSwitch(").substringBefore("private fun preparedEpisodeResolution(")
+        assertTrue(next.contains("keepInstantSource = instantOnly,\n                automaticBinge = true,"))
+        assertTrue(next.contains("BingeCandidates.firstPlayable(BingeCandidates.ordered(ranked.first(), ranked), instantOnly)"))
+        // Preload.
+        val warm = vm.substringAfter("suspend fun warmNextEpisode(").substringBefore("fun playNextEpisode(")
+        assertTrue(warm.contains("keepInstantSource = instantOnly, automaticBinge = true)"))
+        assertTrue(warm.contains("admitResolved = { !instantOnly || !it.isTorrent }"))
+        assertTrue(warm.contains("alternates = { groups -> if (instantOnly) rankPreparation(groups) else emptyList() }"))
+        // Failover retry.
+        val retry = vm.substringAfter("fun retryNextSource(").substringBefore("fun playerSourceOptions(")
+        assertTrue(retry.contains("keepInstantSource = keepsInstantSource(),"))
+        assertTrue(retry.contains("automaticBinge = type == MediaType.SERIES,"))
+        // Prepared consume: the transport proved the hash, so only a raw swarm is refused.
+        val prepared = vm.substringAfter("private fun preparedEpisodeResolution(").substringBefore("val previousEpisode")
+        assertTrue(prepared.contains("(instantOnly && prepared.playable.isTorrent)"))
+        assertTrue(prepared.contains("StreamRanking.admitsBingeSource(prepared.source, preference, instantOnly, allowDebridResolution = true)"))
+        // A synchronous player hop cannot resolve a hash, so it never takes one after an instant episode.
+        assertTrue(source("player/BingeQualityAdmission.kt").contains(
+            "StreamRanking.admitsBingeSource(option, preference, keepInstantSource = !currentIsPeerToPeer)\n"))
+        assertTrue(source("player/PlayerSourceSwitching.kt").contains(
+            "return StreamRanking.admitsBingeSource(candidate, preference, keepInstantSource = !playable.isTorrent)\n"))
     }
 
     @Test

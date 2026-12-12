@@ -128,6 +128,38 @@ class SeriesSourceStickyWatchedClassTest {
     ): Int? = SeriesSourceSticky.anchoredFloor(live, remembered, addon, group, label, explicit, continuation)
 
     @Test
+    fun theAnchoredPictureSetsTheFloorButAnAutomaticOneNeverRisesAboveItsLabel() {
+        // The viewer's own pick takes its decoded picture either way.
+        assertEquals(720, SeriesSourceSticky.decodedFloor(1080, tier = 720, label = 1080, explicit = true, reanchored = false))
+        assertEquals(4000, SeriesSourceSticky.decodedFloor(1080, tier = 4000, label = 1080, explicit = true, reanchored = false))
+        assertNull(SeriesSourceSticky.decodedFloor(1080, tier = 1080, label = 1080, explicit = true, reanchored = false))
+        // A mislabelled 1080p file that decodes 2160 keeps the floor at its label, so the release's next episode,
+        // labelled 1080p, is still admitted.
+        assertNull(SeriesSourceSticky.decodedFloor(1080, tier = 4000, label = 1080, explicit = false, reanchored = false))
+        assertNull(SeriesSourceSticky.decodedFloor(1080, tier = 4000, label = 1080, explicit = false, reanchored = true))
+        assertEquals("an honest label still lets the picture raise the floor", 4000,
+            SeriesSourceSticky.decodedFloor(1080, tier = 4000, label = 4000, explicit = false, reanchored = false))
+        assertEquals("an unlabelled file raises it to its picture", 4000,
+            SeriesSourceSticky.decodedFloor(1080, tier = 4000, label = null, explicit = false, reanchored = false))
+        // A continuation of the watched release never lowers the floor it was judged against.
+        assertNull(SeriesSourceSticky.decodedFloor(1080, tier = 720, label = 1080, explicit = false, reanchored = false))
+        // A fresh automatic start on another add-on or release took its label as the floor; the picture actually
+        // watched replaces it, so the same release passes the decoded check on its next in-player advance.
+        assertEquals(1080, SeriesSourceSticky.decodedFloor(4000, tier = 1080, label = 4000, explicit = false, reanchored = true))
+        assertEquals(720, SeriesSourceSticky.decodedFloor(1080, tier = 720, label = 1080, explicit = false, reanchored = true))
+        assertEquals(1080, SeriesSourceSticky.decodedFloor(null, tier = 1080, label = null, explicit = false, reanchored = false))
+    }
+
+    @Test
+    fun onlyAFreshAutomaticStartOnAnotherAddonOrReleaseReanchorsTheFloor() {
+        val remembered = SeriesSourceSticky.Preference("Aggregator", "aggregator|1080p", 1080)
+        assertFalse(SeriesSourceSticky.reanchors(remembered, "aggregator", "aggregator|1080p"))
+        assertTrue(SeriesSourceSticky.reanchors(remembered, "Aggregator", "aggregator|2160p"))
+        assertTrue(SeriesSourceSticky.reanchors(remembered, "Other", "aggregator|1080p"))
+        assertTrue(SeriesSourceSticky.reanchors(null, "Aggregator", "aggregator|1080p"))
+    }
+
+    @Test
     fun aClassWriteFromAnotherProfileSessionIsRejected() {
         var profile = "profile-a"
         val sticky = SeriesSourceSticky(MemoryPersistence(), activeProfileId = { profile })

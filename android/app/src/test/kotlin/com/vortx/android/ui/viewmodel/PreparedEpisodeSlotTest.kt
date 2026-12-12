@@ -49,8 +49,10 @@ class PreparedEpisodeSlotTest {
             fetches++
             emit(StreamLoadUpdate(groups, 1, 1, terminal = true))
         }
+        var resolveFor: (suspend (StreamSource) -> Result<Playable>)? = null
         override suspend fun resolve(source: StreamSource): Result<Playable> {
             resolves++
+            resolveFor?.let { return it(source) }
             return Result.success(resolveAction())
         }
         override fun adopt(): SourcePreparationAdoption? {
@@ -77,6 +79,32 @@ class PreparedEpisodeSlotTest {
         slot.invalidate()
         assertEquals(1, preparation.leaseCloses)
         assertEquals(1, preparation.closes)
+    }
+
+    @Test fun anInstantPreparationMovesPastARefusedWatchedHashToTheNextRankedRow() = runTest {
+        // The watched release's hash leads the instant binge; the debrid service cannot serve it, so the preparation
+        // keeps the next ranked row rather than leaving the next episode to the source list.
+        val preparation = Preparation()
+        val watchedHash = StreamSource("watched", "Fixture", "Prepared 1080p", isTorrent = true, infoHash = "a".repeat(40))
+        val tried = mutableListOf<String>()
+        preparation.resolveFor = { source ->
+            tried += source.id
+            if (source.isTorrent) Result.failure(IllegalStateException("no cached link"))
+            else Result.success(Playable("https://fixture.invalid/video", "Prepared",
+                playbackLease = AutoCloseable { preparation.leaseCloses++ }))
+        }
+        val slot = PreparedEpisodeSlot<Long>({ true }, warmTorrent = { error("a direct link is never warmed") })
+        assertTrue(slot.prepare(slot.begin(1), "episode-2", preparation, { watchedHash },
+            admitResolved = { !it.isTorrent }, alternates = { listOf(watchedHash, preparation.source) }))
+        assertEquals(listOf("watched", "source"), tried)
+        val claim = requireNotNull(slot.claim("episode-2"))
+        assertEquals("source", claim.episode.source.id)
+        claim.episode.close()
+        assertEquals(1, preparation.leaseCloses)
+        // Without alternates the refusal ends the preparation, as before.
+        val single = Preparation().also { it.resolveFor = { Result.failure(IllegalStateException("no cached link")) } }
+        assertFalse(slot.prepare(slot.begin(2), "episode-2", single, { watchedHash }, admitResolved = { !it.isTorrent }))
+        assertEquals(1, single.resolves)
     }
 
     @Test fun aRawTorrentIsNeverReadyUntilItsExactTransportPassesTheWarm() = runTest {
