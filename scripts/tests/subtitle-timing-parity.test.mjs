@@ -392,6 +392,24 @@ function lineWindow(cues, aroundShownMs, handSeconds) {
   return { start, end, nearest };
 }
 
+// The line search oracle (conventions.lineSearchKey and conventions.lineSearch), written from the conventions
+// alone. Keys are compared by code unit, which for whole keys is the same as by code point.
+const SEARCH_APOSTROPHES = /['‘’ʼ`´＇]/gu;
+function lineSearchKey(text) {
+  return text.replace(SEARCH_APOSTROPHES, '').toLowerCase().normalize('NFKD').replace(/\p{M}+/gu, '')
+    .replace(/ς/gu, 'σ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+function lineSearch(lines, query, selected) {
+  const wanted = lineSearchKey(query);
+  if (!wanted) return { matches: lines.map(line => line.index), focus: selected };
+  const matches = lines.filter(line => lineSearchKey(line.text).includes(wanted)).map(line => line.index);
+  if (selected === null) return { matches, focus: matches[0] ?? null };
+  let focus = null;
+  for (const index of matches) if (focus === null || Math.abs(index - selected) < Math.abs(focus - selected)) focus = index;
+  return { matches, focus };
+}
+
 test('delay formatting, tool and anchor math match the oracle', () => {
   assert.equal(vectors.schema, 'vortx.subtitle-timing.vectors');
   assert.equal(vectors.version, 1);
@@ -486,6 +504,21 @@ test('cue retiming, SRT output, observed correction and line window match the or
   }
   for (const vector of vectors.lineWindow) {
     assert.deepEqual(lineWindow(vector.cues, vector.aroundShownMs, vector.handSeconds), vector.expected, vector.id);
+  }
+});
+
+test('line search vectors: keys ignore case, accents, apostrophes and punctuation; the focus stays near the line', () => {
+  assert.ok(vectors.lineSearchKey.length >= 9 && vectors.lineSearch.length >= 12);
+  for (const vector of vectors.lineSearchKey) assert.equal(lineSearchKey(vector.text), vector.key, vector.id);
+  for (const vector of vectors.lineSearch) {
+    assert.deepEqual(lineSearch(vector.lines, vector.query, vector.selected), vector.expected, vector.id);
+    const listed = new Set(vector.lines.map(line => line.index));
+    assert.ok(vector.expected.matches.every(index => listed.has(index)), `${vector.id} lists only listed lines`);
+    assert.ok(vector.expected.focus === null || vector.expected.matches.includes(vector.expected.focus) ||
+      !lineSearchKey(vector.query), `${vector.id} focuses a listed match`);
+  }
+  for (const vector of vectors.lineSearch) {
+    for (const line of vector.lines) assert.ok(!LONG_DASHES.test(line.text), `${vector.id} line text has no long dash`);
   }
 });
 

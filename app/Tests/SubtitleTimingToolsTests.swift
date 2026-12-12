@@ -3,7 +3,8 @@ import Foundation
 // Executable contract for the two hand timing tools (design S3, task A7): the line tool's anchor (a pause the
 // viewer makes, dropped by a seek), the ear tool's presses in its touch and remote forms, the line list window
 // and its nearest line, and the line index (built off the main thread only, in time order, capped). Replays the
-// shared lineTool, earTool and lineWindow vectors. Pure Foundation: no player, network, saved data or engine.
+// shared lineTool, earTool, lineWindow, lineSearchKey and lineSearch vectors. Pure Foundation: no player, network,
+// saved data or engine.
 // Called from SubtitleTimingMathTests.main (scripts/test-subtitle-timing-core.sh).
 
 private typealias C = SubtitleTimingContract
@@ -81,10 +82,36 @@ private struct LineWindowVector: Decodable {
     let expected: WindowExpected
 }
 
+private struct LineSearchKeyVector: Decodable {
+    let id: String
+    let text: String
+    let key: String
+}
+
+private struct ListedLine: Decodable {
+    let index: Int
+    let text: String
+}
+
+private struct LineSearchExpected: Decodable, Equatable {
+    let matches: [Int]
+    let focus: Int?
+}
+
+private struct LineSearchVector: Decodable {
+    let id: String
+    let lines: [ListedLine]
+    let query: String
+    let selected: Int?
+    let expected: LineSearchExpected
+}
+
 private struct ToolVectorsFile: Decodable {
     let lineTool: [LineToolVector]
     let earTool: [EarToolVector]
     let lineWindow: [LineWindowVector]
+    let lineSearchKey: [LineSearchKeyVector]
+    let lineSearch: [LineSearchVector]
 }
 
 // MARK: - Helpers
@@ -151,12 +178,23 @@ enum SubtitleTimingToolsTests {
             check("line window vectors are present", !vectors.lineWindow.isEmpty)
             vectors.lineWindow.forEach(replayLineWindow)
         }
+        group("line search key vectors") {
+            check("line search key vectors are present", !vectors.lineSearchKey.isEmpty)
+            for vector in vectors.lineSearchKey {
+                check("\(vector.id)", SubtitleLineSearch.key(vector.text) == vector.key)
+            }
+        }
+        group("line search vectors") {
+            check("line search vectors are present", !vectors.lineSearch.isEmpty)
+            vectors.lineSearch.forEach(replayLineSearch)
+        }
         group("the line tool computes nothing from the moment it was opened") { checkLineToolOpenMoment() }
         group("the ear tool starts over after every result and ignores stray presses") { checkEarToolEdges() }
         group("the line index is built off the main thread only") { checkLineIndexThread() }
         group("the line index is in time order and capped") { checkLineIndexBounds() }
         group("the engine's corrected file reads back as its cues") { checkPlainSRT() }
         group("the line picker shows the window around the pause and scrolls for the rest") { checkLinePicker() }
+        group("the line search lists the matching lines and keeps the viewer's line") { checkLinePickerSearch() }
         return (checks, failures)
     }
 
@@ -185,6 +223,12 @@ enum SubtitleTimingToolsTests {
         }
         check("\(vector.id) picks a line", picked)
         check("\(vector.id)", matches(outcome, vector.expected, initialHand: vector.initialHandSeconds, checksResumes: true))
+    }
+
+    @MainActor private static func replayLineSearch(_ vector: LineSearchVector) {
+        let found = SubtitleLineSearch.filter(vector.lines.map { ($0.index, $0.text) }, query: vector.query,
+                                              selected: vector.selected)
+        check("\(vector.id)", LineSearchExpected(matches: found.lines, focus: found.focus) == vector.expected)
     }
 
     @MainActor private static func replayEarTool(_ vector: EarToolVector) {
@@ -401,5 +445,53 @@ enum SubtitleTimingToolsTests {
         far.listArrived(list)
         check("with no line near the pause the nearest one is shown",
               far.shown == (cues.count - 1)..<cues.count && far.focus == cues.count - 1)
+    }
+
+    /// The remote and the touch search work on the same picker: a search lists the matching lines of the shown
+    /// range, the remote moves only through them, and clearing the search returns to the viewer's own line.
+    @MainActor private static func checkLinePickerSearch() {
+        let words = ["Where are you going?", "Don\u{2019}t go to the caf\u{E9}.", "Fine.", "Go on then.", "Stay here.",
+                     "I said go!", "Quiet now."]
+        let cues: [SubtitleTimedCue] = words.enumerated().map { index, text in
+            SubtitleTimedCue(startMs: Int64(index) * 10_000, endMs: Int64(index) * 10_000 + 2000, text: text)
+        }
+        let list = SubtitleLineList(subtitleKey: "addon:a", cues: cues, handSeconds: 0)
+        var picker = SubtitleLinePicker(tool: SubtitleLineTool(opened: .paused, positionMs: 40_250))
+        picker.listArrived(list)
+        check("with no search every shown line is listed", picker.listing.lines == Array(picker.shown)
+              && picker.query.isEmpty && picker.listing.focus == picker.focus)
+        check("the nearest line is the viewer's line", picker.focus == 4)
+        check("a search on the touch surface leaves the picker alone",
+              picker.listing(query: "go").lines == [0, 1, 3, 5] && picker.listing(query: "go").focus == 3
+              && picker.focus == 4)
+        picker.search("GO")
+        check("a remote search lists the matches and focuses the one nearest the viewer's line",
+              picker.query == "GO" && picker.listing.lines == [0, 1, 3, 5] && picker.focus == 3)
+        picker.moveFocus(1)
+        check("the remote moves to the next match, never to a hidden line", picker.focus == 5)
+        picker.moveFocus(1)
+        check("the remote stops at the last match", picker.focus == 5)
+        picker.moveFocus(-10)
+        check("the remote stops at the first match", picker.focus == 0)
+        picker.search("go!")
+        check("a search that still matches the line in focus keeps it", picker.focus == 0)
+        picker.search("nobody")
+        check("a search with no match lists nothing and focuses nothing",
+              picker.listing.lines.isEmpty && picker.focus == nil && picker.pick(0) != nil)
+        picker.moveFocus(1)
+        check("the remote cannot move with nothing listed", picker.focus == nil)
+        picker.search("")
+        check("clearing the search returns to the viewer's own line", picker.focus == 0
+              && picker.listing.lines == Array(picker.shown))
+        picker.search("caf\u{E9}")
+        picker.paused(atMs: 40_250, byTool: false)
+        picker.played()
+        picker.paused(atMs: 60_250, byTool: false)
+        check("a new pause keeps the search and focuses its match nearest the new line",
+              picker.query == "caf\u{E9}" && picker.listing.lines == [1] && picker.focus == 1)
+        picker.reveal(earlier: true)
+        check("revealing more lines keeps the search", picker.listing.lines == [1])
+        let carried = SubtitleLinePicker(tool: picker.tool, query: picker.query)
+        check("a picker rebuilt for a new list keeps the search", carried.query == "caf\u{E9}" && carried.focus == nil)
     }
 }
