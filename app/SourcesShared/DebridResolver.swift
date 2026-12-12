@@ -532,13 +532,24 @@ final class TorBoxUsenetJobLedger: @unchecked Sendable {
     struct Job: Sendable { var id: Int?; var waiting: Bool; var ready: Bool }
     private let lock = NSLock()
     private var jobs: [String: Job] = [:]
+    /// Claimed fallback downloads, whether or not TorBox has acknowledged their create yet.
     private var fallbackCreates: Set<String> = []
+    /// Claims an acknowledged create used up. Only these stay claimed for good.
+    private var spentFallbackCreates: Set<String> = []
 
     func job(_ key: String) -> Job? { lock.withLock { jobs[key] } }
     func setJob(_ key: String, _ job: Job?) { lock.withLock { jobs[key] = job } }
     func markNotWaiting(_ key: String) { lock.withLock { jobs[key]?.waiting = false } }
     /// True exactly once per NZB key: the first caller may start one TorBox download for it.
     func claimFallbackCreate(_ key: String) -> Bool { lock.withLock { fallbackCreates.insert(key).inserted } }
+    /// TorBox acknowledged a create for this key, so a claim on it is used up.
+    func spendFallbackCreate(_ key: String) {
+        lock.withLock { if fallbackCreates.contains(key) { spentFallbackCreates.insert(key) } }
+    }
+    /// Gives back a claim no acknowledged create used (the create failed, was refused, or never ran).
+    func releaseFallbackCreate(_ key: String) {
+        lock.withLock { if !spentFallbackCreates.contains(key) { fallbackCreates.remove(key) } }
+    }
 }
 
 /// TorBox USENET resolver. A DROP-IN TWIN of `TorBoxResolver`, pointed at TorBox's `/usenet/*` backend
@@ -596,6 +607,12 @@ actor TorBoxUsenetResolver {
     /// way TorBox can fix. True only for the first caller, across resolver rebuilds for the same account.
     func claimFallbackCreate(nzbURL: String, knownHash: String?) -> Bool {
         jobs.claimFallbackCreate(Self.jobKey(nzbURL: nzbURL, knownHash: knownHash))
+    }
+
+    /// Gives back a claim from `claimFallbackCreate` unless a create TorBox acknowledged used it. The coordinator
+    /// calls this once the cloud leg ends, so a failed or refused create never uses up the one download.
+    func releaseFallbackCreate(nzbURL: String, knownHash: String?) {
+        jobs.releaseFallbackCreate(Self.jobKey(nzbURL: nzbURL, knownHash: knownHash))
     }
 
     /// md5 of an nzb link, TorBox's usenet cache identifier (the usenet twin of the torrent infohash).
@@ -780,6 +797,8 @@ actor TorBoxUsenetResolver {
         let created: Envelope<Created> = try await send(request)
         guard created.success else { throw DebridError.providerError("TorBox rejected the Usenet create request") }
         jobs.setJob(key, Job(id: created.data?.usenetId, waiting: true, ready: false))
+        // Only an acknowledged create uses up the one fallback download; a failed or refused one gives it back.
+        jobs.spendFallbackCreate(key)
         DebridProbe.log("usenet-cloud", "created job hasID=\(created.data?.usenetId != nil)")
         try await validateOwner(ownerIsCurrent)
         return nil
@@ -2254,13 +2273,21 @@ extension DebridCoordinator {
             #if !VORTX_NO_EMBEDDED_SERVER
             // Own providers failed in a way TorBox can fix (timeout, incomplete or damaged NZB, unsupported
             // archive): an explicit tap may start ONE TorBox download for this NZB, never for an indexer refusal.
+            // Only a create TorBox acknowledges uses it up; the claim is handed back below otherwise.
+            var claimedFallbackCreate = false
             if !allowCloudCreate, permitsUsenetFallbackCreate, !resumingCloudJob,
                let localFailureReason, UsenetLocalFailure.cloudCanRecover(localFailureReason),
                await resolverAtCapture?.claimFallbackCreate(nzbURL: nzb, knownHash: stream.usenetKnownHash) == true {
                 allowCloudCreate = true
+                claimedFallbackCreate = true
                 DebridProbe.log("usenet-cloud", "one download allowed after local reason=\(localFailureReason)")
             }
-            guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision) else { return nil }
+            guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision) else {
+                if claimedFallbackCreate {
+                    await resolverAtCapture?.releaseFallbackCreate(nzbURL: nzb, knownHash: stream.usenetKnownHash)
+                }
+                return nil
+            }
             if !allowCloudCreate, !resumingCloudJob { usenetCloudCreateWithheld.insert(nzb) }
             #endif
             let allowCreate = allowCloudCreate
@@ -2297,6 +2324,12 @@ extension DebridCoordinator {
                 group.cancelAll()
                 return first
             }
+            #if !VORTX_NO_EMBEDDED_SERVER
+            // The cloud leg has ended. A claim no acknowledged create used (refused, failed, or never sent) goes back.
+            if claimedFallbackCreate {
+                await resolverAtCapture?.releaseFallbackCreate(nzbURL: nzb, knownHash: stream.usenetKnownHash)
+            }
+            #endif
             guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision) else { return nil }
             if let fallbackOwner, !(await fallbackOwner.isCurrent()) { return nil }
             return result
