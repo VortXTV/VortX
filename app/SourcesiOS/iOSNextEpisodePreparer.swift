@@ -154,30 +154,36 @@ final class iOSNextEpisodePreparer: ObservableObject {
             mountIsOnDevice: request.prepareLocalAVPlayerRemux, rawTorrent: rawTorrent, dolbyVision: dolbyVision,
             dolbyVisionRemuxEligible: dolbyVision && PlayerEngineRouter.shouldDVRemux(url: url),
             plainRemuxEligible: !dolbyVision && PlayerEngineRouter.shouldPlainRemux(url: url))
-        var mediaRequest = URLRequest(url: url)
-        mediaRequest.setValue("bytes=0-8388607", forHTTPHeaderField: "Range")
-        for (name, value) in stream.requestHeaders ?? [:] where name.lowercased() != "range" { mediaRequest.setValue(value, forHTTPHeaderField: name) }
-        mediaRequest.timeoutInterval = max(1, request.deadline - ProcessInfo.processInfo.systemUptime)
-        let snapshot = mediaRequest
+        // The near-credits refresh of an HTTP link only renews the final URL the advance may open, so it reads
+        // 1 MiB; every other re-warm reads the 8 MiB head. Both send libmpv's own identity.
+        let warmBytes = request.nearCredits && !rawTorrent
+            ? PreparedTransportPolicy.nearCreditsRefreshBytes : Self.warmPrefixBytes
+        let snapshot = PlayerMediaRequestIdentity.warmRequest(url: url, headers: stream.requestHeaders,
+            range: 0...(warmBytes - 1), timeout: max(1, request.deadline - ProcessInfo.processInfo.systemUptime))
         var attachment: VortXPreparedRemuxAttachment?
+        var transport: PreparedTransport?
         if VortXPreparedRemuxCallerPolicy.transportWarmPath(preparedMode: remuxMode) == .prefixRange {
             let headStarted = ProcessInfo.processInfo.systemUptime
             let warmTarget = VXProbeRedaction.identityToken(request.episodeID)
             let warmAttempt = request.attemptSequence
-            let warm: RetainedRangeWarm? = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
-                () async -> RetainedRangeWarm in
-                do {
-                    return .warmed(try await BoundedRangeWarmup.fetch(snapshot, limit: 8 * 1_024 * 1_024) { receipt in
-                        DiagnosticsLog.log("binge", "next prepare warm kind=rewarm target=\(warmTarget) attempt=\(warmAttempt) \(receipt.logFields)")
-                    })
-                } catch BoundedRangeWarmup.WarmupError.rangeNotHonored(let statusCode) {
-                    return .refused(statusCode: statusCode)
-                } catch {
-                    return .unconfirmed
-                }
+            let warmKind = request.nearCredits && !rawTorrent ? "refresh" : "rewarm"
+            let probe: BoundedRangeWarmup.Probe? = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
+                () async -> BoundedRangeWarmup.Probe in
+                let probe = await BoundedRangeWarmup.probe(snapshot, limit: warmBytes)
+                DiagnosticsLog.log("binge", "next prepare warm kind=\(warmKind) target=\(warmTarget) attempt=\(warmAttempt) \(probe.receipt.logFields)")
+                return probe
+            }
+            let warm: RetainedRangeWarm?
+            switch probe?.result {
+            case .success(let head)?: warm = .warmed(head)
+            case .failure(.rangeNotHonored(let statusCode))?: warm = .refused(statusCode: statusCode)
+            case .failure?: warm = .unconfirmed
+            case nil: warm = nil
             }
             let headElapsed = ProcessInfo.processInfo.systemUptime - headStarted
             guard admitted() else { return unconfirmed }
+            transport = rawTorrent ? nil
+                : capturedTransport(probe, url: url, stream: stream, request: request, kind: warmKind)
             switch warm {
             case .warmed(let head)?:
                 guard PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: rawTorrent,
@@ -207,7 +213,29 @@ final class iOSNextEpisodePreparer: ObservableObject {
         return .refreshed(PlayerEpisodeStream(stream: stream, url: url, meta: retained.meta, title: retained.title,
             resume: retained.resume, debridRef: ref, engineAddonBase: retained.engineAddonBase,
             preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
-            supplyingAddon: retained.supplyingAddon, preparedAlternatives: retained.preparedAlternatives))
+            supplyingAddon: retained.supplyingAddon, preparedAlternatives: retained.preparedAlternatives,
+            transport: transport))
+    }
+
+    /// The bounded head every next-episode warm reads.
+    private static let warmPrefixBytes = 8 * 1_024 * 1_024
+
+    /// The final URL `probe` (the warm of `url`) was redirected to, when `PreparedTransportPolicy` admits it,
+    /// bound to this episode and link. One release line says which, by host only.
+    private func capturedTransport(_ probe: BoundedRangeWarmup.Probe?, url: URL, stream: CoreStream,
+                                   request: NextEpisodePreparationRequest, kind: String) -> PreparedTransport? {
+        guard let probe else { return nil }
+        let target = VXProbeRedaction.identityToken(request.episodeID)
+        switch PreparedTransportPolicy.capture(sourceURL: url, requestHeaders: stream.requestHeaders,
+                                               videoSize: stream.behaviorHints?.videoSize, receipt: probe.receipt,
+                                               episodeID: request.episodeID, now: Date()) {
+        case .success(let transport):
+            DiagnosticsLog.log("binge", "next prepare transport kind=\(kind) target=\(target) attempt=\(request.attemptSequence) capture=final host=\(transport.host)")
+            return transport
+        case .failure(let reason):
+            DiagnosticsLog.log("binge", "next prepare transport kind=\(kind) target=\(target) attempt=\(request.attemptSequence) capture=none reason=\(reason.rawValue)")
+            return nil
+        }
     }
 
     /// The near-credits keep warm of a retained raw torrent: after the head, one bounded read of the file's
@@ -317,24 +345,25 @@ final class iOSNextEpisodePreparer: ObservableObject {
             mountIsOnDevice: request.prepareLocalAVPlayerRemux, rawTorrent: rawTorrent, dolbyVision: dolbyVision,
             dolbyVisionRemuxEligible: dolbyVision && PlayerEngineRouter.shouldDVRemux(url: url),
             plainRemuxEligible: !dolbyVision && PlayerEngineRouter.shouldPlainRemux(url: url))
-        var mediaRequest = URLRequest(url: url)
-        mediaRequest.setValue("bytes=0-8388607", forHTTPHeaderField: "Range")
-        for (name, value) in best.requestHeaders ?? [:] where name.lowercased() != "range" { mediaRequest.setValue(value, forHTTPHeaderField: name) }
-        mediaRequest.timeoutInterval = max(1, request.deadline - ProcessInfo.processInfo.systemUptime)
-        let snapshot = mediaRequest
-        let warm: BoundedRangeWarmup.Result?
+        let snapshot = PlayerMediaRequestIdentity.warmRequest(url: url, headers: best.requestHeaders,
+            range: 0...(Self.warmPrefixBytes - 1), timeout: max(1, request.deadline - ProcessInfo.processInfo.systemUptime))
+        let probe: BoundedRangeWarmup.Probe?
         let warmStarted = ProcessInfo.processInfo.systemUptime
         if VortXPreparedRemuxCallerPolicy.transportWarmPath(preparedMode: remuxMode) == .prefixRange {
             let warmTarget = VXProbeRedaction.identityToken(video.id)
             let warmAttempt = request.attemptSequence
-            warm = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
-                try? await BoundedRangeWarmup.fetch(snapshot, limit: 8 * 1_024 * 1_024) { receipt in
-                    DiagnosticsLog.log("binge", "next prepare warm kind=prepare target=\(warmTarget) attempt=\(warmAttempt) \(receipt.logFields)")
-                }
+            probe = await BoundedPreloadWorkPool.valueBeforeDeadline(request.deadline) {
+                () async -> BoundedRangeWarmup.Probe in
+                let probe = await BoundedRangeWarmup.probe(snapshot, limit: Self.warmPrefixBytes)
+                DiagnosticsLog.log("binge", "next prepare warm kind=prepare target=\(warmTarget) attempt=\(warmAttempt) \(probe.receipt.logFields)")
+                return probe
             } ?? nil
-        } else { warm = nil }
+        } else { probe = nil }
+        let warm = try? probe?.result.get()
         let warmElapsed = ProcessInfo.processInfo.systemUptime - warmStarted
         guard admitted() else { return nil }
+        let transport = rawTorrent ? nil
+            : capturedTransport(probe, url: url, stream: best, request: request, kind: "prepare")
         // A raw torrent must prove it opens fast: a missing, short or slow head is not kept. The attempt fails
         // into the normal retries and the deferred cleanup retires its engine once. HTTP values are not gated.
         if rawTorrent {
@@ -379,7 +408,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
             preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
             supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: displayGroups, chosenAddon: sticky.addon),
             preparedAlternatives: StreamRanking.episodeAlternatives(displayGroups, ranked: candidates,
-                selected: best))
+                selected: best), transport: transport)
     }
 
     private struct AuxiliarySnapshot {

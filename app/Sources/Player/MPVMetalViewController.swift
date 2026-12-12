@@ -2359,6 +2359,15 @@ final class MPVMetalViewController: PlatformViewController {
         requestedLoadStartOrigin = seconds.isFinite && seconds > 0 ? seconds : nil
     }
 
+    /// One-shot request for the next load: the URL it opens is a prepared final media URL resolved from this
+    /// add-on link (`PreparedTransportPolicy`). Its issued line then says kind=final, and its seek-EOF reopen
+    /// opens the add-on link, which mints a fresh final URL if the prepared one has expired by then.
+    private var requestedFinalTransportOrigin: URL?
+
+    func configureFinalTransport(addonURL: URL) {
+        requestedFinalTransportOrigin = addonURL
+    }
+
     func ownsLoadResumeOrigin(seconds: Double) -> Bool {
         guard let loadStartOrigin, seconds.isFinite,
               loadStartOrigin.owner == activeLoadToken else { return false }
@@ -2382,6 +2391,7 @@ final class MPVMetalViewController: PlatformViewController {
             (isGoogleVideo(url) && !YouTubeDirectResolver.isManifestURL(url)) ||
             isGoogleVideo(audioSidecar)
         if needsTrailerProxy {
+            requestedFinalTransportOrigin = nil
             retirePendingTrailerPreparation()
             let issuedToken = PlayerLoadToken()
             let generation = trailerPreparationGeneration
@@ -2438,6 +2448,10 @@ final class MPVMetalViewController: PlatformViewController {
         // unrelated load. Recovery reloads and trailers never open at a start origin.
         let loadStart = live || preservingSeekEOFRecovery || preparedTrailer != nil ? nil : requestedLoadStartOrigin
         requestedLoadStartOrigin = nil
+        // The same one-shot rule for a final transport hint: only the next ordinary load can carry it.
+        let finalTransportOrigin = live || preservingSeekEOFRecovery || preparedTrailer != nil
+            ? nil : requestedFinalTransportOrigin
+        requestedFinalTransportOrigin = nil
         // Keep the prior request's provenance until `loadfile replace` succeeds. The synchronous command can
         // reject before changing mpv's playlist; eagerly invalidating here would erase the still-playing
         // request and make a caller-restored pending episode impossible to commit. START_FILE is blocked by
@@ -2788,7 +2802,7 @@ final class MPVMetalViewController: PlatformViewController {
         if narratesLoad {
             DiagnosticsLog.log("player", PlayerLoadDiagnostics.issuedLine(
                 token: issuedToken.diagnosticLabel, entryID: entryID,
-                kind: PlayerLoadTransportKind.classify(playURL),
+                kind: PlayerLoadTransportKind.classify(playURL, resolvedFinal: finalTransportOrigin != nil),
                 url: playURL, start: loadStart))
         }
         if commandResult >= 0 {
@@ -2800,7 +2814,7 @@ final class MPVMetalViewController: PlatformViewController {
                 if let paused = seekEOFTerminalPark.acceptedFreshLoad() { _ = setFlag(MPVProperty.pause, paused) }
             }
             seekEOFReloadSource = SeekEOFReloadSource(
-                url: url, headers: headers, live: live, audioSidecar: audioSidecar
+                url: finalTransportOrigin ?? url, headers: headers, live: live, audioSidecar: audioSidecar
             )
             finishCacheFlushFlight(cacheFlushFlight.reset(), sampleLiveState: false)
             mpv_set_property_string(mpv, "demuxer-max-bytes", appliedCap)

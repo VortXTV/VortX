@@ -66,6 +66,9 @@ struct PlayerEpisodeStream {
     var supplyingAddon: String? = nil
     /// Bounded, already ranked alternatives for the first frame, before source hydration can run.
     var preparedAlternatives: [CoreStreamSourceGroup] = []
+    /// The final media URL this value's warm was redirected to, for libmpv to open at the advance. In memory
+    /// only; `url` stays the identity everywhere.
+    var transport: PreparedTransport? = nil
 }
 
 extension PlayerEpisodeStream {
@@ -2193,6 +2196,8 @@ struct PlayerScreen: View {
     }
     @State private var committedLoadToken: PlayerLoadToken?
     @State private var uncommittedIdentityBlocked = false
+    /// The one add-on fallback of the load that opened a prepared final URL.
+    @State private var finalTransportFallback = PreparedTransportFallback<PlayerLoadToken>()
     @State private var persistenceBlockedForExit = false
     private var hasUncommittedIssuedMedia: Bool {
         uncommittedIdentityBlocked
@@ -4473,6 +4478,14 @@ struct PlayerScreen: View {
                 return
             }
             #endif
+            if finalTransportFallback.takeFallback(failedOwner: loadToken, hasStartedPlaying: hasStartedPlaying) {
+                // The prepared final URL did not open (expired, refused): reopen the add-on link once before
+                // the ordinary retry and hop ladder spends any of its budget.
+                srcProbe("endFileError on the prepared final URL -> reopen the add-on link once reason=\((data as? String) ?? "-")")
+                DiagnosticsLog.log("binge", "final transport open failed; reopening the add-on link")
+                retryLoad(resetAutoRetries: false)
+                return
+            }
             if !hasStartedPlaying {                  // only flag failures BEFORE playback
                 srcProbe("endFileError -> handleLoadFailure reason=\((data as? String) ?? "-")")
                 handleLoadFailure((data as? String) ?? "")
@@ -5152,7 +5165,8 @@ struct PlayerScreen: View {
                                 preservingViewerPause: Bool = false,
                                 recoveryOwner: PlayerLoadToken? = nil,
                                 preparedRemux: VortXPreparedRemuxAttachment? = nil,
-                                expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil) -> PlayerLoadToken? {
+                                expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
+                                finalTransport: URL? = nil) -> PlayerLoadToken? {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         googleCast.retire() // revoke the old Cast/relay before replacing any physical local load
         #endif
@@ -5169,8 +5183,17 @@ struct PlayerScreen: View {
         // controller because that is exactly who receives this loadFile; when no controller is mounted the
         // call is a no-op either way.
         let p: (url: URL, headers: [String: String]?)
+        var opensFinalTransport = false
         if coordinator.player is AVPlayerEngineController {
             p = (u, h)
+        } else if let finalTransport, h?.isEmpty ?? true,
+                  let mpv = coordinator.player as? MPVMetalViewController {
+            // The prepared next episode's final media URL (PreparedTransportPolicy): libmpv opens it directly
+            // instead of replaying the add-on resolve and redirect on the open and every header-read seek.
+            // The controller learns the add-on link behind it for its own reopen; curURL stays the add-on link.
+            mpv.configureFinalTransport(addonURL: u)
+            p = (finalTransport, nil)
+            opensFinalTransport = true
         } else {
             p = playback(for: u, headers: h)
         }
@@ -5240,6 +5263,14 @@ struct PlayerScreen: View {
         let issuedToken = candidateToken == player.activeLoadToken ? candidateToken : nil
         if issuedToken == nil { avSurfaceResumeOrigin = priorSurfaceResumeOrigin }
         if let issuedToken {
+            // Only the load that opened a final URL may fall back to the add-on link, once.
+            if opensFinalTransport {
+                finalTransportFallback.arm(owner: issuedToken)
+            } else {
+                finalTransportFallback.clear()
+            }
+        }
+        if let issuedToken {
             let coverMetadata = pendingAdvance?.meta ?? curMeta
             firstFrameCover.bind(owner: issuedToken,
                 mountGeneration: (player as? AVPlayerEngineController)?.currentItemGeneration ?? 0,
@@ -5277,7 +5308,7 @@ struct PlayerScreen: View {
                 pendingAdvance?.deferredSeekable = nil
                 supersededAdvance = nil
                 admitEpisodeResolutionIfCurrent(loadToken: issuedToken)
-                BingeHandoff.recorder.bind(owner: issuedToken)
+                BingeHandoff.recorder.bind(owner: issuedToken, transport: opensFinalTransport ? .final : .addon)
             }
         } else if let issuedToken {
             committedLoadToken = issuedToken
@@ -8216,7 +8247,8 @@ struct PlayerScreen: View {
                               engineAddonBaseOverride: String? = nil,
                               mediaGenerationAlreadyClaimed: Bool = false,
                               preparedRemux: VortXPreparedRemuxAttachment? = nil,
-                              expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil) -> Bool {
+                              expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
+                              finalTransport: URL? = nil) -> Bool {
         if skipDBPreviewing, pendingAdvance == nil { stopSkipDBPreview() }
         if userInitiated, loadFailed {
             playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
@@ -8293,7 +8325,8 @@ struct PlayerScreen: View {
             resumeOrigin: resume,
             preservingViewerPause: preservingViewerPause,
             preparedRemux: preparedRemux,
-            expectedPreparedRemuxOwner: expectedPreparedRemuxOwner
+            expectedPreparedRemuxOwner: expectedPreparedRemuxOwner,
+            finalTransport: finalTransport
         )
         if pendingAdvance != nil {
             guard let issuedToken else {
@@ -8978,7 +9011,14 @@ struct PlayerScreen: View {
             duration: duration,
             now: now,
             advanceInFlightTo: episodeAdvanceInFlightTarget,
-            retainedIsRawTorrent: preparedEpisode?.meta.videoId == nextID && preparedEpisode?.isRawTorrent == true
+            retainedIsRawTorrent: preparedEpisode?.meta.videoId == nextID && preparedEpisode?.isRawTorrent == true,
+            retainedRefreshesTransport: preparedEpisode.map {
+                $0.meta.videoId == nextID
+                    && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                         default: PreparedTransportPolicy.bakedDefault)
+                    && PreparedTransportPolicy.refreshesNearCredits(
+                        url: $0.url, requestHeaders: $0.stream.requestHeaders, rawTorrent: $0.isRawTorrent)
+            } ?? false
         )
         guard attempt != nil || evaluated != nextEpisodeAttemptPolicy else { return }
         guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
@@ -9681,6 +9721,17 @@ struct PlayerScreen: View {
                 )
             }
             let preserveQualityHop = origin == .languageRecovery && qualityFloorHopUsed
+            // The final media URL the prepared warm captured, for exactly this episode and add-on link and
+            // still fresh. libmpv opens it instead of replaying the add-on redirect; nil opens the add-on link.
+            let finalTransport = PreparedTransportPolicy.adoptedURL(
+                es.transport, episodeID: es.meta.videoId, sourceURL: es.url,
+                enabled: RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                           default: PreparedTransportPolicy.bakedDefault),
+                now: Date()
+            )
+            if let transport = es.transport {
+                DiagnosticsLog.log("binge", "next prepare transport target=\(VXProbeRedaction.identityToken(es.meta.videoId)) adopt=\(finalTransport != nil ? "final" : "addon") host=\(transport.host)")
+            }
             let issued = switchStream(
                 to: es.stream, url: es.url, userInitiated: true,
                 resumeOverride: es.resume, debridRef: es.debridRef,
@@ -9688,7 +9739,8 @@ struct PlayerScreen: View {
                 engineAddonBaseOverride: es.engineAddonBase,
                 mediaGenerationAlreadyClaimed: true,
                 preparedRemux: es.preparedRemux,
-                expectedPreparedRemuxOwner: expectedPreparedRemuxOwner
+                expectedPreparedRemuxOwner: expectedPreparedRemuxOwner,
+                finalTransport: finalTransport
             )
             admissionCommandIssued = issued
             if issued, advancesEpisode { currentEpisodeIsInPlayerAdvance = true }

@@ -150,7 +150,7 @@ struct PreparedEpisodeRefreshWiringTests {
         let prepare = region(preparer, from: "private func prepare(", to: "private struct AuxiliarySnapshot")
         expect(!prepare.isEmpty, "the preparer's prepare region is present")
         expect(
-            precedes(prepare, "let warmStarted = ProcessInfo.processInfo.systemUptime", "BoundedRangeWarmup.fetch(snapshot")
+            precedes(prepare, "let warmStarted = ProcessInfo.processInfo.systemUptime", "BoundedRangeWarmup.probe(snapshot")
                 && prepare.contains("let warmElapsed = ProcessInfo.processInfo.systemUptime - warmStarted"),
             "prepare times the bounded head warm"
         )
@@ -185,7 +185,7 @@ struct PreparedEpisodeRefreshWiringTests {
         // tvOS applies the same rate gate to its 32 MiB head: a slow or short raw torrent is discarded, and the
         // credits attempt may prepare again.
         expect(
-            precedes(tvWarm, "let warmStarted = ProcessInfo.processInfo.systemUptime", "BoundedRangeWarmup.fetch(")
+            precedes(tvWarm, "let warmStarted = ProcessInfo.processInfo.systemUptime", "BoundedRangeWarmup.probe(")
                 && tvWarm.contains("PreparedTorrentAdmissionPolicy.admitsWarm(")
                 && tvWarm.contains("requestedBytes: Self.nextEpisodeLibmpvWarmPrefixBytes")
                 && precedes(tvWarm, "PreparedTorrentAdmissionPolicy.admitsWarm(", "let retained = await MainActor.run"),
@@ -224,7 +224,8 @@ struct PreparedEpisodeRefreshWiringTests {
         expect(
             tvKeepWarm.contains("PreparedTorrentAdmissionPolicy.keepsWarmNow(")
                 && tvKeepWarm.contains("preloaded?.torrentKeptWarm = true")
-                && tvKeepWarm.contains("URLRequest(url: pre.url)")
+                && tvKeepWarm.contains("PlayerMediaRequestIdentity.warmRequest(")
+                && tvKeepWarm.contains("url: pre.url, headers: pre.stream.requestHeaders, range: 0...(headBytes - 1)")
                 && tvKeepWarm.contains("PreparedTorrentAdmissionPolicy.keepWarmTailRange(")
                 && tvKeepWarm.contains("range: tail")
                 && tvKeepWarm.contains("preload keep warm"),
@@ -263,7 +264,7 @@ struct PreparedEpisodeRefreshWiringTests {
         )
         expect(
             precedes(tvWarm, "preloadedSourceOwner?.isCurrent == true", "let url = pre.url")
-                && precedes(tvKeepWarm, "pre.choice == continuityChoice", "URLRequest(url: pre.url)"),
+                && precedes(tvKeepWarm, "pre.choice == continuityChoice", "PlayerMediaRequestIdentity.warmRequest("),
             "the tvOS warm and keep-warm both verify retained source ownership before I/O"
         )
         expect(

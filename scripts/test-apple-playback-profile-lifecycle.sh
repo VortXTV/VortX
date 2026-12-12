@@ -201,6 +201,7 @@ ${declaration(controller,'    private func configureLiveMode(_ live: Bool)')}
         let headers:[String:String]?=nil, audioSidecar:URL?=nil
         let args=[url.absoluteString,"replace"]
         let preservingSeekEOFRecovery=false
+        let finalTransportOrigin:URL?=nil
         let appliedCap="256MiB"
 ${handleGuard}
         ${capture}

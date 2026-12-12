@@ -109,7 +109,7 @@ private enum BingeHandoffWiringTests {
         expect(precedes(loadCommand, "if commandResult >= 0 {", "PlayerLoadDiagnostics.issuedLine(")
                    && loadCommand.contains("token: issuedToken.diagnosticLabel")
                    && loadCommand.contains("entryID: entryID")
-                   && loadCommand.contains("kind: PlayerLoadTransportKind.classify(playURL)")
+                   && loadCommand.contains("kind: PlayerLoadTransportKind.classify(playURL, resolvedFinal: finalTransportOrigin != nil)")
                    && loadCommand.contains("url: playURL, start: loadStart")
                    && loadCommand.contains("BingeHandoff.recorder.mark(.loadfile, owner: issuedToken)")
                    && loadCommand.contains("$0.loadfileIssue = MPVLoadfileIssue("),
@@ -142,7 +142,8 @@ private enum BingeHandoffWiringTests {
         expect(precedes(eof, "} else {\n                    BingeHandoff.recorder.armAtEOF()", "goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)"),
                "an end-of-episode auto-advance arms the handoff summary")
         let bind = region(player, from: "if pendingAdvance != nil {\n            pendingAdvance?.loadToken = issuedToken", to: "return issuedToken")
-        expect(bind.contains("BingeHandoff.recorder.bind(owner: issuedToken)"), "an issued advance load binds the handoff")
+        expect(bind.contains("BingeHandoff.recorder.bind(owner: issuedToken, transport: opensFinalTransport ? .final : .addon)"),
+               "an issued advance load binds the handoff with the transport it opened")
         let frame = region(player, from: "format: \"first frame position=%.3fs", to: "hasStartedPlaying = true\n")
         expect(frame.contains("BingeHandoff.recorder.mark(.frame, owner: event.loadToken)")
                    && frame.contains("scheduleBingeHandoffFinish(owner: event.loadToken)"),
@@ -153,10 +154,11 @@ private enum BingeHandoffWiringTests {
 
         // The HTTP warm result of every prepare and rewarm.
         let preparer = source(root, "app/SourcesiOS/iOSNextEpisodePreparer.swift")
-        expect(preparer.contains("\"next prepare warm kind=rewarm target=")
+        expect(preparer.contains("let warmKind = request.nearCredits && !rawTorrent ? \"refresh\" : \"rewarm\"")
+                   && preparer.contains("\"next prepare warm kind=\\(warmKind) target=")
                    && preparer.contains("\"next prepare warm kind=prepare target=")
                    && preparer.components(separatedBy: "receipt.logFields").count == 3,
-               "iOS and macOS log the receipt of both the prepare warm and the rewarm")
+               "iOS and macOS log the receipt of the prepare warm, the rewarm and the near-credits refresh")
         let tv = source(root, "app/SourcesTV/TVPlayerView.swift")
         expect(tv.contains("\"preload warm receipt target=") && tv.contains("receipt.logFields"),
                "tvOS logs the receipt of its next-episode warm")

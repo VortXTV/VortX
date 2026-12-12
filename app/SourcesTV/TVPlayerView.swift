@@ -1008,6 +1008,8 @@ struct TVPlayerView: View {
     /// completion still persists immediately; an explicit later Play releases this one-shot boundary advance.
     @State private var pendingBoundaryAdvanceAfterPlay = false
     @State private var uncommittedIdentityBlocked = false
+    /// The one add-on fallback of the load that opened a prepared final URL.
+    @State private var finalTransportFallback = PreparedTransportFallback<PlayerLoadToken>()
     @State private var persistenceBlockedForExit = false
     private var hasUncommittedIssuedMedia: Bool {
         uncommittedIdentityBlocked
@@ -2806,6 +2808,7 @@ struct TVPlayerView: View {
                    ) {
                     warmNextIfReady()
                     keepPreparedTorrentWarmIfDue()
+                    refreshPreparedTransportIfDue()
                 }
             }
         case MPVProperty.seekable:
@@ -2961,6 +2964,13 @@ struct TVPlayerView: View {
                 if hopToNextSource(reason: "fallback MPV produced no frame") { return }
                 if loadErrorMsg.isEmpty { loadErrorMsg = "This source did not produce playable media." }
                 presentTerminalLoadFailure()
+                return
+            }
+            if finalTransportFallback.takeFallback(failedOwner: loadToken, hasStartedPlaying: hasStartedPlaying) {
+                // The prepared final URL did not open (expired, refused): reopen the add-on link once before
+                // the ordinary retry and hop ladder spends any of its budget.
+                DiagnosticsLog.log("binge", "final transport open failed; reopening the add-on link")
+                retryLoad(resetAutoRetries: false)
                 return
             }
             loadTimeout?.cancel()
@@ -4713,7 +4723,8 @@ struct TVPlayerView: View {
                                 preservingAbandonedResume: Bool = false,
                                 recoveryOwner: PlayerLoadToken? = nil,
                                 preparedRemux: VortXPreparedRemuxAttachment? = nil,
-                                expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil) -> PlayerLoadToken? {
+                                expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
+                                finalTransport: URL? = nil) -> PlayerLoadToken? {
         // Every accepted source/rebind path funnels through this load command. Retire position telemetry from
         // the outgoing decoder while preserving per-media cancel/completion memory in the policy state.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
@@ -4791,6 +4802,15 @@ struct TVPlayerView: View {
                 url, headers: headers, live: live, audioSidecar: sidecar,
                 reusing: loadToken
             )
+        } else if let finalTransport, headers?.isEmpty ?? true, let mpv = player as? MPVMetalViewController {
+            // The prepared next episode's final media URL (PreparedTransportPolicy): libmpv opens it directly
+            // instead of replaying the add-on resolve and redirect. curURL stays the add-on link.
+            route = "libmpv-final"
+            mpv.configureFinalTransport(addonURL: url)
+            candidateToken = player.loadFile(
+                finalTransport, headers: nil, live: live, audioSidecar: sidecar,
+                reusing: loadToken
+            )
         } else if let h = headers, !h.isEmpty, let proxied = StremioServer.proxiedURL(for: url, headers: h) {
             route = "libmpv-proxy"
             candidateToken = player.loadFile(
@@ -4809,6 +4829,14 @@ struct TVPlayerView: View {
             "playback",
             "source attempt route=\(route) headers=\(safeHeaderReceipt(headers)) issued=\(issuedToken != nil) hop=\(sourceHops)"
         )
+        if let issuedToken {
+            // Only the load that opened a final URL may fall back to the add-on link, once.
+            if route == "libmpv-final" {
+                finalTransportFallback.arm(owner: issuedToken)
+            } else {
+                finalTransportFallback.clear()
+            }
+        }
         if issuedToken != nil {
             // A real new load took: no longer frozen on the previous session's final frame. Retire the bounded
             // terminal (EOF) fallback - the fresh load's own start watchdog / load timeout owns recovery now. A
@@ -11435,12 +11463,24 @@ struct TVPlayerView: View {
                     generation: UInt64(max(0, pre.generation)),
                     sourceSignature: pre.signature
                 )
+                // The final media URL the warm captured, for exactly this episode and add-on link and still
+                // fresh. libmpv opens it instead of replaying the add-on redirect; nil opens the add-on link.
+                let finalTransport = PreparedTransportPolicy.adoptedURL(
+                    pre.transport, episodeID: v.id, sourceURL: pre.url,
+                    enabled: RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                               default: PreparedTransportPolicy.bakedDefault),
+                    now: Date()
+                )
+                if let transport = pre.transport {
+                    DiagnosticsLog.log("binge", "preload transport target=\(VXProbeRedaction.identityToken(v.id)) adopt=\(finalTransport != nil ? "final" : "addon") host=\(transport.host)")
+                }
                 guard let issuedToken = loadIntoPlayer(
                     pre.url, headers: pre.stream.requestHeaders,
                     live: isLiveMeta(newMeta) && !(pre.debridRef == nil && pre.stream.isTorrent),
                     contentHint: pre.signature, resumeOrigin: resolvedResume,
                     preparedRemux: pre.preparedRemux,
-                    expectedPreparedRemuxOwner: expectedPreparedRemuxOwner
+                    expectedPreparedRemuxOwner: expectedPreparedRemuxOwner,
+                    finalTransport: finalTransport
                 ) else {
                     discardPreparedEpisode(pre, reason: "player rejected prepared episode command")
                     if episodeSwitchIsCurrent(
@@ -11795,6 +11835,12 @@ struct TVPlayerView: View {
         var warmRefusalRetry = PreparedEpisodeRewarmPolicy.RetryBudget()
         /// The warm in flight is the second probe of a 403.
         var warmConfirmsForbidden = false
+        /// The final media URL a warm of `url` was redirected to (PreparedTransportPolicy). In memory only.
+        var transport: PreparedTransport?
+        /// When the head warm was last issued, so the near-credits refresh never repeats a warm in flight.
+        var warmIssuedAt: Date?
+        /// The one near-credits refresh of the final URL has been considered.
+        var transportRefreshed = false
     }
 
     private struct PreloadResolution: Sendable {
@@ -12378,12 +12424,12 @@ struct TVPlayerView: View {
         )
         guard preloadPolicy.isReady(for: target) else { return }
         warmedID = pre.episodeID
-        var request = URLRequest(url: url)
-        request.setValue("bytes=0-\(Self.nextEpisodeLibmpvWarmPrefixBytes - 1)", forHTTPHeaderField: "Range")   // cover libmpv's cold open+probe read window
-        for (name, value) in pre.stream.requestHeaders ?? [:] where name.lowercased() != "range" {
-            request.setValue(value, forHTTPHeaderField: name)
-        }
-        request.timeoutInterval = 60
+        preloaded?.warmIssuedAt = Date()
+        // Cover libmpv's cold open and probe read window, sending the identity libmpv itself will send.
+        let request = PlayerMediaRequestIdentity.warmRequest(
+            url: url, headers: pre.stream.requestHeaders,
+            range: 0...(Self.nextEpisodeLibmpvWarmPrefixBytes - 1), timeout: 60
+        )
         let log = plog
         let id = VXProbeRedaction.identityToken(pre.episodeID)
         log.info("warming next episode source for \(id, privacy: .public)")
@@ -12428,11 +12474,14 @@ struct TVPlayerView: View {
                 if VortXPreparedRemuxCallerPolicy.transportWarmPath(
                     preparedMode: preparedMode
                 ) == .prefixRange {
-                    result = try await BoundedRangeWarmup.fetch(
+                    let probe = await BoundedRangeWarmup.probe(
                         request, limit: Self.nextEpisodeLibmpvWarmPrefixBytes
-                    ) { receipt in
-                        DiagnosticsLog.log("binge", "preload warm receipt target=\(id) \(receipt.logFields)")
+                    )
+                    DiagnosticsLog.log("binge", "preload warm receipt target=\(id) \(probe.receipt.logFields)")
+                    if !requiresTorrentPreparation {
+                        recordPreparedTransport(probe.receipt, for: pre, target: target, kind: "prepare")
                     }
+                    result = try probe.result.get()
                 } else {
                     result = nil
                 }
@@ -12589,13 +12638,9 @@ struct TVPlayerView: View {
         guard pre.generation == target.generation, preloadPolicy.isReady(for: target) else { return }
         preloaded?.torrentKeptWarm = true
         let headBytes = Self.nextEpisodeLibmpvWarmPrefixBytes
-        var headRequest = URLRequest(url: pre.url)
-        headRequest.setValue("bytes=0-\(headBytes - 1)", forHTTPHeaderField: "Range")
-        for (name, value) in pre.stream.requestHeaders ?? [:] where name.lowercased() != "range" {
-            headRequest.setValue(value, forHTTPHeaderField: name)
-        }
-        headRequest.timeoutInterval = 60
-        let request = headRequest
+        let request = PlayerMediaRequestIdentity.warmRequest(
+            url: pre.url, headers: pre.stream.requestHeaders, range: 0...(headBytes - 1), timeout: 60
+        )
         let id = VXProbeRedaction.identityToken(pre.episodeID)
         warmNextTask?.cancel()
         warmNextTask = Task(priority: .utility) { @MainActor in
@@ -12637,6 +12682,62 @@ struct TVPlayerView: View {
                       preloaded?.generation == target.generation else { return }
                 warmNextTask = nil
             }
+        }
+    }
+
+    /// A retained HTTP link is read once more (1 MiB) in the last 150 s, so the final URL the advance may hand
+    /// to libmpv is minutes old (`PreparedTransportPolicy`). Skipped while the switch is off, for headered or
+    /// local links and raw torrents, and when the last warm or capture is under two minutes old.
+    private func refreshPreparedTransportIfDue() {
+        guard let pre = preloaded, !pre.transportRefreshed, warmedID == pre.episodeID,
+              PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: currentTime, duration: duration),
+              RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                default: PreparedTransportPolicy.bakedDefault),
+              PreparedTransportPolicy.refreshesNearCredits(
+                url: pre.url, requestHeaders: pre.stream.requestHeaders, rawTorrent: pre.isRawTorrent
+              ) else { return }
+        guard preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
+        let target = NextEpisodePreloadPolicy.Target(
+            episodeID: pre.episodeID, generation: preloadGeneration
+        )
+        guard pre.generation == target.generation, preloadPolicy.isReady(for: target) else { return }
+        preloaded?.transportRefreshed = true
+        guard PreparedTransportPolicy.nearCreditsRefreshDue(
+            capturedAt: pre.transport?.resolvedAt ?? pre.warmIssuedAt, now: Date()
+        ) else { return }
+        let bytes = PreparedTransportPolicy.nearCreditsRefreshBytes
+        let request = PlayerMediaRequestIdentity.warmRequest(
+            url: pre.url, headers: pre.stream.requestHeaders, range: 0...(bytes - 1), timeout: 30
+        )
+        let id = VXProbeRedaction.identityToken(pre.episodeID)
+        Task(priority: .utility) { @MainActor in
+            guard !Task.isCancelled, target.generation == preloadGeneration else { return }
+            let probe = await BoundedRangeWarmup.probe(request, limit: bytes)
+            DiagnosticsLog.log("binge", "preload warm kind=refresh target=\(id) \(probe.receipt.logFields)")
+            recordPreparedTransport(probe.receipt, for: pre, target: target, kind: "refresh")
+        }
+    }
+
+    /// Keep the final URL a warm of the held pick proved (or forget the old one when it proved none), only
+    /// while that exact pick is still held. One release line, host only.
+    private func recordPreparedTransport(_ receipt: BoundedRangeWarmup.Receipt, for pre: PreloadedEpisode,
+                                         target: NextEpisodePreloadPolicy.Target, kind: String) {
+        guard target.generation == preloadGeneration,
+              preloaded?.episodeID == target.episodeID,
+              preloaded?.generation == target.generation,
+              preloaded?.url == pre.url else { return }
+        let id = VXProbeRedaction.identityToken(pre.episodeID)
+        switch PreparedTransportPolicy.capture(
+            sourceURL: pre.url, requestHeaders: pre.stream.requestHeaders,
+            videoSize: pre.stream.behaviorHints?.videoSize, receipt: receipt,
+            episodeID: pre.episodeID, now: Date()
+        ) {
+        case .success(let transport):
+            preloaded?.transport = transport
+            DiagnosticsLog.log("binge", "preload transport kind=\(kind) target=\(id) capture=final host=\(transport.host)")
+        case .failure(let reason):
+            preloaded?.transport = nil
+            DiagnosticsLog.log("binge", "preload transport kind=\(kind) target=\(id) capture=none reason=\(reason.rawValue)")
         }
     }
 

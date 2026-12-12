@@ -99,6 +99,14 @@ enum PreparedTransportPolicy {
         !rawTorrent && (requestHeaders?.isEmpty ?? true) && isRemoteHTTP(url)
     }
 
+    /// Apple TV refreshes a retained link once near the credits unless its warm captured under two minutes
+    /// ago. No capture, an older one, or a clock that moved backwards is due.
+    static func nearCreditsRefreshDue(capturedAt: Date?, now: Date) -> Bool {
+        guard let capturedAt else { return true }
+        let age = now.timeIntervalSince(capturedAt)
+        return age < 0 || age >= 120
+    }
+
     /// `video/*` or `application/octet-stream`. An HTML page (a provider's error or login page) never is.
     static func acceptsContentType(_ raw: String?) -> Bool {
         guard let type = BoundedRangeWarmup.Receipt.mediaType(raw) else { return false }

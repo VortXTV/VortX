@@ -4,7 +4,7 @@ import Foundation
 enum PlayerLoadTransportKind: String, Sendable {
     /// The add-on's own URL. The player follows any redirect itself, inside its open.
     case addon
-    /// A final media URL resolved ahead of the load. Reserved: no caller hands one over yet.
+    /// A final media URL resolved ahead of the load: the prepared next episode's captured transport.
     case final
     /// A server or proxy on this device (torrent engine, NNTP, trailer proxy).
     case loopback
