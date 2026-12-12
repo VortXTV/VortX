@@ -106,8 +106,12 @@ class DebridPlaybackProvenanceTest {
             usenetPlaybackFailure(DebridResolver.DebridException.NoMatchingFile).message,
         )
         assertEquals(
-            "This Usenet source is still preparing in TorBox.",
+            "TorBox is still preparing this NZB. It carries on in your account, so select this source again later to play it without starting over.",
             usenetPlaybackFailure(DebridResolver.DebridException.NotReady).message,
+        )
+        assertEquals(
+            "Stopped waiting. TorBox carries on preparing this NZB in your account, so select this source again later to play it.",
+            usenetPlaybackFailure(DebridResolver.DebridException.WaitStopped).message,
         )
         // An own-provider failure names its actual cause, not a generic or TorBox message.
         val refused = com.vortx.android.usenet.NativeNzbTransport.Unavailable("nzb_indexer_error_code_501")
@@ -121,6 +125,12 @@ class DebridPlaybackProvenanceTest {
     fun coordinatorClaimsOneTorBoxDownloadPerAccountAndNzb() {
         val coordinator = source("src/main/kotlin/com/vortx/android/debrid/DebridCoordinator.kt")
         assertTrue(coordinator.contains("UsenetFallbackCreates.claim(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)"))
+        // Only a create TorBox acknowledged spends the claim; the route gives back any claim it did not spend.
+        assertTrue(coordinator.contains("onCreateAcknowledged = { UsenetFallbackCreates.spend(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url) }"))
+        assertTrue(coordinator.contains("UsenetFallbackCreates.release(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url)"))
+        // A viewer's wait reaches the TorBox leg, and the route's budget grows to hold it.
+        assertTrue(coordinator.contains("wait = usenetWait"))
+        assertTrue(coordinator.contains("timeoutMs = usenetRouteTimeoutMs(usenetWait)"))
         val ledger = com.vortx.android.usenet.UsenetFallbackCreates
         assertTrue(ledger.claim("owner-test-a", "key-a", "nzb-test"))
         assertFalse(ledger.claim("owner-test-a", "key-a", "nzb-test"))
