@@ -245,7 +245,8 @@ struct RemoteConfigValidationTests {
         let allOff = #"""
         {"features":{"tvosSpdif":false,"dvWindowConsumptionAnchor":false,"dvRemuxMultiAudio":false,
         "dvRemuxSubtitles":false,"plainRemux":false,"avPlayerDefault":false,"subtitleUpload":false,
-        "languageIndexContribute":false}}
+        "languageIndexContribute":false,
+        "bingeFinalTransport":false}}
         """#
         expect(fingerprint(resolved(allOff)) != emptyFingerprint,
                "REGRESSION GUARD: a config turning every one of these switches OFF is no longer identical to an empty config")
@@ -258,7 +259,8 @@ struct RemoteConfigValidationTests {
         let allOn = #"""
         {"features":{"tvosSpdif":true,"dvWindowConsumptionAnchor":true,"dvRemuxMultiAudio":true,
         "dvRemuxSubtitles":true,"plainRemux":true,"avPlayerDefault":true,"subtitleUpload":true,
-        "languageIndexContribute":true}}
+        "languageIndexContribute":true,
+        "bingeFinalTransport":true}}
         """#
         for hatch in escapeHatches {
             expect(resolved(allOn).isFeatureOn(hatch.key, default: false) == true,

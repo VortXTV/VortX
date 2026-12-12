@@ -22,10 +22,18 @@ enum BoundedRangeWarmup {
         }
     }
 
-    /// What one warm did on the network, for the release log: the status of the last answer, the redirect
-    /// hops followed, the host that answered, time to that answer, total time and the bytes kept. No path,
-    /// query or header is kept, because a media URL can carry a token in any of them.
-    struct Receipt: Equatable, Sendable {
+    /// What one warm did on the network: the status of the last answer, the redirect hops followed, the URL
+    /// and host that answered, its media type and full size, time to that answer, total time and the bytes
+    /// kept. `logFields` (also what printing a receipt shows) names hosts only: a media URL can carry a token
+    /// in its path or query, so `finalURL` is kept for the caller and never written to a log.
+    struct Receipt: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
+        /// One followed redirect, by host.
+        struct Hop: Equatable, Sendable {
+            let statusCode: Int
+            let fromHost: String
+            let toHost: String
+        }
+
         enum Outcome: String, Sendable {
             case ok
             case refused
@@ -42,11 +50,56 @@ enum BoundedRangeWarmup {
         let ttfbMs: Int?
         let totalMs: Int
         let byteCount: Int
+        let hops: [Hop]
+        /// The URL that answered last. Never logged.
+        let finalURL: URL?
+        /// The last answer's `Content-Type` as sent.
+        let contentType: String?
+        /// The full size the last answer stated: a 206's `Content-Range` total or a 200's `Content-Length`.
+        let totalLength: Int?
+
+        init(outcome: Outcome, statusCode: Int?, redirectHops: Int, finalHost: String?, ttfbMs: Int?,
+             totalMs: Int, byteCount: Int, hops: [Hop] = [], finalURL: URL? = nil, contentType: String? = nil,
+             totalLength: Int? = nil) {
+            self.outcome = outcome
+            self.statusCode = statusCode
+            self.redirectHops = redirectHops
+            self.finalHost = finalHost
+            self.ttfbMs = ttfbMs
+            self.totalMs = totalMs
+            self.byteCount = byteCount
+            self.hops = hops
+            self.finalURL = finalURL
+            self.contentType = contentType
+            self.totalLength = totalLength
+        }
 
         var logFields: String {
             "status=\(statusCode.map(String.init) ?? "-") hops=\(redirectHops) host=\(finalHost ?? "-") "
-                + "ttfbMs=\(ttfbMs.map(String.init) ?? "-") totalMs=\(totalMs) bytes=\(byteCount) outcome=\(outcome.rawValue)"
+                + "ttfbMs=\(ttfbMs.map(String.init) ?? "-") totalMs=\(totalMs) bytes=\(byteCount) "
+                + "total=\(totalLength.map(String.init) ?? "-") type=\(Self.mediaType(contentType) ?? "-") "
+                + "outcome=\(outcome.rawValue)"
         }
+
+        var description: String { logFields }
+        var debugDescription: String { logFields }
+
+        /// The bare media type of a `Content-Type` value (`video/x-matroska`), lowercased and limited to token
+        /// characters, so a server's header cannot carry other text into a log or a decision.
+        static func mediaType(_ raw: String?) -> String? {
+            guard let raw, let bare = raw.split(separator: ";", maxSplits: 1,
+                                                omittingEmptySubsequences: false).first else { return nil }
+            let allowed = Set("abcdefghijklmnopqrstuvwxyz0123456789/.+-")
+            let type = String(bare.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                .filter { allowed.contains($0) }.prefix(64))
+            return type.isEmpty ? nil : type
+        }
+    }
+
+    /// One warm's bounded result together with its receipt, refused or not.
+    struct Probe: Sendable {
+        let result: Swift.Result<Result, WarmupError>
+        let receipt: Receipt
     }
 
     enum WarmupError: Error, Equatable {
@@ -86,8 +139,9 @@ enum BoundedRangeWarmup {
     }
 
     /// Preserve required add-on headers only inside the exact scheme, host and effective-port origin.
-    /// A cross-origin hop gets a new GET containing only the bounded Range request. No caller-supplied
-    /// cookie, authorization or custom header can cross that boundary.
+    /// A cross-origin hop gets a new GET containing only the bounded Range request and the request's
+    /// User-Agent, which FFmpeg also sends on every hop: a resolver behind the redirect then sees the same
+    /// client the player is. No caller-supplied cookie, authorization or custom header can cross that boundary.
     static func redirectRequest(
         from source: URLRequest,
         to proposed: URLRequest
@@ -119,6 +173,9 @@ enum BoundedRangeWarmup {
         sanitized.httpMethod = "GET"
         sanitized.httpShouldHandleCookies = false
         sanitized.setValue(range, forHTTPHeaderField: "Range")
+        if let userAgent = source.value(forHTTPHeaderField: "User-Agent") {
+            sanitized.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        }
         return sanitized
     }
 
@@ -197,6 +254,31 @@ enum BoundedRangeWarmup {
         return try await loader.run(request)
     }
 
+    /// `fetch` that also hands back the receipt, so a caller can read the redirect capture of a refused warm
+    /// too. Never throws: the outcome is in `result`.
+    static func probe(
+        _ request: URLRequest,
+        limit: Int = defaultLimit,
+        configuration: URLSessionConfiguration = .ephemeral
+    ) async -> Probe {
+        guard limit > 0 else {
+            return Probe(result: .failure(.emptyResponse), receipt: Receipt(
+                outcome: .empty, statusCode: nil, redirectHops: 0, finalHost: nil, ttfbMs: nil, totalMs: 0,
+                byteCount: 0))
+        }
+        let loader = BoundedRangeLoader(start: 0, limit: limit, configuration: configuration, report: nil)
+        let result: Swift.Result<Result, WarmupError>
+        do {
+            result = .success(try await loader.run(request))
+        } catch {
+            result = .failure(error as? WarmupError ?? .transport)
+        }
+        let receipt = loader.finishedReceipt ?? Receipt(
+            outcome: .transport, statusCode: nil, redirectHops: 0, finalHost: nil, ttfbMs: nil, totalMs: 0,
+            byteCount: 0)
+        return Probe(result: result, receipt: receipt)
+    }
+
     /// One bounded read of a later byte range of the same resource (a file's tail). The request's Range is
     /// replaced by exactly `range`, and only a 206 starting at that offset is accepted.
     static func fetch(
@@ -234,6 +316,17 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
     private var observedStatus: Int?
     private var answeringHost: String?
     private var redirectHops = 0
+    private var hops: [BoundedRangeWarmup.Receipt.Hop] = []
+    private var answeringURL: URL?
+    private var contentType: String?
+    private var statedTotal: Int?
+    private var receipt: BoundedRangeWarmup.Receipt?
+
+    /// The receipt of the finished warm; nil until it finishes.
+    var finishedReceipt: BoundedRangeWarmup.Receipt? {
+        lock.lock(); defer { lock.unlock() }
+        return receipt
+    }
 
     init(start: Int, limit: Int, configuration: URLSessionConfiguration,
          report: (@Sendable (BoundedRangeWarmup.Receipt) -> Void)?) {
@@ -298,6 +391,9 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
         if redirect != nil {
             lock.lock()
             redirectHops += 1
+            hops.append(.init(statusCode: response.statusCode,
+                              fromHost: response.url?.host?.lowercased() ?? "-",
+                              toHost: request.url?.host?.lowercased() ?? "-"))
             lock.unlock()
         }
         completionHandler(redirect)
@@ -330,11 +426,12 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
         self.continuation = nil
         self.task = nil
         self.session = nil
-        let receipt = report == nil ? nil : receiptLocked(for: result)
+        let receipt = receiptLocked(for: result)
+        self.receipt = receipt
         lock.unlock()
 
         session?.invalidateAndCancel()
-        if let receipt { report?(receipt) }
+        report?(receipt)
         continuation?.resume(with: result)
     }
 
@@ -367,7 +464,11 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
             finalHost: answeringHost,
             ttfbMs: firstResponseNs.map { Int(($0 > began ? $0 - began : 0) / 1_000_000) },
             totalMs: Int((now > began ? now - began : 0) / 1_000_000),
-            byteCount: bytes
+            byteCount: bytes,
+            hops: hops,
+            finalURL: answeringURL,
+            contentType: contentType,
+            totalLength: statedTotal
         )
     }
 
@@ -381,6 +482,19 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
         if firstResponseNs == nil { firstResponseNs = DispatchTime.now().uptimeNanoseconds }
         observedStatus = (response as? HTTPURLResponse)?.statusCode
         answeringHost = response.url?.host?.lowercased()
+        answeringURL = response.url
+        if let http = response as? HTTPURLResponse {
+            contentType = http.value(forHTTPHeaderField: "Content-Type")
+            switch http.statusCode {
+            case 206:
+                statedTotal = BoundedRangeWarmup.totalLength(
+                    contentRange: http.value(forHTTPHeaderField: "Content-Range"))
+            case 200:
+                statedTotal = http.expectedContentLength > 0 ? Int(http.expectedContentLength) : nil
+            default:
+                statedTotal = nil
+            }
+        }
         lock.unlock()
         guard let response = response as? HTTPURLResponse else {
             completionHandler(.cancel)

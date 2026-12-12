@@ -258,6 +258,9 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     static let durationlessTransportRewarmSeconds = 240.0
     /// A value that became ready this recently is already fresh for the re-warm window.
     static let transportRewarmMinimumAge: TimeInterval = 120
+    /// A retained HTTP link is refreshed once in this many final seconds, so the final URL the advance may
+    /// hand to the player (`PreparedTransportPolicy`) is minutes old, well inside its ten minute limit.
+    static let transportRefreshRemainingSeconds = 150.0
     /// A prepared value older than this is never consumed; the player refreshes it or falls back.
     static let preparedValueMaxAge: TimeInterval = 30 * 60
     static let refreshRetryDelay: TimeInterval = 120
@@ -276,6 +279,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     private(set) var transportRewarmSettled = false
     /// The near-credits keep warm of a retained raw torrent has run (or can no longer run) for this target.
     private(set) var torrentKeepWarmSettled = false
+    /// The near-credits refresh of a retained HTTP link has run (or can no longer run) for this target.
+    private(set) var transportRefreshSettled = false
     private(set) var refreshDue = false
     private(set) var refreshFailures = 0
     /// The one retry this target gets after a refused rewarm (a busy server, or a 403 to confirm).
@@ -291,6 +296,14 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     static func isNearCredits(position: Double, duration: Double) -> Bool {
         duration > 0
             ? duration - position <= nearCreditsRemainingSeconds
+            : position >= durationlessNearCreditsSeconds
+    }
+
+    /// The last `transportRefreshRemainingSeconds`, or the five minute gate without a duration.
+    static func isTransportRefreshWindow(position: Double, duration: Double) -> Bool {
+        guard position.isFinite, duration.isFinite, position >= 0, duration >= 0 else { return false }
+        return duration > 0
+            ? duration - position <= transportRefreshRemainingSeconds
             : position >= durationlessNearCreditsSeconds
     }
 
@@ -330,14 +343,16 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     /// player's current identity still names the outgoing episode, so the requested target is either the
     /// episode already loading or derived from stale inputs; neither may launch work or spend budget.
     /// `retainedIsRawTorrent` says the ready value streams from a raw P2P torrent, which earns it one keep
-    /// warm inside the near-credits window.
+    /// warm inside the near-credits window. `retainedRefreshesTransport` says it is an HTTP link whose final
+    /// URL the advance may open, which earns it one small refresh in the last 150 s.
     mutating func evaluate(
         targetEpisodeID requestedTarget: String,
         position: Double,
         duration: Double,
         now: TimeInterval,
         advanceInFlightTo: String? = nil,
-        retainedIsRawTorrent: Bool = false
+        retainedIsRawTorrent: Bool = false,
+        retainedRefreshesTransport: Bool = false
     ) -> Attempt? {
         guard advanceInFlightTo == nil else { return nil }
         if targetEpisodeID != requestedTarget { reset(for: requestedTarget) }
@@ -346,7 +361,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         if ready {
             return refreshAttemptIfDue(
                 target: requestedTarget, position: position, duration: duration, now: now,
-                retainedIsRawTorrent: retainedIsRawTorrent
+                retainedIsRawTorrent: retainedIsRawTorrent,
+                retainedRefreshesTransport: retainedRefreshesTransport
             )
         }
 
@@ -380,6 +396,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         refreshDue = false
         transportRewarmSettled = true
         torrentKeepWarmSettled = true
+        transportRefreshSettled = true
         regularAttempts = Self.maxRegularAttempts
         nearCreditsAttempted = true
         nextRetryAt = nil
@@ -390,7 +407,8 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         position: Double,
         duration: Double,
         now: TimeInterval,
-        retainedIsRawTorrent: Bool
+        retainedIsRawTorrent: Bool,
+        retainedRefreshesTransport: Bool
     ) -> Attempt? {
         if let confirmsForbidden = rewarmRetry.takeDueRetry(now: now) {
             return launch(target: target, nearCredits: false, refresh: true, now: now,
@@ -403,19 +421,32 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         // prepared torrent sat 24.6 s in open).
         let keepsTorrentWarm = retainedIsRawTorrent && !torrentKeepWarmSettled
             && Self.isNearCredits(position: position, duration: duration)
+        // A retained HTTP link is refreshed once in the last 150 s (a small read, `nearCredits` tells the
+        // preparer), so the final URL it resolves to is fresh when the advance opens it.
+        let refreshesTransport = retainedRefreshesTransport && !transportRefreshSettled
+            && Self.isTransportRefreshWindow(position: position, duration: duration)
+        let readyMomentsAgo = readyAt.map { now - $0 < Self.transportRewarmMinimumAge } ?? false
         if !transportRewarmSettled, Self.isTransportRewarmEligible(position: position, duration: duration) {
             // The first in-window evaluation decides: a value that became ready moments ago is already the
             // fresh transport this window wants, so it is never resolved twice in a row.
             transportRewarmSettled = true
-            if let readyAt, now - readyAt < Self.transportRewarmMinimumAge {
+            if refreshesTransport { transportRefreshSettled = true }
+            if readyMomentsAgo {
                 return nil
             }
-            // Reached first inside the credits (a seek), this one re-warm is also the keep warm.
+            // Reached first inside the credits (a seek), this one re-warm is also the keep warm or the refresh.
             if keepsTorrentWarm { torrentKeepWarmSettled = true }
-            return launch(target: target, nearCredits: keepsTorrentWarm, refresh: true, now: now)
+            return launch(target: target, nearCredits: keepsTorrentWarm || refreshesTransport, refresh: true,
+                          now: now)
         }
         if keepsTorrentWarm {
             torrentKeepWarmSettled = true
+            return launch(target: target, nearCredits: true, refresh: true, now: now)
+        }
+        if refreshesTransport {
+            // Its first in-window evaluation decides too: a link resolved moments ago is already fresh.
+            transportRefreshSettled = true
+            if readyMomentsAgo { return nil }
             return launch(target: target, nearCredits: true, refresh: true, now: now)
         }
         guard refreshDue, refreshFailures < Self.maxRefreshFailures else { return nil }
@@ -497,6 +528,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         readyAt = nil
         transportRewarmSettled = false
         torrentKeepWarmSettled = false
+        transportRefreshSettled = false
         refreshDue = false
         refreshFailures = 0
         rewarmRetry = PreparedEpisodeRewarmPolicy.RetryBudget()

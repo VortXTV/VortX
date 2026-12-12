@@ -268,6 +268,10 @@ struct RemoteConfigData: Decodable {
         // The Apple TV Top Shelf spotlight. Baked ON; setting this false remotely shows the shelf as rows of
         // posters for everyone, without shipping a build. Read only by the Apple TV app.
         let topShelfSpotlight: Bool?
+        // The binge final transport: libmpv opens the prepared next episode's resolved media URL instead of
+        // replaying the add-on redirect (PreparedTransportPolicy). Baked ON; false keeps every advance on the
+        // add-on link, without shipping a build. Read by iOS, macOS and Apple TV; Android reads the same key.
+        let bingeFinalTransport: Bool?
     }
     struct Player: Decodable {
         struct ReadAhead: Decodable {
@@ -1096,6 +1100,7 @@ actor RemoteConfig {
             put("sourceIndex", f.sourceIndex)
             put("dvEnhancementLayer", f.dvEnhancementLayer)
             put("topShelfSpotlight", f.topShelfSpotlight)
+            put("bingeFinalTransport", f.bingeFinalTransport)
         }
 
         return ResolvedConfig(
