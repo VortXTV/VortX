@@ -127,6 +127,20 @@ private enum BingeHandoffTraceTests {
         expect(retry.all == ["handoff token=second eof=+0ms loadfile=+3000ms start=- loaded=- frame=+4500ms audio=+4600ms prefetch=not-armed transport=addon"],
                "a rebind clears the older load's marks: \(retry.all)")
 
+        // A load bound before its engine marks loadfile keeps the real loadfile time; the bind time is only a
+        // stand-in for a lane that never marks one.
+        let late = Lines()
+        let lateRecorder = BingeHandoffRecorder<String>(nowMs: { clock.now }, label: { $0 }, emit: { late.append($0) })
+        clock.set(50_000); lateRecorder.armAtEOF()
+        clock.set(50_100); lateRecorder.bind(owner: "next")
+        clock.set(50_400); lateRecorder.mark(.loadfile, owner: "next")
+        clock.set(50_500); lateRecorder.mark(.startFile, owner: "next")
+        clock.set(50_600); lateRecorder.mark(.loadfile, owner: "next")
+        clock.set(51_000); lateRecorder.mark(.frame, owner: "next")
+        clock.set(51_200); lateRecorder.mark(.audio, owner: "next")
+        expect(late.all == ["handoff token=next eof=+0ms loadfile=+400ms start=+500ms loaded=- frame=+1000ms audio=+1200ms prefetch=not-armed transport=addon"],
+               "an engine loadfile after the bind replaces the bind time once: \(late.all)")
+
         // Without an EOF arm, or after the arm went stale, nothing is written.
         let idle = Lines()
         let idleRecorder = BingeHandoffRecorder<String>(nowMs: { clock.now }, label: { $0 }, emit: { idle.append($0) })
