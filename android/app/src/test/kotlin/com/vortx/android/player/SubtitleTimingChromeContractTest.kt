@@ -102,6 +102,24 @@ class SubtitleTimingChromeContractTest {
         assertTrue(timingChrome.contains("R.string.subtitle_timing_b_fits"))
     }
 
+    @Test fun theLinePickerSearchesItsLinesAndKeepsTheTvFocusTrap() {
+        val sheet = chrome.substringAfter("private fun SubtitleLinePickerSheet(").substringBefore("\n}\n")
+        assertTrue("the sheet keeps the TV focus trap", "tvOverlayFocusTrapModifier(isTvPlayer)" in sheet)
+        assertTrue("a search box over the lines", "OutlinedTextField(" in sheet)
+        assertTrue("the lines come from the shared search", "SubtitleLineSearch.filter(" in sheet)
+        assertTrue("the box is named by its prompt", "strings.lineSearch" in sheet)
+        assertTrue("the clear control is named for TalkBack", "contentDescription = strings.lineSearchClear" in sheet)
+        assertTrue("a search with no match says so", "strings.lineNoMatch" in sheet)
+        assertTrue("TalkBack hears that nothing matches", "LiveRegionMode.Polite" in sheet)
+        assertTrue("the search survives a rotation", "rememberSaveable" in sheet)
+        assertTrue("Back clears a search before it closes the sheet",
+            Regex("""BackHandler\s*\{\s*if \(query""").containsMatchIn(sheet))
+        assertTrue("names and made-up words are never corrected", "autoCorrectEnabled = false" in sheet)
+        for (id in listOf("T_LINE_SEARCH", "T_LINE_SEARCH_CLEAR", "T_LINE_NO_MATCH")) {
+            assertTrue("$id is read from its resource", "R.string.${resourceName(id)}" in timingChrome)
+        }
+    }
+
     @Test fun theNoticeIsOnePillOverThePictureAndNeverADialog() {
         val pill = timingChrome.substringAfter("internal fun SubtitleTimingNoticePill(")
         // A system toast is named by its API; the shared toast-style glass is an ordinary modifier.

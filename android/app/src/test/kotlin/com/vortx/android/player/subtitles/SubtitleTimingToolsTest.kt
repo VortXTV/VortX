@@ -43,6 +43,24 @@ class SubtitleTimingToolsTest {
         }
     }
 
+    @Test fun lineSearchKeyVectors() = each("lineSearchKey") { vector, id ->
+        assertEquals(id, vector.getString("key"), SubtitleLineSearch.key(vector.getString("text")))
+    }
+
+    @Test fun lineSearchVectors() = each("lineSearch") { vector, id ->
+        val listed = vector.getJSONArray("lines")
+        val lines = (0 until listed.length()).map { position ->
+            val line = listed.getJSONObject(position)
+            SubtitleLineSearch.Line(line.getInt("index"), line.getString("text"))
+        }
+        val selected = (vector.optional("selected") as? Number)?.toInt()
+        val found = SubtitleLineSearch.filter(lines, vector.getString("query"), selected)
+        val expected = vector.getJSONObject("expected")
+        val matches = expected.getJSONArray("matches").let { array -> (0 until array.length()).map(array::getInt) }
+        assertEquals(id, matches, found.lines)
+        assertEquals(id, (expected.optional("focus") as? Number)?.toInt(), found.focus)
+    }
+
     @Test fun earToolVectors() = each("earTool") { vector, id ->
         val hand = vector.getDouble("initialHandSeconds")
         val form = if (vector.getString("form") == "remote") SubtitleEarTool.Form.REMOTE else SubtitleEarTool.Form.TOUCH
