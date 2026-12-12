@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import CommonCrypto
+import os
 
 /// Client crypto for the VortX end-to-end-encrypted account, byte-for-byte matching the Cloudflare
 /// Worker contract (cloudflare/src/index.ts header) and the website (vortx-site/src/lib/vault.ts),
@@ -16,6 +17,8 @@ import CommonCrypto
 ///   recVerifier  = base64(PBKDF2-SHA256(recoveryKey, salt=utf8(recoveryCode), 1, 256))
 ///   document     = base64(AES-256-GCM(syncDocJSON, key=dataKey))
 enum VortXSyncCrypto {
+    /// Points of Interest intervals, so a device profile shows which sync step holds the main thread.
+    private static let signposter = OSSignposter(subsystem: "com.stremiox.app", category: .pointsOfInterest)
     static let defaultIters = 210_000
     /// Hard floor for a server-supplied `kdfIters`. `/v1/auth/prelogin` and `/v1/auth/recover-start` are
     /// UNAUTHENTICATED, so a spoofed/compromised api.vortx.tv (or a MITM) could return `kdfIters: 1` and make
@@ -81,22 +84,26 @@ enum VortXSyncCrypto {
     /// Seal the sync document. `writeV2 == true` binds (accountId, version) as GCM AAD and marks the blob
     /// "v2."; `false` writes the legacy no-AAD format so an older client can still read it during migration.
     static func sealDocument(dataKey: Data, plaintext: Data, accountId: String, version: Int, writeV2: Bool) -> String? {
-        guard writeV2 else { return seal(key: dataKey, plaintext) }
-        let aad = documentAAD(accountId: accountId, version: version)
-        guard let combined = try? AES.GCM.seal(plaintext, using: SymmetricKey(data: dataKey), authenticating: aad).combined
-        else { return nil }
-        return docV2Prefix + combined.base64EncodedString()
+        signposter.withIntervalSignpost("SyncSeal") { () -> String? in
+            guard writeV2 else { return seal(key: dataKey, plaintext) }
+            let aad = documentAAD(accountId: accountId, version: version)
+            guard let combined = try? AES.GCM.seal(plaintext, using: SymmetricKey(data: dataKey), authenticating: aad).combined
+            else { return nil }
+            return docV2Prefix + combined.base64EncodedString()
+        }
     }
 
     /// Open a sync document of either format. A "v2." blob MUST authenticate against (accountId, version):
     /// a replay under a different version, or a stripped/forged prefix, fails the GCM tag and returns nil. A
     /// bare-base64 (legacy) blob opens without AAD. `version` is ignored for legacy blobs.
     static func openDocument(dataKey: Data, stored: String, accountId: String, version: Int) -> Data? {
-        guard stored.hasPrefix(docV2Prefix) else { return open(key: dataKey, stored) }
-        let b64 = String(stored.dropFirst(docV2Prefix.count))
-        guard let data = Data(base64Encoded: b64), let box = try? AES.GCM.SealedBox(combined: data) else { return nil }
-        let aad = documentAAD(accountId: accountId, version: version)
-        return try? AES.GCM.open(box, using: SymmetricKey(data: dataKey), authenticating: aad)
+        signposter.withIntervalSignpost("SyncOpen") { () -> Data? in
+            guard stored.hasPrefix(docV2Prefix) else { return open(key: dataKey, stored) }
+            let b64 = String(stored.dropFirst(docV2Prefix.count))
+            guard let data = Data(base64Encoded: b64), let box = try? AES.GCM.SealedBox(combined: data) else { return nil }
+            let aad = documentAAD(accountId: accountId, version: version)
+            return try? AES.GCM.open(box, using: SymmetricKey(data: dataKey), authenticating: aad)
+        }
     }
 
     // MARK: Derived values

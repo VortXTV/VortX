@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 
 /// Cross-host, credential-free framing for the authenticated UUID-scoped profile overlay.
 /// This is deliberately a binary value codec, not Foundation's JSON printer.
@@ -10,6 +11,8 @@ enum VortxProfileOverlayWitness {
     // A cloud account can contain several profiles plus account-wide native history.
     private static let maximumAccountNodes = 250_000
     private static let maximumDepth = 64
+    /// Points of Interest intervals, so a device profile shows which sync step holds the main thread.
+    private static let signposter = OSSignposter(subsystem: "com.stremiox.app", category: .pointsOfInterest)
     private indirect enum Value { case null, bool(Bool), number(Double), string(String), array([Value]), object([(String, Value)]) }
 
     static func digest(json: Data) throws -> String {
@@ -26,7 +29,7 @@ enum VortxProfileOverlayWitness {
     }
 
     static func decodeAccountObject(json: Data) throws -> [String: Any] {
-        try decodeObject(json: json, account: true)
+        try signposter.withIntervalSignpost("SyncParse") { try decodeObject(json: json, account: true) }
     }
 
     private static func decodeObject(json: Data, account: Bool) throws -> [String: Any] {

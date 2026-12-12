@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import os
 
 /// Website event host-CAS adapter only. Native field ordering, membership and receipts belong to
 /// the private kernel. This helper never reads global preferences or invents an authoring base.
@@ -14,6 +15,8 @@ enum VortxNativeProfileEditHost {
         let conflict: Conflict?
     }
     typealias Baselines = [String: [String: VortxJSON]]
+    /// Points of Interest intervals, so a device profile shows which sync step holds the main thread.
+    private static let signposter = OSSignposter(subsystem: "com.stremiox.app", category: .pointsOfInterest)
 
     static func events(_ carrier: VortxJSON?) throws -> [VortxJSON] {
         guard let carrier else { return [] }
@@ -42,10 +45,12 @@ enum VortxNativeProfileEditHost {
     }
 
     static func baselines(_ profiles: [UserProfile]) throws -> Baselines {
-        try Dictionary(uniqueKeysWithValues: profiles.map { profile in
-            let value = try JSONDecoder().decode(VortxJSON.self, from: JSONEncoder().encode(profile))
-            return (profile.id.uuidString, ["avatar": value["avatar"] ?? .null, "playback": value["playback"] ?? .null])
-        })
+        try signposter.withIntervalSignpost("SyncBaselines") {
+            try Dictionary(uniqueKeysWithValues: profiles.map { profile in
+                let value = try JSONDecoder().decode(VortxJSON.self, from: JSONEncoder().encode(profile))
+                return (profile.id.uuidString, ["avatar": value["avatar"] ?? .null, "playback": value["playback"] ?? .null])
+            })
+        }
     }
 
     static func admit(event: VortxJSON, hostPatch: VortxJSON, preferences: VortxNativeHostPreferences,

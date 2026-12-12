@@ -1,16 +1,22 @@
 import Foundation
+import os
 
 /// Exact JSON value slices. Native source numbers never pass through NSNumber/Double/Int64.
 /// Parsing is cold/source-transition work; a retained ownerHistory slice is reused verbatim.
 enum OwnerHistoryExactJSON {
     enum Failure: Error { case malformed, excessive, missing, contradictory }
     static let maximumBytes = 32 * 1024 * 1024
+    /// Points of Interest intervals, so a device profile shows which sync step holds the main thread.
+    fileprivate static let signposter = OSSignposter(subsystem: "com.stremiox.app", category: .pointsOfInterest)
     struct Object: Sendable {
         private(set) var fields: [String: Data]
         init(_ bytes: Data) throws {
-            var parser = Parser(bytes)
-            fields = try parser.objectFields()
-            try parser.end()
+            fields = try OwnerHistoryExactJSON.signposter.withIntervalSignpost("SyncExactParse") {
+                var parser = Parser(bytes)
+                let fields = try parser.objectFields()
+                try parser.end()
+                return fields
+            }
         }
         fileprivate init(fields: [String: Data]) { self.fields = fields }
         subscript(_ key: String) -> Data? { fields[key] }
