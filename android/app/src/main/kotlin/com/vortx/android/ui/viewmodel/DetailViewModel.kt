@@ -48,6 +48,7 @@ import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.player.PlayerSourceSwitchResolution
+import com.vortx.android.player.warm.PreparedTransportPolicy
 import com.vortx.android.singularity.SourceIndexClient
 import com.vortx.android.singularity.SourceIndexServeSource
 import com.vortx.android.trailer.TrailerCoordinator
@@ -872,7 +873,16 @@ class DetailViewModel(
     /// repository call is still returning; the old call must not repopulate it after the clear.
     private val warmNextLock = Any()
     private var warmNextGeneration = 0L
-    private val preparedEpisodeSlot = PreparedEpisodeSlot<PreparedEpisodeAuthority>(::isCurrentWarmNextCapture)
+    private val preparedEpisodeSlot = PreparedEpisodeSlot<PreparedEpisodeAuthority>(::isCurrentWarmNextCapture,
+        // Probe a prepared link only for the engine that can open its final URL (libmpv), and only while the
+        // remote switch is on; the Play flavor has no such engine and never probes.
+        transportUserAgent = {
+            com.vortx.android.player.MpvEngineFactory.transportUserAgent.takeIf { finalTransportEnabled() }
+        })
+
+    private fun finalTransportEnabled(): Boolean =
+        com.vortx.android.config.RemoteConfig.isFeatureOn(PreparedTransportPolicy.REMOTE_CONFIG_KEY,
+            com.vortx.android.config.RemoteConfigDefaults.FEATURE_BINGE_FINAL_TRANSPORT)
     private val playbackAudioPreference = PlaybackBingeAudioPreference()
 
     /// Detail reactivity (see [CatalogRepository.detailUpdates]): the Saved chip and per-episode ticks
@@ -2218,6 +2228,11 @@ class DetailViewModel(
         val previousManualEpisode = explicitManualEpisodeId
         val previousResume = resumeRef
         var installedRequest: SourceRequestFence.Token? = null
+        // The captured final URL opens only for this consumed episode and link, fresh, with the switch on.
+        val adoptedTransport = PreparedTransportPolicy.adoptedUrl(claimed.transport, target.id, prepared.playable.url,
+            finalTransportEnabled(), System.nanoTime() / 1_000_000L)
+        DiagnosticsLog.log("binge", "next prepare transport target=${DiagnosticRedaction.identityToken(target.id)} " +
+            "adopt=${if (adoptedTransport != null) "final" else "addon"} host=${claimed.transport?.host ?: "-"}")
         return Result.success(preparedEpisodeHandoff(
             prepared = prepared,
             playable = prepared.playable.copy(startPositionMs = 0L,
@@ -2225,7 +2240,7 @@ class DetailViewModel(
                 watchPartyVideoId = target.id,
                 expectedDurationMs = expectedRuntimeMs(), posterUrl = nowPlayingPoster(target),
                 isLive = isLivePlayback(), episodeTitle = target.title.takeIf { it.isNotBlank() },
-                bingeQualityFloor = preference?.resolution),
+                bingeQualityFloor = preference?.resolution, transportUrl = adoptedTransport),
             commitGate = sourceSwitchCommitGate,
             isCurrent = { preparedEpisodeSlot.accepts(claimed.ticket) },
             install = {

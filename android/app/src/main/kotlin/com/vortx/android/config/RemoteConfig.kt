@@ -409,6 +409,9 @@ object RemoteConfigDefaults {
     // Community JavaScript providers are an explicit opt-in on BOTH axes. A missing/failed remote
     // configuration therefore keeps the untrusted-code host dark until the fleet deliberately enables it.
     const val FEATURE_COMMUNITY_JS_PLUGINS = false
+    // The binge final transport (Apple RemoteConfig `bingeFinalTransport`): a prepared next episode opens the
+    // final media URL its probe captured instead of re-resolving the add-on link. Baked ON; a remote false stops it.
+    const val FEATURE_BINGE_FINAL_TRANSPORT = true
 
     // --- Trickplay capture params (Apple RemoteConfigDefaults.captureIntervalSecs / trickplay*). ---
     const val CAPTURE_INTERVAL_SECS = 10

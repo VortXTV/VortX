@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.SystemClock
+import com.vortx.android.player.warm.PreparedTransportFallback
 import android.util.Log
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -159,6 +160,13 @@ class MpvPlayer private constructor(
     @Volatile
     private var playbackStarted: Boolean = false
 
+    /// One reopen of the add-on link when a prepared final URL fails before its first frame (Apple
+    /// `PreparedTransportFallback`). Owner = the load generation. [finalTransportStarted] is set by this load's
+    /// START_FILE, so the previous file's END_FILE (queued before it on a replacement) can never spend it.
+    private val finalTransportFallback = PreparedTransportFallback<Long>()
+    @Volatile private var finalTransportStarted = false
+    @Volatile private var finalTransportOrigin: Playable? = null
+
     /// Typed, idempotent terminal state for the current source, guarded by [MpvTerminalGate]'s single
     /// lock together with teardown + UI publication. Since W1-B the seam delivers the REAL
     /// mpv_event_end_file payload, so EOF/ERROR/STOP/QUIT/REDIRECT are native facts; UNKNOWN remains
@@ -283,6 +291,10 @@ class MpvPlayer private constructor(
     private val subtitleSelections = SubtitleSelectionAuthority()
     private var originalPlaybackOwner: PlaybackOwnerToken? = null
 
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    override fun opensFinalTransport(playable: Playable): Boolean = loadTarget(playable) != playable.url
+
     override fun bindPlaybackOwner(original: PlaybackOwnerToken): Boolean =
         synchronized(subtitleGenerationGate) {
             if (released.get() || originalPlaybackOwner != null) return@synchronized false
@@ -390,6 +402,14 @@ class MpvPlayer private constructor(
             // The gate drops the callback entirely when teardown won the race, when a duplicate
             // arrives after the first terminal, or inside the replacement-suppression window; it
             // publishes under its lock only for a state-changing verdict.
+            val origin = finalTransportOrigin
+            if (event.reason == MpvTerminalReason.ERROR && origin != null && finalTransportStarted &&
+                finalTransportFallback.takeFallback(subtitleLoadGeneration.get(), playbackStarted)) {
+                // The prepared final URL did not open: reopen the add-on link once, before any error is shown.
+                DiagnosticsLog.log("binge", "final transport open failed; reopening the add-on link")
+                mainHandler.post { load(origin.copy(transportUrl = null)) }
+                return
+            }
             val applied = terminalGate.onTerminal(event)
             if (applied?.nativeError != null) {
                 Log.e(TAG, "mpv terminal ${applied.reason}; native error=${applied.nativeError}")
@@ -413,7 +433,10 @@ class MpvPlayer private constructor(
 
         override fun event(id: Int) {
             when (id) {
-                MPVLib.Event.START_FILE -> terminalGate.onSourceStarted()
+                MPVLib.Event.START_FILE -> {
+                    terminalGate.onSourceStarted()
+                    finalTransportStarted = true
+                }
                 MPVLib.Event.PLAYBACK_RESTART -> {
                     // Playback (re)started: the first frame is rendering. Marks real playback for resume
                     // handling and ends the "connecting" state ([load] set isBuffering=true).
@@ -580,6 +603,7 @@ class MpvPlayer private constructor(
         // is where a stale old-source terminal must be dropped. START_FILE closes the window.
         hasLoadedSource = true
         playbackStarted = false
+        finalTransportStarted = false
 
         // Every file starts from the known network-identity baseline. This player instance is reused across
         // `loadfile replace`, so conditional SET-only writes would leak a prior source's Referer / custom UA
@@ -653,11 +677,20 @@ class MpvPlayer private constructor(
             mpv.setPropertyString(PROP_SUB_VISIBILITY, "yes")
             // Stamped before the command: START_FILE and FILE_LOADED can arrive before it returns. A trailer
             // reloads often and is not narrated.
+            // A prepared final URL is opened in place of the add-on link; the add-on link stays the identity.
+            val target = loadTarget(playable)
+            if (target != playable.url) {
+                finalTransportOrigin = playable
+                finalTransportFallback.arm(loadGeneration)
+            } else {
+                finalTransportOrigin = null
+                finalTransportFallback.clear()
+            }
             if (playable.isTrailer) loadTimingLedger.clear() else {
-                loadTimingLedger.begin(loadGeneration, playable.url, playable.startPositionMs)
+                loadTimingLedger.begin(loadGeneration, playable.url, playable.startPositionMs, openedUrl = target)
                 BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADFILE, playable.url)
             }
-            val metadataEntryID = mpv.loadFileWithEntryID(playable.url)
+            val metadataEntryID = mpv.loadFileWithEntryID(target)
             metadataLoadIdentity.commandReturned(loadGeneration, metadataEntryID)
             reconcileSessionAudioPresetLocked()
             loadTimingLedger.issued(metadataEntryID)
@@ -2118,6 +2151,12 @@ class MpvPlayer private constructor(
         /// the previous file's identity; later writes apply only this file's headers / trailer-bound UA.
         /// Kept pure and internal so hostile transition tests can prove a reused engine never carries stale
         /// network identity without constructing the native mpv handle.
+        /// The URL libmpv opens: a prepared final URL only for a headerless link with no bound user agent (the
+        /// probe that captured it sent exactly this engine's identity), else the add-on link.
+        internal fun loadTarget(playable: Playable): String =
+            playable.transportUrl?.takeIf { it.isNotBlank() && playable.headers.isEmpty() && playable.userAgent == null }
+                ?: playable.url
+
         internal fun streamHttpPropertyWrites(playable: Playable): List<Pair<String, String>> = buildList {
             add(OPT_HTTP_HEADER_FIELDS to "")
             add(PROP_USER_AGENT to MpvConfig.USER_AGENT)

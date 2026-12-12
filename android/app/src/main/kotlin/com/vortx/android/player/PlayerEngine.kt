@@ -35,6 +35,9 @@ interface PlayerEngine {
     /** Bind ONCE before any load. A retired original owner requires a NEW engine, never rebinding. */
     fun bindPlaybackOwner(original: PlaybackOwnerToken): Boolean = false
 
+    /** Whether [load] would open [playable]'s prepared final URL. Only libmpv does; Media3 opens the add-on link. */
+    fun opensFinalTransport(playable: com.vortx.android.model.Playable): Boolean = false
+
     /** True only when this engine can shift subtitle presentation time while playback is live. */
     val subtitleDelayAvailable: Boolean get() = false
 

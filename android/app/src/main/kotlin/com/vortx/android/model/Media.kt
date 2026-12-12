@@ -742,6 +742,11 @@ data class Playable(
     /// size against it once at the first frame ([com.vortx.android.player.BingeQualityAdmission]). Manual
     /// picks, in-player source switches, movies and trailers carry null, so they are never judged.
     val bingeQualityFloor: Int? = null,
+    /// The final media URL a prepared next episode's probe captured for exactly [url] (Apple
+    /// `PreparedTransport`). Only libmpv opens it, only for a headerless link, and falls back once to [url] if
+    /// it fails before the first frame. [url] stays the identity for progress, scrobble, sticky source, history
+    /// and subtitles. In memory only: never persisted, synced or logged, and left out of [toString].
+    val transportUrl: String? = null,
 ) {
     override fun toString(): String =
         "Playable(url=${redactedTransportUrl(url)}, title=$title, viaStreamingServer=$viaStreamingServer, " +

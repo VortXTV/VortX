@@ -1227,7 +1227,8 @@ fun PlayerScreen(
                 sourceSwitchState = accepted
                 acknowledgePublished()
                 acceptedEpisodeReplacement(previous, accepted)?.let { replacement ->
-                    BingeHandoffTrace.recorder.bind(replacement.playable.url)
+                    BingeHandoffTrace.recorder.bind(replacement.playable.url,
+                        if (engine.opensFinalTransport(replacement.playable)) BingeHandoffTransport.FINAL else BingeHandoffTransport.ADDON)
                     currentOnEpisodeSwitched(replacement.playable, replacement.revision, pending.automatic)
                 }
             },

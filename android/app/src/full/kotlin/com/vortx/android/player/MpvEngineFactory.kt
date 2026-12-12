@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import android.content.Context
+import com.vortx.android.player.mpv.MpvConfig
 import com.vortx.android.player.mpv.MpvPlayer
 import kotlinx.coroutines.CancellationException
 
@@ -10,6 +11,10 @@ import kotlinx.coroutines.CancellationException
 /// falls back to ExoPlayer instead of crashing. Process-fatal failures and cancellation propagate.
 object MpvEngineFactory {
     const val isBundled: Boolean = true
+
+    /// The user agent libmpv sends for a headerless link ([com.vortx.android.player.mpv.MpvPlayer.streamHttpPropertyWrites]).
+    /// The prepared next episode's probe sends exactly this, so the final URL it captures is the one libmpv would reach.
+    val transportUserAgent: String? = MpvConfig.USER_AGENT
 
     fun create(context: Context): PlayerEngine? = recoverNativeFailure("native-linkage") {
         MpvPlayer.create(context)

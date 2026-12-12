@@ -9,7 +9,7 @@ import java.util.Locale
 internal enum class PlayerLoadTransportKind(val wire: String) {
     /** The add-on's own URL. The player follows any redirect itself, inside its open. */
     ADDON("addon"),
-    /** A final media URL resolved ahead of the load. Reserved: no caller hands one over yet. */
+    /** A final media URL resolved ahead of the load: the prepared next episode's captured transport. */
     FINAL("final"),
     /** A server or proxy on this device (streaming server, NNTP, trailer proxy). */
     LOOPBACK("loopback");
@@ -70,13 +70,15 @@ internal data class LoadNarration(val line: String, val owner: String?)
  * is attributed to the newest load: the previous file's START_FILE always came before this load began.
  */
 internal class PlayerLoadTimingLedger(private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }) {
-    private data class Issue(val token: Long, val url: String, val startMs: Long, val atMs: Long, val entryId: Long?)
+    private data class Issue(val token: Long, val url: String, val startMs: Long, val atMs: Long, val entryId: Long?,
+                             val openedUrl: String)
 
     private var issue: Issue? = null
 
+    /** [url] owns the load's marks; [openedUrl] is what the engine opened (a prepared final URL, else [url]). */
     @Synchronized
-    fun begin(token: Long, url: String, startMs: Long) {
-        issue = Issue(token, url, startMs, nowMs(), entryId = null)
+    fun begin(token: Long, url: String, startMs: Long, openedUrl: String = url) {
+        issue = Issue(token, url, startMs, nowMs(), entryId = null, openedUrl = openedUrl)
     }
 
     /** A load this ledger does not narrate (a trailer). Later events are not attributed to an older load. */
@@ -90,7 +92,8 @@ internal class PlayerLoadTimingLedger(private val nowMs: () -> Long = { System.n
         val current = issue ?: return null
         issue = current.copy(entryId = entryId)
         return PlayerLoadDiagnostics.issuedLine(current.token, entryId,
-            PlayerLoadTransportKind.classify(current.url), current.url, current.startMs)
+            PlayerLoadTransportKind.classify(current.openedUrl, resolvedFinal = current.openedUrl != current.url),
+            current.openedUrl, current.startMs)
     }
 
     @Synchronized
