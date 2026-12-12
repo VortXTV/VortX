@@ -498,15 +498,22 @@ enum StreamRanking {
     }
 
     /// The order of an automatic next-episode pick, after admission: the chosen audio language, then the watched
-    /// source class (raw P2P follows every non-P2P row after a non-P2P episode), then the viewer's pin, then
-    /// the watched add-on and release, then the generic rank (source-type tier, cache state, quality and
+    /// add-on and release, then the watched source class (raw P2P follows every non-P2P row after a non-P2P
+    /// episode), then the viewer's pin, then the generic rank (source-type tier, cache state, quality and
     /// continuity with the watched release). Rows outside the watched release get no add-on loyalty.
+    ///
+    /// The watched release leads whatever its row looks like: its hash often arrives before any debrid check, so
+    /// it reads as a raw torrent. Every automatic resolver proves the debrid link of an instant series' hash and
+    /// moves on to the next row when it cannot. A release hint names the watched release only when the anchored
+    /// add-on carries it: the detail page and Continue Watching keep the last group they saw, which an in-player
+    /// switch to another add-on does not update.
     private static func automaticEpisodeOrder(
         _ pairs: [(addon: String, groupID: String, stream: CoreStream)], hint: String?, binge: String?,
         pin: ResolvedPin?, sticky: (addon: String?, bingeGroup: String?)?, stickyAuthoritative: Bool,
         desiredAudioLanguage: String?, keepInstantSource: Bool, providerPenalty: ((String) -> Bool)?,
         debridCachedHashes: Set<String>
     ) -> [CoreStream] {
+        let binge = anchoredReleaseHint(binge, anchoredAddon: sticky?.addon, pairs: pairs)
         let anchorRelease = [sticky?.bingeGroup, binge].lazy.compactMap { $0 }.first { !$0.isEmpty }
         return pairs.enumerated().map { entry in
             let stream = entry.element.stream
@@ -533,6 +540,18 @@ enum StreamRanking {
                 otherLanguageCompatible: $1.compatible, otherInstant: $1.instant, otherPinned: $1.pinned,
                 otherWatched: $1.watched, otherRank: $1.rank, otherOffset: $1.offset)
         }.map(\.stream)
+    }
+
+    /// The release hint an automatic pick may use: with a known anchored add-on, only a group that add-on's own
+    /// rows carry for this episode. Anything else is a leftover from a source the viewer has since left.
+    static func anchoredReleaseHint(_ binge: String?, anchoredAddon: String?,
+                                    pairs: [(addon: String, groupID: String, stream: CoreStream)]) -> String? {
+        guard let binge, !binge.isEmpty else { return nil }
+        guard let anchoredAddon, !anchoredAddon.isEmpty else { return binge }
+        let carried = pairs.contains {
+            $0.addon.caseInsensitiveCompare(anchoredAddon) == .orderedSame && $0.stream.behaviorHints?.bingeGroup == binge
+        }
+        return carried ? binge : nil
     }
 
     /// Whether a row carries every continuity trait the watched signature has (its resolution token, remux or
@@ -2019,16 +2038,17 @@ enum ChosenReleaseContinuityPolicy {
         return (resolution == 4000 ? 2160 : resolution) >= (floor == 4000 ? 2160 : floor)
     }
 
-    /// Automatic next-episode order: the chosen audio language, then the watched source class, then the
-    /// viewer's pin, then the watched add-on and release, then the generic rank, then list order.
+    /// Automatic next-episode order: the chosen audio language, then the watched add-on and release, then the
+    /// watched source class, then the viewer's pin, then the generic rank, then list order. Android
+    /// `StreamRanking.rankedCandidates` keeps the same order.
     static func precedesAutomatic(languageCompatible: Bool, instant: Bool, pinned: Bool, watched: Bool,
                                   rank: Int, offset: Int,
                                   otherLanguageCompatible: Bool, otherInstant: Bool, otherPinned: Bool,
                                   otherWatched: Bool, otherRank: Int, otherOffset: Int) -> Bool {
         if languageCompatible != otherLanguageCompatible { return languageCompatible }
+        if watched != otherWatched { return watched }
         if instant != otherInstant { return instant }
         if pinned != otherPinned { return pinned }
-        if watched != otherWatched { return watched }
         if rank != otherRank { return rank > otherRank }
         return offset < otherOffset
     }
