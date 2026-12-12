@@ -435,6 +435,57 @@ private typealias VortXSyncManager = Manager
                    == ["sync upload result=deferred reason=upload_in_flight"],
                "replay: one manual result line and one deferred line for its one wait")
     }
+
+    /// Sync now's own upload meets a slow server: the Settings screen holds Back for the whole action.
+    static func slowOwnUploadChecks() async {
+        DiagnosticsLog.lines = []
+        let slow = WorkerHost()
+        slow.holdUploads = 1
+        let tap = Task { () async -> Manager.ConflictResolutionOutcome in
+            await slow.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        }
+        await settle { @MainActor () -> Bool in slow.heldUploads == 1 }
+        // Well past the limit; a Sync now still waiting on its own PUT has written no result line yet.
+        try? await Task.sleep(for: .milliseconds(300))
+        expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "pending"),
+               "Sync now stops waiting for its own slow upload at the limit and reports pending")
+        let outcome = await tap.value
+        expect(outcome == .pending && slow.heldUploads == 1 && slow.uploads == 0 && slow.uploadsStarted == 1,
+               "the limit removes only the wait: the slow upload is still sending")
+        expect(slow.nativePushQueue.hasPendingPush && slow.nativeDurablePushPending && slow.pendingSync != nil,
+               "the request stays queued, durably, so its worker sends it after the slow upload")
+        slow.answerHeldUpload()
+        await settle { @MainActor () -> Bool in slow.uploads == 1 }
+        expect(slow.uploads == 1 && slow.waits == 0, "the slow upload was never cancelled and lands")
+        let worker = slow.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await worker.value
+        expect(slow.uploads == 2 && !slow.nativePushQueue.hasPendingPush && !slow.nativeDurablePushPending,
+               "the queued worker sends once more and nothing is left pending")
+
+        // A fast own upload is unchanged: completed, acknowledged, no second upload.
+        let quick = WorkerHost()
+        quick.nativePushQueue.request()
+        quick.nativeDurablePushPending = true
+        let quickOutcome = await quick.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        expect(quickOutcome == .completed && quick.uploads == 1 && !quick.nativePushQueue.hasPendingPush
+               && !quick.nativeDurablePushPending && quick.pendingSync == nil,
+               "an own upload that answers in time completes and acknowledges what it captured")
+
+        // Leaving Settings while the own upload is slow: the wait ends, the upload does not.
+        let leaving = WorkerHost()
+        leaving.holdUploads = 1
+        let leavingTap = Task { () async -> Manager.ConflictResolutionOutcome in await leaving.pushThisDeviceForSyncNow() }
+        await settle { @MainActor () -> Bool in leaving.heldUploads == 1 }
+        leavingTap.cancel()
+        let leftOutcome = await leavingTap.value
+        expect(leftOutcome == .failed && leaving.heldUploads == 1 && leaving.uploads == 0,
+               "cancelling Sync now stops its wait and leaves its own upload sending")
+        leaving.answerHeldUpload()
+        await settle { @MainActor () -> Bool in leaving.uploads == 1 }
+        expect(leaving.uploads == 1, "the upload Sync now left behind still lands")
+    }
     static func main() async {
         let existingReceive = Manager()
         let receiveID = existingReceive.occupyReceive()
@@ -538,6 +589,7 @@ private typealias VortXSyncManager = Manager
                "TV cannot retry a stale decision against the same account's replacement sign-in")
         await manualSyncChecks()
         await workerChecks()
+        await slowOwnUploadChecks()
         await diagnosticsChecks()
         print("Apple account recovery: \(checks) focused checks passed")
     }
