@@ -126,12 +126,51 @@ import Foundation
         precondition(observed.resolution == 1080 && observed.addon == "Source" && observed.bingeGroup == "pack",
                      "an unlabeled automatic launch captures the actual watched source and resolution")
         precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
-            explicit: false, decodedResolution: 480, addon: "Other", bingeGroup: "low")
-            && SeriesSourceSticky.admits(observed), "a fallback cannot reset the floor or the release")
+            explicit: false, decodedResolution: 720, addon: "source", bingeGroup: "pack")
+            && SeriesSourceSticky.admits(observed), "the same watched release never lowers its floor automatically")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 2160)
+            && SeriesSourceSticky.admits(observed), "the floor never rises from a source that was not anchored")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 2160, addon: "Source", bingeGroup: "pack")
+            && SeriesSourceSticky.snapshot(for: observedSeries).resolution == 2160,
+            "the same watched release raises its floor from its decoded picture")
         precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: observedSeries, watchedClass: .instant,
             explicit: true, decodedResolution: 720)
             && SeriesSourceSticky.snapshot(for: observedSeries).resolution == 720,
             "the viewer may choose a lower resolution and replace a misleading label")
+
+        // ADV-1: binge follows what is on screen. A manual pick of X/RX followed by an automatic start that
+        // lands on Y/RY (Watch Now, Random Episode, Up Next) re-anchors to Y/RY at its accepted first frame,
+        // with Y's class and real resolution. A stale manual pick never steers the binge away from it.
+        let anchorSeries = "fixture-anchor-series"
+        SeriesSourceSticky.record(seriesKey: anchorSeries, addon: "X", bingeGroup: "RX", resolution: 1080)
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: true, decodedResolution: 1080, addon: "X", bingeGroup: "RX"))
+        let manualAnchor = SeriesSourceSticky.currentSnapshot(for: anchorSeries)
+        precondition(manualAnchor.addon == "X" && manualAnchor.bingeGroup == "RX" && manualAnchor.resolution == 1080
+                     && manualAnchor.keepsInstantSource, "fixture: the manual pick is the anchor")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 2160, addon: "Y", bingeGroup: "RY"),
+            "an automatic start on another source changes the anchor")
+        let autoAnchor = SeriesSourceSticky.currentSnapshot(for: anchorSeries)
+        precondition(autoAnchor.addon == "Y" && autoAnchor.bingeGroup == "RY" && autoAnchor.resolution == 2160
+                     && autoAnchor.keepsInstantSource && !SeriesSourceSticky.admits(manualAnchor),
+                     "the automatic start re-anchors the add-on, release and floor to what is on screen")
+        precondition(!SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 1080, addon: "Y", bingeGroup: "RY")
+            && SeriesSourceSticky.admits(autoAnchor), "the re-anchored release keeps its floor on a lower automatic decode")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .peerToPeer,
+            explicit: false, decodedResolution: 720, addon: "Z", bingeGroup: nil),
+            "an automatic start on a third source re-anchors again")
+        let thirdAnchor = SeriesSourceSticky.currentSnapshot(for: anchorSeries)
+        precondition(thirdAnchor.addon == "Z" && thirdAnchor.bingeGroup == nil && thirdAnchor.resolution == 720
+                     && thirdAnchor.watchedClass == .peerToPeer,
+                     "the new anchor drops the old release and takes the watched class and real resolution")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, addon: "V", bingeGroup: "RV")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == nil,
+            "a new anchor with no known size carries no floor from the old source")
         let classSeries = "fixture-class-series"
         precondition(SeriesSourceSticky.snapshot(for: classSeries).watchedClass == nil
                      && !SeriesSourceSticky.snapshot(for: classSeries).keepsInstantSource, "no record keeps no class")
