@@ -16,6 +16,37 @@ private struct VortXAuthenticationReceipt: Equatable {
     func isCurrent(_ capture: CredentialScopeRegistry.Capture) -> Bool { capture == self.capture() }
 }
 
+/// Records the reason lines production writes. Only the category and message are kept, which is
+/// also everything the production lines carry: no account, profile, title or credential values.
+@MainActor private enum DiagnosticsLog {
+    static var lines: [String] = []
+    static func log(_ category: String, _ message: String) { lines.append(category + " " + message) }
+    static var manualLines: [String] { lines.filter { (line: String) -> Bool in line.hasPrefix("sync manual result=") } }
+}
+
+private enum NativeForegroundSyncPolicy {
+    /* PRODUCTION_PUSH_QUEUE */
+}
+
+/// Stands in for the upload worker's clock only: each sleep waits until the test wakes it.
+@MainActor private enum FixtureSleep {
+    private static var waiting: [CheckedContinuation<Void, Never>] = []
+    static var sleepers: Int { waiting.count }
+    static func sleep(nanoseconds: UInt64) async throws {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) -> Void in
+            waiting.append(continuation)
+        }
+        try Task.checkCancellation()
+    }
+    static func wakeAll() {
+        let woken = waiting
+        waiting = []
+        for sleeper in woken { sleeper.resume() }
+    }
+}
+
+private enum UploadFailure { case upgradeRequired }
+
 /// The script extracts the production action/operation control. This fixture only
 /// supplies deterministic native, credential, and network results for those boundaries.
 @MainActor private final class Manager {
@@ -40,6 +71,9 @@ private struct VortXAuthenticationReceipt: Equatable {
     var activeUpload: UUID? { activeSyncUp?.id }
     var activeReceive: UUID? { activeSyncDown?.id }
     var beforeUpload: (() -> Void)?
+    var duringUpload: (() -> Void)?
+    var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
+    var nativeDurablePushPending = false
 
     func isCurrent(_ capture: CredentialScopeRegistry.Capture) -> Bool { capture == credentialAuthority.capture() }
     func withRemoteApplySuppressed(_ body: () -> Void) { body() }
@@ -68,6 +102,7 @@ private struct VortXAuthenticationReceipt: Equatable {
         guard isCurrent(capture), !Task.isCancelled else { return false }
         beforeUpload?()
         /* PRODUCTION_UPLOAD_QUEUE */
+        duringUpload?()
         writes += 1
         return uploadAccepted
     }
@@ -88,6 +123,61 @@ private struct VortXAuthenticationReceipt: Equatable {
 }
 
 private typealias VortXSyncManager = Manager
+
+/// The production upload worker, manual Sync now, upload queue and slot bookkeeping, run against a
+/// scripted transport. FixtureSleep replaces only the worker's clock.
+@MainActor private final class WorkerHost {
+    typealias ConflictResolutionOutcome = Manager.ConflictResolutionOutcome
+    let credentialAuthority = Authority()
+    var isSignedIn = true
+    var dataKey: Data? = Data([1])
+    var isApplyingRemote = false
+    var realtimeActive = true
+    var backupUploadFailure: UploadFailure?
+    var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
+    var nativeDurablePushPending = false
+    private var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
+    var pendingSync: Task<Void, Never>?
+    private var pendingSyncCapture: CredentialScopeRegistry.Capture?
+    private var pendingSyncID: UUID?
+    private var pendingSyncAwaitsProgressWindow = false
+    private var activeSyncUp: (id: UUID, capture: CredentialScopeRegistry.Capture)?
+    private var activeSyncDown: (id: UUID, capture: CredentialScopeRegistry.Capture)?
+    private var syncCompletionWaiters: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
+    private var transportWaiters: [CheckedContinuation<Void, Never>] = []
+    var waits: Int { syncCompletionWaiters.values.reduce(0) { (total: Int, waiters: [UUID: CheckedContinuation<Void, Never>]) -> Int in total + waiters.count } }
+    /// How many of the next uploads wait for the test to answer them, like a slow server.
+    var holdUploads = 0
+    var heldUploads: Int { transportWaiters.count }
+    var uploadsStarted = 0
+    var uploads = 0
+
+    func isCurrent(_ capture: CredentialScopeRegistry.Capture) -> Bool { capture == credentialAuthority.capture() }
+    private func backupUploadReconnectRequired(for capture: CredentialScopeRegistry.Capture) -> Bool { false }
+    func answerHeldUpload() { transportWaiters.removeFirst().resume() }
+
+    func syncUp(credentialCapture suppliedCapture: CredentialScopeRegistry.Capture? = nil,
+                reportQueued: (() -> Void)? = nil) async -> Bool {
+        let capture = suppliedCapture ?? credentialAuthority.capture()
+        guard isSignedIn, isCurrent(capture), !Task.isCancelled else { return false }
+        /* PRODUCTION_UPLOAD_QUEUE */
+        let operationID = UUID()
+        activeSyncUp = (operationID, capture)
+        defer { finishSyncUp(operationID) }
+        uploadsStarted += 1
+        if holdUploads > 0 {
+            holdUploads -= 1
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) -> Void in
+                transportWaiters.append(continuation)
+            }
+        }
+        guard isCurrent(capture) else { return false }
+        uploads += 1
+        return true
+    }
+
+    /* PRODUCTION_WORKER_METHODS */
+}
 
 @MainActor private final class TVBackup {
     private var decisionOwner: VortXAuthenticationReceipt?
@@ -124,6 +214,226 @@ private typealias VortXSyncManager = Manager
     static func waitForJoin(_ manager: Manager) async {
         for _ in 0..<100 where manager.waits == 0 { await Task.yield() }
         expect(manager.waits == 1, "exact current operation has one registered waiter")
+    }
+    static func settle(_ condition: @MainActor () -> Bool) async {
+        for _ in 0..<1_000 where !condition() { await Task.yield() }
+    }
+    static func isManualLine(_ line: String, _ outcome: String) -> Bool {
+        let prefix = "sync manual result=\(outcome) waited="
+        guard line.hasPrefix(prefix), let seconds = Double(line.dropFirst(prefix.count)) else { return false }
+        return seconds >= 0
+    }
+
+    /// Settings > Sync now after the roster probe found no conflict.
+    static func manualSyncChecks() async {
+        // The owner's case: the automatic launch upload still holds the slot when Sync now is tapped.
+        DiagnosticsLog.lines = []
+        let busyUpload = Manager()
+        let launchUpload = busyUpload.occupyUpload()
+        let tap = Task { () async -> Manager.ConflictResolutionOutcome in await busyUpload.pushThisDeviceForSyncNow() }
+        await settle { @MainActor () -> Bool in busyUpload.waits == 1 || busyUpload.queuedWrites > 0 }
+        expect(busyUpload.waits == 1 && busyUpload.writes == 0 && busyUpload.queuedWrites == 0
+               && DiagnosticsLog.manualLines.isEmpty,
+               "Sync now waits for this account's upload in flight instead of reporting a failure")
+        expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
+               "Sync now names the upload it waits behind in one deferred reason line")
+        busyUpload.releaseUpload(launchUpload)
+        let afterUpload = await tap.value
+        expect(afterUpload == .completed && busyUpload.writes == 1 && busyUpload.reads == 0,
+               "Sync now uploads once after the in-flight upload finishes")
+        expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "completed"),
+               "each Sync now writes exactly one manual result line")
+
+        DiagnosticsLog.lines = []
+        let busyReceive = Manager()
+        let routineReceive = busyReceive.occupyReceive()
+        let receiveTap = Task { () async -> Manager.ConflictResolutionOutcome in await busyReceive.pushThisDeviceForSyncNow() }
+        await waitForJoin(busyReceive)
+        expect(busyReceive.writes == 0, "Sync now does not collide with this account's receive")
+        expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=receive_in_flight"],
+               "Sync now names the receive it waits behind in one deferred reason line")
+        busyReceive.releaseReceive(routineReceive)
+        let afterReceive = await receiveTap.value
+        expect(afterReceive == .completed && busyReceive.writes == 1 && busyReceive.reads == 0,
+               "Sync now uploads once after the in-flight receive finishes")
+
+        DiagnosticsLog.lines = []
+        let stuck = Manager()
+        let stuckUpload = stuck.occupyUpload()
+        let limited = await stuck.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        expect(limited == .pending && stuck.queuedWrites == 1 && stuck.writes == 0,
+               "the wait limit leaves the request queued once and reports pending, never failed")
+        expect(stuck.activeUpload == stuckUpload && stuck.waits == 0,
+               "the wait limit removes only the waiter and never cancels the running upload")
+        expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "pending"),
+               "a pending Sync now writes one manual result line")
+
+        DiagnosticsLog.lines = []
+        let lostRace = Manager()
+        lostRace.beforeUpload = { () -> Void in lostRace.beforeUpload = nil; lostRace.occupyUpload() }
+        let racing = Task { () async -> Manager.ConflictResolutionOutcome in await lostRace.pushThisDeviceForSyncNow() }
+        await waitForJoin(lostRace)
+        expect(lostRace.queuedWrites == 1 && lostRace.writes == 0, "losing the slot race queues once and keeps waiting")
+        expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
+               "a lost slot race names its deferral once, not again for the wait that follows")
+        lostRace.releaseUpload(lostRace.activeUpload!)
+        let wonLater = await racing.value
+        expect(wonLater == .completed && lostRace.writes == 1 && lostRace.queuedWrites == 1,
+               "after a lost race Sync now completes its own upload")
+
+        let lostAndStuck = Manager()
+        lostAndStuck.beforeUpload = { () -> Void in lostAndStuck.beforeUpload = nil; lostAndStuck.occupyUpload() }
+        let racedOut = await lostAndStuck.pushThisDeviceForSyncNow(waitLimit: .milliseconds(20))
+        expect(racedOut == .pending && lostAndStuck.queuedWrites == 1 && lostAndStuck.writes == 0,
+               "a lost race that outlasts the limit is pending and queued exactly once")
+
+        let replaced = Manager()
+        let oldUpload = replaced.occupyUpload()
+        let oldTap = Task { () async -> Manager.ConflictResolutionOutcome in await replaced.pushThisDeviceForSyncNow() }
+        await waitForJoin(replaced)
+        replaced.credentialAuthority.generation += 1
+        replaced.releaseUpload(oldUpload)
+        let staleOutcome = await oldTap.value
+        expect(staleOutcome == .failed && replaced.writes == 0 && replaced.queuedWrites == 0,
+               "a credential change during the wait never uploads under the new credential")
+
+        let rekeyed = Manager()
+        let rekeyedUpload = rekeyed.occupyUpload()
+        let rekeyedTap = Task { () async -> Manager.ConflictResolutionOutcome in await rekeyed.pushThisDeviceForSyncNow() }
+        await waitForJoin(rekeyed)
+        rekeyed.dataKey = Data([2])
+        rekeyed.releaseUpload(rekeyedUpload)
+        let rekeyedOutcome = await rekeyedTap.value
+        expect(rekeyedOutcome == .failed && rekeyed.writes == 0, "a data key change during the wait never uploads")
+
+        let leaving = Manager()
+        let leftRunning = leaving.occupyUpload()
+        let leavingTap = Task { () async -> Manager.ConflictResolutionOutcome in await leaving.pushThisDeviceForSyncNow() }
+        await waitForJoin(leaving)
+        leavingTap.cancel()
+        let leftOutcome = await leavingTap.value
+        expect(leftOutcome == .failed && leaving.waits == 0 && leaving.activeUpload == leftRunning && leaving.writes == 0,
+               "cancelling the wait removes only its waiter and leaves the running upload alone")
+
+        let failing = Manager()
+        failing.uploadAccepted = false
+        let refused = await failing.pushThisDeviceForSyncNow()
+        expect(refused == .failed && failing.writes == 1 && failing.queuedWrites == 0,
+               "an upload that is not accepted stays a failure")
+
+        let acknowledged = Manager()
+        acknowledged.nativePushQueue.request()
+        acknowledged.nativeDurablePushPending = true
+        let clean = await acknowledged.pushThisDeviceForSyncNow()
+        expect(clean == .completed && !acknowledged.nativePushQueue.hasPendingPush && !acknowledged.nativeDurablePushPending,
+               "an accepted Sync now acknowledges the generation it captured")
+
+        let editedDuring = Manager()
+        editedDuring.nativePushQueue.request()
+        editedDuring.nativeDurablePushPending = true
+        editedDuring.duringUpload = { () -> Void in editedDuring.nativePushQueue.request() }
+        let partial = await editedDuring.pushThisDeviceForSyncNow()
+        expect(partial == .completed && editedDuring.nativePushQueue.hasPendingPush && editedDuring.nativeDurablePushPending,
+               "an edit made during the Sync now upload stays queued")
+    }
+
+    /// The in-flight refusal names its reason. Automatic callers still get false and a queued upload.
+    static func diagnosticsChecks() async {
+        DiagnosticsLog.lines = []
+        let automaticUpload = Manager()
+        automaticUpload.occupyUpload()
+        let automaticRefused = await automaticUpload.syncUp(credentialCapture: automaticUpload.credentialAuthority.capture())
+        expect(!automaticRefused && automaticUpload.queuedWrites == 1 && automaticUpload.writes == 0,
+               "an automatic upload refused for an upload in flight still queues itself")
+        expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
+               "the in-flight refusal writes one reason line for an upload")
+        DiagnosticsLog.lines = []
+        let automaticReceive = Manager()
+        _ = automaticReceive.occupyReceive()
+        _ = await automaticReceive.syncUp(credentialCapture: automaticReceive.credentialAuthority.capture())
+        expect(DiagnosticsLog.lines == ["sync upload result=deferred reason=receive_in_flight"],
+               "the in-flight refusal writes one reason line for a receive")
+    }
+
+    /// The upload worker after a manual Sync now, and a replay of the owner's Mac log.
+    static func workerChecks() async {
+        let acknowledged = WorkerHost()
+        acknowledged.nativeMutationDidCommit(credentialCapture: acknowledged.credentialAuthority.capture())
+        let sleepingWorker = acknowledged.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        let manualFirst = await acknowledged.pushThisDeviceForSyncNow()
+        expect(manualFirst == .completed && acknowledged.uploads == 1 && !acknowledged.nativePushQueue.hasPendingPush,
+               "the manual upload acknowledges the queued generation")
+        FixtureSleep.wakeAll()
+        await sleepingWorker.value
+        expect(acknowledged.uploads == 1 && !acknowledged.nativeDurablePushPending,
+               "a worker that wakes after Sync now uploaded everything does not upload again")
+
+        // Another upload acknowledged the queue while this worker slept, leaving only the durable flag set.
+        let flagOnly = WorkerHost()
+        flagOnly.nativeMutationDidCommit(credentialCapture: flagOnly.credentialAuthority.capture())
+        let flagWorker = flagOnly.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        flagOnly.nativePushQueue.acknowledge(flagOnly.nativePushQueue.generation, accepted: true)
+        expect(!flagOnly.nativePushQueue.hasPendingPush && flagOnly.nativeDurablePushPending,
+               "only the durable flag is left set while the worker sleeps")
+        FixtureSleep.wakeAll()
+        await flagWorker.value
+        expect(flagOnly.uploadsStarted == 0 && !flagOnly.nativeDurablePushPending,
+               "a worker that wakes to nothing queued clears the durable flag without uploading")
+
+        let colliding = WorkerHost()
+        colliding.nativeMutationDidCommit(credentialCapture: colliding.credentialAuthority.capture())
+        let waitingWorker = colliding.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        colliding.holdUploads = 1
+        let manualSecond = Task { () async -> Manager.ConflictResolutionOutcome in await colliding.pushThisDeviceForSyncNow() }
+        await settle { @MainActor () -> Bool in colliding.heldUploads == 1 }
+        let generationDuringManual = colliding.nativePushQueue.generation
+        FixtureSleep.wakeAll()
+        await settle { @MainActor () -> Bool in colliding.waits == 1 }
+        expect(colliding.waits == 1 && colliding.nativePushQueue.generation == generationDuringManual && colliding.uploadsStarted == 1,
+               "a worker that finds this account's upload in flight waits for it instead of queueing again")
+        colliding.answerHeldUpload()
+        let secondOutcome = await manualSecond.value
+        await waitingWorker.value
+        expect(secondOutcome == .completed && colliding.uploads == 1 && !colliding.nativePushQueue.hasPendingPush,
+               "the waiting worker finds nothing left to upload")
+
+        // Replay of the owner's Mac log, with the server's 36.6 s answer and the tap 18 s into it
+        // compressed into held uploads. The launch upload's own merge re-arms the queue mid flight.
+        DiagnosticsLog.lines = []
+        let incident = WorkerHost()
+        let launch = incident.credentialAuthority.capture()
+        incident.holdUploads = 2
+        incident.nativeMutationDidCommit(credentialCapture: launch)
+        let launchWorker = incident.pendingSync!
+        await settle { @MainActor () -> Bool in FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await settle { @MainActor () -> Bool in incident.heldUploads == 1 }
+        incident.nativeMutationDidCommit(credentialCapture: launch)
+        let syncNow = Task { () async -> Manager.ConflictResolutionOutcome in await incident.pushThisDeviceForSyncNow() }
+        await settle { @MainActor () -> Bool in incident.waits == 1 }
+        expect(incident.waits == 1 && incident.uploadsStarted == 1
+               && DiagnosticsLog.lines == ["sync upload result=deferred reason=upload_in_flight"],
+               "replay: Sync now during the slow launch upload keeps waiting with no failure and names the wait")
+        incident.answerHeldUpload()
+        await settle { @MainActor () -> Bool in incident.heldUploads == 1 && FixtureSleep.sleepers == 1 }
+        expect(incident.uploads == 1 && incident.heldUploads == 1 && FixtureSleep.sleepers == 1,
+               "replay: the launch upload is accepted, then Sync now uploads while the worker sleeps")
+        FixtureSleep.wakeAll()
+        await settle { @MainActor () -> Bool in incident.waits == 1 }
+        incident.answerHeldUpload()
+        let replayOutcome = await syncNow.value
+        await launchWorker.value
+        expect(replayOutcome == .completed && incident.uploads == 2 && incident.uploadsStarted == 2,
+               "replay: the launch upload plus one Sync now upload, and no third upload")
+        expect(!incident.nativePushQueue.hasPendingPush && !incident.nativeDurablePushPending,
+               "replay: the generation is acknowledged once both uploads land")
+        expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "completed")
+               && DiagnosticsLog.lines.filter({ (line: String) -> Bool in line.contains("result=deferred") })
+                   == ["sync upload result=deferred reason=upload_in_flight"],
+               "replay: one manual result line and one deferred line for its one wait")
     }
     static func main() async {
         let existingReceive = Manager()
@@ -226,6 +536,9 @@ private typealias VortXSyncManager = Manager
         await tvRestore.tryAgain()
         expect(tvRestore.newCodes == 1 && television.reads == completedReads && television.writes == 1,
                "TV cannot retry a stale decision against the same account's replacement sign-in")
+        await manualSyncChecks()
+        await workerChecks()
+        await diagnosticsChecks()
         print("Apple account recovery: \(checks) focused checks passed")
     }
 }

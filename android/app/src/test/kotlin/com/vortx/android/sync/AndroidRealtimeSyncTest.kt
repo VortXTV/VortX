@@ -187,6 +187,10 @@ class AndroidRealtimeSyncTest {
         var getFails = false
         var getFailureStatus = 500
         var beforePut: (() -> Unit)? = null
+        /** Runs as each GET is counted, before [getGate]. */
+        var beforeGet: (() -> Unit)? = null
+        /** Holds every PUT, after it is counted, until the test completes it. */
+        var putGate: CompletableDeferred<Unit>? = null
         var getGate: CompletableDeferred<Unit>? = null
         val tokens = mutableListOf<String?>()
         val sockets = mutableListOf<Socket>()
@@ -210,11 +214,11 @@ class AndroidRealtimeSyncTest {
         }
         suspend fun backupRequest(method: String, body: JSONObject?): Pair<Int, JSONObject?> =
             if (method == "GET") {
-                gets++; getGate?.await()
+                gets++; beforeGet?.invoke(); getGate?.await()
                 if (getFails) getFailureStatus to null else 200 to JSONObject().put("version", version).put("document",
                     VortXCrypto.sealDocument(key, cloud.toString().toByteArray(), account.id, version, true))
             } else {
-                puts++; beforePut?.invoke()
+                puts++; beforePut?.invoke(); putGate?.await()
                 if (putFails) putFailureStatus to null else {
                     val sent = requireNotNull(body)
                     version = sent.getLong("version")
@@ -803,6 +807,320 @@ class AndroidRealtimeSyncTest {
             assertFalse(model.syncing.value); assertSame(saved, f.manager.currentSession())
             assertEquals(0, f.puts)
         } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    private val syncRetryNotice = "Couldn't sync right now. Your saved data is preserved. Try Sync now again."
+    private val syncWaitingNotice = "Your changes are still waiting to sync. Try again shortly."
+
+    /**
+     * Taps Sync now while this account's durable upload is held at its PUT, and returns the tap time. A local
+     * edit's upload is already sending, so Sync now cannot pull yet: it waits for that upload in flight.
+     */
+    private fun TestScope.syncNowBehindHeldUpload(f: Fixture, model: VortXAccountViewModel): Long {
+        f.putGate = CompletableDeferred()
+        f.edit("local-library")
+        runCurrent(); advanceTimeBy(2_501); runCurrent()
+        assertEquals(1, f.puts); assertTrue(f.dirty())
+        val tappedAt = testScheduler.currentTime
+        model.syncNow(); runCurrent()
+        assertEquals(1, f.puts)
+        assertNotEquals(syncRetryNotice, model.syncNotice.value)
+        assertNull(model.syncNotice.value)
+        assertTrue(model.syncing.value)
+        return tappedAt
+    }
+
+    @Test fun `sync now waits for this account's held upload and then reports synced`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowBehindHeldUpload(f, model)
+            advanceTimeBy(15_000); runCurrent()
+            assertTrue(model.syncing.value); assertNull(model.syncNotice.value)
+
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertFalse(model.syncing.value)
+            assertEquals("Synced.", model.syncNotice.value)
+            assertFalse(f.dirty())
+            assertTrue(f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("local-library"))
+            // Sync now still pulls and uploads once the held upload lands.
+            assertEquals(2, f.puts)
+            advanceTimeBy(30_000); runCurrent()
+            assertEquals(2, f.puts)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now reports waiting not failed when the held upload outlasts its wait`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            val tappedAt = syncNowBehindHeldUpload(f, model)
+            advanceTimeBy(tappedAt + 19_999 - testScheduler.currentTime); runCurrent()
+            assertTrue(model.syncing.value); assertNull(model.syncNotice.value)
+
+            advanceTimeBy(2); runCurrent()
+            assertFalse(model.syncing.value)
+            assertEquals(syncWaitingNotice, model.syncNotice.value)
+            assertTrue(f.dirty()); assertEquals(1, f.puts)
+
+            // The held upload was never cancelled: it still lands and clears the pending marker.
+            // Like Apple's Settings, the landed upload with nothing left pending retires the waiting note.
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertFalse(f.dirty())
+            assertTrue(f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("local-library"))
+            assertNull(model.syncNotice.value)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now still reports the retry notice when the held upload fails`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowBehindHeldUpload(f, model)
+            f.putFails = true
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertFalse(model.syncing.value)
+            assertEquals(syncRetryNotice, model.syncNotice.value)
+            // The change stays saved on this device and queued for the worker's next try.
+            assertTrue(f.dirty()); assertEquals(1, f.puts)
+
+            // Like Apple's Settings, an upload that later lands with nothing left pending retires the note.
+            f.putFails = false
+            advanceTimeBy(70_000); runCurrent()
+            assertFalse(f.dirty()); assertEquals(2, f.puts)
+            assertNull(model.syncNotice.value)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now does not keep the waiting note when the last upload it waited for leaves nothing pending`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            // Round one waits for the worker's upload in flight. An edit lands during round two's pull (GET 2),
+            // which Sync now sends at once (GET 3, PUT 2). Another lands during round three's pull (GET 4), held
+            // until that edit's worker wakes and starts sending it, so the last round waits for that upload.
+            f.beforeGet = {
+                if (f.gets == 2) f.edit("during-pull-2")
+                if (f.gets == 4) { f.edit("during-pull-4"); f.getGate = CompletableDeferred() }
+            }
+            syncNowBehindHeldUpload(f, model)
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertEquals(4, f.gets); assertEquals(2, f.puts)
+            advanceTimeBy(2_501); runCurrent()
+            assertTrue(model.syncing.value)
+            requireNotNull(f.getGate).complete(Unit); runCurrent()
+
+            // Out of rounds before a pull of its own landed, Sync now reports pending. That upload's receipt
+            // arrived before the note was written and nothing is left to upload, so a waiting note would
+            // stay until some later upload.
+            assertFalse(model.syncing.value)
+            assertEquals(3, f.puts); assertFalse(f.dirty())
+            val facts = f.cloud.getJSONObject("nativeSync").getJSONObject("facts")
+            assertTrue(facts.getBoolean("during-pull-2") && facts.getBoolean("during-pull-4"))
+            assertNull(model.syncNotice.value)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now reports waiting when the edits it waited for still have an unconfirmed marker`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowBehindHeldUpload(f, model)
+            // An edit lands while its pending marker cannot be written, so its worker keeps it unconfirmed.
+            f.context.rejectCommitKey = "vortx_sync_state:pendingPush."
+            f.edit("during-upload"); runCurrent()
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertFalse(model.syncing.value)
+            assertEquals(syncWaitingNotice, model.syncNotice.value)
+            assertEquals(1, f.puts)
+
+            // That worker sends the edit once the marker can be written, which retires the note.
+            f.context.rejectCommitKey = null
+            advanceTimeBy(70_000); runCurrent()
+            assertFalse(f.dirty()); assertEquals(2, f.puts)
+            assertTrue(f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("during-upload"))
+            assertNull(model.syncNotice.value)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now sends a queued upload at once when its worker only sleeps and the worker does not repeat it`() = test {
+        // Each setup leaves this account's upload worker asleep, not sending: the edit debounce, a playback
+        // progress window, the backoff after a failed upload, and an upload Sync now's own pull armed.
+        for (setup in listOf("debounce", "progress window", "failure backoff", "pull armed")) {
+            val f = Fixture(testScheduler)
+            val model = VortXAccountViewModel(f.manager)
+            try {
+                when (setup) {
+                    "debounce" -> { f.edit("local-library"); runCurrent() }
+                    "progress window" -> { f.progress("local-library"); runCurrent() }
+                    "failure backoff" -> {
+                        f.putFails = true
+                        f.edit("local-library"); runCurrent(); advanceTimeBy(2_501); runCurrent()
+                        assertEquals(setup, 1, f.puts)
+                        f.putFails = false
+                    }
+                    "pull armed" -> {
+                        f.gateway.carrier.getJSONObject("facts").put("local-library", true)
+                        f.cloud.getJSONObject("nativeSync").getJSONObject("facts").put("cloud-library", true)
+                    }
+                }
+                assertEquals(setup, setup != "pull armed", f.dirty())
+                val putsBefore = f.puts
+                model.syncNow(); runCurrent()
+                assertFalse(setup, model.syncing.value)
+                assertEquals(setup, "Synced.", model.syncNotice.value)
+                assertFalse(setup, f.dirty())
+                assertTrue(setup, f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("local-library"))
+                // The queued upload, then Sync now's own merge upload. After Sync now's own pull armed it,
+                // the queued upload already carries the joined data.
+                val sent = if (setup == "pull armed") 1 else 2
+                assertEquals(setup, putsBefore + sent, f.puts)
+                advanceTimeBy(70_000); runCurrent()
+                assertEquals(setup, putsBefore + sent, f.puts)
+            } finally { model.viewModelScope.cancel(); f.close() }
+        }
+    }
+
+    @Test fun `sync now waits only for the upload in flight and then sends edits made during it at once`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowBehindHeldUpload(f, model)
+            f.edit("during-upload"); runCurrent()
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            // The worker's accepted upload left the newer edit queued and its worker asleep. Sync now sends it
+            // without waiting out that sleep, then pulls and uploads once more.
+            assertFalse(model.syncing.value)
+            assertEquals("Synced.", model.syncNotice.value)
+            assertFalse(f.dirty()); assertEquals(3, f.puts)
+            assertTrue(f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("during-upload"))
+            advanceTimeBy(70_000); runCurrent()
+            assertEquals(3, f.puts)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now reports synced when its last allowed delivery finishes the sync`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            // Round one: the worker's upload is already sending when Sync now is tapped.
+            syncNowBehindHeldUpload(f, model)
+            // Round two: an edit lands while Sync now pulls, so its upload goes first again. The second
+            // upload picks up a local only fact after its export, which the next pull must publish.
+            f.getGate = CompletableDeferred()
+            f.beforePut = { if (f.puts == 2) f.gateway.carrier.getJSONObject("facts").put("local-only", true) }
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertEquals(2, f.gets)
+            f.edit("during-pull")
+            requireNotNull(f.getGate).complete(Unit); runCurrent()
+            // Round three, the last: Sync now's pull arms that publication, and delivering it finishes the sync.
+            advanceTimeBy(2_501); runCurrent()
+            advanceTimeBy(2_501); runCurrent()
+            assertFalse(model.syncing.value)
+            assertEquals("Synced.", model.syncNotice.value)
+            assertFalse(f.dirty()); assertEquals(3, f.puts)
+            val facts = f.cloud.getJSONObject("nativeSync").getJSONObject("facts")
+            assertTrue(facts.getBoolean("during-pull") && facts.getBoolean("local-only"))
+            advanceTimeBy(70_000); runCurrent()
+            assertEquals(3, f.puts)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now reports the retry notice when its own upload fails`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            f.putFails = true
+            model.syncNow(); runCurrent()
+            assertFalse(model.syncing.value)
+            assertEquals(syncRetryNotice, model.syncNotice.value)
+            assertEquals(1, f.puts)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `leaving sync now while it waits leaves the held upload running`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowBehindHeldUpload(f, model)
+            model.viewModelScope.cancel(); runCurrent()
+            assertFalse(model.syncing.value); assertNull(model.syncNotice.value)
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertFalse(f.dirty()); assertEquals(1, f.puts)
+            assertNull(model.syncNotice.value)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now waiting for an upload never uploads for a replacement session`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowBehindHeldUpload(f, model)
+            val replacement = account.copy(id = "00000000-0000-0000-0000-000000000999")
+            f.manager.replaceSyncSessionTestSeam(VortXSyncManager.Session("fixture-b", replacement, key))
+            val tokensBefore = f.tokens.size
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            advanceTimeBy(30_000); runCurrent()
+            assertFalse(model.syncing.value)
+            assertNotEquals("Synced.", model.syncNotice.value)
+            assertEquals(1, f.puts)
+            assertTrue(f.tokens.drop(tokensBefore).none { it == "fixture-b" })
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now writes one manual result line and names the deferral without identifiers`() = test {
+        val lines = mutableListOf<String>()
+        com.vortx.android.diagnostics.DiagnosticsLog.linesForTest = lines
+        try {
+            var from = 0
+            fun phase() = synchronized(lines) { lines.drop(from) }
+            fun manual() = phase().filter { it.startsWith("sync manual ") }
+            fun deferred() = phase().count { it == "sync upload result=deferred reason=upload_in_flight" }
+
+            val completed = Fixture(testScheduler)
+            val completedModel = VortXAccountViewModel(completed.manager)
+            try {
+                syncNowBehindHeldUpload(completed, completedModel)
+                advanceTimeBy(3_000); runCurrent()
+                requireNotNull(completed.putGate).complete(Unit); runCurrent()
+                assertEquals(listOf("sync manual result=completed waited=3.0"), manual())
+                assertEquals(1, deferred())
+            } finally { completedModel.viewModelScope.cancel(); completed.close() }
+
+            from = synchronized(lines) { lines.size }
+            val pending = Fixture(testScheduler)
+            val pendingModel = VortXAccountViewModel(pending.manager)
+            try {
+                val tappedAt = syncNowBehindHeldUpload(pending, pendingModel)
+                advanceTimeBy(tappedAt + 20_000 - testScheduler.currentTime); runCurrent()
+                assertEquals(listOf("sync manual result=pending waited=20.0"), manual())
+                assertEquals(1, deferred())
+            } finally { pendingModel.viewModelScope.cancel(); pending.close() }
+
+            // A worker that only sleeps is not waited for: no deferral, no wait.
+            from = synchronized(lines) { lines.size }
+            val sleeping = Fixture(testScheduler)
+            val sleepingModel = VortXAccountViewModel(sleeping.manager)
+            try {
+                sleeping.edit("local-library"); runCurrent()
+                sleepingModel.syncNow(); runCurrent()
+                assertEquals(listOf("sync manual result=completed waited=0.0"), manual())
+                assertEquals(0, deferred())
+            } finally { sleepingModel.viewModelScope.cancel(); sleeping.close() }
+
+            from = synchronized(lines) { lines.size }
+            val failed = Fixture(testScheduler)
+            val failedModel = VortXAccountViewModel(failed.manager)
+            try {
+                failed.putFails = true
+                failedModel.syncNow(); runCurrent()
+                assertEquals(listOf("sync manual result=failed waited=0.0"), manual())
+                assertEquals(0, deferred())
+            } finally { failedModel.viewModelScope.cancel(); failed.close() }
+
+            val all = synchronized(lines) { lines.toList() }
+            assertTrue(all.none { it.contains(account.id) || it.contains(account.email) || it.contains("fixture-a") })
+        } finally { com.vortx.android.diagnostics.DiagnosticsLog.linesForTest = null }
     }
 
     @Test fun `conditional idle poll skips export reopen decode and apply but newer document applies`() = test {

@@ -249,6 +249,8 @@ class VortXSessionOwnerTransitionContractTest {
         assertTrue(requestSync.contains("waitForUploadWindow(attempt, runningJob, retryDelayMs.takeIf { it > SYNC_DEBOUNCE_MS })"))
         val acknowledge = requestSync.indexOf("if (synced) pendingState.acknowledgeUpload(attempt, runningJob, editGeneration)")
         assertTrue(push < acknowledge && acknowledge < complete)
+        // The worker and Settings Sync now send these edits only while holding the attempt's upload slot.
+        assertTrue(requestSync.contains("attempt.uploadSlot.withLock { uploadPendingEdits(lease, attempt, runningJob) }"))
     }
 
     @Test

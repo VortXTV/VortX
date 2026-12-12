@@ -33,6 +33,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -49,6 +50,7 @@ import java.net.URLEncoder
 import java.net.URL
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -639,6 +641,13 @@ internal class PendingSyncAttempt internal constructor(
     internal val window = ProgressUploadWindow()
     /** Wakes a worker that is only sitting out a playback-progress window when a real edit arrives. */
     internal val urgentWake = Channel<Unit>(Channel.CONFLATED)
+    /** Upload attempts for these edits that finished without an accepted upload. */
+    internal val failedUploads = MutableStateFlow(0)
+    /**
+     * Held while these edits upload, by the worker or by Sync now, so the two never send them at once.
+     * Sync now waits only while it is held; a worker that is merely sleeping leaves it free.
+     */
+    internal val uploadSlot = Mutex()
 }
 
 internal data class PendingSyncClaim(
@@ -762,9 +771,12 @@ internal class DurablePendingSyncState(
         }
     }
 
-    fun queuedUpload(expectedOwner: PendingSyncOwner): Job? = synchronized(lock) {
+    fun queuedUpload(expectedOwner: PendingSyncOwner): Job? = queuedAttempt(expectedOwner)?.job
+
+    /** The attempt whose active worker owns [expectedOwner]'s confirmed pending upload. */
+    fun queuedAttempt(expectedOwner: PendingSyncOwner): PendingSyncAttempt? = synchronized(lock) {
         if (owner == expectedOwner && truthByAccount[expectedOwner.accountId] == PendingMarkerTruth.DIRTY_CONFIRMED)
-            attempt?.job?.takeIf { it.isActive } else null
+            attempt?.takeIf { it.job?.isActive == true } else null
     }
 
     fun owns(
@@ -856,6 +868,10 @@ internal class DurablePendingSyncState(
         attempt = null
         cancelled
     }
+
+    /** True while [accountId] still owes an upload: a live attempt, or a dirty or unreadable marker. */
+    fun hasPendingUpload(accountId: String): Boolean =
+        inspectFileRestorePending(accountId) != AccountFileLocalPresence.ABSENT
 
     fun inspectFileRestorePending(accountId: String): AccountFileLocalPresence = synchronized(lock) {
         val observed = truthByAccount[accountId]
@@ -1306,6 +1322,19 @@ class VortXSyncManager internal constructor(
     private val _syncProblem = MutableStateFlow<String?>(null)
     /** Writer/engine incompatibility, surfaced by the existing account status line. */
     val syncProblem: StateFlow<String?> = _syncProblem.asStateFlow()
+    private val _uploadReceipts = MutableStateFlow(0L)
+    /**
+     * Counts pending uploads the server accepted that also cleared their durable marker: the moment Apple's
+     * `lastSyncAt` moves for an upload. Settings reads it with [synchronizationIsComplete] to retire its
+     * "still waiting to sync" note once the held upload lands.
+     */
+    internal val uploadReceipts: StateFlow<Long> = _uploadReceipts.asStateFlow()
+
+    /** Apple `synchronizationIsComplete`: signed in, nothing left to upload, and no sync problem showing. */
+    internal fun synchronizationIsComplete(): Boolean {
+        val lease = captureSyncLease() ?: return false
+        return _syncProblem.value == null && !pendingState.hasPendingUpload(lease.accountId)
+    }
     // Protected by the session coordinator. An interactive sign-in owns the first backup decision.
     private var interactiveSetupSession: Session? = null
     private var claimedReconcileOwner: PickerAccountSnapshot? = null
@@ -4678,22 +4707,9 @@ class VortXSyncManager internal constructor(
                     waitForUploadWindow(attempt, runningJob, retryDelayMs.takeIf { it > SYNC_DEBOUNCE_MS })
                 },
                 attempt = {
-                    accountFileManagedWriter(false) writer@ {
-                        if (!pendingState.ensureMarker(attempt, runningJob)) return@writer false
-                        val editGeneration = pendingState.captureEditGeneration(attempt, runningJob)
-                            ?: return@writer false
-                        val synced = syncUp(lease)
-                        DiagnosticsLog.log("sync", "upload result=${if (synced) "accepted" else "failed"}")
-                        if (synced) pendingState.acknowledgeUpload(attempt, runningJob, editGeneration)
-                        acceptedWithNewEdits = synced
-                        synced &&
-                            pendingState.completeAccepted(
-                                expectedAttempt = attempt,
-                                job = runningJob,
-                                isCurrentSnapshot = { isSyncLeaseCurrentSnapshot(lease) },
-                                expectedEditGeneration = editGeneration,
-                            )
-                    }
+                    val upload = attempt.uploadSlot.withLock { uploadPendingEdits(lease, attempt, runningJob) }
+                    acceptedWithNewEdits = upload == PendingUpload.ACCEPTED
+                    upload == PendingUpload.COMPLETED
                 },
                 resetDelay = { acceptedWithNewEdits.also { acceptedWithNewEdits = false } },
             )
@@ -4725,6 +4741,41 @@ class VortXSyncManager internal constructor(
             }
             if (wait.delayMs <= PROGRESS_WINDOW_SLACK_MS) return
             withTimeoutOrNull(wait.delayMs) { attempt.urgentWake.receive() }
+        }
+    }
+
+    private enum class PendingUpload { NOT_OWNED, FAILED, ACCEPTED, COMPLETED }
+
+    /**
+     * Send [attempt]'s pending edits once, as its worker [runningJob]. The caller holds
+     * [PendingSyncAttempt.uploadSlot]. NOT_OWNED when the attempt no longer owns a confirmed marker: another
+     * upload already delivered these edits, or the marker could not be confirmed. ACCEPTED leaves the edits
+     * made during the upload pending; COMPLETED also cleared the durable marker.
+     */
+    private suspend fun uploadPendingEdits(
+        lease: SyncSessionLease,
+        attempt: PendingSyncAttempt,
+        runningJob: Job,
+    ): PendingUpload = accountFileManagedWriter(PendingUpload.NOT_OWNED) writer@ {
+        if (!pendingState.ensureMarker(attempt, runningJob)) return@writer PendingUpload.NOT_OWNED
+        val editGeneration = pendingState.captureEditGeneration(attempt, runningJob)
+            ?: return@writer PendingUpload.NOT_OWNED
+        val synced = syncUp(lease)
+        DiagnosticsLog.log("sync", "upload result=${if (synced) "accepted" else "failed"}")
+        if (!synced) attempt.failedUploads.update { it + 1 }
+        if (synced) pendingState.acknowledgeUpload(attempt, runningJob, editGeneration)
+        when {
+            !synced -> PendingUpload.FAILED
+            pendingState.completeAccepted(
+                expectedAttempt = attempt,
+                job = runningJob,
+                isCurrentSnapshot = { isSyncLeaseCurrentSnapshot(lease) },
+                expectedEditGeneration = editGeneration,
+            ) -> {
+                _uploadReceipts.update { it + 1 }
+                PendingUpload.COMPLETED
+            }
+            else -> PendingUpload.ACCEPTED
         }
     }
 
@@ -4996,25 +5047,137 @@ class VortXSyncManager internal constructor(
         return syncUp(lease) && isSyncLeaseCurrent(lease)
     }
 
-    /** "Sync now" recommended path: union both ways so EVERY profile from both sides survives, then push. */
+    /** What Settings Sync now tells the user: synced, still waiting to sync, or couldn't sync. */
+    enum class ManualSyncOutcome { COMPLETED, PENDING, FAILED }
+
+    /**
+     * Settings Sync now: [mergeBoth], except that this account's durable upload, queued or already sending,
+     * is not a failure. Merge before push means the pull waits behind that upload, so Sync now delivers it
+     * first, as Apple's Sync now does: an upload its worker is already sending is waited for, and a worker
+     * that is only sleeping (debounce, playback window, failure backoff) is not, because Sync now sends those
+     * edits at once and acknowledges them so the worker does not send them again. The wait is bounded at
+     * [TIMEOUT_MS] from the tap (the account choices use the same limit, and Apple's Sync now uses 20 seconds
+     * too). At the limit the upload stays with its worker and the outcome is PENDING, never FAILED; so do edits
+     * whose worker cannot confirm their marker yet. A failed upload of those edits, a failed pull or upload of
+     * our own, or a session change is FAILED. Each call writes one reason-only "manual result" line: no
+     * account, token or data.
+     */
+    suspend fun mergeBothForSyncNow(): ManualSyncOutcome {
+        val clock = uploadClockMs
+        val deadline = clock() + TIMEOUT_MS
+        var waitedMs = 0L
+        var outcome = ManualSyncOutcome.FAILED
+        try {
+            val lease = captureSyncLease()?.takeUnless(::interactiveDecisionPending) ?: return outcome
+            var pulled = false
+            for (round in 1..MANUAL_SYNC_ROUNDS) {
+                if (!isSyncLeaseCurrent(lease)) break
+                // After our pull, delivering the upload it armed carries the joined data and finishes the sync.
+                val step = if (!pulled) mergeBothStep(lease) else
+                    if (retryPendingPushBeforePull(lease)) MergeBothStep.QUEUED_AFTER_PULL else MergeBothStep.MERGED
+                when (step) {
+                    MergeBothStep.MERGED -> { outcome = ManualSyncOutcome.COMPLETED; break }
+                    MergeBothStep.NOT_UPLOADED -> break
+                    // NOT_RECEIVED counts when an edit landed while the pull ran: its upload goes first.
+                    MergeBothStep.NOT_RECEIVED, MergeBothStep.QUEUED_BEFORE_PULL, MergeBothStep.QUEUED_AFTER_PULL -> Unit
+                }
+                pulled = pulled || step == MergeBothStep.QUEUED_AFTER_PULL
+                when (deliverQueuedUpload(lease, deadline) { waitedMs += it }) {
+                    QueuedUploadDelivery.FAILED -> break
+                    QueuedUploadDelivery.LEFT_WITH_WORKER -> { outcome = ManualSyncOutcome.PENDING; break }
+                    // Out of rounds: complete when this delivery finished the sync, else its worker owns the rest.
+                    QueuedUploadDelivery.DELIVERED -> if (round == MANUAL_SYNC_ROUNDS) {
+                        outcome = if (pulled && !retryPendingPushBeforePull(lease)) ManualSyncOutcome.COMPLETED
+                            else ManualSyncOutcome.PENDING
+                    }
+                }
+            }
+            if (!isSyncLeaseCurrent(lease)) outcome = ManualSyncOutcome.FAILED
+            return outcome
+        } finally {
+            val waited = String.format(Locale.US, "%.1f", waitedMs / 1_000.0)
+            DiagnosticsLog.log("sync", "manual result=${outcome.name.lowercase(Locale.US)} waited=$waited")
+        }
+    }
+
+    private enum class QueuedUploadDelivery { DELIVERED, LEFT_WITH_WORKER, FAILED }
+
+    /**
+     * Deliver [lease]'s pending upload for Sync now. While its worker is sending it, wait for that upload until
+     * [deadline] (reporting the time waited to [waited]); at the limit only this waiter stops and the worker
+     * keeps running. Then, or at once when the worker is only scheduled or sleeping, send whatever is still
+     * pending as that worker, which acknowledges it so the worker does not repeat it. DELIVERED once those
+     * edits were accepted; LEFT_WITH_WORKER when the wait ran out, or when their worker still holds them
+     * because their marker cannot be confirmed yet and it retries them later; FAILED when the awaited upload
+     * or ours fails, when no worker owns the upload, or when the session changed.
+     */
+    private suspend fun deliverQueuedUpload(
+        lease: SyncSessionLease,
+        deadline: Long,
+        waited: (Long) -> Unit,
+    ): QueuedUploadDelivery {
+        val attempt = pendingState.queuedAttempt(pendingOwner(lease)) ?: return QueuedUploadDelivery.FAILED
+        val worker = attempt.job ?: return QueuedUploadDelivery.FAILED
+        val failuresBefore = attempt.failedUploads.value
+        val slot = attempt.uploadSlot
+        // The finally covers the wait too, so a cancellation that lands once the slot is ours still frees it.
+        var locked = slot.tryLock()
+        try {
+            if (!locked) {
+                DiagnosticsLog.log("sync", "upload result=deferred reason=upload_in_flight")
+                val waitStarted = uploadClockMs()
+                if (deadline > waitStarted) withTimeoutOrNull(deadline - waitStarted) { slot.lock(); locked = true }
+                waited(uploadClockMs() - waitStarted)
+                if (!locked) return QueuedUploadDelivery.LEFT_WITH_WORKER
+            }
+            if (!isSyncLeaseCurrent(lease) || attempt.failedUploads.value > failuresBefore) return QueuedUploadDelivery.FAILED
+            return when (uploadPendingEdits(lease, attempt, worker)) {
+                PendingUpload.ACCEPTED, PendingUpload.COMPLETED -> QueuedUploadDelivery.DELIVERED
+                PendingUpload.FAILED -> QueuedUploadDelivery.FAILED
+                // The upload we waited for delivered these edits. If their worker still owns them, their marker
+                // could not be confirmed (it could not be written, or a file restore holds the writers); that
+                // worker keeps them and tries again.
+                PendingUpload.NOT_OWNED -> when {
+                    !isSyncLeaseCurrent(lease) -> QueuedUploadDelivery.FAILED
+                    pendingState.owns(attempt, worker) -> QueuedUploadDelivery.LEFT_WITH_WORKER
+                    else -> QueuedUploadDelivery.DELIVERED
+                }
+            }
+        } finally { if (locked) slot.unlock() }
+    }
+
+    /**
+     * Merge both: union both ways so EVERY profile from both sides survives, then push. False covers both
+     * "failed" and "a pending upload goes first"; Settings Sync now needs that difference and calls
+     * [mergeBothForSyncNow] instead.
+     */
     suspend fun mergeBoth(): Boolean = mergeBoth(captureSyncLease()?.takeUnless(::interactiveDecisionPending))
     internal suspend fun mergeBoth(owner: PickerAccountSnapshot): Boolean =
         resolveInteractiveReconcile(owner, retryAfterQueuedUpload = true) { mergeBoth(it, allowQueuedUpload = true) }
     private suspend fun mergeBoth(captured: SyncSessionLease?, allowQueuedUpload: Boolean = false): Boolean {
         val lease = captured ?: return false
-        if (retryPendingPushBeforePull(lease)) return false
+        return when (mergeBothStep(lease)) {
+            MergeBothStep.MERGED -> true
+            // The joined checkpoint is already installed. A receive that arms a durable upload
+            // has completed the first backup decision; the pending worker owns delivery.
+            MergeBothStep.QUEUED_AFTER_PULL ->
+                allowQueuedUpload && pendingState.queuedUpload(pendingOwner(lease)) != null && isSyncLeaseCurrent(lease)
+            MergeBothStep.QUEUED_BEFORE_PULL, MergeBothStep.NOT_RECEIVED, MergeBothStep.NOT_UPLOADED -> false
+        }
+    }
+
+    private enum class MergeBothStep { MERGED, QUEUED_BEFORE_PULL, NOT_RECEIVED, QUEUED_AFTER_PULL, NOT_UPLOADED }
+
+    /** One pull, then one upload. A pending durable upload is never overtaken: the step reports it instead. */
+    private suspend fun mergeBothStep(lease: SyncSessionLease): MergeBothStep {
+        if (retryPendingPushBeforePull(lease)) return MergeBothStep.QUEUED_BEFORE_PULL
         val received = syncDown(lease, force = true)
         // Native receive reports admission/publication success. A later push cannot settle a failed
         // account restore.
-        if (!received) return false
-        if (!isSyncLeaseCurrent(lease)) return false
-        // The joined checkpoint is already installed. A receive that arms a durable upload
-        // has completed the first backup decision; the pending worker owns delivery.
-        if (retryPendingPushBeforePull(lease)) {
-            return allowQueuedUpload && pendingState.queuedUpload(pendingOwner(lease)) != null && isSyncLeaseCurrent(lease)
-        }
+        if (!received || !isSyncLeaseCurrent(lease)) return MergeBothStep.NOT_RECEIVED
+        if (retryPendingPushBeforePull(lease)) return MergeBothStep.QUEUED_AFTER_PULL
         val pushed = syncUp(lease)
-        return pushed && isSyncLeaseCurrent(lease)
+        return if (pushed && isSyncLeaseCurrent(lease)) MergeBothStep.MERGED else MergeBothStep.NOT_UPLOADED
     }
 
     // MARK: - Session adoption + persistence
@@ -5541,6 +5704,12 @@ class VortXSyncManager internal constructor(
 
         /** Cap for failed pending-push retries; the delay doubles from [SYNC_DEBOUNCE_MS]. */
         private const val SYNC_RETRY_MAX_MS = 60_000L
+
+        /**
+         * Sync now pulls and waits for this account's pending upload at most this many times. An edit
+         * that lands during the pull or the upload costs one more round; past that the worker owns it.
+         */
+        private const val MANUAL_SYNC_ROUNDS = 3
 
         /** Bounded optimistic-concurrency retries for a derived push (Apple `pushDerivedDoc`: 3). */
         private const val PUSH_MAX_RETRIES = 3
