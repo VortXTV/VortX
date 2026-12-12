@@ -168,6 +168,8 @@ class FrozenSourceContract(unittest.TestCase):
         self.assertEqual(re.findall(r"^ +git fetch --no-tags --depth=1 origin ([0-9a-f]{40})$", fetch, re.M),
                          list(FROZEN_SOURCES.values()))
         self.assertNotIn("if:", fetch)
+        # A stalled fetch fails this step in bounded time instead of using up the Apple policy job's limit.
+        self.assertEqual(re.findall(r"^        timeout-minutes: (\d+)$", fetch, re.M), ["5"])
         self.assertEqual(NativeBeta058Contract.frozen_source, FROZEN_SOURCES[NativeBeta058Contract.candidate])
         runner = (ROOT / "scripts/test-release-orchestration-contracts.sh").read_text()
         for name in ("test_ci_direct_beta.py", "test_ci_direct_beta_preflight.py"):
