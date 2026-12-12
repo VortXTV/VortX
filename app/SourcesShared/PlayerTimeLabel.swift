@@ -283,18 +283,46 @@ enum PlayerTimeLabelCore {
 
     // MARK: - Device
 
-    /// The clock style of a locale, from its preferred hour template.
+    /// The clock style of a locale: 12 or 24 hours from its preferred hour template, and the side of the am or pm
+    /// symbol from its 12 hour time with that symbol. The preferred template may carry a flexible day period
+    /// instead (ur_PK "B h:mm" writes "9:40 PM"), and the clock shows the am or pm symbol, so it goes where the
+    /// locale puts that one.
     static func clockStyle(locale: Locale = .autoupdatingCurrent) -> ClockStyle {
-        let pattern = DateFormatter.dateFormat(fromTemplate: "jmm", options: 0, locale: locale) ?? "HH:mm"
+        let preferred = DateFormatter.dateFormat(fromTemplate: "jmm", options: 0, locale: locale) ?? "HH:mm"
+        let twelveHour = DateFormatter.dateFormat(fromTemplate: "hmma", options: 0, locale: locale) ?? "h:mm a"
         let formatter = DateFormatter()
         formatter.locale = locale
-        let periodAt = pattern.firstIndex(of: "a")
-        let hourAt = pattern.firstIndex { $0 == "h" || $0 == "K" }
-        return ClockStyle(
-            uses24Hour: !pattern.contains("a"),
-            am: formatter.amSymbol ?? "AM",
-            pm: formatter.pmSymbol ?? "PM",
-            periodBefore: periodAt.flatMap { period in hourAt.map { period < $0 } } ?? false)
+        let am = formatter.amSymbol ?? "AM", pm = formatter.pmSymbol ?? "PM"
+        let hours = clockStyle(pattern: preferred, am: am, pm: pm)
+        let side = clockStyle(pattern: twelveHour, am: am, pm: pm)
+        return ClockStyle(uses24Hour: hours.uses24Hour, am: am, pm: pm, periodBefore: !hours.uses24Hour && side.periodBefore)
+    }
+
+    /// The clock style a date pattern gives. The hour letter decides: h or K is a 12 hour clock, H or k a 24 hour
+    /// one (no hour at all reads as 24 hour). The period is a, b or the flexible day period B, so zh_TW "Bh:mm"
+    /// and hi_IN "B h:mm" are 12 hour clocks like the web and Android read them. Quoted text is literal, so the
+    /// h in "HH 'h' mm" is not an hour.
+    static func clockStyle(pattern: String, am: String, pm: String) -> ClockStyle {
+        let fields = unquoted(pattern)
+        let hourAt = fields.firstIndex { "hKHk".contains($0) }
+        let periodAt = fields.firstIndex { "abB".contains($0) }
+        let twelveHour = hourAt.map { "hK".contains(fields[$0]) } ?? false
+        let periodFirst = periodAt.flatMap { period in hourAt.map { period < $0 } } ?? false
+        return ClockStyle(uses24Hour: !twelveHour, am: am, pm: pm, periodBefore: twelveHour && periodFirst)
+    }
+
+    /// A date pattern's characters outside its quoted literal text, in order ('' is a quote, inside or out).
+    private static func unquoted(_ pattern: String) -> [Character] {
+        var characters: [Character] = []
+        var quoted = false
+        for character in pattern {
+            if character == "'" {
+                quoted.toggle()
+            } else if !quoted {
+                characters.append(character)
+            }
+        }
+        return characters
     }
 
     /// The device calendar's local hour and minute.
