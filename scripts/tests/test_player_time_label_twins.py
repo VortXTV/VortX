@@ -45,7 +45,8 @@ HELPERS = [
 ]
 DECLARATION = {SWIFT: r"\bfunc {name}\(", KOTLIN: r"\bfun {name}\(", WEB: r"\bexport function {name}\("}
 GROUPS = ["parseMode", "nextMode", "parseShowClock", "parseHoldSpeed", "holdPill", "formatMediaTime",
-          "spokenDuration", "remainingSeconds", "formatClock", "endsAtMs", "creditsStart", "label", "clock"]
+          "spokenDuration", "remainingSeconds", "formatClock", "endsAtMs", "creditsStart", "label", "clock",
+          "clockStyle"]
 
 
 def read(path):
@@ -235,6 +236,21 @@ class VectorOracle(unittest.TestCase):
             text = format_clock(*local_time(case["nowMs"] // 60000 * 60000, case["utcOffsetMinutes"]), case["clock"])
             self.assertEqual(case["text"], text, case["id"])
             self.assertEqual(case["accessibility"], fill(self.v["copy"]["CLOCK_A11Y"], "t", text), case["id"])
+
+    def test_clock_styles(self):
+        # Locale data, so the oracle checks only the shape: a 12 hour locale says which side its period goes, a 24
+        # hour one shows no period. The flexible day period locales stay in the group so no twin can read them as
+        # 24 hour again.
+        cases = self.v["clockStyle"]
+        for case in cases:
+            self.assertIsInstance(case["locale"], str, case["id"])
+            self.assertIsInstance(case["uses24Hour"], bool, case["id"])
+            if case["uses24Hour"]:
+                self.assertIsNone(case["periodBefore"], case["id"])
+            else:
+                self.assertIsInstance(case["periodBefore"], bool, case["id"])
+        twelve = {case["locale"] for case in cases if not case["uses24Hour"]}
+        self.assertTrue({"zh-TW", "hi-IN"} <= twelve, "the flexible day period locales are 12 hour")
 
     def test_labels(self):
         for case in self.v["label"]:

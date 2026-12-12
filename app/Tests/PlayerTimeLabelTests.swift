@@ -77,6 +77,8 @@ private struct LabelVector: Decodable {
 private struct ClockVector: Decodable {
     let id: String; let nowMs: Int64; let utcOffsetMinutes: Int64; let clock: ClockFixture; let text: String; let accessibility: String
 }
+/// Locale data: periodBefore is null for a 24 hour locale, which shows no period.
+private struct ClockStyleVector: Decodable { let id: String; let locale: String; let uses24Hour: Bool; let periodBefore: Bool? }
 
 private struct VectorsFile: Decodable {
     let schema: String
@@ -96,6 +98,7 @@ private struct VectorsFile: Decodable {
     let formatClock: [FormatClockVector]
     let label: [LabelVector]
     let clock: [ClockVector]
+    let clockStyle: [ClockStyleVector]
 }
 
 /// The vectors' fixed UTC offset clock: minutes past midnight, wrapped mathematically.
@@ -205,7 +208,13 @@ private func segments(_ fixtures: [SegmentFixture]) -> [Core.Segment] {
             }
         }
 
-        group("the device clock style comes from the locale") {
+        group("the device clock style comes from the locale, the same as the other apps read it") {
+            for v in file.clockStyle {
+                let style = Core.clockStyle(locale: Locale(identifier: v.locale))
+                check("\(v.id) \(v.locale) hours", style.uses24Hour == v.uses24Hour)
+                if let before = v.periodBefore { check("\(v.id) \(v.locale) period side", style.periodBefore == before) }
+                if !v.uses24Hour { check("\(v.id) \(v.locale) distinct symbols", !style.am.isEmpty && style.am != style.pm) }
+            }
             let american = Core.clockStyle(locale: Locale(identifier: "en_US"))
             check("en_US 12 hour", !american.uses24Hour)
             check("en_US symbols", american.am == "AM" && american.pm == "PM")

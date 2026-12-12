@@ -110,6 +110,12 @@ test("the device clock style comes from the locale", () => {
   assert.equal(korean.uses24Hour, false);
   assert.equal(korean.periodBefore, true, "Korean puts the day period before the time");
   assert.notEqual(korean.am, korean.pm);
+  for (const v of vectors.clockStyle) {
+    const got = label.clockStyleFor(v.locale);
+    assert.equal(got.uses24Hour, v.uses24Hour, `${v.id} ${v.locale} hours`);
+    if (v.periodBefore !== null) assert.equal(got.periodBefore, v.periodBefore, `${v.id} ${v.locale} period side`);
+    if (!v.uses24Hour) assert.ok(got.am && got.am !== got.pm, `${v.id} ${v.locale} distinct symbols`);
+  }
   const style = label.clockStyleFor("not a locale !!");
   assert.equal(typeof style.uses24Hour, "boolean", "an unreadable locale still gives a usable style");
 });

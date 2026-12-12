@@ -20,6 +20,7 @@
     "creditsAtMs": "nowMs + floor((creditsStart - effective position) x 1000 / effective rate + 0.5).",
     "label": "total: text formatMediaTime(duration), accessibility TOTAL_A11Y with spokenDuration(duration). remaining: text '-' then formatMediaTime(remainingSeconds), accessibility REMAINING_A11Y with spokenDuration(remainingSeconds). endsAt: t = formatClock of the display minute of endsAtMs, text ENDS, accessibility ENDS_A11Y; with a creditsStart also credits CREDITS and creditsAccessibility CREDITS_A11Y from creditsAtMs. credits and creditsAccessibility are null in every other case.",
     "clock": "text formatClock of floor(nowMs / 60000) x 60000 in local time, accessibility CLOCK_A11Y.",
+    "clockStyle": "Locale data rather than arithmetic: what each platform's own locale data gives for the locale's preferred short time. uses24Hour is true when the preferred hour runs from 0 to 23 (Android takes the device's own 12 or 24 hour choice, so it checks only the side of the period). periodBefore is the side of the am or pm symbol for a 12 hour locale and null for a 24 hour one, which shows no symbol. A flexible day period (pattern letter B, as in zh-TW and hi-IN) or a b is a 12 hour clock with its period, the same as an a.",
     "holdPill": "HOLD_PILL with s = the speed with trailing zeros removed (2 is 2, 1.5 is 1.5)."
   },
   "keys": {
@@ -1478,6 +1479,56 @@
       },
       "text": "오전 6:00",
       "accessibility": "Current time 오전 6:00"
+    }
+  ],
+  "clockStyle": [
+    {
+      "id": "S01",
+      "locale": "en-US",
+      "uses24Hour": false,
+      "periodBefore": false
+    },
+    {
+      "id": "S02",
+      "locale": "en-GB",
+      "uses24Hour": true,
+      "periodBefore": null
+    },
+    {
+      "id": "S03",
+      "locale": "ko-KR",
+      "uses24Hour": false,
+      "periodBefore": true
+    },
+    {
+      "id": "S04",
+      "locale": "zh-TW",
+      "uses24Hour": false,
+      "periodBefore": true
+    },
+    {
+      "id": "S05",
+      "locale": "hi-IN",
+      "uses24Hour": false,
+      "periodBefore": false
+    },
+    {
+      "id": "S06",
+      "locale": "zh-HK",
+      "uses24Hour": false,
+      "periodBefore": true
+    },
+    {
+      "id": "S07",
+      "locale": "ja-JP",
+      "uses24Hour": true,
+      "periodBefore": null
+    },
+    {
+      "id": "S08",
+      "locale": "fr-CA",
+      "uses24Hour": true,
+      "periodBefore": null
     }
   ]
 }

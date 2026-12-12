@@ -136,6 +136,13 @@ class PlayerTimeLabelTest {
         assertFalse(korean.uses24Hour)
         assertTrue("Korean puts the day period before the time", korean.periodBefore)
         assertNotEquals(korean.am, korean.pm)
+        // The device's own 12 or 24 hour choice is passed in, so the shared locales check the side of the period.
+        each("clockStyle") { v, id ->
+            val twelveHour = !v.getBoolean("uses24Hour")
+            val style = PlayerTimeLabel.clockStyle(Locale.forLanguageTag(v.getString("locale")), is24Hour = !twelveHour)
+            if (!v.isNull("periodBefore")) assertEquals("$id period side", v.getBoolean("periodBefore"), style.periodBefore)
+            if (twelveHour) assertTrue("$id distinct symbols", style.am.isNotEmpty() && style.am != style.pm)
+        }
     }
 
     @Test fun theDeviceLocalTimeReadsTheDeviceCalendar() {
