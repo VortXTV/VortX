@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "about": "One Home catalog identity for every platform: the add-on transport URL, the catalog type and the catalog id joined by a single separator, kept exactly as the add-on wrote them. Read by app/Tests/CatalogKeyFixtureTests.swift and android CatalogKeyFixtureTest.kt.",
+  "separator": "|",
+  "keys": [
+    {
+      "name": "plain manifest",
+      "base": "https://v3-cinemeta.strem.io/manifest.json",
+      "type": "movie",
+      "id": "top",
+      "key": "https://v3-cinemeta.strem.io/manifest.json|movie|top"
+    },
+    {
+      "name": "same catalog id on a second add-on",
+      "base": "https://catalogs.example.test/manifest.json",
+      "type": "movie",
+      "id": "top",
+      "key": "https://catalogs.example.test/manifest.json|movie|top"
+    },
+    {
+      "name": "same id with another type",
+      "base": "https://v3-cinemeta.strem.io/manifest.json",
+      "type": "series",
+      "id": "top",
+      "key": "https://v3-cinemeta.strem.io/manifest.json|series|top"
+    },
+    {
+      "name": "base with a query",
+      "base": "https://addon.example.test/manifest.json?lang=en-GB&region=GB",
+      "type": "movie",
+      "id": "popular",
+      "key": "https://addon.example.test/manifest.json?lang=en-GB&region=GB|movie|popular"
+    },
+    {
+      "name": "configured base holding a comma and the separator",
+      "base": "https://addon.example.test/providers=one,two|sort=size/manifest.json",
+      "type": "series",
+      "id": "trending",
+      "key": "https://addon.example.test/providers=one,two|sort=size/manifest.json|series|trending"
+    },
+    {
+      "name": "letter case is kept, never folded",
+      "base": "https://Addon.Example.Test/Manifest.json",
+      "type": "Movie",
+      "id": "Top",
+      "key": "https://Addon.Example.Test/Manifest.json|Movie|Top"
+    },
+    {
+      "name": "lower case twin of the previous key",
+      "base": "https://addon.example.test/manifest.json",
+      "type": "movie",
+      "id": "top",
+      "key": "https://addon.example.test/manifest.json|movie|top"
+    },
+    {
+      "name": "percent encoded configuration and a colon in the id",
+      "base": "https://addon.example.test/%7B%22lang%22%3A%22en%22%7D/manifest.json",
+      "type": "anime",
+      "id": "season:winter",
+      "key": "https://addon.example.test/%7B%22lang%22%3A%22en%22%7D/manifest.json|anime|season:winter"
+    },
+    {
+      "name": "non ASCII catalog id",
+      "base": "https://addon.example.test/manifest.json",
+      "type": "movie",
+      "id": "películas-populares",
+      "key": "https://addon.example.test/manifest.json|movie|películas-populares"
+    }
+  ],
+  "owners": [
+    {
+      "name": "plain key belongs to its add-on",
+      "bases": [
+        "https://v3-cinemeta.strem.io/manifest.json",
+        "https://catalogs.example.test/manifest.json"
+      ],
+      "key": "https://catalogs.example.test/manifest.json|movie|top",
+      "owner": 1
+    },
+    {
+      "name": "a base holding the separator is matched whole",
+      "bases": [
+        "https://addon.example.test/manifest.json",
+        "https://addon.example.test/providers=one,two|sort=size/manifest.json"
+      ],
+      "key": "https://addon.example.test/providers=one,two|sort=size/manifest.json|series|trending",
+      "owner": 1
+    },
+    {
+      "name": "the longest matching base wins",
+      "bases": [
+        "https://addon.example.test/p",
+        "https://addon.example.test/p|sort=size"
+      ],
+      "key": "https://addon.example.test/p|sort=size|movie|top",
+      "owner": 1
+    },
+    {
+      "name": "a base is only a match when the separator follows it",
+      "bases": [
+        "https://addon.example.test/manifest.json"
+      ],
+      "key": "https://addon.example.test/manifest.json?lang=en-GB&region=GB|movie|popular",
+      "owner": null
+    },
+    {
+      "name": "letter case must match",
+      "bases": [
+        "https://addon.example.test/manifest.json"
+      ],
+      "key": "https://Addon.Example.Test/Manifest.json|Movie|Top",
+      "owner": null
+    }
+  ],
+  "layouts": [
+    {
+      "name": "no saved layout keeps the add-on order",
+      "rows": ["A|movie|1", "B|movie|2", "C|series|3"],
+      "hidden": [],
+      "order": [],
+      "expected": ["A|movie|1", "B|movie|2", "C|series|3"]
+    },
+    {
+      "name": "hidden rows disappear",
+      "rows": ["A|movie|1", "B|movie|2", "C|series|3"],
+      "hidden": ["B|movie|2"],
+      "order": [],
+      "expected": ["A|movie|1", "C|series|3"]
+    },
+    {
+      "name": "saved rows lead and the rest keep the add-on order",
+      "rows": ["A|movie|1", "B|movie|2", "C|series|3", "D|series|4"],
+      "hidden": [],
+      "order": ["C|series|3", "A|movie|1"],
+      "expected": ["C|series|3", "A|movie|1", "B|movie|2", "D|series|4"]
+    },
+    {
+      "name": "the first copy of a repeated saved key wins",
+      "rows": ["A|movie|1", "B|movie|2", "C|series|3"],
+      "hidden": [],
+      "order": ["B|movie|2", "A|movie|1", "B|movie|2"],
+      "expected": ["B|movie|2", "A|movie|1", "C|series|3"]
+    },
+    {
+      "name": "saved keys with no row are ignored",
+      "rows": ["A|movie|1", "B|movie|2", "C|series|3"],
+      "hidden": ["Z|movie|9"],
+      "order": ["Z|movie|9", "C|series|3"],
+      "expected": ["C|series|3", "A|movie|1", "B|movie|2"]
+    },
+    {
+      "name": "hidden and ordered together",
+      "rows": ["A|movie|1", "B|movie|2", "C|series|3"],
+      "hidden": ["A|movie|1"],
+      "order": ["A|movie|1", "C|series|3", "B|movie|2"],
+      "expected": ["C|series|3", "B|movie|2"]
+    },
+    {
+      "name": "letter case decides which row a key names",
+      "rows": ["https://Addon.Example.Test/Manifest.json|Movie|Top", "https://addon.example.test/manifest.json|movie|top"],
+      "hidden": ["https://addon.example.test/manifest.json|movie|top"],
+      "order": [],
+      "expected": ["https://Addon.Example.Test/Manifest.json|Movie|Top"]
+    },
+    {
+      "name": "a key holding a comma keeps its place",
+      "rows": ["https://addon.example.test/providers=one,two|sort=size/manifest.json|series|trending", "https://v3-cinemeta.strem.io/manifest.json|movie|top"],
+      "hidden": [],
+      "order": ["https://v3-cinemeta.strem.io/manifest.json|movie|top", "https://addon.example.test/providers=one,two|sort=size/manifest.json|series|trending"],
+      "expected": ["https://v3-cinemeta.strem.io/manifest.json|movie|top", "https://addon.example.test/providers=one,two|sort=size/manifest.json|series|trending"]
+    }
+  ],
+  "groupByAddon": [
+    {
+      "name": "each add-on's catalogs sit together in add-on order and unknown catalogs go last",
+      "bases": [
+        "https://v3-cinemeta.strem.io/manifest.json",
+        "https://addon.example.test/providers=one,two|sort=size/manifest.json",
+        "https://addon.example.test/manifest.json"
+      ],
+      "keys": [
+        "https://v3-cinemeta.strem.io/manifest.json|series|top",
+        "https://addon.example.test/manifest.json|movie|top",
+        "https://gone.example.test/manifest.json|movie|old",
+        "https://v3-cinemeta.strem.io/manifest.json|movie|top",
+        "https://addon.example.test/providers=one,two|sort=size/manifest.json|series|trending"
+      ],
+      "expected": [
+        "https://v3-cinemeta.strem.io/manifest.json|series|top",
+        "https://v3-cinemeta.strem.io/manifest.json|movie|top",
+        "https://addon.example.test/providers=one,two|sort=size/manifest.json|series|trending",
+        "https://addon.example.test/manifest.json|movie|top",
+        "https://gone.example.test/manifest.json|movie|old"
+      ]
+    }
+  ]
+}
