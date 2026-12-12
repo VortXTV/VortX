@@ -930,7 +930,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (step !== 0) {
         const volume = Math.round(Math.min(1, Math.max(0, video.volume + step * WHEEL_VOLUME_STEP)) * 100) / 100;
         video.volume = volume;
-        video.muted = volume === 0;
+        // As the volume keys do: turning it up brings the sound back, reaching 0 mutes, and turning a muted
+        // video down leaves it muted.
+        if (step > 0 && video.muted) video.muted = false;
+        if (volume === 0) video.muted = true;
       }
       show();
       return;
