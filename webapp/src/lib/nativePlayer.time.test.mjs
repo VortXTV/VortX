@@ -135,6 +135,22 @@ test("the overlay's time label cycles Total, Time left and Ends at and remembers
   });
 });
 
+test("a progress report that changes nothing leaves the label's spoken name alone", async () => {
+  reset();
+  await withTimers(async () => {
+    const ui = await open();
+    const button = ui.label();
+    const writes = [];
+    const setAttribute = button.setAttribute.bind(button);
+    button.setAttribute = (name, value) => { writes.push(name); setAttribute(name, value); };
+    bridge.progress({ positionMs: 601_000, durationMs: 3_000_000 });
+    bridge.progress({ positionMs: 602_000, durationMs: 3_000_000 });
+    assert.deepEqual(writes, [], "the total did not change");
+    assert.equal(ui.position().textContent, "10:02");
+    await ui.close();
+  });
+});
+
 test("paused, Ends at moves with the clock; the clock shows when it is on", async () => {
   reset();
   updateSettings({ timeLabelMode: "endsAt" });

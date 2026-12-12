@@ -107,9 +107,13 @@ function renderTime(host: HTMLElement): void {
     clockStyle ?? clockStyleFor(),
     deviceLocalTime,
   );
-  labelNode.textContent = label?.text ?? "0:00";
-  if (label) labelNode.setAttribute("aria-label", label.accessibility);
-  else labelNode.removeAttribute("aria-label");
+  // Written only on a change, so a screen reader does not read the focused label out again on every report.
+  const text = label?.text ?? "0:00";
+  if (labelNode.textContent !== text) labelNode.textContent = text;
+  const spoken = label?.accessibility ?? null;
+  if (labelNode.getAttribute("aria-label") === spoken) return;
+  if (spoken === null) labelNode.removeAttribute("aria-label");
+  else labelNode.setAttribute("aria-label", spoken);
 }
 
 function renderClock(host: HTMLElement): void {
