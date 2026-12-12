@@ -89,6 +89,9 @@ struct BingeHandoffTimeline<Owner: Hashable & Sendable>: Sendable {
     private var transport = BingeHandoffTransport.addon
     private var owner: Owner?
     private var marks: [BingeHandoffMark: UInt64] = [:]
+    /// The loadfile mark is the bind time, standing in until the engine marks the real loadfile. Apple marks
+    /// it before the bind; Android builds the next engine after the accepted switch, so its mark comes later.
+    private var loadfileProvisional = false
     private var stagedOwner: Owner?
     private var stagedMarks: [BingeHandoffMark: UInt64] = [:]
     private var written = false
@@ -99,6 +102,7 @@ struct BingeHandoffTimeline<Owner: Hashable & Sendable>: Sendable {
         transport = .addon
         owner = nil
         marks = [:]
+        loadfileProvisional = false
         written = false
     }
 
@@ -109,7 +113,8 @@ struct BingeHandoffTimeline<Owner: Hashable & Sendable>: Sendable {
         self.owner = owner
         self.transport = transport
         marks = stagedOwner == owner ? stagedMarks : [:]
-        if marks[.loadfile] == nil { marks[.loadfile] = nowMs }
+        loadfileProvisional = marks[.loadfile] == nil
+        if loadfileProvisional { marks[.loadfile] = nowMs }
         if stagedOwner == owner {
             stagedOwner = nil
             stagedMarks = [:]
@@ -120,7 +125,12 @@ struct BingeHandoffTimeline<Owner: Hashable & Sendable>: Sendable {
     /// first frame and its audio.
     mutating func mark(_ mark: BingeHandoffMark, owner: Owner, nowMs: UInt64, label: String) -> String? {
         if owner == self.owner, !written {
-            if marks[mark] == nil { marks[mark] = nowMs }
+            if mark == .loadfile, loadfileProvisional {
+                marks[.loadfile] = nowMs
+                loadfileProvisional = false
+            } else if marks[mark] == nil {
+                marks[mark] = nowMs
+            }
             guard marks[.frame] != nil, marks[.audio] != nil else { return nil }
             written = true
             return summary(label: label)
