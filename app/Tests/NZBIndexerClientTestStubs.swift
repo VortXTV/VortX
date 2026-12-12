@@ -30,5 +30,15 @@ struct CredentialScope: Equatable, Sendable { var storageNamespace = "test" }
 @MainActor final class ProfileStore { static let shared = ProfileStore(); var activeID: UUID? = nil }
 enum UserProfile { static let ownerID = UUID() }
 
-/// The client logs one line per search; the checks only need it to accept the call.
-enum DiagnosticsLog { static func log(_ tag: String, _ message: String) {} }
+/// The client logs one line per search or test; the checks read them back to prove no key or URL is logged.
+enum DiagnosticsLog {
+    private static let recorded = RecordedLines()
+    static func log(_ tag: String, _ message: String) { recorded.append("[\(tag)] \(message)") }
+    static var lines: [String] { recorded.all }
+}
+final class RecordedLines: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+    func append(_ line: String) { lock.lock(); items.append(line); lock.unlock() }
+    var all: [String] { lock.lock(); defer { lock.unlock() }; return items }
+}

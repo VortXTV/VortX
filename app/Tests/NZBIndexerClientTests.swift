@@ -1,9 +1,9 @@
 // Focused executable checks for the real Newznab parser and request builder.
-// Run: xcrun swiftc app/Tests/NZBIndexerClientTestStubs.swift app/SourcesShared/NZBIndexerModels.swift app/SourcesShared/NZBIndexerClient.swift app/Tests/NZBIndexerClientTests.swift -o /tmp/nzb-indexer-tests && /tmp/nzb-indexer-tests
+// Run: bash scripts/test-nzb-indexer-client.sh
 import Foundation
 
-@main private enum NZBIndexerClientTests {
-    @MainActor static func main() throws {
+@main @MainActor private enum NZBIndexerClientTests {
+    static func main() throws {
         let endpoint = URL(string: "https://api.nzbgeek.example/api")!
         let movie = NZBIndexerClient.Search(title: "A & B + C", imdbID: "tt123", season: nil, episode: nil, isSeries: false)
         let url = try require(NZBIndexerClient.requestURL(endpoint: endpoint, apiKey: "a&b=c", search: movie))
