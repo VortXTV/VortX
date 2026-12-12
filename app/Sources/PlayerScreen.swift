@@ -2406,6 +2406,9 @@ struct PlayerScreen: View {
     @State private var currentPlaybackIsResume = false
     /// One automatic quality replacement per episode, including any language retry of that advance.
     @State private var qualityFloorHopUsed = false
+    /// True once this player has switched in place to another episode (prepared, end-of-episode, Next or the
+    /// episode list). The player starts outside the binge, so a fresh start never meets the decoded floor.
+    @State private var currentEpisodeIsInPlayerAdvance = false
     /// True once a resume has already re-selected its SAME source (re-resolved a fresh link for the same file)
     /// after a stale-link failure, so a second failure hops to a DIFFERENT source instead of looping on it.
     @State private var resumeSourceReresolved = false
@@ -3643,7 +3646,7 @@ struct PlayerScreen: View {
         let outcome = assetSanityAttempt.evaluate(
             owner: loadToken,
             evidence: assetSanityEvidence(loadToken: loadToken, metadata: metadata),
-            awaitingPicture: !currentPickWasExplicit && !currentPlaybackIsResume
+            awaitingPicture: decodedQualityGateApplies
                 && seriesStickyKey.flatMap { SeriesSourceSticky.currentSnapshot(for: $0).resolution } != nil
         )
         switch outcome {
@@ -3687,6 +3690,14 @@ struct PlayerScreen: View {
                        loadToken: loadToken)
     }
 
+    /// Whether the decoded quality floor guards the current pick (`gatesDecodedQuality`).
+    private var decodedQualityGateApplies: Bool {
+        EpisodicAssetSanityPolicy.gatesDecodedQuality(
+            explicitPick: currentPickWasExplicit, resume: currentPlaybackIsResume,
+            inPlayerAdvance: currentEpisodeIsInPlayerAdvance
+        )
+    }
+
     /// Check the accepted decoder evidence before publishing this file as the next episode.
     /// Only an eligible, untried source can replace it. A second downgrade needs a viewer choice.
     private func hopIfBelowQualityFloor(loadToken: PlayerLoadToken, metadata: PlaybackMeta?) -> Bool {
@@ -3696,7 +3707,7 @@ struct PlayerScreen: View {
         let floor = SeriesSourceSticky.currentSnapshot(for: key).resolution
         let evidence = assetSanityEvidence(loadToken: loadToken, metadata: metadata)
         guard EpisodicAssetSanityPolicy.qualityVerdict(
-            evidence: evidence, floor: floor, automatic: !currentPickWasExplicit && !currentPlaybackIsResume
+            evidence: evidence, floor: floor, automatic: decodedQualityGateApplies
         ) == .reject else { return false }
         let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil
         let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
@@ -9361,6 +9372,8 @@ struct PlayerScreen: View {
     private func goToEpisode(_ videoId: String, autoAdvance: Bool = false,
                              origin: EpisodeResolutionBudget.Origin? = nil) -> Bool {
         guard downloadedPlayback == nil else { return false }
+        // Another episode reached in place is a binge pick; a retry or audio restart of this one keeps its scope.
+        let advancesEpisode = videoId != curMeta?.videoId
         episodeInventoryUnavailable = false
         playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         cancelDirectResumeInventoryRefresh()
@@ -9626,6 +9639,7 @@ struct PlayerScreen: View {
                 expectedPreparedRemuxOwner: expectedPreparedRemuxOwner
             )
             admissionCommandIssued = issued
+            if issued, advancesEpisode { currentEpisodeIsInPlayerAdvance = true }
             if issued {
                 if preserveQualityHop { qualityFloorHopUsed = true }
                 let baseID = es.engineAddonBase ?? "prepared"

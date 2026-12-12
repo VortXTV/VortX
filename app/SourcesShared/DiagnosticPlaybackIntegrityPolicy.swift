@@ -947,6 +947,14 @@ enum EpisodicAssetSanityPolicy {
         return .reject
     }
 
+    /// The decoded quality floor guards the binge only: an automatic pick for an episode the player itself
+    /// advanced to (a prepared next episode, the end-of-episode advance, Next or the episode list in the
+    /// player). A viewer's own source pick, a Continue Watching resume and a fresh start from outside the
+    /// player (Watch Now, Random Episode, Up Next on Home) are exempt.
+    static func gatesDecodedQuality(explicitPick: Bool, resume: Bool, inPlayerAdvance: Bool) -> Bool {
+        !explicitPick && !resume && inPlayerAdvance
+    }
+
     /// Use the actual decoded picture. Normalize the marketing 4K rank and allow
     /// a small crop while rejecting even a one-tier drop on an automatic pick.
     static func qualityVerdict(evidence: Evidence, floor: Int?, automatic: Bool) -> Verdict {

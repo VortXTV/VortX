@@ -914,6 +914,16 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
             expect(P.decodedResolutionClass(width: width, height: height) == expected,
                    "decoded class of \(width)x\(height) is \(expected)")
         }
+        for explicitPick in [false, true] {
+            for resume in [false, true] {
+                for inPlayerAdvance in [false, true] {
+                    expect(P.gatesDecodedQuality(explicitPick: explicitPick, resume: resume,
+                                                 inPlayerAdvance: inPlayerAdvance)
+                           == (!explicitPick && !resume && inPlayerAdvance),
+                           "only an automatic pick for an episode reached in the player meets the decoded floor")
+                }
+            }
+        }
         expect(P.decodedFloor(width: 2560, height: 1080) == 1080,
                "an ultrawide 1080p episode records a 1080 floor, never 1440")
         let ultrawideFloor = P.decodedFloor(width: 2560, height: 1080)
@@ -972,7 +982,7 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
             expect(source.contains("EpisodicAssetSanityPolicy.gatesDecodedQuality(\n            explicitPick: currentPickWasExplicit, resume: currentPlaybackIsResume,\n            inPlayerAdvance: currentEpisodeIsInPlayerAdvance\n        )"),
                    "\(path): the gate scope is the shared policy over the pick, the resume and the in-player advance")
             expect(source.contains("@State private var currentEpisodeIsInPlayerAdvance = false")
-                   && !source.contains("currentEpisodeIsInPlayerAdvance = false\n"),
+                   && source.components(separatedBy: "currentEpisodeIsInPlayerAdvance = false").count - 1 == 1,
                    "\(path): a player starts outside the binge, and once it advances in place it stays there")
             let settleScope = source.components(separatedBy: "private func settleAssetSanityIfPossible").last!
                 .components(separatedBy: "private func recheckParkedAssetAfterTelemetry").first!

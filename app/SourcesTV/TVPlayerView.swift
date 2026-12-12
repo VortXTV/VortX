@@ -794,6 +794,9 @@ struct TVPlayerView: View {
     @State private var currentPlaybackIsResume = false
     /// One automatic quality replacement per episode, including any language retry of that advance.
     @State private var qualityFloorHopUsed = false
+    /// True once this player has switched in place to another episode (prepared, end-of-episode, Next or the
+    /// episode list). The player starts outside the binge, so a fresh start never meets the decoded floor.
+    @State private var currentEpisodeIsInPlayerAdvance = false
     /// Compatibility receipt for the former Continue-Watching-only recovery path. The real gate is now the
     /// joinable `nativeDebridFreshLinkRecovery` transaction, which applies to every native-debrid mount.
     @State private var resumeSourceReresolved = false
@@ -2091,7 +2094,7 @@ struct TVPlayerView: View {
         let outcome = assetSanityAttempt.evaluate(
             owner: loadToken,
             evidence: assetSanityEvidence(loadToken: loadToken, metadata: metadata),
-            awaitingPicture: !currentPickWasExplicit && !currentPlaybackIsResume
+            awaitingPicture: decodedQualityGateApplies
                 && seriesStickyKey.flatMap { SeriesSourceSticky.currentSnapshot(for: $0).resolution } != nil
         )
         switch outcome {
@@ -2208,6 +2211,14 @@ struct TVPlayerView: View {
         }
     }
 
+    /// Whether the decoded quality floor guards the current pick (`gatesDecodedQuality`).
+    private var decodedQualityGateApplies: Bool {
+        EpisodicAssetSanityPolicy.gatesDecodedQuality(
+            explicitPick: currentPickWasExplicit, resume: currentPlaybackIsResume,
+            inPlayerAdvance: currentEpisodeIsInPlayerAdvance
+        )
+    }
+
     /// Check the accepted decoder evidence before publishing this file as the next episode.
     /// Only an eligible, untried source can replace it. A second downgrade needs a viewer choice.
     private func hopIfBelowQualityFloor(loadToken: PlayerLoadToken, metadata: PlaybackMeta?) -> Bool {
@@ -2217,7 +2228,7 @@ struct TVPlayerView: View {
         let floor = SeriesSourceSticky.currentSnapshot(for: key).resolution
         let evidence = assetSanityEvidence(loadToken: loadToken, metadata: metadata)
         guard EpisodicAssetSanityPolicy.qualityVerdict(
-            evidence: evidence, floor: floor, automatic: !currentPickWasExplicit && !currentPlaybackIsResume
+            evidence: evidence, floor: floor, automatic: decodedQualityGateApplies
         ) == .reject else { return false }
         let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil
         let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
@@ -11241,6 +11252,8 @@ struct TVPlayerView: View {
         episodeInventoryUnavailable = false
         playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         guard let m = curMeta, !leftPlayback else { return }
+        // Another episode reached in place is a binge pick; a retry or audio restart of this one keeps its scope.
+        let advancesEpisode = v.id != m.videoId
         cancelDirectResumeInventoryRefresh()
         clearPendingManualEpisodeNavigation(reason: "episode replacement")
         // A repeated Prev/Next press while this exact target is resolving is reentry, not supersession. curMeta
@@ -11461,6 +11474,7 @@ struct TVPlayerView: View {
                 currentTime = 0; duration = 0; bufferedTime = 0; lastSaved = -1
                 pendingAdvance?.loadToken = issuedToken
                 pendingAdvance?.issued = true
+                if advancesEpisode { currentEpisodeIsInPlayerAdvance = true }
                 if resumeAfterLanguageRetry {
                     resumeAfterLanguageRetry = false
                     coordinator.player?.play()
@@ -11626,6 +11640,7 @@ struct TVPlayerView: View {
                     currentTime = 0; duration = 0; bufferedTime = 0; lastSaved = -1
                     pendingAdvance?.loadToken = issuedToken
                     pendingAdvance?.issued = true
+                    if advancesEpisode { currentEpisodeIsInPlayerAdvance = true }
                     if resumeAfterLanguageRetry {
                         resumeAfterLanguageRetry = false
                         coordinator.player?.play()
