@@ -80,6 +80,16 @@ private enum BingeHandoffWiringTests {
             "no surface or asset check falls back to the launch resume after an advance"
         )
 
+        // The first-frame line names the framed load's own requested start. It printed the launch resume, so
+        // every advanced episode logged the launch episode's offset (2026-12-13: E17 logged resume=865.031s
+        // while it started at 0).
+        let firstFrame = region(player, from: "format: \"first frame position=%.3fs", to: "autoSkipDelaySeconds > 0")
+        expect(
+            firstFrame.contains("avSurfaceResumeOrigin ?? episodeResumeOrigin")
+                && !firstFrame.contains("resumeSeconds,"),
+            "the first-frame line prints the issued load's requested start, not the launch resume"
+        )
+
         print(failed == 0 ? "ALL PASS (\(passed) checks)" : "FAILED \(failed) of \(passed + failed) checks")
         if failed > 0 { exit(1) }
     }
