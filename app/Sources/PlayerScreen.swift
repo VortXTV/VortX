@@ -7850,7 +7850,8 @@ struct PlayerScreen: View {
             width: summary?.width ?? 0, height: summary?.height ?? 0
         )
         let stream = currentStream
-        // The label only seeds the floor of a new anchor with unknown dimensions; decoded lines win.
+        // The decoded picture is what was watched. The label caps an automatic floor, so the release on screen
+        // stays admissible next episode, and seeds a first anchor of unknown size.
         let label = stream.flatMap { StreamRanking.knownResolution(StreamRanking.signature($0)) }
         guard SeriesSourceSticky.recordWatchedClass(
             seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,

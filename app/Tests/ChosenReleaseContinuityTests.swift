@@ -123,9 +123,39 @@ import Foundation
         // preload, the episode panel and the Continue Watching resolver. Fresh picks and downloads never do.
         let tvPlayer = try String(contentsOfFile: paths[0], encoding: .utf8)
         precondition(tvPlayer.components(separatedBy: "keepInstantSource: choice?.keepsInstantSource == true").count >= 3
-                     && tvPlayer.components(separatedBy: "strictEpisode: true").count >= 3
                      && tvPlayer.contains("keepInstantSource: keepInstantSource,"),
                      "tvOS cold advance and preload keep the watched source class")
+        // One pin per automatic lane, so reverting any single lane to the non-strict ranking fails on its own.
+        func section(_ text: String, from start: String, to end: String) -> String {
+            guard let tail = text.components(separatedBy: start).dropFirst().first else { return "" }
+            return tail.components(separatedBy: end).first ?? ""
+        }
+        let tvColdAdvance = section(tvPlayer, from: "// Keep this in lockstep with resolvePreloadedEpisode.",
+                                    to: "let hint = episodeHint(for: newMeta)")
+        precondition(tvColdAdvance.contains("qualityFloor: choice?.resolution,")
+                     && tvColdAdvance.contains("keepInstantSource: choice?.keepsInstantSource == true,")
+                     && tvColdAdvance.contains("strictEpisode: true,"),
+                     "the tvOS cold end-of-episode advance ranks through the strict automatic order")
+        let tvPreload = section(tvPlayer, from: "Preload of the NEXT episode is an",
+                                to: "for candidate in candidates where")
+        precondition(tvPreload.contains("keepInstantSource: keepInstantSource,")
+                     && tvPreload.contains("strictEpisode: true,"),
+                     "the tvOS next-episode preload ranks through the strict automatic order")
+        let applePlayer = try String(contentsOfFile: "app/Sources/PlayerScreen.swift", encoding: .utf8)
+        for (name, player) in [("tvOS", tvPlayer), ("iOS and macOS", applePlayer)] {
+            let failover = section(player, from: "private func failoverPick(", to: "\n    }\n")
+            precondition(failover.contains("qualityFloor: choice.resolution,")
+                         && failover.contains("keepInstantSource: keepInstant, strictEpisode: true,"),
+                         "\(name) mid-play failover of a series ranks through the strict automatic order")
+            // The first frame anchors the binge to the source on screen: its add-on, release, label and picture.
+            let anchor = section(player, from: "private func rememberWatchedSourceClass(seriesKey key: String) {",
+                                 to: "invalidate")
+            precondition(anchor.contains("let stream = currentStream")
+                         && anchor.contains("seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,")
+                         && anchor.contains("decodedResolution: decoded, labelResolution: label, addon: stream.flatMap { addonName(for: $0) },")
+                         && anchor.contains("bingeGroup: stream?.behaviorHints?.bingeGroup"),
+                         "\(name) anchors the series to the playing stream's add-on and release at its first frame")
+        }
         precondition(detail.contains("keepInstantSource: preserveChosenRelease && choice.keepsInstantSource")
                      && detail.contains("keepInstantSource: choice.keepsInstantSource,"),
                      "iOS Continue Watching resolver and detail advance keep the watched source class")
