@@ -642,8 +642,13 @@ enum BoundedRangeWarmup {
     enum WarmupError: Error, Equatable {
         case rangeNotHonored(statusCode: Int)
     }
-    static func fetch(_ request: URLRequest, limit: Int) async throws -> Result { .init() }
-    static func fetch(_ request: URLRequest, range: ClosedRange<Int>) async throws -> Result { .init() }
+    struct Receipt: Sendable {
+        var logFields: String { "-" }
+    }
+    static func fetch(_ request: URLRequest, limit: Int,
+                      report: (@Sendable (Receipt) -> Void)? = nil) async throws -> Result { .init() }
+    static func fetch(_ request: URLRequest, range: ClosedRange<Int>,
+                      report: (@Sendable (Receipt) -> Void)? = nil) async throws -> Result { .init() }
 }
 
 func prepareWarmTorrentEngine(_ stream: CoreStream,
