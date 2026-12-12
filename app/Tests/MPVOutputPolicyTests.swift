@@ -339,6 +339,19 @@ private func productionWiring(root: URL) {
             && logMessage?.contains("self.audioOutputReceipts.count < 8") == true
             && logMessage?.contains("DiagnosticsLog.log(\"player\", receipt)") == true)
 
+    // The receipt dedupe is per load, not per controller: a binge reopens the audio output for every
+    // episode, and a CoreAudio failure that repeats on the next episode must show up again.
+    let load = section(controller,
+                       from: "    private func loadFile(\n        _ url: URL,",
+                       to: "commandReturningNode(\"loadfile\"")
+    check("every accepted load clears the AO receipt dedupe with the other per-file receipts",
+          load?.contains("loggedHardwareDecoderNegotiation = false\n        audioOutputReceipts = []") == true
+            && load.map { text in
+                guard let headers = text.range(of: "setString(\"referrer\", referrer)"),
+                      let reset = text.range(of: "audioOutputReceipts = []") else { return false }
+                return headers.upperBound <= reset.lowerBound
+            } == true)
+
     let negotiated = section(controller,
                              from: "private nonisolated func pollNegotiatedAudio(",
                              to: "private nonisolated func checkError(")
