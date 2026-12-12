@@ -51,6 +51,9 @@ on:
       - "scripts/verify-protected-apple-aether.py"
       - "scripts/verify-ci-direct-beta.py"
       - "scripts/tests/test_protected_apple_aether.py"
+      - "scripts/tests/test_ci_direct_beta.py"
+      - "scripts/tests/test_ci_direct_beta_preflight.py"
+      - "scripts/tests/ci-direct-beta-preflight-fixtures.json"
       - "app/project.yml"
       - "test/fixtures/source-title-match.json"
       - "test/fixtures/source-row-facts-v1.json"
@@ -216,6 +219,9 @@ on:
       - "scripts/verify-protected-apple-aether.py"
       - "scripts/verify-ci-direct-beta.py"
       - "scripts/tests/test_protected_apple_aether.py"
+      - "scripts/tests/test_ci_direct_beta.py"
+      - "scripts/tests/test_ci_direct_beta_preflight.py"
+      - "scripts/tests/ci-direct-beta-preflight-fixtures.json"
       - "app/project.yml"
       - "test/fixtures/source-title-match.json"
       - "test/fixtures/source-row-facts-v1.json"
@@ -370,6 +376,13 @@ jobs:
         shell: bash
         # Pinned release binary, SHA-256 verified; the script says why Homebrew is not used.
         run: bash scripts/install-pinned-ripgrep.sh
+      # The checkout is shallow and tagless. scripts/tests/test_ci_direct_beta.py (FROZEN_SOURCES) reads these
+      # protected release trees and fails, never skips, when one is missing.
+      - name: Fetch the frozen release trees the hosted checker contracts read
+        run: |
+          git fetch --no-tags --depth=1 origin 147390ef7af555c07e56d6095362518e4bc38b54
+          git fetch --no-tags --depth=1 origin 44c1fe53ed4012561f5326baba6e2d5951af18d4
+          git fetch --no-tags --depth=1 origin b9a01645ee341035e2e0c798d60234ac924b6ccb
       - name: Check release orchestration with a bounded process group
         id: release_orchestration
         if: ${{ !cancelled() && steps.apple_tools.outcome == 'success' }}

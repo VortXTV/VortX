@@ -1,4 +1,7 @@
-"""Secretless contract fixtures for scripts/verify-ci-direct-beta.py. UNRUN candidate."""
+"""Secretless contract fixtures for scripts/verify-ci-direct-beta.py.
+
+Run by scripts/test-release-orchestration-contracts.sh in the source-contracts workflow.
+"""
 import copy
 import hashlib
 import importlib.util
@@ -17,6 +20,28 @@ SPEC = importlib.util.spec_from_file_location(
     "ci_direct_beta", Path(__file__).resolve().parents[1] / "verify-ci-direct-beta.py")
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+ROOT = Path(__file__).resolve().parents[2]
+# Frozen release trees these contracts read, by the exact commit each protected tag names. CI checks out
+# shallow and tagless, so .github/workflows/source-contracts.yml fetches exactly these commits first.
+FROZEN_SOURCES = {
+    "v0.5.6-beta.11": "147390ef7af555c07e56d6095362518e4bc38b54",
+    "v0.5.6-beta.15-candidate.6": "44c1fe53ed4012561f5326baba6e2d5951af18d4",
+    "v0.5.8-beta.1-candidate.3": "b9a01645ee341035e2e0c798d60234ac924b6ccb",
+}
+
+
+def frozen_file(test, tag, commit, path):
+    """Read one file of a frozen release tree. A missing tree fails the contract; it never skips."""
+    def git(*arguments):
+        return subprocess.run(["git", "-C", str(ROOT), *arguments], capture_output=True, text=True)
+    tagged = git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
+    if tagged.returncode == 0:
+        test.assertEqual(tagged.stdout.strip(), commit, f"{tag} no longer names its frozen commit")
+    if git("cat-file", "-e", commit + "^{commit}").returncode != 0:
+        test.fail(f"frozen {tag} source {commit} is missing from this checkout; fetch it before running")
+    shown = git("show", f"{commit}:{path}")
+    test.assertEqual(shown.returncode, 0, shown.stderr)
+    return shown.stdout
 
 
 class HostedDirectBetaContract(unittest.TestCase):
@@ -129,6 +154,32 @@ class HostedDirectBetaContract(unittest.TestCase):
         self.assertNotEqual(baseline, MODULE.release_assets({"assets": [{**asset, "id": 2}]}, {"file.ipa"}))
         with self.assertRaises(ValueError):
             MODULE.release_assets({"assets": [asset, asset]}, {"file.ipa"})
+
+
+class FrozenSourceContract(unittest.TestCase):
+    """CI fetches every frozen tree these contracts read before running them, and a missing tree fails."""
+
+    def test_source_contracts_fetches_every_frozen_tree_before_running_these_contracts(self):
+        workflow = (ROOT / ".github/workflows/source-contracts.yml").read_text()
+        job = workflow.split("\n  apple-policies:\n", 1)[1].split("\n  web:\n", 1)[0]
+        start = job.index("      - name: Fetch the frozen release trees the hosted checker contracts read\n")
+        fetch = job[start:job.index("\n      - ", start + 1)]
+        self.assertLess(start, job.index("/bin/bash scripts/test-release-orchestration-contracts.sh"))
+        self.assertEqual(re.findall(r"^ +git fetch --no-tags --depth=1 origin ([0-9a-f]{40})$", fetch, re.M),
+                         list(FROZEN_SOURCES.values()))
+        self.assertNotIn("if:", fetch)
+        self.assertEqual(NativeBeta058Contract.frozen_source, FROZEN_SOURCES[NativeBeta058Contract.candidate])
+        runner = (ROOT / "scripts/test-release-orchestration-contracts.sh").read_text()
+        for name in ("test_ci_direct_beta.py", "test_ci_direct_beta_preflight.py"):
+            with self.subTest(name=name):
+                self.assertEqual(runner.count(f'\npython3 -B "$REPO_ROOT/scripts/tests/{name}"\n'), 1)
+        for name in ("test_ci_direct_beta.py", "test_ci_direct_beta_preflight.py", "ci-direct-beta-preflight-fixtures.json"):
+            with self.subTest(path=name):
+                self.assertEqual(workflow.count(f'      - "scripts/tests/{name}"\n'), 2)
+
+    def test_a_missing_frozen_tree_fails_rather_than_skips(self):
+        with self.assertRaisesRegex(AssertionError, "is missing from this checkout"):
+            frozen_file(self, "v0.0.0-beta.1-candidate.1", "0" * 40, "app/project.yml")
 
 
 class NativeBeta7Contract(unittest.TestCase):
@@ -396,9 +447,8 @@ class NativeBeta11Contract(NativeBeta7Contract):
         pass  # Covered once by NativeBeta7Contract with the five beta 7 targets.
 
     def test_frozen_native_project_uses_all_six_exact_versioned_targets(self):
-        root = Path(__file__).resolve().parents[2]
-        project = subprocess.check_output(["git", "show", f"{self.tag}:app/project.yml"], cwd=root, text=True)
-        gradle = subprocess.check_output(["git", "show", f"{self.tag}:android/app/build.gradle.kts"], cwd=root, text=True)
+        project = frozen_file(self, self.tag, FROZEN_SOURCES[self.tag], "app/project.yml")
+        gradle = frozen_file(self, self.tag, FROZEN_SOURCES[self.tag], "android/app/build.gradle.kts")
         builds = re.findall(r'^\s*CURRENT_PROJECT_VERSION:\s*"?([0-9]+)"?\s*$', project, re.M)
         self.assertEqual(MODULE.source_versions(project, gradle, "0.5.6", self.tag), builds[0])
         self.assertEqual(len(builds), 6)
@@ -632,9 +682,8 @@ class NativeBeta15Contract(NativeBeta12Contract):
     preflight_mode = "beta15-candidate-preflight"
 
     def test_exact_frozen_project_build(self):
-        root = Path(__file__).resolve().parents[2]
-        project = subprocess.check_output(["git", "show", f"{self.candidate}:app/project.yml"], cwd=root, text=True)
-        gradle = subprocess.check_output(["git", "show", f"{self.candidate}:android/app/build.gradle.kts"], cwd=root, text=True)
+        project = frozen_file(self, self.candidate, FROZEN_SOURCES[self.candidate], "app/project.yml")
+        gradle = frozen_file(self, self.candidate, FROZEN_SOURCES[self.candidate], "android/app/build.gradle.kts")
         self.assertEqual(MODULE.source_versions(project, gradle, "0.5.6", self.tag), self.build)
 
     def test_previous_beta15_candidate_cannot_supply_either_original_build(self):
@@ -782,21 +831,19 @@ class NativeBeta058Contract(NativeBeta12Contract):
     def test_release_tree_carries_exact_build_on_every_pair(self):
         # Before cutting the new candidate, check the local version edit. Once cut, check the frozen source.
         root = Path(__file__).resolve().parents[2]
-        ref = f"refs/tags/{self.candidate}"
-        exists = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", ref],
-                                capture_output=True).returncode == 0
-        if not exists and self.frozen_source:
-            # A tagless full checkout still contains the reviewed Beta 1 tree. A shallow
-            # checkout may contain only the current Beta 2 build, which cannot represent it.
-            ref = self.frozen_source
-            exists = subprocess.run(["git", "-C", str(root), "cat-file", "-e", ref + "^{commit}"],
+        if self.frozen_source:
+            # A published beta is read from its frozen commit, never from the current tree. A missing commit
+            # fails: CI checks out shallow and tagless, so source-contracts.yml fetches it first.
+            def read_source(path):
+                return frozen_file(self, self.candidate, self.frozen_source, path)
+        else:
+            ref = f"refs/tags/{self.candidate}"
+            exists = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", ref],
                                     capture_output=True).returncode == 0
-            if not exists:
-                self.skipTest(f"historical {self.candidate} source is unavailable in this checkout")
-        def read_source(path):
-            if exists:
-                return subprocess.check_output(["git", "-C", str(root), "show", f"{ref}:{path}"], text=True)
-            return (root / path).read_text()
+            def read_source(path):
+                if exists:
+                    return subprocess.check_output(["git", "-C", str(root), "show", f"{ref}:{path}"], text=True)
+                return (root / path).read_text()
         project = read_source("app/project.yml")
         gradle = read_source("android/app/build.gradle.kts")
         self.assertEqual(MODULE.source_versions(project, gradle, self.version, self.tag), self.build)

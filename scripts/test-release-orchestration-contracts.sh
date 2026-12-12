@@ -1227,6 +1227,10 @@ node --test "$REPO_ROOT/scripts/tests/android-feed-055-alias.test.mjs"
 # and the packaging lane both hold every package of the AetherEngine 7.53.0 graph to its commit with
 # LibTrueHD absent, and any unlisted release, beta or candidate build fails before resolving.
 python3 -B "$REPO_ROOT/scripts/tests/test_protected_apple_aether.py"
+# The hosted beta checker itself: every protected tag's gates, the raw transport capability probe and the
+# preflight receipts. The frozen release trees it reads must be present (source-contracts.yml fetches them).
+python3 -B "$REPO_ROOT/scripts/tests/test_ci_direct_beta.py"
+python3 -B "$REPO_ROOT/scripts/tests/test_ci_direct_beta_preflight.py"
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
     for wf in "$RELEASE_WF" "$VALIDATION_WF" "$ANDROID_CI_WF" "$APPLE_RELEASE_WF" "$RECOVERY_WF" "$ANDROID_AUGMENT_WF" "$CODEQL_WF"; do
