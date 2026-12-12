@@ -208,32 +208,41 @@ enum SeriesSourceSticky {
         store(dict, profile: profile)
     }
 
-    /// Capture the accepted episode in one owner turn. Decoded dimensions override a
-    /// manually selected label. Automatic successors can establish or raise the floor,
-    /// but cannot lower it or overwrite a previously known supplier or release.
+    /// Capture the accepted episode in one owner turn: the binge follows what is on screen. A first frame
+    /// from another add-on or release, automatic or chosen, re-anchors the add-on, release, class and floor
+    /// to that source, so a stale remembered pick never steers the next episode away from it. The new
+    /// anchor's floor is its label, raised by its decoded picture (a viewer's pick takes the decoded picture
+    /// outright). On the anchored release, decoded dimensions override a chosen label, and an automatic
+    /// episode may raise the floor but never lower it. A source with no known add-on is not anchorable: it
+    /// can record its class under the class rule, but an automatic one never moves the floor.
     @MainActor @discardableResult
     static func recordWatchedClass(seriesKey: String, watchedClass: WatchedClass, explicit: Bool,
-                                   decodedResolution: Int? = nil, addon: String? = nil,
-                                   bingeGroup: String? = nil) -> Bool {
+                                   decodedResolution: Int? = nil, labelResolution: Int? = nil,
+                                   addon: String? = nil, bingeGroup: String? = nil) -> Bool {
         guard !seriesKey.isEmpty else { return false }
         let (profile, existing) = loaded()
         let previous = existing[seriesKey]
         var choice = previous ?? Choice(addon: nil, bingeGroup: nil, ts: Date())
-        if shouldRecordWatchedClass(watchedClass, existing: choice.watchedClass, explicit: explicit) {
+        let decoded = decodedResolution.flatMap { $0 > 0 ? $0 : nil }
+        let release = bingeGroup.flatMap { $0.isEmpty ? nil : $0 }
+        switch anchorChange(choice, addon: addon, bingeGroup: release) {
+        case .reanchor(let addon):
+            choice.addon = addon
+            choice.bingeGroup = release
             choice.watchedClass = watchedClass
-        }
-        let matchesAddon = choice.addon?.isEmpty != false
-            || addon.map { choice.addon?.caseInsensitiveCompare($0) == .orderedSame } == true
-        let matchesRelease = choice.bingeGroup?.isEmpty != false || choice.bingeGroup == bingeGroup
-        if matchesAddon && matchesRelease {
-            if choice.addon?.isEmpty != false, let addon, !addon.isEmpty { choice.addon = addon }
-            if choice.bingeGroup?.isEmpty != false, let bingeGroup, !bingeGroup.isEmpty {
-                choice.bingeGroup = bingeGroup
+            let label = labelResolution.flatMap { $0 > 0 ? $0 : nil }
+            choice.resolution = decoded.map { explicit || $0 > floorLines(label) ? $0 : label } ?? label
+        case .sameSource:
+            if choice.bingeGroup?.isEmpty != false, let release { choice.bingeGroup = release }
+            fallthrough
+        case .unanchored:
+            if shouldRecordWatchedClass(watchedClass, existing: choice.watchedClass, explicit: explicit) {
+                choice.watchedClass = watchedClass
             }
-        }
-        if let decodedResolution, decodedResolution > 0 {
-            let oldFloor = choice.resolution == 4000 ? 2160 : (choice.resolution ?? 0)
-            if explicit || decodedResolution > oldFloor { choice.resolution = decodedResolution }
+            let anchored = explicit || addon.map { !$0.isEmpty } == true
+            if anchored, let decoded, explicit || decoded > floorLines(choice.resolution) {
+                choice.resolution = decoded
+            }
         }
         guard previous?.watchedClass != choice.watchedClass || previous?.resolution != choice.resolution
             || previous?.addon != choice.addon || previous?.bingeGroup != choice.bingeGroup else { return false }
@@ -242,6 +251,27 @@ enum SeriesSourceSticky {
         dict[seriesKey] = choice
         store(dict, profile: profile)
         return true
+    }
+
+    private enum AnchorChange: Equatable {
+        case reanchor(addon: String)
+        case sameSource
+        case unanchored
+    }
+
+    /// Whether an accepted source is the anchored one. A remembered pick with no release learns the
+    /// release from its own add-on; a different add-on, or a different or missing release, is a new anchor.
+    private static func anchorChange(_ choice: Choice, addon: String?, bingeGroup: String?) -> AnchorChange {
+        guard let addon, !addon.isEmpty else { return .unanchored }
+        guard let anchored = choice.addon, !anchored.isEmpty,
+              anchored.caseInsensitiveCompare(addon) == .orderedSame else { return .reanchor(addon: addon) }
+        let anchoredRelease = choice.bingeGroup.flatMap { $0.isEmpty ? nil : $0 }
+        return anchoredRelease == nil || anchoredRelease == bingeGroup ? .sameSource : .reanchor(addon: addon)
+    }
+
+    /// Lines of a recorded floor, with the 4000 sentinel read as 2160 and no floor as zero.
+    private static func floorLines(_ resolution: Int?) -> Int {
+        resolution == 4000 ? 2160 : (resolution ?? 0)
     }
 
     /// The remembered pick for `seriesKey`, in the shape `StreamRanking.best` / `rankedCandidates` take.

@@ -168,6 +168,14 @@ import Foundation
                      && thirdAnchor.watchedClass == .peerToPeer,
                      "the new anchor drops the old release and takes the watched class and real resolution")
         precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, labelResolution: 1080, addon: "W", bingeGroup: "RW")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 1080,
+            "a new anchor with unknown dimensions takes its label as the floor")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
+            explicit: false, decodedResolution: 720, labelResolution: 1080, addon: "U", bingeGroup: "RU")
+            && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == 1080,
+            "an automatic new anchor keeps its label floor when it decodes lower")
+        precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: anchorSeries, watchedClass: .instant,
             explicit: false, addon: "V", bingeGroup: "RV")
             && SeriesSourceSticky.currentSnapshot(for: anchorSeries).resolution == nil,
             "a new anchor with no known size carries no floor from the old source")
@@ -266,7 +274,8 @@ import Foundation
                          && watched.contains("debridResolved: curDebridRef != nil")
                          && watched.contains("servedByTorrentEngine: currentTorrentHash != nil")
                          && watched.contains("explicit: currentPickWasExplicit,")
-                         && watched.contains("decodedResolution: decoded"),
+                         && watched.contains("decodedResolution: decoded")
+                         && watched.contains("labelResolution: label"),
                          "the class comes from the rendered file, and only the viewer's own pick may record P2P over instant")
         }
         precondition(player.contains("initialSourceAddon"))

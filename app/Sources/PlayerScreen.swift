@@ -7839,9 +7839,11 @@ struct PlayerScreen: View {
             width: summary?.width ?? 0, height: summary?.height ?? 0
         )
         let stream = currentStream
+        // The label only seeds the floor of a new anchor with unknown dimensions; decoded lines win.
+        let label = stream.flatMap { StreamRanking.knownResolution(StreamRanking.signature($0)) }
         guard SeriesSourceSticky.recordWatchedClass(
             seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,
-            decodedResolution: decoded, addon: stream.flatMap { addonName(for: $0) },
+            decodedResolution: decoded, labelResolution: label, addon: stream.flatMap { addonName(for: $0) },
             bingeGroup: stream?.behaviorHints?.bingeGroup
         ) else { return }
         invalidatePreparedEpisode(reason: "watched source class changed")
