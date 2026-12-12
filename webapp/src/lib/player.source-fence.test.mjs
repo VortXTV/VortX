@@ -395,7 +395,7 @@ test("Escape inside the line picker or the ear bar closes only that surface and 
 // The TV packages (webOS, Tizen) add a document capture keydown listener at boot (tvnav.ts initTvPlatform), before
 // the player's controls exist, and the remote's BACK key reaches it with keyCode 461 or 10009 and no Escape. BACK
 // must close only the innermost player surface, as Escape does, and close the player only when none is open.
-test("the TV remote's BACK closes the ear bar, the line picker and the menu one at a time, and only then the player", async () => {
+test("the TV remote's BACK closes the ear bar, the line picker, the menu and the bar one at a time, and only then the player", async () => {
   const stubs = { MutationObserver: globalThis.MutationObserver, requestAnimationFrame: globalThis.requestAnimationFrame };
   await withTimingSurfaces(async ({ dom, surface, actions, reached }) => {
     const menu = surface.querySelector("#pl-menu-subs");
@@ -426,8 +426,12 @@ test("the TV remote's BACK closes the ear bar, the line picker and the menu one 
     assert.equal(menu.hidden, true, "BACK closes the menu");
     assert.equal(player.isPlayerOpen(), true);
 
+    assert.equal(surface.querySelector("#pl-stage").classList.contains("pl-hidden"), false, "the control bar is showing");
     back(461, dom.document.body);
-    assert.equal(player.isPlayerOpen(), false, "with nothing open, BACK closes the player");
+    assert.equal(surface.querySelector("#pl-stage").classList.contains("pl-hidden"), true, "with nothing open, BACK hides the bar");
+    assert.equal(player.isPlayerOpen(), true, "and keeps playing");
+    back(461, dom.document.body);
+    assert.equal(player.isPlayerOpen(), false, "with the bar hidden too, BACK closes the player");
     assert.deepEqual(actions, [], "no timing changed");
     assert.equal(reached.global, 0, "BACK is not Escape");
   }, {
