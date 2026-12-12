@@ -173,7 +173,10 @@ enum StreamRanking {
     /// provider often already has hot.
     static func continuityBonus(_ s: CoreStream, hint: String?) -> Int {
         guard let hint, !hint.isEmpty else { return 0 }
-        let text = qualityText(s)
+        return continuityBonus(text: qualityText(s), hint: hint)
+    }
+
+    private static func continuityBonus(text: String, hint: String) -> Int {
         var bonus = 0
         for res in ["2160", "1080", "720"] where boundedMatch(hint, "\(res)p?") {
             if boundedMatch(text, "\(res)p?") { bonus += 800 }
@@ -411,11 +414,11 @@ enum StreamRanking {
                                  providerPenalty: providerPenalty, debridCachedHashes: debridCachedHashes)
             }
         }
-        // Automatic episode transitions must not widen the eligible set when the preferred
-        // provider times out or a pinned, healthier or better-labelled rival answers first.
-        let requiredSource = (addon: sticky?.addon, bingeGroup: sticky?.bingeGroup ?? binge)
-        let eligible = strictEpisode ? automaticEpisodeGroups(groups, sticky: requiredSource,
-            qualityFloor: qualityFloor, keepInstantSource: keepInstantSource) : groups
+        // Automatic episode transitions admit only sources that keep the watched class and resolution. The
+        // watched add-on and release lead below; any other admitted source is the fallback, so a silent or
+        // incomplete watched add-on never strands the viewer at the source list.
+        let eligible = strictEpisode ? automaticEpisodeGroups(groups, qualityFloor: qualityFloor,
+            keepInstantSource: keepInstantSource) : groups
         let groups = applyUserFilters(eligible, debridCachedHashes: debridCachedHashes)
         let pairs = playablePairs(groups)
         let ordered: [CoreStream]
@@ -447,7 +450,12 @@ enum StreamRanking {
         // `keepInstantSource` is the owner's source-class rule for automatic binge picks: the episode being
         // watched played from a non-P2P source, so raw P2P torrents follow every non-P2P row.
         let releaseOrdered: [CoreStream]
-        if preserveChosenRelease, sticky != nil || desiredAudioLanguage != nil || keepInstantSource {
+        if strictEpisode {
+            releaseOrdered = automaticEpisodeOrder(pairs, hint: hint, binge: binge, pin: pin, sticky: sticky,
+                stickyAuthoritative: stickyAuthoritative, desiredAudioLanguage: desiredAudioLanguage,
+                keepInstantSource: keepInstantSource, providerPenalty: providerPenalty,
+                debridCachedHashes: debridCachedHashes)
+        } else if preserveChosenRelease, sticky != nil || desiredAudioLanguage != nil || keepInstantSource {
             // Keep the group beside its stream: identical URLs/stream IDs from two add-ons do not
             // identify which add-on supplied the row. Avoid an O(n²) reverse lookup as well.
             releaseOrdered = pairs.enumerated().map { entry in
@@ -489,21 +497,63 @@ enum StreamRanking {
         }
     }
 
-    /// Automatic playback stays with the known supplier and opaque release, even if they
-    /// supplied no rows. A candidate without a label must prove its size when decoded.
-    /// An asynchronous resolver may try a hash through debrid, but must reject it when
-    /// resolution returns no direct link. Synchronous failure hops cannot resolve hashes.
+    /// The order of an automatic next-episode pick, after admission: the chosen audio language, then the watched
+    /// source class (raw P2P follows every non-P2P row after a non-P2P episode), then the viewer's pin, then
+    /// the watched add-on and release, then the generic rank (source-type tier, cache state, quality and
+    /// continuity with the watched release). Rows outside the watched release get no add-on loyalty.
+    private static func automaticEpisodeOrder(
+        _ pairs: [(addon: String, groupID: String, stream: CoreStream)], hint: String?, binge: String?,
+        pin: ResolvedPin?, sticky: (addon: String?, bingeGroup: String?)?, stickyAuthoritative: Bool,
+        desiredAudioLanguage: String?, keepInstantSource: Bool, providerPenalty: ((String) -> Bool)?,
+        debridCachedHashes: Set<String>
+    ) -> [CoreStream] {
+        let anchorRelease = [sticky?.bingeGroup, binge].lazy.compactMap { $0 }.first { !$0.isEmpty }
+        return pairs.enumerated().map { entry in
+            let stream = entry.element.stream
+            let addon = entry.element.addon
+            let rank = SourcePreferences.reading.useAddonOrder ? 0 :
+                score(stream, debridCachedHashes: debridCachedHashes)
+                + callerBonuses(stream, addon: addon, hint: hint, binge: binge, sticky: sticky,
+                                stickyAuthoritative: stickyAuthoritative)
+                + pinBonus(stream, addon: addon, pin: pin)
+                + healthPenalty(addon: addon, isUnhealthy: providerPenalty)
+            return (stream: stream, offset: entry.offset, rank: rank,
+                    compatible: !continuityLanguageMismatch(stream, desired: desiredAudioLanguage),
+                    instant: !keepInstantSource || !isPeerToPeer(stream, debridCachedHashes: debridCachedHashes),
+                    pinned: pinBonus(stream, addon: addon, pin: pin) > 0,
+                    watched: ChosenReleaseContinuityPolicy.isWatchedRelease(
+                        addon: addon, bingeGroup: stream.behaviorHints?.bingeGroup,
+                        signatureMatches: continuityMatchesFully(stream, hint: hint),
+                        watchedAddon: sticky?.addon, watchedRelease: anchorRelease,
+                        unhealthy: providerPenalty?(addon) == true))
+        }.sorted {
+            ChosenReleaseContinuityPolicy.precedesAutomatic(
+                languageCompatible: $0.compatible, instant: $0.instant, pinned: $0.pinned, watched: $0.watched,
+                rank: $0.rank, offset: $0.offset,
+                otherLanguageCompatible: $1.compatible, otherInstant: $1.instant, otherPinned: $1.pinned,
+                otherWatched: $1.watched, otherRank: $1.rank, otherOffset: $1.offset)
+        }.map(\.stream)
+    }
+
+    /// Whether a row carries every continuity trait the watched signature has (its resolution token, remux or
+    /// web flavor and HDR), and at least one. Stands in for the release when an add-on publishes no groups.
+    static func continuityMatchesFully(_ s: CoreStream, hint: String?) -> Bool {
+        guard let hint = hint?.lowercased(), !hint.isEmpty else { return false }
+        let full = continuityBonus(text: hint, hint: hint)
+        return full > 0 && continuityBonus(s, hint: hint) == full
+    }
+
+    /// Automatic next-episode admission, the owner's binge rule: after a non-P2P episode a raw torrent is only
+    /// a candidate an asynchronous resolver may turn into a debrid link (and must reject when it cannot), and a
+    /// synchronous failure hop, which cannot resolve hashes, never sees one. A row labelled below the watched
+    /// resolution never qualifies; an unlabelled row must prove its size when decoded. The watched add-on and
+    /// release are an order, not a filter: when they are missing, every other qualifying row is the fallback.
     static func automaticEpisodeGroups(
         _ groups: [CoreStreamSourceGroup],
-        sticky: (addon: String?, bingeGroup: String?)?,
         qualityFloor: Int?, keepInstantSource: Bool, allowDebridResolution: Bool = true
     ) -> [CoreStreamSourceGroup] {
         groups.compactMap { group in
-            if let addon = sticky?.addon, !addon.isEmpty,
-               group.addon.caseInsensitiveCompare(addon) != .orderedSame { return nil }
             let rows = group.streams.filter { stream in
-                if let release = sticky?.bingeGroup, !release.isEmpty,
-                   stream.behaviorHints?.bingeGroup != release { return false }
                 if keepInstantSource && !allowDebridResolution && stream.isTorrent { return false }
                 if let floor = qualityFloor, floor > 0, let label = knownResolution(qualityText(stream)),
                    !ChosenReleaseContinuityPolicy.meetsFloor(resolution: label, floor: floor) { return false }
@@ -516,15 +566,13 @@ enum StreamRanking {
     /// Prepared starts may have no live episode rows yet at the first frame. Keep a bounded
     /// set of direct alternatives from that same ranked response for a quality retry.
     static func episodeAlternatives(_ groups: [CoreStreamSourceGroup], ranked: [CoreStream],
-                                    selected: CoreStream, chosenAddon: String? = nil) -> [CoreStreamSourceGroup] {
+                                    selected: CoreStream) -> [CoreStreamSourceGroup] {
         let rows = Array(ranked.lazy.filter {
             $0.url != nil && !$0.isUsenet && !$0.isTorrent && $0.playableURL != selected.playableURL
         }.prefix(12))
         guard !rows.isEmpty else { return [] }
         var remaining = rows
         return groups.compactMap { group in
-            if let chosenAddon, !chosenAddon.isEmpty,
-               group.addon.caseInsensitiveCompare(chosenAddon) != .orderedSame { return nil }
             let matches = remaining.filter { group.streams.contains($0) }
             guard !matches.isEmpty else { return nil }
             remaining.removeAll { matches.contains($0) }
@@ -1969,6 +2017,34 @@ enum ChosenReleaseContinuityPolicy {
         guard let floor, floor > 0 else { return true }
         // A bare 4K label uses the ranking sentinel 4000. It means 2160 lines.
         return (resolution == 4000 ? 2160 : resolution) >= (floor == 4000 ? 2160 : floor)
+    }
+
+    /// Automatic next-episode order: the chosen audio language, then the watched source class, then the
+    /// viewer's pin, then the watched add-on and release, then the generic rank, then list order.
+    static func precedesAutomatic(languageCompatible: Bool, instant: Bool, pinned: Bool, watched: Bool,
+                                  rank: Int, offset: Int,
+                                  otherLanguageCompatible: Bool, otherInstant: Bool, otherPinned: Bool,
+                                  otherWatched: Bool, otherRank: Int, otherOffset: Int) -> Bool {
+        if languageCompatible != otherLanguageCompatible { return languageCompatible }
+        if instant != otherInstant { return instant }
+        if pinned != otherPinned { return pinned }
+        if watched != otherWatched { return watched }
+        if rank != otherRank { return rank > otherRank }
+        return offset < otherOffset
+    }
+
+    /// Whether a row is the release being watched: the watched add-on's row in the watched opaque release
+    /// (scoped to the add-on when known), or, when the add-on publishes no release, the watched add-on's row
+    /// carrying the watched quality signature. A provider that just failed holds no release.
+    static func isWatchedRelease(addon: String, bingeGroup: String?, signatureMatches: Bool,
+                                 watchedAddon: String?, watchedRelease: String?, unhealthy: Bool) -> Bool {
+        guard !unhealthy else { return false }
+        let hasAddon = watchedAddon?.isEmpty == false
+        let addonMatches = hasAddon && addon.caseInsensitiveCompare(watchedAddon ?? "") == .orderedSame
+        if let watchedRelease, !watchedRelease.isEmpty {
+            return bingeGroup == watchedRelease && (!hasAddon || addonMatches)
+        }
+        return addonMatches && signatureMatches
     }
 
     static func priority(addon: String, bingeGroup: String?, preferredAddon: String?,

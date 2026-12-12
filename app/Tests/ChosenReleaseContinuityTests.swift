@@ -54,6 +54,47 @@ import Foundation
                                 languageCompatible: false, otherLanguageCompatible: true,
                                 instant: true, otherInstant: false),
                      "the chosen audio language still comes first")
+        // Automatic next-episode order: the watched add-on and release lead the generic rank, but only after the
+        // chosen audio language, the watched source class and the viewer's pin.
+        func automatic(_ a: (language: Bool, instant: Bool, pinned: Bool, watched: Bool, rank: Int, offset: Int),
+                       _ b: (language: Bool, instant: Bool, pinned: Bool, watched: Bool, rank: Int, offset: Int)) -> Bool {
+            P.precedesAutomatic(languageCompatible: a.language, instant: a.instant, pinned: a.pinned, watched: a.watched,
+                                rank: a.rank, offset: a.offset, otherLanguageCompatible: b.language,
+                                otherInstant: b.instant, otherPinned: b.pinned, otherWatched: b.watched,
+                                otherRank: b.rank, otherOffset: b.offset)
+        }
+        precondition(automatic((true, true, false, true, 1, 3), (true, true, false, false, 100_000, 0)),
+                     "the watched release beats any generic cache, tier or quality score")
+        precondition(automatic((true, true, false, false, 2, 1), (true, true, false, false, 1, 0)),
+                     "without the watched release the generic rank decides")
+        precondition(automatic((true, true, true, false, 1, 1), (true, true, false, true, 1, 0)),
+                     "the viewer's pin stays authoritative")
+        precondition(automatic((true, true, false, false, 1, 1), (true, false, true, true, 100_000, 0)),
+                     "after a non-P2P episode a non-P2P row beats a pinned, watched raw torrent")
+        precondition(automatic((true, false, false, false, 1, 1), (false, true, true, true, 100_000, 0)),
+                     "the chosen audio language comes first")
+        precondition(automatic((true, true, false, true, 1, 0), (true, true, false, true, 1, 1)),
+                     "ties keep list order")
+        precondition(P.isWatchedRelease(addon: "aiostreams", bingeGroup: "rel-A", signatureMatches: false,
+                                        watchedAddon: "AIOStreams", watchedRelease: "rel-A", unhealthy: false)
+                     && !P.isWatchedRelease(addon: "Other", bingeGroup: "rel-A", signatureMatches: true,
+                                            watchedAddon: "AIOStreams", watchedRelease: "rel-A", unhealthy: false)
+                     && !P.isWatchedRelease(addon: "AIOStreams", bingeGroup: "rel-B", signatureMatches: true,
+                                            watchedAddon: "AIOStreams", watchedRelease: "rel-A", unhealthy: false),
+                     "a known release is the watched add-on's row in that opaque release, never a signature match")
+        precondition(P.isWatchedRelease(addon: "Any", bingeGroup: "rel-A", signatureMatches: false,
+                                        watchedAddon: nil, watchedRelease: "rel-A", unhealthy: false),
+                     "with no watched add-on the opaque release alone identifies it")
+        precondition(P.isWatchedRelease(addon: "AIOStreams", bingeGroup: nil, signatureMatches: true,
+                                        watchedAddon: "aiostreams", watchedRelease: nil, unhealthy: false)
+                     && !P.isWatchedRelease(addon: "AIOStreams", bingeGroup: nil, signatureMatches: false,
+                                            watchedAddon: "AIOStreams", watchedRelease: nil, unhealthy: false)
+                     && !P.isWatchedRelease(addon: "Other", bingeGroup: nil, signatureMatches: true,
+                                            watchedAddon: "AIOStreams", watchedRelease: nil, unhealthy: false),
+                     "with no release, the watched add-on's row with the watched signature stands in for it")
+        precondition(!P.isWatchedRelease(addon: "AIOStreams", bingeGroup: "rel-A", signatureMatches: true,
+                                         watchedAddon: "AIOStreams", watchedRelease: "rel-A", unhealthy: true),
+                     "a provider that just failed holds no release")
         precondition(P.meetsFloor(resolution: 1080, floor: 1080) && P.meetsFloor(resolution: 2160, floor: 1080)
                      && !P.meetsFloor(resolution: 720, floor: 1080) && P.meetsFloor(resolution: 480, floor: nil)
                      && P.meetsFloor(resolution: 0, floor: 0),

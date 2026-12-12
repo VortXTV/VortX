@@ -562,7 +562,7 @@ enum BingeSourceMemoryRaceContractTests {
                 expect(automaticNext(incident, anchor: anchor, floor: 1080, keep: true,
                                      pin: ResolvedPin(addon: "C")).first?.id == debrid1080.id,
                        "a pinned add-on's raw torrent still yields to a non-P2P row after a non-P2P episode, addonOrder=\(addonOrder)")
-                let failover = StreamRanking.automaticEpisodeGroups(incident, sticky: nil, qualityFloor: 1080, keepInstantSource: true,
+                let failover = StreamRanking.automaticEpisodeGroups(incident, qualityFloor: 1080, keepInstantSource: true,
                                                                     allowDebridResolution: false)
                 expect(automaticNext(failover, anchor: anchor, floor: 1080, keep: true).map(\.id) == [debrid1080.id],
                        "mid-play failover crosses add-ons inside the class and floor and never opens a raw hash, addonOrder=\(addonOrder)")
@@ -618,7 +618,7 @@ enum BingeSourceMemoryRaceContractTests {
             expect(crossAddon.flatMap(\.streams).map(\.id) == [best.id] && crossAddon.first?.addon == "B",
                    "held alternatives keep qualifying rows from every add-on")
             let directOnly = StreamRanking.automaticEpisodeGroups([group("A", [raw, smaller, best])],
-                sticky: nil, qualityFloor: 1080, keepInstantSource: true, allowDebridResolution: false)
+                qualityFloor: 1080, keepInstantSource: true, allowDebridResolution: false)
             expect(directOnly.flatMap(\.streams) == [best], "synchronous failover cannot open a raw hash")
         }
         SourcePreferences.stub = StubPrefs()
@@ -641,11 +641,12 @@ enum BingeSourceMemoryRaceContractTests {
             expect(next.first?.id == web1080.id && next.count == 3,
                    "an add-on with no release groups keeps the row matching the watched signature, addonOrder=\(addonOrder)")
             if !addonOrder {
+                // Both 2160p rows outscore the 1080p WEB row, so the generic rank leads with the REMUX.
                 expect(automaticNext(groups, anchor: (addon: Optional("A"), bingeGroup: Optional("pack")), floor: 1080,
-                                     keep: true, hint: hint, cached: [cachedHash]).first?.id == cached2160.id,
+                                     keep: true, hint: hint, cached: [cachedHash]).first?.id == remux2160.id,
                        "with a known release, a signature match alone is not the watched release")
                 expect(automaticNext(groups, anchor: (addon: Optional("A"), bingeGroup: nil), floor: 1080, keep: true,
-                                     cached: [cachedHash]).first?.id == cached2160.id,
+                                     cached: [cachedHash]).first?.id == remux2160.id,
                        "with no watched signature, nothing stands in for the release")
             }
         }

@@ -36,12 +36,12 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     var supplyingAddon: String? = nil
     var watchedClass: String? = nil
 
-    func matchesSource(addon: String?, release: String?, sourceClass: String?) -> Bool {
-        guard watchedClass == sourceClass else { return false }
+    /// Whether the pick still fits the watched source. The caller checks the anchor it was ranked under; the
+    /// watched add-on and release are an order, not a filter, so a pick from another add-on or release is the
+    /// binge's own fallback. A legacy pick with no recorded supplier proves nothing, and the class must hold.
+    func matchesSource(sourceClass: String?) -> Bool {
+        guard watchedClass == sourceClass, supplyingAddon?.isEmpty == false else { return false }
         if sourceClass == "instant" && torrent { return false }
-        if let addon, !addon.isEmpty,
-           supplyingAddon?.caseInsensitiveCompare(addon) != .orderedSame { return false }
-        if let release, !release.isEmpty, bingeGroup != release { return false }
         return true
     }
 }

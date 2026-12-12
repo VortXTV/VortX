@@ -576,8 +576,8 @@ enum StreamRanking {
         groups.flatMap(\.streams)
     }
 
-    static func episodeAlternatives(_ groups: [CoreStreamSourceGroup], ranked: [CoreStream], selected: CoreStream,
-                                    chosenAddon: String?) -> [CoreStreamSourceGroup] { [] }
+    static func episodeAlternatives(_ groups: [CoreStreamSourceGroup], ranked: [CoreStream],
+                                    selected: CoreStream) -> [CoreStreamSourceGroup] { [] }
     static func continuityLanguageMismatch(_ stream: CoreStream, desired: String?) -> Bool { false }
     static func signature(_ stream: CoreStream) -> String { stream.id }
     static func isDolbyVision(_ signature: String) -> Bool { false }

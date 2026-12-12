@@ -225,10 +225,10 @@ func tvResolveEpisodeRequest(video v: CoreVideo, in episodes: [CoreVideo], serie
     }
     guard let selected, admitted(), budget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return nil }
     let stream = selected.stream
-    let rawBase = groups.first(where: { group in
-        (choice.addon?.isEmpty != false || group.addon.caseInsensitiveCompare(choice.addon ?? "") == .orderedSame)
-            && group.streams.contains(stream)
-    })?.id
+    // The watched add-on's own group first when it supplied the row, else whichever add-on did: an automatic
+    // pick may fall back to another add-on when the watched release has no row for this episode.
+    let supplier = BingePickDiagnostics.supplyingAddon(of: stream, in: groups, chosenAddon: choice.addon)
+    let rawBase = groups.first { $0.addon == supplier && $0.streams.contains(stream) }?.id
     let base = rawBase.flatMap { URL(string: $0)?.scheme == nil ? nil : $0 }
     let bindingSucceeded = core.loadEnginePlayer(
         for: stream, videoId: v.id, libraryId: seriesId, base: base, resolvedURL: selected.ref?.url

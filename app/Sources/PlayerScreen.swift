@@ -7961,12 +7961,13 @@ struct PlayerScreen: View {
         // This synchronous recovery path never resolves a debrid hash. A cached hash's fallback
         // URL would open the local torrent engine, even if the same row just played over HTTPS.
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
+        let mountedInstant = currentTorrentHash == nil && (currentStream?.isTorrent != true || curIsTorrent == false)
+        let keepInstant = (choice?.keepsInstantSource ?? false) || mountedInstant
         let eligible: [CoreStreamSourceGroup]
         if let choice {
-            let mountedInstant = currentTorrentHash == nil && (currentStream?.isTorrent != true || curIsTorrent == false)
             eligible = StreamRanking.automaticEpisodeGroups(
-                currentSourceGroups, sticky: choice.source, qualityFloor: choice.resolution,
-                keepInstantSource: choice.keepsInstantSource || mountedInstant, allowDebridResolution: false
+                currentSourceGroups, qualityFloor: choice.resolution,
+                keepInstantSource: keepInstant, allowDebridResolution: false
             )
         } else {
             eligible = currentSourceGroups
@@ -7989,15 +7990,27 @@ struct PlayerScreen: View {
                     StreamRanking.resolutionTierStep(StreamRanking.resolutionRank(s)) >= floorStep
                 })
             }
-            if let hit = StreamRanking.best(capped, continuity: recordQualityText, binge: nil, pin: sourcePin,
-                                            sticky: seriesSticky,
-                                            providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }) {
-                return hit
-            }
+            if let hit = failoverPick(capped, choice: choice, keepInstant: keepInstant) { return hit }
         }
-        return StreamRanking.best(remaining, continuity: recordQualityText, binge: nil, pin: sourcePin,
-                                  sticky: seriesSticky,
-                                  providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) })
+        return failoverPick(remaining, choice: choice, keepInstant: keepInstant)
+    }
+
+    /// A series failover ranks like the binge: the watched add-on and release first, then any qualifying
+    /// source by tier, cache state and continuity. Other titles keep the fresh pick's ranking.
+    private func failoverPick(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot?,
+                              keepInstant: Bool) -> CoreStream? {
+        guard let choice else {
+            return StreamRanking.best(groups, continuity: recordQualityText, binge: nil, pin: sourcePin,
+                                      sticky: seriesSticky,
+                                      providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) })
+        }
+        return StreamRanking.rankedCandidates(
+            groups, continuity: curHint ?? recordQualityText, binge: nil, pin: sourcePin,
+            sticky: choice.source, stickyAuthoritative: false, preserveChosenRelease: true,
+            desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
+            keepInstantSource: keepInstant, strictEpisode: true,
+            providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }
+        ).first
     }
 
     /// The playing source is dead (retry / stall budget ran out): mark it exhausted and hop to the

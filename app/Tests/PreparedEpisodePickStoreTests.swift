@@ -57,18 +57,18 @@ struct PreparedEpisodePickStoreTests {
 
         // Persisted choices must describe the supplied row, not just the requested one.
         var fresh = pick()
-        expect(!fresh.matchesSource(addon: "Addon", release: "group-a", sourceClass: "instant"),
-               "a legacy pick cannot prove the watched source")
+        expect(!fresh.matchesSource(sourceClass: "instant"), "a legacy pick cannot prove the watched source")
         fresh.supplyingAddon = "addon"
         fresh.watchedClass = "instant"
-        expect(fresh.matchesSource(addon: "Addon", release: "group-a", sourceClass: "instant"),
-               "the watched supplier, release and class survived")
-        expect(!fresh.matchesSource(addon: "Other", release: "group-a", sourceClass: "instant")
-               && !fresh.matchesSource(addon: "Addon", release: "group-b", sourceClass: "instant")
-               && !fresh.matchesSource(addon: "Addon", release: "group-a", sourceClass: "peerToPeer"),
-               "a changed supplier, release or class disallows the cached pick")
+        expect(fresh.matchesSource(sourceClass: "instant"), "the watched supplier, release and class survived")
+        var fallback = fresh
+        fallback.supplyingAddon = "Other"
+        fallback.bingeGroup = "group-b"
+        expect(fallback.matchesSource(sourceClass: "instant"),
+               "a pick ranked under the same anchor may be the binge's fallback from another add-on or release")
+        expect(!fresh.matchesSource(sourceClass: "peerToPeer"), "a changed class disallows the cached pick")
         fresh.torrent = true
-        expect(!fresh.matchesSource(addon: "Addon", release: "group-a", sourceClass: "instant"),
+        expect(!fresh.matchesSource(sourceClass: "instant"),
                "an instant series cannot resume an Up next torrent")
 
         // Up next direct-start decision.

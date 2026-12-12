@@ -238,8 +238,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         stream: best, url: url, meta: pm, title: title, resume: resume,
         debridRef: ref, engineAddonBase: iOSEngineAddonBase(for: best, in: groups),
         supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: groups, chosenAddon: sticky.addon),
-        preparedAlternatives: StreamRanking.episodeAlternatives(groups, ranked: candidates, selected: best,
-            chosenAddon: sticky.addon)
+        preparedAlternatives: StreamRanking.episodeAlternatives(groups, ranked: candidates, selected: best)
     )
 }
 
@@ -7019,8 +7018,7 @@ struct iOSEpisodeStreams: View {
             stream: best, url: url, meta: pm, title: title, resume: resolvedResume,
             debridRef: ref, engineAddonBase: iOSEngineAddonBase(for: best, in: groups),
             supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: groups, chosenAddon: sticky.addon),
-            preparedAlternatives: StreamRanking.episodeAlternatives(groups, ranked: candidates, selected: best,
-                chosenAddon: sticky.addon)
+            preparedAlternatives: StreamRanking.episodeAlternatives(groups, ranked: candidates, selected: best)
         )
     }
 

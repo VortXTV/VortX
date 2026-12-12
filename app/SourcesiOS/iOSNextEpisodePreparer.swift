@@ -369,7 +369,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
             preparationRequest: request, torrentPreparationLease: lease, preparedRemux: attachment,
             supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: displayGroups, chosenAddon: sticky.addon),
             preparedAlternatives: StreamRanking.episodeAlternatives(displayGroups, ranked: candidates,
-                selected: best, chosenAddon: sticky.addon))
+                selected: best))
     }
 
     private struct AuxiliarySnapshot {
