@@ -29,6 +29,7 @@ struct NextEpisodePreloadPolicyTests {
         delayedTorrentPrepareHonorsInvalidation()
         admittedTorrentPrepareIsNotRemoved()
         rangeWarmupWaitsForCreateSuccess()
+        earlyNextKeepsTheRefusedSwarmWiring()
         await addonFanoutIsBoundedAndRetainsPartialResults()
         await addonResultsRetainInputOrder()
         await hungFirstWindowAdvancesToLaterAddons()
@@ -325,6 +326,41 @@ struct NextEpisodePreloadPolicyTests {
         expect(!lease.requiresCleanupAfterCompletion,
                "an adopted engine survives its delayed prepare completion")
         expect(!lease.abandon(), "an adopted engine cannot be abandoned by stale cleanup")
+    }
+
+    /// LC-4: an early Next refuses a raw-torrent preparation that has not warmed yet and resolves cold. The cold
+    /// pick is usually the same hash, so the refused engine stays up until that pick is known instead of being
+    /// removed and created again with no peers. It is removed once the pick differs, the advance ends without
+    /// issuing, a later advance replaces it, or the viewer leaves.
+    private static func earlyNextKeepsTheRefusedSwarmWiring() {
+        guard let player = try? String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8) else {
+            expect(false, "production tvOS player source can be read")
+            return
+        }
+        func body(_ start: String, _ end: String = "\n    private func ") -> String {
+            guard player.contains(start) else { return "" }
+            return player.components(separatedBy: start).last!.components(separatedBy: end).first!
+        }
+        let advance = body("private func play(episode v: CoreVideo", "/// FIRST-FRAME COMMIT")
+        let invalidation = advance.range(of: "invalidateNextEpisodePreparation(reason: \"episode switch\")")
+        let retention = advance.range(of: "holdRefusedPreparedTorrent(RefusedTorrentRetention.retainedHash(")
+        expect(retention != nil && invalidation != nil && retention!.lowerBound < invalidation!.lowerBound,
+               "a refused same-target raw torrent is held before the preparation is invalidated")
+        expect(body("private func abandonPreparedTorrentEngine").contains("RefusedTorrentRetention.removableHashes(")
+               && !body("private func abandonPreparedTorrentEngine").contains("for hash in hashes where hash != currentTorrentHash {"),
+               "invalidation never removes the held hash or the playing engine")
+        let prepare = body("private func preparePreloadedTorrent(")
+        expect(!prepare.contains("if currentTorrentHash != hash { closeTorrent(hash: hash) }")
+               && !prepare.contains("if old.hash != currentTorrentHash { closeTorrent(hash: old.hash) }")
+               && prepare.components(separatedBy: "RefusedTorrentRetention.removableHashes(").count - 1 == 3,
+               "a late create completion of the refused preparation keeps the held engine")
+        let cold = advance.components(separatedBy: "episodeResolutionTask = Task { @MainActor in").last ?? ""
+        expect(cold.contains("defer { releaseRefusedPreparedTorrent(keeping: nil, generation: episodeGeneration) }"),
+               "a cold advance that ends without issuing removes the held engine")
+        expect(cold.contains("releaseRefusedPreparedTorrent(\n                        keeping: selected.ref == nil && s.isTorrent ? s.infoHash : nil,\n                        generation: episodeGeneration\n                    )"),
+               "the cold pick keeps the held engine only when it is the same raw torrent")
+        expect(body("private func leavePlayback()").contains("releaseRefusedPreparedTorrent(keeping: nil, generation: nil)"),
+               "leaving playback removes the held engine")
     }
 
     private static func rangeWarmupWaitsForCreateSuccess() {
