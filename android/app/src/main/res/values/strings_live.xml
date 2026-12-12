@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Live TV favourites, recent channels, the previous channel, typed channel numbers and in-app reminders. -->
+    <string name="live_favourites">Favourites</string>
+    <string name="live_recent_channels">Recent channels</string>
+    <string name="live_previous">Previous: %1$s</string>
+    <string name="live_previous_description">Previous channel, %1$s</string>
+    <string name="live_add_favourite">Add to favourites</string>
+    <string name="live_remove_favourite">Remove from favourites</string>
+    <string name="live_favourite">Favourite</string>
+    <string name="live_remind_me">Remind me</string>
+    <string name="live_cancel_reminder">Cancel reminder</string>
+    <string name="live_reminder_set">reminder set</string>
+    <string name="live_watch_now">Watch now</string>
+    <string name="live_watch">Watch</string>
+    <string name="live_dismiss">Dismiss</string>
+    <string name="live_starting_soon">Starting soon</string>
+    <string name="live_on_now">On now</string>
+    <!-- Reminder banner: "BBC One at 9:00 pm". -->
+    <string name="live_reminder_channel_time">%1$s at %2$s</string>
+    <string name="live_channel_number">Channel number</string>
+    <string name="live_channel_number_description">Channel %1$d</string>
+    <string name="live_no_channel">No channel %1$d</string>
+    <string name="live_no_favourites">No favourite channels yet. Open a channel\'s menu and choose Add to favourites.</string>
+    <string name="live_number_hint">Type a channel number on your remote to jump to it.</string>
+</resources>

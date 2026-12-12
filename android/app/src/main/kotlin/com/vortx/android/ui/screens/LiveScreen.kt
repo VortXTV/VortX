@@ -2,15 +2,19 @@ package com.vortx.android.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -18,23 +22,42 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
+import com.vortx.android.R
+import com.vortx.android.iptv.LiveGuidePolicy
+import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.LiveViewModel
+import com.vortx.android.iptv.key
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.EmptyState
 import com.vortx.android.ui.components.ErrorState
+import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LiveReminderBanner
 import com.vortx.android.ui.components.LoadingRail
 import com.vortx.android.ui.components.RailHeader
+import com.vortx.android.ui.components.liveChannelActions
+import com.vortx.android.ui.components.liveChannelItems
+import com.vortx.android.ui.components.liveKey
+import com.vortx.android.ui.components.rememberDueReminder
+import com.vortx.android.ui.components.rememberLiveTVPreferences
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -43,7 +66,9 @@ import com.vortx.android.ui.theme.VortXTheme
 /// distinct from the 2:3 poster rails the rest of the app uses. The Android port of Apple's `iOSLiveView`:
 /// channel art is a logo on a neutral card (not box-art), tapping a channel opens the shared
 /// [DetailScreen] (whose live branch plays through the existing player), and [LiveGuideScreen] shows the same
-/// channels against time. When no installed add-on exposes a live catalog the screen
+/// channels against time. Above the add-on rows sit the profile's own Favourites and Recent channels with a
+/// Previous chip, and a reminder that falls due shows as a banner at the top. Touch and hold a channel to add or
+/// remove the favourite. When no installed add-on exposes a live catalog the screen
 /// nudges the user to the Add-ons tab rather than showing a blank surface.
 @Composable
 fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: Modifier = Modifier) {
@@ -61,38 +86,81 @@ fun LiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: M
                     modifier,
                 )
             } else {
-                var showGuide by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }
+                val live = rememberLiveTVPreferences()
+                val byKey = remember(s.data) { liveChannelItems(s.data) }
+                // Every way of opening a channel (tile, guide, previous, reminder) files it in the recents.
+                val open: (MetaItem) -> Unit = { item ->
+                    live.recordOpened(item.liveKey)
+                    onItem(item)
+                }
+                var showGuide by rememberSaveable { mutableStateOf(false) }
                 if (showGuide) {
-                    val channels = androidx.compose.runtime.remember(s.data) { com.vortx.android.iptv.LiveGuidePolicy.channels(s.data) }
+                    val channels = remember(s.data) { LiveGuidePolicy.channels(s.data) }
                     LiveGuideScreen(
                         channels = channels,
-                        onOpen = { channel ->
-                            s.data.asSequence().flatMap { it.items.asSequence() }
-                                .firstOrNull { it.id == channel.id && it.type.id == channel.type }?.let(onItem)
-                        },
+                        onOpen = { channel -> byKey[channel.key]?.let(open) },
                         onBack = { showGuide = false },
                     )
                 } else {
-                    LiveContent(s.data, onItem, modifier, onGuide = { showGuide = true })
+                    LiveContent(s.data, byKey, live, open, modifier, onGuide = { showGuide = true })
                 }
             }
     }
 }
 
 @Composable
-private fun LiveContent(rows: List<Catalog>, onItem: (MetaItem) -> Unit, modifier: Modifier, onGuide: () -> Unit) {
+private fun LiveContent(
+    rows: List<Catalog>,
+    byKey: Map<String, MetaItem>,
+    live: LiveTVPreferences,
+    open: (MetaItem) -> Unit,
+    modifier: Modifier,
+    onGuide: () -> Unit,
+) {
+    val state by live.state.collectAsStateWithLifecycle()
+    val due = rememberDueReminder(live)
+    val favourites = remember(state.favourites, byKey) { state.favourites.mapNotNull { byKey[it] } }
+    val recents = remember(state.recents, byKey) { state.recents.mapNotNull { byKey[it] } }
+    val previous = state.previousKey?.let { byKey[it] }
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(top = VortXTheme.spacing.md, bottom = VortXTheme.spacing.xl),
         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
     ) {
-        // The schedule view: every channel down the side, programmes across time.
-        item(key = "tv-guide") {
-            com.vortx.android.ui.components.Chip("TV guide", selected = false, onClick = onGuide,
-                modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
+        if (due != null) {
+            val (reminder, now) = due
+            item(key = "live-reminder") {
+                LiveReminderBanner(reminder, now, Modifier.padding(horizontal = VortXTheme.spacing.edge).fillMaxWidth()) {
+                    Chip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
+                        live.dismissReminder(reminder)
+                        byKey[reminder.channelKey]?.let(open)
+                    })
+                    Chip(stringResource(R.string.live_dismiss), selected = false, onClick = { live.dismissReminder(reminder) })
+                }
+            }
+        }
+        // The schedule view (every channel down the side, programmes across time) and the previous channel.
+        item(key = "live-chips") {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = VortXTheme.spacing.edge),
+                horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
+            ) {
+                Chip("TV guide", selected = false, onClick = onGuide)
+                if (previous != null) {
+                    val description = stringResource(R.string.live_previous_description, previous.name)
+                    Chip(stringResource(R.string.live_previous, previous.name), selected = false, leadingIcon = VortXIcons.back,
+                        onClick = { open(previous) }, modifier = Modifier.semantics { contentDescription = description })
+                }
+            }
+        }
+        if (favourites.isNotEmpty()) {
+            item(key = "live-favourites") { ChannelRail(stringResource(R.string.live_favourites), favourites, state, live, open) }
+        }
+        if (recents.isNotEmpty()) {
+            item(key = "live-recents") { ChannelRail(stringResource(R.string.live_recent_channels), recents, state, live, open) }
         }
         items(rows, key = { it.id }) { row ->
-            ChannelRail(row, onItem)
+            ChannelRail(row.title, row.items, state, live, open)
         }
     }
 }
@@ -100,15 +168,21 @@ private fun LiveContent(rows: List<Catalog>, onItem: (MetaItem) -> Unit, modifie
 /// One Live row: a titled, horizontally-scrolling band of square [ChannelTile]s. The twin of `PosterRail`
 /// for live content -- same header language, but square channel tiles instead of 2:3 poster cards.
 @Composable
-private fun ChannelRail(catalog: Catalog, onItem: (MetaItem) -> Unit) {
+private fun ChannelRail(
+    title: String,
+    items: List<MetaItem>,
+    state: LiveTVPreferences.State,
+    live: LiveTVPreferences,
+    open: (MetaItem) -> Unit,
+) {
     Column {
-        RailHeader(title = catalog.title)
+        RailHeader(title = title)
         LazyRow(
             contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
         ) {
-            items(catalog.items, key = { item -> "${item.type.name}|${item.id}" }) { item ->
-                ChannelTile(item, onClick = { onItem(item) })
+            items(items, key = { item -> "${item.type.name}|${item.id}" }) { item ->
+                ChannelTile(item, state, live, onClick = { open(item) })
             }
         }
     }
@@ -117,13 +191,22 @@ private fun ChannelRail(catalog: Catalog, onItem: (MetaItem) -> Unit) {
 /// A square (1:1) channel tile: the channel's logo (preferred) or poster, fit on a neutral surface card so
 /// logos with transparency / odd aspect ratios read cleanly -- channels rarely have box-art, so a `fit` on
 /// a surface beats a `fill` crop. The channel name sits below, like a poster card. Mirrors Apple's
-/// `iOSLiveView.ChannelTile`.
+/// `iOSLiveView.ChannelTile`. A star marks a favourite; touch and hold (or a TalkBack action) adds or removes it.
 @Composable
-private fun ChannelTile(item: MetaItem, onClick: () -> Unit) {
+private fun ChannelTile(item: MetaItem, state: LiveTVPreferences.State, live: LiveTVPreferences, onClick: () -> Unit) {
     val colors = VortXTheme.colors
     // Logo first (the channel mark), else poster; both are channel-identifying art.
     val artUrl = item.logo?.takeUnless { it.isBlank() } ?: item.poster?.takeUnless { it.isBlank() }
-    Column(modifier = Modifier.width(CHANNEL_TILE_SIZE.dp).clickable(onClick = onClick)) {
+    val key = item.liveKey
+    var menuOpen by remember { mutableStateOf(false) }
+    val actions = liveChannelActions(key, item.name, state, live)
+    Column(
+        modifier = Modifier
+            .width(CHANNEL_TILE_SIZE.dp)
+            .combinedClickable(onClick = onClick, onLongClick = { menuOpen = true })
+            .semantics { customActions = actions },
+    ) {
+        LiveChannelMenu(menuOpen, { menuOpen = false }, key, item.name, state, live)
         Box(
             modifier = Modifier
                 .size(CHANNEL_TILE_SIZE.dp)
@@ -146,6 +229,14 @@ private fun ChannelTile(item: MetaItem, onClick: () -> Unit) {
                     contentDescription = item.name,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize().padding(VortXTheme.spacing.sm),
+                )
+            }
+            if (key in state.favourites) {
+                Icon(
+                    imageVector = VortXIcons.starFill,
+                    contentDescription = stringResource(R.string.live_favourite),
+                    tint = colors.accentBright,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(18.dp),
                 )
             }
         }
