@@ -2,6 +2,7 @@ package com.vortx.android.engine
 
 import com.vortx.android.cast.CastEligibility
 import com.vortx.android.model.Playable
+import java.io.ByteArrayInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -15,6 +16,26 @@ class StreamingServerSelectionTest {
         prepare: suspend (ChosenStreamingServer, String, Int) -> StreamingServerPreparedFile = { _, _, _ -> StreamingServerPreparedFile("episode.mkv") }): Playable =
         resolveSelectedStreamingServerTorrent(checkNotNull(selection.capture()), hash, 3, "episode",
             { true }, owner, prepare)
+
+    @Test fun `warm requires the requested range and all eight MiB inside the time limit`() {
+        val head = ByteArray(8 * 1024 * 1024 + 1)
+        val range = "bytes 0-8388607/11000000"
+        fun warm(code: Int = 206, header: String? = range, bytes: Int = head.size,
+                 elapsed: Long = 1_000, current: Boolean = true): Boolean {
+            val input = ByteArrayInputStream(head, 0, bytes)
+            val result = StreamingServerTransport.readWarmHead(code, header, input, { current }, { elapsed })
+            if (result) assertEquals(1, input.available())
+            return result
+        }
+        assertTrue(warm())
+        assertFalse(warm(code = 200))
+        assertFalse(warm(header = null))
+        assertFalse(warm(header = "bytes 1-8388608/11000000"))
+        assertFalse(warm(header = "bytes 0-8388607/1"))
+        assertFalse(warm(bytes = 8388607))
+        assertFalse(warm(elapsed = 14_000))
+        assertFalse(warm(current = false))
+    }
 
     @Test fun `saved explicit choice produces exact prepared hash route consumed by normal Cast callers`() = runBlocking {
         var persisted: String? = null

@@ -1,6 +1,8 @@
 package com.vortx.android.player
 
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.withBingeTransport
+import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 import com.vortx.android.model.Playable
@@ -124,6 +126,10 @@ class PlayerSourceSwitchResolution internal constructor(
 ) {
     private enum class Ownership { PENDING, ADOPTED, DISCARDED }
     private val ownershipLock = Any()
+
+    /// True when the player's own admission (wrong audio, decoded size) chose this source, not the viewer.
+    /// Set by [completePlayerSourceSwitch] before the commit seam runs, so the producer can tell the two apart.
+    @Volatile internal var automaticSelection: Boolean = false
     private var ownership = Ownership.PENDING
     private var accepting = false
 
@@ -535,6 +541,17 @@ internal fun acceptedEpisodeReplacement(
     null
 }
 
+internal fun Playable.isBingeEpisode(): Boolean =
+    mediaRef?.isSeries == true || playbackContext?.type == "series" || bingeQualityFloor != null
+
+internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource): Boolean {
+    val current = currentSource ?: return false
+    val preference = SeriesSourceSticky.Preference(
+        current.addon, current.bingeGroup, playable.bingeQualityFloor ?: StreamRanking.knownResolution(current),
+    )
+    return StreamRanking.admitsBingeSource(candidate, candidate.addon, preference, keepInstantSource = !playable.isTorrent)
+}
+
 /**
  * Accept only the result for the pending row. Success advances the session key; failure deliberately keeps
  * the current [Playable], source, and revision so playback continues on the old engine.
@@ -554,16 +571,24 @@ internal fun completePlayerSourceSwitch(
     }
     return result.fold(
         onSuccess = { resolution ->
-            if (resolution.playable.url.isBlank()) {
+            val incompatible = pending.automatic && state.playable.isBingeEpisode() && (
+                (!state.playable.isTorrent && resolution.playable.isTorrent) ||
+                    !state.admitsAutomaticSource(pending.source)
+                )
+            if (resolution.playable.url.isBlank() || incompatible) {
                 resolution.discard()
                 PlayerSourceSwitchCompletion(
                     state.copy(pendingSwitch = null, errorMessage = ""),
                     requestAccepted = true,
                 )
             } else {
+                resolution.automaticSelection = pending.automatic
                 val replacement = resolution.playable
                     .atSourceSwitchPosition(latestPositionMs)
-                    .copy(userForcedSource = !pending.automatic || resolution.playable.userForcedSource)
+                    .copy(
+                        userForcedSource = !pending.automatic || resolution.playable.userForcedSource,
+                        bingeQualityFloor = if (pending.automatic) state.playable.bingeQualityFloor else null,
+                    )
                 PlayerSourceSwitchCompletion(
                     state = state.copy(
                         playable = replacement,
@@ -627,7 +652,13 @@ internal suspend fun resolveAndApplyPlayerSourceSwitch(
 ) {
     val resolutionContext = currentCoroutineContext()
     val result = try {
-        resolver(pending.source)
+        val state = currentState()
+        val binge = pending.automatic && state.playable.isBingeEpisode()
+        if (binge && !state.admitsAutomaticSource(pending.source)) {
+            Result.failure(IllegalStateException("Choose another source to continue."))
+        } else {
+            withBingeTransport(binge && !state.playable.isTorrent) { resolver(pending.source) }
+        }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (error: Throwable) {

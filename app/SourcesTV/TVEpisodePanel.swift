@@ -180,7 +180,7 @@ func tvResolveEpisodeRequest(video v: CoreVideo, in episodes: [CoreVideo], serie
     guard let groups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
         season: v.season, episode: v.episode, title: seriesName,
         providers: owner.providers(seriesID: seriesId, videoID: v.id), wantedAddon: choice.addon,
-        deadline: budget.startedAt + SourceSettlementPolicy.maximumWait,
+        deadline: budget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: choice.addon, ordinary: SourceSettlementPolicy.maximumWait),
         isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return nil }
     let pin = SourcePinStore.shared.effectivePin(SourcePinContext(metaId: seriesId, isSeries: true))
     // The SAME sticky + provider-health terms the player and the preload rank with (diag-21). This is the lane
@@ -190,14 +190,12 @@ func tvResolveEpisodeRequest(video v: CoreVideo, in episodes: [CoreVideo], serie
     // whole function is series-only by construction (`loadMeta(type: "series", …)`). @MainActor, so reading the
     // main-actor store here needs no snapshot.
     let sticky = choice.source
-    // Launch / advance lane: the remembered pick must YIELD to a MATERIALLY better source for THIS episode
-    // (a higher source-type tier or a cache hit), not stick over a better debrid/usenet on later episodes.
-    // Soft sticky still floats the pick among near-identical releases, so a binge stays consistent without
-    // thrashing for marginal gains (diag-21). Authoritative sticky is reserved for the same-episode failover.
+    // Even the bare AVPlayer's episode picker must resolve the watched source, or leave the choice open.
     let candidates = StreamRanking.rankedCandidates(
         groups, continuity: continuity, binge: binge, pin: pin,
         sticky: sticky, stickyAuthoritative: false,
         preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
+        keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
         providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }
     ).filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
     var selected: (stream: CoreStream, url: URL, ref: DebridPlaybackRef?)?
@@ -216,6 +214,7 @@ func tvResolveEpisodeRequest(video v: CoreVideo, in episodes: [CoreVideo], serie
             ref = nil
         }
         guard admitted(), budget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return nil }
+        if choice.keepsInstantSource, candidate.isTorrent, ref == nil { continue }
         if let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
             isUsenet: candidate.isUsenet, resolvedURL: ref?.url,
             fallbackURL: candidate.playableURL(isEpisode: true)
@@ -226,7 +225,10 @@ func tvResolveEpisodeRequest(video v: CoreVideo, in episodes: [CoreVideo], serie
     }
     guard let selected, admitted(), budget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return nil }
     let stream = selected.stream
-    let rawBase = groups.first(where: { $0.streams.contains(stream) })?.id
+    let rawBase = groups.first(where: { group in
+        (choice.addon?.isEmpty != false || group.addon.caseInsensitiveCompare(choice.addon ?? "") == .orderedSame)
+            && group.streams.contains(stream)
+    })?.id
     let base = rawBase.flatMap { URL(string: $0)?.scheme == nil ? nil : $0 }
     let bindingSucceeded = core.loadEnginePlayer(
         for: stream, videoId: v.id, libraryId: seriesId, base: base, resolvedURL: selected.ref?.url

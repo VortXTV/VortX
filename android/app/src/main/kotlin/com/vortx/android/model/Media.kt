@@ -737,6 +737,11 @@ data class Playable(
     val subtitleMetadata: SubtitleRequestMetadata = SubtitleRequestMetadata(),
     /** Exact device-selected torrent route, carried by its resolver only; never restored from an add-on URL. */
     val streamingServerRoute: com.vortx.android.engine.StreamingServerRoute? = null,
+    /// The remembered resolution floor an AUTOMATIC binge pick was chosen against. Non-null only for an
+    /// automatically picked next episode of a series with a recorded floor; the player checks the decoded
+    /// size against it once at the first frame ([com.vortx.android.player.BingeQualityAdmission]). Manual
+    /// picks, in-player source switches, movies and trailers carry null, so they are never judged.
+    val bingeQualityFloor: Int? = null,
 ) {
     override fun toString(): String =
         "Playable(url=${redactedTransportUrl(url)}, title=$title, viaStreamingServer=$viaStreamingServer, " +

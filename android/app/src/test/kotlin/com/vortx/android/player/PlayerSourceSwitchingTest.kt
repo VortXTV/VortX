@@ -23,6 +23,32 @@ import java.io.File
 
 class PlayerSourceSwitchingTest {
     @Test
+    fun automaticBingeHopsRespectActualTransportAndCarryTheOriginalFloor() {
+        val coordinator = PlayerSourceSwitchCoordinator()
+        val outer = coordinator.replaceOuterSession()
+        val current = StreamSource("first", "A", "Show 1080p", bingeGroup = "release")
+        val now = Playable("https://fixture.invalid/first", "Now", bingeQualityFloor = 1080)
+        val other = current.copy(id = "second")
+        fun switch(candidate: StreamSource, peer: Boolean, automatic: Boolean): PlayerSourceSwitchCompletion {
+            val state = beginPlayerSourceSwitch(PlayerSourceSwitchState(outer, now, current), candidate,
+                requireNotNull(coordinator.beginRequest(outer)), automatic)
+            val resolved = PlayerSourceSwitchResolution(
+                Playable("https://fixture.invalid/next", "Next", isTorrent = peer),
+                commitGate = PlayerSourceSwitchCommitGate(), commitAuthorityIsCurrent = { true }, commitAccepted = {})
+            return completePlayerSourceSwitch(state, requireNotNull(state.pendingSwitch), Result.success(resolved), 0L)
+                .also { resolved.discard() }
+        }
+        assertEquals(now, switch(other, peer = true, automatic = true).state.playable)
+        assertEquals(now, switch(other.copy(addon = "B"), peer = false, automatic = true).state.playable)
+        assertEquals(now, switch(other.copy(bingeGroup = "other"), peer = false, automatic = true).state.playable)
+        val admitted = switch(other, peer = false, automatic = true).state
+        assertEquals(other, admitted.currentSource)
+        assertEquals(1080, admitted.playable.bingeQualityFloor)
+        val manual = switch(other.copy(addon = "B"), peer = true, automatic = false).state.playable
+        assertTrue(manual.userForcedSource && manual.isTorrent && manual.bingeQualityFloor == null)
+    }
+
+    @Test
     fun `a pending replacement leaves another source and episode choice available to supersede it`() {
         assertTrue(playerReplacementChoiceEnabled(selected = false))
         assertFalse(playerReplacementChoiceEnabled(selected = true))

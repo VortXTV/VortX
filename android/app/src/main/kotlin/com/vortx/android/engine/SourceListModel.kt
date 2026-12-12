@@ -99,6 +99,9 @@ class SourceListModel(
         val contentId: String? = null, // canonical auxiliary target id
         val titleMatch: SourceTitleMatch.Target? = null, // the opened title, for the title-match filter (#172)
         val titleMatchThreshold: Int = 0, // SourcePreferencesStore.titleMatchThreshold; 0 = off
+        // Restrict only the automatic pick. The viewer can still choose any normally visible row.
+        val keepInstantSource: Boolean = false,
+        val automaticBinge: Boolean = false,
     )
 
     // ---- Binding + input setters ----
@@ -155,7 +158,7 @@ class SourceListModel(
         // This method is called by DetailViewModel on Main. Snapshot the preferences here before the background
         // assembly starts, matching Apple's main-actor snapshot and keeping SharedPreferences out of ranking.
         val sticky = if (ctx.streamId != null && ctx.metaId.isNotEmpty()) {
-            sourceSticky?.preference(ctx.metaId) ?: ctx.sticky
+            if (ctx.automaticBinge) ctx.sticky else sourceSticky?.preference(ctx.metaId) ?: ctx.sticky
         } else {
             null
         }
@@ -259,6 +262,10 @@ class SourceListModel(
         ctx.pin?.let { "${it.scope}:${it.pin.label}:${it.pin.bingeGroup}" },
         ctx.sticky?.addon,
         ctx.sticky?.bingeGroup,
+        ctx.sticky?.resolution,
+        ctx.sticky?.watchedClass,
+        ctx.keepInstantSource,
+        ctx.automaticBinge,
         ctx.unhealthyAddons.sorted().joinToString(","),
         ctx.prefs.cacheTag,
         ctx.directLinksOnly,
@@ -355,6 +362,8 @@ class SourceListModel(
                 providerPenalty = { addon -> addon.trim().lowercase() in ctx.unhealthyAddons },
                 prefs = ctx.prefs,
                 releases = releases,
+                keepInstantSource = ctx.keepInstantSource,
+                automaticBinge = ctx.automaticBinge,
             )
             val tiers = StreamRanking.tiers(ranked)
             val resolutionOptions = StreamRanking.resolutionOptions(ranked)

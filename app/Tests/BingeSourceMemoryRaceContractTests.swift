@@ -314,6 +314,14 @@ enum BingeSourceMemoryRaceContractTests {
                "the floor never moves the binge off the chosen add-on")
         expect(nextEpisode([group("Debrid", [ep720, ep480])], floor: 1080).first?.id == ep720.id,
                "with nothing at the floor, the best remaining release in the chosen add-on plays")
+        chosenAddonAnsweredKeepsTheBinge()
+        floorStaysInsideTheChosenAddon()
+        instantEpisodeNeverBingesOntoP2P()
+        automaticEpisodeAdmission()
+        for rung in [4000, 2160, 1440, 1080, 720, 576, 540, 480, 360, 0] {
+            expect(EpisodicAssetSanityPolicy.qualityStep(rung) == StreamRanking.resolutionTierStep(rung),
+                   "the first-frame quality floor and the failover quality cap share one ladder at \(rung)")
+        }
 
         // Sanity on the fixtures themselves (proves the real CoreStream decode + classification we rely on).
         expect(cometDirect1080.playableURL != nil && !cometDirect1080.isTorrent && !cometDirect1080.isYouTubeTrailer,
@@ -457,11 +465,12 @@ enum BingeSourceMemoryRaceContractTests {
             .joined(separator: "\n")
         let collector = (try? String(contentsOfFile: "app/SourcesShared/EpisodeSourceCollection.swift", encoding: .utf8)) ?? ""
         expect(callerSource.components(separatedBy: "EpisodeSourceCollection.collect(").count - 1 == 7
-               && collector.contains("deadlineExpired: ProcessInfo.processInfo.systemUptime >= deadline"),
+               && collector.contains("deadlineExpired: ProcessInfo.processInfo.systemUptime >= auxiliaryDeadline")
+               && collector.contains("let auxiliaryDeadline = min(deadline,"),
                "caller clock: episode/CW/refind collection uses an owned absolute settlement deadline")
         expect(!callerSource.contains("secondsSinceFirstPlayable"),
                "caller clock: no production raw settle loop retains the first-playable reset")
-        expect(callerSource.components(separatedBy: ".startedAt + SourceSettlementPolicy.maximumWait").count - 1 == 5
+        expect(callerSource.components(separatedBy: ".startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon:").count - 1 == 5
                && callerSource.contains("slotPolicy.settlementStartedAt")
                && collector.contains("deadline - ProcessInfo.processInfo.systemUptime"),
                "caller clock: raw requests and batch slot own an absolute settlement start")
@@ -470,9 +479,176 @@ enum BingeSourceMemoryRaceContractTests {
         ).count - 1
         expect(directDeadlineBreaks == 1 && collector.contains("timeoutNanoseconds: UInt64(remaining * 1_000_000_000)")
                && callerSource.contains("now - slotPolicy.startedAt >= slotPolicy.maximumDuration"),
-               "caller clock: every raw loop hard-stops on the same twenty-second request deadline")
+               "caller clock: the shared batch and direct loops retain their own hard deadlines")
 
         print(failures == 0 ? "\nALL PASS" : "\n\(failures) FAILURE(S)")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    /// Owner rule: when the add-on the viewer is watching answered with a row for the next episode, a row
+    /// from another add-on is never preferred, whatever its cache state, source type, resolution, opaque
+    /// group, add-on order or continuity text. The documented exceptions are the viewer's own explicit pin
+    /// and a known foreign-audio claim (binge language continuity, asserted above).
+    private static func chosenAddonAnsweredKeepsTheBinge() {
+        let chosen = (addon: Optional("AIOStreams"), bingeGroup: Optional("rel-A"))
+        let otherRelease = stream(#"{"infoHash":"\#(String(repeating: "a1", count: 20))","fileIdx":1,"name":"Show S02E16 480p","behaviorHints":{"bingeGroup":"rel-Z"}}"#)
+        let sameRelease = stream(#"{"url":"https://cdn.invalid/rel-a-720.mkv","name":"Show S02E16 720p WEB","behaviorHints":{"bingeGroup":"rel-A"}}"#)
+        let cachedHash = String(repeating: "b2", count: 20)
+        let cached2160 = stream(#"{"url":"https://debrid.invalid/rival-2160.mkv","infoHash":"\#(cachedHash)","name":"[RD+] Show S02E16 2160p","behaviorHints":{"bingeGroup":"rel-A"}}"#)
+        let usenet1080 = stream(#"{"url":"https://nzb.invalid/get/16","name":"Usenet Show S02E16 1080p WEB"}"#)
+        let hinted1080 = stream(#"{"url":"https://cdn.invalid/hinted-1080.mkv","name":"Show S02E16 1080p WEB","behaviorHints":{"bingeGroup":"debrid|1080"}}"#)
+        let rivals = [group("Debridio", [cached2160]), group("Usenet", [usenet1080]), group("Comet", [hinted1080])]
+        for addonOrder in [false, true] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            for chosenRow in [otherRelease, sameRelease] {
+                for groups in [rivals + [group("AIOStreams", [chosenRow])], [group("AIOStreams", [chosenRow])] + rivals] {
+                    let ranked = StreamRanking.rankedCandidates(groups, continuity: "show 1080p web", binge: "debrid|1080",
+                        pin: nil, sticky: chosen, stickyAuthoritative: false, preserveChosenRelease: true,
+                        desiredAudioLanguage: "en", qualityFloor: 1080, providerPenalty: { (_: String) -> Bool in false },
+                        debridCachedHashes: [cachedHash])
+                    expect(ranked.first?.id == chosenRow.id,
+                           "owner rule: the chosen add-on's \(chosenRow.id == sameRelease.id ? "same" : "other") release leads every other add-on, addonOrder=\(addonOrder)")
+                    expect(StreamRanking.best(groups, continuity: "show 1080p web", binge: "debrid|1080", sticky: chosen,
+                                              stickyAuthoritative: false, preserveChosenRelease: true,
+                                              desiredAudioLanguage: "en", qualityFloor: 1080,
+                                              debridCachedHashes: [cachedHash])?.id == chosenRow.id,
+                           "owner rule: the advance picks the same chosen add-on row, addonOrder=\(addonOrder)")
+                }
+            }
+            let both = StreamRanking.rankedCandidates(rivals + [group("AIOStreams", [otherRelease, sameRelease])],
+                continuity: nil, sticky: chosen, stickyAuthoritative: false, preserveChosenRelease: true,
+                desiredAudioLanguage: "en", qualityFloor: 1080, debridCachedHashes: [cachedHash])
+            expect(both.prefix(2).map(\.id) == [sameRelease.id, otherRelease.id],
+                   "owner rule: inside the chosen add-on the chosen release leads, then its other releases, addonOrder=\(addonOrder)")
+            let absent = StreamRanking.rankedCandidates(rivals, continuity: nil, sticky: chosen, stickyAuthoritative: false,
+                preserveChosenRelease: true, desiredAudioLanguage: "en", qualityFloor: 1080, debridCachedHashes: [cachedHash])
+            expect(absent.count == 3, "owner rule: with the chosen add-on silent, every other add-on stays available")
+        }
+        SourcePreferences.stub = StubPrefs()
+    }
+
+    /// T9 (RC4 latent risk): the label floor reorders rows only inside the chosen add-on. With the chosen add-on
+    /// silent, a raw "1080p" torrent must not climb over a cached debrid 720p row on its label alone; the
+    /// source-type tier and cache order decide.
+    private static func floorStaysInsideTheChosenAddon() {
+        let debridHash = String(repeating: "d4", count: 20)
+        let debrid720 = stream(#"{"url":"https://debrid.invalid/b-720.mkv","infoHash":"\#(debridHash)","name":"[RD+] Show S01E05 720p WEB"}"#)
+        let raw1080 = stream(#"{"infoHash":"\#(String(repeating: "c3", count: 20))","fileIdx":4,"name":"Show S01E05 1080p WEB"}"#)
+        for addonOrder in [false, true] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            for groups in [[group("B", [debrid720]), group("C", [raw1080])], [group("C", [raw1080]), group("B", [debrid720])]] {
+                let absent = StreamRanking.rankedCandidates(groups, continuity: nil,
+                    sticky: (addon: Optional("A"), bingeGroup: nil), stickyAuthoritative: false,
+                    preserveChosenRelease: true, qualityFloor: 1080)
+                if !addonOrder {
+                    expect(absent.first?.id == debrid720.id,
+                           "T9: chosen add-on absent, a cached debrid 720p row beats a raw 1080p torrent despite the 1080 floor")
+                }
+                expect(absent.count == 2, "T9: the floor is a preference, both rows stay available, addonOrder=\(addonOrder)")
+                let chosenC = StreamRanking.rankedCandidates(groups, continuity: nil,
+                    sticky: (addon: Optional("C"), bingeGroup: nil), stickyAuthoritative: false,
+                    preserveChosenRelease: true, qualityFloor: 1080)
+                expect(chosenC.first?.id == raw1080.id,
+                       "T9: when C is the chosen add-on its row still leads, addonOrder=\(addonOrder)")
+            }
+        }
+        SourcePreferences.stub = StubPrefs()
+    }
+
+    private static func automaticEpisodeAdmission() {
+        let preferred = (addon: Optional("A"), bingeGroup: Optional("pack"))
+        let best = stream(#"{"url":"https://cdn.invalid/ep5","name":"Show 1080p","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let alternate = stream(#"{"url":"https://cdn.invalid/alternate","name":"Show 1080p","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let smaller = stream(#"{"url":"https://cdn.invalid/lower","name":"Show 720p","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let wrong = stream(#"{"url":"https://cdn.invalid/other","name":"Show 4K","behaviorHints":{"bingeGroup":"other"}}"#)
+        let unknown = stream(#"{"url":"https://cdn.invalid/unknown","name":"Show","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let raw = stream(#"{"infoHash":"\#(String(repeating: "c3", count: 20))","fileIdx":5,"name":"[RD+] Show 1080p","behaviorHints":{"bingeGroup":"pack"}}"#)
+        expect(StreamRanking.isPeerToPeer(raw), "a cache marker alone never proves a hash resolved")
+        for addonOrder in [true, false] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            func strict(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
+                StreamRanking.rankedCandidates(groups, continuity: nil, pin: ResolvedPin(addon: "B"),
+                    sticky: preferred, preserveChosenRelease: true, desiredAudioLanguage: "en",
+                    qualityFloor: 1080, keepInstantSource: true, strictEpisode: true,
+                    providerPenalty: { $0 == "A" })
+            }
+            let rivals = [group("B", [best]), group("A", [wrong, smaller])]
+            expect(strict(rivals).isEmpty, "absent supplier/release or lower label leaves a manual choice")
+            let good = [group("a", [smaller, best, alternate, wrong, unknown])]
+            let candidates = strict(good)
+            expect(Set(candidates.map(\.id)) == Set([best.id, alternate.id, unknown.id]),
+                   "only the chosen release at or above the floor or unlabelled remains")
+            let held = StreamRanking.episodeAlternatives(good, ranked: candidates, selected: best, chosenAddon: "A")
+            expect(Set(held.flatMap(\.streams).map(\.id)) == Set([alternate.id, unknown.id]),
+                   "the first frame can retry an eligible direct link before live rows arrive")
+            let directOnly = StreamRanking.automaticEpisodeGroups([group("A", [raw, smaller, best])],
+                sticky: preferred, qualityFloor: 1080, keepInstantSource: true, allowDebridResolution: false)
+            expect(directOnly.flatMap(\.streams) == [best], "synchronous failover cannot open a raw hash")
+        }
+        SourcePreferences.stub = StubPrefs()
+    }
+
+    /// Generic ranking orders candidates for callers that do not request episode admission.
+    /// Only the resolver can tell whether the debrid service supplied a playable URL.
+    private static func instantEpisodeNeverBingesOntoP2P() {
+        let debridHash = String(repeating: "d4", count: 20)
+        let rawHash = String(repeating: "c3", count: 20)
+        let debrid720 = stream(#"{"url":"https://debrid.invalid/b-720.mkv","infoHash":"\#(debridHash)","name":"[RD+] Show S01E05 720p WEB"}"#)
+        let raw1080 = stream(#"{"infoHash":"\#(rawHash)","fileIdx":4,"name":"Show S01E05 1080p WEB"}"#)
+        let raw720 = stream(#"{"infoHash":"\#(String(repeating: "e5", count: 20))","fileIdx":4,"name":"Show S01E05 720p WEB"}"#)
+        let usenet720 = stream(#"{"url":"https://nzb.invalid/get/5","name":"Usenet Show S01E05 720p WEB"}"#)
+        let direct480 = stream(#"{"url":"https://cdn.invalid/s01e05-480.mkv","name":"Show S01E05 480p WEB"}"#)
+        expect(StreamRanking.isPeerToPeer(raw1080) && !StreamRanking.isPeerToPeer(debrid720)
+               && !StreamRanking.isPeerToPeer(usenet720) && !StreamRanking.isPeerToPeer(direct480),
+               "source class: only a raw torrent is peer to peer; debrid, usenet and direct HTTP are not")
+        expect(!StreamRanking.isPeerToPeer(raw1080, debridCachedHashes: [rawHash]),
+               "source class: a raw torrent the viewer's debrid service holds cached is not peer to peer")
+        func rank(_ groups: [CoreStreamSourceGroup], chosen: String?, keep: Bool,
+                  cached: Set<String> = []) -> [CoreStream] {
+            StreamRanking.rankedCandidates(groups, continuity: "show 1080p web",
+                sticky: (addon: chosen, bingeGroup: nil), stickyAuthoritative: false, preserveChosenRelease: true,
+                qualityFloor: 1080, keepInstantSource: keep, debridCachedHashes: cached)
+        }
+        func pick(_ groups: [CoreStreamSourceGroup], chosen: String?, keep: Bool,
+                  cached: Set<String> = []) -> CoreStream? {
+            StreamRanking.best(groups, continuity: "show 1080p web", sticky: (addon: chosen, bingeGroup: nil),
+                stickyAuthoritative: false, preserveChosenRelease: true, qualityFloor: 1080,
+                keepInstantSource: keep, debridCachedHashes: cached)
+        }
+        for addonOrder in [false, true] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            for incident in [[group("B", [debrid720]), group("C", [raw1080])], [group("C", [raw1080]), group("B", [debrid720])]] {
+                expect(rank(incident, chosen: "A", keep: true).first?.id == debrid720.id,
+                       "incident shape: chosen add-on absent, watched debrid, the debrid 720p row wins over a raw 1080p torrent, addonOrder=\(addonOrder)")
+                expect(pick(incident, chosen: "A", keep: true)?.id == debrid720.id,
+                       "incident shape: the advance picks the same debrid row, addonOrder=\(addonOrder)")
+                expect(rank(incident, chosen: "C", keep: true).first?.id == debrid720.id,
+                       "source class beats the chosen add-on: its raw torrent yields to another add-on's debrid row, addonOrder=\(addonOrder)")
+                expect(rank(incident, chosen: "C", keep: false).first?.id == raw1080.id,
+                       "watched P2P (or no class): the chosen add-on's raw torrent still leads, addonOrder=\(addonOrder)")
+                expect(rank(incident, chosen: "C", keep: true).last?.id == raw1080.id,
+                       "the raw torrent stays reachable for the failure ladder, addonOrder=\(addonOrder)")
+                let pinned = StreamRanking.rankedCandidates(incident, continuity: nil, pin: ResolvedPin(addon: "C"),
+                    sticky: (addon: Optional("C"), bingeGroup: nil), stickyAuthoritative: false,
+                    preserveChosenRelease: true, qualityFloor: 1080, keepInstantSource: true)
+                expect(pinned.first?.id == debrid720.id,
+                       "a pinned add-on's raw torrent still yields to a non-P2P row after a non-P2P episode, addonOrder=\(addonOrder)")
+            }
+            let torrentsOnly = [group("C", [raw1080]), group("D", [raw720])]
+            expect(rank(torrentsOnly, chosen: "A", keep: true).count == 2
+                   && pick(torrentsOnly, chosen: "A", keep: true).map { $0.isTorrent } == true,
+                   "with only torrents available a torrent may still be picked, addonOrder=\(addonOrder)")
+            expect(rank([group("C", [raw1080]), group("U", [usenet720])], chosen: "C", keep: true).first?.id == usenet720.id,
+                   "usenet counts as non-P2P, addonOrder=\(addonOrder)")
+            expect(rank([group("C", [raw1080]), group("H", [direct480])], chosen: "C", keep: true).first?.id == direct480.id,
+                   "direct HTTP counts as non-P2P, addonOrder=\(addonOrder)")
+            expect(rank([group("C", [raw1080]), group("B", [debrid720])], chosen: "C", keep: true, cached: [rawHash]).first?.id == raw1080.id,
+                   "a raw torrent the debrid service holds cached keeps the chosen add-on in front, addonOrder=\(addonOrder)")
+        }
+        SourcePreferences.stub = StubPrefs()
     }
 }

@@ -4,6 +4,7 @@ struct CoreStream: Sendable {
     let name: String
     let url: String?
     let isUsenet: Bool
+    var isTorrent = false
     func playableURL(isEpisode: Bool) -> URL? { url.flatMap(URL.init(string:)) }
 }
 struct DebridEpisode: Sendable { let season: Int; let episode: Int }
@@ -32,6 +33,19 @@ struct DebridPlaybackRef: Sendable { let url: URL }
         let bad = CoreStream(name: "chosen-nzb", url: "https://example.invalid/file.nzb", isUsenet: true)
         let good = CoreStream(name: "alternate-video", url: "https://example.invalid/video.mkv", isUsenet: false)
         let backend = DebridCoordinator.shared
+        let hash = CoreStream(name: "[RD+] claimed cached", url: "http://localhost/file", isUsenet: false, isTorrent: true)
+        let episode = DebridEpisode(season: 1, episode: 2)
+        let rawOnly = await iOSResolveRankedEpisodeCandidate([hash], episode: episode, requireInstant: true)
+        precondition(rawOnly == nil, "a missing debrid link must never fall back to P2P")
+        let usable = await iOSResolveRankedEpisodeCandidate([hash, good], episode: episode, requireInstant: true)
+        precondition(usable?.stream.name == good.name, "a failed hash must leave the next eligible link reachable")
+        let explicit = await iOSResolveRankedEpisodeCandidate([hash], episode: episode)
+        precondition(explicit?.stream.isTorrent == true, "unrestricted choices still allow torrents")
+        backend.resolved[hash.name] = URL(string: "https://example.invalid/cached.mkv")!
+        let cached = await iOSResolveRankedEpisodeCandidate([hash], episode: episode, requireInstant: true)
+        precondition(cached?.url == backend.resolved[hash.name], "only the resolved debrid link may play")
+        backend.calls = []
+        backend.resolved = [:]
         let result = await iOSResolveRankedEpisodeCandidate([bad, good], episode: .init(season: 1, episode: 2))
         precondition(result?.index == 1 && result?.stream.name == good.name)
         precondition(result?.url == URL(string: good.url!))

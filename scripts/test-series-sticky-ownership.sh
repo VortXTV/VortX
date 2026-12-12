@@ -51,8 +51,8 @@ for fixture in ProviderHealthConcurrencyTests BingeLanguageContinuityTests; do
   /usr/bin/nice -n 15 node "$sticky_owner_supervisor" check "$sticky_owner_test_dir/$fixture.runtime-process.json" 0 normal-exit
 done
 
-sticky_owner_cases=(SNAPSHOT CURRENT PREFERENCE RECORD AUDIO ADMISSION)
-sticky_owner_members=(snapshot currentSnapshot preference record recordAudio admits)
+sticky_owner_cases=(SNAPSHOT CURRENT PREFERENCE RECORD AUDIO ADMISSION WATCHED)
+sticky_owner_members=(snapshot currentSnapshot preference record recordAudio admits recordWatchedClass)
 for ((sticky_owner_index=0; sticky_owner_index<${#sticky_owner_cases[@]}; sticky_owner_index++)); do
   probe=${sticky_owner_cases[$sticky_owner_index]}
   member=${sticky_owner_members[$sticky_owner_index]}

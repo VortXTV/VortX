@@ -169,8 +169,13 @@ object StreamRanking {
         providerPenalty: ((String) -> Boolean)? = null,
         prefs: SourcePrefsSnapshot = installedReading,
         releases: UsenetReleaseMemory.Snapshot = installedReleases,
+        keepInstantSource: Boolean = false,
+        automaticBinge: Boolean = keepInstantSource,
     ): StreamSource? {
-        val filtered = applyUserFilters(groups, prefs)
+        val filtered = applyUserFilters(
+            if (automaticBinge || keepInstantSource) bingeGroups(groups, sticky, keepInstantSource) else groups,
+            prefs,
+        )
         if (prefs.useAddonOrder) {
             if (pin != null) firstPinned(filtered, pin)?.let { return it }
             return firstPlayable(filtered, releases)
@@ -179,7 +184,7 @@ object StreamRanking {
         val hasBinge = !binge.isNullOrEmpty()
         val hasSticky = !sticky?.addon.isNullOrEmpty() || !sticky?.bingeGroup.isNullOrEmpty()
         if (!hasHint && !hasBinge && pin == null && !hasSticky && providerPenalty == null) {
-            return best(groups, prefs, pin, releases)
+            return best(filtered, prefs, pin, releases)
         }
         return playablePairs(filtered).maxByOrNull {
             score(it.stream, prefs) +
@@ -203,8 +208,13 @@ object StreamRanking {
         providerPenalty: ((String) -> Boolean)? = null,
         prefs: SourcePrefsSnapshot = installedReading,
         releases: UsenetReleaseMemory.Snapshot = installedReleases,
+        keepInstantSource: Boolean = false,
+        automaticBinge: Boolean = keepInstantSource,
     ): List<StreamSource> {
-        val filtered = applyUserFilters(groups, prefs)
+        val filtered = applyUserFilters(
+            if (automaticBinge || keepInstantSource) bingeGroups(groups, sticky, keepInstantSource) else groups,
+            prefs,
+        )
         val pairs = playablePairs(filtered)
         val ordered: List<StreamSource> = if (prefs.useAddonOrder) {
             val inOrder = knownDeadLast(pairs.map { it.stream }, releases)
@@ -419,6 +429,35 @@ object StreamRanking {
     }
 
     private data class PlayablePair(val addon: String, val stream: StreamSource)
+
+    /** Apply continuity before pins, source type weights, add-on order and retry deduplication.
+     * A missing match returns control to the viewer. Manual lists never go through this filter.
+     * Unknown labels can still be checked by the player after the first frame.
+     */
+    fun admitsBingeSource(
+        source: StreamSource,
+        addon: String,
+        sticky: SeriesSourceSticky.Preference?,
+        keepInstantSource: Boolean,
+    ): Boolean {
+        if ((keepInstantSource || sticky?.keepsInstantSource == true) && isPeerToPeer(source)) return false
+        val wanted = sticky?.addon?.trim()?.takeIf { it.isNotEmpty() }
+        if (wanted != null && (!wanted.equals(addon.trim(), true) || !wanted.equals(source.addon.trim(), true))) return false
+        val group = sticky?.bingeGroup?.takeIf { it.isNotBlank() }
+        if (group != null && source.bingeGroup != group) return false
+        val floor = sticky?.resolution ?: return true
+        val label = knownResolution(source) ?: return true
+        return label >= floor
+    }
+
+    private fun bingeGroups(
+        groups: List<StreamGroup>,
+        sticky: SeriesSourceSticky.Preference?,
+        keepInstantSource: Boolean,
+    ): List<StreamGroup> = groups.mapNotNull { group ->
+        val accepted = group.streams.filter { admitsBingeSource(it, group.addon, sticky, keepInstantSource) }
+        if (accepted.isEmpty()) null else group.copy(streams = accepted)
+    }
 
     // ---- Display helpers (labels the source UI renders) ----
 
@@ -704,6 +743,12 @@ object StreamRanking {
     /// Whether a source plays instantly (debrid-cached / direct), parsing the quality text for the caller.
     /// Mirrors Apple `isCachedSource`.
     fun isCachedSource(s: StreamSource): Boolean = isCached(s, qualityText(s))
+
+    /// A raw torrent that would play peer to peer: no add-on link, and not marked cached by the viewer's debrid
+    /// service (a confirmed-cached hash resolves through debrid at play time). Cached and uncached debrid
+    /// links, usenet, media servers and direct HTTP are never peer to peer. The binge source-class rule keys on
+    /// it. Mirrors Apple `isPeerToPeer`.
+    fun isPeerToPeer(s: StreamSource): Boolean = s.isTorrent && !isCachedSource(s)
 
     /// The resolution tier of the best CACHED (instant) playable source across the loaded groups, or 0 when
     /// nothing cached is loaded yet. The auto-failover uses this as the ceiling reference. Mirrors Apple

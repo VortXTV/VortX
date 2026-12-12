@@ -88,15 +88,26 @@ struct AddonDescriptor: Decodable { let transportUrl: String; let manifest: Addo
         torBox.begin(target); sourceIndex.begin(target)
     }
 }
+/// Captures the collector's diagnostics lines; the production log writes them to disk.
+final class DiagnosticsCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [String] = []
+    func append(_ line: String) { lock.lock(); stored.append(line); lock.unlock() }
+    func drain() -> [String] { lock.lock(); defer { stored.removeAll(); lock.unlock() }; return stored }
+}
+enum DiagnosticsLog {
+    static let capture = DiagnosticsCapture()
+    static func log(_ category: String, _ message: String) { capture.append("[\(category)] \(message)") }
+}
 actor FetchProbe {
     var active = 0, peak = 0
     var starts: [String] = []
-    func fetch(_ source: StreamSource, episode: String, timeout: TimeInterval) async -> CoreStreamSourceGroup? {
+    func fetch(_ source: StreamSource, episode: String, timeout: TimeInterval) async -> EpisodeSourceCollection.Reply {
         active += 1; peak = max(peak, active); starts.append(source.name)
         defer { active -= 1 }
-        do { try await Task.sleep(for: .milliseconds(source.name == "0" ? 70 : 5)) } catch { return nil }
-        guard source.name != "failure" else { return nil }
-        return .init(id: source.base, addon: source.name, streams: [.init(id: episode)])
+        do { try await Task.sleep(for: .milliseconds(source.name == "0" ? 70 : 5)) } catch { return .failed }
+        guard source.name != "failure" else { return .failed }
+        return .answered(statusCode: 200, group: .init(id: source.base, addon: source.name, streams: [.init(id: episode)]))
     }
 }
 
@@ -196,6 +207,7 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let preload = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "7",
             deadline: ProcessInfo.processInfo.systemUptime + 1, fetch: fetch)
         check(Array(result.prefix(8)) == preload, "preload and fallback share exact ordered raw candidates")
+        await wantedAddonOutlivesBatch(check)
 
         FixtureAuxiliary.neverSettles = true
         let started = ProcessInfo.processInfo.systemUptime
@@ -357,6 +369,93 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let explicitLines = (player + tv + ios + source("app/SourcesTV/TVEpisodePanel.swift")).components(separatedBy: "\n")
             .filter { $0.contains("for: ") && $0.contains("videoId:") }
         check(explicitLines.count == 10 && explicitLines.allSatisfy { $0.contains("libraryId:") }, "every owned explicit episode binding carries its exact library identity")
+    }
+
+    /// The remembered add-on is often an aggregator that answers after the shared batch (16 to 36 s in the
+    /// S2E15 incident load). Scaled down: the batch is 0.3 s and the remembered add-on answers at 0.9 s.
+    @MainActor static func wantedAddonOutlivesBatch(_ check: (Bool, String) -> Void) async {
+        let sources = ["Wanted", "R1", "R2"].map { (name: String) -> StreamSource in
+            StreamSource(base: "https://late.invalid/\(name)", name: name)
+        }
+        let late = lateFetch(wanted: .milliseconds(900))
+        _ = DiagnosticsLog.capture.drain()
+        let started = ProcessInfo.processInfo.systemUptime
+        let groups = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "wanted",
+            deadline: started + 20, fetchBudget: 0.3, fetch: late)
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        let rows = groups.flatMap(\.streams).map(\.id)
+        check(rows.contains("rel-A"), "the wanted add-on answering after the batch budget still contributes")
+        check(rows.contains("R1-E8"), "a fast add-on inside the batch still contributes beside the wanted add-on")
+        check(!rows.contains("R2-E8"), "a non-wanted add-on answering after the batch budget is still dropped")
+        check(groups.map(\.addon) == ["Wanted", "R1"], "the wanted add-on's late rows keep account order")
+        check(elapsed < 3, "collection ends when the wanted add-on answers, not at the end of its window")
+        let answered = DiagnosticsLog.capture.drain()
+        check(answered.count == 1 && answered[0].contains("outcome=rows:1") && answered[0].contains("window=extended")
+              && answered[0].contains("addon=\(VXProbeRedaction.identityToken("wanted"))")
+              && answered[0].contains("target=\(VXProbeRedaction.identityToken("E8"))") && answered[0].contains("attempt=1"),
+              "one wanted add-on line per collection names its rows and extended window by token")
+        check(!answered.joined().lowercased().contains("=wanted") && !answered.joined().contains("late.invalid")
+              && !answered.joined().contains("E8"), "the wanted add-on line never carries the add-on name, address or episode")
+
+        // The window is bounded by the attempt deadline less the reserve: 1.2 s to the deadline less a 0.4 s
+        // reserve leaves 0.8 s, so an answer at 2 s is dropped there and logged as a timeout.
+        let boundedStart = ProcessInfo.processInfo.systemUptime
+        let bounded = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Wanted",
+            deadline: boundedStart + 1.2, fetchBudget: 0.3, wantedAddonReserve: 0.4, fetch: lateFetch(wanted: .seconds(2)))
+        let boundedElapsed = ProcessInfo.processInfo.systemUptime - boundedStart
+        check(bounded.map(\.addon) == ["R1"] && boundedElapsed > 0.6 && boundedElapsed < 1.5,
+              "the wanted add-on waits past the batch but is dropped at the deadline less the resolution reserve")
+        check(DiagnosticsLog.capture.drain().first?.contains("outcome=timeout window=extended budgetMs=") == true,
+              "a wanted add-on cut by its own window logs a timeout")
+
+        // No reserve keeps the remembered add-on inside the batch (the cold path): it is cut with the batch.
+        let cold = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetchBudget: 0.3, wantedAddonReserve: nil, fetch: late)
+        check(cold.map(\.addon) == ["R1"], "without a reserve the wanted add-on stays inside the shared batch")
+        check(DiagnosticsLog.capture.drain().first?.contains("outcome=batchCut window=batch") == true,
+              "a wanted add-on cut by the shared batch says so")
+
+        // A window that does not outlast the batch leaves the batch unchanged.
+        let short = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 0.5, fetchBudget: 0.3, wantedAddonReserve: 0.4, fetch: late)
+        check(short.map(\.addon) == ["R1"] && DiagnosticsLog.capture.drain().first?.contains("window=batch") == true,
+              "a reserve that leaves less than the batch keeps the wanted add-on in the batch")
+
+        let refused: EpisodeSourceCollection.Fetch = { (source: StreamSource, episode: String, _: TimeInterval) async -> EpisodeSourceCollection.Reply in
+            source.name == "Wanted" ? .answered(statusCode: 503, group: nil)
+                : .answered(statusCode: 200, group: .init(id: source.base, addon: source.name, streams: [.init(id: "\(source.name)-\(episode)")]))
+        }
+        _ = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Wanted",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetch: refused)
+        check(DiagnosticsLog.capture.drain().first?.contains("outcome=http:503") == true, "a refusing wanted add-on logs its HTTP status")
+        _ = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Missing",
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetch: refused)
+        check(DiagnosticsLog.capture.drain().first?.contains("outcome=notInstalled") == true,
+              "a remembered add-on missing from the account logs notInstalled")
+        _ = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: nil,
+            deadline: ProcessInfo.processInfo.systemUptime + 20, fetch: refused)
+        check(DiagnosticsLog.capture.drain().isEmpty, "no remembered add-on means no wanted add-on line")
+
+        check(NextEpisodePreparationBudget.attemptTimeout - NextEpisodePreparationBudget.wantedAddonResolutionReserve >= 40,
+              "a 36-second aggregator response fits before the playback-link reserve")
+        check(NextEpisodePreparationBudget.wantedAddonResolutionReserve > 0
+              && NextEpisodePreparationBudget.attemptTimeout - NextEpisodePreparationBudget.wantedAddonResolutionReserve
+                 > NextEpisodePreparationBudget.addonFetchBudget,
+              "a full attempt gives the remembered add-on longer than the shared batch")
+        check(NextEpisodePreparationBudget.wantedAddonWindow(batch: 14, untilDeadline: 34, reserve: 10) == 24
+              && NextEpisodePreparationBudget.wantedAddonWindow(batch: 14, untilDeadline: 20, reserve: 10) == nil
+              && NextEpisodePreparationBudget.wantedAddonWindow(batch: 14, untilDeadline: 34, reserve: nil) == nil,
+              "the remembered add-on window is the attempt deadline less the reserve, only when it outlasts the batch")
+    }
+
+    /// R1 answers at 10 ms; Wanted answers with its release `rel-A` and R2 with its own row after `wanted`.
+    static func lateFetch(wanted: Duration) -> EpisodeSourceCollection.Fetch {
+        { (source: StreamSource, episode: String, _: TimeInterval) async -> EpisodeSourceCollection.Reply in
+            let delay: Duration = source.name == "R1" ? .milliseconds(10) : wanted
+            do { try await Task.sleep(for: delay) } catch { return .failed }
+            let row = source.name == "Wanted" ? "rel-A" : "\(source.name)-\(episode)"
+            return .answered(statusCode: 200, group: CoreStreamSourceGroup(id: source.base, addon: source.name, streams: [.init(id: row)]))
+        }
     }
 
     @MainActor static func metadataFixtures(_ check: (Bool, String) -> Void) async {

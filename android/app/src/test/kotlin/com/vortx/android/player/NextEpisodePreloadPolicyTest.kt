@@ -128,7 +128,8 @@ class NextEpisodePreloadPolicyTest {
         assertTrue(policy.warmFailed(first))
         assertFalse(policy.isReady(first))
         assertNull(policy.evaluate(first, 250_000L, 400_000L, nowMs = 2L))
-        val credits = requireNotNull(policy.evaluate(first, 300_000L, 400_000L, nowMs = 3L))
+        assertNull(policy.evaluate(first, 300_000L, 400_000L, nowMs = 3L))
+        val credits = requireNotNull(policy.evaluate(first, 330_000L, 400_000L, nowMs = 4L))
 
         assertEquals(AttemptKind.NEAR_CREDITS, credits.kind)
         assertFalse(policy.warmFailed(first))

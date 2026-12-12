@@ -64,6 +64,36 @@ class PreparedEpisodeSlotTest {
         override fun close() { if (!adopted && current) { current = false; closes++ } }
     }
 
+    @Test fun instantPlaybackRejectsResolvedPeerBeforeWarmingAndReleasesExactlyOnce() = runTest {
+        val preparation = Preparation()
+        preparation.resolveAction = { Playable("http://fixture.invalid/resolved", "Claimed cached", isTorrent = true,
+            playbackLease = AutoCloseable { preparation.leaseCloses++ }) }
+        var warms = 0
+        val slot = PreparedEpisodeSlot<Long>({ true }, warmTorrent = { warms++; true })
+        assertFalse(slot.prepare(slot.begin(1), "episode-2", preparation, { preparation.source },
+            admitResolved = { !it.isTorrent }))
+        assertEquals(0, warms)
+        assertFalse(slot.hasReady("episode-2"))
+        slot.invalidate()
+        assertEquals(1, preparation.leaseCloses)
+        assertEquals(1, preparation.closes)
+    }
+
+    @Test fun aRawTorrentIsNeverReadyUntilItsExactTransportPassesTheWarm() = runTest {
+        for (fast in listOf(true, false)) {
+            val preparation = Preparation()
+            preparation.resolveAction = { Playable("http://fixture.invalid/file", "Raw", isTorrent = true,
+                playbackLease = AutoCloseable { preparation.leaseCloses++ }) }
+            var warmed = ""
+            val slot = PreparedEpisodeSlot<Long>({ true }, warmTorrent = { warmed = it.url; fast })
+            assertEquals(fast, slot.prepare(slot.begin(1), "episode-2", preparation, { preparation.source }))
+            assertEquals("http://fixture.invalid/file", warmed)
+            assertEquals(fast, slot.hasReady("episode-2"))
+            slot.invalidate()
+            assertEquals(1, preparation.leaseCloses)
+        }
+    }
+
     @Test fun automaticAndManualPreparedHandoffsConsumeOnceWithoutNewProviderOrResolverCalls() = runBlocking {
         for (automatic in listOf(false, true)) {
             val slot = PreparedEpisodeSlot<Long>({ it == 1L })

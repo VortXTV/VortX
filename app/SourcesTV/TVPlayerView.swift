@@ -343,6 +343,7 @@ struct TVPlayerView: View {
             manualSourceToRemember = nil
             invalidateNextEpisodePreparation(reason: "accepted manual source")
         }
+        rememberWatchedSourceClass(seriesKey: key)
         refreshTracks()
         if !appliedAutoTracks, !audioTracks.isEmpty {
             appliedAutoTracks = true
@@ -352,6 +353,28 @@ struct TVPlayerView: View {
            pendingAutomaticAudioLanguage == nil || TrackSelector.matches(selected.lang, pendingAutomaticAudioLanguage ?? "") {
             rememberSeriesAudio(selected.lang, explicit: false)
         }
+    }
+
+    /// The owner's source-class rule: remember whether the episode that just rendered plays peer to peer, so the
+    /// next automatic binge pick keeps a non-P2P series off raw torrents. A downloaded file says nothing about it.
+    private func rememberWatchedSourceClass(seriesKey key: String) {
+        guard downloadedPlayback == nil else { return }
+        let observed = SeriesSourceSticky.watchedClass(
+            isTorrent: currentStream?.isTorrent == true, debridResolved: curDebridRef != nil,
+            servedByTorrentEngine: currentTorrentHash != nil
+        )
+        let summary = coordinator.player?.mediaSummary()
+        let decoded = EpisodicAssetSanityPolicy.decodedFloor(
+            width: summary?.width ?? 0, height: summary?.height ?? 0
+        )
+        let stream = currentStream
+        guard SeriesSourceSticky.recordWatchedClass(
+            seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,
+            decodedResolution: decoded, addon: stream.flatMap { addonName(for: $0) },
+            bingeGroup: stream?.behaviorHints?.bingeGroup
+        ) else { return }
+        invalidateNextEpisodePreparation(reason: "watched source class changed")
+        DiagnosticsLog.log("binge", "accepted continuity class=\(observed.rawValue) manualSource=\(currentPickWasExplicit)")
     }
 
     private func admitIncomingEpisodeAudio(loadToken: PlayerLoadToken) -> Bool {
@@ -767,6 +790,8 @@ struct TVPlayerView: View {
     /// True while the INITIAL source is a Continue-Watching resume (see startedFromResume). Cleared once the
     /// player switches to any other source, so only the first stored-link attempt gets resume-hop treatment.
     @State private var currentPlaybackIsResume = false
+    /// One automatic quality replacement per episode, including any language retry of that advance.
+    @State private var qualityFloorHopUsed = false
     /// Compatibility receipt for the former Continue-Watching-only recovery path. The real gate is now the
     /// joinable `nativeDebridFreshLinkRecovery` transaction, which applies to every native-debrid mount.
     @State private var resumeSourceReresolved = false
@@ -2020,9 +2045,14 @@ struct TVPlayerView: View {
             handleRejectedEpisodicAsset(loadToken: loadToken)
             return false
         }
-        switch assetSanityAttempt.acceptIncompleteEvidence(owner: loadToken) {
+        let outcome = assetSanityAttempt.acceptIncompleteEvidence(owner: loadToken)
+        switch outcome {
         case .accepted, .settled(.accept):
             cancelAssetSanityObservationDeadline()
+            if latest == .accepted || outcome == .accepted,
+               hopIfBelowQualityFloor(loadToken: loadToken, metadata: nil) {
+                return false
+            }
             if pendingAdvance != nil {
                 recheckParkedAssetAfterTelemetry(loadToken: loadToken)
                 return pendingAdvance == nil && committedLoadToken == loadToken && hasStartedPlaying
@@ -2056,10 +2086,13 @@ struct TVPlayerView: View {
         guard loadToken == coordinator.player?.activeLoadToken,
               (loadToken == committedLoadToken ||
                (pendingAdvance?.issued == true && pendingAdvance?.loadToken == loadToken)) else { return false }
-        switch assetSanityAttempt.evaluate(
+        let outcome = assetSanityAttempt.evaluate(
             owner: loadToken,
-            evidence: assetSanityEvidence(loadToken: loadToken, metadata: metadata)
-        ) {
+            evidence: assetSanityEvidence(loadToken: loadToken, metadata: metadata),
+            awaitingPicture: !currentPickWasExplicit && !currentPlaybackIsResume
+                && seriesStickyKey.flatMap { SeriesSourceSticky.currentSnapshot(for: $0).resolution } != nil
+        )
+        switch outcome {
         case .stale:
             return false
         case .waiting, .settled(.wait):
@@ -2067,6 +2100,9 @@ struct TVPlayerView: View {
             return true
         case .accepted, .settled(.accept):
             cancelAssetSanityObservationDeadline()
+            if outcome == .accepted, hopIfBelowQualityFloor(loadToken: loadToken, metadata: metadata) {
+                return false
+            }
             if publishStartEffects, pendingAdvance == nil {
                 publishAssetSanityStartEffectsIfNeeded(
                     loadToken: loadToken, position: position
@@ -2168,6 +2204,60 @@ struct TVPlayerView: View {
             core.reportProgress(timeSeconds: position, durationSeconds: historyDuration,
                                 target: playbackMutationTarget)   // flush final position (never for live)
         }
+    }
+
+    /// Check the accepted decoder evidence before publishing this file as the next episode.
+    /// Only an eligible, untried source can replace it. A second downgrade needs a viewer choice.
+    private func hopIfBelowQualityFloor(loadToken: PlayerLoadToken, metadata: PlaybackMeta?) -> Bool {
+        guard loadToken == coordinator.player?.activeLoadToken, downloadedPlayback == nil,
+              !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let key = seriesStickyKey else { return false }
+        let floor = SeriesSourceSticky.currentSnapshot(for: key).resolution
+        let evidence = assetSanityEvidence(loadToken: loadToken, metadata: metadata)
+        guard EpisodicAssetSanityPolicy.qualityVerdict(
+            evidence: evidence, floor: floor, automatic: !currentPickWasExplicit && !currentPlaybackIsResume
+        ) == .reject else { return false }
+        let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil
+        let decoded = EpisodicAssetSanityPolicy.decodedResolutionClass(
+            width: evidence.actualWidth, height: evidence.actualHeight
+        )
+        DiagnosticsLog.log("binge", "decoded quality below floor decoded=\(decoded) floor=\(floor ?? 0) alternative=\(hasAlternative)")
+        // A rejected frame must not backfill history, reveal the cover or act as an accepted exit.
+        assetSanityAttempt.invalidate()
+        assetSanityDeferredStartToken = nil
+        invalidateLocalTrickplayCapture()
+        cancelAssetSanityObservationDeadline()
+        loadTimeout?.cancel()
+        recoveryDeadline?.cancel(); recoveryDeadline = nil
+        hasStartedPlaying = false
+        if case .hop(let requestedResume) = EpisodicAssetSanityPolicy.recovery(
+            explicitPick: currentPickWasExplicit,
+            continueWatching: currentPlaybackIsResume,
+            hasAlternative: hasAlternative,
+            originalResumeSeconds: assetSanityRequestedResume
+        ) {
+            qualityFloorHopUsed = true
+            let viewerWasPaused = playbackDeadlineClock.isPaused
+            currentTime = 0
+            resumeIsMidPlayRecovery = false
+            resumeSeconds = requestedResume
+            if hopToNextSource(
+                reason: "decoded picture below the chosen quality",
+                resumeOverride: requestedResume,
+                allowBeyondFailureBudget: true
+            ) {
+                if viewerWasPaused { coordinator.player?.pause() }
+                return true
+            }
+        }
+        // A refused replacement may already have retired this load.
+        guard coordinator.player?.activeLoadToken == loadToken else { return true }
+        coordinator.player?.pause()
+        pendingAdvance?.terminal = true
+        if pendingAdvance != nil { uncommittedIdentityBlocked = true }
+        loadErrorMsg = "This stream plays below the previous episode’s resolution. Choose another source."
+        presentTerminalLoadFailure()
+        return true
     }
 
     private func handleRejectedEpisodicAsset(loadToken: PlayerLoadToken) {
@@ -2695,6 +2785,7 @@ struct TVPlayerView: View {
                     duration: duration
                    ) {
                     warmNextIfReady()
+                    keepPreparedTorrentWarmIfDue()
                 }
             }
         case MPVProperty.seekable:
@@ -4827,6 +4918,7 @@ struct TVPlayerView: View {
         sourceHops = 0; exhaustedURLs = []
         nativeDebridFreshLinkRecovery.reset()
         if userInitiated {
+            qualityFloorHopUsed = false
             failedEpisodeResolutionTarget = nil
             // The mounted controller already accepted this load. Keep its engine; only an
             // explicit engine switch may recreate the surface with a different controller.
@@ -5048,8 +5140,25 @@ struct TVPlayerView: View {
     /// StreamRanking.best so the pick honours the user's source-type order, the add-on-order
     /// toggle, and the continuity / binge hints, exactly like the original auto-pick did.
     private func nextUntriedStream() -> CoreStream? {
-        let remaining = currentSourceGroups.map { group in
+        // This synchronous recovery path never resolves a debrid hash. A cached hash's fallback
+        // URL would open the local torrent engine, even if the same row just played over HTTPS.
+        let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
+        let eligible: [CoreStreamSourceGroup]
+        if let choice {
+            let mountedInstant = currentTorrentHash == nil && (currentStream?.isTorrent != true || curIsTorrent == false)
+            eligible = StreamRanking.automaticEpisodeGroups(
+                currentSourceGroups, sticky: choice.source, qualityFloor: choice.resolution,
+                keepInstantSource: choice.keepsInstantSource || mountedInstant, allowDebridResolution: false
+            )
+        } else {
+            eligible = currentSourceGroups
+        }
+        let remaining = eligible.map { group in
             CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter { s in
+                if let choice {
+                    guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
+                          !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage) else { return false }
+                }
                 guard let url = playableURL(for: s) else { return false }
                 return url != curURL && !exhaustedURLs.contains(url)
             })
@@ -11071,6 +11180,7 @@ struct TVPlayerView: View {
         // would unmount that controller and reopen AVPlayer with the launch episode.
         currentPickWasExplicit = false; bufferGraceUsed = 0; lastBufferedAtWatchdog = -1
         currentPlaybackIsResume = false; resumeSourceReresolved = false
+        qualityFloorHopUsed = false
         nativeDebridFreshLinkRecovery.reset()
         directAVNoFrameRecovery = nil
         libmpvStartupNudgeIssued = false
@@ -11140,8 +11250,19 @@ struct TVPlayerView: View {
         let rejectedStreams = languageRejectedStreams
         incomingEpisodeChoice = choice
         manualSourceToRemember = nil
-        let preparedEpisode = preloaded?.episodeID == v.id && preloaded?.choice == choice
-            && preloadedSourceOwner?.isCurrent == true ? preloaded : nil
+        let preserveQualityHop = retryingAudio && qualityFloorHopUsed
+        // A ranked hash is not a prepared torrent. Its tracker-bearing lease and measured warm
+        // must both still belong to this target before the preparation is suspended for adoption.
+        let preparedEpisode: PreloadedEpisode?
+        if let pre = preloaded, pre.episodeID == v.id, preloaded?.choice == choice,
+           pre.generation == preloadGeneration, preloadedSourceOwner?.isCurrent == true,
+           !pre.isRawTorrent || (choice?.keepsInstantSource != true && pre.torrentWarmed
+                && preloadTorrentLease?.target == NextEpisodePreloadPolicy.Target(episodeID: v.id, generation: pre.generation)
+                && preloadTorrentLease?.canStartRangeWarmup == true) {
+            preparedEpisode = pre
+        } else {
+            preparedEpisode = nil
+        }
         // The old episode's producer and ranged warm read no longer own the player. Preserve only the engine
         // behind the exact prepared target being consumed below; every stale completion is generation-fenced.
         if preparedEpisode != nil {
@@ -11224,9 +11345,18 @@ struct TVPlayerView: View {
                     discardPreparedEpisode(pre, reason: "episode admission became stale or expired")
                     return
                 }
-                guard sourceOwner.isCurrent else { return }
-                // The prepared stream already carries its provider base; no shared detail reload is needed.
-                retainEpisodeSources([CoreStreamSourceGroup(id: pre.addonBase ?? "prepared", addon: choice?.addon ?? "", streams: [pre.stream])], videoID: v.id, owner: sourceOwner)
+                guard sourceOwner.isCurrent, preloadedSourceOwner?.isCurrent == true else {
+                    discardPreparedEpisode(pre, reason: "prepared source owner retired")
+                    return
+                }
+                // Reuse only the bounded alternatives from the same episode and owner. The full panel
+                // may arrive after the first frame, too late to recover a mislabeled prepared winner.
+                let baseID = pre.addonBase ?? "prepared"
+                let siblings = pre.alternatives.filter { $0.id == baseID }.flatMap(\.streams)
+                let winner = CoreStreamSourceGroup(id: baseID, addon: pre.addon ?? choice?.addon ?? "",
+                                                   streams: [pre.stream] + siblings)
+                let preparedGroups = [winner] + pre.alternatives.filter { $0.id != baseID }
+                retainEpisodeSources(preparedGroups, videoID: v.id, owner: sourceOwner)
                 // The prepared source must issue immediately. Only device-local resume authorities are read
                 // here; optional two-way Stremio sync can perform a network fetch and must never put that fetch
                 // back in front of an already-warm player command.
@@ -11290,6 +11420,7 @@ struct TVPlayerView: View {
                     prepareTorrent(pre.stream)
                 }
                 resetRuntimeForIssuedEpisode()
+                if preserveQualityHop { qualityFloorHopUsed = true }
                 resumeSeconds = resolvedResume
                 curHint = pre.signature
                 curBinge = pre.bingeGroup
@@ -11330,7 +11461,7 @@ struct TVPlayerView: View {
                 if let groups = await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: v.id,
                     season: v.season, episode: v.episode, title: m.name,
                     providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id), wantedAddon: choice?.addon,
-                    deadline: resolutionBudget.startedAt + SourceSettlementPolicy.maximumWait,
+                    deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: choice?.addon, ordinary: SourceSettlementPolicy.maximumWait),
                     isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: preparedSourcesCurrent),
                    preparedSourcesCurrent(), !groups.isEmpty {
                     retainEpisodeSources(groups, videoID: v.id, owner: sourceOwner)
@@ -11354,7 +11485,7 @@ struct TVPlayerView: View {
             guard let groups = await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: v.id,
                 season: v.season, episode: v.episode, title: m.name,
                 providers: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id), wantedAddon: wantedAddon,
-                deadline: resolutionBudget.startedAt + SourceSettlementPolicy.maximumWait,
+                deadline: resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
                 isSignedIn: VortXSyncManager.shared.isSignedIn, isCurrent: admitted), admitted() else { return }
             retainEpisodeSources(groups, videoID: v.id, owner: sourceOwner)
             resolution: do {
@@ -11369,6 +11500,8 @@ struct TVPlayerView: View {
                         preserveChosenRelease: true,
                         desiredAudioLanguage: choice?.audioLanguage,
                         qualityFloor: choice?.resolution,
+                        keepInstantSource: choice?.keepsInstantSource == true,
+                        strictEpisode: true,
                         providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                         debridCachedHashes: debridCachedHashes
                     ).filter { !rejectedStreams.contains($0.id) }
@@ -11391,6 +11524,9 @@ struct TVPlayerView: View {
                             } ?? nil
                             guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
                         }
+                        // A cache probe is only a hint. Never let failed debrid resolution
+                        // fall through to the raw hash URL during an instant-source advance.
+                        if choice?.keepsInstantSource == true, candidate.isTorrent, ref == nil { continue }
                         if let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
                             isUsenet: candidate.isUsenet, resolvedURL: ref?.url,
                             fallbackURL: candidate.playableURL(isEpisode: true)
@@ -11445,6 +11581,7 @@ struct TVPlayerView: View {
                     ) else { return }
                     if selected.ref == nil { prepareTorrent(s) }
                     resetRuntimeForIssuedEpisode()
+                    if preserveQualityHop { qualityFloorHopUsed = true }
                     resumeSeconds = resolvedResume
                     curBinge = s.behaviorHints?.bingeGroup
                     curHint = nextHint
@@ -11583,8 +11720,15 @@ struct TVPlayerView: View {
         let bingeGroup: String?
         let addonBase: String?
         let preparedResumeOrigin: Double
+        let addon: String?
+        let alternatives: [CoreStreamSourceGroup]
+        var isRawTorrent: Bool { debridRef == nil && stream.isTorrent }
         let choice: SeriesSourceSticky.Snapshot?
         var preparedRemux: VortXPreparedRemuxAttachment?
+        /// A raw torrent whose head warm was admitted (fast and complete enough to keep).
+        var torrentWarmed = false
+        /// Its one near-credits keep warm has been issued.
+        var torrentKeptWarm = false
     }
 
     private struct PreloadResolution: Sendable {
@@ -11592,6 +11736,8 @@ struct TVPlayerView: View {
         let url: URL
         let debridRef: DebridPlaybackRef?
         let addonBase: String?
+        let addon: String?
+        let alternatives: [CoreStreamSourceGroup]
         let streamCount: Int
         let bingeStreamCount: Int
     }
@@ -11739,8 +11885,11 @@ struct TVPlayerView: View {
                 sticky: sticky,
                 desiredAudioLanguage: choice?.audioLanguage,
                 qualityFloor: choice?.resolution,
+                keepInstantSource: choice?.keepsInstantSource == true,
                 debridCachedHashes: debridCachedHashes,
-                attemptDeadline: attempt.deadline
+                attemptDeadline: attempt.deadline,
+                diagnosticTarget: episodeToken,
+                attemptSequence: attempt.sequence
             )
             guard sourceOwner.isCurrent, choice == continuityChoice else { return }
             let completion = preloadPolicy.complete(
@@ -11774,6 +11923,10 @@ struct TVPlayerView: View {
                     "binge",
                     "preload next ep: desiredAudio=\(choice?.audioLanguage ?? "unknown") wantedAddon=\(VXProbeRedaction.identityToken(choice?.addon ?? "")) wantedRelease=\(VXProbeRedaction.identityToken(choice?.bingeGroup ?? "")) groups=\(completeGroups.count)"
                 )
+                DiagnosticsLog.log("binge", "preload pick " + BingePickDiagnostics.describe(
+                    best, resolvedURL: selected.url, season: nextSeason, episode: next.episode,
+                    desiredAudio: choice?.audioLanguage, chosenBingeGroup: choice?.bingeGroup,
+                    chosenAddon: choice?.addon, supplyingAddon: selected.addon))
                 preloaded?.preparedRemux?.abandon(reason: "replacement tvOS prepared episode")
                 preloaded = PreloadedEpisode(
                     episodeID: nextID,
@@ -11785,6 +11938,8 @@ struct TVPlayerView: View {
                     bingeGroup: best.behaviorHints?.bingeGroup,
                     addonBase: selected.addonBase,
                     preparedResumeOrigin: preparedResumeOrigin,
+                    addon: selected.addon,
+                    alternatives: selected.alternatives,
                     choice: choice,
                     preparedRemux: nil
                 )
@@ -11867,8 +12022,11 @@ struct TVPlayerView: View {
         sticky: (addon: String?, bingeGroup: String?)?,
         desiredAudioLanguage: String?,
         qualityFloor: Int?,
+        keepInstantSource: Bool,
         debridCachedHashes: Set<String>,
-        attemptDeadline: TimeInterval
+        attemptDeadline: TimeInterval,
+        diagnosticTarget: String,
+        attemptSequence: Int
     ) async -> PreloadResolution? {
         guard !Task.isCancelled else { return nil }
 
@@ -11906,6 +12064,11 @@ struct TVPlayerView: View {
         // check came back empty (Beta 26 A2). The account set only ever contains confirmed-cached hashes, so
         // the union is a strict superset of what the launch path already trusted.
         let effectiveCachedHashes = cachedHashes.union(debridCachedHashes)
+        if let rows = BingePickDiagnostics.chosenAddonRows(groups, chosenAddon: sticky?.addon,
+                                                           desiredAudio: desiredAudioLanguage,
+                                                           debridCachedHashes: effectiveCachedHashes) {
+            DiagnosticsLog.log("binge", "preload chosen rows target=\(diagnosticTarget) attempt=\(attemptSequence) \(rows)")
+        }
 
         // `sticky` is the source the viewer chose BY HAND for this show and `providerPenalty` demotes an add-on
         // that just failed. Both are what stop the preload drifting to whichever provider answers fastest -
@@ -11921,6 +12084,8 @@ struct TVPlayerView: View {
             preserveChosenRelease: true,
             desiredAudioLanguage: desiredAudioLanguage,
             qualityFloor: qualityFloor,
+            keepInstantSource: keepInstantSource,
+            strictEpisode: true,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
             debridCachedHashes: effectiveCachedHashes
         )
@@ -11949,16 +12114,21 @@ struct TVPlayerView: View {
                 } ?? nil
                 guard !Task.isCancelled else { return nil }
             }
+            if keepInstantSource, candidate.isTorrent, ref == nil { continue }
             guard let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
                 isUsenet: candidate.isUsenet,
                 resolvedURL: ref?.url,
                 fallbackURL: candidate.playableURL(isEpisode: true)
             ) else { continue }
+            let supplier = BingePickDiagnostics.supplyingAddon(of: candidate, in: groups, chosenAddon: sticky?.addon)
             return PreloadResolution(
                 stream: candidate,
                 url: url,
                 debridRef: ref,
-                addonBase: groups.first { $0.streams.contains(candidate) }?.id,
+                addonBase: groups.first { $0.addon == supplier && $0.streams.contains(candidate) }?.id,
+                addon: supplier,
+                alternatives: StreamRanking.episodeAlternatives(groups, ranked: candidates, selected: candidate,
+                                                               chosenAddon: sticky?.addon),
                 streamCount: allStreams.count,
                 bingeStreamCount: allStreams.filter {
                     $0.behaviorHints?.bingeGroup?.isEmpty == false
@@ -12106,6 +12276,10 @@ struct TVPlayerView: View {
             duration: duration
         ) else { return }
         guard let pre = preloaded, warmedID != pre.episodeID else { return }
+        guard preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else {
+            invalidateNextEpisodePreparation(reason: "retained warm owner changed")
+            return
+        }
         let url = pre.url
         let target = NextEpisodePreloadPolicy.Target(
             episodeID: pre.episodeID, generation: preloadGeneration
@@ -12122,11 +12296,11 @@ struct TVPlayerView: View {
         let id = VXProbeRedaction.identityToken(pre.episodeID)
         log.info("warming next episode source for \(id, privacy: .public)")
         warmNextTask?.cancel()
-        warmNextTask = Task(priority: .utility) {
+        warmNextTask = Task(priority: .utility) { @MainActor in
+            guard !Task.isCancelled, target.generation == preloadGeneration,
+                  preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
             do {
-                let requiresTorrentPreparation = pre.debridRef == nil
-                    && pre.stream.url == nil
-                    && pre.stream.infoHash?.isEmpty == false
+                let requiresTorrentPreparation = pre.isRawTorrent
                 // Pick one transport warm-up before doing any network work. A prepared remux freezes the
                 // same startup cohort the prefix GET would read, while raw torrents and ordinary direct
                 // sources retain the existing bounded prefix warm-up.
@@ -12155,7 +12329,10 @@ struct TVPlayerView: View {
                         throw BoundedRangeWarmup.WarmupError.transport
                     }
                 }
+                guard !Task.isCancelled, target.generation == preloadGeneration,
+                      preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
                 let result: BoundedRangeWarmup.Result?
+                let warmStarted = ProcessInfo.processInfo.systemUptime
                 if VortXPreparedRemuxCallerPolicy.transportWarmPath(
                     preparedMode: preparedMode
                 ) == .prefixRange {
@@ -12165,7 +12342,41 @@ struct TVPlayerView: View {
                 } else {
                     result = nil
                 }
+                let warmElapsed = ProcessInfo.processInfo.systemUptime - warmStarted
                 try Task.checkCancellation()
+                // A raw torrent must prove it opens fast. A short head, or one slower than 8 MiB in 6 s (24 s for
+                // this 32 MiB head), would open slowly at the advance, so the value is not kept: the engine is
+                // retired once and the credits attempt may prepare the episode again (2026-12-12).
+                if requiresTorrentPreparation {
+                    let warmedBytes = result?.byteCount ?? 0
+                    let elapsedMs = Int((warmElapsed * 1_000).rounded())
+                    guard PreparedTorrentAdmissionPolicy.admitsWarm(
+                        rawTorrent: true,
+                        bytes: warmedBytes,
+                        elapsed: warmElapsed,
+                        requestedBytes: Self.nextEpisodeLibmpvWarmPrefixBytes
+                    ) else {
+                        DiagnosticsLog.log("binge", "preload torrent warm refused target=\(id) bytes=\(warmedBytes) elapsedMs=\(elapsedMs)")
+                        await MainActor.run { () -> Void in
+                            guard target.generation == preloadGeneration,
+                                  preloaded?.episodeID == target.episodeID,
+                                  preloaded?.generation == target.generation else { return }
+                            warmNextTask = nil
+                            let reopened = preloadPolicy.warmFailed(for: target)
+                            discardPreparedEpisode(pre, reason: "slow raw torrent warm")
+                            if reopened { preloadNextIfNeeded() }
+                        }
+                        return
+                    }
+                    DiagnosticsLog.log("binge", "preload torrent warm admitted target=\(id) bytes=\(warmedBytes) elapsedMs=\(elapsedMs)")
+                    await MainActor.run { () -> Void in
+                        guard target.generation == preloadGeneration,
+                              preloaded?.episodeID == target.episodeID,
+                              preloaded?.generation == target.generation else { return }
+                        guard preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
+                        preloaded?.torrentWarmed = true
+                    }
+                }
                 // This transport phase deliberately sits outside the source-selection deadline. It may queue
                 // behind the current episode's one producer until the credits, but it creates no AVPlayerItem
                 // or decoder. Raw torrents keep only the tracker-aware create lease above.
@@ -12228,21 +12439,93 @@ struct TVPlayerView: View {
             } catch {
                 guard !Task.isCancelled else { return }
                 log.info("warm result for \(id, privacy: .public): failed")
-                await MainActor.run {
-                    guard target.generation == preloadGeneration,
-                          preloaded?.episodeID == target.episodeID,
-                          preloaded?.generation == target.generation else { return }
-                    warmNextTask = nil
-                    if preloadPolicy.warmFailed(for: target) {
-                        // Keep the already-ranked value as a last-resort admission candidate, but close the
-                        // failed prepared engine. The credits refresh replaces it only if a better live value
-                        // resolves, so a failed refresh cannot erase the only usable next source.
-                        abandonPreparedTorrentEngine(fallback: pre)
-                        preloadTorrentLease = nil
-                        warmedID = nil
-                        preloadNextIfNeeded()
-                    }
+                guard target.generation == preloadGeneration,
+                      preloaded?.episodeID == target.episodeID,
+                      preloaded?.generation == target.generation else { return }
+                warmNextTask = nil
+                if pre.isRawTorrent {
+                    let reopened = preloadPolicy.warmFailed(for: target)
+                    discardPreparedEpisode(pre, reason: "failed raw torrent warm")
+                    if reopened { preloadNextIfNeeded() }
+                } else if case BoundedRangeWarmup.WarmupError.rangeNotHonored(let status) = error,
+                          PreparedEpisodeRewarmPolicy.provesDeadLink(statusCode: status) {
+                    // Leave selection spent. Only a cold advance may resolve another URL.
+                    discardPreparedEpisode(pre, reason: "dead prepared link")
                 }
+                // A timeout or ignored Range cannot disprove a direct link. Leave the pick in place.
+            }
+        }
+    }
+
+    /// A prepared raw torrent's engine holds no demand once its warm read ends, so its peers idle until the
+    /// advance opens it. Once inside the near-credits window, read the held pick's head again and a bounded
+    /// tail. The head must still meet the measured rate. A failed optional tail never discards the pick.
+    private func keepPreparedTorrentWarmIfDue() {
+        guard let pre = preloaded,
+              PreparedTorrentAdmissionPolicy.keepsWarmNow(
+                warmedRawTorrent: pre.torrentWarmed,
+                alreadyKeptWarm: pre.torrentKeptWarm,
+                position: currentTime,
+                duration: duration
+              ),
+              preloadTorrentLease?.canStartRangeWarmup == true else { return }
+        guard preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else {
+            invalidateNextEpisodePreparation(reason: "retained keep warm owner changed")
+            return
+        }
+        let target = NextEpisodePreloadPolicy.Target(
+            episodeID: pre.episodeID, generation: preloadGeneration
+        )
+        guard pre.generation == target.generation, preloadPolicy.isReady(for: target) else { return }
+        preloaded?.torrentKeptWarm = true
+        let headBytes = Self.nextEpisodeLibmpvWarmPrefixBytes
+        var headRequest = URLRequest(url: pre.url)
+        headRequest.setValue("bytes=0-\(headBytes - 1)", forHTTPHeaderField: "Range")
+        for (name, value) in pre.stream.requestHeaders ?? [:] where name.lowercased() != "range" {
+            headRequest.setValue(value, forHTTPHeaderField: name)
+        }
+        headRequest.timeoutInterval = 60
+        let request = headRequest
+        let id = VXProbeRedaction.identityToken(pre.episodeID)
+        warmNextTask?.cancel()
+        warmNextTask = Task(priority: .utility) { @MainActor in
+            guard !Task.isCancelled, target.generation == preloadGeneration,
+                  preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
+            let headStarted = ProcessInfo.processInfo.systemUptime
+            let head = try? await BoundedRangeWarmup.fetch(request, limit: headBytes)
+            let elapsed = ProcessInfo.processInfo.systemUptime - headStarted
+            let headMs = Int((elapsed * 1_000).rounded())
+            guard !Task.isCancelled, target.generation == preloadGeneration,
+                  preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
+            guard PreparedTorrentAdmissionPolicy.admitsWarm(rawTorrent: true,
+                bytes: head?.byteCount ?? 0, elapsed: elapsed, requestedBytes: headBytes) else {
+                warmNextTask = nil
+                discardPreparedEpisode(pre, reason: "raw torrent keep warm refused")
+                return
+            }
+            let headOutcome: String
+            var tailOutcome = "skipped"
+            var tailMs = 0
+            if let head {
+                headOutcome = "\(head.byteCount)"
+                if let tail = PreparedTorrentAdmissionPolicy.keepWarmTailRange(
+                    totalLength: head.totalLength, headBytes: head.byteCount
+                ) {
+                    let tailStarted = ProcessInfo.processInfo.systemUptime
+                    let tailRead = try? await BoundedRangeWarmup.fetch(request, range: tail)
+                    tailMs = Int(((ProcessInfo.processInfo.systemUptime - tailStarted) * 1_000).rounded())
+                    guard !Task.isCancelled else { return }
+                    if let tailRead { tailOutcome = "\(tailRead.byteCount)" } else { tailOutcome = "failed" }
+                }
+            } else {
+                headOutcome = "failed"
+            }
+            DiagnosticsLog.log("binge", "preload keep warm target=\(id) headBytes=\(headOutcome) headMs=\(headMs) tailBytes=\(tailOutcome) tailMs=\(tailMs)")
+            await MainActor.run { () -> Void in
+                guard target.generation == preloadGeneration,
+                      preloaded?.episodeID == target.episodeID,
+                      preloaded?.generation == target.generation else { return }
+                warmNextTask = nil
             }
         }
     }

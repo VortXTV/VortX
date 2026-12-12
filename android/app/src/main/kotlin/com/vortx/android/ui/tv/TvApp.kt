@@ -756,6 +756,11 @@ fun TvApp(
                         acceptedRevision = acceptedRevision,
                     )
                 },
+                onBingeDimensions = { video, width, height ->
+                    if (playing === playable && launchedPlayerViewModel === playerVm && launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken) {
+                        playerVm?.recordBingeDimensions(video, width, height)
+                    }
+                },
                 onWarmNext = onWarmNext@{ positionMs, durationMs ->
                     if (advancingEpisode || retryingSource) return@onWarmNext
                     if (launchedPlayerViewModel !== playerVm) return@onWarmNext
@@ -766,6 +771,7 @@ fun TvApp(
                     if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
                     val attempt = preloadPolicy.evaluate(
                         target, positionMs, durationMs, android.os.SystemClock.elapsedRealtime(),
+                        attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
                     ) ?: return@onWarmNext
                     preloadTaskOwner.launch(
                         target = target,

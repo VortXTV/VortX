@@ -1272,6 +1272,11 @@ fun VortXApp(
                     // the next episode's source off the fence and report the outcome back to the policy. All
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
+                    onBingeDimensions = { video, width, height ->
+                        if (playing === playable && repo.continueWatchingOwner() == historyOwnerToken) {
+                            advanceVm?.recordBingeDimensions(video, width, height)
+                        }
+                    },
                     onWarmNext = onWarmNext@{ pos, dur ->
                         val vm = advanceVm ?: return@onWarmNext
                         val next = vm.nextEpisode() ?: return@onWarmNext
@@ -1281,7 +1286,8 @@ fun VortXApp(
                         )
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
-                        val attempt = preloadPolicy.evaluate(target, pos, dur, now) ?: return@onWarmNext
+                        val attempt = preloadPolicy.evaluate(target, pos, dur, now,
+                            attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs()) ?: return@onWarmNext
                         preloadTaskOwner.launch(
                             target = target,
                             prepare = { vm.warmNextEpisode(next.id) },

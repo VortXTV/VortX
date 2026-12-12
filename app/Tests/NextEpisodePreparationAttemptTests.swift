@@ -80,6 +80,15 @@ struct CoreStreamSourceGroup: Sendable {
 
 final class PreparedTorrentEngineLease: @unchecked Sendable {}
 
+// Mirrors production: only a raw torrent is gated by its head warm.
+enum PreparedTorrentAdmissionPolicy {
+    static func admitsWarm(rawTorrent: Bool, bytes: Int, elapsed: TimeInterval) -> Bool {
+        !rawTorrent || bytes > 0
+    }
+
+    static func keepWarmTailRange(totalLength: Int?, headBytes: Int) -> ClosedRange<Int>? { nil }
+}
+
 final class VortXPreparedRemuxAttachment: @unchecked Sendable {
     init(handle: VortXPreparedRemuxHandle, ownerIdentity: VortXPreparedRemuxOwnerIdentity) {}
     func abandon(reason: String) {}
@@ -104,6 +113,15 @@ struct PlayerEpisodeStream: Sendable {
     let preparationRequest: NextEpisodePreparationRequest
     let torrentPreparationLease: PreparedTorrentEngineLease?
     let preparedRemux: VortXPreparedRemuxAttachment?
+    // Mirrors production: a defaulted last field, so the baseline preparer's initializer still compiles.
+    var supplyingAddon: String? = nil
+    var preparedAlternatives: [CoreStreamSourceGroup] = []
+}
+
+enum PreparedEpisodeRewarm: Sendable {
+    case refreshed(PlayerEpisodeStream)
+    case unconfirmed(failureStatus: Int?)
+    case rejectedTorrent
 }
 
 struct DebridEpisode: Sendable {
@@ -141,6 +159,7 @@ enum SeriesSourceSticky {
         let source: StickySource
         let audioLanguage: String?
         var resolution: Int? = nil
+        var keepsInstantSource = false
         fileprivate let revision: Int
     }
 
@@ -552,11 +571,13 @@ enum StreamRanking {
     static func rankedCandidates(_ groups: [CoreStreamSourceGroup], continuity: String?, binge: String?,
                                  pin: ResolvedPin?, sticky: StickySource, stickyAuthoritative: Bool,
                                  preserveChosenRelease: Bool, desiredAudioLanguage: String?,
-                                 qualityFloor: Int? = nil,
+                                 qualityFloor: Int? = nil, keepInstantSource: Bool = false, strictEpisode: Bool = false,
                                  providerPenalty: (String) -> Int, debridCachedHashes: Set<String>) -> [CoreStream] {
         groups.flatMap(\.streams)
     }
 
+    static func episodeAlternatives(_ groups: [CoreStreamSourceGroup], ranked: [CoreStream], selected: CoreStream,
+                                    chosenAddon: String?) -> [CoreStreamSourceGroup] { [] }
     static func continuityLanguageMismatch(_ stream: CoreStream, desired: String?) -> Bool { false }
     static func signature(_ stream: CoreStream) -> String { stream.id }
     static func isDolbyVision(_ signature: String) -> Bool { false }
@@ -566,9 +587,23 @@ enum ProviderHealth {
     static func penaltyActive(addonName: String) -> Int { 0 }
 }
 
+enum DiagnosticsLog {
+    static func log(_ category: String, _ message: String) {}
+}
+
+enum VXProbeRedaction {
+    static func identityToken(_ raw: String?) -> String { raw == nil ? "-" : "<id>" }
+}
+
+enum BingePickDiagnostics {
+    static func chosenAddonRows(_ groups: [CoreStreamSourceGroup], chosenAddon: String?, desiredAudio: String?,
+                                debridCachedHashes: Set<String>) -> String? { nil }
+    static func supplyingAddon(of stream: CoreStream, in groups: [CoreStreamSourceGroup], chosenAddon: String?) -> String? { nil }
+}
+
 @MainActor
 func iOSResolveRankedEpisodeCandidate(_ candidates: [CoreStream], episode: DebridEpisode?,
-                                      waitForLocalUsenetNode: Bool, deadline: TimeInterval,
+                                      requireInstant: Bool = false, waitForLocalUsenetNode: Bool, deadline: TimeInterval,
                                       stillCurrent: @escaping () -> Bool)
     async -> (stream: CoreStream, url: URL, ref: String?)? {
     guard let candidate = candidates.first else { return nil }
@@ -600,8 +635,15 @@ enum AVPlayerEngineController {
 }
 
 enum BoundedRangeWarmup {
-    struct Result: Sendable {}
+    struct Result: Sendable {
+        var byteCount = 0
+        var totalLength: Int? = nil
+    }
+    enum WarmupError: Error, Equatable {
+        case rangeNotHonored(statusCode: Int)
+    }
     static func fetch(_ request: URLRequest, limit: Int) async throws -> Result { .init() }
+    static func fetch(_ request: URLRequest, range: ClosedRange<Int>) async throws -> Result { .init() }
 }
 
 func prepareWarmTorrentEngine(_ stream: CoreStream,

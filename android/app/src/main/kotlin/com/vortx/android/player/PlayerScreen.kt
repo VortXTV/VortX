@@ -231,6 +231,7 @@ fun PlayerScreen(
     episodeHandoffRequest: PlayerEpisodeHandoffRequest? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
+    onBingeDimensions: (Playable, Int, Int) -> Unit = { _, _, _ -> },
     /// Fired periodically while playback rolls with the live (positionMs, durationMs), so the host can drive
     /// its next-episode PRELOAD policy (warm the next episode's source before the current one ends). Default
     /// no-op keeps the screen usable in isolation; the phone shell wires it to [NextEpisodePreloadPolicy].
@@ -1281,49 +1282,7 @@ fun PlayerScreen(
         sleepMinutes = null
     }
 
-    // STALL / START WATCHDOG (engine-agnostic). Neither engine has a timeout of its own for a source
-    // that connects but never delivers (or stops delivering) data: mpv's `paused-for-cache` can sit
-    // true forever with no error event, which used to mean an infinite silent black frame. This loop
-    // samples the transport once a second and trips [stallError] -- rendered through the chrome as the
-    // SAME error overlay + retry path the engines' own hasError drives -- when either bound passes with
-    // no position advance:
-    //   - [WATCHDOG_START_TIMEOUT_MS] before playback ever advanced (the source never produced data);
-    //   - the tighter [WATCHDOG_STALL_TIMEOUT_MS] once it had (a mid-stream stall that never recovers).
-    // A user pause resets the clock (holding position is then intent, not failure), a terminal
-    // error/ended state suspends it, and any position advance both re-arms the clock AND clears a
-    // previously tripped verdict, so a stream that recovers on its own heals back to normal playback.
-    var stallError by remember(playbackSessionKey) { mutableStateOf(false) }
-    LaunchedEffect(engine, playbackSessionKey) {
-        var lastPositionMs = -1L
-        var lastProgressAt = SystemClock.elapsedRealtime()
-        var everAdvanced = false
-        while (true) {
-            delay(WATCHDOG_POLL_MS)
-            val s = latestState
-            val now = SystemClock.elapsedRealtime()
-            if (s.hasError || s.hasEnded || s.isPaused) {
-                lastProgressAt = now
-                continue
-            }
-            // AFR SETTLE GATE (audit 05.6): during a display-mode relock no new frames arrive; that is
-            // hardware transition, not a dead source. Hold the clock open instead of tripping the bound.
-            if (afrHolder.get()?.isSettling() == true) {
-                lastProgressAt = now
-                continue
-            }
-            if (s.positionMs != lastPositionMs) {
-                // First sample just seeds the baseline; only a CHANGE from a real prior sample proves
-                // data flowed (so a resume-seek jump does not count as playback by itself).
-                if (lastPositionMs >= 0L) everAdvanced = true
-                lastPositionMs = s.positionMs
-                lastProgressAt = now
-                if (stallError) stallError = false
-                continue
-            }
-            val bound = if (everAdvanced) WATCHDOG_STALL_TIMEOUT_MS else WATCHDOG_START_TIMEOUT_MS
-            if (now - lastProgressAt >= bound) stallError = true
-        }
-    }
+    val stallError = rememberPlaybackStall(engine, playbackSessionKey, playerState, afrHolder)
     // RUNTIME-MISMATCH = BAD SOURCE (the trust fix). "The file ended" must not mean "the episode was
     // watched": a removed/not-in-debrid episode often resolves to a ~10s junk/sample file that plays
     // cleanly to EOF, which used to mark the episode watched and auto-advance past it. The ground
@@ -1344,6 +1303,7 @@ fun PlayerScreen(
     // viewer's own pick off the manual fallback) is exempt from the VERDICT -- their warned, explicit
     // choice must play -- while the never-poison writeback gates below stay in force regardless.
     var runtimeMismatch by remember(playbackSessionKey) { mutableStateOf(false) }
+    var qualityMismatch by remember(playbackSessionKey) { mutableStateOf(false) }
     var knownAudioMismatch by remember(playbackSessionKey) { mutableStateOf(false) }
     LaunchedEffect(playerState.durationMs, playbackSessionKey) {
         if (runtimeMismatch || currentPlayable.userForcedSource) return@LaunchedEffect
@@ -1373,7 +1333,7 @@ fun PlayerScreen(
         }
     }
     // The one committed error verdict everything downstream renders and gates on.
-    val effectiveError = playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch
+    val effectiveError = playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch
     LaunchedEffect(playerState.hasEnded, effectiveError) {
         playbackIntent.setSourceTerminal(playerState.hasEnded || effectiveError)
     }
@@ -1384,6 +1344,7 @@ fun PlayerScreen(
             playerState.hasError -> "engine_error"
             stallError -> "stall"
             runtimeMismatch -> "runtime_mismatch"
+            qualityMismatch -> "quality_mismatch"
             else -> "audio_mismatch"
         }
         DiagnosticsLog.log("playback", "source_failed reason=$reason engine=${engine?.javaClass?.simpleName ?: "none"} " +
@@ -1425,7 +1386,7 @@ fun PlayerScreen(
     val progressTimeline = remember(castOwner) {
         PlayerProgressTimeline(castOwner,
             admitted = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } },
-            valid = { pos, dur -> !runtimeMismatch && !knownAudioMismatch &&
+            valid = { pos, dur -> !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                 canReportPlayerProgress(currentPlayable, pos, dur) },
             emit = { currentOnProgress(it) })
     }
@@ -1671,7 +1632,7 @@ fun PlayerScreen(
     var sourceFailureDispatched by remember(playbackSessionKey) { mutableStateOf(false) }
     LaunchedEffect(playbackSessionKey, effectiveError, sourceSwitchState.isSwitching, playerExitRequested) {
         if (
-            !effectiveError || knownAudioMismatch || sourceFailureDispatched || isLocalSession ||
+            !effectiveError || knownAudioMismatch || qualityMismatch || sourceFailureDispatched || isLocalSession ||
                 sourceTerminalFence.suppress(
                     revision = sourceSwitchState.revision,
                     replacementPending = sourceSwitchState.isSwitching,
@@ -2387,14 +2348,30 @@ fun PlayerScreen(
     }
     val audioAlternates = remember(outerPlaybackSessionId, currentPlayable.playbackContext?.identityKey ?: currentPlayable.mediaRef) { AutomaticAudioAlternates() }
     LaunchedEffect(playbackSessionKey, knownAudioMismatch, sourceSwitchState.pendingSwitch, sourceOptions, playerExitRequested) {
-        if (!knownAudioMismatch || sourceSwitchState.isSwitching || playerExitRequested) return@LaunchedEffect
+        if (!knownAudioMismatch || qualityMismatch || sourceSwitchState.isSwitching || playerExitRequested) return@LaunchedEffect
         playbackIntent.setSourceTerminal(true)
         if (currentOnSwitchSource == null) return@LaunchedEffect
-        val alternate = audioAlternates.next(sourceSwitchState.currentSource, sourceOptions) ?: return@LaunchedEffect
+        val options = if (currentPlayable.isBingeEpisode()) sourceOptions.filter(sourceSwitchState::admitsAutomaticSource) else sourceOptions
+        val alternate = audioAlternates.next(sourceSwitchState.currentSource, options) ?: return@LaunchedEffect
         cancelAddonSubtitlePreparation()
         sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
             sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
         }
+    }
+
+    // Decoded-size admission of an automatic binge pick (Apple RC4), hosted outside this method (JVM size limit).
+    // Recheck the replacement, but never retry a second time or write progress for rejected video.
+    BingeQualityAdmissionEffect(playbackSessionKey, outerPlaybackSessionId, currentPlayable, engine,
+        playerState.startupEvidence, playerExitRequested || isLocalSession,
+        onAccepted = onBingeDimensions,
+        onRejected = { qualityMismatch = true; playbackIntent.setSourceTerminal(true) }) { floor ->
+        val alternate = BingeQualityAdmission.alternate(sourceSwitchState.currentSource, sourceOptions, floor,
+            currentIsPeerToPeer = currentPlayable.isTorrent)
+        if (alternate == null || currentOnSwitchSource == null || sourceSwitchState.isSwitching) return@BingeQualityAdmissionEffect false
+        cancelAddonSubtitlePreparation()
+        sourceSwitchCoordinator.beginRequest(outerPlaybackSessionId)?.let { authority ->
+            sourceSwitchState = beginPlayerSourceSwitch(sourceSwitchState, alternate, authority, automatic = true)
+        } != null
     }
 
     LaunchedEffect(playbackSessionKey, engine, trackSelectionPhases, addonSubtitles, playerState.audioTracks, playerState.subtitleTracks) {
@@ -2649,14 +2626,14 @@ fun PlayerScreen(
     LaunchedEffect(
         playbackSessionKey, playerState.hasEnded, sourceSwitchState.isSwitching, playerExitRequested,
         downloadedEndRevision, engine.takeIf { isLocalSession },
-        isLocalSession && (playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch),
+        isLocalSession && (playerState.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch),
         isLocalSession && sleepAtEpisodeEnd,
         isLocalSession && isDownloadedNaturalCompletion(currentPlayable, playerState),
     ) {
         if (isLocalSession && !playerState.hasEnded) downloadedCompletionAttempted = false
         val s = latestState
         if (
-            !playerState.hasEnded || s.hasError || stallError || runtimeMismatch || knownAudioMismatch ||
+            !playerState.hasEnded || s.hasError || stallError || runtimeMismatch || knownAudioMismatch || qualityMismatch ||
                 sourceTerminalFence.suppress(
                     revision = sourceSwitchState.revision,
                     replacementPending = sourceSwitchState.isSwitching,
@@ -2688,7 +2665,7 @@ fun PlayerScreen(
             val admission = DownloadedNaturalEndAdmission {
                 !playerExitRequested && !sourceSwitchState.isSwitching && !sleepAtEpisodeEnd &&
                     sourceSwitchState.sessionKey == playbackSessionKey && engineHolder.get() === engine &&
-                    originalPlaybackOwner?.isActive == true && !stallError && !runtimeMismatch && !knownAudioMismatch &&
+                    originalPlaybackOwner?.isActive == true && !stallError && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                     isDownloadedNaturalCompletion(currentPlayable, engine.state.value)
             }
             activeDownloadedEnd = admission
@@ -2727,7 +2704,7 @@ fun PlayerScreen(
         while (true) {
             delay(PROGRESS_REPORT_MS)
             val s = engine.state.value
-            if (!s.isPaused && !runtimeMismatch && !knownAudioMismatch && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
+            if (!s.isPaused && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
                 progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
                 // PLR-8: drive the host's next-episode preload with the live position/duration. The host
                 // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
@@ -2749,55 +2726,8 @@ fun PlayerScreen(
         }
     }
 
-    // External progress sync (Trakt / SIMKL). Drives scrobble at the play / pause / stop transitions off
-    // the engine's live [PlayerState], through [ScrobbleService] which fans out to every connected
-    // provider (Trakt live scrobble; SIMKL watched-on-finish). A [Playable] with no [Playable.mediaRef]
-    // (the offline preview, an unmappable id) never scrobbles. [ScrobbleService]'s ops are fire-and-forget
-    // on its own scope, so nothing here blocks playback and the stop still completes after this leaves
-    // composition. See com.vortx.android.integrations.ScrobbleService.
-    val scrobbleRef = currentPlayable.mediaRef
-    // Latch the started/paused transitions so a play sends exactly one `start`, a resume sends one `start`,
-    // and a pause sends one `pause`, rather than a scrobble on every recomposition.
-    var scrobbleStarted by remember(playbackSessionKey) { mutableStateOf(false) }
-    var scrobblePauseSent by remember(playbackSessionKey) { mutableStateOf(false) }
-    LaunchedEffect(playerState.isPaused, playerState.durationMs > 0L, playerState.hasEnded) {
-        val ref = scrobbleRef ?: return@LaunchedEffect
-        // Never start scrobbling a condemned junk file (the mismatch verdict lands with the duration
-        // report, before or alongside the first possible start here).
-        if (runtimeMismatch) return@LaunchedEffect
-        ScrobbleService.init(context.applicationContext)
-        val s = latestState
-        if (s.durationMs <= 0L || s.hasEnded || isJunkDuration(s.durationMs, currentPlayable)) return@LaunchedEffect
-        val progress = s.positionMs.toDouble() / s.durationMs.toDouble() * 100.0
-        if (!s.isPaused) {
-            // First play, or a resume: Trakt uses `start` for both.
-            ScrobbleService.start(ref, progress)
-            scrobbleStarted = true
-            scrobblePauseSent = false
-        } else if (scrobbleStarted && !scrobblePauseSent) {
-            ScrobbleService.pause(ref, progress)
-            scrobblePauseSent = true
-        }
-    }
-    DisposableEffect(playbackSessionKey) {
-        onDispose {
-            val ref = scrobbleRef
-            if (ref != null && scrobbleStarted) {
-                val s = latestState
-                // NEVER-POISON GATE: a junk-length file's EOF ratio is ~100%, which Trakt records as
-                // WATCHED (>= 80%) and SIMKL writes to history. A condemned source therefore stops at
-                // 0% -- the session still closes cleanly server-side, but records nothing watched.
-                val junk = runtimeMismatch || isJunkDuration(s.durationMs, currentPlayable)
-                val progress = if (s.durationMs > 0L && !junk) {
-                    s.positionMs.toDouble() / s.durationMs.toDouble() * 100.0
-                } else {
-                    0.0
-                }
-                // Stop records the watch server-side (Trakt at >= 80%, plus a SIMKL history write).
-                ScrobbleService.stop(ref, progress)
-            }
-        }
-    }
+    PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState,
+        runtimeMismatch || knownAudioMismatch || qualityMismatch)
 
     // TV re-reveal path: when the chrome hides, its focusable buttons leave composition and D-pad input
     // would dead-end. Parking focus on the root box lets the next key press land in [onKeyEvent] below,
@@ -3158,7 +3088,7 @@ fun PlayerScreen(
             // junk file may genuinely have EOF'd, but presenting "ended" for a wrong file would be
             // the exact lie this fix removes.
             state = when {
-                runtimeMismatch || knownAudioMismatch -> playerState.copy(hasError = true, hasEnded = false)
+                runtimeMismatch || knownAudioMismatch || qualityMismatch -> playerState.copy(hasError = true, hasEnded = false)
                 stallError -> playerState.copy(hasError = true)
                 else -> playerState
             },
@@ -3913,3 +3843,118 @@ private const val TRICKPLAY_TILE_MAX_WIDTH = 480
 /// host debounces the actual engine dispatch, so this only needs to be frequent enough that a save-on-
 /// exit lands near where the viewer actually stopped.
 private const val PROGRESS_REPORT_MS = 5_000L
+
+@Composable
+private fun rememberPlaybackStall(
+    engine: PlayerEngine,
+    playbackSessionKey: PlayerPlaybackSessionKey,
+    playerState: PlayerState,
+    afrHolder: AtomicReference<AfrController?>,
+): Boolean {
+    val latestState by rememberUpdatedState(playerState)
+    // STALL / START WATCHDOG (engine-agnostic). Neither engine has a timeout of its own for a source
+    // that connects but never delivers (or stops delivering) data: mpv's `paused-for-cache` can sit
+    // true forever with no error event, which used to mean an infinite silent black frame. This loop
+    // samples the transport once a second and trips [stallError] -- rendered through the chrome as the
+    // SAME error overlay + retry path the engines' own hasError drives -- when either bound passes with
+    // no position advance:
+    //   - [WATCHDOG_START_TIMEOUT_MS] before playback ever advanced (the source never produced data);
+    //   - the tighter [WATCHDOG_STALL_TIMEOUT_MS] once it had (a mid-stream stall that never recovers).
+    // A user pause resets the clock (holding position is then intent, not failure), a terminal
+    // error/ended state suspends it, and any position advance both re-arms the clock AND clears a
+    // previously tripped verdict, so a stream that recovers on its own heals back to normal playback.
+    var stallError by remember(playbackSessionKey) { mutableStateOf(false) }
+    LaunchedEffect(engine, playbackSessionKey) {
+        var lastPositionMs = -1L
+        var lastProgressAt = SystemClock.elapsedRealtime()
+        var everAdvanced = false
+        while (true) {
+            delay(WATCHDOG_POLL_MS)
+            val s = latestState
+            val now = SystemClock.elapsedRealtime()
+            if (s.hasError || s.hasEnded || s.isPaused) {
+                lastProgressAt = now
+                continue
+            }
+            // AFR SETTLE GATE (audit 05.6): during a display-mode relock no new frames arrive; that is
+            // hardware transition, not a dead source. Hold the clock open instead of tripping the bound.
+            if (afrHolder.get()?.isSettling() == true) {
+                lastProgressAt = now
+                continue
+            }
+            if (s.positionMs != lastPositionMs) {
+                // First sample just seeds the baseline; only a CHANGE from a real prior sample proves
+                // data flowed (so a resume-seek jump does not count as playback by itself).
+                if (lastPositionMs >= 0L) everAdvanced = true
+                lastPositionMs = s.positionMs
+                lastProgressAt = now
+                if (stallError) stallError = false
+                continue
+            }
+            val bound = if (everAdvanced) WATCHDOG_STALL_TIMEOUT_MS else WATCHDOG_START_TIMEOUT_MS
+            if (now - lastProgressAt >= bound) stallError = true
+        }
+    }
+    return stallError
+}
+
+@Composable
+private fun PlaybackScrobbleEffect(
+    playbackSessionKey: PlayerPlaybackSessionKey,
+    currentPlayable: Playable,
+    playerState: PlayerState,
+    rejected: Boolean,
+) {
+    val context = LocalContext.current
+    val latestState by key(playbackSessionKey) { rememberUpdatedState(playerState) }
+    val latestRejected by key(playbackSessionKey) { rememberUpdatedState(rejected) }
+    // External progress sync (Trakt / SIMKL). Drives scrobble at the play / pause / stop transitions off
+    // the engine's live [PlayerState], through [ScrobbleService] which fans out to every connected
+    // provider (Trakt live scrobble; SIMKL watched-on-finish). A [Playable] with no [Playable.mediaRef]
+    // (the offline preview, an unmappable id) never scrobbles. [ScrobbleService]'s ops are fire-and-forget
+    // on its own scope, so nothing here blocks playback and the stop still completes after this leaves
+    // composition. See com.vortx.android.integrations.ScrobbleService.
+    val scrobbleRef = currentPlayable.mediaRef
+    // Latch the started/paused transitions so a play sends exactly one `start`, a resume sends one `start`,
+    // and a pause sends one `pause`, rather than a scrobble on every recomposition.
+    var scrobbleStarted by remember(playbackSessionKey) { mutableStateOf(false) }
+    var scrobblePauseSent by remember(playbackSessionKey) { mutableStateOf(false) }
+    LaunchedEffect(playbackSessionKey, rejected, playerState.isPaused, playerState.durationMs > 0L, playerState.hasEnded) {
+        val ref = scrobbleRef ?: return@LaunchedEffect
+        // Never start scrobbling a condemned junk file (the mismatch verdict lands with the duration
+        // report, before or alongside the first possible start here).
+        if (rejected) return@LaunchedEffect
+        ScrobbleService.init(context.applicationContext)
+        val s = latestState
+        if (s.durationMs <= 0L || s.hasEnded || isJunkDuration(s.durationMs, currentPlayable)) return@LaunchedEffect
+        val progress = s.positionMs.toDouble() / s.durationMs.toDouble() * 100.0
+        if (!s.isPaused) {
+            // First play, or a resume: Trakt uses `start` for both.
+            ScrobbleService.start(ref, progress)
+            scrobbleStarted = true
+            scrobblePauseSent = false
+        } else if (scrobbleStarted && !scrobblePauseSent) {
+            ScrobbleService.pause(ref, progress)
+            scrobblePauseSent = true
+        }
+    }
+    DisposableEffect(playbackSessionKey) {
+        onDispose {
+            val ref = scrobbleRef
+            if (ref != null && scrobbleStarted) {
+                val s = latestState
+                // NEVER-POISON GATE: a junk-length file's EOF ratio is ~100%, which Trakt records as
+                // WATCHED (>= 80%) and SIMKL writes to history. A condemned source therefore stops at
+                // 0% -- the session still closes cleanly server-side, but records nothing watched.
+                val junk = latestRejected || isJunkDuration(s.durationMs, currentPlayable)
+                val progress = if (s.durationMs > 0L && !junk) {
+                    s.positionMs.toDouble() / s.durationMs.toDouble() * 100.0
+                } else {
+                    0.0
+                }
+                // Stop records the watch server-side (Trakt at >= 80%, plus a SIMKL history write).
+                ScrobbleService.stop(ref, progress)
+            }
+        }
+    }
+}

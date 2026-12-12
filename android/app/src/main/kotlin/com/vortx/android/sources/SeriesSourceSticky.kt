@@ -21,9 +21,7 @@ private class SharedPreferencesStickyPersistence(
 }
 
 /**
- * Remembers the source a viewer selected by hand for a series. The record is a ranking preference, never a
- * playback lock: a later episode may still fall through to any other provider when the remembered one is absent
- * or unhealthy. Storage uses the same per-profile key and JSON shape as Apple.
+ * Remember the explicit series pick. Only an automatic continuation requires a matching source.
  */
 class SeriesSourceSticky internal constructor(
     private val persistence: SeriesSourceStickyPersistence,
@@ -46,8 +44,35 @@ class SeriesSourceSticky internal constructor(
         nowMs = nowMs,
     )
 
-    /** [resolution] is the explicit pick's resolution: a floor so one fallback episode cannot lower the binge. */
-    data class Preference(val addon: String?, val bingeGroup: String?, val resolution: Int? = null)
+    /**
+     * [resolution] is the explicit pick's resolution: a floor so one fallback episode cannot lower the binge.
+     * [watchedClass] is the source class of the episode being watched, recorded when its playback published.
+     */
+    data class Preference(
+        val addon: String?,
+        val bingeGroup: String?,
+        val resolution: Int? = null,
+        val watchedClass: WatchedClass? = null,
+    ) {
+        /** Automatic continuation cannot move an instant playback to P2P. */
+        val keepsInstantSource: Boolean get() = watchedClass == WatchedClass.INSTANT
+    }
+
+    /**
+     * The owner's source-class rule: after an episode played from a non-P2P source (cached or uncached debrid,
+     * usenet, a media server, direct HTTP), an automatic pick never takes a raw torrent.
+     * Only a raw torrent served peer to peer is [PEER_TO_PEER]. The
+     * stored values match Apple `SeriesSourceSticky.WatchedClass`.
+     */
+    enum class WatchedClass(val storageValue: String) {
+        INSTANT("instant"),
+        PEER_TO_PEER("peerToPeer"),
+        ;
+
+        companion object {
+            fun fromStorage(raw: String?): WatchedClass? = entries.firstOrNull { it.storageValue == raw }
+        }
+    }
 
     /** Captures both the profile and this screen's profile-switch epoch before an async resolve starts. */
     class WriteToken internal constructor(
@@ -61,8 +86,9 @@ class SeriesSourceSticky internal constructor(
         val bingeGroup: String?,
         val timestamp: Double,
         val resolution: Int? = null,
+        val watchedClass: WatchedClass? = null,
     ) {
-        fun preference(): Preference = Preference(addon, bingeGroup, resolution)
+        fun preference(): Preference = Preference(addon, bingeGroup, resolution, watchedClass)
     }
 
     private val lock = Any()
@@ -131,20 +157,63 @@ class SeriesSourceSticky internal constructor(
                         bingeGroup = bingeGroup?.takeIf { it.isNotBlank() },
                         timestamp = appleReferenceSeconds(nowMs()),
                         resolution = resolution?.takeIf { it > 0 },
+                        // A new pick keeps the watched class; the class follows what actually played.
+                        watchedClass = latest[token.seriesKey]?.watchedClass,
                     ),
                 )
             }
-            val pruned = prune(updated)
-            if (!persistence.write(storageKey(token.profile), encode(pruned))) return@write false
-            processRevision += 1L
-            synchronized(lock) {
-                cachedProfile = token.profile
-                cache = pruned
-                cachedRevision = processRevision
-            }
-            // Deliberately no StreamRanking.invalidateCaches(): stickiness is applied outside the score memo.
-            true
+            persist(token, updated)
         }
+    }
+
+    /**
+     * Record the class of the playback that just published for this series, under [shouldRecordWatchedClass].
+     * Writes only on a change, so a steady binge never rewrites the store. Returns whether the record changed;
+     * false also when the write crossed a profile switch or persistence failed.
+     */
+    @MainThread
+    fun recordWatchedClass(token: WriteToken, watchedClass: WatchedClass, explicit: Boolean): Boolean {
+        if (!tokenIsCurrent(token)) return false
+        return synchronized(processLock) write@{
+            if (!tokenIsCurrent(token)) return@write false
+            val latest = decodeStored(token.profile)
+            val existing = latest[token.seriesKey]
+            if (!shouldRecordWatchedClass(watchedClass, existing?.watchedClass, explicit)) return@write false
+            val choice = (existing ?: Choice(addon = null, bingeGroup = null, timestamp = 0.0))
+                .copy(timestamp = appleReferenceSeconds(nowMs()), watchedClass = watchedClass)
+            persist(token, latest + (token.seriesKey to choice))
+        }
+    }
+
+    /** Only correct a manual label if another screen has not replaced that pick. */
+    @MainThread
+    internal fun recordDecodedResolution(token: WriteToken, expected: Preference, lines: Int): Boolean {
+        if (lines <= 0 || !tokenIsCurrent(token)) return false
+        return synchronized(processLock) write@{
+            if (!tokenIsCurrent(token)) return@write false
+            val latest = decodeStored(token.profile)
+            val choice = latest[token.seriesKey] ?: return@write false
+            if (choice.preference() != expected || choice.resolution == lines) return@write false
+            persist(token, latest + (token.seriesKey to choice.copy(resolution = lines)))
+        }
+    }
+
+    private fun tokenIsCurrent(token: WriteToken): Boolean = synchronized(lock) {
+        token.profileGeneration == profileGeneration && token.profile == currentProfileId()
+    }
+
+    /** Caller holds [processLock] and has merged against the latest persisted map. */
+    private fun persist(token: WriteToken, updated: Map<String, Choice>): Boolean {
+        val pruned = prune(updated)
+        if (!persistence.write(storageKey(token.profile), encode(pruned))) return false
+        processRevision += 1L
+        synchronized(lock) {
+            cachedProfile = token.profile
+            cache = pruned
+            cachedRevision = processRevision
+        }
+        // Deliberately no StreamRanking.invalidateCaches(): stickiness is applied outside the score memo.
+        return true
     }
 
     /** Thread-safe read; callers snapshot the immutable result before an off-thread rank pass. */
@@ -198,6 +267,32 @@ class SeriesSourceSticky internal constructor(
 
         fun storageKey(profile: String): String = "stremiox.seriesSourceSticky.$profile"
 
+        /** Match the ranker's 4K value and tolerate light cropping of standard video dimensions. */
+        fun decodedTier(lines: Int): Int? = when (lines.toLong() * 105 / 100) {
+            in 2160L..Long.MAX_VALUE -> 4000
+            in 1440L..2159L -> 1440
+            in 1080L..1439L -> 1080
+            in 720L..1079L -> 720
+            in 576L..719L -> 576
+            in 540L..575L -> 540
+            in 480L..539L -> 480
+            else -> null
+        }
+
+        /** The class of the file that published: only a raw torrent the torrent engine serves is peer to peer. */
+        fun watchedClass(servedPeerToPeer: Boolean): WatchedClass =
+            if (servedPeerToPeer) WatchedClass.PEER_TO_PEER else WatchedClass.INSTANT
+
+        /**
+         * An automatic pick never moves an instant series to P2P: one forced torrent episode (nothing else
+         * answered) must not teach the binge to leave instant sources. The viewer's own pick, a series with no
+         * class yet, or an automatic instant episode records its class. Mirrors Apple `shouldRecordWatchedClass`.
+         */
+        fun shouldRecordWatchedClass(observed: WatchedClass, existing: WatchedClass?, explicit: Boolean): Boolean {
+            if (existing == observed) return false
+            return explicit || existing == null || observed == WatchedClass.INSTANT
+        }
+
         internal fun prune(choices: Map<String, Choice>): Map<String, Choice> {
             if (choices.size <= MAX_SERIES) return choices.toMap()
             return choices.entries
@@ -214,6 +309,7 @@ class SeriesSourceSticky internal constructor(
                         choice.addon?.let { put("addon", it) }
                         choice.bingeGroup?.let { put("bingeGroup", it) }
                         choice.resolution?.let { put("resolution", it) }
+                        choice.watchedClass?.let { put("watchedClass", it.storageValue) }
                         put("ts", choice.timestamp)
                     },
                 )
@@ -233,7 +329,9 @@ class SeriesSourceSticky internal constructor(
                 val bingeGroup = obj.optionalString("bingeGroup")
                 // Older records carry no resolution: no floor until the next explicit pick.
                 val resolution = if (obj.has("resolution") && !obj.isNull("resolution")) obj.getInt("resolution") else null
-                out[seriesKey] = Choice(addon, bingeGroup, timestamp, resolution)
+                // Older records, and a value this build does not know, carry no class: no rule until one plays.
+                val watchedClass = WatchedClass.fromStorage(obj.optionalString("watchedClass"))
+                out[seriesKey] = Choice(addon, bingeGroup, timestamp, resolution, watchedClass)
             }
             return out
         }

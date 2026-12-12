@@ -850,9 +850,11 @@ struct NextEpisodePreloadPolicyTests {
         )
         expect(
             player?.contains("let request = attempt.preparationRequest") == true
-                && player?.contains("let result = await SeriesSourceSticky.$resolvingChoice.withValue(choice)") == true
-                && player?.contains("await warm(request)") == true,
-            "PlayerScreen warms the admitted request under its captured source/language choice"
+                && player?.contains("result = await SeriesSourceSticky.$resolvingChoice.withValue(choice)") == true
+                && player?.contains("await warm(request)") == true
+                && player?.contains("rewarmOutcome = await SeriesSourceSticky.$resolvingChoice.withValue(choice)") == true
+                && player?.contains("await rewarm(retained, request)") == true,
+            "PlayerScreen warms or re-warms the admitted request under its captured source/language choice"
         )
         expect(
             detail?.contains("EpisodeSourceCollection.rawGroups(sources: sources, episodeID: request.episodeID") == true

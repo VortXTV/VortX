@@ -55,6 +55,22 @@ struct PreparedEpisodePickStoreTests {
             )
         }
 
+        // Persisted choices must describe the supplied row, not just the requested one.
+        var fresh = pick()
+        expect(!fresh.matchesSource(addon: "Addon", release: "group-a", sourceClass: "instant"),
+               "a legacy pick cannot prove the watched source")
+        fresh.supplyingAddon = "addon"
+        fresh.watchedClass = "instant"
+        expect(fresh.matchesSource(addon: "Addon", release: "group-a", sourceClass: "instant"),
+               "the watched supplier, release and class survived")
+        expect(!fresh.matchesSource(addon: "Other", release: "group-a", sourceClass: "instant")
+               && !fresh.matchesSource(addon: "Addon", release: "group-b", sourceClass: "instant")
+               && !fresh.matchesSource(addon: "Addon", release: "group-a", sourceClass: "peerToPeer"),
+               "a changed supplier, release or class disallows the cached pick")
+        fresh.torrent = true
+        expect(!fresh.matchesSource(addon: "Addon", release: "group-a", sourceClass: "instant"),
+               "an instant series cannot resume an Up next torrent")
+
         // Up next direct-start decision.
         expect(decide(pick()) == .startDirectly, "a fresh pick for the finished episode's successor starts directly")
         expect(decide(nil) == .fallback("noPick"), "no pick keeps today's detail-page path")

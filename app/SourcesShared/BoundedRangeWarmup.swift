@@ -1,6 +1,6 @@
 import Foundation
 
-/// Reads at most a bounded prefix and accepts only an HTTP range response.
+/// Reads at most a bounded prefix (or one bounded later range) and accepts only an HTTP range response.
 /// A server that ignores Range is canceled before its media body is retained.
 enum BoundedRangeWarmup {
     struct Origin: Equatable, Sendable {
@@ -12,6 +12,14 @@ enum BoundedRangeWarmup {
     struct Result: Equatable, Sendable {
         let statusCode: Int
         let byteCount: Int
+        /// The resource's full size from `Content-Range`; nil when the server sent `*` or no usable size.
+        let totalLength: Int?
+
+        init(statusCode: Int, byteCount: Int, totalLength: Int? = nil) {
+            self.statusCode = statusCode
+            self.byteCount = byteCount
+            self.totalLength = totalLength
+        }
     }
 
     enum WarmupError: Error, Equatable {
@@ -87,26 +95,39 @@ enum BoundedRangeWarmup {
         return sanitized
     }
 
+    /// Only a closed `bytes=start-end` range may cross a redirect: the bounded prefix or one bounded later
+    /// range. Open, suffix and inverted ranges are refused.
     private static func isValidRangeHeader(_ value: String) -> Bool {
         let normalized = value
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        guard normalized.hasPrefix("bytes=0-") else { return false }
-        let end = normalized.dropFirst("bytes=0-".count)
-        return !end.isEmpty && end.allSatisfy(\.isNumber)
+        guard normalized.hasPrefix("bytes=") else { return false }
+        let bounds = normalized.dropFirst("bytes=".count)
+            .split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard bounds.count == 2,
+              bounds.allSatisfy({ (bound: Substring) -> Bool in
+                  !bound.isEmpty && bound.allSatisfy(\.isASCII) && bound.allSatisfy(\.isNumber)
+              }),
+              let start = Int(bounds[0]),
+              let end = Int(bounds[1]) else { return false }
+        return start <= end
     }
 
+    /// Accepts only a 206 whose `Content-Range` starts at exactly `requestedStart` and stays inside the
+    /// `requestedLimit` bytes asked for. A shorter answer inside that bound is accepted.
     static func acceptsRangeResponse(
         statusCode: Int,
         contentRange: String?,
-        requestedLimit: Int = defaultLimit
+        requestedLimit: Int = defaultLimit,
+        requestedStart: Int = 0
     ) -> Bool {
         guard statusCode == 206, let contentRange else { return false }
         let normalized = contentRange
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         guard normalized.hasPrefix("bytes "),
-              requestedLimit > 0 else { return false }
+              requestedLimit > 0,
+              requestedStart >= 0 else { return false }
         let value = normalized.dropFirst("bytes ".count)
         let slashParts = value.split(separator: "/", maxSplits: 1)
         guard slashParts.count == 2 else { return false }
@@ -114,10 +135,23 @@ enum BoundedRangeWarmup {
         guard bounds.count == 2,
               let start = Int(bounds[0]),
               let end = Int(bounds[1]),
-              start == 0,
+              start == requestedStart,
               end >= start,
-              end < requestedLimit else { return false }
+              end - start < requestedLimit else { return false }
         return true
+    }
+
+    /// The resource's full size from a `Content-Range` header (`bytes 0-8388607/734003200`). nil for an unknown
+    /// size (`*`), a malformed header or no header.
+    static func totalLength(contentRange: String?) -> Int? {
+        guard let contentRange else { return nil }
+        let normalized = contentRange
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard normalized.hasPrefix("bytes ") else { return nil }
+        let slashParts = normalized.dropFirst("bytes ".count).split(separator: "/", maxSplits: 1)
+        guard slashParts.count == 2, let total = Int(slashParts[1]), total > 0 else { return nil }
+        return total
     }
 
     static func acceptedBytes(current: Int, incoming: Int, limit: Int) -> Int {
@@ -131,12 +165,27 @@ enum BoundedRangeWarmup {
         configuration: URLSessionConfiguration = .ephemeral
     ) async throws -> Result {
         guard limit > 0 else { throw WarmupError.emptyResponse }
-        let loader = BoundedRangeLoader(limit: limit, configuration: configuration)
+        let loader = BoundedRangeLoader(start: 0, limit: limit, configuration: configuration)
         return try await loader.run(request)
+    }
+
+    /// One bounded read of a later byte range of the same resource (a file's tail). The request's Range is
+    /// replaced by exactly `range`, and only a 206 starting at that offset is accepted.
+    static func fetch(
+        _ request: URLRequest,
+        range: ClosedRange<Int>,
+        configuration: URLSessionConfiguration = .ephemeral
+    ) async throws -> Result {
+        guard range.lowerBound >= 0 else { throw WarmupError.emptyResponse }
+        var ranged = request
+        ranged.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
+        let loader = BoundedRangeLoader(start: range.lowerBound, limit: range.count, configuration: configuration)
+        return try await loader.run(ranged)
     }
 }
 
 private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let start: Int
     private let limit: Int
     private let configuration: URLSessionConfiguration
     private let lock = NSLock()
@@ -144,12 +193,14 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var statusCode = 0
+    private var totalLength: Int?
     private var receivedBytes = 0
     private var rangeAccepted = false
     private var finished = false
     private var cancelRequested = false
 
-    init(limit: Int, configuration: URLSessionConfiguration) {
+    init(start: Int, limit: Int, configuration: URLSessionConfiguration) {
+        self.start = start
         self.limit = limit
         self.configuration = configuration
     }
@@ -256,7 +307,8 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
         guard BoundedRangeWarmup.acceptsRangeResponse(
             statusCode: response.statusCode,
             contentRange: contentRange,
-            requestedLimit: limit
+            requestedLimit: limit,
+            requestedStart: start
         ) else {
             completionHandler(.cancel)
             finish(.failure(
@@ -269,6 +321,7 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
 
         lock.lock()
         statusCode = response.statusCode
+        totalLength = BoundedRangeWarmup.totalLength(contentRange: contentRange)
         rangeAccepted = true
         lock.unlock()
         completionHandler(.allow)
@@ -289,7 +342,8 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
         let reachedLimit = receivedBytes >= limit
         let result = BoundedRangeWarmup.Result(
             statusCode: statusCode,
-            byteCount: receivedBytes
+            byteCount: receivedBytes,
+            totalLength: totalLength
         )
         lock.unlock()
 
@@ -307,6 +361,7 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
         let accepted = rangeAccepted
         let count = receivedBytes
         let status = statusCode
+        let total = totalLength
         let wasCanceled = cancelRequested
         lock.unlock()
 
@@ -315,7 +370,7 @@ private final class BoundedRangeLoader: NSObject, URLSessionDataDelegate, @unche
         } else if error != nil {
             finish(.failure(BoundedRangeWarmup.WarmupError.transport))
         } else if accepted, count > 0 {
-            finish(.success(.init(statusCode: status, byteCount: count)))
+            finish(.success(.init(statusCode: status, byteCount: count, totalLength: total)))
         } else {
             finish(.failure(BoundedRangeWarmup.WarmupError.emptyResponse))
         }

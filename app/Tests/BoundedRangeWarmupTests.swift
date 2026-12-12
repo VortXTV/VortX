@@ -99,6 +99,69 @@ private final class WarmupRedirectProbeURLProtocol: URLProtocol, @unchecked Send
     override func stopLoading() {}
 }
 
+/// Answers a ranged read of a 1000-byte file at `warmup-tail.test` with exactly the requested range, and at
+/// `warmup-prefix.test` with the file's prefix whatever range was asked (a server that ignores the offset).
+private final class WarmupTailProbeURLProtocol: URLProtocol, @unchecked Sendable {
+    static let fileLength = 1_000
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var lastRange: String?
+
+    static func reset() {
+        lock.lock()
+        lastRange = nil
+        lock.unlock()
+    }
+
+    static func observedRange() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastRange
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "warmup-tail.test" || request.url?.host == "warmup-prefix.test"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let range = request.value(forHTTPHeaderField: "Range")
+        Self.lock.lock()
+        Self.lastRange = range
+        Self.lock.unlock()
+        var start = 0
+        var end = 99
+        if url.host == "warmup-tail.test", let range, range.hasPrefix("bytes=") {
+            let bounds = range.dropFirst("bytes=".count).split(separator: "-")
+            if bounds.count == 2, let lower = Int(bounds[0]), let upper = Int(bounds[1]) {
+                start = lower
+                end = min(upper, Self.fileLength - 1)
+            }
+        }
+        let count = end - start + 1
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 206,
+            httpVersion: "HTTP/1.1",
+            headerFields: [
+                "Content-Length": String(count),
+                "Content-Range": "bytes \(start)-\(end)/\(Self.fileLength)"
+            ]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(repeating: 0x2A, count: count))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 @main
 private enum BoundedRangeWarmupTests {
     nonisolated(unsafe) private static var passed = 0
@@ -180,7 +243,9 @@ private enum BoundedRangeWarmupTests {
             ) == 0,
             "no bytes are accepted after the cap"
         )
+        testTailRangePolicy()
         await testEmpiricalCrossOriginRedirect()
+        await testEmpiricalTailRead()
         print("BoundedRangeWarmupTests: \(passed)/\(passed) passed")
     }
 
@@ -283,7 +348,7 @@ private enum BoundedRangeWarmupTests {
         )
         let snapshot = WarmupRedirectProbeURLProtocol.snapshot()
         expect(
-            result == .init(statusCode: 206, byteCount: 4)
+            result == .init(statusCode: 206, byteCount: 4, totalLength: 4)
                 && snapshot.sourceHits == 1
                 && snapshot.targetHits == 1,
             "real URLSession redirect reaches the sanitized cross-origin range target"
@@ -295,6 +360,110 @@ private enum BoundedRangeWarmupTests {
                 && snapshot.proxyAuthorization == nil
                 && snapshot.privateHeader == nil,
             "real redirected target observes Range and no private add-on headers"
+        )
+    }
+
+    /// The near-credits keep warm of a prepared raw torrent reads a bounded tail after the head, so the head
+    /// result carries the file size and a later range is accepted only for exactly the offset it asked for.
+    private static func testTailRangePolicy() {
+        expect(
+            BoundedRangeWarmup.totalLength(contentRange: "bytes 0-8388607/734003200") == 734_003_200
+                && BoundedRangeWarmup.totalLength(contentRange: " Bytes 0-3/4 ") == 4,
+            "the file size is read from Content-Range"
+        )
+        expect(
+            BoundedRangeWarmup.totalLength(contentRange: "bytes 0-8388607/*") == nil
+                && BoundedRangeWarmup.totalLength(contentRange: nil) == nil
+                && BoundedRangeWarmup.totalLength(contentRange: "bytes 0-8388607") == nil
+                && BoundedRangeWarmup.totalLength(contentRange: "bytes 0-1/0") == nil,
+            "an unknown, missing, malformed or empty size reads as unknown"
+        )
+        let tailStart = 734_003_200 - 4 * 1_024 * 1_024
+        let tailRange = "bytes \(tailStart)-734003199/734003200"
+        expect(
+            BoundedRangeWarmup.acceptsRangeResponse(
+                statusCode: 206, contentRange: tailRange,
+                requestedLimit: 4 * 1_024 * 1_024, requestedStart: tailStart
+            ),
+            "a tail range answered at exactly the requested offset is accepted"
+        )
+        expect(
+            !BoundedRangeWarmup.acceptsRangeResponse(
+                statusCode: 206, contentRange: "bytes 0-4194303/734003200",
+                requestedLimit: 4 * 1_024 * 1_024, requestedStart: tailStart
+            )
+                && !BoundedRangeWarmup.acceptsRangeResponse(statusCode: 206, contentRange: tailRange),
+            "a prefix cannot masquerade as the requested tail, nor a tail as the requested prefix"
+        )
+        expect(
+            !BoundedRangeWarmup.acceptsRangeResponse(
+                statusCode: 206, contentRange: "bytes \(tailStart)-734003199/734003200",
+                requestedLimit: 1_024, requestedStart: tailStart
+            )
+                && !BoundedRangeWarmup.acceptsRangeResponse(
+                    statusCode: 206, contentRange: tailRange,
+                    requestedLimit: 4 * 1_024 * 1_024, requestedStart: -1
+                ),
+            "a tail extending past the requested bound, or a negative offset, is rejected"
+        )
+
+        var source = URLRequest(url: URL(string: "https://example.test/start")!)
+        source.setValue("bytes=900-999", forHTTPHeaderField: "Range")
+        source.setValue("Bearer private", forHTTPHeaderField: "Authorization")
+        let crossOrigin = BoundedRangeWarmup.redirectRequest(
+            from: source,
+            to: URLRequest(url: URL(string: "https://cdn.example.test/media")!)
+        )
+        expect(
+            crossOrigin?.allHTTPHeaderFields == ["Range": "bytes=900-999"],
+            "a cross-origin redirect of a tail read carries only its bounded Range"
+        )
+        for unbounded in ["bytes=999-900", "bytes=-500", "bytes=900-", "bytes=a-b"] {
+            var invalid = source
+            invalid.setValue(unbounded, forHTTPHeaderField: "Range")
+            expect(
+                BoundedRangeWarmup.redirectRequest(
+                    from: invalid,
+                    to: URLRequest(url: URL(string: "https://cdn.example.test/media")!)
+                ) == nil,
+                "a redirect never follows an unbounded or inverted Range (\(unbounded))"
+            )
+        }
+    }
+
+    private static func testEmpiricalTailRead() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [WarmupTailProbeURLProtocol.self]
+        WarmupTailProbeURLProtocol.reset()
+        var request = URLRequest(url: URL(string: "https://warmup-tail.test/media")!)
+        request.setValue("bytes=0-99", forHTTPHeaderField: "Range")
+        request.setValue("addon-private", forHTTPHeaderField: "X-Addon-Private")
+        let head = try? await BoundedRangeWarmup.fetch(request, limit: 100, configuration: configuration)
+        expect(
+            head == .init(statusCode: 206, byteCount: 100, totalLength: WarmupTailProbeURLProtocol.fileLength),
+            "a head read reports the file size"
+        )
+        let tail = try? await BoundedRangeWarmup.fetch(request, range: 900...999, configuration: configuration)
+        expect(
+            tail == .init(statusCode: 206, byteCount: 100, totalLength: WarmupTailProbeURLProtocol.fileLength)
+                && WarmupTailProbeURLProtocol.observedRange() == "bytes=900-999",
+            "a tail read replaces the request's Range and reads exactly that range"
+        )
+
+        WarmupTailProbeURLProtocol.reset()
+        var prefixOnly = URLRequest(url: URL(string: "https://warmup-prefix.test/media")!)
+        prefixOnly.setValue("bytes=0-99", forHTTPHeaderField: "Range")
+        var refusedStatus: Int?
+        do {
+            _ = try await BoundedRangeWarmup.fetch(prefixOnly, range: 900...999, configuration: configuration)
+        } catch BoundedRangeWarmup.WarmupError.rangeNotHonored(let statusCode) {
+            refusedStatus = statusCode
+        } catch {
+            refusedStatus = nil
+        }
+        expect(
+            refusedStatus == 206 && WarmupTailProbeURLProtocol.observedRange() == "bytes=900-999",
+            "a server that answers a tail read with the prefix is refused before its body is kept"
         )
     }
 
