@@ -29,6 +29,7 @@ struct NextEpisodePreloadPolicyTests {
         delayedTorrentPrepareHonorsInvalidation()
         admittedTorrentPrepareIsNotRemoved()
         rangeWarmupWaitsForCreateSuccess()
+        earlyNextKeepsTheRefusedSwarm()
         earlyNextKeepsTheRefusedSwarmWiring()
         await addonFanoutIsBoundedAndRetainsPartialResults()
         await addonResultsRetainInputOrder()
@@ -326,6 +327,44 @@ struct NextEpisodePreloadPolicyTests {
         expect(!lease.requiresCleanupAfterCompletion,
                "an adopted engine survives its delayed prepare completion")
         expect(!lease.abandon(), "an adopted engine cannot be abandoned by stale cleanup")
+    }
+
+    private static func earlyNextKeepsTheRefusedSwarm() {
+        typealias R = RefusedTorrentRetention
+        let hash = String(repeating: "c", count: 40)
+        let other = String(repeating: "d", count: 40)
+        expect(R.retainedHash(preparedEpisodeID: "e2", targetEpisodeID: "e2", sameChoice: true, isRawTorrent: true,
+                              keepsInstantSource: false, hash: hash.uppercased()) == hash,
+               "a refused raw torrent for the same episode and choice is held, by its lowercase hash")
+        expect(R.retainedHash(preparedEpisodeID: "e3", targetEpisodeID: "e2", sameChoice: true, isRawTorrent: true,
+                              keepsInstantSource: false, hash: hash) == nil,
+               "a preparation for another episode is not held")
+        expect(R.retainedHash(preparedEpisodeID: "e2", targetEpisodeID: "e2", sameChoice: false, isRawTorrent: true,
+                              keepsInstantSource: false, hash: hash) == nil,
+               "a preparation under another continuity choice is not held")
+        expect(R.retainedHash(preparedEpisodeID: "e2", targetEpisodeID: "e2", sameChoice: true, isRawTorrent: false,
+                              keepsInstantSource: false, hash: hash) == nil,
+               "a debrid or direct preparation has no engine to hold")
+        expect(R.retainedHash(preparedEpisodeID: "e2", targetEpisodeID: "e2", sameChoice: true, isRawTorrent: true,
+                              keepsInstantSource: true, hash: hash) == nil,
+               "an instant-source binge never plays a raw torrent, so nothing is held")
+        expect(R.retainedHash(preparedEpisodeID: nil, targetEpisodeID: "e2", sameChoice: true, isRawTorrent: true,
+                              keepsInstantSource: false, hash: hash) == nil,
+               "no preparation, nothing held")
+        expect(R.removableHashes([hash, other], current: nil, held: hash) == [other],
+               "cleanup skips the held engine")
+        expect(R.removableHashes([hash, other], current: other.uppercased(), held: nil) == [hash],
+               "cleanup skips the playing engine")
+        expect(R.removableHashes([hash], current: nil, held: nil) == [hash],
+               "with nothing held or playing, cleanup removes the abandoned preparation")
+        expect(!R.closesHeld(hash, keeping: hash.uppercased(), current: nil),
+               "a cold pick of the same raw torrent keeps the held engine")
+        expect(R.closesHeld(hash, keeping: other, current: other),
+               "a cold pick of another raw torrent removes the held engine")
+        expect(R.closesHeld(hash, keeping: nil, current: nil),
+               "a debrid pick, a failure or leaving removes the held engine")
+        expect(!R.closesHeld(hash, keeping: nil, current: hash),
+               "the engine still playing (a season pack shares one hash) is never removed here")
     }
 
     /// LC-4: an early Next refuses a raw-torrent preparation that has not warmed yet and resolves cold. The cold

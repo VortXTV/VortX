@@ -321,3 +321,36 @@ final class NextEpisodeTorrentPreparationLease: @unchecked Sendable {
         }
     }
 }
+
+/// An early Next refuses a raw-torrent preparation that has not warmed yet and resolves the episode cold. The cold
+/// pick is usually the same hash, and removing that engine only to create it again starts the swarm over with no
+/// peers. The refused engine is held until the cold pick is known, then kept only when the pick is that same raw
+/// torrent. The playing engine is never removed by preparation cleanup.
+enum RefusedTorrentRetention {
+    /// The held engine and the episode-switch generation of the advance that holds it.
+    struct Hold: Equatable {
+        let hash: String
+        let generation: Int
+    }
+
+    /// The hash to hold across the refusal: a raw-torrent preparation for this exact episode and continuity choice.
+    /// An instant-source binge never plays a raw torrent, so nothing is held for it.
+    static func retainedHash(preparedEpisodeID: String?, targetEpisodeID: String, sameChoice: Bool,
+                             isRawTorrent: Bool, keepsInstantSource: Bool, hash: String?) -> String? {
+        guard preparedEpisodeID == targetEpisodeID, sameChoice, isRawTorrent, !keepsInstantSource,
+              let hash = hash?.lowercased(), !hash.isEmpty else { return nil }
+        return hash
+    }
+
+    /// The preparation hashes cleanup may remove: never the playing engine and never the held one.
+    static func removableHashes(_ hashes: Set<String>, current: String?, held: String?) -> Set<String> {
+        hashes.filter { $0 != current?.lowercased() && $0 != held?.lowercased() }
+    }
+
+    /// Whether releasing the held hash removes its engine: only when the pick is not that same raw torrent and
+    /// the engine is not the one playing.
+    static func closesHeld(_ held: String, keeping pickedRawTorrentHash: String?, current: String?) -> Bool {
+        let held = held.lowercased()
+        return held != pickedRawTorrentHash?.lowercased() && held != current?.lowercased()
+    }
+}

@@ -797,6 +797,8 @@ struct TVPlayerView: View {
     /// True once this player has switched in place to another episode (prepared, end-of-episode, Next or the
     /// episode list). The player starts outside the binge, so a fresh start never meets the decoded floor.
     @State private var currentEpisodeIsInPlayerAdvance = false
+    /// A refused raw-torrent preparation held through an early Next's cold resolve (`RefusedTorrentRetention`).
+    @State private var heldRefusedTorrent: RefusedTorrentRetention.Hold?
     /// Compatibility receipt for the former Continue-Watching-only recovery path. The real gate is now the
     /// joinable `nativeDebridFreshLinkRecovery` transaction, which applies to every native-debrid mount.
     @State private var resumeSourceReresolved = false
@@ -11291,6 +11293,15 @@ struct TVPlayerView: View {
         } else {
             preparedEpisode = nil
         }
+        // An early Next refuses an unwarmed raw-torrent preparation and resolves cold, which usually ranks the same
+        // hash first. Hold that engine through the cold resolve, under the generation this advance claims below
+        // (no return in between), so the invalidation does not remove a swarm the cold pick is about to reuse.
+        holdRefusedPreparedTorrent(RefusedTorrentRetention.retainedHash(
+            preparedEpisodeID: preparedEpisode == nil ? preloaded?.episodeID : nil, targetEpisodeID: v.id,
+            sameChoice: preloaded?.choice == choice, isRawTorrent: preloaded?.isRawTorrent == true,
+            keepsInstantSource: choice?.keepsInstantSource == true, hash: preloaded?.stream.infoHash
+        ), generation: episodeSwitchGeneration &+ 1,
+           consumedRawTorrentHash: preparedEpisode?.isRawTorrent == true ? preparedEpisode?.stream.infoHash : nil)
         // The old episode's producer and ranged warm read no longer own the player. Preserve only the engine
         // behind the exact prepared target being consumed below; every stale completion is generation-fenced.
         if preparedEpisode != nil {
@@ -11500,6 +11511,8 @@ struct TVPlayerView: View {
         }
 
         episodeResolutionTask = Task { @MainActor in
+            // Whatever ends this resolve without issuing the held hash releases it; a later advance owns its own.
+            defer { releaseRefusedPreparedTorrent(keeping: nil, generation: episodeGeneration) }
             guard episodeSwitchIsCurrent(
                 generation: episodeGeneration, sourceGeneration: sourceGeneration,
                 videoID: v.id, choice: choice
@@ -11628,6 +11641,10 @@ struct TVPlayerView: View {
                     if let oldHash = leavingHash, oldHash != s.infoHash?.lowercased() {
                         closeTorrent(hash: oldHash)
                     }
+                    releaseRefusedPreparedTorrent(
+                        keeping: selected.ref == nil && s.isTorrent ? s.infoHash : nil,
+                        generation: episodeGeneration
+                    )
                     invalidateLocalTrickplayCapture()
                     let succeeded = core.loadEnginePlayer(
                         for: s, videoId: v.id, libraryId: m.libraryId,
@@ -12279,8 +12296,27 @@ struct TVPlayerView: View {
            let hash = fallback?.stream.infoHash?.lowercased() {
             hashes.insert(hash)
         }
-        for hash in hashes where hash != currentTorrentHash {
+        for hash in RefusedTorrentRetention.removableHashes(
+            hashes, current: currentTorrentHash, held: heldRefusedTorrent?.hash
+        ) {
             closeTorrent(hash: hash)
+        }
+    }
+
+    /// Hold a refused same-target raw torrent through the cold resolve (`RefusedTorrentRetention`). A hold left by
+    /// an earlier advance is released first, kept only when this advance holds or consumes that same engine.
+    private func holdRefusedPreparedTorrent(_ hash: String?, generation: Int, consumedRawTorrentHash: String?) {
+        releaseRefusedPreparedTorrent(keeping: hash ?? consumedRawTorrentHash, generation: nil)
+        heldRefusedTorrent = hash.map { RefusedTorrentRetention.Hold(hash: $0, generation: generation) }
+    }
+
+    /// Release the held engine, keeping it only when `keeping` is that same raw torrent or it is the one playing.
+    /// A generation limits the release to the advance that holds it; nil releases any hold.
+    private func releaseRefusedPreparedTorrent(keeping pickedRawTorrentHash: String?, generation: Int?) {
+        guard let held = heldRefusedTorrent, generation == nil || held.generation == generation else { return }
+        heldRefusedTorrent = nil
+        if RefusedTorrentRetention.closesHeld(held.hash, keeping: pickedRawTorrentHash, current: currentTorrentHash) {
+            closeTorrent(hash: held.hash)
         }
     }
 
@@ -12575,7 +12611,9 @@ struct TVPlayerView: View {
 
         if let old = preloadTorrentLease, old.hash != hash {
             _ = old.abandon()
-            if old.hash != currentTorrentHash { closeTorrent(hash: old.hash) }
+            for stale in RefusedTorrentRetention.removableHashes(
+                [old.hash], current: currentTorrentHash, held: heldRefusedTorrent?.hash
+            ) { closeTorrent(hash: stale) }
         }
         let sources = TorrentTrackers.sources(forHash: hash, streamSources: stream.sources)
         let body: [String: Any] = [
@@ -12597,7 +12635,9 @@ struct TVPlayerView: View {
               preloaded?.generation == target.generation else {
             _ = lease.abandon()
             if preloadTorrentLease === lease { preloadTorrentLease = nil }
-            if currentTorrentHash != hash { closeTorrent(hash: hash) }
+            for stale in RefusedTorrentRetention.removableHashes(
+                [hash], current: currentTorrentHash, held: heldRefusedTorrent?.hash
+            ) { closeTorrent(hash: stale) }
             return false
         }
 
@@ -12620,7 +12660,9 @@ struct TVPlayerView: View {
         } else {
             _ = lease.abandon()
             if preloadTorrentLease === lease { preloadTorrentLease = nil }
-            if currentTorrentHash != hash { closeTorrent(hash: hash) }
+            for stale in RefusedTorrentRetention.removableHashes(
+                [hash], current: currentTorrentHash, held: heldRefusedTorrent?.hash
+            ) { closeTorrent(hash: stale) }
         }
         VXProbe.log(
             "binge",
@@ -12734,6 +12776,7 @@ struct TVPlayerView: View {
                 m, position: exitStopPosition, duration: exitHistoryDuration
             )
         }
+        releaseRefusedPreparedTorrent(keeping: nil, generation: nil)
         if let hash = currentTorrentHash { closeTorrent(hash: hash) }
         // F5: capture whether this session had the DV remux mounted BEFORE stop() nils it. The remux lane and
         // the embedded node server share one jetsam budget, and on a stalled-CDN demote the remux thread + its
