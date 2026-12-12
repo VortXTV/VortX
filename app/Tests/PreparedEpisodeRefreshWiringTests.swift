@@ -256,7 +256,12 @@ struct PreparedEpisodeRefreshWiringTests {
                 fallback.contains("StreamRanking.automaticEpisodeGroups(")
                     && fallback.contains("allowDebridResolution: false")
                     && fallback.contains("!languageRejectedStreams.contains(s.id)"),
-                "synchronous automatic recovery keeps the source, release, quality and language constraints"
+                "synchronous automatic recovery keeps the class, quality and language constraints"
+            )
+            expect(
+                fallback.contains("strictEpisode: true") && fallback.contains("sticky: choice.source")
+                    && !fallback.contains("automaticEpisodeGroups(\n                currentSourceGroups, sticky:"),
+                "mid-play failover ranks like the binge: the watched add-on and release first, then any qualifying source"
             )
         }
 
