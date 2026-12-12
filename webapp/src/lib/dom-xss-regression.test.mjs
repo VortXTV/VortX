@@ -228,7 +228,7 @@ test("an HTML page or markup document served as a subtitle file is refused, not 
 // one of them must stay text, in element content and in quoted attributes alike.
 test("the Timing group, frame rate list, line picker and ear bar keep labels, file names and cue text as text", async () => {
   const { createFakeDom } = await import("./fixtures/fakeDom.mjs");
-  const { timingGroupMarkup, ratioListMarkup, linePickerMarkup, earBarMarkup } = await import("./playerTiming.ts");
+  const { timingGroupMarkup, ratioListMarkup, linePickerMarkup, lineRowsMarkup, earBarMarkup } = await import("./playerTiming.ts");
   const fileName = `${attack}.srt`;
   const cueText = `${attack}\n<b data-x="cue">second</b> line &amp; more`;
   const views = {
@@ -239,8 +239,14 @@ test("the Timing group, frame rate list, line picker and ear bar keep labels, fi
       rows: [{ value: attack, label: fileName, detail: attack }, { value: "R_LINE", label: attack }],
     }),
     ratios: ratioListMarkup(attack, [{ value: attack, label: fileName, checked: true }, { value: "off", label: attack, checked: false }]),
-    lines: linePickerMarkup({ title: fileName, waiting: null, lines: [{ index: 0, time: attack, text: cueText }, { index: 1, time: "1:09", text: fileName }] }),
-    waiting: linePickerMarkup({ title: attack, waiting: { prompt: fileName, pause: attack }, lines: [] }),
+    lines: linePickerMarkup({
+      title: fileName,
+      waiting: null,
+      search: { label: attack, clear: attack, query: attack, noMatch: fileName },
+      lines: [{ index: 0, time: attack, text: cueText, best: true }, { index: 1, time: "1:09", text: fileName, best: false }],
+    }),
+    rows: lineRowsMarkup([{ index: 0, time: attack, text: cueText, best: false }, { index: 1, time: "1:09", text: fileName, best: true }]),
+    waiting: linePickerMarkup({ title: attack, waiting: { prompt: fileName, pause: attack }, search: null, lines: [] }),
     ear: earBarMarkup({ prompt: fileName, buttons: [{ value: attack, label: attack, pressed: true }, { value: "see", label: cueText, pressed: null }] }),
   };
   const { document } = createFakeDom();
@@ -257,7 +263,10 @@ test("the Timing group, frame rate list, line picker and ear bar keep labels, fi
   assert.equal(group.querySelector("#pl-timing-status").textContent, attack, "the live status line is text");
   const lines = document.createElement("div");
   lines.innerHTML = views.lines;
-  assert.equal(lines.querySelectorAll("[data-action]").length, 2, "one control per line");
+  assert.equal(lines.querySelectorAll('[data-action="player-timing-line"]').length, 2, "one control per line");
+  assert.equal(lines.querySelectorAll("[data-action]").length, 4, "the lines, the search box and its clear control");
+  assert.equal(lines.querySelector("input").getAttribute("value"), attack, "a typed search round-trips as text");
+  assert.equal(lines.querySelector("#pl-line-search-status").textContent, fileName, "the search status is text");
   assert.ok(lines.textContent.includes(cueText), "cue text, line breaks and entities included, is kept as written");
   const ear = document.createElement("div");
   ear.innerHTML = views.ear;
@@ -274,7 +283,7 @@ test("the ear bar is a fixed element of the player template and the markup extra
   const writes = module.match(/\.innerHTML\s*=[^;]*/g) ?? [];
   assert.ok(writes.length > 0, "the extraction covers the ear bar writes");
   for (const write of writes) {
-    assert.match(write, /\.innerHTML\s*=\s*(?:""|(?:earBarMarkup|linePickerMarkup|ratioListMarkup|timingGroupMarkup)\()/, write);
+    assert.match(write, /\.innerHTML\s*=\s*(?:""|(?:earBarMarkup|linePickerMarkup|lineRowsMarkup|ratioListMarkup|timingGroupMarkup)\()/, write);
   }
   assert.doesNotMatch(module, /outerHTML|insertAdjacentHTML|DOMParser|createContextualFragment|document\.write|getCueAsHTML/);
   assert.doesNotMatch(module, /\bfetch\(|sendBeacon|XMLHttpRequest|WebSocket|localStorage/, "the timing surfaces send and store nothing");

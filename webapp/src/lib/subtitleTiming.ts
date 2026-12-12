@@ -189,6 +189,57 @@ export function ratioFromAnchors(first: RatioAnchor, second: RatioAnchor): Frame
 
 export type LineWindow = { readonly start: number; readonly end: number; readonly nearest: number | null };
 
+// ---- Line search (design S3) ----------------------------------------------------------------------------
+
+/** A line the picker lists: its index in the file, and its text. */
+export interface SearchLine {
+  readonly index: number;
+  readonly text: string;
+}
+
+/** The matching lines in order, by their index in the file, and the one to focus. */
+export interface LineListing {
+  readonly lines: readonly number[];
+  readonly focus: number | null;
+}
+
+/** Dropped before anything else, so "don't", "don\u2019t" and "dont" are the same word. */
+const SEARCH_APOSTROPHES = /['\u2018\u2019\u02BC`\u00B4\uFF07]/gu;
+
+/** The text a line search compares: no apostrophes, lower case, compatibility decomposed with every combining
+ *  mark removed, final sigma as sigma, and each run of anything that is neither a letter nor a number as one
+ *  space, trimmed. Every app follows the same rules (the shared lineSearchKey vectors). */
+export function lineSearchKey(text: string): string {
+  return text
+    .replace(SEARCH_APOSTROPHES, "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/\p{M}+/gu, "")
+    .replace(/\u03C2/gu, "\u03C3")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+/** Whether `query` searches at all: one with no letter or number lists every line. */
+export function lineSearches(query: string): boolean {
+  return lineSearchKey(query) !== "";
+}
+
+/** The lines whose key holds the key of `query`, in order, and the line to focus: `selected` while it is listed,
+ *  else the listed line nearest to it (the earlier on a tie), else the first. Every line, and `selected` as it
+ *  is, for a query that does not search. Keys of whole strings compare the same by UTF-16 unit as by code point. */
+export function lineSearch(lines: readonly SearchLine[], query: string, selected: number | null): LineListing {
+  const wanted = lineSearchKey(query);
+  if (wanted === "") return { lines: lines.map((line) => line.index), focus: selected };
+  const matches = lines.filter((line) => lineSearchKey(line.text).includes(wanted)).map((line) => line.index);
+  if (selected === null) return { lines: matches, focus: matches[0] ?? null };
+  let focus: number | null = null;
+  for (const index of matches) {
+    if (focus === null || Math.abs(index - selected) < Math.abs(focus - selected)) focus = index;
+  }
+  return { lines: matches, focus };
+}
+
 /** The line picker's list around a pause: the index range [start, end) of cues whose shown start
  *  (start plus the hand value) is within LINE_WINDOW_S of `aroundShownMs`, and the cue to focus, whose shown
  *  start is nearest to the pause less LINE_REACTION_MS (the earlier one on a tie). Cues are in time order. */

@@ -82,6 +82,23 @@ function mount(cues, { key = "addon:one", onSubtitleFile } = {}) {
     lines: () => menu.querySelectorAll('[data-action="player-timing-line"]'),
     line: (index) => menu.querySelector(`[data-action="player-timing-line"][data-value="${index}"]`),
     pauseControl: () => menu.querySelector('[data-action="player-timing-pause"]'),
+    search: () => menu.querySelector('input[data-action="player-timing-search"]'),
+    clearSearch: () => menu.querySelector('[data-action="player-timing-search-clear"]'),
+    searchStatus: () => menu.querySelector("#pl-line-search-status"),
+    listed: () => menu.querySelectorAll('[data-action="player-timing-line"]').map((line) => Number(line.dataset.value)),
+    best: () => menu.querySelectorAll('[data-action="player-timing-line"][aria-current="true"]').map((line) => Number(line.dataset.value)),
+    /** Types `text` into the line search box as the browser would: the box keeps focus and its value. */
+    type(text) {
+      const box = ui.search();
+      box.focus();
+      box.value = text;
+      box.dispatchEvent(new FakeEvent("input", { bubbles: true }));
+    },
+    /** Moves focus to `element` as a keyboard or remote does, with the focusin the browser sends. */
+    focusOn(element) {
+      element.focus();
+      element.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+    },
     earButton: (value) => bar.querySelector(`[data-value="${value}"]`),
     pointerClick(element) { element.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 })); },
     dispose() { controller.dispose(); host.remove(); },
@@ -378,6 +395,109 @@ test("past either end of the line list the arrows add lines, up to the file's la
   dom.document.activeElement.dispatchEvent(keydown("ArrowUp"));
   assert.equal(shown()[0], 2, "earlier lines are added");
   assert.equal(dom.document.activeElement, ui.line(41));
+  ui.dispose();
+});
+
+const SPOKEN = [
+  { startMs: 60_000, endMs: 61_000, text: "Where are you going?" },
+  { startMs: 62_000, endMs: 63_000, text: "Don\u2019t go to the CAF\u00c9." },
+  { startMs: 64_000, endMs: 65_000, text: "Fine." },
+  { startMs: 66_000, endMs: 67_000, text: "Go on then." },
+  { startMs: 68_000, endMs: 69_000, text: "Stay here." },
+];
+
+test("the line search lists only the matching lines, keeps the viewer's line, and says when none match", () => {
+  const ui = mount(SPOKEN);
+  ui.video.currentTime = 68.3;
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  const box = ui.search();
+  assert.ok(box, "a search box over the lines");
+  assert.equal(box.getAttribute("type"), "search");
+  assert.equal(box.getAttribute("aria-label"), TIMING_COPY.T_LINE_SEARCH);
+  assert.equal(box.getAttribute("placeholder"), TIMING_COPY.T_LINE_SEARCH);
+  assert.equal(box.getAttribute("spellcheck"), "false", "names and made-up words are never marked as mistakes");
+  assert.equal(ui.clearSearch().hidden && ui.clearSearch().disabled, true, "nothing to clear yet");
+  assert.equal(ui.clearSearch().getAttribute("aria-label"), TIMING_COPY.T_LINE_SEARCH_CLEAR);
+  assert.equal(ui.searchStatus().getAttribute("role"), "status");
+  assert.equal(ui.searchStatus().textContent, "");
+  assert.deepEqual(ui.listed(), [0, 1, 2, 3, 4]);
+  assert.deepEqual(ui.best(), [4], "the line nearest the pause is the one marked");
+  assert.equal(dom.document.activeElement, ui.line(4));
+
+  ui.type("GO");
+  assert.equal(ui.search(), box, "the box is kept while typing, so the caret and any composition stay");
+  assert.equal(dom.document.activeElement, box);
+  assert.deepEqual(ui.listed(), [0, 1, 3], "case and punctuation are ignored");
+  assert.deepEqual(ui.best(), [3], "the match nearest the viewer's line is marked");
+  assert.equal(ui.clearSearch().hidden || ui.clearSearch().disabled, false, "the search can be cleared");
+  const down = keydown("ArrowDown");
+  box.dispatchEvent(down);
+  assert.equal(down.defaultPrevented, true);
+  assert.equal(dom.document.activeElement, ui.line(3), "Down in the box goes to the marked line");
+
+  ui.type("cafe");
+  assert.deepEqual(ui.listed(), [1], "accents are ignored");
+  ui.type("dont");
+  assert.deepEqual(ui.listed(), [1], "apostrophes are ignored");
+  box.dispatchEvent(keydown("Enter"));
+  assert.equal(dom.document.activeElement, ui.line(1), "Enter in the box goes to the marked line");
+
+  ui.type("nobody");
+  assert.deepEqual(ui.listed(), []);
+  assert.equal(ui.searchStatus().textContent, TIMING_COPY.T_LINE_NO_MATCH, "a search with no match says so");
+
+  box.dispatchEvent(keydown("Escape"));
+  assert.equal(ui.menu.hidden, false, "Escape clears the search first");
+  assert.deepEqual(ui.listed(), [0, 1, 2, 3, 4]);
+  assert.equal(ui.search().getAttribute("value"), "");
+  assert.equal(ui.searchStatus().textContent, "");
+  assert.equal(dom.document.activeElement, ui.search(), "the cleared box keeps focus");
+  assert.deepEqual(ui.best(), [4], "clearing returns to the viewer's line");
+
+  ui.type("go to the");
+  ui.search().dispatchEvent(keydown("ArrowDown"));
+  ui.line(1).click();
+  assert.equal(ui.actions.at(-1)?.type, "toolDelta", "a line found by its words is picked as any other");
+  assert.equal(ui.menu.hidden, true);
+  ui.dispose();
+});
+
+test("arrows go between the search box and the lines; a search adds no lines; a pointer clears it", () => {
+  const cues = Array.from({ length: 100 }, (_, index) => ({ startMs: index * 10_000, endMs: index * 10_000 + 2_000, text: `Line ${index}` }));
+  const ui = mount(cues);
+  ui.video.currentTime = 500.3;
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  assert.deepEqual([ui.listed()[0], ui.listed().at(-1)], [42, 59]);
+  ui.focusOn(ui.line(45));
+  ui.type("Line 4");
+  assert.deepEqual(ui.listed(), [42, 43, 44, 45, 46, 47, 48, 49]);
+  assert.deepEqual(ui.best(), [45], "the line the viewer moved to stays marked while it matches");
+  ui.type("line 5");
+  assert.deepEqual(ui.best(), [50], "a search that hides it marks the match nearest to it");
+
+  ui.focusOn(ui.line(59));
+  dom.document.activeElement.dispatchEvent(keydown("ArrowDown"));
+  assert.equal(ui.listed().at(-1), 59, "no lines are added under a search");
+  ui.menu.scrollTop = 0;
+  ui.menu.dispatchEvent(new FakeEvent("scroll"));
+  assert.equal(ui.listed()[0], 50, "a scroll adds no lines under a search either");
+  ui.focusOn(ui.line(50));
+  dom.document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.equal(dom.document.activeElement, ui.clearSearch(), "Up from the first line reaches the clear control");
+  dom.document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.equal(dom.document.activeElement, ui.search(), "and then the box");
+
+  ui.pointerClick(ui.clearSearch());
+  assert.deepEqual([ui.listed()[0], ui.listed().at(-1)], [42, 59], "clearing lists the lines again");
+  assert.equal(dom.document.activeElement, ui.search());
+  assert.equal(ui.clearSearch().hidden, true);
+  assert.equal(ui.menu.hidden, false, "a click in the picker never closes the menu");
+  ui.pointerClick(ui.search());
+  assert.equal(ui.menu.hidden, false, "nor does a click in the box");
   ui.dispose();
 });
 

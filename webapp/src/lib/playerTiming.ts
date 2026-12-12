@@ -17,6 +17,8 @@ import {
   copyText,
   earToolStep,
   linePick,
+  lineSearch,
+  lineSearches,
   lineToolStep,
   lineWindow,
   openEarTool,
@@ -28,8 +30,10 @@ import {
   type EarToolState,
   type EarToolStep,
   type LineToolEvent,
+  type LineListing,
   type LineToolState,
   type RatioAnchor,
+  type SearchLine,
   type TimingEvent,
   type TimingState,
 } from "./subtitleTiming";
@@ -61,6 +65,10 @@ export const TIMING_RATIO_ACTION = "player-timing-ratio";
 export const TIMING_LINE_ACTION = "player-timing-line";
 export const TIMING_PAUSE_ACTION = "player-timing-pause";
 export const TIMING_EAR_ACTION = "player-timing-ear";
+/** The line picker's search box: a click into it is the picker's own and changes nothing. */
+export const TIMING_SEARCH_ACTION = "player-timing-search";
+export const TIMING_SEARCH_CLEAR_ACTION = "player-timing-search-clear";
+const LINE_SEARCH_STATUS_ID = "pl-line-search-status";
 
 export interface TimingRowView {
   readonly value: string;
@@ -82,12 +90,24 @@ export interface LineRowView {
   readonly index: number;
   readonly time: string;
   readonly text: string;
+  /** The line the picker marks: the viewer's own, or the match nearest to it under a search. */
+  readonly best: boolean;
+}
+
+export interface LineSearchView {
+  readonly label: string;
+  readonly clear: string;
+  readonly query: string;
+  /** "No lines match your search" when a search lists nothing, else "". */
+  readonly noMatch: string;
 }
 
 export interface LinePickerView {
   readonly title: string;
   /** While the tool waits for a pause: its prompt and its Pause control. Null once a pause anchors a list. */
   readonly waiting: { readonly prompt: string; readonly pause: string } | null;
+  /** The search box over the listed lines; null while the tool waits for a pause. */
+  readonly search: LineSearchView | null;
   readonly lines: readonly LineRowView[];
 }
 
@@ -120,19 +140,31 @@ export function ratioListMarkup(title: string, rows: readonly TimingRowView[]): 
   return `<div class="pl-menu-h">${text(title)}</div>${rows.map((row) => rowMarkup(TIMING_RATIO_ACTION, row)).join("")}`;
 }
 
-/** The line picker: the prompt and Pause control while it waits, else the lines around the pause. */
-export function linePickerMarkup(view: LinePickerView): string {
-  const head = `<div class="pl-menu-h">${text(view.title)}</div>`;
-  if (view.waiting) {
-    return `${head}<div class="pl-menu-status" role="status">${text(view.waiting.prompt)}</div><button class="pl-menu-item" role="menuitem" data-action="${TIMING_PAUSE_ACTION}" data-value="pause">${text(view.waiting.pause)}</button>`;
-  }
-  const lines = view.lines
+/** The listed lines, the marked one with aria-current. Redrawn on its own while the viewer types a search. */
+export function lineRowsMarkup(lines: readonly LineRowView[]): string {
+  return lines
     .map(
       (line) =>
-        `<button class="pl-menu-item pl-line" role="menuitem" data-action="${TIMING_LINE_ACTION}" data-value="${text(line.index)}"><span class="pl-line-time">${text(line.time)}</span><span class="pl-line-text">${text(line.text)}</span></button>`,
+        `<button class="pl-menu-item pl-line${line.best ? " is-best" : ""}" role="menuitem"${line.best ? ' aria-current="true"' : ""} data-action="${TIMING_LINE_ACTION}" data-value="${text(line.index)}"><span class="pl-line-time">${text(line.time)}</span><span class="pl-line-text">${text(line.text)}</span></button>`,
     )
     .join("");
-  return `${head}<div class="pl-line-list" role="group">${lines}</div>`;
+}
+
+/** The line picker: the prompt and Pause control while it waits, else a search box over the lines around the
+ *  pause, with a status line that says when a search matches none of them. */
+export function linePickerMarkup(view: LinePickerView): string {
+  const head = `<div class="pl-menu-h">${text(view.title)}</div>`;
+  if (view.waiting || !view.search) {
+    const waiting = view.waiting ?? { prompt: "", pause: "" };
+    return `${head}<div class="pl-menu-status" role="status">${text(waiting.prompt)}</div><button class="pl-menu-item" role="menuitem" data-action="${TIMING_PAUSE_ACTION}" data-value="pause">${text(waiting.pause)}</button>`;
+  }
+  const search = view.search;
+  const empty = search.query === "" ? " hidden disabled" : "";
+  const box =
+    `<div class="pl-line-search"><input class="pl-line-search-input" type="search" data-action="${TIMING_SEARCH_ACTION}" data-value="query" aria-label="${text(search.label)}" placeholder="${text(search.label)}" value="${text(search.query)}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search">` +
+    `<button class="pl-line-search-clear" data-action="${TIMING_SEARCH_CLEAR_ACTION}" data-value="clear" aria-label="${text(search.clear)}" title="${text(search.clear)}"${empty}>\u00d7</button></div>`;
+  const status = `<div class="pl-menu-status pl-line-search-status" id="${LINE_SEARCH_STATUS_ID}" role="status">${text(search.noMatch)}</div>`;
+  return `${head}${box}${status}<div class="pl-line-list" role="group">${lineRowsMarkup(view.lines)}</div>`;
 }
 
 /** The ear bar's content: its prompt and its controls. */
@@ -292,6 +324,10 @@ interface LineSession {
   readonly start: number;
   readonly end: number;
   readonly nearest: number | null;
+  /** The words searched for ("" for none). */
+  readonly query: string;
+  /** The viewer's own line: the nearest at the pause, then the line the keyboard or remote last moved to. */
+  readonly selected: number | null;
 }
 
 interface EarSession {
@@ -321,19 +357,33 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   // ---- Line picker ----
 
   function placeLines(session: LineSession, state: TimingState): LineSession {
-    if (session.tool.anchorMs === null) return { ...session, start: 0, end: 0, nearest: null };
+    if (session.tool.anchorMs === null) return { ...session, start: 0, end: 0, nearest: null, selected: null };
     const range = lineWindow(session.shown, session.tool.anchorMs, handOf(state));
     // No line within the window: the nearest line alone, so there is always something to pick.
     const lonely = range.start === range.end && range.nearest !== null;
     const start = lonely && range.nearest !== null ? range.nearest : range.start;
     const end = Math.min(lonely ? start + 1 : range.end, start + LINE_LIST_MAX_CUES);
-    return { ...session, start, end, nearest: range.nearest };
+    return { ...session, start, end, nearest: range.nearest, selected: range.nearest };
   }
 
+  /** The listed lines the session's search keeps, and the one to mark. */
+  function searchedLines(session: LineSession): LineListing {
+    const listed: SearchLine[] = [];
+    for (let index = session.start; index < session.end; index += 1) {
+      const cue = session.shown[index];
+      if (cue) listed.push({ index, text: cue.text });
+    }
+    return lineSearch(listed, session.query, session.selected);
+  }
+
+  const searchBox = () => menu.querySelector<HTMLInputElement>(`input[data-action="${TIMING_SEARCH_ACTION}"]`);
+
+  /** The marked line's button, else the search box when a search lists nothing, else the Pause control. */
   const lineFocus = () => () => {
-    const nearest = line?.nearest;
-    const target = nearest === null || nearest === undefined ? null : menuButton(TIMING_LINE_ACTION, String(nearest));
-    return target ?? menuButton(TIMING_PAUSE_ACTION, "pause") ?? menuButtons()[0] ?? null;
+    const session = line;
+    const best = session && session.tool.anchorMs !== null ? searchedLines(session).focus : null;
+    const target = best === null ? null : menuButton(TIMING_LINE_ACTION, String(best));
+    return target ?? searchBox() ?? menuButton(TIMING_PAUSE_ACTION, "pause") ?? menuButtons()[0] ?? null;
   };
 
   function openLine(): void {
@@ -344,7 +394,10 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     // Opened while paused with no seek since the pause, the paused position is the anchor; otherwise the
     // tool waits for a pause and never pauses on its own.
     const tool = openLineTool(video.paused && !seekedSincePause ? "paused" : "playing", positionMs());
-    line = placeLines({ key: active.key, cues: active.cues, shown, tool, start: 0, end: 0, nearest: null }, snapshot.state);
+    line = placeLines(
+      { key: active.key, cues: active.cues, shown, tool, start: 0, end: 0, nearest: null, query: "", selected: null },
+      snapshot.state,
+    );
     view = "line";
     focusRequest = lineFocus();
     options.renderMenu();
@@ -365,16 +418,20 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
       return {
         title: TIMING_COPY.T_LINE_TITLE,
         waiting: { prompt: TIMING_COPY.T_LINE_PROMPT, pause: TIMING_COPY.T_LINE_PAUSE },
+        search: null,
         lines: [],
       };
     }
     const shiftMs = tenthsOf(handOf(snapshot.state)) * 100;
+    const listing = searchedLines(session);
     const lines: LineRowView[] = [];
-    for (let index = session.start; index < session.end; index += 1) {
+    for (const index of listing.lines) {
       const cue = session.shown[index];
-      if (cue) lines.push({ index, time: clock(cue.startMs + shiftMs), text: cue.text });
+      if (cue) lines.push({ index, time: clock(cue.startMs + shiftMs), text: cue.text, best: index === listing.focus });
     }
-    return { title: TIMING_COPY.T_LINE_TITLE, waiting: null, lines };
+    const noMatch = lineSearches(session.query) && lines.length === 0 ? TIMING_COPY.T_LINE_NO_MATCH : "";
+    const search = { label: TIMING_COPY.T_LINE_SEARCH, clear: TIMING_COPY.T_LINE_SEARCH_CLEAR, query: session.query, noMatch };
+    return { title: TIMING_COPY.T_LINE_TITLE, waiting: null, search, lines };
   }
 
   /** The line picker's session while it lists lines, or null (another view, or still waiting for a pause). */
@@ -400,7 +457,8 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
    *  so the list does not jump under the viewer's finger or pointer. */
   const onMenuScroll = () => {
     const session = listedLines();
-    if (!session) return;
+    // Under a search the list stays as it is: no lines come in past its edges.
+    if (!session || lineSearches(session.query)) return;
     const top = menu.scrollTop;
     const height = menu.scrollHeight;
     let grown = session;
@@ -413,6 +471,65 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     if (grown.start < session.start) menu.scrollTop = top + (menu.scrollHeight - height);
   };
   menu.addEventListener("scroll", onMenuScroll);
+
+  // ---- Line search ----
+
+  const isSearchBox = (target: EventTarget | null): target is HTMLInputElement =>
+    target instanceof HTMLElement && target.dataset.action === TIMING_SEARCH_ACTION;
+
+  /** A new search redraws only the lines, the status line and the clear control: the box itself stays, with
+   *  its caret, its undo and any composition in progress. */
+  const onMenuInput = (event: Event) => {
+    const session = listedLines();
+    if (!session || !isSearchBox(event.target)) return;
+    line = { ...session, query: String(event.target.value ?? "") };
+    const next = lineView();
+    const list = menu.querySelector<HTMLElement>(".pl-line-list");
+    const status = menu.querySelector<HTMLElement>(`#${LINE_SEARCH_STATUS_ID}`);
+    const clear = menu.querySelector<HTMLButtonElement>(`[data-action="${TIMING_SEARCH_CLEAR_ACTION}"]`);
+    if (!list || !status || !clear || !next.search) {
+      options.renderMenu();
+      return;
+    }
+    list.innerHTML = lineRowsMarkup(next.lines);
+    status.textContent = next.search.noMatch;
+    clear.hidden = next.search.query === "";
+    clear.disabled = next.search.query === "";
+    menu.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+  };
+  menu.addEventListener("input", onMenuInput);
+
+  /** Down or Enter in the box goes to the marked line, so a keyboard or remote goes from the words to the line. */
+  const onMenuKeydown = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if ((event.key !== "ArrowDown" && event.key !== "Enter") || !isSearchBox(event.target)) return;
+    const goal =
+      menu.querySelector<HTMLElement>('[aria-current="true"]') ?? menu.querySelector<HTMLElement>(`[data-action="${TIMING_LINE_ACTION}"]`);
+    if (!goal) return;
+    event.preventDefault();
+    goal.focus();
+  };
+  menu.addEventListener("keydown", onMenuKeydown);
+
+  /** The line a keyboard or remote moves to becomes the viewer's own: a search keeps it while it matches. */
+  const onMenuFocusIn = (event: Event) => {
+    const session = listedLines();
+    const target = event.target;
+    if (!session || !(target instanceof HTMLElement) || target.dataset.action !== TIMING_LINE_ACTION) return;
+    const index = Number(target.dataset.value);
+    if (Number.isInteger(index) && index !== session.selected) line = { ...session, selected: index };
+  };
+  menu.addEventListener("focusin", onMenuFocusIn);
+
+  /** Empties the search: the lines around the pause again, the viewer's line marked, and the box in focus. */
+  function clearSearch(): boolean {
+    const session = listedLines();
+    if (!session || session.query === "") return false;
+    line = { ...session, query: "" };
+    focusRequest = searchBox;
+    options.renderMenu();
+    return true;
+  }
 
   function pauseForLine(): void {
     if (!line || line.tool.anchorMs !== null || video.paused) return;
@@ -661,6 +778,11 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
         case TIMING_EAR_ACTION:
           pressEar(value);
           return true;
+        case TIMING_SEARCH_ACTION:
+          return true;
+        case TIMING_SEARCH_CLEAR_ACTION:
+          clearSearch();
+          return true;
         default:
           return false;
       }
@@ -672,6 +794,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
         return true;
       }
       if (view === "main") return false;
+      if (clearSearch()) return true;
       focusRequest = rowFocus(view === "line" ? "R_LINE" : "R_RATIO");
       view = "main";
       line = null;
@@ -680,8 +803,14 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     },
     extendLines(direction: 1 | -1): boolean {
       const session = listedLines();
-      const grown = session ? growLines(session, direction) : null;
-      if (!session || !grown) return false;
+      if (!session) return false;
+      // No lines come in under a search; up past the first line (or the file's first) is the search box.
+      const grown = lineSearches(session.query) ? null : growLines(session, direction);
+      if (!grown) {
+        const box = direction < 0 ? searchBox() : null;
+        box?.focus();
+        return box !== null;
+      }
       line = grown;
       const next = direction < 0 ? session.start - 1 : session.end;
       focusRequest = () => menuButton(TIMING_LINE_ACTION, String(next));
@@ -715,6 +844,9 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
     },
     dispose(): void {
       menu.removeEventListener("scroll", onMenuScroll);
+      menu.removeEventListener("input", onMenuInput);
+      menu.removeEventListener("keydown", onMenuKeydown);
+      menu.removeEventListener("focusin", onMenuFocusIn);
       video.removeEventListener("pause", onPause);
       video.removeEventListener("play", onPlay);
       video.removeEventListener("seeking", onSeeking);
