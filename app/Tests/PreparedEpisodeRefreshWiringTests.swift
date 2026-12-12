@@ -81,12 +81,23 @@ struct PreparedEpisodeRefreshWiringTests {
             warmNext.contains("next prepare refresh rejected reason=identity"),
             "a rejected refresh is logged with its reason"
         )
+        // Only a link the server says is gone (404, 410, or a 403 its second probe repeats) drops the value.
+        // A busy server (408, 425, 429, 5xx) keeps it and the policy warms it once more after a backoff.
+        let refusal = region(warmNext, from: "nextEpisodeAttemptPolicy.rewarmRefused(",
+                             to: "guard accepted, completion == .ready, let result else {")
         expect(
-            warmNext.contains("PreparedEpisodeRewarmPolicy.provesDeadLink(")
-                && precedes(warmNext, "nextEpisodeAttemptPolicy.retainedValueDied()",
+            !warmNext.contains("provesDeadLink(")
+                && warmNext.contains("nextEpisodeAttemptPolicy.rewarmRefused(attempt, statusCode: status")
+                && precedes(refusal, "case .deadLink:", "nextEpisodeAttemptPolicy.retainedValueDied()")
+                && precedes(refusal, "nextEpisodeAttemptPolicy.retainedValueDied()",
                             "invalidatePreparedEpisode(reason: \"rewarm dead link")
-                && warmNext.contains("resetAttemptPolicy: false"),
-            "a definite HTTP error on the rewarm drops the value and the advance resolves cold"
+                && refusal.contains("resetAttemptPolicy: false"),
+            "only a dead-link status on the rewarm drops the value and the advance resolves cold"
+        )
+        expect(
+            precedes(refusal, "case .retryScheduled", "rewarm transient status=")
+                && precedes(refusal, "case .kept", "rewarm kept status="),
+            "a busy server keeps the value, retries once and says so in the log"
         )
         expect(
             precedes(warmNext, "guard accepted, completion == .ready, let result else {", "preparedEpisode = result")
@@ -184,6 +195,16 @@ struct PreparedEpisodeRefreshWiringTests {
             tvWarm.contains("discardPreparedEpisode(pre, reason: \"slow raw torrent warm\")")
                 && tvWarm.contains("preload torrent warm refused"),
             "tvOS discards a slow or short raw torrent and logs it"
+        )
+        // tvOS applies the same dead-link rule to its transport warm: a busy server keeps the pick and warms it
+        // once more after a backoff; only 404, 410 or a confirmed 403 discards it.
+        expect(
+            !tvWarm.contains("provesDeadLink(")
+                && tvWarm.contains("warmRefusalRetry.refused(statusCode: status")
+                && precedes(tvWarm, "case .deadLink", "discardPreparedEpisode(pre, reason: \"dead prepared link\")")
+                && precedes(tvWarm, "case .retryScheduled", "warm transient status=")
+                && tv.contains("warmRefusalRetry.takeDueRetry(now:"),
+            "the tvOS transport warm drops only a dead link and retries a busy server once"
         )
 
         // tvOS keeps its prepared raw torrent warm once inside the last 100 s: the head again and a bounded tail

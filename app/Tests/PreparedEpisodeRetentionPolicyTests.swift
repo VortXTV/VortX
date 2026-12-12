@@ -940,20 +940,144 @@ struct PreparedEpisodeRetentionPolicyTests {
             "nothing else re-resolves the value before the advance"
         )
 
-        // A same-source rewarm that gets a definite HTTP error invalidates the value, so the advance resolves
-        // cold instead of loading a dead link. A timeout proves nothing and keeps the value.
+        // A same-source rewarm drops the value only for a status that proves the link is gone: 404 or 410, or
+        // a 403 that a second probe answers with 403 again. 408, 425, 429 and every 5xx say the server is busy
+        // or failing, not that the link died (2026-12-13: one 429 or 503 on the 75 percent rewarm dropped the
+        // prepared episode and the advance resolved cold). A timeout proves nothing and keeps the value.
         expect(
-            [404, 410, 451, 500, 502, 503].allSatisfy {
-                PreparedEpisodeRewarmPolicy.provesDeadLink(statusCode: $0)
+            [404, 410].allSatisfy { PreparedEpisodeRewarmPolicy.verdict(statusCode: $0) == .dead },
+            "404 and 410 prove the retained link dead"
+        )
+        expect(
+            PreparedEpisodeRewarmPolicy.verdict(statusCode: 403) == .deadIfConfirmed,
+            "a 403 is dead only when a second probe confirms it"
+        )
+        expect(
+            [408, 425, 429, 500, 502, 503, 504, 599].allSatisfy {
+                PreparedEpisodeRewarmPolicy.verdict(statusCode: $0) == .transient
             },
-            "a definite HTTP 4xx or 5xx proves the retained link dead"
+            "408, 425, 429 and every 5xx are transient"
         )
         expect(
-            ![nil, 200, 206, 302].contains(where: { (status: Int?) -> Bool in
-                PreparedEpisodeRewarmPolicy.provesDeadLink(statusCode: status)
-            }),
-            "a timeout, a cancellation or a server that ignored Range proves nothing"
+            [nil, 200, 206, 302, 400, 401, 451].allSatisfy { (status: Int?) -> Bool in
+                PreparedEpisodeRewarmPolicy.verdict(statusCode: status) == .inconclusive
+            },
+            "a timeout, a server that ignored Range or any other status proves nothing"
         )
+
+        func readyForRewarm() -> (PreparedEpisodeAttemptPolicy, PreparedEpisodeAttemptPolicy.Attempt?) {
+            var policy = PreparedEpisodeAttemptPolicy()
+            let first = policy.evaluate(targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0)
+            _ = first.map { policy.complete($0, succeeded: true, now: 10) }
+            let rewarm = policy.evaluate(targetEpisodeID: "show:1:2", position: 760, duration: 1_000, now: 500)
+            return (policy, rewarm)
+        }
+
+        // A transient status keeps the value and schedules exactly one retry after the backoff.
+        let busyStart = readyForRewarm()
+        var busy = busyStart.0
+        let busyRewarm = busyStart.1
+        expect(
+            busyRewarm.map { busy.complete($0, succeeded: false, now: 510) } == .keptPrevious,
+            "a rewarm that answered 503 completes as kept previous"
+        )
+        let busyRefusal = busyRewarm.map { busy.rewarmRefused($0, statusCode: 503, now: 510) }
+        expect(
+            busyRefusal == .retryScheduled(at: 510 + PreparedEpisodeAttemptPolicy.rewarmRetryDelay)
+                && busy.ready && busy.readyAt == 10,
+            "a transient status keeps the ready value and schedules one retry with backoff"
+        )
+        expect(
+            busy.evaluate(targetEpisodeID: "show:1:2", position: 770, duration: 1_000, now: 520) == nil,
+            "the retry waits out its backoff"
+        )
+        let busyRetry = busy.evaluate(
+            targetEpisodeID: "show:1:2", position: 790, duration: 1_000,
+            now: 510 + PreparedEpisodeAttemptPolicy.rewarmRetryDelay
+        )
+        expect(
+            busyRetry?.refreshesReadyValue == true && busyRetry?.confirmsForbidden == false,
+            "after the backoff the value is re-warmed once more, same source"
+        )
+        _ = busyRetry.map { busy.complete($0, succeeded: false, now: 600) }
+        expect(
+            busyRetry.map { busy.rewarmRefused($0, statusCode: 429, now: 600) } == .kept && busy.ready,
+            "a second transient status keeps the value without another retry"
+        )
+        expect(
+            busy.evaluate(targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 700) == nil
+                && busy.evaluate(targetEpisodeID: "show:1:2", position: 990, duration: 1_000, now: 900) == nil,
+            "the transient retry is spent once per target"
+        )
+
+        // A retry that succeeds renews the value.
+        var recovered = readyForRewarm()
+        _ = recovered.1.map { recovered.0.complete($0, succeeded: false, now: 510) }
+        _ = recovered.1.map { recovered.0.rewarmRefused($0, statusCode: 502, now: 510) }
+        let recoveredRetry = recovered.0.evaluate(
+            targetEpisodeID: "show:1:2", position: 790, duration: 1_000, now: 540
+        )
+        expect(
+            recoveredRetry.map { recovered.0.complete($0, succeeded: true, now: 545) } == .ready
+                && recovered.0.readyAt == 545,
+            "a retry that warms renews the value"
+        )
+
+        // 404 and 410 drop the value at once.
+        var gone = readyForRewarm()
+        _ = gone.1.map { gone.0.complete($0, succeeded: false, now: 510) }
+        expect(
+            gone.1.map { gone.0.rewarmRefused($0, statusCode: 410, now: 510) } == .deadLink,
+            "a 410 proves the link dead with no retry"
+        )
+
+        // A 403 is probed a second time; only a second 403 drops the value.
+        var forbidden = readyForRewarm()
+        _ = forbidden.1.map { forbidden.0.complete($0, succeeded: false, now: 510) }
+        expect(
+            forbidden.1.map { forbidden.0.rewarmRefused($0, statusCode: 403, now: 510) }
+                == .retryScheduled(at: 510 + PreparedEpisodeAttemptPolicy.rewarmRetryDelay)
+                && forbidden.0.ready,
+            "a first 403 keeps the value and schedules a confirming probe"
+        )
+        let confirming = forbidden.0.evaluate(
+            targetEpisodeID: "show:1:2", position: 790, duration: 1_000,
+            now: 510 + PreparedEpisodeAttemptPolicy.rewarmRetryDelay
+        )
+        expect(confirming?.confirmsForbidden == true, "the second probe is marked as the 403 confirmation")
+        _ = confirming.map { forbidden.0.complete($0, succeeded: false, now: 540) }
+        expect(
+            confirming.map { forbidden.0.rewarmRefused($0, statusCode: 403, now: 540) } == .deadLink,
+            "a second 403 confirms the dead link"
+        )
+        var forbiddenThenBusy = readyForRewarm()
+        _ = forbiddenThenBusy.1.map { forbiddenThenBusy.0.complete($0, succeeded: false, now: 510) }
+        _ = forbiddenThenBusy.1.map { forbiddenThenBusy.0.rewarmRefused($0, statusCode: 403, now: 510) }
+        let unconfirmed = forbiddenThenBusy.0.evaluate(
+            targetEpisodeID: "show:1:2", position: 790, duration: 1_000, now: 540
+        )
+        _ = unconfirmed.map { forbiddenThenBusy.0.complete($0, succeeded: false, now: 545) }
+        expect(
+            unconfirmed.map { forbiddenThenBusy.0.rewarmRefused($0, statusCode: 503, now: 545) } == .kept
+                && forbiddenThenBusy.0.ready,
+            "a 403 the second probe does not repeat keeps the value"
+        )
+
+        // Any other status, or none at all, keeps the value with no retry.
+        var unknown = readyForRewarm()
+        _ = unknown.1.map { unknown.0.complete($0, succeeded: false, now: 510) }
+        expect(
+            unknown.1.map { unknown.0.rewarmRefused($0, statusCode: 401, now: 510) } == .kept
+                && unknown.0.evaluate(targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 900) == nil,
+            "an inconclusive status keeps the value and schedules nothing"
+        )
+        var nextTarget = busy
+        expect(
+            nextTarget.evaluate(targetEpisodeID: "show:1:3", position: 400, duration: 1_000, now: 1_000)?
+                .sequence == 1,
+            "a new target starts with its own transient retry"
+        )
+
         var deadLink = PreparedEpisodeAttemptPolicy()
         let deadFirst = deadLink.evaluate(
             targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0
