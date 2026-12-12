@@ -44,6 +44,13 @@ enum DebridPlaybackAvailability {
     static let shared = Availability()
 }
 enum UsenetProviderStore { static let isConfigured = false }
+/// Every update one wait published, in order.
+final class FixtureWaitUpdates: @unchecked Sendable {
+    private let lock = NSLock()
+    private var updates: [TorBoxUsenetWait.Update] = []
+    func append(_ update: TorBoxUsenetWait.Update) { lock.withLock { updates.append(update) } }
+    func snapshot() -> [TorBoxUsenetWait.Update] { lock.withLock { updates } }
+}
 actor FixtureCloudResolver {
     static let shared = FixtureCloudResolver()
     private(set) var calls = 0
@@ -59,25 +66,42 @@ actor FixtureCloudResolver {
     /// Whether the last cloud resolve was allowed to start a new provider download.
     var lastAllowCreate: Bool?
     /// The account's one fallback download per NZB. Shared like the real ledger, so a rebuilt coordinator
-    /// sees an earlier claim.
+    /// sees an earlier claim. Like the real ledger, only a create TorBox acknowledged spends a claim: here a
+    /// provider error stands for a failed or refused create, anything else for an acknowledged one.
     private var fallbackClaims: Set<String> = []
+    private var spentFallbackClaims: Set<String> = []
     func claimFallbackCreate(nzbURL: String, knownHash: String?) -> Bool {
         fallbackClaims.insert(knownHash ?? nzbURL).inserted
     }
+    func releaseFallbackCreate(nzbURL: String, knownHash: String?) {
+        let key = knownHash ?? nzbURL
+        if !spentFallbackClaims.contains(key) { fallbackClaims.remove(key) }
+    }
+    /// Whether the last cloud resolve carried a viewer's wait.
+    var lastHadWait: Bool?
     func gateOutput(_ gate: FixtureWarmGate?) { outputGate = gate }
     func resolve(nzbUrl: String, knownHash: String?, fileMustInclude: String?, fileIdx: Int?, episode: DebridEpisode?,
                  allowCreate: Bool = true,
-                 ownerIsCurrent: @escaping @Sendable () async -> Bool = { true }) async throws -> URL {
+                 ownerIsCurrent: @escaping @Sendable () async -> Bool = { true },
+                 wait: TorBoxUsenetWait? = nil) async throws -> URL {
         guard await ownerIsCurrent() else { throw CancellationError() }
         calls += 1
         lastAllowCreate = allowCreate
+        lastHadWait = wait != nil
+        // Back before the wait started: nothing is sent, as in the real resolver.
+        if wait?.token.isStopped == true { throw CancellationError() }
         // Mirrors the real resolver: with no job to reuse, a withheld create is "not cached".
         if !allowCreate, !existingJob { throw DebridError.notCached }
+        if allowCreate, !existingJob, (responseError == nil || responseError == .notReady) {
+            spentFallbackClaims.insert(knownHash ?? nzbUrl)
+        }
         if let delay { try await Task.sleep(for: delay) }
+        if responseError == .notReady { wait?.onUpdate(.stillPreparing(nil)) }
         if let responseError { throw responseError }
         let gate = outputGate; outputGate = nil
         await gate?.wait()
         guard await ownerIsCurrent() else { throw CancellationError() }
+        wait?.onUpdate(.ready)
         return URL(string: "https://fixture.invalid/cloud")!
     }
 }
