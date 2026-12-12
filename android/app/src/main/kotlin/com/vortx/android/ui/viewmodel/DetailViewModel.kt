@@ -19,6 +19,7 @@ import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
 import com.vortx.android.downloads.refreshDownloadedSeasonBoundaries
 import com.vortx.android.engine.SourceListModel
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.BingeCandidates
 import com.vortx.android.engine.withBingeTransport
 import com.vortx.android.player.BingeQualityAdmission
 import com.vortx.android.integrations.buildMediaRef
@@ -760,6 +761,8 @@ class DetailViewModel(
 
     // An automatic first pick may not have a manually saved release. Follow the accepted playback.
     // [continuation] marks an in-player binge continuation, the only playback the decoded check judges.
+    // [label] caps how far an automatic picture may lift the floor; [reanchored] marks a fresh automatic start
+    // on another add-on or release, whose label floor the picture actually watched replaces.
     private class BingeAnchor(
         val request: SourceRequestFence.Token,
         val token: SeriesSourceSticky.WriteToken,
@@ -767,6 +770,8 @@ class DetailViewModel(
         val explicit: Boolean,
         val continuation: Boolean,
         var choice: SeriesSourceSticky.Preference,
+        val label: Int? = null,
+        val reanchored: Boolean = false,
     )
     private var bingeAnchor: BingeAnchor? = null
 
@@ -1161,16 +1166,19 @@ class DetailViewModel(
             delay(budget.sourceRemainingMs())
             if (automaticEpisodeBudget !== bound || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return@launch
             if (pendingAutoPick) {
-                val preserveAudioIntent = pendingAdvanceHint != null
+                val hint = pendingAdvanceHint
+                val preserveAudioIntent = hint != null
                 pendingAutoPick = false
                 pendingAdvanceHint = null
                 val current = sourceModel.state.value.takeIf { it.requestGeneration == request.generation && it.streamId == request.targetId }
                 val sticky = if (preserveAudioIntent) bingePreference() else null
                 val best = current?.best?.takeIf { candidate ->
-                    !preserveAudioIntent || StreamRanking.admitsBingeSource(candidate, sticky, keepsInstantSource())
+                    !preserveAudioIntent || StreamRanking.admitsBingeSource(candidate, sticky, keepsInstantSource(), allowDebridResolution = true)
                 }
                 if (best != null) playAutomatically(best, preserveAudioIntent = preserveAudioIntent,
-                    bingeQualityFloor = sticky?.resolution)
+                    bingeQualityFloor = sticky?.resolution,
+                    fallbacks = if (preserveAudioIntent && keepsInstantSource()) bingeFallbacks(current?.groups.orEmpty(), hint, sticky,
+                        lastCtx?.prefs ?: playbackSourcePreferences()) else emptyList())
                 else {
                     sourceLoadJob?.cancel()
                     _playback.value = Playback.Failed("No playable source for the next episode.")
@@ -1448,6 +1456,7 @@ class DetailViewModel(
                         val episodeBudget = automaticEpisodeBudget?.takeIf { it.first === request }?.second
                         val sticky = if (hint != null) bingePreference() else sourceSticky.preference(id)
                         val unhealthy: (String) -> Boolean = { addon -> ProviderHealth.penaltyActive(addon) }
+                        var rankedGroups: List<StreamGroup> = emptyList()
                         val pick = if (hint != null || episodeBudget != null) {
                             val assembled = sourceModel.awaitSettledTarget(
                                 requestGeneration = request.generation,
@@ -1457,6 +1466,7 @@ class DetailViewModel(
                             if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) return@collect
                             assembled?.let { state ->
                                 val visible = sourcePublicationBridge.visibleGroups(request, state.groups)
+                                rankedGroups = visible
                                 if (visible === state.groups) state.best else StreamRanking.best(
                                     visible,
                                     continuity = hint?.first,
@@ -1487,7 +1497,9 @@ class DetailViewModel(
                             "peer=${pick?.let(StreamRanking::isPeerToPeer) ?: "-"}")
                         when {
                             pick != null -> playAutomatically(pick, preserveAudioIntent = hint != null,
-                                bingeQualityFloor = if (hint != null) sticky?.resolution else null)
+                                bingeQualityFloor = if (hint != null) sticky?.resolution else null,
+                                fallbacks = if (hint != null && ctx.keepInstantSource)
+                                    bingeFallbacks(rankedGroups, hint, sticky, ctx.prefs) else emptyList())
                             hint != null || episodeBudget != null -> _playback.value = Playback.Failed("No playable source for this episode.")
                         }
                     }
@@ -1555,7 +1567,20 @@ class DetailViewModel(
 
     private fun keepsInstantSource(): Boolean = bingePreference()?.keepsInstantSource == true
 
-    /** A rejected automatic pick may never lower the measured floor. */
+    /** The ranked rows an automatic binge pick falls back to when the binge transport refuses its hash. */
+    private fun bingeFallbacks(
+        groups: List<StreamGroup>,
+        hint: Pair<String?, String?>?,
+        sticky: SeriesSourceSticky.Preference?,
+        prefs: com.vortx.android.sources.SourcePrefsSnapshot,
+    ): List<StreamSource> = StreamRanking.rankedCandidates(groups, continuity = hint?.first, binge = hint?.second,
+        pin = currentPin(), sticky = sticky, providerPenalty = { addon -> ProviderHealth.penaltyActive(addon) },
+        prefs = prefs, keepInstantSource = true, automaticBinge = true)
+
+    /**
+     * The anchored playback's decoded picture moves the floor ([SeriesSourceSticky.decodedFloor]): a rejected
+     * automatic pick never lowers it, and an automatic picture never lifts it above the anchored label.
+     */
     fun recordBingeDimensions(playable: Playable, width: Int, height: Int) {
         val anchor = bingeAnchor ?: return
         if (width <= 0 || height <= 0 || playable.isLive || playable.isTrailer ||
@@ -1564,9 +1589,10 @@ class DetailViewModel(
             playable.url != anchor.url) return
         val lines = BingeQualityAdmission.decodedResolutionClass(width, height)
         val tier = SeriesSourceSticky.decodedTier(lines) ?: return
-        if (tier == anchor.choice.resolution || (!anchor.explicit && tier < (anchor.choice.resolution ?: 0))) return
-        if (anchor.explicit) sourceSticky.recordDecodedResolution(anchor.token, anchor.choice, tier)
-        anchor.choice = anchor.choice.copy(resolution = tier)
+        val floor = SeriesSourceSticky.decodedFloor(anchor.choice.resolution, tier, anchor.label, anchor.explicit, anchor.reanchored)
+            ?: return
+        if (anchor.explicit) sourceSticky.recordDecodedResolution(anchor.token, anchor.choice, floor)
+        anchor.choice = anchor.choice.copy(resolution = floor)
         invalidateWarmNextSource()
     }
 
@@ -1582,10 +1608,13 @@ class DetailViewModel(
         val source = lastPlayedSource ?: return false
         val observed = SeriesSourceSticky.watchedClass(servedPeerToPeer = playable.isTorrent)
         val live = bingeAnchor?.takeIf { it.token.profile == sourceSticky.currentProfileId() }?.choice
+        val remembered = bingePreference()
         val floor = SeriesSourceSticky.anchoredFloor(live, bingePreference(), source.addon, source.bingeGroup,
             StreamRanking.knownResolution(source), explicit, continuation)
+        val reanchored = !explicit && !continuation && SeriesSourceSticky.reanchors(remembered, source.addon, source.bingeGroup)
         val choice = SeriesSourceSticky.Preference(source.addon, source.bingeGroup, floor, observed)
-        bingeAnchor = BingeAnchor(request, token, playable.url, explicit, continuation && !explicit, choice)
+        bingeAnchor = BingeAnchor(request, token, playable.url, explicit, continuation && !explicit, choice,
+            label = StreamRanking.knownResolution(source), reanchored = reanchored)
         if (!sourceSticky.recordWatchedClass(token, observed, explicit)) return false
         DiagnosticsLog.log("binge", "accepted continuity class=${observed.storageValue} manualSource=$explicit")
         return true
@@ -1828,14 +1857,15 @@ class DetailViewModel(
     }
 
     private fun playAutomatically(source: StreamSource, startPositionOverrideMs: Long? = null,
-                                  preserveAudioIntent: Boolean = false, bingeQualityFloor: Int? = null) {
+                                  preserveAudioIntent: Boolean = false, bingeQualityFloor: Int? = null,
+                                  fallbacks: List<StreamSource> = emptyList()) {
         val randomLease = randomEpisodePlayLease
         if (randomLease != null && !acceptsRandomEpisodePlayback(randomLease)) {
             retireRandomEpisodePlayback()
             return
         }
         play(source, manualPick = false, startPositionOverrideMs = startPositionOverrideMs,
-            freshPlayback = !preserveAudioIntent, bingeQualityFloor = bingeQualityFloor)
+            freshPlayback = !preserveAudioIntent, bingeQualityFloor = bingeQualityFloor, fallbacks = fallbacks)
     }
 
     private fun play(
@@ -1844,6 +1874,8 @@ class DetailViewModel(
         startPositionOverrideMs: Long?,
         freshPlayback: Boolean = true,
         bingeQualityFloor: Int? = null,
+        // The ranked rows behind an automatic binge pick, tried when the binge transport refuses its hash.
+        fallbacks: List<StreamSource> = emptyList(),
     ) {
         if (!isRouteAdmissionCurrent()) {
             _playback.value = Playback.Failed("This Continue Watching request expired. Open the title again from Home.")
@@ -1881,13 +1913,23 @@ class DetailViewModel(
                 return@launch
             }
             val instantOnly = !manualPick && !freshPlayback && keepsInstantSource()
-            val result = withBingeTransport(instantOnly) {
-                resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)
-            }
+            val candidates = if (instantOnly) BingeCandidates.ordered(source, fallbacks) else listOf(source)
+            val (chosen, result) = withBingeTransport(instantOnly) {
+                BingeCandidates.firstPlayable(candidates, instantOnly) { candidate ->
+                    // Only the tapped row carries the manual permission; a fallback row resolves as an automatic pick.
+                    if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)
+                    else resolveForOwner(candidate, episode, actionOwner)
+                }
+            } ?: (source to Result.failure(IllegalStateException("Could not start this source.")))
             if (!canPublishPlaybackResolve(resolveLease)) {
                 result.getOrNull()?.playbackLease?.close()
                 retireRejectedPlaybackResolve(resolveLease)
                 return@launch
+            }
+            if (chosen !== source) {
+                // The transport refused the lead hash; the next ranked row is what plays and what the binge follows.
+                lastPlayedSource = chosen
+                DiagnosticsLog.log("binge", "lead hash refused, next ranked source plays")
             }
             val nextPlayback = result.fold(
                 onSuccess = { playable ->
@@ -2068,7 +2110,7 @@ class DetailViewModel(
             val groups = settled?.groups ?: (_streams.value as? UiState.Success)?.data.orEmpty()
             val preference = bingePreference()
             val instantOnly = preference?.keepsInstantSource == true
-            val source = StreamRanking.best(
+            val ranked = StreamRanking.rankedCandidates(
                 groups = groups,
                 continuity = lastPlayedSource?.let(StreamRanking::signature),
                 binge = lastPlayedSource?.bingeGroup,
@@ -2078,16 +2120,24 @@ class DetailViewModel(
                 prefs = prefs,
                 keepInstantSource = instantOnly,
                 automaticBinge = true,
-            ) ?: run {
+            )
+            if (ranked.isEmpty()) {
                 restorePreviousTargetIfCurrent()
                 return@withEpisodeSwitchCancellationRollback Result.failure(
                     IllegalStateException("No playable source for this episode."),
                 )
             }
             val actionOwner = debridKeys.ownerToken()
-            val result = budget.candidate(discard = { it.getOrNull()?.playbackLease?.close() }) {
-                withBingeTransport(instantOnly) { resolveForOwner(source, target, actionOwner) }
+            // A lead hash the transport refuses gives way to the next ranked row.
+            val picked = budget.candidate(discard = { it?.second?.getOrNull()?.playbackLease?.close() }) {
+                withBingeTransport(instantOnly) {
+                    BingeCandidates.firstPlayable(BingeCandidates.ordered(ranked.first(), ranked), instantOnly) {
+                        resolveForOwner(it, target, actionOwner)
+                    }
+                }
             }
+            val source = picked?.first ?: ranked.first()
+            val result = picked?.second
                 ?: Result.failure(IllegalStateException("Episode preparation timed out. Try this episode again."))
             if (
                 !isActionOwnerCurrent(actionOwner) ||
@@ -2151,8 +2201,9 @@ class DetailViewModel(
         val prepared = claimed.episode
         val preference = bingePreference()
         val instantOnly = preference?.keepsInstantSource == true
+        // The binge transport proved a prepared hash; only a raw swarm or a row below the floor is refused.
         if ((instantOnly && prepared.playable.isTorrent) ||
-            !StreamRanking.admitsBingeSource(prepared.source, preference, instantOnly)) {
+            !StreamRanking.admitsBingeSource(prepared.source, preference, instantOnly, allowDebridResolution = true)) {
             prepared.close()
             return Result.failure(IllegalStateException("Choose a source to continue this episode."))
         }
@@ -2788,6 +2839,11 @@ class DetailViewModel(
                 "budgetMs=$selectionWindowMs elapsedMs=${System.nanoTime() / 1_000_000L - startedAt}")
         }
         val instantOnly = sticky?.keepsInstantSource == true
+        // The ranked rows behind the pick, tried when the binge transport refuses a lead hash.
+        fun rankPreparation(groups: List<StreamGroup>): List<StreamSource> =
+            StreamRanking.rankedCandidates(SourceListModel.displayGroups(groups, displayContext),
+                continuity = continuity, binge = binge, pin = pin, sticky = sticky,
+                providerPenalty = { it in unhealthy }, prefs = prefs, keepInstantSource = true, automaticBinge = true)
         val prepared = try {
             withBingeTransport(instantOnly) {
                 preparedEpisodeSlot.prepare(ticket, target.id, preparation, choose = { groups ->
@@ -2798,7 +2854,8 @@ class DetailViewModel(
                         keepInstantSource = instantOnly, automaticBinge = true)
                 }, timeoutMs = attemptTimeoutMs,
                     selectionTimeoutMs = NextEpisodePreloadPolicy.selectionWindowMs(attemptTimeoutMs),
-                    admitResolved = { !instantOnly || !it.isTorrent })
+                    admitResolved = { !instantOnly || !it.isTorrent },
+                    alternates = { groups -> if (instantOnly) rankPreparation(groups) else emptyList() })
             }
         } catch (cancelled: CancellationException) {
             logWanted("cancelled")

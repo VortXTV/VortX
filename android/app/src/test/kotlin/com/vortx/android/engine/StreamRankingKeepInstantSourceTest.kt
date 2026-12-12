@@ -176,7 +176,7 @@ class StreamRankingKeepInstantSourceTest {
         assertTrue("an automatic resolver may prove a hash through debrid and must refuse a raw swarm",
             StreamRanking.admitsBingeSource(peer, instantSticky, true, allowDebridResolution = true))
         assertFalse("the floor holds for a hash too", StreamRanking.admitsBingeSource(
-            peer.copy(title = "Show S01E02 720p WEB-DL"), instantSticky, true, allowDebridResolution = true))
+            peer.copy(id = "peer-720", title = "Show S01E02 720p WEB-DL"), instantSticky, true, allowDebridResolution = true))
         assertFalse("never below the watched resolution", StreamRanking.admitsBingeSource(debrid, instantSticky, true))
         assertTrue("a higher resolution keeps the floor", StreamRanking.admitsBingeSource(
             direct.copy(id = "direct-4k", title = "Show 2160p WEB-DL"), instantSticky, true))

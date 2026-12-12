@@ -1,6 +1,7 @@
 package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.data.SourcePreparation
+import com.vortx.android.engine.BingeCandidates
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.sources.SourceRequestFence
@@ -136,6 +137,8 @@ internal class PreparedEpisodeSlot<C : Any>(
     /**
      * The real timer covers source fanout AND resolution, even when playback ticks cease. [selectionTimeoutMs]
      * bounds the wait for the settled source set inside it, so the remainder stays reserved for resolution.
+     * [alternates] are the ranked rows behind the pick: when the pick is a hash whose resolve failed or that
+     * [admitResolved] refuses, the next of them is tried ([BingeCandidates]).
      */
     suspend fun prepare(
         ticket: Ticket<C>,
@@ -145,6 +148,7 @@ internal class PreparedEpisodeSlot<C : Any>(
         timeoutMs: Long = 15_000L,
         selectionTimeoutMs: Long = timeoutMs,
         admitResolved: (Playable) -> Boolean = { true },
+        alternates: (List<StreamGroup>) -> List<StreamSource> = { emptyList() },
     ): Boolean {
         var produced: PreparedEpisode? = null
         var retained = false
@@ -154,8 +158,12 @@ internal class PreparedEpisodeSlot<C : Any>(
                     preparation.updates().first { it.selectionReady }
                 } ?: return@withTimeoutOrNull false
                 if (!accepts(ticket) || !preparation.isCurrent()) return@withTimeoutOrNull false
-                val source = choose(preparation.groups) ?: return@withTimeoutOrNull false
-                val playable = preparation.resolve(source).getOrNull() ?: return@withTimeoutOrNull false
+                val pick = choose(preparation.groups) ?: return@withTimeoutOrNull false
+                val candidates = BingeCandidates.ordered(pick, alternates(preparation.groups))
+                val (source, resolved) = BingeCandidates.firstPlayable(candidates, { candidate, result ->
+                    candidate.isTorrent && result.getOrNull()?.let { !admitResolved(it) } != false
+                }) { preparation.resolve(it) } ?: return@withTimeoutOrNull false
+                val playable = resolved.getOrNull() ?: return@withTimeoutOrNull false
                 val value = PreparedEpisode(episodeId, source, playable, preparation).also { produced = it }
                 currentCoroutineContext().ensureActive()
                 if (!accepts(ticket) || !preparation.isCurrent() || !admitResolved(playable)) return@withTimeoutOrNull false

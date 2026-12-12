@@ -300,8 +300,29 @@ class SeriesSourceSticky internal constructor(
         ): Int? {
             if (explicit) return label
             if (continuation) live?.resolution?.let { return it }
-            val sameRelease = remembered?.takeIf { it.addon.equals(addon, ignoreCase = true) && it.bingeGroup == bingeGroup }
-            return sameRelease?.resolution ?: label
+            return if (reanchors(remembered, addon, bingeGroup)) label else remembered?.resolution ?: label
+        }
+
+        /** Whether an accepted playback names another add-on or release than the [remembered] binge source. */
+        fun reanchors(remembered: Preference?, addon: String, bingeGroup: String?): Boolean =
+            remembered == null || !remembered.addon.equals(addon, ignoreCase = true) || remembered.bingeGroup != bingeGroup
+
+        /**
+         * The floor the anchored playback's decoded [tier] sets, or null for no change. The viewer's own pick takes
+         * its picture. An automatic picture never lifts the floor above the anchored source's [label], so the
+         * release on screen stays admissible by label on its next episode. A continuation, or a fresh start on the
+         * remembered release, may only raise the floor. A fresh automatic start on another add-on or release
+         * ([reanchored]) took its label as the floor and replaces it with the picture actually watched, so the same
+         * release passes the decoded check on its next in-player advance. Mirrors Apple `recordWatchedClass`.
+         */
+        fun decodedFloor(current: Int?, tier: Int, label: Int?, explicit: Boolean, reanchored: Boolean): Int? {
+            val next = when {
+                explicit -> tier
+                label != null && label < tier -> label
+                else -> tier
+            }
+            val floor = if (explicit || reanchored || current == null || next > current) next else current
+            return floor.takeIf { it != current }
         }
 
         /** The class of the file that published: only a raw torrent the torrent engine serves is peer to peer. */

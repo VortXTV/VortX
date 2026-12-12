@@ -240,12 +240,13 @@ object StreamRanking {
         val seenHandles = HashSet<String>()
         val distinct = ordered.filter { seenHandles.add(handleOf(it)) }
         if (!binged) return distinct
-        // The watched add-on and release lead; every other admitted source keeps its rank behind them.
+        // The watched add-on and release lead, then the watched class: after an instant episode a hash the debrid
+        // service still has to prove follows every instant row, inside and outside the watched release. Every
+        // other admitted source keeps its rank. Mirrors Apple `ChosenReleaseContinuityPolicy.precedesAutomatic`.
         val watched = pairs.filter { continuesWatchedRelease(it.stream, it.addon, sticky, binge, continuity) }
             .mapTo(HashSet()) { it.stream }
-        if (watched.isEmpty()) return distinct
-        val (lead, rest) = distinct.partition { it in watched }
-        return lead + rest
+        val keepsInstant = keepInstantSource || sticky?.keepsInstantSource == true
+        return distinct.sortedWith(compareBy({ it !in watched }, { keepsInstant && isPeerToPeer(it) }))
     }
 
     /// The full ranked candidate list, best-first, de-duplicated by playable handle and capped per add-on
@@ -442,13 +443,20 @@ object StreamRanking {
      * and release are an order ([continuesWatchedRelease]), not a filter, so a missing release falls back to
      * any source that keeps the class and floor; only when nothing qualifies does the viewer choose. Manual lists
      * never go through this. Unknown labels are admitted and checked by the player after the first frame.
+     *
+     * After an instant episode a hash with no cache marker is only a candidate a resolver under
+     * [withBingeTransport] may turn into a debrid link and must refuse as a raw swarm ([allowDebridResolution]):
+     * the next episode's hashes usually arrive before any cache check, the watched release's included. A
+     * synchronous player hop, which never proves a hash, passes false and never sees one.
      */
     fun admitsBingeSource(
         source: StreamSource,
         sticky: SeriesSourceSticky.Preference?,
         keepInstantSource: Boolean,
+        allowDebridResolution: Boolean = false,
     ): Boolean {
-        if ((keepInstantSource || sticky?.keepsInstantSource == true) && isPeerToPeer(source)) return false
+        if ((keepInstantSource || sticky?.keepsInstantSource == true) && isPeerToPeer(source) &&
+            !allowDebridResolution) return false
         val floor = sticky?.resolution ?: return true
         val label = knownResolution(source) ?: return true
         return label >= floor
@@ -501,7 +509,8 @@ object StreamRanking {
         sticky: SeriesSourceSticky.Preference?,
         keepInstantSource: Boolean,
     ): List<StreamGroup> = groups.mapNotNull { group ->
-        val accepted = group.streams.filter { admitsBingeSource(it, sticky, keepInstantSource) }
+        // Every caller of the binge ranking resolves under the binge transport, which proves or refuses a hash.
+        val accepted = group.streams.filter { admitsBingeSource(it, sticky, keepInstantSource, allowDebridResolution = true) }
         if (accepted.isEmpty()) null else group.copy(streams = accepted)
     }
 
