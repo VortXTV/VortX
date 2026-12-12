@@ -10,9 +10,11 @@ trap 'printf "Retained For You model fixture: %s\n" "$dir"' EXIT
   printf '%s\n' 'import Foundation'
   sed -n '/^indirect enum VortxJSON/,/^}/p' app/SourcesShared/VortxResourceBridge.swift
   sed -n '/^enum VortxNativeError/,/^}/p' app/SourcesShared/VortxNativeRuntime.swift
-  # The real For You validator every peer runs, lifted out of the host preference carrier.
+  # The real For You validator every peer runs, lifted out of the host preference carrier: from the
+  # namespace prefix through the closing brace of `validateForYouField`, with the helpers declared between.
   printf '%s\n' 'enum VortxNativeHostPreferences {'
-  sed -n '/^    static let forYouPrefix = /,/^    }$/p' app/SourcesShared/VortxNativeHostPreferences.swift
+  awk '/^    static let forYouPrefix = /{on=1} on{print} on&&/^    static func validateForYouField/{tail=1} tail&&/^    }$/{exit}' \
+    app/SourcesShared/VortxNativeHostPreferences.swift
   printf '%s\n' '}'
 } > "$dir/support.swift"
 grep -q 'static func validateForYouField' "$dir/support.swift"

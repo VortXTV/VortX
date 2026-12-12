@@ -98,6 +98,9 @@ final class CoreBridge: ObservableObject {
     @MainActor private var ownedMetadataTask: Task<Void, Never>?
     @MainActor private var ownedMetadataOverlayDecode = UUID()
     @MainActor private var ownedMetadataOverlayTask: Task<Void, Never>?
+    /// One recovery per cause for a host request (refusal retry and identity-change replay), plus the
+    /// refusal retry still owed until native mutation settlement or an admission by any path.
+    @MainActor private var ownedMetadataRedispatch = MetadataRedispatchBudget()
     private var nativeFacadeStorage: VortxNativeCoreFacade?
     private var nativeCredentialCapture: CredentialScopeRegistry.Capture?
     private var nativeInstallGeneration = UUID()
@@ -954,6 +957,7 @@ final class CoreBridge: ObservableObject {
                     expectedAccountGeneration: epoch, sourceAuthority: importAuthority)
                 guard nativePlaybackBinding(.native(target.binding))?.0 === facade else { throw VortxNativeError.superseded }
                 if VortxNativeSession.ownerHistoryRoutingEnabled {
+                    var stage = "capture"
                     do {
                         // A deliberate post-OWN-ACK stage. The old read/fetch lease was
                         // retired by secure selection and the accepted add-on mutation.
@@ -970,21 +974,33 @@ final class CoreBridge: ObservableObject {
                         })
                         let acknowledged = try await facade.captureOwnerHistoryLoginRead(receipt: ownAddonACK,
                             verifiedUID: uid, sourceAuthority: postOwnACK)
+                        stage = "export"
                         let account = try await VortXSyncManager.shared.prepareOwnerHistoryAccountExport(
                             capture: capture, acknowledged: acknowledged)
+                        stage = "prepare"
                         let prepared = try await OwnerHistoryLoginPreparation.prepare(acknowledged: acknowledged,
                             account: account, authKey: token)
+                        DiagnosticsLog.log("stremio-import", OwnerHistoryLoginPreparation.diagnosticSummary(prepared.outcome))
+                        stage = "commit"
                         guard try await facade.importOwnerHistory(prepared) else {
+                            DiagnosticsLog.log("stremio-import", "history=held stage=commit reason=pending_metadata")
                             throw OwnerHistoryLoginPreparation.Incomplete(reason: .pendingMetadata)
                         }
                         guard nativePlaybackBinding(.native(target.binding))?.0 === facade else {
                             throw VortxNativeError.superseded
                         }
+                        DiagnosticsLog.log("stremio-import", "history=imported")
                     } catch let incomplete as OwnerHistoryLoginPreparation.Incomplete { throw incomplete }
-                    catch { throw OwnerHistoryLoginPreparation.Incomplete(reason: .importUnavailable) }
+                    catch {
+                        DiagnosticsLog.log("stremio-import", "history=unavailable stage=\(stage) reason=\(OwnerHistoryLoginPreparation.diagnosticReason(error))")
+                        throw OwnerHistoryLoginPreparation.Incomplete(reason: .importUnavailable)
+                    }
                 }
             } catch let incomplete as OwnerHistoryLoginPreparation.Incomplete { throw incomplete }
-            catch { throw VortxNativeOwnerAddonImport.Incomplete() }
+            catch {
+                DiagnosticsLog.log("stremio-import", "addons=unavailable reason=\(OwnerHistoryLoginPreparation.diagnosticReason(error))")
+                throw VortxNativeOwnerAddonImport.Incomplete()
+            }
         }
         try refreshNativeProfiles(reloadCredentials: false)
     }
@@ -3396,15 +3412,37 @@ final class CoreBridge: ObservableObject {
     /// alone is ambiguous: it is both the brief pre-registration window and the legitimate shape of an
     /// auxiliary-only install. Once the current meta selection is resident, an installed profile with no
     /// stream resource is known inactive; otherwise zero remains pending until registration or the deadline.
+    /// A recorded Load for this exact episode that is neither admitted nor retrying, while the resident
+    /// selection still names another episode, is `notDispatched`: waiting could only end empty.
     @MainActor
     func streamContributorSettlement(metaId: String, streamId: String?) -> SourceContributorSettlement {
         let progress = streamId.map { streamLoadProgress(forStreamId: $0) } ?? streamLoadProgress()
-        if progress.total > 0 {
-            return progress.loaded >= progress.total ? .terminal : .pending
-        }
-        guard let details = metaDetails,
-              details.selectedMetaID == metaId || details.meta?.id == metaId else { return .pending }
-        return addons.contains(where: \.providesStreams) ? .pending : .inactive
+        let details = metaDetails
+        let recorded = metaLoadTargetLock.withLock { (requestedMetaLoadTarget, nativeMetaRequestGeneration) }
+        return SourceSettlementPolicy.rawStreamSettlement(
+            loaded: progress.loaded, total: progress.total,
+            metadataMatchesTitle: details.map { $0.selectedMetaID == metaId || $0.meta?.id == metaId } ?? false,
+            providesStreams: addons.contains(where: \.providesStreams),
+            pageStreamID: streamId,
+            selectedStreamID: details?.selected?.streamPath?.id,
+            pageLoadRequested: recorded.0 == MetaLoadTarget(metaID: metaId, streamID: streamId),
+            loadInFlight: ownedMetadataLoadIsInFlight(request: recorded.1))
+    }
+
+    /// SourceListModel's one recovery for `.notDispatched`: re-issue the page's recorded episode Load through
+    /// the same loadMeta primitive the page used. A no-op unless the state is still undispatched for exactly
+    /// this metadata and stream id.
+    @MainActor
+    func reissueUndispatchedMetaLoad(metaId: String, streamId: String) {
+        guard streamContributorSettlement(metaId: metaId, streamId: streamId) == .notDispatched,
+              let data = metaLoadTargetLock.withLock({ nativeMetaRequestAction }),
+              let action = try? JSONDecoder().decode(VortxJSON.self, from: data),
+              let args = action["args"]?["args"],
+              case .string(let type)? = args["metaPath"]?["type"], args["metaPath"]?["id"] == .string(metaId),
+              case .string(let streamType)? = args["streamPath"]?["type"],
+              args["streamPath"]?["id"] == .string(streamId) else { return }
+        VXProbe.log("engine", "reissue Load MetaDetails -> meta_details cause=undispatched")
+        loadMeta(type: type, id: metaId, streamType: streamType, streamId: streamId)
     }
 
     /// Per-add-on stream-resolution state for the loaded title, read from the RAW engine JSON so it
@@ -5899,6 +5937,7 @@ final class CoreBridge: ObservableObject {
            nativeLegacyReceiptIsCurrent(receipt, origin: origin, field: "ctx") {
             addonNamesCache = nil
             if searchLoaded { loadSearchRange() }
+            replayOwnedMetadataAfterIdentityChange()
         }
         let work = NativeLegacyWork(receipt: receipt, fields: fieldSet,
             discoverFingerprint: discoverPublishedFingerprint,
@@ -6395,6 +6434,19 @@ final class CoreBridge: ObservableObject {
     @MainActor
     var liveBoardRows: [CoreBoardRow] {
         boardRows.filter { LiveTypes.contains($0.type) }
+    }
+
+    /// The Home board rows of the built-in catalog: each row whose catalog key starts with the transport address
+    /// of an add-on the engine marks protected, followed by the key's bar. Derived from the published
+    /// `boardRows`, so a row the board leaves out (a hidden catalog, a disabled add-on) is left out here too.
+    @MainActor
+    func builtInCatalogRows() -> [CoreBoardRow] {
+        let prefixes = addons.compactMap { (addon: CoreDescriptor) -> String? in
+            addon.isProtected ? addon.transportUrl + "|" : nil
+        }
+        return boardRows.filter { (row: CoreBoardRow) -> Bool in
+            prefixes.contains { (prefix: String) -> Bool in row.id.hasPrefix(prefix) }
+        }
     }
 
     /// `{base|type|id → "Catalog name"}` from the installed addons' manifests. The addon's own catalog
@@ -7726,7 +7778,8 @@ extension CoreBridge {
             nativeMetaRequestGeneration = request
             nativeMetadataAdmissionFence.replaceRequest(request)
         }
-        VXProbe.log("engine", "dispatch \(load ? "Load MetaDetails" : "Unload") -> meta_details")
+        // Recorded host intent only; dispatchOwnedMetadataIntent logs whether native admission accepted it.
+        VXProbe.log("engine", "request \(load ? "Load MetaDetails" : "Unload") -> meta_details")
         return .init(identity: identity, action: action, request: request, scope: scope)
     }
     @MainActor private func ownedMetadataHostRequestIsCurrent(_ host: NativeMetadataHostRequest) -> Bool {
@@ -7804,14 +7857,20 @@ extension CoreBridge {
             installation: intent.owner.installation, request: intent.host.request)
         // NO B or M held across F dispatch/drain; F -> W insertion remains actual
         // committed admission. Synchronous notification may retire this intent.
+        let name = intent.host.action["action"] == .string("Load") ? "Load MetaDetails" : "Unload"
         guard let selection = intent.owner.facade.dispatchMetadata(intent.host.action,
             expected: intent.owner.navigation, admissionFence: nativeMetadataAdmissionFence, original: original) else {
-            NSLog("[CoreBridge] native action rejected: %@", intent.owner.facade.lastFailure ?? "unbound")
+            let failure = intent.owner.facade.lastFailure ?? "unbound"
+            NSLog("[CoreBridge] native action rejected: %@", failure)
+            VXProbe.log("engine", "refused \(name) -> meta_details reason=\(failure)")
+            if failure == "profile_transition_pending" { retryRefusedOwnedMetadataIntent(intent) }
             return false
         }
         guard nativeMetadataIntentIsCurrent(intent),
               intent.owner.facade.metadataSelectionIsCurrent(selection) else { return false }
         ownedMetadataSelection = selection
+        ownedMetadataRedispatch.admitted(request: intent.host.request)
+        VXProbe.log("engine", "admitted \(name) -> meta_details")
         // HOST no-op seed has explicit original host authority. It never upgrades
         // a callback into a newer task, and must join its retained producing ticket.
         if let seed = intent.owner.facade.captureHostChange(fields: ["meta_details"]),
@@ -7823,6 +7882,58 @@ extension CoreBridge {
         return nativeMetadataIntentIsCurrent(intent) && ownedMetadataSelection == selection
             && intent.owner.facade.metadataSelectionIsCurrent(selection)
     }
+    /// Native admission refused this request while an owner transition was pending. A page dispatches its
+    /// Load once (on appear), so nothing else would replay it: wait for the facade's mutation FIFO to settle,
+    /// then re-dispatch the SAME host request once under a freshly captured owner. Covers Load, Unload and
+    /// the re-find phases alike; a newer request, profile or credential wins. If the identity-change replay
+    /// admitted the request meanwhile, the retry is spent without detaching the admitted legs.
+    @MainActor private func retryRefusedOwnedMetadataIntent(_ intent: NativeMetadataIntent) {
+        guard ownedMetadataRedispatch.scheduleRefusalRetry(request: intent.host.request) else { return }
+        let facade = intent.owner.facade
+        Task { @MainActor [weak self] in
+            await facade.settleNativeMutations()
+            guard let self, self.ownedMetadataRedispatch.takeRefusalRetry(request: intent.host.request,
+                admitted: self.ownedMetadataLoadIsAdmitted(request: intent.host.request)) else { return }
+            self.redispatchOwnedMetadataIntent(intent, cause: "owner-transition-settled")
+        }
+    }
+    /// A committed identity change inside the live facade (a sync merge that changed the active add-on set,
+    /// binding or account) retires every resource publication, including the page's admitted MetaDetails
+    /// Load. Replay the same host request once under the new owner instead of leaving the list empty.
+    @MainActor private func replayOwnedMetadataAfterIdentityChange() {
+        guard let intent = ownedMetadataIntent, intent.host.action["action"] == .string("Load"),
+              nativeFacadeLock.withLock({ nativeFacadeStorage === intent.owner.facade }),
+              !nativeMetadataOwnerIsCurrent(intent.owner),
+              ownedMetadataRedispatch.claim(.identityChanged, request: intent.host.request) else { return }
+        redispatchOwnedMetadataIntent(intent, cause: "identity-changed")
+    }
+    /// The original host request, CW refresh and re-find phases must still be exactly the intent's; only the
+    /// owner is recaptured. Old work is detached and cancelled before the new dispatch, as on any host entry.
+    @MainActor @discardableResult
+    private func redispatchOwnedMetadataIntent(_ intent: NativeMetadataIntent, cause: String) -> Bool {
+        guard ownedMetadataIntent?.identity == intent.identity,
+              ownedMetadataIntent?.host.request == intent.host.request,
+              ownedMetadataHostRequestIsCurrent(intent.host),
+              appleCWMetaRefreshRequest?.generation == intent.refresh,
+              refindGeneration == intent.refind,
+              let owner = captureNativeMetadataOwner() else { return false }
+        VXProbe.log("engine", "redispatch meta_details cause=\(cause)")
+        let cancel = detachOwnedMetadataWork()
+        cancel()
+        guard ownedMetadataHostRequestIsCurrent(intent.host) else { return false }
+        return startOwnedMetadataIntent(intent.host, owner: owner, refresh: intent.refresh, refind: intent.refind)
+    }
+    /// Whether the page's current host request has an admitted, still-current selection.
+    @MainActor private func ownedMetadataLoadIsAdmitted(request: UUID) -> Bool {
+        guard let intent = ownedMetadataIntent, intent.host.request == request,
+              let selection = ownedMetadataSelection else { return false }
+        return intent.owner.facade.metadataSelectionIsCurrent(selection)
+    }
+    /// Whether the page's current host request is admitted or still owed its refusal retry.
+    @MainActor private func ownedMetadataLoadIsInFlight(request: UUID) -> Bool {
+        ownedMetadataRedispatch.retryIsPending(request: request) || ownedMetadataLoadIsAdmitted(request: request)
+    }
+
     @MainActor private func continueOwnedMetadataIntent(_ intent: NativeMetadataIntent,
         action: VortxJSON) -> NativeMetadataIntent? {
         guard nativeMetadataIntentIsCurrent(intent),

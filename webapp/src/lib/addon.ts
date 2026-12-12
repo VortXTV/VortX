@@ -10,6 +10,7 @@ import type {
   StreamResponse,
 } from "./types";
 import { isNativeAddonManifest } from "./nativeSyncProjection";
+import { WEB_MAX_PER_LANGUAGE, WEB_MAX_TRACKS } from "./subtitleTimingContract";
 
 // The Stremio add-on protocol client. This is the web equivalent of the embedded stremio-core engine:
 // instead of dispatching JSON actions to a Rust runtime (the desktop/iOS path), we resolve add-on
@@ -320,11 +321,39 @@ export interface SubtitleTrack {
   id: string;
   url: string;
   lang: string;
+  /** Menu label: the language, numbered when the listing keeps several files of it ("FR 1", "FR 2"). */
+  label?: string;
+}
+
+/** Keep up to WEB_MAX_PER_LANGUAGE files per language and WEB_MAX_TRACKS in total, in the order given, as
+ *  fresh objects carrying only the known fields. Each is labelled by its language and, when several files
+ *  of that language are kept, its number in the list ("EN", or "FR 1", "FR 2"). */
+export function keepSubtitleTracks(tracks: SubtitleTrack[]): SubtitleTrack[] {
+  const perLanguage = new Map<string, number>();
+  const kept: Array<{ track: SubtitleTrack; key: string; number: number }> = [];
+  for (const track of tracks) {
+    if (kept.length >= WEB_MAX_TRACKS) break;
+    const key = track.lang.toLowerCase();
+    const number = (perLanguage.get(key) ?? 0) + 1;
+    if (number > WEB_MAX_PER_LANGUAGE) continue;
+    perLanguage.set(key, number);
+    kept.push({ track, key, number });
+  }
+  return kept.map(({ track, key, number }) => {
+    const language = track.lang.toUpperCase();
+    return {
+      id: typeof track.id === "string" ? track.id : track.url,
+      url: track.url,
+      lang: track.lang,
+      label: (perLanguage.get(key) ?? 0) > 1 ? `${language} ${number}` : language,
+    };
+  });
 }
 
 /** Fetch subtitle options for a title/episode from every add-on that serves `subtitles` for `type`,
- *  de-duped to one per language and capped (so the player adds a sane number of <track>s). Empty on
- *  failure. `id` is the title id for movies, or the episode video id (ttSeries:S:E) for series. */
+ *  keeping a few files per language (keepSubtitleTracks) so the player adds a sane number of <track>s
+ *  and the viewer has another file to pick by hand. Empty on failure. `id` is the title id for movies,
+ *  or the episode video id (ttSeries:S:E) for series. */
 export async function fetchSubtitles(addons: Addon[], type: string, id: string): Promise<SubtitleTrack[]> {
   const candidates = addons.filter((a) => supportsResource(a, "subtitles", type, id));
   const groups = await Promise.all(
@@ -341,14 +370,5 @@ export async function fetchSubtitles(addons: Addon[], type: string, id: string):
       }
     }),
   );
-  const seen = new Set<string>();
-  const out: SubtitleTrack[] = [];
-  for (const s of groups.flat()) {
-    const key = s.lang.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(s);
-    if (out.length >= 8) break;
-  }
-  return out;
+  return keepSubtitleTracks(groups.flat());
 }

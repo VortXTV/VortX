@@ -124,6 +124,10 @@ enum MPVRemoteReferenceTransport {
         let demuxEpoch: Int64
         let origin: Double
         let cues: [SubtitleReferenceNativeQuery.Timing]
+        /// The reference track's language and forced flag, read by the app from the player's track list for
+        /// `capture.sid`. Never part of the native reply or any command; unknown stays nil.
+        var referenceLanguage: String? = nil
+        var referenceForced: Bool? = nil
 
         var prepareArguments: [MPVOwnedSubtitleTransport.Argument] {
             [.integer(grant), .integer(capture.intent), .integer(capture.entry),
@@ -416,20 +420,37 @@ enum SubtitleRemoteReferencePreparation {
         let originalIdentity: SubtitleReferencePreparation.Identity
         let originalReference: MPVRemoteReferenceTransport.Receipt
         let file: SubtitleReferenceNativeQuery.RetimedFile
+        /// The reference the file was aligned against, kept for this load (design 5.5).
+        let reference: PlayerSubtitleReferenceSnapshot
         let presentation: SubtitleReferencePresentation.Prepared
     }
+
+    nonisolated static func snapshot(of reference: MPVRemoteReferenceTransport.Receipt) -> PlayerSubtitleReferenceSnapshot {
+        PlayerSubtitleReferenceSnapshot(kind: .remote, windowEndMs: SubtitleReferenceNativeQuery.referenceWindowEndMs,
+            timings: reference.cues, facts: SubtitleReferenceFacts(cueCount: reference.cues.count,
+                language: reference.referenceLanguage, forced: reference.referenceForced))
+    }
+
     nonisolated static func prepare(identity: SubtitleReferencePreparation.Identity,
         reference: MPVRemoteReferenceTransport.Receipt, externalSRT: Data,
         cancellation: SubtitleEmbeddedExtractor.TimingWindowCancellation
-    ) -> Prepared? {
-        guard !Thread.isMainThread, !cancellation.isCancelled,
-              identity.originalReferenceTrackID == reference.capture.sid,
-              identity.originalReferenceStreamIndex == reference.capture.stream,
-              let file = SubtitleReferenceNativeQuery.align(externalSRT: externalSRT,
-                  reference: reference.cues, originalJob: identity.originalJob),
-              !cancellation.isCancelled,
-              let presentation = try? SubtitleReferencePresentation.prepare(file),
-              !cancellation.isCancelled else { return nil }
-        return .init(originalIdentity: identity, originalReference: reference, file: file, presentation: presentation)
+    ) -> Result<Prepared, SubtitleReferencePreparation.Failure> {
+        guard !Thread.isMainThread else { return .failure(.foregroundThread) }
+        guard !cancellation.isCancelled else { return .failure(.cancelled) }
+        guard identity.originalReferenceTrackID == reference.capture.sid,
+              identity.originalReferenceStreamIndex == reference.capture.stream else { return .failure(.invalidRequest) }
+        let kept = snapshot(of: reference)
+        let outcome = SubtitleReferenceNativeQuery.align(externalSRT: externalSRT, reference: reference.cues,
+            originalJob: identity.originalJob, referenceLanguage: reference.referenceLanguage,
+            referenceForced: reference.referenceForced)
+        guard let file = outcome.file else { return .failure(.nativeRefused(outcome, reference: kept)) }
+        guard !cancellation.isCancelled else { return .failure(.cancelled) }
+        let presentation: SubtitleReferencePresentation.Prepared
+        do { presentation = try SubtitleReferencePresentation.prepare(file) }
+        catch let failure as SubtitleReferencePresentation.Failure { return .failure(.presentation(failure)) }
+        catch { return .failure(.invalidRequest) }
+        guard !cancellation.isCancelled else { return .failure(.cancelled) }
+        return .success(.init(originalIdentity: identity, originalReference: reference, file: file, reference: kept,
+            presentation: presentation))
     }
 }

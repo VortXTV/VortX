@@ -21,7 +21,9 @@ enum UIScreenshotSeamsContractTests {
         let tabs = detail.components(separatedBy: "private var sourceAddonTabs: some View {")[1]
             .components(separatedBy: "@ViewBuilder\n    private func sourceAddonTab")[0]
         let sourceLabel = detail.components(separatedBy: "struct iOSStreamLabel: View {")[1]
-            .components(separatedBy: "@ViewBuilder private func badge")[0]
+            .components(separatedBy: "private struct iOSLoadingRow")[0]
+        let sourceBadges = try String(contentsOfFile: "app/SourcesiOS/iOSSourceRowBadges.swift", encoding: .utf8)
+        let compactLine = sourceBadges.components(separatedBy: "@ViewBuilder private var compactLine: some View {")[1]
         let episodeCard = detail.components(separatedBy: "struct CinemaEpisodeRailCard: View {")[1]
             .components(separatedBy: "// MARK: - Per-episode source list")[0]
         let rowStyle = detail.components(separatedBy: "private struct iOSSourceRowFocusStyle: ButtonStyle {")[1]
@@ -62,9 +64,24 @@ enum UIScreenshotSeamsContractTests {
         precondition(stepButton.contains(".frame(width: 34, height: 34)")
                      && stepButton.contains(".frame(width: 44, height: 44)"),
                      "source arrows remain visually compact inside a 44-point hit area")
-        precondition(sourceLabel.contains("let flavors = compactLabels")
-                     && sourceLabel.contains("let size = compactLabels ? StreamRanking.sizeText(stream) : nil"),
-                     "hidden compact-only flavor and size labels are not parsed for every visible source row")
+        // Every visible row now shows parsed pills, so the parse can no longer be skipped. Instead a row parses
+        // each stream once: StreamRanking.rowFacts memoizes the parse, so a row body that runs again on focus,
+        // scroll or a list update only looks it up; the Compact labels line reads that same parse; and the
+        // viewer's audio languages are read only for a row that names languages.
+        let ranking = try String(contentsOfFile: "app/SourcesShared/StreamRanking.swift", encoding: .utf8)
+        let rowFacts = ranking.components(separatedBy: "static func rowFacts(_ s: CoreStream, debridCached: Bool = false) -> SourceRowFacts {")[1]
+            .components(separatedBy: "\n    }\n")[0]
+        let viewerFirst = ranking.components(separatedBy: "private static func viewerFirst(_ codes: [String]) -> [String] {")[1]
+            .components(separatedBy: "\n    }\n")[0]
+        precondition(sourceLabel.contains("iOSSourceRowBadges(")
+                     && sourceLabel.components(separatedBy: "StreamRanking.rowFacts(").count == 2
+                     && !sourceLabel.contains("StreamRanking.flavorTags(") && !sourceLabel.contains("StreamRanking.sizeText(")
+                     && !sourceBadges.contains("StreamRanking.flavorTags(") && !sourceBadges.contains("StreamRanking.sizeText(")
+                     && sourceBadges.components(separatedBy: "if compactLabels { compactLine }").count == 2
+                     && compactLine.contains("facts.flavorTags") && compactLine.contains("facts.size")
+                     && rowFacts.contains("rowParseCache.value(for: ScoreStreamKey(s))")
+                     && viewerFirst.contains("guard !codes.isEmpty else { return [] }"),
+                     "a source row parses each stream once and reuses it; the compact line adds no second parse")
         precondition(episodeCard.contains(".vortxGlassTintedSurface(")
                      && episodeCard.contains("forceOpaque: reduceTransparency || accessibilityContrast == .increased"),
                      "episode cards use the accessibility-aware contained tinted-glass recipe")

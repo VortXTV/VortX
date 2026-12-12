@@ -71,6 +71,10 @@ struct MPVReferenceAlignmentCapture: Sendable, Equatable {
     let trackID: Int
     let streamIndex: Int
     let timestampOrigin: Double
+    /// The reference track's language and forced flag from its track-list row (design 5.5). Facts for the
+    /// app's own rules only; an absent or unreadable value is nil and never refuses the capture.
+    let language: String?
+    let forced: Bool?
 
     /// The matched native snapshot supplies the hidden embedded REFERENCE identity separately
     /// from the visible primary (which may be Off or the exact ordinary external subtitle just mounted).
@@ -96,6 +100,7 @@ struct MPVReferenceAlignmentCapture: Sendable, Equatable {
               let referenceIndex = Int(exactly: snapshot.referenceCommandIndex),
               let count = integer("track-list/count", handle), (1...128).contains(count) else { return nil }
         var selected: (Int, Int)?
+        var facts: (language: String?, forced: Bool?) = (nil, nil)
         for row in 0..<count {
             let prefix = "track-list/\(row)/"
             guard let type = string(prefix + "type", handle) else { return nil }
@@ -108,11 +113,35 @@ struct MPVReferenceAlignmentCapture: Sendable, Equatable {
                   index == referenceIndex else { return nil }
             // Codec admissibility is checked against this exact AVStream by the extractor.
             selected = (id, index)
+            facts = (language(prefix, handle), flag(prefix + "forced", handle))
         }
         guard let selected, MPVOwnedSubtitleTransport.snapshot(handle) == snapshot,
               LocalFile.read(handle) == source else { return nil }
         return .init(localFile: source, input: input, trackID: selected.0,
-                     streamIndex: selected.1, timestampOrigin: origin)
+                     streamIndex: selected.1, timestampOrigin: origin,
+                     language: facts.language, forced: facts.forced)
+    }
+
+    /// The language and forced flag of the subtitle track `trackID`, for a reference the player read through
+    /// its remote receipt. Unknown values are nil. Call on the MPV serial queue, like `read`.
+    static func referenceTrackFacts(_ handle: OpaquePointer, trackID: Int) -> (language: String?, forced: Bool?) {
+        guard let count = integer("track-list/count", handle), (1...128).contains(count) else { return (nil, nil) }
+        for row in 0..<count {
+            let prefix = "track-list/\(row)/"
+            guard string(prefix + "type", handle) == "sub", integer(prefix + "id", handle) == trackID else { continue }
+            return (language(prefix, handle), flag(prefix + "forced", handle))
+        }
+        return (nil, nil)
+    }
+
+    /// A short language tag, or nil when absent, empty or not a plain tag.
+    private static func language(_ prefix: String, _ handle: OpaquePointer) -> String? {
+        guard let raw = string(prefix + "lang", handle) else { return nil }
+        let tag = raw.trimmingCharacters(in: .whitespaces)
+        guard !tag.isEmpty, tag.utf8.count <= 35,
+              tag.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-") })
+        else { return nil }
+        return tag
     }
 
     private static func string(_ name: String, _ handle: OpaquePointer) -> String? {

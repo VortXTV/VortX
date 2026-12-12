@@ -68,7 +68,7 @@ dependencies {
 }
 
 // -------------------------------------------------------------------------------------------------
-// Native link inputs: resolve the single root-selected AAR (Maven baseline or reviewed component) and extract
+// Native link inputs: resolve the single root-selected reviewed component AAR and extract
 // its per-ABI prebuilt libmpv.so + libavcodec.so into build/mpvAarJniLibs/jni/<abi>/ so CMake can link
 // against exactly what the app packages at runtime. NOTHING is copied into the repository and nothing
 // is repackaged: these files are build-time linker inputs only; the runtime copies still come from the
@@ -84,7 +84,6 @@ val mpvLinkAar = configurations.create("mpvLinkAar") {
     // extraction task's execution time.
     isCanBeConsumed = false
     isCanBeResolved = true
-    isVisible = false
     description = "Resolves the same root-selected AAR consumed by the Full app."
 }
 
@@ -110,11 +109,9 @@ val extractMpvAarJniLibs = tasks.register<Sync>("extractMpvAarJniLibs") {
     doLast {
         val jniRoot = mpvAarJniLibsDir.get().asFile.resolve("jni")
         val abis = jniRoot.listFiles()?.filter { it.isDirectory }.orEmpty()
-        check(abis.isNotEmpty()) { "dev.jdtech.mpv:libmpv AAR carried no jni/<abi> libs; cannot link the seam." }
-        if (rootProject.extra["vortxMpvComponentSelected"] == true) {
-            check(abis.map { it.name }.toSet() == androidAbis.toSet()) {
-                "Selected component must contain exactly the app's three native ABIs"
-            }
+        check(abis.isNotEmpty()) { "Selected mpv component AAR carried no jni/<abi> libs; cannot link the seam." }
+        check(abis.map { it.name }.toSet() == androidAbis.toSet()) {
+            "Selected component must contain exactly the app's three native ABIs"
         }
         for (abi in abis) {
             for (lib in listOf("libmpv.so", "libavcodec.so")) {

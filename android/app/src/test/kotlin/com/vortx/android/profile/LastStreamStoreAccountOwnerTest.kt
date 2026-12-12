@@ -1,0 +1,236 @@
+package com.vortx.android.profile
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.Playable
+import com.vortx.android.model.StreamSource
+import com.vortx.android.sync.RevisionContext
+import java.io.File
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Before
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The last played source holds a resolved address and debrid identifiers obtained with one account's own
+ * keys. The owner profile id is the same fixed value in every account, so the profile key alone does not
+ * keep two accounts on one device apart: a saved source is readable only by the owner that saved it. Until
+ * the session manager confirms who owns the device, and while it cannot tell, nothing is read or written.
+ * A source saved before owners were recorded names nobody, so nobody can tell whose keys it was obtained
+ * with: it is offered to no owner, and the first time an owner is confirmed and the store reads it, it is
+ * deleted.
+ */
+class LastStreamStoreAccountOwnerTest {
+    private val context = RevisionContext()
+    private val prefs: SharedPreferences = context.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
+    private var profile = UserProfile.OWNER_ID
+    private fun store() = LastStreamStore(context) { profile }
+    private val ownerKey = "stremiox.profiles.lastStream.${UserProfile.OWNER_ID}"
+
+    // A new process: nobody is confirmed as the owner yet.
+    @Before fun launch() = LastStreamStore.resetOwnerForTest()
+    @After fun quit() = LastStreamStore.resetOwnerForTest()
+
+    /** A source as the build before the update saved it: no owner. */
+    private fun saveWithoutOwner(mediaId: String, profileKey: String = ownerKey) {
+        val legacy = JSONObject()
+            .put("mediaId", mediaId)
+            .put("mediaType", MediaType.MOVIE.id)
+            .put("title", mediaId)
+            .put("url", "https://cdn.example.invalid/$mediaId.mkv?token=signed")
+            .put("positionMs", 60_000L)
+            .put("timestampMs", 1_000L)
+            .put("source", JSONObject().put("id", "source-$mediaId").put("addon", "Addon").put("title", "1080p").put("isTorrent", false))
+        prefs.edit().putString(profileKey, legacy.toString()).apply()
+    }
+
+    private fun play(store: LastStreamStore, mediaId: String) = store.saveReady(
+        mediaId = mediaId,
+        mediaType = MediaType.MOVIE,
+        playable = Playable(url = "https://cdn.example.invalid/$mediaId.mkv?token=signed", title = mediaId, startPositionMs = 60_000L),
+        source = StreamSource(id = "source-$mediaId", addon = "Addon", title = "1080p", url = "https://addon.example.invalid/$mediaId"),
+        ref = null,
+        linkSavedAtMs = 1_000L,
+    )
+
+    @Test fun `the account that saved a source reads it back, also after a restart`() {
+        LastStreamStore.activateAccount("account-a")
+        play(store(), "tt0001")
+        assertEquals("tt0001", store().load()?.mediaId)
+        // A new process binds the same saved account again before anything reads the store.
+        LastStreamStore.activateAccount(null)
+        LastStreamStore.activateAccount("account-a")
+        assertEquals("https://cdn.example.invalid/tt0001.mkv?token=signed", store().load()?.url)
+    }
+
+    @Test fun `a signed-out device does not read what an account saved`() {
+        LastStreamStore.activateAccount("account-a")
+        play(store(), "tt0001")
+        LastStreamStore.activateAccount(null)
+        assertNull(store().load())
+    }
+
+    @Test fun `the next account on the same owner profile does not read or extend the previous account's source`() {
+        LastStreamStore.activateAccount("account-a")
+        play(store(), "tt0001")
+        val saved = prefs.getString(ownerKey, null)
+        LastStreamStore.activateAccount("account-b")
+        val next = store()
+        assertNull(next.load())
+        next.saveProgress("tt0001", positionMs = 120_000L, force = true)
+        assertEquals("a progress tick of another account must not rewrite the saved source", saved, prefs.getString(ownerKey, null))
+        play(next, "tt0002")
+        assertEquals("tt0002", next.load()?.mediaId)
+        // One saved source per profile: the previous account's is gone once the next account plays.
+        LastStreamStore.activateAccount("account-a")
+        assertNull(store().load())
+    }
+
+    @Test fun `an account does not read what was saved while no account was signed in`() {
+        LastStreamStore.activateAccount(null)
+        play(store(), "tt0001")
+        assertEquals("a signed-out device keeps its own direct resume", "tt0001", store().load()?.mediaId)
+        LastStreamStore.activateAccount("account-b")
+        assertNull(store().load())
+    }
+
+    private val unrecordedOwnerKey = "stremiox.profiles.lastStreamUnrecordedOwner"
+
+    @Test fun `a source saved before owners were recorded is offered to nobody and is deleted`() {
+        // The account whose session is saved, the signed-out device, and an account signing in later.
+        for (owner in listOf("account-a", null, "account-b")) {
+            LastStreamStore.resetOwnerForTest()
+            saveWithoutOwner("tt0001")
+            LastStreamStore.activateAccount(owner)
+            val store = store()
+            assertNull("no owner reads a source that names nobody ($owner)", store.load())
+            assertFalse("it is deleted the first time the store sees it ($owner)", prefs.contains(ownerKey))
+            store.saveProgress("tt0001", positionMs = 120_000L, force = true)
+            assertFalse("a progress tick does not bring it back ($owner)", prefs.contains(ownerKey))
+            assertFalse("no owner is recorded for sources from before the update ($owner)", prefs.contains(unrecordedOwnerKey))
+        }
+    }
+
+    @Test fun `a source from before the update stays unread until an owner is confirmed, then is deleted`() {
+        saveWithoutOwner("tt0001")
+        val early = store()
+        assertNull(early.load())
+        assertTrue("nothing is written, a deletion included, before an owner is confirmed", prefs.contains(ownerKey))
+        LastStreamStore.activateAccount(null, confirmed = false)
+        assertNull(store().load())
+        assertTrue("nor while the saved session cannot be read", prefs.contains(ownerKey))
+        LastStreamStore.activateAccount("account-a")
+        assertNull(store().load())
+        assertFalse(prefs.contains(ownerKey))
+        // Later owners and later processes find nothing.
+        LastStreamStore.activateAccount("account-b")
+        assertNull(store().load())
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        assertNull(store().load())
+    }
+
+    @Test fun `a source from before the update under another profile is deleted when that profile is read`() {
+        saveWithoutOwner("tt0002", profileKey = "stremiox.profiles.lastStream.profile-two")
+        LastStreamStore.activateAccount("account-a")
+        play(store(), "tt0001")
+        profile = "profile-two"
+        assertNull(store().load())
+        assertFalse(prefs.contains("stremiox.profiles.lastStream.profile-two"))
+        profile = UserProfile.OWNER_ID
+        assertEquals("the owner's own source stays", "tt0001", store().load()?.mediaId)
+        play(store(), "tt0003")
+        assertEquals("tt0003", store().load()?.mediaId)
+        assertFalse(prefs.contains(unrecordedOwnerKey))
+    }
+
+    @Test fun `before the session manager confirms an owner nothing is read or written`() {
+        LastStreamStore.activateAccount(null)
+        play(store(), "tt0001")
+        LastStreamStore.resetOwnerForTest()
+        val saved = prefs.getString(ownerKey, null)
+        val early = store()
+        assertNull("a cold start does not read the signed-out device's source before the session is read", early.load())
+        play(early, "tt0002")
+        early.saveProgress("tt0001", positionMs = 120_000L, force = true)
+        assertEquals("nothing is saved under an owner nobody confirmed", saved, prefs.getString(ownerKey, null))
+    }
+
+    @Test fun `while the saved session cannot be read nothing is read or written`() {
+        LastStreamStore.activateAccount("account-a")
+        play(store(), "tt0001")
+        val saved = prefs.getString(ownerKey, null)
+        LastStreamStore.activateAccount(null, confirmed = false)
+        assertNull(store().load())
+        play(store(), "tt0002")
+        assertEquals(saved, prefs.getString(ownerKey, null))
+        LastStreamStore.activateAccount(null)
+        LastStreamStore.ownerUnknown()
+        assertNull("an unreadable session is not the signed-out device", store().load())
+        // The session is read again and names the same account.
+        LastStreamStore.activateAccount("account-a")
+        assertEquals("tt0001", store().load()?.mediaId)
+    }
+
+    @Test fun `profiles of one account still keep separate sources`() {
+        LastStreamStore.activateAccount("account-a")
+        play(store(), "tt0001")
+        profile = "profile-two"
+        assertNull(store().load())
+        play(store(), "tt0002")
+        profile = UserProfile.OWNER_ID
+        assertEquals("tt0001", store().load()?.mediaId)
+    }
+
+    @Test fun `a removed profile's source is forgotten and nothing else is touched`() {
+        LastStreamStore.activateAccount("account-a")
+        play(store(), "tt0001")
+        profile = "profile-two"
+        play(store(), "tt0002")
+        prefs.edit().putString("stremiox.autoSkip", "kept").apply()
+        LastStreamStore.forget(prefs, "profile-two")
+        assertFalse(prefs.contains("stremiox.profiles.lastStream.profile-two"))
+        assertNull(store().load())
+        profile = UserProfile.OWNER_ID
+        assertEquals("tt0001", store().load()?.mediaId)
+        assertEquals("kept", prefs.getString("stremiox.autoSkip", null))
+    }
+
+    private fun read(relative: String): String = listOf(File(relative), File("app/$relative"), File("android/app/$relative"))
+        .first(File::isFile).readText()
+    private val main = "src/main/kotlin/com/vortx/android/"
+
+    @Test fun `the session manager binds the store to the account wherever it binds the other account stores`() {
+        val sync = read(main + "sync/VortXSyncManager.kt")
+        val bound = Regex("""AddonPrefsStore\.activateAccount\(([^\n]*)\)\n\s*com\.vortx\.android\.profile\.LastStreamStore\.activateAccount\(([^\n]*)\)\n""")
+            .findAll(sync).toList()
+        assertEquals(Regex("""AddonPrefsStore\.activateAccount\(""").findAll(sync).count(), bound.size)
+        assertEquals(6, bound.size)
+        val confirmedAtLaunch = ", confirmed = initialSessionLoad is SessionLoad.Available"
+        assertTrue(bound.all { it.groupValues[1] == it.groupValues[2].removeSuffix(confirmedAtLaunch) })
+        assertEquals("only the launch can bind an owner it has not confirmed", 1, bound.count { it.groupValues[2].endsWith(confirmedAtLaunch) })
+        assertEquals(bound.size, Regex("""LastStreamStore\.activateAccount\(""").findAll(sync).count())
+    }
+
+    @Test fun `the store knows no owner wherever the session manager publishes that it cannot tell`() {
+        val sync = read(main + "sync/VortXSyncManager.kt")
+        val unknown = Regex("""com\.vortx\.android\.profile\.LastStreamStore\.ownerUnknown\(\)\n\s*publishSessionUiState\(SessionUiState\.UnknownOrUnavailable\)""")
+        assertEquals(2, Regex("""publishSessionUiState\(SessionUiState\.UnknownOrUnavailable\)""").findAll(sync).count())
+        assertEquals(2, unknown.findAll(sync).count())
+        assertEquals(2, Regex("""LastStreamStore\.ownerUnknown\(""").findAll(sync).count())
+    }
+
+    @Test fun `an acknowledged profile removal forgets that profile's source`() {
+        val profiles = read(main + "profile/ProfileStore.kt")
+        val from = profiles.indexOf("    fun remove(profile: UserProfile): SwitchOutcome? = withDirectProfileWrite {")
+        val body = profiles.substring(from, profiles.indexOf("\n    }\n", from))
+        val applied = body.indexOf("applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))")
+        val forgotten = body.indexOf("LastStreamStore.forget(prefs, profile.id)")
+        assertTrue(applied >= 0 && forgotten > applied)
+    }
+}

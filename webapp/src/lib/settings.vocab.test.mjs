@@ -264,3 +264,121 @@ test("read-down leaves unknown junk alone rather than inventing a value", () => 
   assert.equal(patch.safetyFilter, undefined);
   assert.equal(patch.subtitleColor, undefined);
 });
+
+// MARK: - Automatic subtitle timing: one device-local switch, never part of the account.
+//
+// Design S1 and 5.9: the web field subtitleAutoTiming has the contract's default (on), keeps only a real
+// boolean, and stays on this device: it is not in the playback intent allowlist, not a host setting and never
+// written up to the account document. The Settings screen shows it in "Audio & Subtitles" with the contract's
+// name, description and the web-only extra line.
+
+const { stripTypeScriptTypes } = await import("node:module");
+const { escapeHtml } = await import("./dom.ts");
+const { AUTO_TIMING_DEFAULT, AUTO_TIMING_SETTING_FIELD, TIMING_COPY } = await import("./subtitleTimingContract.ts");
+const { validatePlaybackPatch, hostSettingField, createHostIntent } = await import("./nativeHostEdits.ts");
+const { mergeWebappSettingsPatchIntoProfile } = await import("./syncSettings.ts");
+const SETTINGS_KEY = "vortx.web.settings.v1";
+
+test("automatic subtitle timing is on by default, under the contract's field name", () => {
+  assert.equal(AUTO_TIMING_SETTING_FIELD, "subtitleAutoTiming");
+  assert.equal(getSettings()[AUTO_TIMING_SETTING_FIELD], AUTO_TIMING_DEFAULT);
+  assert.equal(getSettings().subtitleAutoTiming, true);
+});
+
+test("the canonical form keeps a real on or off and reads anything else as the default", () => {
+  const base = getSettings();
+  assert.equal(canonicalizeSettings({ ...base, subtitleAutoTiming: false }).subtitleAutoTiming, false);
+  assert.equal(canonicalizeSettings({ ...base, subtitleAutoTiming: true }).subtitleAutoTiming, true);
+  for (const junk of ["false", "off", "", 0, 1, null, undefined, {}, [false]]) {
+    assert.equal(canonicalizeSettings({ ...base, subtitleAutoTiming: junk }).subtitleAutoTiming, AUTO_TIMING_DEFAULT, String(junk));
+  }
+  const { subtitleAutoTiming: _dropped, ...older } = base;
+  assert.equal(canonicalizeSettings(older).subtitleAutoTiming, AUTO_TIMING_DEFAULT, "a settings blob from before the field");
+});
+
+test("a stored off survives a reload, and a stored blob without the field or with junk reads as on", async () => {
+  const cases = [
+    [{ subtitleAutoTiming: false }, false],
+    [{ subtitleAutoTiming: true }, true],
+    [{ subtitleLang: "fr" }, true],
+    [{ subtitleAutoTiming: "false" }, true],
+  ];
+  try {
+    for (const [index, [saved, expected]] of cases.entries()) {
+      store.set(SETTINGS_KEY, JSON.stringify(saved));
+      const fresh = await import(`./settings.ts?subtitle-auto-timing=${index}`);
+      assert.equal(fresh.getSettings().subtitleAutoTiming, expected, JSON.stringify(saved));
+    }
+  } finally {
+    store.delete(SETTINGS_KEY);
+  }
+});
+
+test("the switch never reaches the account: not a playback intent field, not a host setting, never written up", () => {
+  const off = { ...getSettings(), subtitleAutoTiming: false };
+  for (const field of [AUTO_TIMING_SETTING_FIELD, "autoSubtitleTiming"]) {
+    assert.throws(() => validatePlaybackPatch({ [field]: false }), `${field} is not in the playback intent allowlist`);
+    assert.throws(() => validatePlaybackPatch({ subtitleLang: "en", [field]: true }));
+    assert.equal(hostSettingField(field), null);
+  }
+  const target = { scope: "scope", ownerProfileId: "owner", profileId: "owner", binding: "" };
+  const actor = "00000000-0000-4000-8000-000000000001";
+  assert.throws(() => createHostIntent(target, { "stremiox.tracks.autoSubtitleTiming": false }, true, actor),
+    "the native key cannot be authored from the web");
+  assert.throws(() => createHostIntent(target, { playback: { subtitleAutoTiming: false } }, false, actor));
+
+  assert.doesNotMatch(JSON.stringify(mergeWebappSettingsIntoProfile({}, off)), /subtitleAutoTiming|autoSubtitleTiming/);
+  assert.deepEqual(mergeWebappSettingsPatchIntoProfile({}, off, [AUTO_TIMING_SETTING_FIELD]), { playback: {} });
+  const patch = settingsPatchFromDoc(docWithPlayback({ subtitleAutoTiming: false, autoSubtitleTiming: false }));
+  assert.equal(AUTO_TIMING_SETTING_FIELD in patch, false, "read-down never sets it from an account document");
+
+  for (const file of ["./account.ts", "./syncSettings.ts", "./nativeHostEdits.ts"]) {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.equal(source.includes(AUTO_TIMING_SETTING_FIELD), false, `${file} names no sync list entry for it`);
+  }
+});
+
+/** A slice of the real Settings screen source, from `start` up to (not including) `end`. */
+function viewPart(start, end) {
+  const source = readFileSync(new URL("../views/settings.ts", import.meta.url), "utf8");
+  const offset = source.indexOf(start), limit = source.indexOf(end, offset);
+  assert.ok(offset >= 0 && limit > offset, `extraction markers remain exact: ${start}`);
+  return source.slice(offset, limit);
+}
+const viewSource = (parts) => stripTypeScriptTypes(parts.join("\n").replace(/^export /gm, ""), { mode: "strip" });
+const audioSubtitlesSection = Function("escapeHtml", "TIMING_COPY", viewSource([
+  viewPart("const LANGS:", "const SKIP_STEPS"),
+  viewPart("function group(", "function row("),
+  viewPart("function row(", "function profilesSection("),
+  viewPart("function audioSubtitlesSection(", "function subtitleStyleSection("),
+  viewPart("function segmented(", "function toggle("),
+  viewPart("function toggle(", "/** A -/+ stepper"),
+  viewPart("function langSelect(", "/** The source-type priority list"),
+]) + ";return audioSubtitlesSection;")(escapeHtml, TIMING_COPY);
+
+test("Audio & Subtitles shows the switch with the contract's name, description and web-only extra line", () => {
+  for (const on of [true, false]) {
+    const markup = audioSubtitlesSection("en", "fr", "always", on);
+    const at = markup.indexOf(escapeHtml(TIMING_COPY.S_NAME));
+    assert.ok(at > markup.indexOf("Subtitles</span>"), "after the Subtitles row");
+    const timingRow = markup.slice(markup.lastIndexOf('<div class="settings-row">', at), markup.indexOf("</section>"));
+    assert.ok(timingRow.includes(`<span class="settings-row-sub">${escapeHtml(TIMING_COPY.S_DESCRIPTION)}</span>`));
+    assert.ok(timingRow.includes(`<span class="settings-row-sub">${escapeHtml(TIMING_COPY.S_WEB_EXTRA)}</span>`));
+    assert.ok(timingRow.indexOf(TIMING_COPY.S_DESCRIPTION) < timingRow.indexOf(TIMING_COPY.S_WEB_EXTRA), "the extra line comes below");
+    assert.ok(timingRow.includes(`data-action="toggle-sub-timing"`));
+    assert.ok(timingRow.includes(`aria-checked="${on}"`), `the switch reads ${on}`);
+  }
+});
+
+test("pressing the switch turns automatic subtitle timing off and on again", () => {
+  const handleSettingsClick = Function("actionOf", "getSettings", "commit", viewSource([
+    viewPart("export function handleSettingsClick(", "/** Persist a settings patch"),
+  ]) + ";return handleSettingsClick;");
+  const actionOf = (node) => ({ node, action: node.dataset.action });
+  for (const current of [true, false]) {
+    const commits = [];
+    const click = handleSettingsClick(actionOf, () => ({ ...getSettings(), subtitleAutoTiming: current }), (patch) => { commits.push(patch); return true; });
+    assert.equal(click({ dataset: { action: "toggle-sub-timing" } }), true);
+    assert.deepEqual(commits, [{ subtitleAutoTiming: !current }]);
+  }
+});

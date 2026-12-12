@@ -443,6 +443,12 @@ interface CatalogRepository {
         episode: Episode? = null,
     ): Result<Playable>
 
+    /// [resolve] for a source the viewer tapped in the source list. Only this entry may let a usenet play
+    /// start the one cloud download its account gets per NZB after the viewer's own providers failed.
+    /// Automatic picks, next-episode preparation, downloads and in-player switches use [resolve].
+    suspend fun resolveExplicitPick(source: StreamSource, episode: Episode? = null): Result<Playable> =
+        resolve(source, episode)
+
     /** A separate preparation context is required; legacy/preview repositories keep the cold path. */
     fun openSourcePreparation(type: MediaType, id: String, episode: Episode): SourcePreparation? = null
 

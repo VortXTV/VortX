@@ -83,7 +83,10 @@ function httpSourcePlayer(played) {
     nativePlaybackActive: desktop.nativePlaybackActive,
     releaseNative,
     rankedFiltered: () => [],
+    releases: () => undefined,
+    rememberSourceOutcome: () => undefined,
     playbackFallbacks: () => [],
+    getSettings: () => ({ sourceOrder: ["debrid", "usenet", "torrent", "direct"] }),
     play: (...args) => { played.push(args); return Promise.resolve(); },
     currentPlayToken: () => 0,
   }, "playStream");

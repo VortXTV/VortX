@@ -156,6 +156,7 @@ private struct Log { func info(_ message: String) {} }
 @MainActor private final class VortXSyncManager {
     static let shared = VortXSyncManager()
     var snapshotCalls = 0
+    var isSignedIn = true
     func snapshotOwnedFromEngine() async { snapshotCalls += 1 }
     struct Account { let id: String }
     struct AddonOrderIntent: Equatable { let accountID: String; let order: [String] }
@@ -213,6 +214,7 @@ private struct Log { func info(_ message: String) {} }
         Keychain.token = nil
         Keychain.readFailure = false; Keychain.confirmedReads = []
         VortXSyncManager.shared.snapshotCalls = 0
+        VortXSyncManager.shared.isSignedIn = true
     }
     @MainActor static func main() async {
         reset()
@@ -309,6 +311,19 @@ private struct Log { func info(_ message: String) {} }
         handoffGate.release(); await drain()
         check(VortXSyncManager.shared.snapshotCalls == 0,
               "delayed old-account handoff cannot snapshot replacement profile addons")
+
+        // #304: without a VortX account there is no native session to import into. "Refresh the
+        // profile and retry" can never succeed there, so the message names the step that does.
+        for vortxSignedIn in [false, true] {
+            reset(); VortXSyncManager.shared.isSignedIn = vortxSignedIn; CoreBridge.shared.admission = false
+            let account = StremioAccount(), qr = QRFixture(account)
+            qr.run(); await qr.pollTask?.value
+            let message = account.signInError ?? ""
+            check(qr.errorMessage == account.signInError && !account.isSignedIn && CoreBridge.shared.installs == 0,
+                  "closed native session never installs or reports a Stremio connection")
+            check(message.contains("Sign in to your VortX account first") == !vortxSignedIn,
+                  "signed-out device is told to sign in to VortX, signed-in device keeps the retry message")
+        }
 
         for error in [VortxNativeError.closed as any Error, VortxNativeOwnerAddonImport.Incomplete(),
                       VortxNativeAccountCredentials.OwnerPublicationUncertain(),

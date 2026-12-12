@@ -61,3 +61,21 @@ test('disabled chips override selected, hover and press affordances together', (
     assert.ok(disabled[1].includes(declaration), `Missing disabled contract: ${declaration}`);
   }
 });
+
+function cssRule(selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const matches = [...css.matchAll(new RegExp(`(?:^|\\})\\s*${escaped}\\s*\\{([^}]+)\\}`, 'g'))];
+  assert.equal(matches.length, 1, `Keep one ${selector} rule`);
+  return matches[0][1];
+}
+
+test('on a source row only the quality pill draws an edge', () => {
+  assert.match(cssRule('.qtag'), /border:\s*1px solid transparent;/,
+    'Neutral range, audio and junk-word pills keep a 1px box, so heights match, with no visible edge');
+  assert.match(cssRule('.qtag-res'), /border:\s*1px solid var\(--accent\);/);
+  assert.match(cssRule('.qtag-cached'), /border-color:\s*transparent;/);
+  // The remembered usenet pills say Unavailable or Played fine with color alone.
+  for (const selector of ['.qtag-dead', '.qtag-played']) {
+    assert.doesNotMatch(cssRule(selector), /border/, `${selector} must not draw an edge`);
+  }
+});

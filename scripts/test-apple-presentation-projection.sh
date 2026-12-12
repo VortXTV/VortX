@@ -28,12 +28,16 @@ const models = read('app/SourcesShared/CoreModels.swift');
 const profiles = read('app/SourcesShared/Profiles.swift');
 const root = read('app/SourcesiOS/iOSRootView.swift');
 const core = read('app/SourcesShared/CoreBridge.swift');
+// RailItem exposes the offline download target; this fixture never opens a download, so a
+// runner-local inert stand-in keeps the shared models and downloads store out of the compile.
+const offlineTargetStub = 'struct DownloadedContinueWatchingTarget { init?(libraryID: String, type: String, cardVideoID: String?, resumeSeconds: Double?, progress: Double, isUpNext: Bool) { return nil } }';
 const declarations = ['struct CoreCWItem:', 'struct CoreLibState:', 'struct CoreMeta:', 'struct CoreLink:']
   .map(start => block(models, start));
 declarations.push(block(read('app/SourcesShared/ProfileSync.swift'), 'struct WatchEntry:'));
 declarations.push(block(root, 'struct RailItem:'));
 declarations.push(block(core, 'final class CoreSearchPublicationFence:'));
 declarations.push(block(root, 'final class AppleSearchPresentation:'));
+declarations.push(offlineTargetStub);
 writeFileSync(`${dir}/ProductionDeclarations.swift`, 'import Foundation\nimport Combine\n' + declarations.join('\n'));
 writeFileSync(`${dir}/ProductionOverlay.swift`, `import Foundation
 final class ProfileStore {
@@ -61,11 +65,22 @@ for (const start of ['private struct iOSCWProducerProvenance:', 'private struct 
                      'private struct iOSCWPresentationSnapshot', 'private func cinemaHistoryRailItem(']) {
   cacheDeclarations.push(block(root, start).replace('private ', ''));
 }
+cacheDeclarations.push(offlineTargetStub);
 writeFileSync(`${dir}/HomeCacheDeclarations.swift`, 'import Foundation\n' + cacheDeclarations.join('\n'));
 const fixtureStubs = read('app/Tests/HomeContinueWatchingFixtureStubs.swift')
   .replace('var library: CoreLibrary?', 'var library: CoreLibrary?\n    var boardRows: [FixtureBoardRow] = []\n    var metaDetails: FixtureMetaDetails?')
-  .replace('struct CoreLibState {', 'struct CoreLibState {\n    let flaggedWatched = 0\n    let timesWatched = 0');
-const homeFixture = materialize(profiles, fixtureStubs);
+  .replace('struct CoreLibState {', 'struct CoreLibState {\n    let flaggedWatched = 0\n    let timesWatched = 0')
+  .replace('struct CoreCWItem {', 'struct CoreCWItem {\n    var genres: [String]? { nil }');
+// Record diagnostics in RAM so the Home cache test can read exactly what a waiting placeholder logs.
+const inertDiagnostics = 'enum DiagnosticsLog { static func log(_ category: String, _ message: String) {} }';
+if (fixtureStubs.split(inertDiagnostics).length !== 2) throw new Error('Missing unique fixture DiagnosticsLog');
+const recordingStubs = fixtureStubs.replace(inertDiagnostics, `enum DiagnosticsLog {
+    private static let lock = NSLock()
+    private static var recorded: [String] = []
+    static var lines: [String] { lock.lock(); defer { lock.unlock() }; return recorded }
+    static func log(_ category: String, _ message: String) { lock.lock(); recorded.append("[" + category + "] " + message); lock.unlock() }
+}`);
+const homeFixture = materialize(profiles, recordingStubs);
 writeFileSync(`${dir}/HomeCacheFixtureStubs.swift`, homeFixture.source);
 writeFileSync(`${dir}/HomeCacheFixtureStubs.binding.json`, JSON.stringify(homeFixture.receipt, null, 2) + '\n');
 const refresh = block(root, 'private func refreshContinueWatchingPresentation(').replace('private ', '')

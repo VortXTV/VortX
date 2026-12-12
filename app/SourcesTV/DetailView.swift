@@ -44,6 +44,9 @@ struct DetailView: View {
     var initialTraktNextEpisodeOffer: TraktNextEpisodeOffer? = nil
     @State private var resumeHintOpenedAt = Date()
     var client: AddonClient = AddonClient()   // kept for call-site compatibility (Search)
+    /// Set only for a title page opened by a Top Shelf link decided as a trailer. It answers true once for that
+    /// link, so this page runs its trailer at most once and a page shown again for the same link does not.
+    var shelfTrailerClaim: (@MainActor () -> Bool)? = nil
     @EnvironmentObject private var core: CoreBridge
     @EnvironmentObject private var profiles: ProfileStore
     @EnvironmentObject private var presenter: PlayerPresenter   // root-replacement player presentation (Trailer)
@@ -295,6 +298,7 @@ struct DetailView: View {
             await runMetaWatchdog(requestID: metaRequestID, attempt: metaAttempt)
         }
         .task(id: metaRecoveryTaskID) { await recoverMetaIfNeeded() }
+        .task(id: shelfTrailerTaskID) { await playShelfTrailerIfClaimed() }
         // NO ignoresSafeArea on the content: tvOS's safe-area insets exist to keep UI out of
         // TV overscan, and pushing the whole page into them clipped the top of the detail page
         // on TVs that crop (field report). The backdrops self-bleed (FullBleedBackdrop ignores
@@ -1923,6 +1927,20 @@ struct DetailView: View {
         }
     }
 
+    /// Keys the one run of a shelf trailer on the loaded meta: nil without a claim, so a page opened any other way
+    /// starts no task, and the meta's id once it is loaded.
+    private var shelfTrailerTaskID: String? {
+        guard shelfTrailerClaim != nil else { return nil }
+        return fencedMeta?.id
+    }
+
+    /// Runs the page's own Trailer action once for a Top Shelf trailer link: only when the loaded meta has a
+    /// trailer and the claim answers, which it does once per parked link.
+    @MainActor private func playShelfTrailerIfClaimed() async {
+        guard let claim = shelfTrailerClaim, let m = fencedMeta, hasFullTrailer(m), claim() else { return }
+        await playFullTrailerInApp(m)
+    }
+
     /// #95 PRIMARY path (chip tap): play the FULL trailer in-app, exactly the pre-#95 chip behavior,
     /// but every request now carries `trailerYouTubeID` so a dead load can be rescued by the YouTube
     /// app inside TVPlayerView instead of dead-ending on "Trailer unavailable".
@@ -3445,6 +3463,7 @@ struct CoreStreamList: View {
         mediaServers.invalidateCache()
         sourceIndex.clearResults()
         sourceList.beginRefresh()
+        sourcesOwner = NativeDownloadOwner()
         performRefindLoad?()
     }
 
@@ -3487,6 +3506,10 @@ struct CoreStreamList: View {
     /// so the CoreBridge revision storm during source search costs it nothing (the earlier
     /// DetailRankMemo cached only the rank and still re-assembled + re-signed per body eval).
     @StateObject private var sourceList = SourceListModel()
+    /// The account owner of the device when this list's sources were requested. The listed addresses and
+    /// headers were resolved for it, so Download best belongs to it and starts nothing once another owner
+    /// took the device.
+    @State private var sourcesOwner = NativeDownloadOwner()
 
     /// Source-page row graph. The row handler is the only move-command owner inside CoreStreamList: it moves
     /// secondary -> primary locally, lower -> the nearest available row, and delegates primary -> top to the
@@ -3820,7 +3843,8 @@ struct CoreStreamList: View {
                     }
                     if actionRows.showsDownload, let best {
                         downloadChip(ready: watchReady) {
-                            let owner = NativeDownloadOwner()
+                            let owner = sourcesOwner
+                            guard owner.ownsDevice else { return }
                             requestDownload { Task { await downloadBest(best, owner: owner) } }
                         }
                     }
@@ -4014,6 +4038,7 @@ struct CoreStreamList: View {
         // Auxiliary contributors carry the exact title/episode token. Each owner clears the old publication
         // before loading a replacement, and SourceListModel checks the same token again before merging.
         .onAppear {
+            sourcesOwner = NativeDownloadOwner()
             sourceList.bind(core: core, torbox: torboxSearch, singularity: sourceIndex,
                             mediaServers: mediaServers, debridCache: debridCache)
             AuxiliarySourcePipeline.refresh(
@@ -4025,6 +4050,7 @@ struct CoreStreamList: View {
             refreshSourceIndex()
         }
         .onChange(of: mediaServerTarget, initial: false) { _, _ in
+            sourcesOwner = NativeDownloadOwner()
             AuxiliarySourcePipeline.refresh(
                 target: auxiliaryTarget, torBox: torboxSearch, sourceIndex: sourceIndex,
                 isSignedIn: VortXSyncManager.shared.isSignedIn
@@ -4762,7 +4788,13 @@ struct CoreStreamList: View {
             isExplicitChoice: explicit || explicitSourceChoice, resolverOnlyEligible: resolverOnly)
         let ref: DebridPlaybackRef?
         if explicit, stream.isUsenet {
-            switch await DebridCoordinator.shared.resolveExplicitUsenetPlayback(for: stream, episode: targetHint) {
+            let started = ProcessInfo.processInfo.systemUptime
+            DiagnosticsLog.log("usenet", "explicit play begin surface=tv \(UsenetPlaybackDiagnostics.routes(stream))")
+            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
+                for: stream, episode: targetHint, titleID: meta?.libraryId,
+                torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+            DiagnosticsLog.log("usenet", "explicit play surface=tv \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
+            switch result {
             case .ready(let resolved): ref = resolved
             case .unsupported(let message), .failed(let message):
                 sourcePlaybackMessage = message
@@ -5022,37 +5054,27 @@ struct CoreStreamList: View {
 
     private func streamLabel(_ addon: String, _ stream: CoreStream, enabled: Bool, pinned: Bool = false,
                              debridCached: Bool = false, lastPlayed: Bool = false) -> some View {
-        // Cached when EITHER the native coordinator confirmed this raw torrent's hash OR the add-on's own
-        // text advertises it cached (⚡ / [RD+] / "cached" / …). Owner plays pre-resolved debrid-ADDON links,
-        // so the hash check finds nothing; the text-marker path is what lights the badge. `signature` is the
-        // public wrapper over the private `qualityText` `isCached` parses internally.
-        let cached = debridCached || StreamRanking.isCached(stream, StreamRanking.signature(stream))
+        // One parse per row: the quality, range and audio pills, the facts line and the CACHED pill. Cached
+        // when EITHER the native coordinator confirmed this raw torrent's hash OR the add-on's own text
+        // advertises it cached (⚡ / [RD+] / "cached" / …), and never for the viewer's own media server.
+        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached)
+        // A usenet release this device remembers: missing on every provider (listed last) or played. Compact
+        // rows already lead their detail line with it.
+        // A row that already shows "✓ PLAYED" (the source this title last played) does not repeat "Played fine".
+        let showsRelease = !(lastPlayed && StreamRanking.releaseVerdict(stream) == .played)
+        let release = compactLabels || !showsRelease ? nil : StreamRanking.releaseLabel(stream)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 30))
                 .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    if pinned {
-                        Image(systemName: "pin.fill").font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(Theme.Palette.accent)
-                    }
-                    // #134: the exact source this title/episode last played, so returning to the page shows
-                    // which file the viewer chose instead of the list looking reset to source 0. Accent tint
-                    // (like CACHED) so it reads as a status, plus a checkmark glyph for a scan-at-a-glance mark.
-                    if lastPlayed { badge("✓ PLAYED", accent: true) }
-                    badge(addon.uppercased())
-                    if stream.isTorrent { badge("TORRENT") }
-                    // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent)
-                    // OR the add-on already advertises the source as cached. Accent tint sets it apart from
-                    // the neutral add-on/torrent badges; only shown when cached.
-                    if cached { badge("⚡ CACHED", accent: true) }
-                }
+                TVSourceRowBadgeLine(addon: addon, facts: facts, isTorrent: stream.isTorrent, pinned: pinned,
+                                     lastPlayed: lastPlayed, release: release, compact: compactLabels)
                 if compactLabels {
                     // Compact rows (#117): one parsed line ("4K · Remux · DV · Atmos · 12.4 GB") from the
                     // SAME StreamRanking parse that powers the Watch affordances, instead of the add-on's
                     // raw release name + multi-line blurb.
-                    let info = StreamRanking.sourceDetail(stream)
+                    let info = StreamRanking.sourceRowDetail(stream, showsRelease: showsRelease)
                     Text(info.size.map { "\(info.tags) · \($0)" } ?? info.tags)
                         .font(Theme.Typography.cardTitle)
                         .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
@@ -5080,21 +5102,6 @@ struct CoreStreamList: View {
             RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                 .strokeBorder(Theme.Palette.accent.opacity(0.55), lineWidth: lastPlayed ? 2 : 0)
         )
-    }
-
-    @ViewBuilder private func badge(_ text: String, accent: Bool = false) -> some View {
-        let label = Text(text).font(Theme.Typography.eyebrow).tracking(1)
-            .padding(.horizontal, 10).padding(.vertical, 4)
-            .foregroundStyle(accent ? Theme.Palette.accent : Theme.Palette.textSecondary)
-        if accent {
-            // The accent badge (CACHED) carries meaning through its ember tint, so it stays a SOLID accent
-            // pill rather than glass (mirrors the iOS iOSStreamLabel badge split).
-            label.background(Theme.Palette.accent.opacity(0.22), in: Capsule())
-        } else {
-            // Neutral badges (add-on name, TORRENT) become badge-alpha glass pills so they read as raised
-            // chrome; the flat shadow keeps them inline without floating.
-            label.vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat)
-        }
     }
 
     /// Torrents: ask the embedded server to start fetching peers before playback. No-op for url/debrid.

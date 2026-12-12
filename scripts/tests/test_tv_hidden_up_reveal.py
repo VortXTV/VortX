@@ -80,5 +80,68 @@ class HiddenUpRevealContractTests(unittest.TestCase):
             contract(mutant)
 
 
+VISIBLE_MENU = "            if scrubbing { cancelScrub() } else { withAnimation { showInfo = false } }\n"
+HIDDEN_MENU = "                else { saveProgress(at: currentTime); leavePlayback() }\n"
+AUTO_HIDE = """                if showInfo, !showOptions, !loadFailed, Date() >= hideDeadline {
+                    withAnimation { showInfo = false }
+                }
+"""
+
+
+def menu_contract(source):
+    if source.count(START) != 1 or source.count(END) != 1:
+        raise ValueError("Remote handler anchors changed")
+    body = source.split(START, 1)[1].split(END, 1)[0]
+    code = re.sub(r"//[^\n]*", "", body)
+    hidden = "        if controlsHidden {"
+    if code.count(hidden) != 1:
+        raise ValueError("Expected one hidden-controls input branch")
+    hidden_branch, visible = code.split(hidden, 1)[1].rsplit("        switch type {", 1)
+    if HIDDEN_MENU not in hidden_branch:
+        raise ValueError("Menu with the bar hidden must save progress and leave playback")
+    menu = re.match(r"\s*case \.menu:\s*\n(.*\n)\s*case \.playPause: toggle\(\)", visible)
+    if menu is None or menu.group(1) != VISIBLE_MENU:
+        raise ValueError("Menu with the bar shown must cancel a scrub, else hide the bar")
+    if "leavePlayback()" in visible:
+        raise ValueError("The shown bar may not leave playback on its first Menu press")
+    # The dismissal is the auto-hide loop's own statement, so both leave the same state behind.
+    if source.count(AUTO_HIDE) != 1:
+        raise ValueError("Auto-hide no longer hides the bar through showInfo alone")
+
+
+class VisibleMenuDismissContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = PLAYER.read_text()
+        if cls.source.count(VISIBLE_MENU) != 1 or cls.source.count(HIDDEN_MENU) != 1:
+            raise ValueError("Expected exact single Menu handlers in actual source")
+
+    def test_actual_menu_hides_the_shown_bar_then_leaves_when_hidden(self):
+        menu_contract(self.source)
+
+    def test_rejects_leaving_playback_from_the_shown_bar(self):
+        mutant = self.source.replace(
+            VISIBLE_MENU,
+            "            if scrubbing { cancelScrub() } else { saveProgress(at: currentTime); leavePlayback() }\n", 1)
+        with self.assertRaises(ValueError):
+            menu_contract(mutant)
+
+    def test_rejects_hiding_the_bar_before_cancelling_a_scrub(self):
+        mutant = self.source.replace(VISIBLE_MENU, "            withAnimation { showInfo = false }\n", 1)
+        with self.assertRaises(ValueError):
+            menu_contract(mutant)
+
+    def test_rejects_a_hidden_menu_that_no_longer_leaves(self):
+        mutant = self.source.replace(HIDDEN_MENU, "                else { showControls() }\n", 1)
+        with self.assertRaises(ValueError):
+            menu_contract(mutant)
+
+    def test_rejects_an_auto_hide_that_resets_more_than_the_bar(self):
+        mutant = self.source.replace(
+            AUTO_HIDE, AUTO_HIDE.replace("showInfo = false }", "showInfo = false; selected = .play }"), 1)
+        with self.assertRaises(ValueError):
+            menu_contract(mutant)
+
+
 if __name__ == "__main__":
     unittest.main()

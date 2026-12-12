@@ -299,7 +299,12 @@ final class StremioAccount: ObservableObject {
         var context = beginAuthOperation()
         let nativeTarget: CoreBridge.NativeAccountLoginTarget?
         do { nativeTarget = try CoreBridge.shared.captureNativeAccountLogin(importOwnerAddons: true) }
-        catch { signInError = "Open this profile before connecting its account."; return }
+        catch {
+            // Stremio imports into the VortX account, so a signed-out device has no account to import into (#304).
+            signInError = VortXSyncManager.shared.isSignedIn ? "Open this profile before connecting its account."
+                : "Sign in to your VortX account first, then connect Stremio again. Your Stremio add-ons, library and history are imported into your VortX account."
+            return
+        }
         do {
             let res: Res = try await post("login", body: Req(email: email, password: password))
             guard authOperationStillCurrent(context) else { return }
@@ -357,7 +362,9 @@ final class StremioAccount: ObservableObject {
             }
             guard authOperationStillCurrent(context) else { return }
             if nativeTarget != nil {
-                signInError = "Account could not be connected. Existing library and history are unchanged. Refresh the profile and retry."
+                signInError = VortXSyncManager.shared.isSignedIn
+                    ? "Account could not be connected. Existing library and history are unchanged. Refresh the profile and retry."
+                    : "Sign in to your VortX account first, then connect Stremio again. Your Stremio add-ons, library and history are imported into your VortX account."
                 return
             }
             signInError = "Couldn't reach Stremio. Check your connection."
@@ -415,7 +422,11 @@ final class StremioAccount: ObservableObject {
             guard CredentialScopeRegistry.shared.isCurrent(nativeCapture),
                   authOperationGeneration == context.generation,
                   ProfileStore.shared.active?.id == context.profileID else { return .superseded }
-            let message = "Account could not be connected. Your existing profile data is unchanged. Refresh the profile and retry."
+            // Stremio imports into the VortX account; without one there is no native session to import
+            // into, and "refresh and retry" could never succeed (#304).
+            let message = VortXSyncManager.shared.isSignedIn
+                ? "Account could not be connected. Your existing profile data is unchanged. Refresh the profile and retry."
+                : "Sign in to your VortX account first, then connect Stremio again. Your Stremio add-ons, library and history are imported into your VortX account."
             signInError = message
             return .failed(message)
         }
@@ -457,6 +468,10 @@ final class StremioAccount: ObservableObject {
         authOperationGeneration &+= 1
         authKey = nil; isSignedIn = false; streamSources = []; addons = []
         setEmail(nil)
+        #if os(tvOS)
+        // The Home screen shelf is visible without opening VortX: nothing kept for this account stays.
+        TopShelfSnapshotWriter.clear()
+        #endif
     }
 
     private func setEmail(_ value: String?, for context: AuthOperationContext? = nil) {

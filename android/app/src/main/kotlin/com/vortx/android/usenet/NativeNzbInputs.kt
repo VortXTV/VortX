@@ -63,6 +63,14 @@ internal object NativeNzbInputs {
         "${if (credentials.useSSL) "nntps" else "nntp"}://$user:$password@${credentials.host.trim()}:${credentials.port}/${credentials.maxConnections}"
     })
 
+    /**
+     * The saved providers a release lookup names: each enabled one that is valid, at most [MAX_SERVERS]. Unlike
+     * [saved] (a create, which must not run with a provider missing), one broken entry never hides the rest.
+     */
+    fun lookupServers(values: List<UsenetProviderServer>): List<String> = values.filter { it.enabled }
+        .mapNotNull { server -> runCatching { saved(listOf(server)).single() }.getOrNull() }
+        .take(MAX_SERVERS)
+
     private fun uri(raw: String): URI {
         require(raw.isNotEmpty() && raw.length <= 8192 && raw.none { it.isWhitespace() || it.isISOControl() }) { "Invalid Usenet URL" }
         require(Charsets.UTF_8.newEncoder().canEncode(raw)) { "Invalid Usenet URL" }

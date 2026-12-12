@@ -95,6 +95,7 @@ private struct VortXPlayerBottomBackplateModifier: ViewModifier {
             highlightTop: 0.14, shadow: .bar,
             forceOpaque: requiresContrast,
             materialOpacity: VortXPlayerChromePolicy.backplateMaterialOpacity(requiresContrast: requiresContrast),
+            role: .panel,
             tone: .scrim))
     }
 }
@@ -131,19 +132,19 @@ private struct VortXPlayerTimeLabelProtectionModifier: ViewModifier {
 /// settings cards, edge strips, and the native top / bottom bars, so every raised surface reads as one
 /// system rather than a run of unrelated fills.
 ///
-/// It is a CUSTOM material that renders the same on every OS version and platform: a translucent
-/// warm-dark fill over a blur, a 1px top-highlight border, and a soft drop shadow. Where Apple's real
-/// Liquid Glass exists (iOS / tvOS / macOS 26) that becomes the blur layer, so the look only UPGRADES on
-/// newer systems, it never diverges: the warm tint, top highlight, ember active / prominent state, and
-/// shadow are VortX's own and ride ON TOP of whichever blur renders. Under Reduce Transparency the whole
-/// thing stands down to an opaque warm surface (an opaque accent surface for the prominent variant) so
-/// the chrome stays legible.
+/// Every surface renders at one of four tiers chosen by ONE gate (`VortXGlassGate`, observed through
+/// `GlassDeviceTier` in Theme.swift): Liquid applies Apple's system glass to the content on OS 26 capable
+/// hardware and adds nothing of ours on top; Frost is the custom material (a translucent warm-dark fill
+/// over a blur, a 1px top-highlight border, a soft drop shadow) below OS 26 and on hardware that should
+/// not run the system glass; Tint is that fill without any blur for constrained devices with Glass On;
+/// Solid is an opaque face and a 1px rim with no blur, group or shadow, for Effects Off, Reduce
+/// Transparency and Increase Contrast (an opaque accent face for the prominent variant).
 ///
 /// Still deliberately NOT for scrolling content, poster art, backdrops, cast headshots, provider logo
 /// plates, episode thumbnails, or opaque status / meaning surfaces (LIVE / CACHED / health dots, QR and
 /// one-time-secret plates, diagnostic monospace logs): those keep their solid fills so their legibility
-/// and meaning contracts hold. Every preset below reuses the ONE OS-26 gate plus the Reduce-Transparency
-/// fallback (`blurLayer`), so the upgrade and the fallback are identical everywhere. These presets are
+/// and meaning contracts hold. Every preset below reads the ONE tier gate and declares its role, which
+/// caps its tier, so the upgrade and the fallbacks are identical everywhere. These presets are
 /// the shared foundation: the shared button / row styles in Theme.swift and ChipButtonStyle.swift build
 /// on them, so the app's chip / row / disc / primary-action call sites all flip from here.
 ///
@@ -184,7 +185,7 @@ enum VortXGlass {
     /// `canvas`: a scrim sits over arbitrary poster art and video, never over the chrome, so it must stay a
     /// stable VortX identity that does not swing with the accent or the OLED switch. This is the ORIGINAL
     /// glass constant, kept byte-identical, now scoped to the one role it was always right for.
-    private static let scrimRGB = (r: 0.078, g: 0.067, b: 0.063)   // ≈ #141110
+    static let scrimRGB = (r: 0.078, g: 0.067, b: 0.063)   // ≈ #141110
 
     /// The glass fill at a given alpha, for the given backdrop role. `.lift` (the default, and every surface
     /// that sits on the app's own chrome) resolves to the themeable `glassVeil` so the surface rises one step
@@ -228,48 +229,126 @@ enum VortXGlass {
     /// halo larger than the disc, so a clipped material keeps the disc a tight puck.
     static let discFillAlpha = 0.66
     /// The accent tint alpha for the PROMINENT (primary-action) glass overlay fill. Raised from the earlier
-    /// 0.66 (which read washed out on the OS-26 real-glass path, where the neutral glass showed straight
-    /// through a thin accent) to a vibrant ember that still leaves a faint frost rim, staying shy of a flat
-    /// opaque slab. On OS 26 this fill now rides OVER glass that is itself accent-tinted
-    /// (`glassEffect(.regular.tint(accent))`), so the button reads as ember GLASS, not neutral glass under a
-    /// wash; on older systems the fill carries the ember over a `.thinMaterial` frost. The onAccent label
-    /// still clears AA over the fill. Under Reduce Transparency the modifier forces this to a full 1.0
-    /// opaque accent instead, so the accessibility path stays a solid, maximally legible ember CTA.
+    /// 0.66 (which read washed out over neutral glass) to a vibrant ember that still leaves a faint frost
+    /// rim, staying shy of a flat opaque slab. It is the Frost and Tint fill; the Liquid tier tints the
+    /// system glass itself with the accent and stacks no fill. The onAccent label still clears AA over the
+    /// fill. The Solid tier uses a full 1.0 opaque accent, so the accessibility path stays a solid,
+    /// maximally legible ember CTA.
     static let prominentTintAlpha = 0.90
     /// The selected-chip ember tint alpha. Set a touch above the old direct `accent.opacity(0.18)` chip
     /// fill because the tint now sits OVER the 50% warm glass fill (which slightly mutes it), so the
     /// selected-unfocused chip reads at least as strongly as before.
     static let chipSelectedAlpha = 0.20
+    /// The active / selected overlay alpha (mockups: `rgba(245,158,11,.16)`).
+    static let activeTintAlpha = 0.16
+
+    /// What a glass surface carries, which sets how dark its scrim has to be over the brightest backdrop.
+    enum Ink: CaseIterable, Sendable {
+        /// Icons and glyphs only (white).
+        case glyph
+        /// Primary ink (`textPrimary`, #F6F1E9): labels and titles.
+        case primary
+        /// Secondary ink (`textSecondary`, #BCB1A1 on Apple): captions, inactive tab labels, panel body text.
+        case secondary
+    }
+
+    /// Tint alphas for the system glass (OS 26 Liquid tier). The system glass blurs and lightens what is
+    /// behind it, so the scrim tint has to carry the whole legibility job (r2 C10): these are the smallest
+    /// scrim alphas that keep each ink at 4.5:1 over a pure white backdrop. The shared secondary tint in
+    /// docs/design/glass-tokens.json (0.70) assumes the brighter #D4CFC1; Apple still draws #BCB1A1, which
+    /// needs 0.782, so Apple's value sits under platform.apple until it adopts the brighter ink. The parity
+    /// test keeps these in step with the file and recomputes every floor.
+    static let liquidTintGlyph = 0.58
+    static let liquidTintPrimary = 0.61
+    static let liquidTintSecondary = 0.782
+
+    static func liquidTintFloor(_ ink: Ink) -> Double {
+        switch ink {
+        case .glyph: return liquidTintGlyph
+        case .primary: return liquidTintPrimary
+        case .secondary: return liquidTintSecondary
+        }
+    }
+
+    /// The scrim alpha for the system glass. Only roles that can float over poster art or video reach
+    /// Liquid, so the tint is always the scrim, never a lift, and never below the floor for the ink the
+    /// surface carries whatever alpha the role declares.
+    static func liquidTintAlpha(_ fillAlpha: Double, ink: Ink) -> Double {
+        max(fillAlpha, liquidTintFloor(ink))
+    }
+
+    /// The profile control on Liquid: neutral scrim at the secondary-ink floor (the compact tab bar's
+    /// inactive labels are secondary ink), with the accent only as the selection wash inside the glass. An
+    /// active control carries primary ink, which clears 4.5:1 over that wash under every accent.
+    static let controlLiquidTintAlpha = liquidTintSecondary
+    static let controlSelectedWashAlpha = chipSelectedAlpha
+
+    /// Tint (T1) alphas (r2 4.3). Constrained devices draw the fill with no blur beneath it, so the scrim
+    /// alone carries legibility over the brightest frame. The shared text value in glass-tokens.json (0.74)
+    /// assumes #D4CFC1; Apple's #BCB1A1 needs 0.83 for the same ~5.2:1 margin, so Apple's value sits under
+    /// platform.apple until it adopts the brighter ink.
+    static let tintAlphaGlyph = 0.62
+    static let tintAlphaLabel = 0.66
+    static let tintAlphaText = 0.83
+    static let tintAlphaBar = 0.76
+
+    static func tintAlphaFloor(_ ink: Ink) -> Double {
+        switch ink {
+        case .glyph: return tintAlphaGlyph
+        case .primary: return tintAlphaLabel
+        case .secondary: return tintAlphaText
+        }
+    }
+
+    /// The fill a surface draws on the Tint tier. A role that can float over media takes the scrim, never
+    /// below the T1 alpha for its ink (and the bar alpha for a bar), whatever tone and alpha the caller
+    /// declared. A surface on VortX's own canvas (fields, content) keeps its declared tone and alpha.
+    static func tintFill(_ fillAlpha: Double, tone: Tone, role: VortXGlassRole?, ink: Ink? = nil)
+        -> (alpha: Double, tone: Tone) {
+        guard VortXGlassGate.overMedia(role) else { return (fillAlpha, tone) }
+        let floor = tintAlphaFloor(ink ?? VortXGlassGate.defaultInk(role))
+        return (max(fillAlpha, floor, VortXGlassGate.isBar(role) ? tintAlphaBar : 0), .scrim)
+    }
+
+    /// The profile control on Tint: the same neutral scrim rule as Liquid, at the T1 text alpha, with the
+    /// accent only as the selection wash.
+    static let controlTintAlpha = tintAlphaText
+
+    /// Rim tokens (shared with docs/design/glass-tokens.json).
+    static let rimDefaultTop = 0.14
+    static let rimTopScale = 1.9
+    static let rimTopMax = 0.42
+    static let rimMidFactor = 0.30
+    static let rimBottomFactor = 0.42
+    static let rimBottomRGB = (r: 0.949, g: 0.925, b: 0.886)
+    static let rimWidth: CGFloat = 1
+    /// The Solid tier rim under Increase Contrast: a flat warm-grey edge (#BCB1A1) instead of the lit
+    /// gradient, so the surface outline holds at a fixed, readable contrast.
+    static let rimContrast = Color(.sRGB, red: 0.737, green: 0.694, blue: 0.631, opacity: 1)
+    static let rimContrastAlpha = 0.70
+    static let sheenTopAlpha = 0.09
 
     /// The 1px edge treatment: a bright top highlight (`inset 0 1px 0 rgba(255,255,255,~.12)`) fading into
     /// a faint warm hairline border (`1px solid rgba(242,236,226,~.14)`) toward the bottom. One gradient
     /// stroke reads as both, so a single `strokeBorder` gives the mockups' lit top edge.
-    static func highlight(_ top: Double = 0.14) -> LinearGradient {
+    static func highlight(_ top: Double = rimDefaultTop) -> LinearGradient {
         // Liquid Glass rim (2026-10-15 redesign): a brightly lit top edge that fades through the sides
         // into the warm hairline, so every surface reads as lit glass rather than a dark plate.
-        let lit = min(0.42, top * 1.9)
+        let lit = min(rimTopMax, top * rimTopScale)
         return LinearGradient(
             colors: [
                 Color.white.opacity(lit),
-                Color.white.opacity(lit * 0.30),
-                Color(.sRGB, red: 0.949, green: 0.925, blue: 0.886, opacity: top * 0.42)
+                Color.white.opacity(lit * rimMidFactor),
+                Color(.sRGB, red: rimBottomRGB.r, green: rimBottomRGB.g, blue: rimBottomRGB.b,
+                      opacity: top * rimBottomFactor)
             ],
             startPoint: .top, endPoint: .bottom
         )
     }
 
-    /// Over real Liquid Glass (OS 26) the warm fill is scaled down so the glass itself shows: a light tint
-    /// on surfaces over VortX's own chrome, and a stronger one where the surface must hold bright media back.
-    static func liquidFillScale(_ tone: Tone) -> Double {
-        switch tone {
-        case .lift: return 0.45
-        case .scrim: return 0.70
-        }
-    }
-
     /// The specular sheen across the top of a glass surface.
     static var sheen: LinearGradient {
-        LinearGradient(colors: [Color.white.opacity(0.09), Color.white.opacity(0)],
+        LinearGradient(colors: [Color.white.opacity(sheenTopAlpha), Color.white.opacity(0)],
                        startPoint: .top, endPoint: .center)
     }
 
@@ -281,7 +360,7 @@ enum VortXGlass {
     /// The active / selected overlay fill at a caller-chosen tint. Defaults to the accent (the `activeFill`
     /// shorthand); a warn / amber or destructive tint can be passed so one active-state path serves every
     /// meaning without hardcoding the accent.
-    static func activeTint(_ tint: Color) -> Color { tint.opacity(0.16) }
+    static func activeTint(_ tint: Color) -> Color { tint.opacity(activeTintAlpha) }
     @MainActor static func activeTint() -> Color { activeTint(Theme.Palette.accent) }
 
     // MARK: Shadow presets (soft drop shadow under a raised element)
@@ -325,53 +404,49 @@ enum VortXGlass {
         }
     }
 
-    // MARK: The shared blur gate (ONE definition every preset reuses)
+    // MARK: The system glass (Liquid tier only)
 
-    /// The blur layer under every VortX glass preset: real Apple Liquid Glass on OS 26, a frosted
-    /// `material` (default `.ultraThinMaterial`) on older systems, and an opaque warm `surface1` under
-    /// Reduce Transparency so the surface stays legible. Extracting it here means the OS-26 upgrade and the
-    /// Reduce-Transparency fallback are byte-identical across every preset instead of re-derived per
-    /// modifier. `material` lets a preset pick a heavier frost (the prominent primary-action glass passes
-    /// `.thinMaterial`); all chrome keeps the default, so those call sites are untouched.
-    ///
-    /// `glassTint` (OS 26 only) tints Apple's Liquid Glass ITSELF, so the prominent primary-action path
-    /// renders ember-colored glass rather than neutral glass showing through a thin accent fill.
-    /// `hugsTightly` forces the shape-clipped `material` on EVERY OS (never `glassEffect`) for tight small
-    /// circular controls (discs): glassEffect's ambient shadow / lensing bloom is not clipped to the shape,
-    /// so on a ~44pt disc it draws a dark rounded halo larger than the disc and reads over-blurred.
+    /// The Liquid tier: Apple's system glass applied to the CONTENT itself, so the system owns the blur,
+    /// the lensing, the rim and the shadow, and the content keeps its own vibrancy. VortX adds nothing on
+    /// top: no fill, sheen, stroke, compositing group or shadow, which would double what the glass draws.
+    /// The appearance is forced dark on every host so the glass never turns light under a light system
+    /// appearance. macOS and tvOS keep the non-interactive variant: pointer tracking ran a per-frame
+    /// main-thread interaction update per control on macOS, and tvOS is driven by the remote.
     @MainActor @ViewBuilder
-    static func blurLayer<S: InsettableShape>(in shape: S, reduceTransparency: Bool,
-                                              material: Material = .ultraThinMaterial,
-                                              glassTint: Color? = nil,
-                                              interactive: Bool = false,
-                                              hugsTightly: Bool = false) -> some View {
-        if reduceTransparency || !VisualEffects.glassEnabled {
-            // No blur when transparency is reduced, or glass is switched off in Settings > Effects and
-            // performance: an opaque warm surface keeps the chrome legible and skips the live blur.
-            shape.fill(Theme.Palette.surface1)
-        } else if hugsTightly {
-            // Tight small circular controls (transport / hero discs): NEVER Apple glassEffect. Its ambient
-            // shadow / lensing bloom is not clipped to the shape, so on a tight disc it paints a dark
-            // rounded halo. A material fill on the `Circle` clips cleanly: a tight puck, no bloom.
-            shape.fill(material)
-        } else if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *) {
-            // Real Apple Liquid Glass as the blur (the same idiom as the existing player chrome), upgraded
-            // in place. VortX's tint + highlight + shadow still layer on top, so identity is preserved.
-            // For the prominent path `glassTint` colors the glass itself so ember reads through the gloss.
-            if let glassTint {
-                if interactive {
-                    shape.fill(.clear).glassEffect(.regular.tint(glassTint).interactive(), in: shape)
-                } else {
-                    shape.fill(.clear).glassEffect(.regular.tint(glassTint), in: shape)
-                }
+    static func liquidGlass<Content: View, S: Shape>(_ content: Content, in shape: S, glassTint: Color,
+                                                     interactive: Bool = false) -> some View {
+        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *) {
+            #if os(macOS)
+            content.glassEffect(.regular.tint(glassTint), in: shape)
+                .environment(\.colorScheme, .dark)
+            #else
+            if interactive {
+                #if os(tvOS)
+                content.glassEffect(.regular.tint(glassTint), in: shape)
+                    .environment(\.colorScheme, .dark)
+                #else
+                content.glassEffect(.regular.tint(glassTint).interactive(), in: shape)
+                    .environment(\.colorScheme, .dark)
+                #endif
             } else {
-                shape.fill(.clear).glassEffect(.regular, in: shape)
+                content.glassEffect(.regular.tint(glassTint), in: shape)
+                    .environment(\.colorScheme, .dark)
             }
+            #endif
         } else {
-            // Custom material on every older OS: the frosted blur that carries the warm tint above. The
-            // caller-chosen `material` defaults to `.ultraThinMaterial` (chrome), heavier for prominent.
-            shape.fill(material)
+            // Unreachable: the gate only selects the Liquid tier on OS 26.
+            content
         }
+    }
+
+    /// The opaque face of the Solid tier: tvOS keeps a surface's own opaque fill where it has one, every
+    /// other surface uses `surface1`. No blur, material or system glass is created.
+    @MainActor static func solidFace(_ opaqueTVFill: Color?) -> Color {
+        #if os(tvOS)
+        return opaqueTVFill ?? Theme.Palette.surface1
+        #else
+        return Theme.Palette.surface1
+        #endif
     }
 
     #if canImport(UIKit)
@@ -584,6 +659,178 @@ extension View {
     }
 }
 
+// MARK: - The glass tier gate
+
+/// How a VortX glass surface renders, cheapest first. Names match docs/design/glass-tokens.json.
+///
+/// * `solid`: an opaque face and a 1px rim. No blur, material, system glass, compositing group or shadow.
+///   Effects Off, Reduce Transparency, Increase Contrast and reduced Auto all land here.
+/// * `tint`: a translucent fill, sheen and rim without any blur, for constrained devices with Glass On.
+/// * `frost`: today's material look (material, warm fill, sheen, rim, shadow), below OS 26 and on
+///   hardware that should not run the system glass.
+/// * `liquid`: Apple's system glass applied to the content, with nothing of ours stacked on it.
+enum VortXGlassTier: Int, Comparable, CaseIterable, Sendable {
+    case solid = 0, tint, frost, liquid
+
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+
+    var tokenName: String {
+        switch self {
+        case .solid: return "solid"
+        case .tint: return "tint"
+        case .frost: return "frost"
+        case .liquid: return "liquid"
+        }
+    }
+}
+
+/// What a surface is for, which caps how far up the tier ladder it may go.
+enum VortXGlassRole: String, CaseIterable, Sendable {
+    /// Floating chrome over content: bars, pills, floating buttons.
+    case chrome
+    /// The primary action (Play / Resume).
+    case primaryAction
+    /// Large panels and sheets; text-heavy, so they keep the material and its fixed legibility.
+    case panel
+    case toast
+    case field
+    /// Scrolling content surfaces: cards, rows, settings cards.
+    case content
+    /// On-art badges.
+    case badge
+    /// Edge-flush strips.
+    case strip
+}
+
+/// The device classes the gate tells apart.
+enum VortXGlassHardware: Sendable, Equatable {
+    /// Apple TV HD, any device under the memory floor, or Performance set to reduced.
+    case constrained
+    /// Apple TV 4K (1st generation) and any Apple TV the gate does not recognise.
+    case frostOnly
+    /// Intel Macs: the system glass only with an explicit Glass On.
+    case intelMac
+    /// Apple TV 4K (2nd generation) and later, iPhone, iPad and Apple silicon Macs.
+    case liquidCapable
+}
+
+/// The one tier gate every VortX glass modifier reads. Pure functions; the observed inputs come from
+/// `GlassDeviceTier` in Theme.swift.
+enum VortXGlassGate {
+    static func deviceTier(glassChoice: String?, reducedForAuto: Bool, reduceTransparency: Bool,
+                           increaseContrast: Bool, hardware: VortXGlassHardware, liquidOS: Bool) -> VortXGlassTier {
+        guard VisualEffects.glass(stored: glassChoice, reduced: reducedForAuto),
+              !reduceTransparency, !increaseContrast else { return .solid }
+        switch hardware {
+        case .constrained: return .tint
+        case .frostOnly: return .frost
+        case .intelMac: return liquidOS && glassChoice == "on" ? .liquid : .frost
+        case .liquidCapable: return liquidOS ? .liquid : .frost
+        }
+    }
+
+    /// The highest tier a role may reach. A surface that has not named its role (nil) stops at Frost: the
+    /// un-roled `vortxGlass` call sites include player overlays, content cards and panels, which keep the
+    /// material look until waves A3, A5 and A8 give each one a role. Only a surface that names `.chrome` or
+    /// `.primaryAction` (and the control, prominent and GlassChrome presets) reaches the system glass.
+    static func roleCap(_ role: VortXGlassRole?) -> VortXGlassTier {
+        switch role {
+        case .chrome?, .primaryAction?: return .liquid
+        case .panel?, .toast?, .field?, .content?, .badge?, .strip?, nil: return .frost
+        }
+    }
+
+    /// Whether a role can float over poster art or video. Those roles take the scrim tone at Tint and
+    /// Liquid whatever tone the caller declared, so a lift never carries text over media; only fields and
+    /// content, which sit on VortX's own canvas, keep a lift. An un-roled surface counts as over media
+    /// because the un-roled call sites include the player overlays.
+    static func overMedia(_ role: VortXGlassRole?) -> Bool {
+        switch role {
+        case .field?, .content?: return false
+        case .chrome?, .primaryAction?, .panel?, .toast?, .badge?, .strip?, nil: return true
+        }
+    }
+
+    /// Bars and edge strips: the un-roled default (`barFillAlpha`), chrome and the strip. They take the T1
+    /// bar alpha as well as their ink's.
+    static func isBar(_ role: VortXGlassRole?) -> Bool {
+        role == nil || role == .chrome || role == .strip
+    }
+
+    /// The role's tone as docs/design/glass-tokens.json names it (roleTone).
+    static func toneToken(_ role: VortXGlassRole?) -> String {
+        if role == .primaryAction { return "accent" }
+        return overMedia(role) ? "scrim" : "lift"
+    }
+
+    /// The ink a role carries when the call site does not say. Unknown content is held to the strictest
+    /// floor: un-roled surfaces, chrome (the compact tab bar's inactive labels), panels and the offline
+    /// strip carry secondary ink; toasts and badges carry primary labels.
+    static func defaultInk(_ role: VortXGlassRole?) -> VortXGlass.Ink {
+        switch role {
+        case .toast?, .badge?, .field?, .primaryAction?: return .primary
+        case .chrome?, .panel?, .strip?, .content?, nil: return .secondary
+        }
+    }
+
+    /// Tight surfaces (discs, chips, contained rows) never take the system glass: its ambient bloom is not
+    /// clipped to the shape and draws a halo larger than a small control.
+    static func effective(device: VortXGlassTier, role: VortXGlassRole?, hugsTightly: Bool) -> VortXGlassTier {
+        min(device, roleCap(role), hugsTightly ? .frost : .liquid)
+    }
+
+    /// Whether VortX draws a shadow or glow of its own around a surface at this tier (r2 L6). Frost and Tint
+    /// use our shadow tokens. On Liquid the system glass draws the only shadow (no double shadows, r2 2.4),
+    /// and Solid (Effects Off, Reduce Transparency, Increase Contrast) draws none. The button styles that
+    /// wrap a preset ask this before they add their own glow.
+    static func ownsShadow(_ tier: VortXGlassTier) -> Bool {
+        switch tier {
+        case .frost, .tint: return true
+        case .solid, .liquid: return false
+        }
+    }
+
+    /// Apple TV class from its model identifier (`AppleTV<major>,<minor>`).
+    static func hardware(tvModelIdentifier: String?, constrained: Bool) -> VortXGlassHardware {
+        if constrained { return .constrained }
+        guard let model = tvModelIdentifier, model.hasPrefix("AppleTV"),
+              let major = Int(model.dropFirst("AppleTV".count).prefix { $0.isNumber }) else { return .frostOnly }
+        if major >= 11 { return .liquidCapable }
+        if major <= 5 { return .constrained }
+        return .frostOnly
+    }
+
+    static var liquidOS: Bool {
+        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *) { return true }
+        return false
+    }
+
+    /// This device's class. Performance set to reduced is read live, the model once.
+    static var currentHardware: VortXGlassHardware {
+        #if os(tvOS)
+        return PerformanceMode.reduced ? .constrained : tvModelHardware
+        #elseif os(macOS) && arch(x86_64)
+        return .intelMac
+        #else
+        return .liquidCapable
+        #endif
+    }
+
+    #if os(tvOS)
+    private static let tvModelHardware: VortXGlassHardware = hardware(
+        tvModelIdentifier: ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? machineIdentifier(),
+        constrained: PerformanceMode.isConstrainedDevice)
+
+    private static func machineIdentifier() -> String? {
+        var size = 0
+        guard sysctlbyname("hw.machine", nil, &size, nil, 0) == 0, size > 0 else { return nil }
+        var bytes = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("hw.machine", &bytes, &size, nil, 0) == 0 else { return nil }
+        return String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+    #endif
+}
+
 // MARK: - Settings and Library inline surfaces
 
 /// One owner for inline row rhythm: the transparent gutter is reserved in the row's layout insets as
@@ -613,10 +860,16 @@ struct VortXProfileGlassCanvas: View {
     let tint: Color
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    /// Effects Off (and reduced Auto) drop the decorative atmosphere: a plain canvas, no gradient.
+    @AppStorage(VisualEffects.glassKey) private var glassChoice = VisualEffects.auto
 
     var body: some View {
-        VortXProfileGlassCanvasSurface(tint: tint, reduceTransparency: reduceTransparency,
-                                      highContrast: contrast == .increased)
+        if VisualEffects.glass(stored: glassChoice, reduced: VisualEffects.reducedForAuto) {
+            VortXProfileGlassCanvasSurface(tint: tint, reduceTransparency: reduceTransparency,
+                                          highContrast: contrast == .increased)
+        } else {
+            Theme.Palette.canvas.accessibilityHidden(true)
+        }
     }
 }
 
@@ -677,10 +930,9 @@ struct VortXSettingsRowSurface: View {
 
 // MARK: - The reusable SwiftUI material
 
-/// Renders the VortX glass as a `background` behind its content: blur layer + warm tint + top highlight +
-/// soft shadow, in the given `shape`. Availability-gated via `VortXGlass.blurLayer` so OS 26 uses real
-/// Liquid Glass as the blur while older systems use `.ultraThinMaterial`; Reduce Transparency drops both
-/// for an opaque warm surface.
+/// Renders the VortX glass for one surface, at the tier the gate allows (see `VortXGlassTier`): the
+/// system glass on the content (Liquid), today's material look (Frost), a blur-free translucent fill
+/// (Tint), or an opaque face with a 1px rim (Solid: Effects Off, Reduce Transparency, Increase Contrast).
 private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let fillAlpha: Double
@@ -695,168 +947,231 @@ private struct VortXGlassModifier<S: InsettableShape>: ViewModifier {
     /// the stronger selection semantics used by chips and focused navigation.
     var accentTint: Color? = nil
     var accentTintAlpha: Double = 0
-    /// Tight small circular control (disc): forward to `blurLayer` so the blur is a shape-clipped material
-    /// on every OS, never `glassEffect` (which would draw an un-clipped halo around the disc). Default off.
+    /// Tight small control (disc, chip, contained row): capped at Frost, so the blur is a shape-clipped
+    /// material and never the system glass (which would draw an un-clipped halo). Default off.
     var hugsTightly: Bool = false
-    /// Opt-in opaque presentation for an inline surface's increased-contrast fallback. Existing glass
-    /// presets keep their own behavior; only Settings and Library doorway cards request this.
+    /// Opt-in opaque presentation (Solid tier) for an inline surface's increased-contrast fallback and the
+    /// player backplate's accessibility face.
     var forceOpaque: Bool = false
-    /// Contained inline cards need less neutral material over OLED than floating chrome. Default one
-    /// keeps every existing preset unchanged; opaque accessibility fallbacks never reduce their opacity.
+    /// Contained inline cards need less neutral material over OLED than floating chrome. Frost only.
     var materialOpacity: Double = 1
     /// tvOS ONLY: a fully OPAQUE warm fill for focusable / scrolling / on-art surfaces (rows, chips,
-    /// badges). When set, tvOS renders this opaque fill in place of the live blur + translucent warm tint,
-    /// so the Apple TV GPU does not composite a per-frame backdrop blur (the ~5fps focus-scroll regression)
-    /// and the content behind reads at full vibrance (no desaturating sample). nil on iOS / macOS, where the
-    /// real glass is kept byte-identical. Default off.
+    /// badges). On Frost and Tint, tvOS renders this opaque fill in place of the translucent layers, so the
+    /// Apple TV GPU does not composite a per-frame backdrop blur (the ~5fps focus-scroll regression) and
+    /// the content behind reads at full vibrance. It is also the Solid face on tvOS. Inert elsewhere.
     var opaqueTVFill: Color? = nil
+    /// What the surface is for, which caps its tier (see `VortXGlassGate.roleCap`). No role stops at Frost.
+    var role: VortXGlassRole? = nil
     /// What this surface composites against, which decides whether its fill lifts or scrims (see
     /// `VortXGlass.Tone`). Defaults to `.lift` because the large majority of glass in the app sits on VortX's
-    /// own dark chrome; the three presets that float over bright media (disc / badge / panel) pass `.scrim`.
+    /// own dark chrome; the presets that float over bright media (disc / badge / panel) pass `.scrim`.
     var tone: VortXGlass.Tone = .lift
+    /// What the surface carries, which sets its scrim floor where the tone is overridden (Liquid). Nil
+    /// takes the role's default ink (`VortXGlassGate.defaultInk`).
+    var ink: VortXGlass.Ink? = nil
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @GlassEligibility private var observedGlassEligibility
+    @GlassDeviceTier private var deviceTier
 
-    func body(content: Content) -> some View {
-        let _ = observedGlassEligibility
-        content.background { glass }
+    private var resolvedInk: VortXGlass.Ink { ink ?? VortXGlassGate.defaultInk(role) }
+
+    @ViewBuilder func body(content: Content) -> some View {
+        let device = _deviceTier.tier(reduceTransparency: reduceTransparency || forceOpaque)
+        switch VortXGlassGate.effective(device: device, role: role, hugsTightly: hugsTightly) {
+        case .liquid: liquidLayer(content)
+        case .frost: content.background { frostLayer }
+        case .tint: content.background { tintLayer }
+        case .solid: content.background { solidLayer }
+        }
     }
 
-    /// The tvOS opaque fill to use, or nil to keep the glass path. nil off tvOS (iOS / macOS keep glass,
-    /// byte-identical) and under Reduce Transparency (blurLayer's own opaque `surface1` takes over there).
+    /// The tvOS opaque fill to use on Frost and Tint, or nil to keep the translucent layers.
     private var resolvedOpaqueTVFill: Color? {
         #if os(tvOS)
-        return reduceTransparency ? nil : opaqueTVFill
+        return opaqueTVFill
         #else
         return nil
         #endif
     }
 
-    /// Apple's real Liquid Glass is the blur under this surface (OS 26, glass on, not a tight disc).
-    private var realLiquidGlass: Bool {
-        guard !hugsTightly, VisualEffects.glassEnabled else { return false }
-        if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *) { return true }
-        return false
+    /// Liquid: the system glass and nothing of ours on top. Only roles that can float over media reach it,
+    /// so it is tinted with the scrim (never a lift), at no less than the floor for the surface's ink.
+    private func liquidLayer(_ content: Content) -> some View {
+        VortXGlass.liquidGlass(
+            content.background { selectionFills },
+            in: shape,
+            glassTint: VortXGlass.fill(VortXGlass.liquidTintAlpha(fillAlpha, ink: resolvedInk), tone: .scrim))
     }
 
-    private var glass: some View {
+    /// Frost: the material look every OS before 26 has always had.
+    private var frostLayer: some View {
         ZStack {
             if let resolvedOpaqueTVFill {
-                // tvOS cheap path: an OPAQUE warm base (no glassEffect, no material blur), with the
-                // active / selected tint riding on top exactly as it does on the glass path.
                 shape.fill(resolvedOpaqueTVFill)
-                if let accentTint {
-                    shape.fill(accentTint.opacity(accentTintAlpha))
-                }
-                if let activeFill {
-                    shape.fill(activeFill)
-                }
             } else {
-                VortXGlass.blurLayer(in: shape, reduceTransparency: reduceTransparency || forceOpaque, hugsTightly: hugsTightly)
-                    .opacity(reduceTransparency || forceOpaque ? 1 : materialOpacity)
-                // The warm-dark VortX tint over the blur is what makes Apple's neutral Liquid Glass read as
-                // VortX chrome. Skipped under Reduce Transparency, where `blurLayer` is already an opaque warm fill.
-                // Over real Liquid Glass it is lighter, so the glass shows through (the frosted look).
-                if !reduceTransparency && !forceOpaque {
-                    shape.fill(VortXGlass.fill(fillAlpha * (realLiquidGlass ? VortXGlass.liquidFillScale(tone) : 1), tone: tone))
-                    shape.fill(VortXGlass.sheen)
-                }
-                // Ambient profile tint remains present in the opaque Reduce Transparency fallback as a
-                // low-alpha wash, preserving the themed surface without introducing an accent slab.
-                if let accentTint {
-                    shape.fill(accentTint.opacity(accentTintAlpha))
-                }
-                // The active / selected ember tint sits ON TOP of the warm fill and the blur, but still inside
-                // the background (so it stays below the content). Rendered in both modes so the selection cue
-                // survives Reduce Transparency too.
-                if let activeFill {
-                    shape.fill(activeFill)
-                }
+                shape.fill(.ultraThinMaterial).opacity(materialOpacity)
+                // The warm-dark VortX tint over the blur is what makes the frost read as VortX chrome.
+                shape.fill(VortXGlass.fill(fillAlpha, tone: tone))
+                shape.fill(VortXGlass.sheen)
             }
+            selectionFills
         }
-        // 1px lit top edge / hairline border.
-        .overlay { shape.strokeBorder(VortXGlass.highlight(highlightTop), lineWidth: 1) }
+        .overlay { shape.strokeBorder(VortXGlass.highlight(highlightTop), lineWidth: VortXGlass.rimWidth) }
         // Flatten first so the soft drop shadow is cast by the whole glass silhouette, then float it.
         .compositingGroup()
         .shadow(color: shadow.color, radius: shadow.radius, x: shadow.x, y: shadow.y)
+    }
+
+    /// Tint: the fill and rim without any blur, compositing group or shadow. Only constrained devices with
+    /// Glass On reach it, where a live blur and a shadow pass are the costliest layers. With no blur under
+    /// it the fill alone carries legibility, so a role that can float over media takes the scrim at the T1
+    /// alpha for its ink (`VortXGlass.tintFill`); a surface on VortX's own canvas keeps its own fill.
+    private var tintLayer: some View {
+        let face = VortXGlass.tintFill(fillAlpha, tone: tone, role: role, ink: resolvedInk)
+        return ZStack {
+            if let resolvedOpaqueTVFill {
+                shape.fill(resolvedOpaqueTVFill)
+            } else {
+                shape.fill(VortXGlass.fill(face.alpha, tone: face.tone))
+                shape.fill(VortXGlass.sheen)
+            }
+            selectionFills
+            shape.strokeBorder(VortXGlass.highlight(highlightTop), lineWidth: VortXGlass.rimWidth)
+        }
+    }
+
+    /// Solid: an opaque face, the selection fills and a 1px rim. Nothing translucent, nothing offscreen.
+    private var solidLayer: some View {
+        ZStack {
+            shape.fill(VortXGlass.solidFace(opaqueTVFill))
+            selectionFills
+            SolidRim(shape: shape, top: highlightTop)
+        }
+    }
+
+    /// The ambient profile wash, then the active / selected tint, above the face and below the content.
+    /// Present on every tier so the selection cue survives Reduce Transparency too.
+    @ViewBuilder private var selectionFills: some View {
+        if let accentTint {
+            shape.fill(accentTint.opacity(accentTintAlpha))
+        }
+        if let activeFill {
+            shape.fill(activeFill)
+        }
+    }
+}
+
+/// The Solid tier's 1px rim: the lit gradient normally, a flat warm-grey edge under Increase Contrast.
+private struct SolidRim<S: InsettableShape>: View {
+    let shape: S
+    let top: Double
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        if contrast == .increased {
+            shape.strokeBorder(VortXGlass.rimContrast.opacity(VortXGlass.rimContrastAlpha), lineWidth: VortXGlass.rimWidth)
+        } else {
+            shape.strokeBorder(VortXGlass.highlight(top), lineWidth: VortXGlass.rimWidth)
+        }
     }
 }
 
 // MARK: - The prominent (primary-action) ember glass
 
-/// The PROMINENT variant for a primary action (Play / Resume): the same OS-26 gate + Reduce-Transparency
-/// fallback as the neutral glass, but tinted with a GLASS-range `tint` (accent) over a heavier
-/// `.thinMaterial` frost, so the button reads as tinted ember GLASS (more frosted than chrome) rather than
-/// a near-flat ember slab, Apple's prominent-glass pattern. The tint stays light enough for the frost to
-/// show yet keeps the onAccent label AA-legible over the tinted fill; the blur (and real Liquid Glass on
-/// OS 26) bends light at the edges for the glass look. Under Reduce Transparency it falls back to an
-/// OPAQUE accent surface (tint forced to 1.0, not surface1): a primary CTA must stay ember and fully
-/// legible, and surface1 would demote it to a neutral chip.
+/// The PROMINENT variant for a primary action (Play / Resume). Liquid: the system glass tinted with the
+/// accent, the label straight on it. Frost: a heavier `.thinMaterial` under a vibrant ember fill, so the
+/// button reads as tinted ember glass rather than a flat slab. Tint: the ember fill without the blur.
+/// Solid (Reduce Transparency, Increase Contrast, Effects Off): an OPAQUE accent face with a rim, never
+/// surface1, because a primary action must stay ember and fully legible.
 private struct VortXGlassProminentModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let tint: Color
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @GlassEligibility private var observedGlassEligibility
+    @GlassDeviceTier private var deviceTier
 
-    func body(content: Content) -> some View {
-        let _ = observedGlassEligibility
-        content.background { glass }
+    @ViewBuilder func body(content: Content) -> some View {
+        switch min(deviceTier, VortXGlassGate.roleCap(.primaryAction)) {
+        case .liquid: liquidLayer(content)
+        case .frost: content.background { frostLayer }
+        case .tint: content.background { tintLayer }
+        case .solid: content.background { solidLayer }
+        }
     }
 
-    private var glass: some View {
+    private func liquidLayer(_ content: Content) -> some View {
+        VortXGlass.liquidGlass(content, in: shape, glassTint: tint)
+    }
+
+    private var frostLayer: some View {
         ZStack {
-            // Heavier `.thinMaterial` frost (vs chrome's `.ultraThinMaterial`) so the tinted ember still
-            // reads as GLASS with the label legible over it, per the "more glass on buttons" direction. On
-            // OS 26 `glassTint: tint` colors Apple's Liquid Glass itself so the ember reads through the
-            // gloss instead of a neutral glass showing through the fill; older systems tint via the fill.
-            VortXGlass.blurLayer(in: shape, reduceTransparency: reduceTransparency,
-                                 material: .thinMaterial, glassTint: reduceTransparency ? nil : tint)
-            // Ember accent fill raised to a vibrant `prominentTintAlpha` (still shy of an opaque slab, so a
-            // faint frost rim survives) over the now accent-tinted glass. Forced fully opaque under Reduce
-            // Transparency so the CTA falls back to a solid, maximally legible ember slab.
-            shape.fill(tint.opacity(reduceTransparency ? 1.0 : VortXGlass.prominentTintAlpha))
+            shape.fill(.thinMaterial)
+            shape.fill(tint.opacity(VortXGlass.prominentTintAlpha))
         }
         // A slightly brighter top highlight than neutral glass, so the ember surface still reads lit.
-        .overlay { shape.strokeBorder(VortXGlass.highlight(0.18), lineWidth: 1) }
-        // Flatten the tinted glass so it composites as one surface. The button style owns the drop
-        // shadow / glow, so this variant adds no shadow of its own.
+        .overlay { shape.strokeBorder(VortXGlass.highlight(0.18), lineWidth: VortXGlass.rimWidth) }
+        // The button style owns the drop shadow / glow, so this variant adds no shadow of its own.
         .compositingGroup()
+    }
+
+    private var tintLayer: some View {
+        ZStack {
+            shape.fill(tint.opacity(VortXGlass.prominentTintAlpha))
+            shape.strokeBorder(VortXGlass.highlight(0.18), lineWidth: VortXGlass.rimWidth)
+        }
+    }
+
+    private var solidLayer: some View {
+        ZStack {
+            shape.fill(tint)
+            SolidRim(shape: shape, top: 0.18)
+        }
     }
 }
 
 // MARK: - The edge-flush strip
 
-/// A full-width, edge-flush strip (banner / edge bar): the shared blur + warm tint, but with a TOP-only
-/// 1px highlight (no side / bottom border) and a minimal shadow directed inward from the docked `edge`,
-/// so the strip reads as flush chrome rather than a floating card.
+/// A full-width, edge-flush strip (banner / edge bar): the warm frost with a TOP-only 1px highlight (no
+/// side / bottom border) and a minimal shadow directed inward from the docked `edge`, so the strip reads
+/// as flush chrome rather than a floating card. Capped at Frost.
 private struct VortXGlassStripModifier: ViewModifier {
     let edge: Edge
     let fillAlpha: Double
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @GlassEligibility private var observedGlassEligibility
+    @GlassDeviceTier private var deviceTier
 
-    func body(content: Content) -> some View {
-        let _ = observedGlassEligibility
-        content.background { glass }
+    @ViewBuilder func body(content: Content) -> some View {
+        switch min(deviceTier, VortXGlassGate.roleCap(.strip)) {
+        case .liquid, .frost: content.background { frostLayer }
+        case .tint: content.background { tintLayer }
+        case .solid: content.background { solidLayer }
+        }
     }
 
-    private var glass: some View {
+    private var frostLayer: some View {
         ZStack {
-            VortXGlass.blurLayer(in: Rectangle(), reduceTransparency: reduceTransparency)
-            if !reduceTransparency {
-                Rectangle().fill(VortXGlass.fill(fillAlpha))
-            }
+            Rectangle().fill(.ultraThinMaterial)
+            Rectangle().fill(VortXGlass.fill(fillAlpha))
         }
-        // Top-highlight ONLY: a 1px lit line along the top edge, no full border, so the strip stays flush.
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(Color.white.opacity(0.12))
-                .frame(height: 1)
-        }
+        .overlay(alignment: .top) { topLine }
         .compositingGroup()
         .shadow(color: VortXGlass.Shadow.strip.color,
                 radius: VortXGlass.Shadow.strip.radius,
                 x: stripShadowOffset.x, y: stripShadowOffset.y)
+    }
+
+    /// No blur under it: the offline strip floats over posters and carries secondary ink, so it takes the
+    /// scrim at the T1 alpha rather than its Frost lift.
+    private var tintLayer: some View {
+        let face = VortXGlass.tintFill(fillAlpha, tone: .lift, role: .strip)
+        return Rectangle().fill(VortXGlass.fill(face.alpha, tone: face.tone)).overlay(alignment: .top) { topLine }
+    }
+
+    private var solidLayer: some View {
+        Rectangle().fill(Theme.Palette.surface1).overlay(alignment: .top) { topLine }
+    }
+
+    /// Top-highlight ONLY: a 1px lit line along the top edge, no full border, so the strip stays flush.
+    private var topLine: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.12))
+            .frame(height: VortXGlass.rimWidth)
     }
 
     // Push the shadow inward, away from the edge the strip hugs.
@@ -872,7 +1187,10 @@ private struct VortXGlassStripModifier: ViewModifier {
 }
 
 /// Opt-in chrome for profile-themed controls, separate from the neutral card/TV scrolling presets.
-/// The normal face is tinted glass itself, without the old half-opaque grey veil above the material.
+/// Liquid: scrim-tinted system glass with the accent as the selection wash (interactive on iPhone and
+/// iPad). Frost: the profile wash over frosted material. Tint: the same neutral scrim and selection wash as
+/// Liquid, without blur. Solid (Reduce Transparency, Increase Contrast, Effects Off, disabled): an opaque
+/// face with the wash and the accent edge.
 private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
     let shape: S
     let active: Bool
@@ -881,34 +1199,71 @@ private struct VortXGlassControlModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.isEnabled) private var enabled
-    @GlassEligibility private var observedGlassEligibility
+    @GlassDeviceTier private var deviceTier
 
-    func body(content: Content) -> some View {
-        let _ = observedGlassEligibility
-        let accent = Theme.Palette.accent
+    @ViewBuilder func body(content: Content) -> some View {
         let opaque = reduceTransparency || contrast == .increased || !enabled
-        content
-            .background {
-                ZStack {
-                    VortXGlass.blurLayer(in: shape, reduceTransparency: opaque,
-                                        glassTint: accent.opacity(active ? 0.42 : 0.28),
-                                        interactive: true)
-                    // Older systems get the same profile wash over frosted material. Accessibility
-                    // keeps its opaque base; this wash does not compromise its text contrast.
-                    if opaque {
-                        shape.fill(accent.opacity(enabled ? (active ? 0.22 : 0.12) : 0.04))
-                    } else if #available(iOS 26.0, tvOS 26.0, macOS 26.0, *) {
-                        EmptyView()
-                    } else {
-                        shape.fill(accent.opacity(active ? 0.28 : 0.18))
-                    }
-                }
-                .clipShape(shape)
-            }
-            .overlay(shape.strokeBorder(accent.opacity(contrast == .increased ? 0.7 : active ? 0.5 : 0.3), lineWidth: 1))
+        switch min(_deviceTier.tier(reduceTransparency: opaque), VortXGlassGate.roleCap(.chrome)) {
+        case .liquid: liquidLayer(content)
+        case .frost: framed(content.background { frostLayer }, withShadow: true)
+        case .tint: framed(content.background { tintLayer }, withShadow: false)
+        case .solid: framed(content.background { solidLayer }, withShadow: false)
+        }
+    }
+
+    private var accent: Color { Theme.Palette.accent }
+
+    /// Neutral scrim at the secondary-ink floor (the tab bar's inactive labels), with the accent only as the
+    /// selection wash inside the glass, under the label. Navigation stays neutral at rest (r2 OWNER-04).
+    private func liquidLayer(_ content: Content) -> some View {
+        VortXGlass.liquidGlass(content.background { selectedWash },
+                               in: shape,
+                               glassTint: VortXGlass.fill(VortXGlass.controlLiquidTintAlpha, tone: .scrim),
+                               interactive: true)
+            .contentShape(shape)
+    }
+
+    @ViewBuilder private var selectedWash: some View {
+        if active { shape.fill(accent.opacity(VortXGlass.controlSelectedWashAlpha)) }
+    }
+
+    private var frostLayer: some View {
+        ZStack {
+            shape.fill(.ultraThinMaterial)
+            shape.fill(accent.opacity(active ? 0.28 : 0.18))
+        }
+        .clipShape(shape)
+    }
+
+    /// No blur under it: the neutral scrim at the T1 text alpha (inactive tab labels are secondary ink),
+    /// with the accent only as the selection wash, as on Liquid.
+    private var tintLayer: some View {
+        ZStack {
+            shape.fill(VortXGlass.fill(VortXGlass.controlTintAlpha, tone: .scrim))
+            selectedWash
+        }
+    }
+
+    // The accessibility face keeps its opaque base; the wash does not compromise its text contrast.
+    private var solidLayer: some View {
+        ZStack {
+            shape.fill(Theme.Palette.surface1)
+            shape.fill(accent.opacity(enabled ? (active ? 0.22 : 0.12) : 0.04))
+        }
+    }
+
+    @ViewBuilder
+    private func framed<V: View>(_ view: V, withShadow: Bool) -> some View {
+        let edged = view
+            .overlay(shape.strokeBorder(accent.opacity(contrast == .increased ? 0.7 : active ? 0.5 : 0.3),
+                                        lineWidth: VortXGlass.rimWidth))
             .clipShape(shape)
             .contentShape(shape)
-            .shadow(color: shadow.color, radius: shadow.radius, x: shadow.x, y: shadow.y)
+        if withShadow {
+            edged.shadow(color: shadow.color, radius: shadow.radius, x: shadow.x, y: shadow.y)
+        } else {
+            edged
+        }
     }
 }
 
@@ -923,7 +1278,8 @@ extension View {
     func vortxCinemaCard() -> some View {
         vortxGlass(in: RoundedRectangle(cornerRadius: Theme.Radius.card + 4, style: .continuous),
                     fillAlpha: VortXGlass.cardFillAlpha,
-                    shadow: .card)
+                    shadow: .card,
+                    role: .content)
     }
 
     /// A quiet profile-accent wash over the shared glass surface. This is intentionally distinct from
@@ -953,20 +1309,24 @@ extension View {
             hugsTightly: contained,
             forceOpaque: forceOpaque,
             materialOpacity: contained ? 0.55 : 1,
+            role: .content,
             tone: tone
         ))
     }
 
-    /// Apply the VortX glass material in `shape`. Renders the same warm glass on every OS / platform and
-    /// upgrades to real Liquid Glass on OS 26. `fillAlpha` / `highlight` / `shadow` tune it per surface
-    /// (defaults suit a floating bar or pill).
+    /// Apply the VortX glass material in `shape` at the tier the gate allows for `role`. Without a role the
+    /// surface stops at the material (Frost), so no call site reaches the system glass by default; a
+    /// surface reaches it only by naming `role: .chrome` (or `.primaryAction`). Content, panels, fields and
+    /// toasts stop at the material whatever the device. `fillAlpha` / `highlight` / `shadow` tune it per
+    /// surface (defaults suit a floating bar or pill).
     func vortxGlass<S: InsettableShape>(
         in shape: S,
         fillAlpha: Double = VortXGlass.barFillAlpha,
         highlight: Double = 0.14,
         shadow: VortXGlass.Shadow = .bar,
         tone: VortXGlass.Tone = .lift,
-        materialOpacity: Double = 1
+        materialOpacity: Double = 1,
+        role: VortXGlassRole? = nil
     ) -> some View {
         // On tvOS, on-art badges (the only `vortxGlass` callers at `badgeFillAlpha`) drop to a cheap OPAQUE
         // warm capsule: over poster art a live glass badge sampled + desaturated the artwork under it, and
@@ -985,6 +1345,7 @@ extension View {
                                            shadow: shadow,
                                            materialOpacity: VisualEffects.glassEnabled ? materialOpacity : 1,
                                            opaqueTVFill: opaqueTVFill,
+                                           role: fillAlpha == VortXGlass.badgeFillAlpha ? .badge : role,
                                            tone: tone))
     }
 
@@ -1018,7 +1379,8 @@ extension View {
             // tvOS: ~80 filter chips scroll under the focus engine, so they take the cheap OPAQUE warm
             // capsule (idle = surface2) instead of a live glass blur per chip; the ember selection tint
             // (activeFill above) and ChipButtonStyle's ring / scale still ride on top. Inert on iOS / macOS.
-            opaqueTVFill: Theme.Palette.surface2
+            opaqueTVFill: Theme.Palette.surface2,
+            ink: .primary
         ))
     }
 
@@ -1037,7 +1399,8 @@ extension View {
             // step) instead of a live glass blur, which is what tanked the Apple TV GPU to ~5fps and
             // desaturated the backdrop it sampled. RowFocusStyle's accent ring / scale / lift ride on top
             // unchanged. Inert on iOS / macOS, so their glass rows are byte-identical.
-            opaqueTVFill: focused ? Theme.Palette.surface2 : Theme.Palette.surface1
+            opaqueTVFill: focused ? Theme.Palette.surface2 : Theme.Palette.surface1,
+            role: .content
         ))
     }
 
@@ -1059,25 +1422,26 @@ extension View {
             // to keep the white glyph crisp against a hot backdrop. Lifting it would push it toward the video
             // it is supposed to hold back (worst case, over near-white video, a white glyph falls from ~6.1:1
             // to ~4.1:1). This is the role the original near-black fill was designed for, so it keeps it.
-            tone: .scrim
+            tone: .scrim,
+            ink: .glyph
         ))
     }
 
     /// A glass fill safe inside a SwiftUI `List` / `.listRowBackground`, where row insets clip a normal
     /// drop shadow: near-zero shadow, card-weight fill.
     func vortxGlassListRow<S: InsettableShape>(in shape: S) -> some View {
-        vortxGlass(in: shape, fillAlpha: VortXGlass.cardFillAlpha, shadow: .flat)
+        vortxGlass(in: shape, fillAlpha: VortXGlass.cardFillAlpha, shadow: .flat, role: .content)
     }
 
     /// A text-entry field glass, tuned (`fieldFillAlpha`) so typed text keeps contrast over the blur.
     func vortxGlassField<S: InsettableShape>(in shape: S) -> some View {
-        vortxGlass(in: shape, fillAlpha: VortXGlass.fieldFillAlpha, shadow: .pill)
+        vortxGlass(in: shape, fillAlpha: VortXGlass.fieldFillAlpha, shadow: .pill, role: .field)
     }
 
     /// A compact, NON-interactive notice (toast) glass: legible fill + a soft toast shadow. It never opts
     /// into interactive glass, so it does not react to touch / pointer the way a control would.
     func vortxGlassToast<S: InsettableShape>(in shape: S) -> some View {
-        vortxGlass(in: shape, fillAlpha: VortXGlass.fieldFillAlpha, shadow: .toast)
+        vortxGlass(in: shape, fillAlpha: VortXGlass.fieldFillAlpha, shadow: .toast, role: .toast)
     }
 
     /// A high-alpha large modal / side-panel glass that stays legible over bright, moving video. Pass a
@@ -1089,7 +1453,7 @@ extension View {
         // over moving video", so it must darken what is behind it, not lift it.
         vortxGlass(in: shape, fillAlpha: VortXGlass.panelFillAlpha,
                    shadow: edge.map { VortXGlass.Shadow.panelDocked($0) } ?? .panel,
-                   tone: .scrim)
+                   tone: .scrim, role: .panel)
     }
 
     /// A full-width, edge-flush strip (banner / edge bar): top-highlight only, minimal inward shadow.
@@ -1123,7 +1487,8 @@ extension View {
             // `vortxGlassRow` already uses on tvOS: elevation is restored, a live per-frame backdrop blur is
             // dropped, and the ONE highlight + shadow still ride on top. Inert on iOS / macOS, where these
             // cards do float over art and the real glass stays byte-identical.
-            opaqueTVFill: Theme.Palette.surface1
+            opaqueTVFill: Theme.Palette.surface1,
+            role: .content
         ))
     }
 }

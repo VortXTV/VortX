@@ -2,6 +2,7 @@ package com.vortx.android.player.mpv
 
 import com.vortx.android.player.PlayerTrack
 import org.json.JSONArray
+import com.vortx.android.player.presenting
 
 internal data class MpvTrackSnapshot(val audio: List<PlayerTrack>, val subtitles: List<PlayerTrack>)
 
@@ -34,4 +35,50 @@ internal fun parseMpvTrackSnapshot(json: String?): MpvTrackSnapshot? {
         }
         MpvTrackSnapshot(audio, subtitles)
     }.getOrNull()
+}
+
+/**
+ * libmpv keeps a hidden primary subtitle selected (`sub-visibility=no`) so turning it back on never reselects a
+ * demuxer stream. The chrome reads `selected` as "showing", so the hidden primary is presented as Off; a
+ * secondary subtitle keeps its own mark. Apple `MPVTrack.presentingPrimarySubtitle`.
+ */
+internal fun MpvTrackSnapshot.presentingPrimarySubtitle(primarySid: Int?, visible: Boolean): MpvTrackSnapshot {
+    if (visible || primarySid == null || primarySid < 0) return this
+    return copy(subtitles = subtitles.map { if (it.id == primarySid && it.selected) it.copy(selected = false) else it })
+}
+
+/**
+ * The property writes for one primary subtitle choice. Writing `sid` mid-play makes mpv run a demuxer refresh-seek
+ * that throws away and re-reads the forward cache, so Off and turning the held track back on flip only
+ * `sub-visibility`; `sid` is written only when a DIFFERENT track is chosen. A null [track] keeps the current one.
+ */
+internal fun mpvPrimarySubtitleWrites(currentSid: Int?, track: Int?, visible: Boolean): List<Pair<String, String>> {
+    val id = track?.takeIf { it >= 0 }
+    val sid = if (id != null && id != currentSid) listOf("sid" to id.toString()) else emptyList()
+    return sid + ("sub-visibility" to if (visible && id != null) "yes" else "no")
+}
+
+/** The subtitle list without the app's timing variants: one row per mounted subtitle (design 5.7). */
+internal fun MpvTrackSnapshot.hidingMountedVariants(ledger: com.vortx.android.player.subtitles.SubtitleMountLedger): MpvTrackSnapshot =
+    copy(subtitles = ledger.presenting(subtitles))
+
+/**
+ * The language and forced flag of the reference track [referenceSid], read from mpv's track list. A value
+ * mpv does not state as a plain string or boolean stays unknown (null), so rules that need it fail closed.
+ */
+internal fun mpvReferenceTrackFacts(rawTrackList: String?, referenceSid: Long): Pair<String?, Boolean?> {
+    if (rawTrackList == null || rawTrackList.length > 1024 * 1024) return null to null
+    return try {
+        val tracks = org.json.JSONArray(rawTrackList)
+        for (index in 0 until minOf(tracks.length(), 4096)) {
+            val row = tracks.optJSONObject(index) ?: continue
+            val id = (row.opt("id") as? Number)?.toLong() ?: continue
+            if (id != referenceSid || row.opt("type") != "sub") continue
+            val language = (row.opt("lang") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+            return language to (row.opt("forced") as? Boolean)
+        }
+        null to null
+    } catch (_: org.json.JSONException) {
+        null to null
+    }
 }

@@ -43,7 +43,7 @@ class MpvSeam private constructor() {
     companion object {
         private const val NATIVE_CALL_UNAVAILABLE = Int.MIN_VALUE
         init {
-            // "mpv" first (libmpv.so + its ffmpeg deps come from the dev.jdtech.mpv:libmpv AAR), then
+            // "mpv" first (libmpv.so + its ffmpeg deps come from the reviewed component AAR), then
             // THIS module's own source-built glue. The AAR's own "player" glue is intentionally NOT
             // loaded here: this class replaces it, and the app packaging excludes libplayer.so.
             val libs = arrayOf("mpv", "vortx_mpv_seam")

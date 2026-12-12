@@ -382,7 +382,9 @@ struct PreparedRemuxHandoffTests {
                 required: [
                     "preparedCandidate.handle.adopt(",
                     "remuxHLSServer = adopted.server",
-                    "VortXRemuxHLSServer.make(input: url",
+                    "} else if wantsRemux, VortXRemuxHLSServer.deliveryEnabled {\n            beginColdLocalRemuxMount(",
+                    "private func beginColdLocalRemuxMount(",
+                    "let mounted = VortXRemuxHLSServer.make(\n                input: url, headers: headers,",
                 ],
                 mutationTarget: "remuxHLSServer = adopted.server",
                 mutationReplacement: "remuxHLSServer = nil"),

@@ -1,6 +1,7 @@
 package com.vortx.android.profile
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.model.MediaRef
@@ -9,8 +10,23 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import org.json.JSONObject
 
-/** Per-profile last played source, ported for audit R01 so a process restart does not erase direct resume. */
-internal class LastStreamStore(context: Context) {
+/**
+ * Per-profile last played source, ported for audit R01 so a process restart does not erase direct resume.
+ *
+ * The record holds a resolved address and debrid identifiers obtained with one account's own keys, and the
+ * owner profile id is the same fixed value in every account. So each record names the owner that saved it
+ * (the account id, or [SIGNED_OUT_OWNER] when no account is signed in) and only that owner reads it back.
+ * Until the session manager confirms who owns the device, and while it cannot read the saved session,
+ * nothing is read or written. A record saved before owners were recorded names nobody, so nobody can tell
+ * whose keys it was obtained with: no owner reads it, and the first time the store sees it with an owner
+ * confirmed, it is deleted.
+ * Nothing is erased at sign-out or sign-in: the settings file refuses edits while an account Restore holds
+ * it, and a record that cannot be read is replaced by the next owner's first playback.
+ */
+internal class LastStreamStore(
+    context: Context,
+    private val activeProfileId: () -> String = { ProfileStore.sharedOrNull()?.activeProfileId ?: UserProfile.OWNER_ID },
+) {
     private val prefs = context.applicationContext.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
     private var lastWriteAtMs = 0L
 
@@ -31,7 +47,22 @@ internal class LastStreamStore(context: Context) {
         val fileIdx: Int?,
     )
 
-    fun load(): Record? = prefs.getString(key(), null)?.let(::decode)
+    fun load(): Record? {
+        val owner = owner() ?: return null
+        val raw = prefs.getString(key(), null) ?: return null
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        when (json.optStringOrNull(OWNER_FIELD)) {
+            owner -> Unit
+            // Saved before owners were recorded: nobody can tell whose it is, so it goes unread.
+            null -> {
+                prefs.edit().remove(key()).apply()
+                return null
+            }
+            // Saved by another owner: not this owner's to read or extend.
+            else -> return null
+        }
+        return decode(json)
+    }
 
     fun saveReady(
         mediaId: String,
@@ -70,11 +101,12 @@ internal class LastStreamStore(context: Context) {
     }
 
     private fun write(record: Record) {
-        prefs.edit().putString(key(), encode(record).toString()).apply()
+        val owner = owner() ?: return
+        prefs.edit().putString(key(), encode(record).put(OWNER_FIELD, owner).toString()).apply()
         lastWriteAtMs = System.currentTimeMillis()
     }
 
-    private fun key(): String = "$KEY_PREFIX${ProfileStore.sharedOrNull()?.activeProfileId ?: UserProfile.OWNER_ID}"
+    private fun key(): String = "$KEY_PREFIX${activeProfileId()}"
 
     private fun encode(record: Record) = JSONObject().apply {
         put("mediaId", record.mediaId)
@@ -117,8 +149,7 @@ internal class LastStreamStore(context: Context) {
         record.fileIdx?.let { put("debridFileIdx", it) }
     }
 
-    private fun decode(raw: String): Record? = runCatching {
-        val json = JSONObject(raw)
+    private fun decode(json: JSONObject): Record? = runCatching {
         val sourceJson = json.getJSONObject("source")
         val mediaJson = json.optJSONObject("mediaRef")
         Record(
@@ -174,5 +205,44 @@ internal class LastStreamStore(context: Context) {
     companion object {
         private const val KEY_PREFIX = "stremiox.profiles.lastStream."
         private const val WRITE_THROTTLE_MS = 15_000L
+
+        private const val OWNER_FIELD = "owner"
+        private const val SIGNED_OUT_OWNER = "signed-out"
+
+        /** The confirmed owner, or null before the session manager confirms one and while it cannot tell. */
+        @Volatile private var activeOwner: String? = null
+
+        /**
+         * VortXSyncManager is the sole source of account ownership, as for the other account stores. A null
+         * account is the signed-out device only when [confirmed]: the saved session was read and holds none.
+         */
+        fun activateAccount(accountId: String?, confirmed: Boolean = true) {
+            val owner = if (confirmed) accountId?.takeIf { it.isNotBlank() } ?: SIGNED_OUT_OWNER else null
+            activeOwner = owner
+        }
+
+        /** The saved session cannot be read: nobody's record is read or written until an owner is confirmed. */
+        fun ownerUnknown() {
+            activeOwner = null
+        }
+
+        private fun owner(): String? = activeOwner
+
+        /**
+         * The confirmed owner, for the other per-profile device memories kept behind this same fence (the
+         * per-series subtitle choices, [com.vortx.android.sources.SeriesSubtitleMemory]): null before the session
+         * manager confirms one and while it cannot tell.
+         */
+        internal fun confirmedOwner(): String? = activeOwner
+
+        /** A new process, as far as ownership goes. */
+        internal fun resetOwnerForTest() {
+            activeOwner = null
+        }
+
+        /** A removed profile's saved source goes with the profile. */
+        fun forget(prefs: SharedPreferences, profileId: String) {
+            prefs.edit().remove("$KEY_PREFIX$profileId").apply()
+        }
     }
 }

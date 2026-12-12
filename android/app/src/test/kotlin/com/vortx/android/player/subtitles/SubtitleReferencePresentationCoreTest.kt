@@ -104,4 +104,40 @@ class SubtitleReferencePresentationCoreTest {
         catch (_: UnsupportedOperationException) { }
         assertEquals(listOf(0), index.lookup(10))
     }
+
+    // Design K5: the Media3 overlay delay. Shown time of a cue = cue time + delay; positive is later.
+    @Test fun aClockSampleWithADelayShowsTheCueAtItsStartPlusTheDelay() {
+        val index = parsed(cue(1_000, 2_000, "line")).index
+        val later = requireNotNull(SubtitleReferencePresentationCore.overlayDelayMs(1.5))
+        assertEquals(1_500L, later)
+        fun shownAt(positionMs: Long, delayMs: Long) =
+            index.lookup(SubtitleReferencePresentationCore.cueTimeAt(positionMs, delayMs))
+        assertEquals(emptyList<Int>(), shownAt(1_000, later))
+        assertEquals(emptyList<Int>(), shownAt(2_499, later))
+        assertEquals(listOf(0), shownAt(2_500, later))
+        assertEquals(listOf(0), shownAt(3_499, later))
+        assertEquals(emptyList<Int>(), shownAt(3_500, later))
+        val earlier = requireNotNull(SubtitleReferencePresentationCore.overlayDelayMs(-0.5))
+        assertEquals(listOf(0), shownAt(500, earlier))
+        assertEquals(emptyList<Int>(), shownAt(1_500, earlier))
+        assertEquals(listOf(0), shownAt(1_000, 0L))
+
+        // The redraw tracker sees a new delay only when it moves the shown boundary.
+        val clock = SubtitleReferencePresentationCore.BoundaryClock()
+        val owner = Any()
+        assertTrue(clock.changed(owner, index.boundaryAt(SubtitleReferencePresentationCore.cueTimeAt(1_200, 0L))))
+        assertFalse(clock.changed(owner, index.boundaryAt(SubtitleReferencePresentationCore.cueTimeAt(1_300, 100L))))
+        assertTrue(clock.changed(owner, index.boundaryAt(SubtitleReferencePresentationCore.cueTimeAt(1_300, 400L))))
+    }
+
+    @Test fun theOverlayDelayIsBoundedToTheHandRangeAndRefusesNonNumbers() {
+        assertEquals(120_000L, SubtitleReferencePresentationCore.overlayDelayMs(120.0))
+        assertEquals(-120_000L, SubtitleReferencePresentationCore.overlayDelayMs(-120.0))
+        assertEquals(0L, SubtitleReferencePresentationCore.overlayDelayMs(0.0))
+        assertEquals(900L, SubtitleReferencePresentationCore.overlayDelayMs(0.9))
+        assertEquals(-300L, SubtitleReferencePresentationCore.overlayDelayMs(-0.3))
+        for (bad in listOf(120.1, -120.1, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            assertNull(bad.toString(), SubtitleReferencePresentationCore.overlayDelayMs(bad))
+        }
+    }
 }

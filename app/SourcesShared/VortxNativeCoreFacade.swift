@@ -248,6 +248,11 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
     }
     private var pendingProfileTransitions = 0
+    // The same-owner merge_native_sync subset of pendingProfileTransitions. A merge fences profile
+    // mutations like any transition, but it is not a new owner: metadata navigation stays admitted
+    // because its projection is already fenced by account, profile and registry generation.
+    private var pendingSyncMerges = 0
+    private var pendingOwnerTransitions: Int { pendingProfileTransitions - pendingSyncMerges }
     private var accountEpoch = UUID()
     private var watchlistProfileGeneration = UUID()
     struct NativeSubtitleOwnerProof: Equatable, Sendable {
@@ -611,7 +616,12 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     func dispatchMetadata(_ action: VortxJSON,
                           expected: AcceptedNavigationReceipt) -> MetadataSelectionReceipt? {
         lock.lock(); defer { lock.unlock() }
-        guard acceptedNavigationIsCurrent(expected), pendingProfileTransitions == 0 else { return nil }
+        guard acceptedNavigationIsCurrent(expected) else { return nil }
+        guard pendingOwnerTransitions == 0 else {
+            failure = "profile_transition_pending"
+            VXProbe.log("engine", "meta_details refused: owner transition pending ownerTransitions=\(pendingOwnerTransitions) syncMerges=\(pendingSyncMerges)")
+            return nil
+        }
         let name = string(action["action"])
         guard name == "Unload"
             || (name == "Load" && string(action["args"]?["model"]) == "MetaDetails") else { return nil }
@@ -799,6 +809,12 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         "addons": state?["nativeSync"]?["addons"] ?? .null])
     }
     private func fail(_ code: String) -> Bool { lock.lock(); failure = code; lock.unlock(); return false }
+    /// Called under the facade lock in the same critical section that releases the transition.
+    private func releaseSyncMerge(_ syncMerge: Bool) {
+        guard syncMerge else { return }
+        pendingSyncMerges -= 1
+        VXProbe.log("engine", "sync merge released pendingTransitions=\(pendingProfileTransitions) syncMerges=\(pendingSyncMerges)")
+    }
     private func string(_ value: VortxJSON?) -> String? { if case .string(let text) = value { return text }; return nil }
     private func path(_ value: VortxJSON?) throws -> VortxResourceRequest {
         guard let value else { throw VortxNativeError.invalidResponse }; return try value.decode(VortxResourceRequest.self)
@@ -940,6 +956,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let predecessor = tasks["native_state"]
         let ticket = UUID(); generations["native_state"] = ticket
         let profileTransition = forceProfileTransition || ["switch_profile", "delete_profile", "merge_native_sync", "patch_profile", "rebind_profile_account"].contains(type)
+        let syncMerge = profileTransition && type == "merge_native_sync"
         // Separate from pendingProfileTransitions: add/bind and typed owner-route work
         // can replace accepted ownership without changing the selected profile.
         let subtitleOwnerTransition = profileTransition || forceSubtitleOwnerTransition
@@ -949,6 +966,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let subtitleRetirement = subtitleOwnerTransition
             ? CredentialPublicationOutbox.beginSubtitleRetirement(domain: sourceID) : nil
         if profileTransition { pendingProfileTransitions += 1 }
+        if syncMerge {
+            pendingSyncMerges += 1
+            VXProbe.log("engine", "sync merge enqueued pendingTransitions=\(pendingProfileTransitions) syncMerges=\(pendingSyncMerges)")
+        }
         // State intents are FIFO, never latest-wins: dropping one would lose progress/profile edits.
         tasks["native_state"] = Task { [weak self] in
             await predecessor?.value
@@ -963,7 +984,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             defer { queueMember.finish() }
             guard let self else { completion?(.failure(VortxNativeError.closed)); return }
             var transitionReleased = false
-            defer { if profileTransition && !transitionReleased { self.lock.withLock { self.pendingProfileTransitions -= 1 } } }
+            defer { if profileTransition && !transitionReleased { self.lock.withLock { self.pendingProfileTransitions -= 1; self.releaseSyncMerge(syncMerge) } } }
             var durableCommitted = false
             do {
                 try Task.checkCancellation()
@@ -1061,7 +1082,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 }
                 // FIFO intents each publish their acknowledged state before the next task executes.
                 // A later get_state must not hide the profile transition's accepted state.
-                if profileTransition { self.lock.withLock { self.pendingProfileTransitions -= 1 }; transitionReleased = true }
+                if profileTransition { self.lock.withLock { self.pendingProfileTransitions -= 1; self.releaseSyncMerge(syncMerge) }; transitionReleased = true }
                 if let publication { self.stageChanged(publication.changed, receipt: publication.receipt) }
                 guard publication != nil, let document = state["nativeSync"] else { throw VortxNativeError.closed }
                 if ["report_progress", "mark_watched", "reset_watched"].contains(type) {
@@ -1631,7 +1652,12 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         // UI translations below refer to the currently published profile/selection. While a queued
         // transition is unsettled, do not infer whether a gesture belongs to the old or new profile.
-        if lock.withLock({ pendingProfileTransitions > 0 }) { return fail("profile_transition_pending") }
+        // MetaDetails navigation is the exception for a same-owner sync merge: its projection binds
+        // the acknowledged owner and registry generation, so only an owner transition refuses it.
+        let metadataNavigation = name == "Load" && field == "meta_details" && string(action["args"]?["model"]) == "MetaDetails"
+        if lock.withLock({ metadataNavigation ? pendingOwnerTransitions > 0 : pendingProfileTransitions > 0 }) {
+            return fail("profile_transition_pending")
+        }
         if name == "Ctx", string(action["args"]?["action"]) == "LibraryItemMarkAsWatched",
            let id = string(action["args"]?["args"]?["id"]), case .bool(let watched) = action["args"]?["args"]?["is_watched"] {
             var intent: [String: VortxJSON] = ["type": .string(watched ? "mark_watched" : "reset_watched"), "metaId": .string(id)]

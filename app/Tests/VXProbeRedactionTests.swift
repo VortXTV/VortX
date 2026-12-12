@@ -95,6 +95,44 @@ struct VXProbeRedactionTests {
         expect(creds.contains("host.example") && creds.contains("q=1"),
                "D1: the host and the non-sensitive query survive, so the line is still worth reading")
 
+        // ---- Email addresses: an account email names the viewer ----
+        let mail = VXProbeRedaction.scrub("stremio connect email=Some.One+tv@mail.example.co.uk result=closed")
+        expect(!mail.contains("Some.One") && !mail.contains("mail.example.co.uk") && mail.contains("<email:"),
+               "D1: an account email address is redacted whole, local part and domain")
+        expect(mail.hasPrefix("stremio connect email=") && mail.hasSuffix(" result=closed"),
+               "D1: the text around an email stays readable")
+        let twice = VXProbeRedaction.scrub("a=viewer@example.org b=viewer@example.org")
+        let mailTokens = twice.split(separator: " ").map { $0.split(separator: "=").last.map(String.init) ?? "" }
+        expect(mailTokens.count == 2 && mailTokens[0] == mailTokens[1] && mailTokens[0].hasPrefix("<email:"),
+               "D1: one email yields one stable placeholder within a run")
+        let userinfo = VXProbeRedaction.scrub("open https://user:hunter2@host.example/file.mkv")
+        expect(!userinfo.contains("hunter2") && userinfo.contains("host.example") && !userinfo.contains("<email:"),
+               "D1: URL userinfo stays a credential, not an email, and the host stays readable")
+        expect(VXProbeRedaction.scrub("follow @vortx on example") == "follow @vortx on example",
+               "D1: a bare handle without a domain is not an email")
+        // A file name with an @ in it (an asset scale suffix, a Swift attribute) is not an address.
+        for name in ["icon@2x.png", "ScrollView@MainActor.swift", "Poster@3x.JPG"] {
+            expect(VXProbeRedaction.scrub("asset \(name) missing.") == "asset \(name) missing.",
+                   "D1: the file name \(name) is not an email address")
+        }
+        let beside = VXProbeRedaction.scrub("icon@2x.png owner=viewer@example.org ScrollView@MainActor.swift")
+        expect(beside.hasPrefix("icon@2x.png owner=<email:") && beside.hasSuffix(" ScrollView@MainActor.swift")
+               && !beside.contains("viewer") && !beside.contains("example.org"),
+               "D1: a real address beside file names is still redacted, and the file names stay readable")
+        for address in ["viewer@example.org.png", "viewer@2x.io", "viewer@mainactor.dev", "viewer@files.zip",
+                        "viewer@icon.png.example.org", "icon@2x.pngs", "viewer@mail.example.swift"] {
+            let line = VXProbeRedaction.scrub("cache avatars/\(address) kept")
+            expect(line.contains("<email:") && !line.contains("@") && line.hasSuffix(" kept"),
+                   "D1: \(address) is still redacted as an address")
+        }
+        let mailStarted = Date()
+        _ = VXProbeRedaction.redactAll(String(repeating: "x.y-z@a-b.c-d.", count: 15_000))
+        expect(Date().timeIntervalSince(mailStarted) < 10, "D1: the email rule stays bounded on a 210 KB line of near-addresses")
+        let fileNamesStarted = Date()
+        _ = VXProbeRedaction.redactAll(String(repeating: "icon-a.b_c@2x.png", count: 12_000))
+        _ = VXProbeRedaction.redactAll(String(repeating: "x.y-z@a-b.pn", count: 17_000))
+        expect(Date().timeIntervalSince(fileNamesStarted) < 10, "D1: the file name exemption stays bounded on 200 KB lines of file names and near-names")
+
         // ---- Line length is capped ----
         let huge = VXProbeRedaction.scrub(String(repeating: "z", count: 200_000))
         expect(huge.utf8.count <= VXProbeRedaction.maxLineBytes,

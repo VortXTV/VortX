@@ -45,8 +45,7 @@ def selection(path):
         fields[key] = value.strip()
     require(set(fields) == {"url", "sha256"}, "Component descriptor requires both keys")
     url, checksum = fields["url"], fields["sha256"]
-    if not url and not checksum:
-        return None
+    require(url or checksum, "Select the reviewed component; there is no Maven libmpv fallback")
     require(ASSET.fullmatch(url) and re.fullmatch(r"[0-9a-f]{64}", checksum),
             "Component selection requires one exact same-repository vendor AAR URL and SHA-256")
     return url, checksum
@@ -129,11 +128,7 @@ def verify_aar(path, checksum):
 
 
 def acquire(root):
-    selected = selection(root / "android/mpv-component.properties")
-    if selected is None:
-        print("Android mpv component: unchanged Maven baseline (no download)")
-        return
-    url, checksum = selected
+    url, checksum = selection(root / "android/mpv-component.properties")
     cache = root / "android/.gradle/vortx-mpv-components" / checksum
     # Refuse a redirected local cache; do not alter or replace existing files.
     require(cache.resolve() == cache.absolute(), "Linked component cache path")

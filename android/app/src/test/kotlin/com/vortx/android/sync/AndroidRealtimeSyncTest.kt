@@ -12,6 +12,7 @@ import com.vortx.android.debrid.DebridOwnerScope
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.sync.VortXSyncManager.SessionUiState
 import java.lang.reflect.Proxy
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import com.vortx.android.ui.viewmodel.VortXAccountFormState
@@ -38,6 +39,8 @@ class AndroidRealtimeSyncTest {
     private val key = ByteArray(32) { 17 }
     private val account = VortXSyncManager.Account("00000000-0000-0000-0000-000000000123", "fixture@example.invalid", "Fixture", false)
     private val scopeId = "account.${account.id}"
+    private val NATIVE_SYNC_FAILED_NOTICE = "This account's synced data couldn't open on this device. " +
+        "Your saved data and pending changes are preserved. Export diagnostics, then retry sync."
     private fun native(facts: JSONObject = JSONObject()) = JSONObject().put("schemaVersion", 1)
         .put("scope", scopeId).put("ownerProfileId", UserProfile.OWNER_ID).put("facts", facts)
     private fun document(carrier: JSONObject = native()) = JSONObject().put("foreign", "preserved").put("nativeSync", carrier)
@@ -54,6 +57,7 @@ class AndroidRealtimeSyncTest {
         var reopenFails = false
         var reopenError: LinkageError? = null
         var applyFails = false
+        var applyError: Exception? = null
         var ackFails = false
         var exportFails = false
         var host: JSONObject? = null
@@ -133,6 +137,7 @@ class AndroidRealtimeSyncTest {
         }
         override suspend fun applyDocument(account: SessionOwnerSnapshot.Account, document: JSONObject, isCurrent: () -> Boolean): Boolean {
             applied++; applyEntered?.complete(Unit); applyGate?.await()
+            applyError?.let { throw it }
             if (!isCurrent() || applyFails) return false
             document.optJSONObject("nativeSync")?.let { incoming ->
                 // Synthetic collaborator retains local facts; tests exercise manager admission/ACK,
@@ -560,10 +565,10 @@ class AndroidRealtimeSyncTest {
 
     @Test fun synchronousSocketStartupFailureRetainsSessionWorkerPollingAndRetry() = test {
         val f = Fixture(testScheduler)
-        var attempts = 0
+        val attempts = AtomicInteger()
         val channel = VortXSyncRealtime(f.manager, f.work, "wss://fixture.invalid/v1/sync/connect",
             clockMs = { testScheduler.currentTime }) { _, _ ->
-            attempts++
+            attempts.incrementAndGet()
             throw IllegalStateException("https://fixture.invalid/private?token=fixture-private")
         }
         try {
@@ -571,10 +576,10 @@ class AndroidRealtimeSyncTest {
             f.context.getSharedPreferences("fixture-retained", 0).edit().putString("saved", "keep").commit()
             f.manager.installRealtimeTestSeam(channel)
             f.manager.setRealtimeForeground(true); runCurrent()
-            assertTrue(channel.isActive()); assertEquals(1, attempts); assertEquals(1, f.gets)
+            assertTrue(channel.isActive()); assertEquals(1, attempts.get()); assertEquals(1, f.gets)
             assertSame(saved, f.manager.currentSession()); assertEquals(account, f.manager.account.value)
             advanceTimeBy(3_001); runCurrent()
-            assertTrue(attempts >= 2)
+            assertTrue(attempts.get() >= 2)
             val afterRetries = f.gets
             advanceTimeBy(3_001); runCurrent() // Poll at 6 s; next socket retry is at 7 s.
             assertTrue(f.gets > afterRetries)
@@ -1467,6 +1472,63 @@ class AndroidRealtimeSyncTest {
             assertFalse(f.manager.syncDown()); assertEquals(10L, f.manager.lastAppliedVersion())
             f.context.rejectCommitKey = null
             assertTrue(f.manager.syncDown()); assertEquals(11L, f.manager.lastAppliedVersion())
+        } finally { f.close() }
+    }
+
+    @Test fun `routine native apply races stay silent and only a refused account document raises the notice`() = test {
+        val f = Fixture(testScheduler)
+        try {
+            f.version = 11
+            // Lost races, superseded generations and busy writers reach the manager as state exceptions.
+            for (routine in listOf<Exception>(IllegalStateException("Native account changed"),
+                IllegalStateException("Native request superseded"), NativeSettingsFence.RestoreFlatSettingsBusy(),
+                ConcurrentModificationException(), java.io.IOException("fixture offline"))) {
+                f.gateway.applyError = routine
+                assertFalse(f.manager.syncDown())
+                assertNull(routine.javaClass.simpleName, f.manager.syncProblem.value)
+            }
+            f.gateway.applyError = CancellationException("fixture cancelled")
+            assertTrue(runCatching { f.manager.syncDown() }.exceptionOrNull() is CancellationException)
+            assertNull(f.manager.syncProblem.value)
+            assertEquals(10L, f.manager.lastAppliedVersion())
+
+            // The engine refused the authenticated document itself: a genuine failed apply.
+            for (genuine in listOf<Exception>(com.vortx.android.sync.NativeAccountDocumentRejected("fixture refused document"),
+                IllegalArgumentException("fixture invalid document"), org.json.JSONException("fixture malformed document"))) {
+                f.gateway.applyError = genuine
+                assertFalse(f.manager.syncDown())
+                assertEquals(genuine.javaClass.simpleName, NATIVE_SYNC_FAILED_NOTICE, f.manager.syncProblem.value)
+                // A later routine race neither repeats nor clears a real notice; a completed sync clears it.
+                f.gateway.applyError = IllegalStateException("Native account changed")
+                assertFalse(f.manager.syncDown()); assertEquals(NATIVE_SYNC_FAILED_NOTICE, f.manager.syncProblem.value)
+                f.gateway.applyError = null
+                assertTrue(f.manager.syncDown()); assertNull(f.manager.syncProblem.value)
+                f.version += 1
+            }
+        } finally { f.close() }
+    }
+
+    @Test fun `routine native upload races stay silent and a refused account document raises the notice`() = test {
+        val f = Fixture(testScheduler)
+        try {
+            for (routine in listOf<Exception>(IllegalStateException("Original upload authentication retired"),
+                IllegalStateException("Native settings remote application in progress"),
+                IllegalArgumentException("Pending global setting cannot be exported"))) {
+                f.gateway.afterExport = { f.gateway.afterExport = null; throw routine }
+                assertFalse(f.manager.syncUp())
+                assertNull(routine.javaClass.simpleName, f.manager.syncProblem.value)
+            }
+            f.gateway.afterExport = { f.gateway.afterExport = null; throw CancellationException("fixture cancelled") }
+            assertTrue(runCatching { f.manager.syncUp() }.exceptionOrNull() is CancellationException)
+            assertNull(f.manager.syncProblem.value)
+
+            f.gateway.afterExport = {
+                f.gateway.afterExport = null
+                throw com.vortx.android.sync.NativeAccountDocumentRejected("fixture refused document")
+            }
+            assertFalse(f.manager.syncUp())
+            assertEquals(NATIVE_SYNC_FAILED_NOTICE, f.manager.syncProblem.value)
+            assertTrue(f.manager.syncUp()); assertNull(f.manager.syncProblem.value)
         } finally { f.close() }
     }
 

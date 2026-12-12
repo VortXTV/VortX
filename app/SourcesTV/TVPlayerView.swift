@@ -429,6 +429,8 @@ struct TVPlayerView: View {
     @StateObject private var coordinator = MPVMetalPlayerView.Coordinator()
     @State private var buffering = true
     @State private var isPaused = false
+    /// Identifies this player's hold on progress-only sync uploads (held while playing, see VortXSyncManager).
+    @State private var progressUploadHoldToken = UUID()
     @State private var currentTime = 0.0
     @State private var duration = 0.0
     @State private var completionEvidence = PlaybackCompletionEvidence<PlayerLoadToken>()
@@ -506,20 +508,22 @@ struct TVPlayerView: View {
     @State private var pooledSubs: [SubtitlePoolClient.PooledSubtitle] = []
     @State private var subtitlePoolRequests = SubtitlePoolClient.RequestOwnership()
     @State private var addedPooledIDs: Set<Int> = []
-    @State private var pooledSeededOffset = false
     @State private var embeddedUploadDone = false
     @State private var embeddedContributionTask: Task<Void, Never>?
     @State private var embeddedContributionLoad: SubtitlePoolClient.ContributionLoad?
     @State private var langContributeDone = false      // the container language-index contribute ran once this session
     @State private var offsetCaptureTask: Task<Void, Never>?
-    /// Debounced persist of the manual subtitle offset (W2-B FIX 2). One write per nudge burst instead of one
-    /// per press; `pendingSubOffsetSave` carries the value the task will write so a teardown can flush it.
-    @State private var subOffsetSaveTask: Task<Void, Never>?
-    @State private var pendingSubOffsetSave: (delay: Double, scope: SubtitleTimingScope?)?
     /// Stable local subtitle-timing identity. This is independent from the richer community fingerprint below.
     @State private var subtitleTimingScope: SubtitleTimingScope?
     @State private var subtitleTimingGeneration = 0
-    @State private var subtitleDelayAppliedLoadToken: PlayerLoadToken?
+    /// Subtitle timing (design section 7): the state machine, the saved hand timings and their player effects.
+    /// "Automatic subtitle timing" and the remote community gate are read at every subtitle event. The quiet
+    /// candidate check (design S4) only marks subtitles that fit and writes local diagnostic lines.
+    @StateObject private var subtitleTiming = SubtitleTimingCoordinator(
+        settingOn: SubtitleTimingGates.settingOn, communityGate: SubtitleTimingGates.communityOpen,
+        candidates: SubtitleCandidateCheck(diagnose: SubtitleTimingGates.diagnose))
+    /// The automatic attempt the player runs for the timing coordinator, so the next pick can cancel it.
+    @State private var subtitleTimingAttemptRequest: UInt64?
     @State private var subFingerprint: String?
     @State private var subFingerprintKey = ""
     @State private var showOptions = false             // options panel (audio / subtitles / aspect / episodes)
@@ -530,7 +534,6 @@ struct TVPlayerView: View {
     /// Session audio-language filter for the IN-PLAYER source panel (iOS parity, #204); nil = Auto, which
     /// falls back to the persisted profile preference.
     @State private var sessionAudioLanguages: [String]? = nil
-    @State private var subDelay: Double = 0            // manual subtitle sync, seconds
     @State private var audioDelay: Double = 0          // manual audio sync, seconds
     @AppStorage(SubtitleStyle.Key.font) private var subFont = SubtitleStyle.defaultFont
     @AppStorage(SubtitleStyle.Key.size) private var subSize = SubtitleStyle.defaultSize
@@ -1022,6 +1025,9 @@ struct TVPlayerView: View {
     @State private var downloadedSuccessor: AppleDownloadedPlayback?
     @State private var downloadProfileID: UUID?
     private static let idleWatchTimeout: TimeInterval = 4 * 60 * 60   // 4h of no interaction -> "Still watching?"
+    /// How long the control bar stays up after the last remote press. Every press re-arms it, so this is
+    /// only the wait once the viewer stops; Menu hides the bar at once. The same wait on every device.
+    private static let controlsAutoHideSeconds: TimeInterval = 3
     private static let idleAutoAdvanceLimit = 4                       // 4 back-to-back auto-advances, zero input -> same
     @State private var leftPlayback = false             // set the instant leavePlayback() runs, so a pending EOF backfill never resurrects a stopped player
     @State private var warmedID: String?               // next episode whose source was pre-warmed
@@ -1279,6 +1285,8 @@ struct TVPlayerView: View {
             // the meta_details payload while the player is up (the detail page is not on screen). Cleared in
             // onDisappear. Depth-counted so a nested mount cannot clear it early.
             core.setPlayerActive(true)
+            // Progress-only sync uploads wait while this player plays; pause and close flush them.
+            VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken)
             if let downloadedPlayback {
                 guard downloadedPlayback.ownsCurrentContext(core: core),
                       let revalidated = downloadedPlayback.revalidated(), revalidated.url == url else {
@@ -1391,7 +1399,10 @@ struct TVPlayerView: View {
                 resumeSeconds = 0   // selftest / no library context, nothing to resume
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+        // UserDefaults posts on the writing thread, and defaults are written off main while this player is up
+        // (the usenet memory saves on its own queue after a release's first frame). Main-actor action: hop first.
+        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .receive(on: DispatchQueue.main)) { _ in
             refreshAutoSkipSettings()
         }
         .onReceive(PlaybackTitleQueue.shared.$change) { _ in
@@ -1418,7 +1429,7 @@ struct TVPlayerView: View {
             // A backgrounded app can be killed outright (jetsam, or the user swiping it away) with no further
             // callback, and `leavePlayback` would then never run. Flush the debounced sync offset here too, so
             // the last window in which a write is still possible is the one that takes it.
-            flushPendingSubOffsetSave()
+            subtitleTiming.flush()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             let suspended = suspendedAt.map { Date().timeIntervalSince($0) } ?? 0
@@ -1471,6 +1482,36 @@ struct TVPlayerView: View {
 
     var body: some View {
         playerSceneWithSessionObservers
+        // The timing notice and the ear bar: over the top of the picture, outside every panel. The notice is
+        // never focusable (design 5.10); the remote reaches the bar through handlePress (design S3).
+        .overlay(alignment: .top) {
+            let earPress: @MainActor (SubtitleEarTool.Control) -> Void = { subtitleTiming.earPress($0) }
+            let earAnswer: @MainActor (SubtitleEarTool.Answer) -> Void = { subtitleTiming.earAnswer($0) }
+            let earClose: @MainActor () -> Void = { subtitleTiming.closeTool(.ear) }
+            VStack(spacing: Theme.Space.sm) {
+                if let ear = subtitleTiming.earTool {
+                    SubtitleEarTimingBar(tool: ear, onPress: earPress, onAnswer: earAnswer, onClose: earClose)
+                }
+                SubtitleTimingNoticeView(notice: subtitleTiming.notice)
+            }
+            .padding(.top, 60)
+            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.notice)
+            .animation(.easeInOut(duration: 0.2), value: subtitleTiming.earTool)
+        }
+        // The hand tools follow the viewer's pauses; leaving the Timing page closes the line picker unchanged.
+        .onChange(of: isPaused) { _, paused in
+            if paused { subtitleTiming.playbackPaused(atMs: subtitleTimingPositionMs, byTool: false) }
+            else { subtitleTiming.playbackResumed() }
+        }
+        .onChange(of: showOptions && panelKind == .subtitleSettings) { _, onTimingPage in
+            if !onTimingPage { subtitleTiming.closeTool(.line) }
+        }
+        // A verdict or a step lands while the Timing page is open: its status and rows follow the machine.
+        .onChange(of: subtitleTiming.state) {
+            if showOptions, panelKind == .subtitleSettings { refreshPanelRowsPreservingAccessibilityFocus() }
+        }
+        // The fit marks of design S4 land after a quiet check; the open subtitle list shows them.
+        .onChange(of: subtitleTiming.fits) { refreshAddonSubtitleRows() }
         .onChange(of: curDebridRef?.nativeUsenetLease) { oldLease, newLease in
             // Accepted source/episode replacement only; prewarm and engine remount keep this lease.
             if oldLease != newLease { oldLease?.close() }
@@ -1480,10 +1521,6 @@ struct TVPlayerView: View {
         .onChange(of: core.streamsEpoch) {
             refreshSourceOptionCounts()
             establishSubtitleTimingScopeIfAvailable()
-            if appliedAutoTracks {
-                restoreSubtitleTimingOffsetIfReady()
-                applyCurrentSubtitleDelayIfReady(force: false)
-            }
         }
         .onChange(of: account.streamSources) {
             // Account/profile changes replace the add-on and credential authority behind a preload. A source
@@ -1879,6 +1916,11 @@ struct TVPlayerView: View {
                 fileIdx: curIsTorrent ? rawTorrent?.fileIdx : ref?.fileIdx,
                 linkSavedAt: ref != nil ? Date() : nil),
                 profileID: ProfileStore.shared.activeID)
+            // The first frame of a usenet release: the source list marks it "Played fine" for two weeks. Every
+            // route counts, Lite's TorBox route included; without a post hash the mark is kept by NZB link.
+            if let played = curSourceStream, played.isUsenet {
+                UsenetReleaseMemory.shared.recordPlayed(nzbURLs: played.usenetURLs, postHash: nil)
+            }
         }
         if !isCurrentLiveStream, let m = curMeta {
             ScrobbleCoordinator.shared.playbackStarted(
@@ -2067,6 +2109,8 @@ struct TVPlayerView: View {
         let integrityOwner = exitAcceptedLoadToken ?? coordinator.player?.activeLoadToken
         let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: integrityOwner)
         core.setPlayerActive(false)   // balance the onAppear +1; re-enables the In-Library re-decode
+        VortXSyncManager.shared.releasePlaybackProgressUploads(
+            owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackReleaseSettle)
         LoopbackPlaybackAssertion.end()   // #130: release the loopback-playback background assertion
         invalidateNextEpisodePreparation(reason: "player view disappeared")
         invalidateLocalTrickplayCapture()
@@ -2300,6 +2344,8 @@ struct TVPlayerView: View {
                 } else if let loadToken {
                     resumeAVPostReplacementFirstFrameDeadlineIfOwned(by: loadToken)
                 }
+                // Playing again holds progress-only sync uploads until the next pause or close.
+                if !b { VortXSyncManager.shared.holdPlaybackProgressUploads(owner: progressUploadHoldToken) }
                 // #157: reflect play/pause on the system card AT ONCE. The play head stops ticking while
                 // paused, so without this the published rate would stay at "playing" and the Control Center
                 // clock would keep running against a frozen picture.
@@ -2333,6 +2379,10 @@ struct TVPlayerView: View {
                     }
                     // The engine writes position ticks at most every 30 s; make this one durable now.
                     core.flushNativeProgress()
+                    // A pause uploads the progress held while playing once it has lasted the pause settle
+                    // (held again on play, above, so a short pause uploads nothing).
+                    VortXSyncManager.shared.releasePlaybackProgressUploads(
+                        owner: progressUploadHoldToken, settle: NativeForegroundSyncPolicy.PushQueue.playbackPauseSettle)
                 } else if pendingBoundaryAdvanceAfterPlay {
                     pendingBoundaryAdvanceAfterPlay = false
                     autoAdvance()
@@ -2714,7 +2764,6 @@ struct TVPlayerView: View {
             if firstAutomaticTrackPass || pendingAudioReapply != nil || pendingSubtitleReapply != nil {
                 autoSelectTracks(applyAutomaticSelections: firstAutomaticTrackPass)
             }
-            applyCurrentSubtitleDelayIfReady(force: false)
             if let loadToken,
                assetSanityDeferredStartToken == loadToken,
                !settleAssetSanityIfPossible(
@@ -3082,7 +3131,15 @@ struct TVPlayerView: View {
             }
             return
         }
+        if subtitleTiming.earTool != nil {
+            handleEarBarPress(type)
+            return
+        }
         if showOptions {
+            if timingLinePicker != nil {
+                handleLinePickerPress(type)
+                return
+            }
             switch type {
             case .menu:
                 switch panelKind {                       // Back from a settings sub-panel returns to its list
@@ -3165,7 +3222,8 @@ struct TVPlayerView: View {
         // left/right seeks on the scrubber or moves within the button row.
         switch type {
         case .menu:
-            if scrubbing { cancelScrub() } else { saveProgress(at: currentTime); leavePlayback() }
+            // Back/Menu dismisses the visible control bar first; pressing Menu while hidden exits playback.
+            if scrubbing { cancelScrub() } else { withAnimation { showInfo = false } }
         case .playPause: toggle()
         case .select: activate(selected)
         case .leftArrow: horizontal(-1)
@@ -3610,6 +3668,7 @@ struct TVPlayerView: View {
         var detail: String = ""        // right-aligned secondary text (e.g. current value)
         var isSelected: Bool = false
         var isHeader: Bool = false     // section header, not focusable, skipped in navigation
+        var isStatus: Bool = false     // a Timing status line: drawn as text, never capitalised, never focused
         var isEnabled: Bool = true
         var skipField: SkipField? = nil   // non-nil only on the skip editor's Start/End rows
         var action: () -> Void = {}
@@ -3620,6 +3679,7 @@ struct TVPlayerView: View {
             detail: String = "",
             isSelected: Bool = false,
             isHeader: Bool = false,
+            isStatus: Bool = false,
             isEnabled: Bool = true,
             skipField: SkipField? = nil,
             action: @escaping () -> Void = {}
@@ -3632,6 +3692,7 @@ struct TVPlayerView: View {
             self.detail = detail
             self.isSelected = isSelected
             self.isHeader = isHeader
+            self.isStatus = isStatus
             self.isEnabled = isEnabled
             self.skipField = skipField
             self.action = action
@@ -3644,19 +3705,13 @@ struct TVPlayerView: View {
                 detail: detail,
                 isSelected: isSelected,
                 isHeader: isHeader,
+                isStatus: isStatus,
                 isEnabled: isEnabled,
                 skipField: skipField,
                 action: action
             )
         }
     }
-
-    // Subtitle-sync nudge steps. Primary is 0.5s so a multi-second offset takes a few taps (5s = 10 taps, not
-    // 50 at the old 0.1s); a fine 0.1s trim stays for exact alignment. Hardcoded for now (RemoteConfig later).
-    private static let subSyncStep = 0.5
-    private static let subSyncFine = 0.1
-    private static let subSyncStepLabel = "0.5s"
-    private static let subSyncFineLabel = "0.1s"
 
     /// Localize a display label whose English text is only known at runtime (e.g. a `SubtitleStyle` preset
     /// name). The English string doubles as the catalog key, so it resolves through `Localizable.xcstrings`
@@ -3782,11 +3837,12 @@ struct TVPlayerView: View {
             if languageCounts.isEmpty {
                 rows.append(OptionRow(label: String(localized: "No subtitles available"), isHeader: true))
             }
+            // tvOS has no file picker, so own subtitle files are added on another device (design S6).
+            rows.append(OptionRow(label: SubtitleTimingContract.I_OWN_FILES_TV.text, isHeader: true, isStatus: true))
             return rows
         case .subtitleLanguage:
             guard let code = subtitleLanguageCode else { return [] }
             let aligned = coordinator.player?.alignedExternalSubtitle
-            let alignmentAvailable = coordinator.player?.automaticSubtitleAlignmentAvailable == true
             var rows: [OptionRow] = []
             // Embedded tracks in this language first (a sub-added external file also lands here on libmpv).
             let embedded = subtitleTracks.filter { subtitleLanguageKey($0.lang) == code }
@@ -3811,18 +3867,13 @@ struct TVPlayerView: View {
                 rows.append(OptionRow(label: String(localized: "From add-ons"), isHeader: true))
                 for sub in languageAddon.prefix(60) {
                     let loading = subtitleLoadingURL == sub.url
+                    let source = subtitleTiming.fitBadge(SubtitleTimingCoordinator.addonKey(url: sub.url))
+                        ?? String(localized: "Add-on")
                     rows.append(OptionRow(label: sub.displayTitle,
-                                          detail: loading ? String(localized: "Loading…") : String(localized: "Add-on"),
+                                          detail: loading ? String(localized: "Loading…") : source,
                                           isSelected: selectedAetherExternalSubtitle?.url == sub.url) {
                         selectAddonSubtitle(sub)
                     })
-                    if alignmentAvailable {
-                        rows.append(OptionRow(label: String(localized: "Auto-align") + " · " + sub.displayTitle,
-                            detail: String(localized: "Match timing to embedded subtitles"),
-                            isSelected: aligned?.url == sub.url) {
-                            alignAddonSubtitle(sub)
-                        })
-                    }
                 }
             }
             let languagePooled = TrackSelector.keepingPreferredSubtitleLanguages(
@@ -3832,8 +3883,10 @@ struct TVPlayerView: View {
                 rows.append(OptionRow(label: String(localized: "Community"), isHeader: true))
                 for sub in languagePooled.prefix(60) {
                     let loading = subtitleLoadingURL == sub.url.absoluteString
+                    let source = subtitleTiming.fitBadge(SubtitleTimingCoordinator.poolKey(id: String(sub.id)))
+                        ?? String(localized: "Community")
                     rows.append(OptionRow(label: pooledLabel(sub),
-                                          detail: loading ? String(localized: "Loading…") : String(localized: "Community"),
+                                          detail: loading ? String(localized: "Loading…") : source,
                                           isSelected: selectedAetherExternalSubtitle?.url == sub.url.absoluteString) {
                         selectPrimaryPooledSubtitle(sub)
                     })
@@ -3841,18 +3894,7 @@ struct TVPlayerView: View {
             }
             return rows
         case .subtitleSettings:
-            let now = String(format: "%+.1fs", subDelay)
-            var rows: [OptionRow] = []
-            if coordinator.player?.subtitleDelayAvailable == true {
-                rows.append(OptionRow(label: String(localized: "Sync"), isHeader: true))
-                rows.append(OptionRow(label: String(localized: "Earlier  −\(Self.subSyncStepLabel)"), detail: now) { adjustSubDelay(-Self.subSyncStep) })
-                rows.append(OptionRow(label: String(localized: "Later  +\(Self.subSyncStepLabel)"), detail: now) { adjustSubDelay(Self.subSyncStep) })
-                rows.append(OptionRow(label: String(localized: "Earlier  −\(Self.subSyncFineLabel)"), detail: now) { adjustSubDelay(-Self.subSyncFine) })
-                rows.append(OptionRow(label: String(localized: "Later  +\(Self.subSyncFineLabel)"), detail: now) { adjustSubDelay(Self.subSyncFine) })
-                if subDelay != 0 { rows.append(OptionRow(label: String(localized: "Reset")) { adjustSubDelay(-subDelay) }) }
-            } else {
-                rows.append(OptionRow(label: "Sync unavailable · external subtitles only", isHeader: true))
-            }
+            var rows: [OptionRow] = subtitleTimingRows()
             rows.append(OptionRow(label: String(localized: "Font"), isHeader: true))
             for f in SubtitleStyle.fonts { rows.append(OptionRow(label: Self.l10n(f.label), isSelected: subFont == f.id) { setSubtitleFont(f.id) }) }
             rows.append(OptionRow(label: String(localized: "Size"), isHeader: true))
@@ -4294,7 +4336,7 @@ struct TVPlayerView: View {
                 for stream in best {
                     guard count < maxInPlayerSources else { break }
                     count += 1
-                    let info = StreamRanking.sourceDetail(stream)
+                    let info = StreamRanking.sourceRowDetail(stream)
                     let name = String(sourceLabel(stream).prefix(40))
                     rows.append(OptionRow(
                         accessibilityID: "sources.stream.\(groupIdentity).\(VXProbeRedaction.identityToken(stream.id))",
@@ -4959,7 +5001,7 @@ struct TVPlayerView: View {
         )
         if pendingAdvance != nil {
             pendingAdvance?.subtitleTimingScope = acceptedSubtitleTimingScope
-            coordinator.player?.setSubDelay(0)
+            startPendingSubtitleTimingLoad()
         } else {
             acceptSubtitleTimingReplacement(scope: acceptedSubtitleTimingScope)
         }
@@ -5312,47 +5354,11 @@ struct TVPlayerView: View {
 
     /// Nudge subtitle sync by `delta` seconds (rounded to 0.1); keeps the panel open to repeat.
     private func adjustSubDelay(_ delta: Double) {
-        guard coordinator.player?.subtitleDelayAvailable == true else { return }
-        invalidateSubtitleAlignmentPresentation()
-        subDelay = ((subDelay + delta) * 10).rounded() / 10
-        pooledSeededOffset = true
-        applyCurrentSubtitleDelayIfReady(force: true)
-        VXProbe.event("subs", "subs sync \(subDelay)s")
-        captureSubOffset()   // P3: pool the user-corrected offset (debounced, gated, fail-soft)
-        scheduleSubOffsetSave()   // remember this title's manual offset (debounced: one write per burst)
+        bindSubtitleTiming()
+        subtitleTiming.nudge(delta)
+        VXProbe.log("subs", "subtitle timing step=\(String(format: "%+.1f", delta))s")
     }
 
-    /// Persist the manual subtitle offset ONCE per nudge burst instead of once per press (W2-B FIX 2). Each
-    /// press used to run `SubtitleOffsetMemory.save` synchronously on the main actor, and a burst on the remote
-    /// is easily a dozen presses a second; the save is a UserDefaults write plus the settings-changed fan-out it
-    /// triggers, all on the same actor the player's own start-up work runs on. Coalescing to one write ~1s after
-    /// the LAST press keeps the identical stored value (the last one wins either way) at a fraction of the cost.
-    /// `setSubDelay` stays immediate: the picture must move on every press.
-    private func scheduleSubOffsetSave() {
-        subOffsetSaveTask?.cancel()
-        let pending = subDelay
-        let scope = subtitleTimingScope
-        pendingSubOffsetSave = (pending, scope)
-        subOffsetSaveTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1000))
-            // No scope recheck: the scope was captured WITH the value, so this write is correct even if the
-            // session has since advanced to another episode. Only cancellation may suppress it.
-            guard !Task.isCancelled else { return }
-            SubtitleOffsetMemory.save(pending, for: scope)
-            pendingSubOffsetSave = nil
-        }
-    }
-
-    /// Write a debounced offset immediately. Debouncing trades durability for cost, so the exit path flushes
-    /// first: a viewer who nudges sync and then presses Back must not lose the offset they just dialled in.
-    /// Nothing else needs a flush - the pending write carries its own scope, so an in-session source or episode
-    /// switch still lands it against the title it was dialled in on.
-    private func flushPendingSubOffsetSave() {
-        subOffsetSaveTask?.cancel(); subOffsetSaveTask = nil
-        guard let pending = pendingSubOffsetSave else { return }
-        pendingSubOffsetSave = nil
-        SubtitleOffsetMemory.save(pending.delay, for: pending.scope)
-    }
     private func adjustAudioDelay(_ delta: Double) {
         audioDelay = ((audioDelay + delta) * 10).rounded() / 10
         coordinator.player?.setAudioDelay(audioDelay)
@@ -5434,49 +5440,66 @@ struct TVPlayerView: View {
         return HStack(spacing: 0) {
             Spacer()
             VStack(alignment: .leading, spacing: 0) {
-                Text(panelTitle)
-                    .font(Theme.Typography.sectionTitle).foregroundStyle(Theme.Palette.textPrimary)
-                    .padding(.horizontal, Theme.Space.xl).padding(.top, Theme.Space.xl).padding(.bottom, Theme.Space.sm)
-                ScrollViewReader { proxy in
-                    ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
-                            if row.isHeader {
-                                Text(row.label.uppercased())
-                                    .font(Theme.Typography.eyebrow).tracking(1)
-                                    .foregroundStyle(Theme.Palette.textTertiary)
-                                    .padding(.horizontal, Theme.Space.lg).padding(.top, Theme.Space.md).padding(.bottom, 2)
-                                    .id(i)
-                            } else {
-                                HStack {
-                                    Text(row.label).lineLimit(1)
-                                        .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.textPrimary)
-                                    Spacer()
-                                    if row.isSelected {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.accent)
-                                    } else if !row.detail.isEmpty {
-                                        Text(row.detail)
-                                            .foregroundStyle(i == optionRow ? Theme.Palette.canvas.opacity(0.85) : Theme.Palette.textSecondary)
+                if let picker = timingLinePicker {
+                    // "Match a line I heard" in place of the Timing page's rows (design S3).
+                    let pause: @MainActor () -> Void = { toggleForLineTool() }
+                    let pick: @MainActor (Int) -> Void = { pickTimingLine($0) }
+                    let reveal: @MainActor (Bool) -> Void = { subtitleTiming.revealLines(earlier: $0) }
+                    SubtitleLinePickerView(picker: picker, onPause: pause, onPick: pick, onReveal: reveal)
+                        .padding(.horizontal, Theme.Space.xl).padding(.vertical, Theme.Space.xl)
+                } else {
+                    Text(panelTitle)
+                        .font(Theme.Typography.sectionTitle).foregroundStyle(Theme.Palette.textPrimary)
+                        .padding(.horizontal, Theme.Space.xl).padding(.top, Theme.Space.xl).padding(.bottom, Theme.Space.sm)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
+                                if row.isStatus {
+                                    Text(row.label)
+                                        .font(Theme.Typography.body)
+                                        .foregroundStyle(Theme.Palette.textSecondary)
+                                        .lineLimit(2)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.xs)
+                                        .id(i)
+                                } else if row.isHeader {
+                                    Text(row.label.uppercased())
+                                        .font(Theme.Typography.eyebrow).tracking(1)
+                                        .foregroundStyle(Theme.Palette.textTertiary)
+                                        .padding(.horizontal, Theme.Space.lg).padding(.top, Theme.Space.md).padding(.bottom, 2)
+                                        .id(i)
+                                } else {
+                                    HStack {
+                                        Text(row.label).lineLimit(1)
+                                            .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+                                        Spacer()
+                                        if row.isSelected {
+                                            Image(systemName: "checkmark")
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.accent)
+                                        } else if !row.detail.isEmpty {
+                                            Text(row.detail)
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas.opacity(0.85) : Theme.Palette.textSecondary)
+                                        }
                                     }
+                                    .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
+                                    .background(i == optionRow ? Theme.Palette.accent : Color.clear)
+                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
+                                    .opacity(row.isEnabled ? 1 : 0.55)
+                                    .id(i)
                                 }
-                                .padding(.horizontal, Theme.Space.lg).padding(.vertical, Theme.Space.sm)
-                                .background(i == optionRow ? Theme.Palette.accent : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
-                                .opacity(row.isEnabled ? 1 : 0.55)
-                                .id(i)
                             }
                         }
+                        .padding(Theme.Space.lg)
                     }
-                    .padding(Theme.Space.lg)
-                }
-                .onChange(of: optionRow) {
-                    if accessibilityReduceMotion {
-                        proxy.scrollTo(optionRow, anchor: .center)
-                    } else {
-                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(optionRow, anchor: .center) }
+                    .onChange(of: optionRow) {
+                        if accessibilityReduceMotion {
+                            proxy.scrollTo(optionRow, anchor: .center)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(optionRow, anchor: .center) }
+                        }
                     }
-                }
+                    }
                 }
             }
             .frame(width: 760)
@@ -5648,11 +5671,12 @@ struct TVPlayerView: View {
 
     /// Auto-pick defaults once per load, while retaining explicit recovery intent across staged track-list events.
     private func autoSelectTracks(applyAutomaticSelections: Bool = true) {
-        let pick = TrackPreferences.$audioLanguagesOverride.withValue(
+        let preferences = TrackPreferences.$audioLanguagesOverride.withValue(
             incomingEpisodeChoice?.audioLanguage.map { [$0] } ?? TrackPreferences.audioLanguagesOverride
         ) {
-            TrackSelector.select(audio: audioTracks, subtitles: subtitleTracks, preferences: TrackPreferences.current)
+            TrackPreferences.current
         }
+        let pick = TrackSelector.select(audio: audioTracks, subtitles: subtitleTracks, preferences: preferences)
         let remuxOwnsInitialAudio =
             (coordinator.player as? AVPlayerEngineController)?.isRemuxMounted == true
         let automaticAudio = TrackSelector.automaticAudioSelection(
@@ -5704,6 +5728,7 @@ struct TVPlayerView: View {
                     break
                 case let .selectEmbedded(id):
                     coordinator.player?.setSubtitleTrack(id)
+                    noteEmbeddedSubtitleTiming(id)
                     DiagnosticsLog.log("subs", "re-applied explicit embedded pick across engine switch")
                     pendingSubtitleReapply = nil
                 case .applyImmediately:
@@ -5712,10 +5737,17 @@ struct TVPlayerView: View {
                 }
             }
             // else: an explicit pick with no snapshot to restore; leave the engine's current selection.
-        } else if applyAutomaticSelections, let s = pick.subtitle {
-            coordinator.player?.setSubtitleTrack(s)   // -1 = off
+        } else if applyAutomaticSelections {
+            // Decided once, as the track list arrives and before the forward cache fills. The series memory (the
+            // viewer's last explicit On/Off for this show) wins over the global policy; libmpv holds the chosen
+            // track selected and only switches visibility, so a later On never reselects a demuxer stream.
+            let decision = subtitleLoadDecision(preferences)
+            coordinator.player?.applySubtitleDecision(track: decision.track, visible: decision.visible)
+            if decision.visible { noteEmbeddedSubtitleTiming(decision.track) }
+            let s = decision.visible ? decision.track : -1
             let lang = s < 0 ? "off" : (subtitleTracks.first { $0.id == s }.map { langName($0.lang) } ?? "\(s)")
             VXProbe.event("subs", "subs selected \(lang) (auto)")
+            DiagnosticsLog.log("subs", "load decision source=\(decision.source.rawValue) track=\(decision.track) visible=\(decision.visible) external=\(decision.external)")
         }
         contributeContainerLanguagesIfNeeded()   // pool the file's REAL track langs (provenance "container")
         refreshTracksSoon()
@@ -5723,10 +5755,6 @@ struct TVPlayerView: View {
         // Either completion point can land first (tracks vs the add-on fetch), so both call this; the guards
         // + the one-shot latch inside make the double call safe. No-op when userPickedSubtitle is set.
         autoSelectAddonSubtitleIfNeeded()
-        // Restore the viewer's OWN last manual sync offset for this title (device-local, instant, offline).
-        // Only when nothing is dialed in this session and the pooled seed hasn't fired; claiming the pooled
-        // latch here suppresses the crowd seed so the viewer's own correction wins.
-        restoreSubtitleTimingOffsetIfReady()
     }
 
     /// Snapshot the viewer's CURRENT explicit subtitle selection so a following engine switch can re-apply it
@@ -5817,6 +5845,7 @@ struct TVPlayerView: View {
         switch choice {
         case .off:
             coordinator.player?.setSubtitleTrack(-1)
+            noteEmbeddedSubtitleTiming(-1)
         case let .embedded(lang, title):
             let l = lang.lowercased(), t = title.lowercased()
             let match = subtitleTracks.first {
@@ -5826,22 +5855,16 @@ struct TVPlayerView: View {
             } ?? subtitleTracks.first {
                 $0.isSelectable && $0.lang.lowercased() == l
             }
-            coordinator.player?.setSubtitleTrack(match?.id ?? -1)
-        case let .external(urlStr, title, lang):
-            if isAetherEngineActive {
-                if let source = addonSubs.first(where: { $0.url == urlStr }) { selectAddonSubtitle(source) }
-                return
-            }
-            guard let player = coordinator.player else { return }
-            let subtitlePresentationID = subtitlePresentationEpoch
-            let subtitleLoadToken = player.activeLoadToken
-            let subtitleVideoID = curMeta?.videoId
-            player.addExternalSubtitle(url: urlStr, title: title, lang: lang) { ok in
-                guard permitsSubtitlePublication(loadToken: subtitleLoadToken, videoID: subtitleVideoID, presentationID: subtitlePresentationID) else { return }
-                if ok, player === coordinator.player {
-                    addedSubURLs.insert(urlStr)
-                    applyCurrentSubtitleDelayIfReady(force: false)
-                }
+            let id = match?.id ?? -1
+            coordinator.player?.setSubtitleTrack(id)
+            noteEmbeddedSubtitleTiming(id)
+        case let .external(urlStr, _, _):
+            // Re-enter the installed-source guarded-byte route, so the timing coordinator mounts it again.
+            if let source = addonSubs.first(where: { $0.url == urlStr }) {
+                selectAddonSubtitle(source)
+            } else {
+                bindSubtitleTiming()
+                subtitleTiming.subtitleEnded()
             }
         case let .pooled(id):
             if let sub = pooledSubs.first(where: { $0.id == id }) { selectPooledSubtitle(sub) }
@@ -8868,7 +8891,11 @@ struct TVPlayerView: View {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
         suppressRapidBufferingRecovery(reason: id < 0 ? "user subtitle off" : "user embedded subtitle")
+        rememberSeriesSubtitle(off: id < 0, track: subtitleTracks.first(where: { $0.id == id }), kind: .embedded)
         optimisticSelect(type: "sub", id: id)
+        // The delay is reset to the new track's saved or original timing before the track is selected, so its
+        // first cue never shows with the delay of the subtitle before it. Mirror of PlayerScreen.
+        noteEmbeddedSubtitleTiming(id)
         coordinator.player?.setSubtitleTrack(id)
         refreshTracksSoon()
         VXProbe.event("subs", "subs selected \(language)")
@@ -8878,7 +8905,36 @@ struct TVPlayerView: View {
         invalidateSubtitleAlignmentPresentation()
         userPickedSubtitle = true
         suppressRapidBufferingRecovery(reason: "user pooled subtitle")
+        SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .community, forced: false)
         selectPooledSubtitle(sub)
+    }
+
+    /// The series key for the per-profile subtitle memory, nil once this playback no longer owns the active
+    /// profile: the store is read through the ACTIVE profile, so a player that outlived a profile or account
+    /// switch would otherwise record its pick for, or follow the choice of, another profile. Mirror of PlayerScreen.
+    private var seriesSubtitleMemoryKey: String? {
+        guard !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
+        return seriesStickyKey
+    }
+
+    /// The viewer's explicit primary subtitle pick for this show, so the next episode follows it. Series only,
+    /// like the source memory; automatic selections never reach this. Mirror of PlayerScreen.
+    private func rememberSeriesSubtitle(off: Bool, track: MPVTrack?, kind: SeriesSubtitleChoice.Kind) {
+        guard let series = seriesSubtitleMemoryKey else { return }
+        if off {
+            SeriesSubtitleMemory.recordOff(seriesKey: series)
+        } else {
+            SeriesSubtitleMemory.recordOn(seriesKey: series, language: track?.lang, kind: kind,
+                                          forced: track.map { $0.forced || $0.title.lowercased().contains("forced") } ?? false)
+        }
+    }
+
+    /// Per-series subtitle memory for this show; movies keep the global policy. Mirror of PlayerScreen.
+    private func subtitleLoadDecision(_ preferences: TrackPreferences) -> SubtitleLoadDecision {
+        SeriesSubtitleContinuity.decide(
+            audio: audioTracks, subtitles: subtitleTracks, preferences: preferences,
+            memory: seriesSubtitleMemoryKey.flatMap { SeriesSubtitleMemory.choice(for: $0) },
+            preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
     }
 
     private func togglePreferredSubtitle() -> Bool {
@@ -8894,6 +8950,7 @@ struct TVPlayerView: View {
                 in: tracks, primaryID: player.supportsSecondarySubtitles ? player.primarySubtitleID : nil)
         let secondaryID = player.secondarySubtitleID
         let primaryCandidates = tracks.filter { $0.id != secondaryID }
+        let heldHiddenID = player.hiddenPrimarySubtitleID
         let availableAddon = addonSubs.filter { !addedSubURLs.contains($0.url) || isAetherEngineActive }
         let availablePooled = MoatConsent.contributeAndConsume && VortXSyncManager.shared.isSignedIn
             ? pooledSubs.filter { $0.contentKey == communityContentKey &&
@@ -8904,8 +8961,10 @@ struct TVPlayerView: View {
                 selectPrimarySubtitleTrack(-1, language: "off")
                 return true
             }
-            let loaded = TrackSelector.preferredSelectableSubtitle(
-                in: primaryCandidates, language: language, rejectTerms: preferences.rejectTerms)
+            // The held hidden track turns on with a visibility switch; any other track would write `sid`.
+            let loaded = SeriesSubtitleContinuity.toggleOnTrack(
+                primaryCandidates, language: language, rejectTerms: preferences.rejectTerms,
+                heldHiddenID: heldHiddenID)
             let addon = TrackSelector.preferredSubtitle(in: availableAddon, languages: [language], language: \.lang)
             if let addon, TrackPreferences.prefersAddonSubtitles || loaded == nil {
                 selectAddonSubtitle(addon)
@@ -8939,20 +8998,27 @@ struct TVPlayerView: View {
         // add-on fetch off, missing the exact case the feature exists for. wantsExternalSubtitle already keeps
         // a real chain match (returns false) and respects the off / forced-only policies.
         let prefs = TrackPreferences.current
-        guard TrackSelector.wantsExternalSubtitle(audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
-                                                  preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles) else {
+        // The series memory overrides the policy here too: a remembered Off never fetches, and a remembered
+        // language this file lacks is fetched in exactly that language even where the policy would veto it.
+        guard let languages = SeriesSubtitleContinuity.externalLanguages(
+            subtitleLoadDecision(prefs).external,
+            policyWants: {
+                TrackSelector.wantsExternalSubtitle(audio: audioTracks, subtitles: subtitleTracks, preferences: prefs,
+                                                    preferAddonSubtitles: TrackPreferences.prefersAddonSubtitles)
+            },
+            policyLanguages: prefs.subtitleLanguages) else {
             autoAddonSubTried = true
             return
         }
         // Tier 1 - installed subtitle add-ons. Walk the preference chain in priority order (same tolerant
         // language match the embedded selector uses, so "tur"/"tr-TR" still hit a "tr" preference).
-        let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: prefs.subtitleLanguages, language: \.lang)
+        let pick = TrackSelector.preferredSubtitle(in: addonSubs, languages: languages, language: \.lang)
         if let sub = pick {
             selectAddonSubtitle(sub, automatic: true)
             return
         }
         // Tier 2 - community-pooled subtitles, when no add-on had the chain language. Same tolerant match.
-        let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: prefs.subtitleLanguages, language: \.lang)
+        let pooledPick = TrackSelector.preferredSubtitle(in: pooledSubs, languages: languages, language: \.lang)
         if let sub = pooledPick {
             autoAddonSubTried = true
             VXProbe.event("subs", "subs selected \(langName(sub.lang)) (community auto)")
@@ -9012,50 +9078,257 @@ struct TVPlayerView: View {
             for: curMeta,
             stream: curSourceStream ?? currentStream
         )
+        subtitleTiming.updateScope(subtitleTimingScope, profile: subtitleTimingProfile)
     }
 
-    /// Local v2 restore is state-only. The track-list seam applies that state once subtitle timing is ready.
-    private func restoreSubtitleTimingOffsetIfReady() {
-        establishSubtitleTimingScopeIfAvailable()
-        guard subDelay == 0, !pooledSeededOffset,
-              let scope = subtitleTimingScope,
-              let savedOffset = SubtitleOffsetMemory.savedOffset(for: scope) else { return }
-        subDelay = savedOffset
-        pooledSeededOffset = true
-    }
+    /// The active profile the saved subtitle timings belong to.
+    private var subtitleTimingProfile: String? { ProfileStore.shared.activeID?.uuidString }
 
-    /// Admit a true source or episode replacement at the accepted-load boundary. Preservation paths do not
-    /// call this helper, so their timing state and generation remain intact while their new load token earns
-    /// one track-ready reapplication.
+    /// Admit a true source or episode replacement at the accepted-load boundary: a new timing load (rule 6).
+    /// Preservation paths do not call this helper, so their timing load and generation remain intact; their
+    /// subtitle reaches the coordinator again when it is mounted on the new player.
     private func acceptSubtitleTimingReplacement(
         scope: SubtitleTimingScope?,
         clearNewEngineDelay: Bool = true
     ) {
-        flushPendingSubOffsetSave()
         offsetCaptureTask?.cancel()
         offsetCaptureTask = nil
         subtitleTimingGeneration &+= 1
         subtitleTimingScope = scope
-        let savedOffset = SubtitleOffsetMemory.savedOffset(for: scope)
-        subDelay = savedOffset ?? 0
-        pooledSeededOffset = savedOffset != nil
-        subtitleDelayAppliedLoadToken = nil
-        if clearNewEngineDelay { coordinator.player?.setSubDelay(0) }
+        bindSubtitleTiming()
+        subtitleTiming.didLoad(scope: scope, profile: subtitleTimingProfile, resetsDelay: clearNewEngineDelay)
     }
 
-    /// Apply a nonzero restored or pooled delay once for an exact engine load token. Explicit user actions use
-    /// force so Reset also reaches the engine with zero, while ordinary track-list replays stay idempotent.
-    private func applyCurrentSubtitleDelayIfReady(force: Bool = false) {
-        guard let player = coordinator.player,
-              player.subtitleDelayAvailable,
-              let loadToken = player.activeLoadToken else { return }
-        if !force {
-            guard subtitleAlignmentPresentation?.selectsRequestedFile != true else { return }
-            guard subDelay != 0 else { return }
-            if subtitleDelayAppliedLoadToken == loadToken { return }
+    /// A replacement staged behind a pending episode advance: the playing subtitle's timing ends and the delay
+    /// returns to zero now; the staged scope arrives with the commit.
+    private func startPendingSubtitleTimingLoad() {
+        bindSubtitleTiming()
+        subtitleTiming.didLoad(scope: nil, profile: subtitleTimingProfile, resetsDelay: true)
+    }
+
+    /// Points the timing coordinator at the current player: its mounted and verdict events, and the effect
+    /// handler below. Cheap when the player is unchanged, so every timing entry point calls it first.
+    private func bindSubtitleTiming() {
+        guard let player = coordinator.player else { return }
+        let timing = subtitleTiming
+        let sink: PlayerSubtitleTimingSink = { event in timing.didReceive(event) }
+        player.subtitleTimingSink = sink
+        subtitleTiming.bind(subtitleTimingPort(for: player), player: player)
+    }
+
+    /// The timing coordinator's effect handler, and the only place this surface writes the subtitle delay.
+    /// libmpv confirms its zero write and runs the automatic attempt; an external file always has a delay, an
+    /// embedded track has one where the player says so (AVPlayer has none); a player without a confirmed reset
+    /// reports its plain zero write as done.
+    private func subtitleTimingPort(for player: any PlayerEngine) -> SubtitleTimingPlayerPort {
+        let canCheck = player is MPVMetalViewController
+        let delayAvailable: @MainActor (SubtitleMountKind) -> Bool = { kind in
+            kind.isExternal || player.subtitleDelayAvailable
         }
-        player.setSubDelay(subDelay)
-        subtitleDelayAppliedLoadToken = loadToken
+        let cancelAttempt: @MainActor () -> Void = {
+            guard let request = subtitleTimingAttemptRequest else { return }
+            subtitleTimingAttemptRequest = nil
+            player.cancelAutomaticSubtitleAlignment(ifRequestGeneration: request)
+        }
+        let resetDelay: @MainActor (@escaping SubtitleTimingDone) -> Void = { done in
+            if canCheck {
+                player.resetSubtitleDelay(completion: done)
+            } else {
+                player.setSubDelay(0)
+                done(true)
+            }
+        }
+        let applyDelay: @MainActor (Double) -> Void = { seconds in
+            player.setSubDelay(seconds)
+        }
+        let reselect: @MainActor (SubtitleMountID) -> Bool = { id in
+            if player.reselectMountedSubtitle(id) { return true }
+            guard id.base == .original else { return false }
+            // The original file stays the selected track under a drawn correction; a zero write retires it.
+            player.setSubDelay(0)
+            return true
+        }
+        let adoptOriginal: @MainActor (String, SubtitleMountID) -> Void = { url, id in
+            player.adoptMountedSubtitle(url: url, as: id)
+        }
+        let postCommunity: @MainActor (Double) -> Void = { seconds in
+            captureSubOffset(seconds)
+        }
+        let retainedReference: @MainActor () -> PlayerSubtitleReferenceSnapshot? = {
+            player.retainedSubtitleReference
+        }
+        return SubtitleTimingPlayerPort(canCheck: canCheck, postsCommunity: true, delayAvailable: delayAvailable,
+                                        cancelAttempt: cancelAttempt, resetDelay: resetDelay, applyDelay: applyDelay,
+                                        reselect: reselect, adoptOriginal: adoptOriginal, postCommunity: postCommunity,
+                                        retainedReference: retainedReference)
+    }
+
+    /// Mounts the current pick's prepared timing files (its engine corrected file, a frame rate fix) for the
+    /// timing coordinator. libmpv only: elsewhere nil, so the frame rate fix is not offered and a saved one is
+    /// not restored. Every mount keeps the pick's own fences: the same player, load and presentation.
+    private func subtitleTimingPreparedMount(player: any PlayerEngine, title: String, lang: String,
+                                             permits: @escaping @MainActor () -> Bool) -> SubtitleTimingPreparedMountAction? {
+        guard player is MPVMetalViewController else { return nil }
+        let prepare: SubtitleTimingPreparedMountAction = { file, id, done in
+            guard player === coordinator.player, permits() else {
+                done(nil)
+                return
+            }
+            _ = player.mountPreparedLocalSubtitle(file, mount: id, title: title, lang: lang, completion: done)
+        }
+        return prepare
+    }
+
+    /// Puts a prepared external subtitle on screen for the timing coordinator. With an attempt number the
+    /// player mounts the original file, reports it mounted, then runs the automatic attempt. Without one,
+    /// libmpv mounts the original file and never aligns; the other players have one local mount and take it.
+    /// Without an attempt nothing may retime the file: AVPlayer aligns on its own whenever it holds an owner
+    /// and reports no verdict, so it is handed none. Aether never aligns and keeps its owner for its renderer.
+    private func mountTimedLocalSubtitle(
+        _ source: PlayerLocalSubtitleSource,
+        subtitleKey: String,
+        title: String,
+        lang: String,
+        owner: PlayerSubtitleAlignmentOwner?,
+        load: PlayerLoadToken,
+        player: any PlayerEngine,
+        attempt: Int?,
+        completion: @escaping (PlayerExternalSubtitleSelectionResult) -> Void
+    ) -> UInt64? {
+        let alignmentOwner: PlayerSubtitleAlignmentOwner? = attempt == nil && player is AVPlayerEngineController
+            ? nil : owner
+        if attempt != nil || !(player is MPVMetalViewController) {
+            // The coordinator's own delay reset (and Back to automatic's reselect) run between the pick and this
+            // mount and move the alignment revision. The pick's fences are its player, load and presentation,
+            // which the caller checked, so each run is admitted at the revision the player has now.
+            guard let revision = player.subtitleAlignmentRevision else {
+                completion(.superseded)
+                return nil
+            }
+            let request = player.selectLocalExternalSubtitleAutomatically(source,
+                title: title, lang: lang, owner: alignmentOwner,
+                expectedLoad: load, expectedRevision: revision, completion: completion)
+            subtitleTimingAttemptRequest = attempt == nil ? nil : request
+            return request
+        }
+        guard source.permitsUse(), let prepared = source.preparedNativeSubtitle(),
+              let file = subtitleTiming.makeLocalFile(prepared.data, format: prepared.format) else {
+            completion(.failed)
+            return nil
+        }
+        let finish = SubtitleTimingCompletion(completion)
+        let mounted: @MainActor @Sendable (Int?) -> Void = { track in
+            finish.run(track == nil ? .failed : .selectedWithoutAlignment)
+        }
+        return player.mountPreparedLocalSubtitle(file, mount: SubtitleMountID(subtitleKey: subtitleKey, base: .original),
+            title: title, lang: lang, completion: mounted)
+    }
+
+    /// The loading row ends once the file is on screen, before its automatic attempt has finished.
+    private func releaseSubtitleLoading(_ marker: String) {
+        guard subtitleLoadingURL == marker else { return }
+        subtitleLoadingURL = nil
+        refreshAddonSubtitleRows()
+    }
+
+    /// An embedded pick, an automatic embedded choice or Off reaches the timing coordinator (rules 1 and 6).
+    private func noteEmbeddedSubtitleTiming(_ id: Int) {
+        bindSubtitleTiming()
+        guard id >= 0, let track = subtitleTracks.first(where: { $0.id == id }) else {
+            subtitleTiming.subtitleEnded()
+            return
+        }
+        let subtitleKey = SubtitleTimingCoordinator.embeddedKey(language: track.lang, title: track.title)
+        subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .embedded, url: nil, mount: nil)
+    }
+
+    /// The subtitle Timing page: the machine's status lines, drawn as status rows, and its rows (design 5.10).
+    private func subtitleTimingRows() -> [OptionRow] {
+        bindSubtitleTiming()
+        var rows: [OptionRow] = [OptionRow(label: SubtitleTimingContract.H_TIMING.text, isHeader: true)]
+        let page = subtitleTiming.page()
+        for line in page.lines { rows.append(timingStatusRow(line)) }
+        for row in page.rows {
+            rows.append(OptionRow(accessibilityID: "timing.\(row.rawValue)", label: row.copy.text,
+                                  detail: subtitleTiming.detail(for: row)) {
+                switch row {
+                case .line:
+                    subtitleTiming.openLineTool(paused: isPaused, positionMs: subtitleTimingPositionMs)
+                case .tap:
+                    closePanel()   // the ear bar sits over the picture, never inside the panel (design S3)
+                    subtitleTiming.openEarTool(form: .remote)
+                default:
+                    if let step = row.stepSeconds { adjustSubDelay(step) } else { subtitleTiming.perform(row) }
+                }
+            })
+            // The frame rate list opens under its row: Off, then the six ratios (design 5.10, R_RATIO).
+            guard row == .ratio else { continue }
+            for choice in subtitleTiming.ratioChoices() {
+                rows.append(OptionRow(accessibilityID: "timing.\(choice.id)", label: choice.label,
+                                      isSelected: choice.selected) { subtitleTiming.chooseRatio(choice.ratio) })
+            }
+        }
+        return rows
+    }
+
+    /// A Timing status line (design 5.10): read only and skipped by focus like a header, but drawn as plain
+    /// text, never capitalised, up to two lines.
+    private func timingStatusRow(_ line: SubtitleTimingLine) -> OptionRow {
+        OptionRow(accessibilityID: "timing.status.\(line.id)", label: line.text, isHeader: true, isStatus: true)
+    }
+
+    /// The line picker, shown in place of the Timing page's rows while it is open (design S3).
+    private var timingLinePicker: SubtitleLinePicker? {
+        panelKind == .subtitleSettings ? subtitleTiming.linePicker : nil
+    }
+
+    /// The live position for the hand tools: the engine's own, else the last reported time.
+    private var subtitleTimingPositionMs: Int64 {
+        let live = coordinator.player?.playbackPositionSeconds ?? 0
+        return SubtitleTimingCoordinator.positionMs(seconds: live > 0 ? live : currentTime)
+    }
+
+    /// The line picker's Pause control, also on the remote's play and pause key. A pause made here is the
+    /// tool's own, so a pick after it resumes playback; it never pauses by itself.
+    private func toggleForLineTool() {
+        if !playbackDeadlineClock.isPaused {
+            subtitleTiming.playbackPaused(atMs: subtitleTimingPositionMs, byTool: true)
+        }
+        viewerToggle()
+    }
+
+    private func pickTimingLine(_ index: Int) {
+        if subtitleTiming.pickLine(index) { viewerToggle() }
+    }
+
+    /// Up and Down move through the lines, Select picks the one in focus (or pauses while the picker waits for
+    /// a pause), Back returns to the Timing page with no change.
+    private func handleLinePickerPress(_ type: UIPress.PressType) {
+        guard let picker = timingLinePicker else { return }
+        switch type {
+        case .menu: subtitleTiming.closeTool(.line)
+        case .upArrow: subtitleTiming.moveLineFocus(-1)
+        case .downArrow: subtitleTiming.moveLineFocus(1)
+        case .playPause: toggleForLineTool()
+        case .select:
+            if picker.waitsForPause { toggleForLineTool() } else if let focus = picker.focus { pickTimingLine(focus) }
+        default: break
+        }
+    }
+
+    /// One control: Select marks, twice, then answers "Which came first?" with Left and Right choosing. Back
+    /// closes the bar with no change; play and pause still work and cancel a mark waiting for its pair.
+    private func handleEarBarPress(_ type: UIPress.PressType) {
+        guard let ear = subtitleTiming.earTool else { return }
+        switch type {
+        case .menu: subtitleTiming.closeTool(.ear)
+        case .playPause: viewerToggle()
+        case .leftArrow: subtitleTiming.moveEarAnswer(-1)
+        case .rightArrow: subtitleTiming.moveEarAnswer(1)
+        case .select:
+            if ear.awaitsAnswer { subtitleTiming.earAnswer(ear.focusedAnswer) } else { subtitleTiming.earPress(.mark) }
+        default: break
+        }
     }
 
     /// Clear only the request whose presentation UUID still owns the shared loading row.
@@ -9182,8 +9455,8 @@ struct TVPlayerView: View {
         }
         guard subtitleLoadingURL == nil, let player = coordinator.player,
               let load = player.activeLoadToken else { return }
-        restoreSubtitleTimingOffsetIfReady()
-        applyCurrentSubtitleDelayIfReady(force: false)
+        bindSubtitleTiming()
+        let subtitleKey = SubtitleTimingCoordinator.addonKey(url: sub.url)
         let target = playbackMutationTarget
         guard target.stillOwnsCurrentContext(core: core) else {
             if !automatic {
@@ -9208,7 +9481,12 @@ struct TVPlayerView: View {
             }
             return
         }
-        if automatic { autoAddonSubTried = true } else { userPickedSubtitle = true }
+        if automatic {
+            autoAddonSubTried = true
+        } else {
+            userPickedSubtitle = true
+            SeriesSubtitleMemory.recordOn(seriesKey: seriesSubtitleMemoryKey ?? "", language: sub.lang, kind: .addon, forced: false)
+        }
         let video = curMeta?.videoId
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url,
             selectsRequestedFile: true)
@@ -9230,112 +9508,63 @@ struct TVPlayerView: View {
             loadLifetime: loadLifetime, revision: revision, target: target, owner: owner,
             videoID: video, credential: credential, applicationEpoch: applicationEpoch,
             failure: failure) { source, cancellation in
-                let request = player.selectLocalExternalSubtitleAutomatically(source,
-                    title: sub.displayTitle, lang: sub.lang, owner: owner,
-                    expectedLoad: load, expectedRevision: revision) { result in
-                    guard self.subtitleAlignmentPresentation?.id == presentation.id else { return }
-                    let mayPublish = !cancellation.isCancelled
-                        && player === self.coordinator.player
-                        && self.permitsSubtitlePublication(loadToken: load, videoID: video,
-                            presentationID: presentation.id)
-                        && loadLifetime.isCurrent
-                        && target.stillOwnsCurrentContext(core: self.core)
-                        && CredentialScopeRegistry.shared.isCurrent(credential)
-                        && LegacyWatchOwnership.applicationEpochIsCurrent(applicationEpoch)
-                        && (owner.map { LegacyWatchOwnership.applicationEpochIsCurrent($0.applicationEpoch) && $0.account == credential } ?? true)
-                    guard self.clearAddonSubtitlePreparation(presentationID: presentation.id, url: sub.url) else { return }
-                    guard mayPublish else { self.refreshAddonSubtitleRows(); return }
-                    if result.succeeded {
+                let marker = sub.url
+                // The first run belongs to this pick's preparation; a later run (back to automatic) needs only
+                // this pick to still own the player, the load and the subtitle presentation.
+                let mount: SubtitleTimingMountAction = { attempt, done in
+                    guard player === self.coordinator.player,
+                          self.permitsSubtitlePublication(loadToken: load, videoID: video,
+                            presentationID: presentation.id) else {
+                        done(false)
+                        return
+                    }
+                    let request = self.mountTimedLocalSubtitle(source, subtitleKey: subtitleKey,
+                        title: sub.displayTitle, lang: sub.lang, owner: owner, load: load,
+                        player: player, attempt: attempt) { result in
+                        let firstRun = self.subtitleAlignmentPresentation?.id == presentation.id
+                        let mayPublish = !cancellation.isCancelled
+                            && player === self.coordinator.player
+                            && self.permitsSubtitlePublication(loadToken: load, videoID: video,
+                                presentationID: presentation.id)
+                            && loadLifetime.isCurrent
+                            && target.stillOwnsCurrentContext(core: self.core)
+                            && CredentialScopeRegistry.shared.isCurrent(credential)
+                            && LegacyWatchOwnership.applicationEpochIsCurrent(applicationEpoch)
+                            && (owner.map { LegacyWatchOwnership.applicationEpochIsCurrent($0.applicationEpoch) && $0.account == credential } ?? true)
+                        if firstRun {
+                            _ = self.clearAddonSubtitlePreparation(presentationID: presentation.id, url: sub.url)
+                        }
+                        guard mayPublish else { done(false); self.refreshAddonSubtitleRows(); return }
+                        done(result.succeeded)
                         if case .selectedWithoutAlignment = result {
                             self.addedSubURLs.insert(sub.url)
-                            self.applyCurrentSubtitleDelayIfReady(force: false)
                             self.subtitlePoolRequests.invalidate()
                             self.fetchPooledSubtitles()
-                        } else if self.subDelay == 0 {
-                            self.pooledSeededOffset = true
-                            self.subDelay = 0
-                            self.subtitleDelayAppliedLoadToken = load
-                        } else {
-                            self.applyCurrentSubtitleDelayIfReady(force: false)
                         }
                         // Successful UI completion does not revoke the source permit held by the engine.
-                    }
-                    if !automatic, let message = result.failureMessage { self.showEngineNote(message) }
-                    self.refreshAddonSubtitleRows()
-                }
-                if self.subtitleAlignmentPresentation?.id == presentation.id {
-                    self.subtitleAlignmentPresentation?.requestGeneration = request
-                    self.addonSubtitlePreparationTask = nil
-                }
-            }
-    }
-
-    private func alignAddonSubtitle(_ sub: AddonSubtitle) {
-        invalidateSubtitleAlignmentPresentation()
-        guard subtitleLoadingURL == nil, let player = coordinator.player else { return }
-        guard let load = player.activeLoadToken else {
-            showEngineNote(PlayerSubtitleAlignmentResult.unavailable.failureMessage ?? "")
-            return
-        }
-        let target = playbackMutationTarget
-        guard target.stillOwnsCurrentContext(core: core) else {
-            showEngineNote(PlayerSubtitleAlignmentResult.superseded.failureMessage ?? "")
-            return
-        }
-        guard let loadLifetime = player.captureSubtitleContributionLoad(for: load),
-              let revision = player.subtitleAlignmentRevision,
-              let applicationEpoch = LegacyWatchOwnership.captureApplicationEpoch() else {
-            showEngineNote(PlayerSubtitleAlignmentResult.unavailable.failureMessage ?? "")
-            return
-        }
-        let credential = CredentialScopeRegistry.shared.capture()
-        guard let owner = PlayerSubtitleAlignmentOwner.capture(core: core, target: target),
-              owner.applicationEpoch == applicationEpoch, owner.account == credential else {
-            showEngineNote(PlayerSubtitleAlignmentResult.superseded.failureMessage ?? "")
-            return
-        }
-        let video = curMeta?.videoId
-        userPickedSubtitle = true
-        let presentation = SubtitleAlignmentPresentationRequest(player: player, url: sub.url)
-        subtitlePresentationEpoch = presentation.id
-        subtitleAlignmentPresentation = presentation
-        subtitlePoolRequests.invalidate()
-        subtitleLoadingURL = sub.url
-        refreshAddonSubtitleRows()
-        startAddonSubtitlePreparation(sub, presentation: presentation, player: player, load: load,
-            loadLifetime: loadLifetime, revision: revision, target: target, owner: owner,
-            videoID: video, credential: credential, applicationEpoch: applicationEpoch,
-            failure: {
-                self.showEngineNote(PlayerSubtitleAlignmentResult.failed.failureMessage ?? "")
-            }) { source, cancellation in
-                let request = player.alignLocalExternalSubtitle(source,
-                    title: sub.displayTitle, lang: sub.lang, owner: owner,
-                    expectedLoad: load, expectedRevision: revision) { result in
-                    guard self.subtitleAlignmentPresentation?.id == presentation.id else { return }
-                    let mayPublish = !cancellation.isCancelled
-                        && player === self.coordinator.player
-                        && self.permitsSubtitlePublication(loadToken: load, videoID: video,
-                            presentationID: presentation.id)
-                        && loadLifetime.isCurrent
-                        && target.stillOwnsCurrentContext(core: self.core)
-                        && CredentialScopeRegistry.shared.isCurrent(credential)
-                        && LegacyWatchOwnership.applicationEpochIsCurrent(applicationEpoch)
-                        && owner.applicationEpoch == applicationEpoch
-                        && owner.account == credential
-                    guard self.clearAddonSubtitlePreparation(presentationID: presentation.id, url: sub.url) else { return }
-                    guard mayPublish else { self.refreshAddonSubtitleRows(); return }
-                    if let message = result.failureMessage { self.showEngineNote(message) }
-                    self.refreshAddonSubtitleRows()
-                }
-                if self.subtitleAlignmentPresentation?.id == presentation.id {
-                    if let request {
-                        self.subtitleAlignmentPresentation?.requestGeneration = request
-                        self.addonSubtitlePreparationTask = nil
-                    } else {
-                        _ = self.clearAddonSubtitlePreparation(presentationID: presentation.id, url: sub.url)
+                        if firstRun, !automatic, let message = result.failureMessage {
+                            self.showEngineNote(message)
+                        }
                         self.refreshAddonSubtitleRows()
                     }
+                    if self.subtitleAlignmentPresentation?.id == presentation.id {
+                        self.subtitleAlignmentPresentation?.requestGeneration = request
+                        self.addonSubtitlePreparationTask = nil
+                    }
                 }
+                let mounted: @MainActor () -> Void = { self.releaseSubtitleLoading(marker) }
+                let permits: @MainActor () -> Bool = {
+                    self.permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
+                }
+                let prepare = self.subtitleTimingPreparedMount(player: player, title: sub.displayTitle, lang: sub.lang,
+                                                               permits: permits)
+                let candidates: SubtitleCandidateProvider = {
+                    SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang, addon: self.addonSubs,
+                        pooled: self.pooledSubs, communityContentKey: self.communityContentKey, player: player, load: load)
+                }
+                self.subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .addon,
+                    url: source.identityURL.absoluteString, mount: mount, onMounted: mounted,
+                    prepare: prepare, cues: source.subtitleTimingCues, language: sub.lang, candidates: candidates)
             }
     }
 
@@ -9375,10 +9604,6 @@ struct TVPlayerView: View {
         ) else { return }
         guard let contentKey = communityContentKey else { return }
         establishSubtitleTimingScopeIfAvailable()
-        if appliedAutoTracks {
-            restoreSubtitleTimingOffsetIfReady()
-            applyCurrentSubtitleDelayIfReady(force: false)
-        }
         refreshSubFingerprint()
         let fp = subFingerprint
         let poolTimingScope = SubtitleTimingScope(contentKey: contentKey, releaseFingerprint: fp)
@@ -9410,114 +9635,33 @@ struct TVPlayerView: View {
             // The pooled list can land AFTER autoSelectTracks already ran (and after an empty add-on list): give
             // the language-chain auto-select its turn on these candidates too (guards above keep it safe).
             autoSelectAddonSubtitleIfNeeded()
-            // P3 seed: remember the community-learned offset once. Apply it only when the active subtitle path
-            // advertises live delay support (all libmpv subtitles, or AVPlayer's external cue overlay).
+            // P3 seed: offer the community-learned offset to the timing coordinator, which shows it only where no
+            // automatic correction applies (held while checking, ignored after a correction; rule 3).
             let timingGenerationMatches = capturedTimingGeneration == subtitleTimingGeneration
-            if let poolTimingScope, !pooledSeededOffset,
+            if let poolTimingScope,
                poolTimingScope == SubtitleTimingScope(
                    contentKey: communityContentKey,
                    releaseFingerprint: subFingerprint
                ),
                timingGenerationMatches,
-               subtitleAlignmentPresentation == nil,
-               subDelay == 0,
                let offsetMs = result.offsetMs,
                offsetMs != 0 {
-                pooledSeededOffset = true
-                let seconds = (Double(offsetMs) / 1000.0 * 10).rounded() / 10
-                subDelay = seconds
-                applyCurrentSubtitleDelayIfReady(force: false)
-                VXProbe.log("subs", "subs sync \(seconds)s (community seed)")
+                bindSubtitleTiming()
+                subtitleTiming.communityShiftArrived(ms: offsetMs)
+                VXProbe.log("subs", "community timing offered offset=\(offsetMs)ms")
             }
             if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
         }
     }
 
-    /// P2: load a pooled subtitle into the player, reusing the exact external-subtitle path (download to a
-    /// local file, then mpv `sub-add`). Shows the shared Loading… row state. Fail-soft.
+    /// P2: load a pooled subtitle into the player. Every community pick takes the automatic path, so the timing
+    /// coordinator checks and corrects a manual pick too (design section 7). `auto`: a background
+    /// language-chain pick (autoSelectAddonSubtitleIfNeeded tier 2), which stays quiet on failure.
     private func selectPooledSubtitle(_ sub: SubtitlePoolClient.PooledSubtitle, auto: Bool = false) {
-        if auto || isAetherEngineActive { selectAutomaticPooledSubtitle(sub, reportFailure: !auto); return }
-        invalidateSubtitleAlignmentPresentation()
-        guard subtitleLoadingURL == nil, communityContentKey == sub.contentKey,
-              MoatConsent.contributeAndConsume,
-              VortXSyncManager.shared.isSignedIn else { return }
-        let marker = sub.url.absoluteString
-        let downloadID = subtitlePoolRequests.beginDownload()
-        let subtitlePresentationID = subtitlePresentationEpoch
-        subtitleLoadingURL = marker
-        if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
-        Task { @MainActor in
-            guard subtitlePresentationEpoch == subtitlePresentationID,
-                  subtitlePoolRequests.ownsDownload(downloadID) else { return }
-            // The pool-hosted sub TEXT is moat-gated too, so pass the same account flag the fetch used.
-            let signedIn = VortXSyncManager.shared.isSignedIn
-            let publicationFence = SubtitlePoolClient.PublicationFence(contentKey: sub.contentKey)
-            let downloaded = await SubtitlePoolClient.download(sub, isSignedIn: signedIn)
-            guard subtitlePresentationEpoch == subtitlePresentationID else {
-                _ = subtitlePoolRequests.finishDownload(downloadID)
-                return
-            }
-            let mayPublishDownload = publicationFence.permits(
-                currentContentKey: communityContentKey,
-                isSignedIn: VortXSyncManager.shared.isSignedIn
-            )
-            guard mayPublishDownload else {
-                if subtitlePoolRequests.finishDownload(downloadID) {
-                    subtitleLoadingURL = nil
-                    if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
-                }
-                return
-            }
-            guard let localURL = downloaded else {
-                if subtitlePoolRequests.finishDownload(downloadID) {
-                    subtitleLoadingURL = nil
-                    if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
-                }
-                // Honest failure on a manual pick; the automatic tier-2 pick stays silent (mirrors iOS).
-                if !auto { showEngineNote(String(localized: "Subtitle failed to load")) }
-                return
-            }
-            guard let externalID = subtitlePoolRequests.beginExternal(after: downloadID) else { return }
-            let title = pooledLabel(sub)
-            // The engine can vanish DURING the await above (demote/switch render gap): an optional-chained
-            // call would swallow the completion and strand the Loading… latch, so unlatch, close the
-            // request ledger entry, and revert.
-            guard let player = coordinator.player else {
-                if subtitlePoolRequests.finishExternal(externalID) {
-                    subtitleLoadingURL = nil
-                    if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
-                }
-                return
-            }
-            let subtitleLoadToken = player.activeLoadToken
-            let subtitleVideoID = curMeta?.videoId
-            player.addExternalSubtitle(url: localURL.absoluteString, title: title, lang: sub.lang) { ok in
-                let mayPublishExternal = publicationFence.permits(
-                    currentContentKey: communityContentKey,
-                    isSignedIn: VortXSyncManager.shared.isSignedIn
-                )
-                let loadStillCurrent = permitsSubtitlePublication(
-                    loadToken: subtitleLoadToken, videoID: subtitleVideoID, presentationID: subtitlePresentationID
-                )
-                guard mayPublishExternal, loadStillCurrent else {
-                    if subtitlePoolRequests.finishExternal(externalID) {
-                        subtitleLoadingURL = nil
-                        if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
-                    }
-                    return
-                }
-                guard subtitlePoolRequests.finishExternal(externalID) else { return }
-                subtitleLoadingURL = nil
-                // Same still-live-engine gate as the add-on rows: never record an add the live engine never saw.
-                if ok, player === coordinator.player { addedPooledIDs.insert(sub.id) }
-                else if !ok, !auto { showEngineNote(String(localized: "Subtitle failed to load")) }
-                if ok, player === coordinator.player {
-                    applyCurrentSubtitleDelayIfReady(force: false)
-                }
-                if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
-                VXProbe.event("subs", "subs selected \(langName(sub.lang)) (community ok=\(ok))")
-            }
+        if !auto {
+            invalidateSubtitleAlignmentPresentation()
         }
+        selectAutomaticPooledSubtitle(sub, reportFailure: !auto)
     }
 
     /// Preferred-language pool selection preserves the exact pre-download decision. The pool
@@ -9526,8 +9670,8 @@ struct TVPlayerView: View {
         guard subtitleLoadingURL == nil, communityContentKey == sub.contentKey,
               MoatConsent.contributeAndConsume, VortXSyncManager.shared.isSignedIn,
               let player = coordinator.player, let load = player.activeLoadToken else { return }
-        restoreSubtitleTimingOffsetIfReady()
-        applyCurrentSubtitleDelayIfReady(force: false)
+        bindSubtitleTiming()
+        let subtitleKey = SubtitleTimingCoordinator.poolKey(id: String(sub.id))
         guard let revision = player.subtitleAlignmentRevision else { return }
         let owner = PlayerSubtitleAlignmentOwner.capture(core: core, target: playbackMutationTarget)
         guard !(player is MPVMetalViewController) || owner != nil else { return }
@@ -9579,35 +9723,58 @@ struct TVPlayerView: View {
                 return // Manual current failures report once; automatic fallback and superseded requests stay quiet.
             }
             guard let external = subtitlePoolRequests.beginExternal(after: download) else { return }
-            let request = player.selectLocalExternalSubtitleAutomatically(source,
-                title: pooledLabel(sub), lang: sub.lang, owner: owner,
-                expectedLoad: load, expectedRevision: revision) { result in
-                guard subtitleAlignmentPresentation?.id == presentation.id,
-                      subtitlePoolRequests.finishExternal(external) else { return }
-                subtitleAlignmentPresentation = nil
-                subtitleLoadingURL = nil
+            // As for add-on picks: the first run finishes this pick's download request; a later run (back to
+            // automatic) needs only this pick to still own the player, the load and the subtitle presentation.
+            let mount: SubtitleTimingMountAction = { attempt, done in
                 guard player === coordinator.player,
-                      permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id),
-                      playbackMutationTarget.stillOwnsCurrentContext(core: core),
-                      owner.map({ LegacyWatchOwnership.applicationEpochIsCurrent($0.applicationEpoch) }) ?? true,
-                      fence.permits(currentContentKey: communityContentKey,
-                        isSignedIn: VortXSyncManager.shared.isSignedIn) else { if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }; return }
-                if result.succeeded {
-                    addedPooledIDs.insert(sub.id)
-                    if case .aligned = result, subDelay == 0 {
-                        pooledSeededOffset = true
-                        subtitleDelayAppliedLoadToken = load
-                    } else {
-                        applyCurrentSubtitleDelayIfReady(force: false)
-                    }
-                } else if reportFailure, case .failed = result {
-                    showEngineNote(result.failureMessage ?? String(localized: "Subtitle failed to load"))
+                      permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id) else {
+                    done(false)
+                    return
                 }
-                if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
+                let request = mountTimedLocalSubtitle(source, subtitleKey: subtitleKey, title: pooledLabel(sub),
+                    lang: sub.lang, owner: owner, load: load, player: player,
+                    attempt: attempt) { result in
+                    let firstRun = subtitleAlignmentPresentation?.id == presentation.id
+                    if firstRun {
+                        guard subtitlePoolRequests.finishExternal(external) else { done(false); return }
+                        subtitleAlignmentPresentation = nil
+                        if subtitleLoadingURL == marker { subtitleLoadingURL = nil }
+                    }
+                    guard player === coordinator.player,
+                          permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id),
+                          playbackMutationTarget.stillOwnsCurrentContext(core: core),
+                          owner.map({ LegacyWatchOwnership.applicationEpochIsCurrent($0.applicationEpoch) }) ?? true,
+                          fence.permits(currentContentKey: communityContentKey,
+                            isSignedIn: VortXSyncManager.shared.isSignedIn) else {
+                        done(false)
+                        if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
+                        return
+                    }
+                    done(result.succeeded)
+                    if result.succeeded {
+                        addedPooledIDs.insert(sub.id)
+                    } else if firstRun, reportFailure, case .failed = result {
+                        showEngineNote(result.failureMessage ?? String(localized: "Subtitle failed to load"))
+                    }
+                    if showOptions, panelShowsSubtitleList { refreshPanelRowsPreservingAccessibilityFocus() }
+                }
+                if subtitleAlignmentPresentation?.id == presentation.id {
+                    subtitleAlignmentPresentation?.requestGeneration = request
+                }
             }
-            if subtitleAlignmentPresentation?.id == presentation.id {
-                subtitleAlignmentPresentation?.requestGeneration = request
+            let mounted: @MainActor () -> Void = { releaseSubtitleLoading(marker) }
+            let permits: @MainActor () -> Bool = {
+                permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
             }
+            let prepare = subtitleTimingPreparedMount(player: player, title: pooledLabel(sub), lang: sub.lang,
+                                                      permits: permits)
+            let candidates: SubtitleCandidateProvider = {
+                SubtitleTimingGates.candidates(failedKey: subtitleKey, language: sub.lang, addon: addonSubs,
+                    pooled: pooledSubs, communityContentKey: communityContentKey, player: player, load: load)
+            }
+            subtitleTiming.didMount(subtitleKey: subtitleKey, kind: .pool, url: source.identityURL.absoluteString,
+                                    mount: mount, onMounted: mounted, prepare: prepare, cues: source.subtitleTimingCues,
+                                    language: sub.lang, candidates: candidates)
         }
     }
 
@@ -9615,11 +9782,9 @@ struct TVPlayerView: View {
     /// are just "subtitles" with a subtle community provenance shown in the row detail.
     private func pooledLabel(_ sub: SubtitlePoolClient.PooledSubtitle) -> String { langName(sub.lang) }
 
-    /// P3 capture: debounce a manual sync change, then submit the learned offset to the pool. Works on BOTH
-    /// engines now: on libmpv it is the `sub-delay`, on AVPlayer it is the offset applied to VortX's own
-    /// external-subtitle overlay (add-on/pooled srt/vtt) - the same signed cue offset for this fingerprint.
-    /// Gated + fail-soft inside the client.
-    private func captureSubOffset() {
+    /// P3 capture: debounce a hand timing the timing machine allows to be shared (a plain value on the original
+    /// file, H2), then submit it to the pool. Gated + fail-soft inside the client.
+    private func captureSubOffset(_ seconds: Double) {
         guard let capturedContentKey = communityContentKey,
               let capturedFingerprint = subFingerprint else { return }
         guard let capturedTimingScope = SubtitleTimingScope(
@@ -9627,8 +9792,7 @@ struct TVPlayerView: View {
                   releaseFingerprint: capturedFingerprint
               ) else { return }
         offsetCaptureTask?.cancel()
-        let delaySeconds = subDelay
-        guard delaySeconds.isFinite, abs(delaySeconds) <= 120 else { return }
+        guard seconds.isFinite, abs(seconds) <= SubtitleTimingContract.HAND_MAX_ABS_S else { return }
         let capturedTimingGeneration = subtitleTimingGeneration
         offsetCaptureTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(1500))
@@ -9638,7 +9802,7 @@ struct TVPlayerView: View {
                       contentKey: communityContentKey,
                       releaseFingerprint: subFingerprint
                   ) else { return }
-            let offsetMs = Int((delaySeconds * 1000).rounded())
+            let offsetMs = Int((seconds * 1000).rounded())
             await SubtitlePoolClient.postOffset(contentKey: capturedContentKey, lang: "",
                                                 fingerprint: capturedFingerprint, offsetMs: offsetMs)
         }
@@ -10914,7 +11078,7 @@ struct TVPlayerView: View {
         invalidateSubtitlePresentationForReplacement()
         subtitlePoolRequests.invalidate(); subtitleLoadingURL = nil
         embeddedContributionTask?.cancel(); embeddedContributionTask = nil
-        addedPooledIDs = []; pooledSeededOffset = false; embeddedUploadDone = false
+        addedPooledIDs = []; embeddedUploadDone = false
         markedWatched = false
         autoAddedThisPlayback = false
         upNextSuppressed = false; upNextWantsCredits = false
@@ -11135,7 +11299,7 @@ struct TVPlayerView: View {
                 curIsLive = isLiveMeta(newMeta) && !curIsTorrent
                 curURL = pre.url
                 curDebridRef = pre.debridRef
-                coordinator.player?.setSubDelay(0)
+                startPendingSubtitleTimingLoad()
                 torrentWarmupsUsed = 0; torrentStatus = nil; stallRecoveries = 0
                 if let oldHash = leavingHash, oldHash != pre.stream.infoHash?.lowercased() {
                     closeTorrent(hash: oldHash)
@@ -11294,7 +11458,7 @@ struct TVPlayerView: View {
                         for: newMeta,
                         stream: s
                     )
-                    coordinator.player?.setSubDelay(0)
+                    startPendingSubtitleTimingLoad()
                     if let oldHash = leavingHash, oldHash != s.infoHash?.lowercased() {
                         closeTorrent(hash: oldHash)
                     }
@@ -12224,7 +12388,7 @@ struct TVPlayerView: View {
         refindTask?.cancel(); refindTask = nil; refinding = false   // a settling re-find must not retry into a left player
         directResumeSourceTask?.cancel(); directResumeSourceTask = nil
         directResumeSourceGeneration = UUID()
-        flushPendingSubOffsetSave()   // a debounced sync nudge must survive the viewer pressing Back immediately
+        subtitleTiming.endPlayback()   // writes a debounced hand timing at once and removes the load's subtitle files
         invalidateEpisodeResolution()
         eofFrozenAtTerminal = false; terminalAdvanceDeadlineTask?.cancel(); terminalAdvanceDeadlineTask = nil
         invalidateNextEpisodePreparation(reason: "playback exit")
@@ -12519,6 +12683,7 @@ struct TVPlayerView: View {
         // Retire any countdown accumulated against the old playhead before issuing a user or automatic seek;
         // cancellation/completion memory remains keyed to this media identity in the policy state.
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+        subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let sharesUserSeek = ["restart", "scrub", "skip", "chapter", "system-seek"].contains(reason)
         if handleDeferredResumeUserSeek(.absolute(target)) {
             if sharesUserSeek { shareWatchPartyControl("seek", at: target) }
@@ -12536,6 +12701,7 @@ struct TVPlayerView: View {
 
     private func seek(_ delta: Double) {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
+        subtitleTiming.playbackSeeked()
         let partyTarget = currentTime.isFinite && delta.isFinite ? max(0, currentTime + delta) : Double.nan
         if handleDeferredResumeUserSeek(.relative(delta)) {
             shareWatchPartyControl("seek", at: partyTarget)
@@ -13054,7 +13220,7 @@ struct TVPlayerView: View {
     /// onAppear) does the hiding, so a remote press here is just a Date assignment, not
     /// a Task cancel-and-recreate 6-8 times a second during held-key navigation.
     private func scheduleHide() {
-        hideDeadline = Date().addingTimeInterval(8)
+        hideDeadline = Date().addingTimeInterval(Self.controlsAutoHideSeconds)
     }
 
     /// The one hide loop. Polls twice a second; hides the bar once the deadline passes
@@ -13273,7 +13439,7 @@ struct TVPlayerView: View {
             items.append(contentsOf: panelRows.map { row in
                 let opensSubmenu = row.detail == "›" || row.detail.hasSuffix(" ›")
                 let value = row.detail.isEmpty || opensSubmenu ? nil : row.detail
-                var traits: UIAccessibilityTraits = row.isHeader ? .header : .button
+                var traits: UIAccessibilityTraits = row.isStatus ? .staticText : row.isHeader ? .header : .button
                 if row.isSelected { traits.insert(.selected) }
                 if !row.isEnabled { traits.insert(.notEnabled) }
                 return .init(

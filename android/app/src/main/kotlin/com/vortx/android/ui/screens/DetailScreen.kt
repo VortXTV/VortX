@@ -158,6 +158,7 @@ import com.vortx.android.ui.viewmodel.StremioXViewModelFactory
 import com.vortx.android.ui.viewmodel.detailAudioLanguageOptions
 import com.vortx.android.ui.viewmodel.resolveRelatedDetailTitle
 import com.vortx.android.ui.viewmodel.rememberReplacingViewModelStoreOwner
+import com.vortx.android.usenet.UsenetReleaseMemory
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -207,6 +208,7 @@ fun DetailScreen(
 ) {
     val metaState by viewModel.meta.collectAsStateWithLifecycle()
     val streamsState by viewModel.streams.collectAsStateWithLifecycle()
+    val releaseMemory by viewModel.releaseMemory.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
     val selectedEpisodeId by viewModel.selectedEpisodeId.collectAsStateWithLifecycle()
     val episodeBrowseAnchor by viewModel.episodeBrowseAnchor.collectAsStateWithLifecycle()
@@ -733,6 +735,7 @@ fun DetailScreen(
                         SurfaceCard(modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge)) {
                             SourcesSection(
                                 state = streamsState,
+                                releases = releaseMemory,
                                 quickFilterScope = viewModel to selectedEpisodeId,
                                 currentCacheRevision = maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value),
                                 resolving = resolving,
@@ -2209,6 +2212,7 @@ private val sourceSortOptions: List<Pair<String, String>> = listOf(
 @Composable
 private fun SourcesSection(
     state: UiState<List<StreamGroup>>,
+    releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
     resolving: Boolean,
@@ -2472,6 +2476,7 @@ private fun SourcesSection(
                             val rowMenuIdentity = sourceRowMenuIdentity(group, source)
                             StreamRowWithPinMenu(
                                 source = source,
+                                release = StreamRanking.releaseLabel(source, releases),
                                 pinned = pinned,
                                 resolving = resolving,
                                 pin = pin,
@@ -2559,13 +2564,16 @@ private fun SourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onT
 }
 
 /// One source row plus its long-press pin/download menu, extracted from [SourcesSection] so the grouped
-/// windowed loop stays legible. DET-8: the row also lights a prominent cached badge (from the ranker's
-/// [StreamRanking.isCachedSource]) and, for a torrent, a seeders count (from [StreamRanking.seedersForSort]),
-/// display-only over the existing ranker helpers; the plain "Cached" flavour tag is dropped when the
-/// prominent badge shows so a cached row reads as one badge, not two.
+/// windowed loop stays legible. Everything the row draws besides the add-on's own text comes from one
+/// [StreamRanking.rowFacts] reading, display only: the quality pill, the cached badge (cream on the accent
+/// tint, never for the viewer's own media server), the range and audio pills, and the quiet facts line
+/// (class, codec, Direct, size, the display seeder count on torrents, language codes). Screen readers hear
+/// the same facts spelled out through [StreamRanking.spokenRowFacts].
 @Composable
 private fun StreamRowWithPinMenu(
     source: StreamSource,
+    // What this device remembers about the usenet release, read by the caller from the list state it renders.
+    release: String?,
     pinned: Boolean,
     resolving: Boolean,
     pin: DetailViewModel.PinUi,
@@ -2581,23 +2589,26 @@ private fun StreamRowWithPinMenu(
     // SET-10: compact source rows (Apple `vortx.streams.compactLabels`). Additive default keeps callers unchanged.
     compact: Boolean = false,
 ) {
-    val cached = StreamRanking.isCachedSource(source)
-    val seeders = StreamRanking.seedersForSort(source).takeIf { source.isTorrent && it >= 0 }
-    val flavorTags = StreamRanking.flavorTags(source).filter { !(it == "Cached" && cached) }
+    // One reading per row (pills, facts line, spoken facts); recomputed only when the source or the
+    // installed preference reading changes, so scrolling never re-parses release names.
+    val reading = StreamRanking.reading()
+    val facts = remember(source, reading) { StreamRanking.rowFacts(source, reading) }
+    val spokenFacts = remember(facts) { StreamRanking.spokenRowFacts(facts) }
     Box {
         SourceRow(
             addon = source.addon,
             title = source.title,
             description = source.description,
-            quality = StreamRanking.qualityLabel(source),
+            quality = facts.quality,
             isTorrent = source.isTorrent,
-            flavorTags = flavorTags,
-            size = StreamRanking.sizeText(source),
+            pills = facts.pills,
+            facts = facts.facts,
+            spokenFacts = spokenFacts,
             enabled = !resolving,
             pinned = pinned,
-            cached = cached,
-            seeders = seeders,
+            cached = facts.showsCached,
             compact = compact,
+            release = release,
             onClick = { onPlay(source) },
             onLongClick = onOpenMenu,
         )

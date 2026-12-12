@@ -45,15 +45,22 @@ NATIVE_BETA12_TAG = "v0.5.6-beta.12"
 NATIVE_BETA13_TAG = "v0.5.6-beta.13"
 NATIVE_BETA14_TAG = "v0.5.6-beta.14"
 NATIVE_BETA15_TAG = "v0.5.6-beta.15"
+# 0.5.8 Beta 1 is the first hosted beta on a newer engine pin. Every earlier tag keeps NATIVE_BETA7_ENGINE.
+NATIVE_058_BETA1_TAG = "v0.5.8-beta.1"
+NATIVE_058_ENGINE = "4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac"
 # Final tag -> exact build tag, cross-platform build, local preflight receipt mode.
 PROTECTED_RELEASES = {
     NATIVE_BETA12_TAG: ("v0.5.6-beta.12-candidate.3", "283", "beta12-candidate-preflight"),
     NATIVE_BETA13_TAG: ("v0.5.6-beta.13-candidate.1", "285", "beta13-candidate-preflight"),
     NATIVE_BETA14_TAG: ("v0.5.6-beta.14-candidate.2", "293", "beta14-candidate-preflight"),
     NATIVE_BETA15_TAG: ("v0.5.6-beta.15-candidate.6", "301", "beta15-candidate-preflight"),
+    # Candidate 1 was cancelled and candidate 2 failed its tvOS build. Only candidate 3 can back Build 303.
+    NATIVE_058_BETA1_TAG: ("v0.5.8-beta.1-candidate.3", "303", "beta058-1-candidate-preflight"),
 }
-NATIVE_BACKUP_CAS_TAGS = (NATIVE_BETA13_TAG, NATIVE_BETA14_TAG, NATIVE_BETA15_TAG)
-NATIVE_ACCOUNT_REGRESSION_TAGS = (NATIVE_BETA14_TAG, NATIVE_BETA15_TAG)
+NATIVE_BACKUP_CAS_TAGS = (NATIVE_BETA13_TAG, NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, NATIVE_058_BETA1_TAG)
+NATIVE_ACCOUNT_REGRESSION_TAGS = (NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, NATIVE_058_BETA1_TAG)
+# Tags whose Apple build runs the Beta 15 update, trailer, short history and host preference gates.
+BETA15_APPLE_TAGS = (NATIVE_BETA15_TAG, NATIVE_058_BETA1_TAG)
 NATIVE_TAGS = (NATIVE_BETA7_TAG, NATIVE_BETA11_TAG, *PROTECTED_RELEASES)
 NATIVE_TARGETS = ("VortXiOSNative", "VortXMac", "VortXTV", "VortXTopShelf", "VortXTVLite")
 NATIVE_TAG_TARGETS = {tag: NATIVE_TARGETS + (() if tag == NATIVE_BETA7_TAG else ("VortXAetherKit",)) for tag in NATIVE_TAGS}
@@ -198,13 +205,28 @@ BETA15_ANDROID_SUITES = BETA14_ANDROID_SUITES + tuple("com.vortx.android." + nam
     "player.PlayerRecoveryParityTest",
     "engine.NativeDurableWatchReceiptJniTest",
 ))
+# 0.5.8 Beta 1 runs the 0.5.7 protected regression set: Beta 15's suites plus the TV player exit contract.
+BETA058_ANDROID_SUITES = BETA15_ANDROID_SUITES + ("com.vortx.android.player.PlayerTvExitContractTest",)
 ANDROID_DRAFT_STEP = "Create or append to the draft release"
+# AetherEngine 7.53.0 and LibDovi 2.1.0 (verify-protected-apple-aether.py AETHER_7_53): the frozen Aether receipt
+# of the published tags, 0.5.6 Beta 12 through 0.5.7.
 BETA12_AETHER_PACKAGES = {
     "aetherengine": {"version": "7.53.0", "revision": "4a82484b256deb70a2ae80d6923707d1fe54c6e7",
                      "location": "https://github.com/superuser404notfound/AetherEngine"},
     "libdovi": {"version": "2.1.0", "revision": "0d7cce1d6836a30d13a3a2326e50a153af53f014",
                 "location": "https://github.com/superuser404notfound/LibDovi"},
 }
+# 0.5.8 Beta 1 (verify-protected-apple-aether.py AETHER_7_53_GRAPH for refs/tags/v0.5.8-beta.1-candidate.3): the
+# same engine, with every package the AetherEngine 7.53.0 graph resolves held to its exact commit and repository.
+# LibTrueHD sits behind the TrueHDObjectAudio trait, which is off, and is reviewed absent only.
+BETA058_AETHER_PACKAGES = {
+    **BETA12_AETHER_PACKAGES,
+    "ffmpegbuild": {"version": "3.11.1", "revision": "6b5d084664234649c258248d16111dbac64684be",
+                    "location": "https://github.com/superuser404notfound/FFmpegBuild"},
+    "smbclient": {"version": "0.3.1", "revision": "e636c2b2458930770932a36d311ec9d478575b90",
+                  "location": "https://github.com/kishikawakatsumi/SMBClient"},
+}
+BETA058_AETHER_TRAIT_GATED = {"libtruehd": "absent"}
 BETA12_AETHER_APPS = {"tvos-simulator": ("tvos", "simulator"), "ios-simulator": ("ios", "simulator"),
     "tvos": ("tvos", ""), "tvos-lite": ("tvos", ""), "ios": ("ios", ""), "macos": ("macos", "")}
 BETA12_AETHER_BINARIES = {"VortXAetherKit", "AetherLibavcodec", "AetherLibavfilter", "AetherLibavformat",
@@ -228,6 +250,14 @@ BETA12_JNI_SUBSET = {
 }
 BETA12_JNI_TOTAL = sum(BETA12_JNI_CLASSES.values())
 BETA12_REAL_JNI = sum(BETA12_JNI_SUBSET.values())
+# 0.5.8 Beta 1 runs two more real JNI backup reconcile classes in scripts/test-android-native-sync-host.sh;
+# every case in both is real JNI. The Beta 12 table stays the contract of every earlier protected tag.
+BETA058_JNI_ADDED = {
+    "com.vortx.android.sync.HouseholdOnlyBackupReconcileJniTest": 6,
+    "com.vortx.android.sync.AppleShapedBackupReconcileJniTest": 3,
+}
+BETA058_JNI_CLASSES = {**BETA12_JNI_CLASSES, **BETA058_JNI_ADDED}
+BETA058_JNI_SUBSET = {**BETA12_JNI_SUBSET, **BETA058_JNI_ADDED}
 
 
 def require(ok, message):
@@ -375,6 +405,8 @@ def build_tag(tag):
 
 def expected_engine(tag):
     # Exact reviewed tag interpretation, never a caller-supplied/fallback engine pin.
+    if tag == NATIVE_058_BETA1_TAG:
+        return NATIVE_058_ENGINE
     if tag in NATIVE_TAGS:
         return NATIVE_BETA7_ENGINE
     if tag == "v0.5.6-beta.2":
@@ -383,6 +415,24 @@ def expected_engine(tag):
     # same reviewed engine.
     require(tag in ("v0.5.6-beta.3", "v0.5.6-beta.4", "v0.5.6-beta.5", "v0.5.6-beta.6"), "no reviewed native engine pin for this beta tag")
     return ENGINE
+
+
+def jni_tables(tag):
+    """Exact hosted Android JNI roster for a protected tag: classes, real JNI subset, executed and real totals."""
+    classes, subset = ((BETA058_JNI_CLASSES, BETA058_JNI_SUBSET) if tag == NATIVE_058_BETA1_TAG
+                       else (BETA12_JNI_CLASSES, BETA12_JNI_SUBSET))
+    return classes, subset, sum(classes.values()), sum(subset.values())
+
+
+def aether_resolutions(tag):
+    """Every exact Aether resolution a protected tag admits: (packages, traitGatedPackages or None).
+
+    The published tags keep their frozen two-pin receipt with no traitGatedPackages record. 0.5.8 Beta 1 binds
+    the whole AetherEngine 7.53.0 graph and records LibTrueHD absent; nothing else passes for it.
+    """
+    if tag == NATIVE_058_BETA1_TAG:
+        return ((BETA058_AETHER_PACKAGES, BETA058_AETHER_TRAIT_GATED),)
+    return ((BETA12_AETHER_PACKAGES, None),)
 
 
 def check_tag(tag, source):
@@ -424,7 +474,7 @@ def source_contract(root, source, version, tag):
     tools = TOOLS
     if tag in PROTECTED_RELEASES:
         tools += BETA12_TOOLS
-    if tag == NATIVE_BETA15_TAG:
+    if tag in BETA15_APPLE_TAGS:
         tools += BETA15_APPLE_TOOLS
     for relative in tools:
         recorded = subprocess.check_output(["git", "-C", str(root), "show", f"{source}:{relative}"])
@@ -494,7 +544,7 @@ def job_contract(lane, tag):
     if tag in NATIVE_ACCOUNT_REGRESSION_TAGS:
         required += (("Verify protected Apple legacy archive recovery",) if lane == "apple"
                      else (BETA14_ANDROID_REGRESSIONS,))
-    if tag == NATIVE_BETA15_TAG and lane == "apple":
+    if tag in BETA15_APPLE_TAGS and lane == "apple":
         required += (BETA15_APPLE_UPDATE, BETA15_APPLE_TRAILER, BETA15_APPLE_SHORT_HISTORY)
     return required, skipped
 
@@ -598,7 +648,8 @@ def unique_step_marker(log, step, prefix, pattern):
 
 def android_regression_proof(log, step, tag):
     suites = {}
-    expected_suites = {NATIVE_BETA14_TAG: BETA14_ANDROID_SUITES, NATIVE_BETA15_TAG: BETA15_ANDROID_SUITES}[tag]
+    expected_suites = {NATIVE_BETA14_TAG: BETA14_ANDROID_SUITES, NATIVE_BETA15_TAG: BETA15_ANDROID_SUITES,
+                       NATIVE_058_BETA1_TAG: BETA058_ANDROID_SUITES}[tag]
     for suite in expected_suites:
         prefix = f"Verified protected Android regression: {suite} "
         pattern = re.escape(prefix) + r"\(([1-9][0-9]{0,3}) cases\); XML SHA256 ([0-9a-f]{64})"
@@ -680,16 +731,17 @@ def protected_android_gate(contents, tag, source):
             host.get("toolchain") == "nightly-2026-07-19" and host.get("hostTarget") == "x86_64-unknown-linux-gnu" and
             all(accepted.get(key) == value for key, value in host.items()), "Android host JNI identity differs")
     library, source_inputs = sha(host["librarySha256"]), sha(host["sourceInputsSha256"])
+    classes, subset, executed, real = jni_tables(tag)
     require(accepted.get("postRuntimeLibrarySha256") == library and accepted.get("postRuntimeSourceInputsSha256") == source_inputs and
-            canonical(accepted.get("testClasses")) == canonical(BETA12_JNI_CLASSES) and
-            type(accepted.get("executed")) is int and accepted["executed"] == BETA12_JNI_TOTAL and
-            type(accepted.get("realJniCases")) is int and accepted["realJniCases"] == BETA12_REAL_JNI and
+            canonical(accepted.get("testClasses")) == canonical(classes) and
+            type(accepted.get("executed")) is int and accepted["executed"] == executed and
+            type(accepted.get("realJniCases")) is int and accepted["realJniCases"] == real and
             all(type(accepted.get(key)) is int and accepted[key] == 0
                 for key in ("skipped", "failures", "errors")), "Android exact host JNI result differs")
     observed, xml_hashes = {}, {}
     names = accepted["realJniCaseNames"]
-    require(set(names) == set(BETA12_JNI_CLASSES), "Android real JNI case classes differ")
-    for class_name, count in BETA12_JNI_CLASSES.items():
+    require(set(names) == set(classes), "Android real JNI case classes differ")
+    for class_name, count in classes.items():
         name = f"TEST-{class_name}.xml"
         raw = contents["test-results/testPlayDebugUnitTest/" + name]
         text = raw.decode("utf-8")
@@ -702,12 +754,12 @@ def protected_android_gate(contents, tag, source):
                 len(cases) == len(suite.findall("testcase")) == count and
                 all(suite.get(key) == "0" for key in ("skipped", "failures", "errors")) and suite.get("disabled", "0") == "0" and
                 not any(node.tag in ("failure", "error", "skipped", "disabled") for node in suite.iter()) and
-                isinstance(required, list) and len(set(required)) == len(required) == BETA12_JNI_SUBSET.get(class_name, 0) and
+                isinstance(required, list) and len(set(required)) == len(required) == subset.get(class_name, 0) and
                 set(required) <= cases, "Android JUnit exact roster or real JNI subset differs")
         observed[class_name] = len(required)
         xml_hashes[name] = hashlib.sha256(raw).hexdigest()
     require(accepted.get("junitXmlSha256") == xml_hashes, "Android original JUnit bytes differ")
-    return {"hostLibrarySha256": library, "hostSourceInputsSha256": source_inputs, "executed": BETA12_JNI_TOTAL,
+    return {"hostLibrarySha256": library, "hostSourceInputsSha256": source_inputs, "executed": executed,
             "realJniCases": sum(observed.values()), "junitXmlSha256": xml_hashes}
 
 
@@ -715,7 +767,7 @@ def protected_gate_proof(lane, pointer, tag, source, repo_id, job, log, work):
     steps = {step["name"]: step for step in job["steps"]}
     run_id, attempt = pointer["runId"], pointer["attempt"]
     if lane == "apple":
-        if tag == NATIVE_BETA15_TAG:
+        if tag in BETA15_APPLE_TAGS:
             require_step_order(steps, ("Show toolchain", BETA15_APPLE_UPDATE, BETA15_APPLE_TRAILER,
                                        BETA15_APPLE_SHORT_HISTORY, "Verify complete native engine ABI"))
             unique_step_marker(log, steps[BETA15_APPLE_UPDATE], BETA15_APPLE_UPDATE_MARKER,
@@ -730,7 +782,7 @@ def protected_gate_proof(lane, pointer, tag, source, repo_id, job, log, work):
             BETA12_APPLE_EVIDENCE, "Capture exact native SDK and player inputs before app compilation", "Build tvOS (Full)"))
         unique_step_marker(log, steps[BETA12_LIVE_ABI], "app/Tests/VortxNativeLiveABITests.swift:",
                            r"app/Tests/VortxNativeLiveABITests\.swift: OK")
-        if tag == NATIVE_BETA15_TAG:
+        if tag in BETA15_APPLE_TAGS:
             unique_step_marker(log, steps[BETA12_LIVE_ABI], BETA15_APPLE_HOST_PREFS_MARKER,
                                re.escape(BETA15_APPLE_HOST_PREFS_MARKER))
         runtime = {}
@@ -748,10 +800,11 @@ def protected_gate_proof(lane, pointer, tag, source, repo_id, job, log, work):
     if tag in NATIVE_ACCOUNT_REGRESSION_TAGS:
         ordered += (BETA14_ANDROID_REGRESSIONS,)
     require_step_order(steps, (*ordered, "Build release APKs and Play bundle"))
-    marker = (f"Verified exact JUnit XML: {BETA12_JNI_TOTAL} executed, {BETA12_REAL_JNI} real-JNI-required cases; "
+    classes, _, executed, real = jni_tables(tag)
+    marker = (f"Verified exact JUnit XML: {executed} executed, {real} real-JNI-required cases; "
               "zero skips/failures/errors")
     unique_step_marker(log, steps[BETA12_ANDROID_GATE], "Verified exact JUnit XML:", re.escape(marker))
-    names = {f"test-results/testPlayDebugUnitTest/TEST-{key}.xml" for key in BETA12_JNI_CLASSES}
+    names = {f"test-results/testPlayDebugUnitTest/TEST-{key}.xml" for key in classes}
     names |= {"reports/native-sync-host/host-jni.json", "reports/native-sync-host/host-jni-accepted.json"}
     contents, artifact = protected_gate_zip("VortX-Android-native-sync-host-tests", names, run_id, repo_id, tag, source,
                                            steps[BETA12_ANDROID_EVIDENCE], log, work)
@@ -771,8 +824,15 @@ def protected_aether_gate(contents, pointer, tag, source, app_handoff):
     raw_resolution = contents["aether-resolved.json"]
     resolved = json.loads(raw_resolution)
     lock_sha = sha(resolved["packageResolvedSha256"])
-    require(canonical(resolved) == canonical({**identity, "packageResolvedSha256": lock_sha,
-                "packages": BETA12_AETHER_PACKAGES}), "Apple Aether resolution source or pins differ")
+    admitted = []
+    for packages, trait_gated in aether_resolutions(tag):
+        expected = {**identity, "packageResolvedSha256": lock_sha, "packages": packages}
+        if trait_gated is not None:
+            expected["traitGatedPackages"] = trait_gated
+        if canonical(resolved) == canonical(expected):
+            admitted.append((packages, trait_gated))
+    require(len(admitted) == 1, "Apple Aether resolution source or pins differ")
+    packages, trait_gated = admitted[0]
     resolution_sha = hashlib.sha256(raw_resolution).hexdigest()
     apps = {}
     for key, (platform, variant) in BETA12_AETHER_APPS.items():
@@ -805,8 +865,11 @@ def protected_aether_gate(contents, pointer, tag, source, app_handoff):
             sha(binary["rawSha256"])
         apps[key] = {"nativeAppReceiptSha256": fields["nativeAppReceiptSha256"],
                      "aetherLinkMapSha256": fields["aetherLinkMapSha256"], "provider": provider, "binaries": binaries}
-    return {"resolutionReceiptSha256": resolution_sha, "packageResolvedSha256": lock_sha,
-            "packages": BETA12_AETHER_PACKAGES, "apps": apps}
+    result = {"resolutionReceiptSha256": resolution_sha, "packageResolvedSha256": lock_sha,
+              "packages": packages, "apps": apps}
+    if trait_gated is not None:
+        result["traitGatedPackages"] = trait_gated
+    return result
 
 
 def protected_aether_proof(pointer, tag, source, repo_id, job, log, work, app_handoff):

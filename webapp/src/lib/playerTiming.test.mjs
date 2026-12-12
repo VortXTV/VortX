@@ -1,0 +1,506 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { fileURLToPath } from "node:url";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
+
+// The web Timing surfaces (design S2, S3 and S5, task W5), driven through the real player controls on a
+// small DOM: the Timing group, the frame rate list, the line picker and the ear bar. A stand-in for the
+// player runs the real timing machine, so each test checks what the viewer would see and what the player is
+// asked to do.
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+      const candidate = new URL(specifier + ".ts", context.parentURL);
+      if (existsSync(fileURLToPath(candidate))) return { url: candidate.href, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+
+globalThis.HTMLElement = class extends EventTarget {};
+const dom = createFakeDom({ Base: globalThis.HTMLElement });
+globalThis.document = dom.document;
+// Auto-hide and toast timers never need to fire here.
+globalThis.window = { setTimeout: () => 0, clearTimeout: () => {} };
+
+const { mountControls } = await import("./playerControls.ts");
+const { initialTiming, reduceTiming, statusText } = await import("./subtitleTiming.ts");
+const { NOTICE_SECONDS, TIMING_COPY } = await import("./subtitleTimingContract.ts");
+
+const CONTEXT = { settingOn: true, communityGate: false, playerCanCheck: false, delayAvailable: true, postsCommunity: false };
+const fill = (id, values) => Object.entries(values).reduce((text, [name, value]) => text.replaceAll(`{${name}}`, value), TIMING_COPY[id]);
+
+class FakeVideo extends EventTarget {
+  currentTime = 0; duration = 7200; paused = false; muted = false; volume = 1; playbackRate = 1; plays = 0; style = {};
+  textTracks = [{ kind: "subtitles", language: "fr", label: "FR", mode: "showing" }];
+  play() { this.plays += 1; this.paused = false; this.dispatchEvent(new Event("play")); return Promise.resolve(); }
+  pause() { if (this.paused) return; this.paused = true; this.dispatchEvent(new Event("pause")); }
+  seek(seconds) { this.currentTime = seconds; this.dispatchEvent(new Event("seeking")); }
+}
+
+/** Real controls over a stand-in player: actions run through the timing machine as player.ts runs them. */
+function mount(cues, { key = "addon:one", onSubtitleFile } = {}) {
+  const host = dom.document.createElement("div");
+  dom.document.body.appendChild(host);
+  const video = new FakeVideo();
+  const actions = [];
+  const notices = [];
+  let machine = reduceTiming(initialTiming(CONTEXT), { type: "mount", subtitleKey: key, kind: "addon", eligible: true, record: null }).state;
+  let active = { key, cues };
+  let controller = null;
+  controller = mountControls(host, video, {
+    title: "Timing",
+    skipStep: 10,
+    onSelectSubtitle() {},
+    onSubtitleFile,
+    timing: () => ({ state: machine, status: statusText(machine), active }),
+    onTimingAction(action) {
+      actions.push(action);
+      const result = reduceTiming(machine, action);
+      machine = result.state;
+      for (const effect of result.effects) if (effect.effect === "showNotice") notices.push(effect.text);
+      controller.setTimingStatus(statusText(machine));
+      controller.refreshSubtitles();
+      return true;
+    },
+  });
+  const menu = host.querySelector("#pl-menu-subs");
+  const bar = host.querySelector("#pl-earbar");
+  const ui = {
+    host, video, actions, notices, menu, bar, controller,
+    setActive(next) { active = next; },
+    status: () => statusText(machine),
+    toasts: () => host.querySelectorAll(".pl-flash").map((toast) => toast.textContent),
+    /** The timing notices on screen: the one slot's text while it shows. */
+    timingNotices: () => host.querySelectorAll(".pl-timing-notice:not([hidden])").map((notice) => notice.textContent),
+    openMenu() { if (menu.hidden) host.querySelector("#pl-subs-btn").click(); },
+    row: (id) => menu.querySelector(`[data-action="player-timing"][data-value="${id}"]`),
+    rows: () => menu.querySelectorAll('[data-action="player-timing"]').map((row) => row.dataset.value),
+    lines: () => menu.querySelectorAll('[data-action="player-timing-line"]'),
+    line: (index) => menu.querySelector(`[data-action="player-timing-line"][data-value="${index}"]`),
+    pauseControl: () => menu.querySelector('[data-action="player-timing-pause"]'),
+    earButton: (value) => bar.querySelector(`[data-value="${value}"]`),
+    pointerClick(element) { element.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 })); },
+    dispose() { controller.dispose(); host.remove(); },
+  };
+  return ui;
+}
+
+const LINES = [
+  { startMs: 60_000, endMs: 62_000, text: "First line" },
+  { startMs: 69_000, endMs: 70_500, text: "Second line" },
+  { startMs: 400_000, endMs: 401_000, text: "Much later" },
+];
+
+test("the Timing group shows the status line and the machine's rows; a step changes the hand value and keeps focus", () => {
+  const ui = mount(LINES);
+  ui.openMenu();
+  const headers = ui.menu.querySelectorAll(".pl-menu-h").map((header) => header.textContent);
+  assert.deepEqual(headers, ["Subtitles", TIMING_COPY.H_TIMING, "Size", "Background"], "Timing sits after the subtitle list");
+  assert.equal(ui.menu.querySelector("#pl-timing-status").textContent, TIMING_COPY.ST_ORIGINAL_PLAYER);
+  assert.deepEqual(ui.rows(), ["R_STEP_EARLIER_COARSE", "R_STEP_LATER_COARSE", "R_STEP_EARLIER_FINE", "R_STEP_LATER_FINE", "R_LINE", "R_TAP", "R_RATIO"]);
+  assert.equal(ui.row("R_LINE").querySelector(".pl-menu-detail").textContent, "Pause on a line, pick it");
+  assert.equal(ui.row("R_STEP_EARLIER_COARSE").textContent, TIMING_COPY.R_STEP_EARLIER_COARSE);
+
+  ui.row("R_STEP_LATER_COARSE").focus();
+  ui.row("R_STEP_LATER_COARSE").click();
+  ui.row("R_STEP_EARLIER_FINE").focus();
+  ui.row("R_STEP_EARLIER_FINE").click();
+  assert.deepEqual(ui.actions, [{ type: "step", deltaSeconds: 0.5 }, { type: "step", deltaSeconds: -0.1 }]);
+  assert.equal(ui.menu.querySelector("#pl-timing-status").textContent, fill("ST_HAND", { d: "+0.4" }));
+  assert.equal(ui.row("R_BACK_AUTO")?.textContent, TIMING_COPY.R_BACK_AUTO, "a hand value offers the way back");
+  assert.equal(dom.document.activeElement, ui.row("R_STEP_EARLIER_FINE"), "focus stays on the row after the menu is redrawn");
+
+  ui.row("R_BACK_AUTO").click();
+  assert.deepEqual(ui.actions.at(-1), { type: "backToAutomatic" });
+  assert.equal(ui.status(), TIMING_COPY.ST_ORIGINAL_PLAYER);
+  assert.deepEqual(ui.notices, [TIMING_COPY.N_NO_AUTO], "the web player says automatic timing is not here");
+  ui.dispose();
+});
+
+test("a track the browser owns shows the fixed timing lines and no rows; with subtitles off there is no Timing group", () => {
+  const ui = mount(LINES);
+  ui.setActive(null);
+  ui.openMenu();
+  const statuses = ui.menu.querySelectorAll(".pl-menu-status").map((line) => line.textContent);
+  assert.deepEqual(statuses, [TIMING_COPY.ST_FIXED, TIMING_COPY.ST_FIXED_HINT]);
+  assert.deepEqual(ui.rows(), []);
+  assert.equal(ui.menu.querySelector("#pl-timing-status"), null, "the fixed lines never follow the machine's status");
+  ui.controller.setTimingStatus(TIMING_COPY.ST_ORIGINAL);
+  assert.equal(ui.menu.querySelector(".pl-menu-status").textContent, TIMING_COPY.ST_FIXED);
+
+  ui.video.textTracks[0].mode = "disabled";
+  ui.controller.refreshSubtitles();
+  assert.equal(ui.menu.querySelectorAll(".pl-menu-h").some((header) => header.textContent === TIMING_COPY.H_TIMING), false);
+  ui.dispose();
+});
+
+test("the line tool anchors on a pause, never on the open moment, and resumes only after its own pause", () => {
+  const ui = mount(LINES);
+  ui.video.currentTime = 75;
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  assert.equal(ui.menu.querySelector(".pl-menu-status").textContent, TIMING_COPY.T_LINE_PROMPT);
+  assert.equal(ui.lines().length, 0, "opened while playing: no list yet, so no line can be picked");
+  assert.equal(dom.document.activeElement, ui.pauseControl());
+  assert.deepEqual(ui.actions, [], "nothing is computed from the open moment");
+
+  // The viewer pauses with the player's own controls: the list shows, the nearest line focused.
+  ui.video.currentTime = 70;
+  ui.video.pause();
+  assert.deepEqual(ui.lines().map((line) => line.querySelector(".pl-line-time").textContent), ["1:00", "1:09"]);
+  assert.equal(dom.document.activeElement, ui.line(1));
+  ui.line(1).click();
+  // 70 s paused, less the reaction time, against a line shown at 69 s: +0.75 s on the 0.1 s grid.
+  assert.deepEqual(ui.actions, [{ type: "toolDelta", tool: "line", deltaSeconds: 0.8 }]);
+  assert.deepEqual(ui.notices, [fill("N_HAND", { d: "+0.8" })]);
+  assert.equal(ui.menu.hidden, true, "picking a line closes the picker");
+  assert.equal(ui.video.paused, true, "the viewer's own pause is not undone");
+
+  // The tool's own Pause control: a seek drops the anchor, and a pick resumes playback.
+  ui.video.play();
+  ui.video.currentTime = 70.3;
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  ui.pauseControl().click();
+  assert.equal(ui.video.paused, true);
+  assert.equal(ui.lines().length, 2);
+  ui.video.seek(200);
+  assert.ok(ui.pauseControl(), "a seek sends the tool back to waiting");
+  ui.video.play();
+  ui.video.currentTime = 70.6;
+  ui.pauseControl().click();
+  const plays = ui.video.plays;
+  ui.line(1).click();
+  // Shown at 69.8 s with the +0.8 s hand value; paused at 70.6 s: 70 350 - 69 800 = +0.55 s, so +0.6 more.
+  assert.deepEqual(ui.actions.at(-1), { type: "toolDelta", tool: "line", deltaSeconds: 0.6 });
+  assert.equal(ui.status(), fill("ST_HAND", { d: "+1.4" }));
+  assert.equal(ui.video.plays, plays + 1, "the tool's own pause is resumed");
+  assert.equal(ui.video.paused, false);
+  ui.dispose();
+});
+
+test("opened while paused the list shows at once; a seek since the pause makes it wait for a new pause", () => {
+  const ui = mount(LINES);
+  ui.video.currentTime = 62;
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  assert.equal(ui.pauseControl(), null);
+  assert.equal(dom.document.activeElement, ui.line(0), "the line nearest the paused position");
+  dom.document.activeElement.dispatchEvent(keydown("Escape"));
+
+  ui.video.seek(65);
+  ui.row("R_LINE").click();
+  assert.ok(ui.pauseControl(), "after a seek the paused position is not a line the viewer heard");
+  ui.dispose();
+});
+
+test("two matched lines far enough apart apply the frame rate fix they measure, with the notice", () => {
+  // A 25 fps file on 24 fps video: every line shows at its file time x 25 / 24.
+  const ui = mount([
+    { startMs: 100_000, endMs: 101_000, text: "Early" },
+    { startMs: 1_000_000, endMs: 1_001_000, text: "Late" },
+  ]);
+  const pauseAt = (seconds) => { ui.video.currentTime = seconds; ui.video.play(); ui.video.pause(); };
+  ui.openMenu();
+  pauseAt(104.417); // the early line starts at 104.167 s in the video
+  ui.row("R_LINE").click();
+  ui.line(0).click();
+  assert.deepEqual(ui.actions, [{ type: "toolDelta", tool: "line", deltaSeconds: 4.2 }], "one line only moves the delay");
+
+  pauseAt(1041.917); // the late line starts at 1041.667 s in the video
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  ui.line(1).click();
+  assert.deepEqual(ui.actions.slice(1), [{ type: "chooseRatio", ratioId: "r25_24" }, { type: "step", deltaSeconds: -4.2 }]);
+  assert.equal(ui.status(), fill("ST_HAND_RATIO", { d: "+0.0", label: "25 to 24 fps" }));
+  assert.deepEqual(ui.timingNotices(), [fill("N_RATIO", { label: "25 to 24 fps" })], "the frame rate notice is a timing notice");
+  assert.deepEqual(ui.toasts(), [], "never the frame-grab toast");
+
+  ui.openMenu();
+  ui.row("R_RATIO").click();
+  const ratios = ui.menu.querySelectorAll('[data-action="player-timing-ratio"]');
+  assert.deepEqual(ratios.map((row) => row.textContent), [TIMING_COPY.R_RATIO_OFF, "25 to 23.976 fps", "23.976 to 25 fps", "24 to 23.976 fps", "23.976 to 24 fps", "25 to 24 fps", "24 to 25 fps"]);
+  assert.equal(dom.document.activeElement, ratios[5], "the fix in effect is checked and focused");
+  ratios[0].click();
+  assert.deepEqual(ui.actions.at(-1), { type: "chooseRatio", ratioId: null });
+  assert.equal(ui.status(), TIMING_COPY.ST_HAND_ORIGINAL, "Off keeps the hand value on the file's own times");
+  assert.equal(dom.document.activeElement, ui.row("R_RATIO"), "back on the Timing group");
+  ui.dispose();
+});
+
+test("the ear bar: two buttons by pointer, Mark and a question by keyboard, refusals keep it open", () => {
+  const ui = mount(LINES);
+  ui.openMenu();
+  ui.pointerClick(ui.row("R_TAP"));
+  assert.equal(ui.menu.hidden, true);
+  assert.equal(ui.bar.hidden, false);
+  assert.equal(ui.bar.querySelector(".pl-earbar-prompt").textContent, TIMING_COPY.T_EAR_PROMPT_TOUCH);
+  ui.video.currentTime = 50;
+  ui.pointerClick(ui.earButton("see"));
+  assert.equal(ui.earButton("see").getAttribute("aria-pressed"), "true");
+  ui.video.currentTime = 51.2;
+  ui.pointerClick(ui.earButton("hear"));
+  assert.deepEqual(ui.actions, [{ type: "toolDelta", tool: "ear", deltaSeconds: 1.2 }], "heard 1.2 s after it showed");
+  assert.equal(ui.bar.hidden, true, "a result closes the bar");
+  assert.equal(dom.document.activeElement, ui.host.querySelector("#pl-subs-btn"));
+
+  ui.openMenu();
+  ui.row("R_TAP").click();
+  assert.equal(ui.bar.querySelector(".pl-earbar-prompt").textContent, TIMING_COPY.T_EAR_PROMPT_REMOTE);
+  const mark = dom.document.activeElement;
+  assert.equal(mark.textContent, TIMING_COPY.T_EAR_MARK);
+  ui.video.currentTime = 10;
+  mark.click();
+  assert.equal(dom.document.activeElement, mark, "no focus move between the two presses");
+  ui.video.currentTime = 10.4;
+  mark.click();
+  assert.equal(ui.bar.querySelector(".pl-earbar-prompt").textContent, TIMING_COPY.T_EAR_QUESTION);
+  assert.equal(dom.document.activeElement.textContent, TIMING_COPY.T_EAR_SOUND);
+  dom.document.activeElement.dispatchEvent(keydown("ArrowRight"));
+  assert.equal(dom.document.activeElement.textContent, TIMING_COPY.T_EAR_SUBTITLE, "arrows move across the bar");
+  ui.earButton("sound").click();
+  assert.deepEqual(ui.actions.at(-1), { type: "toolDelta", tool: "ear", deltaSeconds: -0.4 }, "the sound came 0.4 s before the subtitle");
+  assert.equal(ui.status(), fill("ST_HAND", { d: "+0.8" }));
+
+  ui.openMenu();
+  ui.pointerClick(ui.row("R_TAP"));
+  ui.video.currentTime = 100;
+  ui.pointerClick(ui.earButton("hear"));
+  ui.video.currentTime = 125;
+  ui.pointerClick(ui.earButton("see"));
+  assert.deepEqual(ui.actions.at(-1), { type: "toolRefused", reason: "N_TAPS_APART" });
+  assert.equal(ui.bar.hidden, false, "a refusal starts the tool over and keeps the bar");
+  assert.equal(ui.earButton("hear").getAttribute("aria-pressed"), "false");
+  ui.pointerClick(ui.earButton("hear"));
+  ui.video.seek(140);
+  assert.deepEqual(ui.actions.at(-1), { type: "toolRefused", reason: "N_TAPS_APART" }, "a seek between the presses");
+  assert.equal(ui.notices.filter((text) => text === TIMING_COPY.N_TAPS_APART).length, 2);
+  ui.dispose();
+});
+
+/** A clock for window timers: `advance(ms)` runs every timer that falls due, in order. */
+function withClock(run) {
+  const realWindow = globalThis.window;
+  const timers = new Map();
+  let now = 0;
+  let nextId = 1;
+  globalThis.window = {
+    setTimeout(callback, delay = 0) { const id = nextId++; timers.set(id, { at: now + delay, callback }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  const advance = (ms) => {
+    const until = now + ms;
+    for (;;) {
+      const due = [...timers.entries()].filter(([, timer]) => timer.at <= until).sort(([, a], [, b]) => a.at - b.at)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      now = due[1].at;
+      due[1].callback();
+    }
+    now = until;
+  };
+  try {
+    run(advance);
+  } finally {
+    globalThis.window = realWindow;
+  }
+}
+
+test("timing notices share one quiet slot: the newest replaces the older, and each shows for NOTICE_SECONDS", () => {
+  withClock((advance) => {
+    const ui = mount(LINES);
+    const slots = () => ui.host.querySelectorAll(".pl-timing-notice");
+    assert.equal(slots().length, 1, "one slot, built with the controls");
+    const slot = slots()[0];
+    assert.equal(slot.getAttribute("role"), "status");
+    assert.equal(slot.getAttribute("aria-live"), "polite");
+    assert.equal(slot.hidden, true, "nothing to say yet");
+
+    ui.controller.timingNotice(TIMING_COPY.N_FILE_ADDED);
+    assert.deepEqual(ui.timingNotices(), [TIMING_COPY.N_FILE_ADDED]);
+    advance(1_000);
+    ui.controller.timingNotice(fill("N_HAND", { d: "+0.8" }));
+    assert.equal(slots().length, 1, "a second notice never adds an element");
+    assert.deepEqual(ui.timingNotices(), [fill("N_HAND", { d: "+0.8" })], "the newer notice replaces the older one");
+    assert.deepEqual(ui.toasts(), [], "no stacking toast");
+    advance(NOTICE_SECONDS * 1000 - 1);
+    assert.equal(slot.hidden, false, "the older notice's timer no longer runs: the newer one gets its full time");
+    advance(1);
+    assert.equal(slot.hidden, true, "gone after NOTICE_SECONDS");
+    assert.deepEqual(ui.timingNotices(), []);
+
+    ui.controller.timingNotice(TIMING_COPY.N_TAPS_APART);
+    ui.dispose();
+    advance(NOTICE_SECONDS * 1000);
+    assert.equal(slot.hidden, true, "closed controls leave no notice behind");
+  });
+});
+
+test("a timing tool opened for one subtitle closes with no change when another shows", () => {
+  const ui = mount(LINES);
+  ui.video.currentTime = 70;
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  ui.setActive({ key: "addon:two", cues: LINES });
+  ui.controller.refreshSubtitles();
+  assert.ok(ui.row("R_LINE"), "the menu is back on its main list");
+
+  ui.pointerClick(ui.row("R_TAP"));
+  ui.pointerClick(ui.earButton("hear"));
+  ui.setActive(null);
+  ui.controller.setTimingStatus(TIMING_COPY.ST_ORIGINAL);
+  assert.equal(ui.bar.hidden, true);
+  assert.deepEqual(ui.actions, []);
+  ui.dispose();
+});
+
+test("past either end of the line list the arrows add lines, up to the file's last line", () => {
+  const cues = Array.from({ length: 100 }, (_, index) => ({ startMs: index * 10_000, endMs: index * 10_000 + 2_000, text: `Line ${index}` }));
+  const ui = mount(cues);
+  ui.video.currentTime = 500.3;
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_LINE").click();
+  const shown = () => ui.lines().map((line) => Number(line.dataset.value));
+  assert.deepEqual([shown()[0], shown().at(-1)], [42, 59], "the window around the pause");
+  assert.equal(dom.document.activeElement, ui.line(50));
+  ui.line(59).focus();
+  dom.document.activeElement.dispatchEvent(keydown("ArrowDown"));
+  assert.equal(shown().at(-1), 99, "later lines are added");
+  assert.equal(dom.document.activeElement, ui.line(60), "focus moves on to the next line");
+  ui.line(42).focus();
+  dom.document.activeElement.dispatchEvent(keydown("ArrowUp"));
+  assert.equal(shown()[0], 2, "earlier lines are added");
+  assert.equal(dom.document.activeElement, ui.line(41));
+  ui.dispose();
+});
+
+test("scrolling the line list near either end adds lines on that side, keeps the reading place, and never moves focus", () => {
+  const cues = Array.from({ length: 100 }, (_, index) => ({ startMs: index * 10_000, endMs: index * 10_000 + 2_000, text: `Line ${index}` }));
+  const ui = mount(cues);
+  // The menu as a browser lays it out: a header and one row per line, 30 px each, in a 300 px tall box.
+  const ROW = 30;
+  Object.defineProperty(ui.menu, "scrollHeight", { configurable: true, get: () => (ui.lines().length + 1) * ROW });
+  ui.menu.clientHeight = 300;
+  ui.menu.scrollTop = 0;
+  const scrollTo = (top) => { ui.menu.scrollTop = top; ui.menu.dispatchEvent(new FakeEvent("scroll")); };
+  const shown = () => ui.lines().map((line) => Number(line.dataset.value));
+
+  ui.openMenu();
+  scrollTo(0);
+  assert.ok(ui.row("R_LINE"), "scrolling the menu's main list adds nothing");
+  ui.video.currentTime = 500.3;
+  ui.row("R_LINE").click();
+  scrollTo(0);
+  assert.ok(ui.pauseControl(), "while the tool waits for a pause a scroll adds nothing");
+  ui.video.pause();
+  assert.deepEqual([shown()[0], shown().at(-1)], [42, 59], "the window around the pause");
+
+  // A pointer or touch viewer: focus is not in the list, and a scroll never pulls it there.
+  dom.document.body.focus();
+  scrollTo((ui.menu.scrollHeight - ui.menu.clientHeight) / 2);
+  assert.deepEqual([shown()[0], shown().at(-1)], [42, 59], "a scroll in the middle adds nothing");
+  const atEnd = ui.menu.scrollHeight - ui.menu.clientHeight;
+  scrollTo(atEnd);
+  assert.deepEqual([shown()[0], shown().at(-1)], [42, 99], "the next 40 lines are added after the end");
+  assert.equal(shown().length, 58);
+  assert.equal(dom.document.activeElement, dom.document.body, "focus stays where it was");
+  assert.equal(ui.menu.scrollTop, atEnd, "the lines already read stay where they were");
+  scrollTo(ui.menu.scrollHeight - ui.menu.clientHeight);
+  assert.equal(shown().at(-1), 99, "nothing past the file's last line");
+
+  // A keyboard viewer who scrolls: the focused line keeps focus, and the list does not jump.
+  ui.line(50).focus();
+  const before = ui.menu.scrollHeight;
+  scrollTo(10);
+  assert.deepEqual([shown()[0], shown().at(-1)], [2, 99], "the previous 40 lines are added before the start");
+  assert.equal(dom.document.activeElement, ui.line(50), "the focused line keeps focus");
+  assert.equal(ui.menu.scrollTop, 10 + (ui.menu.scrollHeight - before), "the reading place moves down by the rows added above it");
+  scrollTo(0);
+  assert.equal(shown()[0], 0, "and on to the file's first line");
+
+  dom.document.activeElement.dispatchEvent(keydown("Escape"));
+  scrollTo(0);
+  assert.ok(ui.row("R_LINE"), "back on the main list, a scroll adds nothing");
+  ui.dispose();
+});
+
+// A viewer's own subtitle file (design S6, task W6): "Add subtitle file" ends the subtitle list, whether or
+// not the source has subtitles, and opens a hidden file picker; a file picked there or dropped on the player
+// goes to the player as it is, and nothing is read here.
+test("Add subtitle file ends the subtitle list and opens the hidden picker; a picked or dropped file goes to the player", () => {
+  const files = [];
+  const ui = mount(LINES, { onSubtitleFile: (file) => files.push(file) });
+  ui.video.textTracks = [];
+  ui.openMenu();
+  assert.equal(ui.menu.querySelector(".pl-menu-empty")?.textContent, "No subtitles for this source");
+  const add = ui.menu.querySelector('[data-action="player-subtitle-file"]');
+  assert.equal(add?.textContent, TIMING_COPY.R_ADD_FILE, "the row is there even with no subtitles");
+  ui.video.textTracks = [{ kind: "subtitles", language: "fr", label: "FR", mode: "showing" }];
+  ui.controller.refreshSubtitles();
+  const buttons = ui.menu.querySelectorAll("button[data-action]").map((button) => button.dataset.action);
+  assert.deepEqual(buttons.slice(0, 3), ["player-subtitle", "player-subtitle", "player-subtitle-file"], "Off, the track, then the row");
+  const input = ui.host.querySelector("#pl-subfile");
+  assert.equal(input.localName, "input");
+  assert.equal(input.getAttribute("type"), "file");
+  assert.equal(input.hidden, true, "the picker input is never shown");
+  assert.equal(ui.menu.contains(input), false, "a redrawn menu never replaces the input while the picker is open");
+  let opened = 0;
+  input.click = () => { opened += 1; };
+  const row = ui.menu.querySelector('[data-action="player-subtitle-file"]');
+  row.focus();
+  row.click();
+  assert.equal(opened, 1, "the row opens the picker, by keyboard as by pointer");
+  assert.equal(ui.menu.hidden, true, "the menu closes while the picker is open");
+
+  const picked = { name: "picked.srt", size: 10, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) };
+  input.files = [picked];
+  input.value = "C:\\fakepath\\picked.srt";
+  input.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  assert.deepEqual(files, [picked], "the picked file goes to the player as it is");
+  assert.equal(input.value, "", "cleared, so the same file can be picked again");
+  input.files = [];
+  input.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+  assert.equal(files.length, 1, "a cancelled picker changes nothing");
+
+  const stage = ui.host.querySelector("#pl-stage");
+  const over = new FakeEvent("dragover", { bubbles: true, dataTransfer: { types: ["Files"], files: [], dropEffect: "none" } });
+  stage.dispatchEvent(over);
+  assert.equal(over.defaultPrevented, true, "a file dragged over the player can be dropped");
+  assert.equal(over.dataTransfer.dropEffect, "copy");
+  const dropped = { name: "dropped.vtt", size: 10, arrayBuffer: () => Promise.resolve(new ArrayBuffer(0)) };
+  const drop = new FakeEvent("drop", { bubbles: true, dataTransfer: { types: ["Files"], files: [dropped, picked] } });
+  stage.dispatchEvent(drop);
+  assert.equal(drop.defaultPrevented, true, "the browser does not open the dropped file");
+  assert.deepEqual(files, [picked, dropped], "the first dropped file goes to the player");
+  const textOver = new FakeEvent("dragover", { bubbles: true, dataTransfer: { types: ["text/plain"], files: [] } });
+  stage.dispatchEvent(textOver);
+  assert.equal(textOver.defaultPrevented, false, "dragged text is left alone");
+  const textDrop = new FakeEvent("drop", { bubbles: true, dataTransfer: { types: ["text/plain"], files: [] } });
+  stage.dispatchEvent(textDrop);
+  assert.equal(textDrop.defaultPrevented, false);
+  assert.equal(files.length, 2);
+
+  const host = ui.host;
+  ui.dispose();
+  const late = new FakeEvent("drop", { bubbles: true, dataTransfer: { types: ["Files"], files: [dropped] } });
+  host.dispatchEvent(late);
+  assert.equal(late.defaultPrevented, false, "closed controls take no drop");
+  assert.equal(files.length, 2);
+});
+
+test("without a file handler there is no Add subtitle file row and a drop is left to the browser", () => {
+  const ui = mount(LINES);
+  ui.openMenu();
+  assert.equal(ui.menu.querySelector('[data-action="player-subtitle-file"]'), null);
+  const drop = new FakeEvent("drop", { bubbles: true, dataTransfer: { types: ["Files"], files: [{ name: "x.srt" }] } });
+  ui.host.querySelector("#pl-stage").dispatchEvent(drop);
+  assert.equal(drop.defaultPrevented, false);
+  ui.dispose();
+});

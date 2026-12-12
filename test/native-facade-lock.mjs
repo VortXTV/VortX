@@ -102,14 +102,14 @@ const ack = mutation.indexOf('let publication = try self.lock.withLock { () -> (
 const installation = mutation.indexOf('fields.forEach { self.values[$0.key] = $0.value }', ack);
 const receiptCapture = mutation.indexOf('return (fields, changed, changed.isEmpty ? nil : self.makeChangeReceipt(changed))', installation);
 const ackEnd = mutation.indexOf('\n                }\n                // FIFO intents', receiptCapture);
-const release = mutation.indexOf('if profileTransition { self.lock.withLock { self.pendingProfileTransitions -= 1 }; transitionReleased = true }', ackEnd);
+const release = mutation.indexOf('if profileTransition { self.lock.withLock { self.pendingProfileTransitions -= 1; self.releaseSyncMerge(syncMerge) }; transitionReleased = true }', ackEnd);
 const delivery = mutation.indexOf('if let publication { self.stageChanged(publication.changed, receipt: publication.receipt) }', release);
 const publicationGuard = mutation.indexOf('guard publication != nil', delivery);
 assert(ack >= 0 && installation > ack && receiptCapture > installation && ackEnd > receiptCapture
   && release > ackEnd && delivery > release && publicationGuard > delivery,
   'ACK installs state and captures its original receipt under F, then releases pending profile before staged delivery');
 assert.equal((mutation.match(/\bmakeChangeReceipt\(/g) ?? []).length, 1, 'ACK receipt is captured once, only in its original publication transaction');
-assert(mutation.includes('defer { if profileTransition && !transitionReleased { self.lock.withLock { self.pendingProfileTransitions -= 1 } } }'),
+assert(mutation.includes('defer { if profileTransition && !transitionReleased { self.lock.withLock { self.pendingProfileTransitions -= 1; self.releaseSyncMerge(syncMerge) } } }'),
   'failure/cancellation fallback must retain the original unreleased-transition decrement');
 assert.equal((mutation.match(/pendingProfileTransitions -= 1/g) ?? []).length, 2,
   'normal ACK release and unreleased-transition fallback are both retained');

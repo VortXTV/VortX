@@ -40,7 +40,7 @@ enum SubtitleSelectionSettlementContractTests {
         let userSelection = slice(source, from: "    func setSubtitleTrack(", to: "    private func selectNativeSubtitle")
         let externalLoad = slice(source, from: "    func addExternalSubtitle(", to: "    /// Stop rendering")
         let restore = slice(source, from: "                switch restore.subtitle", to: "            } else if pendingMediaSelectionIntent != nil")
-        let notification = slice(source, from: "    @objc private func mediaSelectionDidChange", to: "    private func teardownObservers")
+        let notification = slice(source, from: "    private func handleMediaSelectionDidChange", to: "    private func teardownObservers")
         let groupLoad = slice(source, from: "            if externalSubActive || externalSubtitleSettlement.hasPendingIntent {", to: "            let sourceBackedAudio")
         let settlement = slice(source, from: "    private func selectNativeSubtitle", to: "    private func setExternalSubtitleActive")
         let disableExternal = slice(source, from: "    private func disableExternalSubtitle", to: "    /// AVFoundation cannot time-shift")

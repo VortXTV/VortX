@@ -111,11 +111,25 @@ enum SourceIndexContract {
     /// can be marked delivered. Retry the same idempotent batch instead. Counts use strict JSON integer
     /// syntax: booleans, signs, fractions, exponents and overflow are refused without numeric coercion.
     static func acknowledgesContribution(_ data: Data, expectedSourceCount: Int) -> Bool {
+        contributionReceipt(data, expectedSourceCount: expectedSourceCount) == .accepted
+    }
+
+    /// What a 2xx contribution body says. `refused` is a parsed answer from the worker (ok:false or rejected
+    /// rows): retrying the identical batch in the same lifecycle can only be refused again. `unrecognized`
+    /// (unparseable, or an accepted-count mismatch without rejections) stays retryable.
+    enum ContributionReceipt: Equatable, Sendable {
+        case accepted
+        case refused(accepted: Int, rejected: Int)
+        case unrecognized
+    }
+
+    static func contributionReceipt(_ data: Data, expectedSourceCount: Int) -> ContributionReceipt {
         guard (1...maxContributedSources).contains(expectedSourceCount),
-              !data.isEmpty, data.count <= maxContributionAcknowledgementBytes else { return false }
+              !data.isEmpty, data.count <= maxContributionAcknowledgementBytes else { return .unrecognized }
         var parser = ContributionAcknowledgementParser(bytes: Array(data))
-        guard let fields = parser.parse() else { return false }
-        return fields.ok && fields.accepted == expectedSourceCount && fields.rejected == 0
+        guard let fields = parser.parse() else { return .unrecognized }
+        if !fields.ok || fields.rejected > 0 { return .refused(accepted: fields.accepted, rejected: fields.rejected) }
+        return fields.accepted == expectedSourceCount ? .accepted : .unrecognized
     }
 
     /// The worker's closed three-field success shape, in any key order and with JSON whitespace. Refuse

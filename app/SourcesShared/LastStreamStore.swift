@@ -39,7 +39,10 @@ enum LastStreamStore {
         var linkSavedAt: Date? = nil
     }
 
-    private static func key(_ profileID: UUID) -> String { "stremiox.lastStream.\(profileID.uuidString)" }
+    /// Every saved value of this store sits under this prefix: `<prefix><profile id>`, plus the kept-aside
+    /// copy of an undecodable blob under the same key with a suffix. `DevicePlaybackMemory` purges by it.
+    static let keyPrefix = "stremiox.lastStream."
+    private static func key(_ profileID: UUID) -> String { keyPrefix + profileID.uuidString }
 
     /// Decoded once per profile and kept in memory: entry() runs in the Continue
     /// Watching cards' render path, and decoding the JSON dict per card per render

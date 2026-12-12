@@ -198,10 +198,10 @@ enum RemoteConfigDefaults {
     static let featureSpoilerBlur = true        // vortx.spoilerBlur default (user setting wins)
     static let featureAetherEngine = true       // AetherEngine player choice on every Apple app; remote OFF is the
                                                 // emergency kill switch (hides it, routes a saved pick to Auto)
-    static let featureTorBoxSearch = true       // TorBox SEARCH-as-a-source master gate. Baked ON, so an
-                                                // unreachable RemoteConfig is behaviorally identical to today;
-                                                // an explicit remote OFF disables the source with NO app update
-                                                // (its search host, search-api.torbox.app, went DNS-dead).
+    static let featureTorBoxSearch = false      // TorBox SEARCH-as-a-source master gate. Baked OFF: its search
+                                                // host, search-api.torbox.app, went DNS-dead, and every detail
+                                                // page paid for the failed lookup. An explicit remote ON still
+                                                // re-enables the source with NO app update.
     static let featureRefindSources = true      // "Re-find sources" control master gate. Baked ON, so it is on
                                                 // by default; an explicit remote OFF hides the control on every
                                                 // detail screen and the terminal-failure overlay, NO app update.
@@ -236,7 +236,7 @@ struct RemoteConfigData: Decodable {
         let xrdbPosters: Bool?
         let erdbPosters: Bool?
         let collectionsHub: Bool?
-        let torBoxSearch: Bool?        // TorBoxSearchSource master gate (baked ON; remote OFF kills the dead path)
+        let torBoxSearch: Bool?        // TorBoxSearchSource master gate (baked OFF; remote ON re-enables it)
         let refindSources: Bool?       // "Re-find sources" control master gate (baked ON; backend kill switch)
         let communityJSPlugins: Bool?  // JSProviderSource master gate (baked OFF; ships dark, remote ON enables)
         let watchParty: Bool?          // Watch Party entry points (baked OFF until its account-service routes are live)
@@ -265,6 +265,9 @@ struct RemoteConfigData: Decodable {
         // Setting this false remotely makes libmpv discard the EL and render the base layer alone,
         // i.e. exactly the pre-FEL behaviour, without shipping a build.
         let dvEnhancementLayer: Bool?
+        // The Apple TV Top Shelf spotlight. Baked ON; setting this false remotely shows the shelf as rows of
+        // posters for everyone, without shipping a build. Read only by the Apple TV app.
+        let topShelfSpotlight: Bool?
     }
     struct Player: Decodable {
         struct ReadAhead: Decodable {
@@ -675,6 +678,9 @@ actor RemoteConfig {
     static let sourceIndexFeatureDidInstall = Notification.Name("vortx.remoteConfig.sourceIndexDidInstall")
     static let sourceIndexOldValueKey = "oldSourceIndexEnabled"
     static let sourceIndexNewValueKey = "newSourceIndexEnabled"
+    /// Posted on the main actor each time a configuration is installed, the baked one at launch included. It
+    /// carries nothing: an observer reads `snapshot` and compares with the value it last used.
+    static let didInstall = Notification.Name("vortx.remoteConfig.didInstall")
 
     /// The snapshot every reader consults. Backed by a lock, not a bare `var`: a plain `static var` of a class
     /// type read on the player path while the actor swaps it would race ARC (the reader's retain-on-load vs the
@@ -755,7 +761,7 @@ actor RemoteConfig {
 
     private func installAndAnnounce(_ resolved: ResolvedConfig) async {
         let event = Self.install(resolved)
-        await MainActor.run {
+        await MainActor.run { () -> Void in
             NotificationCenter.default.post(
                 name: Self.sourceIndexFeatureDidInstall,
                 object: event.transition,
@@ -764,6 +770,7 @@ actor RemoteConfig {
                     Self.sourceIndexNewValueKey: event.newValue,
                 ]
             )
+            NotificationCenter.default.post(name: Self.didInstall, object: nil)
         }
     }
 
@@ -1088,6 +1095,7 @@ actor RemoteConfig {
             put("localizedMetadata", f.localizedMetadata)
             put("sourceIndex", f.sourceIndex)
             put("dvEnhancementLayer", f.dvEnhancementLayer)
+            put("topShelfSpotlight", f.topShelfSpotlight)
         }
 
         return ResolvedConfig(

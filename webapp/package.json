@@ -31,7 +31,7 @@
     "test": "node scripts/cloudflare-pages-contract.test.mjs && node --test src/lib/*.test.mjs src/views/login.auth-adoption.test.mjs"
   },
   "dependencies": {
-    "hls.js": "1.7.3",
+    "hls.js": "1.7.5",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {

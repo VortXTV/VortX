@@ -315,6 +315,13 @@ struct ContinueWatchingServiceTests {
         let tv = read("SourcesTV/HomeView.swift"), ios = read("SourcesiOS/iOSRootView.swift")
         require(tv.contains("if let reason = intent?.unavailableReason(id: item.id") && tv.contains("$0.intent?.permitsDetails(id:") && ios.contains("if let reason = provenance.intent.unavailableReason(id: item.id") && ios.contains("target.intent.permitsDetails(id:"), "actual TV/iOS unavailable tap and deferred destination consume tested admission fences")
         require(read("SourcesTV/RootTabView.swift").contains("HomeView(isActive: selection == 0)") && tv.contains(".onChange(of: scenePhase)") && tv.contains("if active, scenePhase == .active") && ios.contains(".onValueChange(of: scenePhase)") && ios.contains("if scenePhase == .active { HomeContinueWatchingSelection.refreshCurrent"), "actual Home visibility and foreground re-entry trigger only selected-source throttled refresh")
+        // The Mac shell always passes isActive: true, so Home's isActive observer never fires there.
+        // Popping a pushed detail back to the root must recapture a retired or waiting row instead.
+        let homeObservers = ios.components(separatedBy: "private var homeHistoryObservers: some View {").dropFirst().first?
+            .components(separatedBy: "private func catchUpAfterPlayback()").first ?? ""
+        require(homeObservers.contains(".onValueChange(of: path.count) { depth in\n            onNavigationDepthChanged?(depth)")
+            && homeObservers.contains("if depth == 0, !playbackGate.playerActive { refreshContinueWatchingAfterHistoryReceipt() }"),
+            "actual Mac/iOS Home recaptures a retired or waiting Continue Watching row when a pushed detail pops back to its root")
         var focusLookups = 0
         for source in [ContinueWatchingService.trakt, .simkl] {
             if FixtureContinueWatchingFocus.permitsHeroEnrichment(source: source, traktSessionID: nil) { focusLookups += 1 }

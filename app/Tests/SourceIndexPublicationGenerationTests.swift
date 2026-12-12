@@ -21,6 +21,14 @@ enum AuxiliarySourcePipeline {
     struct Call: Sendable { let resolution: SourceIndexIdentity.TargetResolution }
 }
 enum MoatConsent { static let contributeAndConsume = true }
+// The extracted lifecycle clock also linearizes subtitle contribution resumes; inert here.
+enum LegacyWatchOwnership { enum TaskAdmission { case stale } }
+final class CredentialScopeRegistry: Sendable {
+    struct Capture: Sendable {}
+    static let shared = CredentialScopeRegistry()
+    func resumeContributionTask(_ task: URLSessionTask, ifCurrent _: Capture,
+                                applicationEpoch _: UUID) -> LegacyWatchOwnership.TaskAdmission { .stale }
+}
 enum RemoteConfigDefaults { static let featureSourceIndex = true }
 enum RemoteConfig {
     struct Snapshot {
@@ -294,6 +302,25 @@ actor HeldFetch {
         await reset(live)
     }
 
+    /// A cleared (or never started) owner has no work in flight, so it must not hold the source list open.
+    @MainActor private static func clearedOwnerReportsInactive() async {
+        let fetch = HeldFetch()
+        let owner = source(fetch: fetch, serve: LiveServeGate(), account: LiveAccountGate())
+        expect(owner.settlementState(for: target.resolution) == .inactive,
+               "an owner that never started reports inactive")
+        owner.refresh(call: target, isSignedIn: true)
+        expect(owner.settlementState(for: target.resolution) == .pending, "a started owner is pending")
+        expect(await waitUntil { await fetch.count() == 1 }, "cleared-owner request starts")
+        owner.clearResults()
+        expect(owner.settlementState(for: target.resolution) == .inactive,
+               "a cleared owner reports inactive, not pending")
+        await fetch.release(1, marker: 7)
+        await drain()
+        expect(owner.streams.isEmpty && owner.settlementState(for: target.resolution) == .inactive,
+               "a cleared owner stays inactive after its late result")
+        await reset(owner)
+    }
+
     @MainActor static func main() async {
         _ = SourceIndexLifecycleScope.shared
         await freshOwnerSurvivesOldAnnouncement()
@@ -302,6 +329,7 @@ actor HeldFetch {
         await sessionChangeRejectsLateAccountResult()
         await liveGatesStillFenceCompletionAndAdmission()
         await ordinaryOwnerClearPreservesSharedWaiter()
+        await clearedOwnerReportsInactive()
         print("Publication generation failures: \(failures)")
         exit(failures == 0 ? 0 : 1)
     }

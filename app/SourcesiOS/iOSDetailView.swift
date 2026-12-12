@@ -617,6 +617,10 @@ struct iOSDetailView: View {
     /// eval (the Mac force-quit / dead-keyboard root cause). Serves BOTH the movie and the live page
     /// (a screen is one or the other; rankedGroups ignores continuity, so the group order is shared).
     @StateObject private var sourceList = SourceListModel()
+    /// The account owner of the device when this page requested its sources. The listed addresses and headers
+    /// were resolved for it, so a download from the list belongs to it and starts nothing once another owner
+    /// took the device.
+    @State private var sourcesOwner = NativeDownloadOwner()
     @State private var season = 1
     @State private var didApplySeason = false   // once the initial-season hint lands (or the user taps a season), stop re-applying it
     @State private var episodeTopOffset: CGFloat = .greatestFiniteMagnitude
@@ -905,7 +909,10 @@ struct iOSDetailView: View {
                                 // source-heavy content to a readable column and center it (long lines hurt
                                 // readability). iPhone (and any narrow width) stays full-width as before.
                                 if isEpisodic {
-                                    episodeList(viewportWidth: geo.size.width, pageProxy: proxy)
+                                    PlaybackCoveredFreeze(isSuspended: episodeSectionSuspended) {
+                                        episodeList(viewportWidth: geo.size.width, pageProxy: proxy)
+                                    }
+                                    .equatable()
                                 } else {
                                     sourceSection.id(Self.sourcesAnchor)
                                         .frame(maxWidth: geo.size.width > Theme.Space.wideLayoutMinWidth ? Theme.Space.contentColumn : .infinity)
@@ -1554,7 +1561,10 @@ struct iOSDetailView: View {
                     heroBelow(width: geo.size.width) { withAnimation { proxy.scrollTo(Self.sourcesAnchor, anchor: .top) } }
                     // #9: cap the source-heavy content to a readable column and center it on a wide window.
                     if isEpisodic {
-                        episodeList(viewportWidth: geo.size.width, pageProxy: proxy)
+                        PlaybackCoveredFreeze(isSuspended: episodeSectionSuspended) {
+                            episodeList(viewportWidth: geo.size.width, pageProxy: proxy)
+                        }
+                        .equatable()
                     } else {
                         sourceSection.id(Self.sourcesAnchor)
                             .frame(maxWidth: geo.size.width > Theme.Space.wideLayoutMinWidth ? Theme.Space.contentColumn : .infinity)
@@ -1947,6 +1957,11 @@ struct iOSDetailView: View {
     /// Re-logged when the title or its trailer resolution changes, never per render.
     private var detailTrailerGateKey: String {
         "\(id)|\(detailNativeTrailerURL != nil)|\(detailTrailerYouTubeID != nil)|\(detailTrailerClipURL != nil)|\(detailTrailerBlockReason ?? "allowed")"
+    }
+    /// A player (from this page or anywhere else) or this page's trailer cover hides the page: hold the episode
+    /// section still behind it instead of re-rendering every card on each engine bump (`PlaybackCoveredFreeze`).
+    private var episodeSectionSuspended: Bool {
+        playbackGate.playerActive || presentation != nil
     }
     private var detailTrailerBlockReason: String? {
         if playbackGate.playerActive || presentation != nil { return "playback_active" }
@@ -3038,7 +3053,8 @@ struct iOSDetailView: View {
         return nil
         #else
         return { stream, url in
-            let owner = NativeDownloadOwner()
+            let owner = sourcesOwner
+            guard owner.ownsDevice else { return }
             Task { await downloadStream(stream, url: url, owner: owner) }
         }
         #endif
@@ -3089,6 +3105,7 @@ struct iOSDetailView: View {
                 "stream type corrected guess=\(type) meta=\(effectiveType) id=\(VXProbeRedaction.identityToken(metaRequestID))"
             )
         }
+        sourcesOwner = NativeDownloadOwner()
         core.loadMeta(type: effectiveType, id: metaRequestID, streamType: effectiveType, streamId: streamId)
     }
 
@@ -3108,6 +3125,7 @@ struct iOSDetailView: View {
         mediaServers.invalidateCache()
         sourceIndex.clearResults()
         sourceList.beginRefresh()
+        sourcesOwner = NativeDownloadOwner()
         core.refindSources(type: effectiveType, id: metaRequestID,
                            streamType: effectiveType, streamId: movieStreamId)
     }
@@ -3881,8 +3899,9 @@ struct iOSDetailView: View {
         if stream.isUsenet {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=movie \(UsenetPlaybackDiagnostics.routes(stream))")
-            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(for: stream)
-            DiagnosticsLog.log("usenet", "explicit play surface=movie \(UsenetPlaybackDiagnostics.outcome(result, startedAt: started))")
+            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
+                for: stream, titleID: id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+            DiagnosticsLog.log("usenet", "explicit play surface=movie \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             if let quickWatchScope {
                 guard quickWatchScopeIsCurrent(quickWatchScope) else {
                     if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
@@ -4079,7 +4098,8 @@ struct iOSDetailView: View {
     private func presentMovieDownloadPicker() {
         downloadPicker = DownloadPickerRequest(
             meta: moviePlaybackMeta, episode: nil, groups: rankedMovie().groups,
-            continuity: rememberedQuality, pin: sourcePin, cachedHashes: debridCache.cachedHashes)
+            continuity: rememberedQuality, pin: sourcePin, cachedHashes: debridCache.cachedHashes,
+            owner: sourcesOwner)
     }
 
     /// Present the pre-download quality picker for a SERIES' primary episode (#30 follow-up), the series twin
@@ -4091,6 +4111,8 @@ struct iOSDetailView: View {
     /// owns the transfer + automatic next-best fallback; nothing here writes to the account / libraryItem docs.
     private func presentSeriesDownloadPicker(_ video: CoreVideo) async {
         guard let m = meta else { return }
+        // The episode sources requested below are resolved for the owner of the device now.
+        let owner = NativeDownloadOwner()
         let settlementStartedAt = Date()
         core.loadMeta(type: "series", id: m.id, streamType: "series", streamId: video.id)
         var groups: [CoreStreamSourceGroup] = []
@@ -4115,7 +4137,8 @@ struct iOSDetailView: View {
         downloadPicker = DownloadPickerRequest(
             meta: pm, episode: ep, groups: groups,
             continuity: rememberedQuality, pin: sourcePin, cachedHashes: debridCache.cachedHashes,
-            subtitle: video.season.flatMap { s in video.episode.map { "S\(s)E\($0)" } })
+            subtitle: video.season.flatMap { s in video.episode.map { "S\(s)E\($0)" } },
+            owner: owner)
     }
     #endif
 
@@ -4335,6 +4358,9 @@ struct iOSDetailView: View {
                 preferred: episodeListTarget(videos)?.id)
             let cardWidth = CinemaRailLayout.episodeWidth(viewport: viewportWidth,
                                                          inset: Theme.Space.md, spacing: Theme.Space.md)
+            // Once per render, never per card (see EpisodeCardRenderFacts).
+            let cardFacts = EpisodeCardRenderFacts(upNextEpisodeID: { upNextEpisodeID },
+                                                   seriesOrder: { sortedEpisodes(videos) })
             let pageSize = CinemaRailLayout.visibleEpisodes(viewport: viewportWidth, cardWidth: cardWidth,
                                                             inset: Theme.Space.md, spacing: Theme.Space.md)
             VStack(alignment: .leading, spacing: Theme.Space.md) {
@@ -4405,7 +4431,7 @@ struct iOSDetailView: View {
 
                 // Mac / iPad: the whole season as a grid of the same cards, read top to bottom with the page.
                 if wideDetailLayout {
-                    episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth)
+                    episodeGrid(visibleEpisodes, watched: watched, viewportWidth: viewportWidth, facts: cardFacts)
                         // The grid's counterpart of the rail's opening scroll: the page opens on the episode the
                         // viewer is on (Naruto opened on episode 1 on Mac). Same one-shot claim per season, so a
                         // late history update never moves the page again; episode 1 keeps the hero in view.
@@ -4438,7 +4464,7 @@ struct iOSDetailView: View {
                                 LazyHStack(alignment: .top, spacing: Theme.Space.md) {
                                     ForEach(visibleEpisodes, id: \.id) { v in
                                         episodeRow(v, isWatched: watched.contains(v.id), progress: episodeProgress(v),
-                                                   cardWidth: cardWidth)
+                                                   cardWidth: cardWidth, facts: cardFacts)
                                             .overlay(alignment: .bottomTrailing) {
                                                 episodeActionsOverlay(v, isWatched: watched.contains(v.id))
                                             }
@@ -4564,7 +4590,8 @@ struct iOSDetailView: View {
 
     /// Mac / iPad: the season's episodes as a grid of the same cinematic cards the phone rail scrolls through,
     /// so a whole season reads at a glance and the page's own vertical scroll replaces horizontal paging.
-    private func episodeGrid(_ episodes: [CoreVideo], watched: Set<String>, viewportWidth: CGFloat) -> some View {
+    private func episodeGrid(_ episodes: [CoreVideo], watched: Set<String>, viewportWidth: CGFloat,
+                             facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         let grid = CinemaRailLayout.episodeGrid(viewport: viewportWidth, inset: Theme.Space.md,
                                                 spacing: Theme.Space.md)
         let columns = Array(repeating: GridItem(.fixed(grid.cardWidth), spacing: Theme.Space.md, alignment: .top),
@@ -4572,7 +4599,7 @@ struct iOSDetailView: View {
         return LazyVGrid(columns: columns, alignment: .leading, spacing: Theme.Space.lg) {
             ForEach(episodes, id: \.id) { v in
                 episodeRow(v, isWatched: watched.contains(v.id), progress: episodeProgress(v),
-                           cardWidth: grid.cardWidth)
+                           cardWidth: grid.cardWidth, facts: facts)
                     .overlay(alignment: .bottomTrailing) {
                         episodeActionsOverlay(v, isWatched: watched.contains(v.id))
                     }
@@ -4720,7 +4747,7 @@ struct iOSDetailView: View {
     }
 
     @ViewBuilder private func episodeRow(_ v: CoreVideo, isWatched: Bool, progress: Double,
-                                         cardWidth: CGFloat) -> some View {
+                                         cardWidth: CGFloat, facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         #if !os(tvOS)
         // #119 multi-select mode: rows toggle membership instead of pushing the source page. An
         // already-downloaded episode is still selectable; the coordinator skips it and the summary says so.
@@ -4730,7 +4757,7 @@ struct iOSDetailView: View {
                 if isSelected { selectedEpisodeIds.remove(v.id) } else { selectedEpisodeIds.insert(v.id) }
             } label: {
                 ZStack(alignment: .topTrailing) {
-                    episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+                    episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                         .font(.title3)
                         .foregroundStyle(isSelected ? Theme.Palette.accent : Theme.Palette.textTertiary)
@@ -4745,26 +4772,27 @@ struct iOSDetailView: View {
             // never jump straight into a spoilery source list / backdrop. Once revealed it re-renders as the
             // normal navigation row, so a second tap opens the episode as usual.
             Button { revealedEpisodeIds.insert(v.id) } label: {
-                episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+                episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
             }
             .vortxCardButton(radius: Theme.Radius.card)
             .accessibilityValue("Spoiler hidden")
             .accessibilityHint("Reveals this episode's artwork and description")
         } else {
-            episodeRowNavigation(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+            episodeRowNavigation(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
         }
         #else
-        episodeRowNavigation(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+        episodeRowNavigation(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
         #endif
     }
 
     /// The normal (non-selecting) episode row: a NavigationLink pushing the episode's source page.
     @ViewBuilder private func episodeRowNavigation(_ v: CoreVideo, isWatched: Bool, progress: Double,
-                                                   cardWidth: CGFloat) -> some View {
+                                                   cardWidth: CGFloat,
+                                                   facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         if let m = meta {
             NavigationLink {
                 iOSEpisodeStreams(meta: m, video: v, season: v.season ?? season,
-                                  seasonEpisodes: sortedEpisodes(m.videos ?? []),
+                                  seasonEpisodes: facts.seriesOrder,
                                   initialStartAtSeconds: v.id == validInitialVideoID
                                       ? validInitialResumeSeconds
                                       : nil,
@@ -4774,7 +4802,7 @@ struct iOSDetailView: View {
                                   playbackQueueToken: playbackQueueToken?.routingToken(
                                     contentID: m.id, videoID: v.id, type: "series"))
             } label: {
-                episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+                episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
             }
             .vortxCardButton(radius: Theme.Radius.card)
             .disabled(initialTraktNextEpisodeOffer.map {
@@ -4785,7 +4813,7 @@ struct iOSDetailView: View {
                 episodeActions(v, isWatched: isWatched)
             }
         } else {
-            episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth)
+            episodeRowLabel(v, isWatched: isWatched, progress: progress, cardWidth: cardWidth, facts: facts)
         }
     }
 
@@ -4836,7 +4864,7 @@ struct iOSDetailView: View {
     }
 
     private func episodeRowLabel(_ v: CoreVideo, isWatched: Bool, progress: Double,
-                                 cardWidth: CGFloat) -> some View {
+                                 cardWidth: CGFloat, facts: EpisodeCardRenderFacts<CoreVideo>) -> some View {
         let hidden = spoilerVeiled(v, isWatched: isWatched)
         let model = GlassEpisodeCard.Model(
             number: v.episodeNumber,
@@ -4846,7 +4874,7 @@ struct iOSDetailView: View {
             runtime: [episodeRuntimeLabel(v), episodeQualityLabel(v)].compactMap { $0 }.joined(separator: " · "),
             aired: EpisodeAirDate.short(v.released),
             isWatched: isWatched,
-            isUpNext: v.id == upNextEpisodeID,
+            isUpNext: facts.isUpNext(v.id),
             progress: progress,
             remaining: episodeRemainingLabel(v, progress: progress),
             scores: episodeRatings.season == (v.season ?? season) ? episodeRatings.byEpisode[v.episodeNumber]?.ratings : nil,
@@ -4871,6 +4899,7 @@ struct iOSDetailView: View {
     }
 
     /// The episode the page's Play target points at (resume or next unwatched): the card's Up next chip.
+    /// Read once per episode-list render through `EpisodeCardRenderFacts`, never per card.
     private var upNextEpisodeID: String? {
         guard let videos = meta?.videos, !videos.isEmpty else { return nil }
         return seriesPrimaryEpisode(videos)?.video.id
@@ -5649,6 +5678,9 @@ struct iOSEpisodeStreams: View {
     /// `SourceListModel`): the body reads only the published output, scoped to this episode's stream
     /// id, so CoreBridge bumps while the list is open no longer rebuild it per body eval.
     @StateObject private var sourceList = SourceListModel()
+    /// The account owner of the device when this episode's sources were requested. A download from the list
+    /// belongs to it and starts nothing once another owner took the device.
+    @State private var sourcesOwner = NativeDownloadOwner()
     @State private var lastBinge: String?   // release-group of the last pick; biases the next episode's source (#3 sticky autoplay)
     @State private var torrentPrime: Task<Void, Never>?  // outstanding torrent /create retry loop, cancelled on disappear / new pick
     @State private var sourceRefreshDebounce: Task<Void, Never>? = nil
@@ -5770,6 +5802,7 @@ struct iOSEpisodeStreams: View {
             // identical meta+stream load, so this is cheap when the right streams are already present.
             let hasThisEpisodeStreams = core.metaDetails?.allStreamGroups.contains { $0.request.path.id == shownVideo.id } ?? false
             if core.metaDetails?.meta?.id != meta.id || !hasThisEpisodeStreams {
+                sourcesOwner = NativeDownloadOwner()
                 core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: shownVideo.id)
             }
             // Smart Source Selection (Lane A) and Cinema quick-view Watch both use the same one-shot command.
@@ -5968,6 +6001,7 @@ struct iOSEpisodeStreams: View {
             attemptedLibraryID: attempted?.libraryId, attemptedVideoID: attempted?.videoId)
         guard let id, id != shownVideo.id, let moved = inventory.first(where: { $0.id == id }) else { return }
         episodeTargetGeneration &+= 1
+        sourcesOwner = NativeDownloadOwner()
         currentVideo = moved
         core.loadMeta(type: "series", id: meta.id, streamType: "series", streamId: moved.id)
     }
@@ -6189,6 +6223,7 @@ struct iOSEpisodeStreams: View {
         mediaServers.invalidateCache()
         sourceIndex.clearResults()
         sourceList.beginRefresh()
+        sourcesOwner = NativeDownloadOwner()
         core.refindSources(type: "series", id: meta.id, streamType: "series", streamId: shownVideo.id)
     }
 
@@ -6443,8 +6478,9 @@ struct iOSEpisodeStreams: View {
         if explicit, stream.isUsenet {
             let started = ProcessInfo.processInfo.systemUptime
             DiagnosticsLog.log("usenet", "explicit play begin surface=episode \(UsenetPlaybackDiagnostics.routes(stream))")
-            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(for: stream, episode: ep)
-            DiagnosticsLog.log("usenet", "explicit play surface=episode \(UsenetPlaybackDiagnostics.outcome(result, startedAt: started))")
+            let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
+                for: stream, episode: ep, titleID: meta.id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs)
+            DiagnosticsLog.log("usenet", "explicit play surface=episode \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
             guard episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
                 if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
                 DiagnosticsLog.log("usenet", "explicit play surface=episode dropped reason=page_changed"); return
@@ -6646,14 +6682,16 @@ struct iOSEpisodeStreams: View {
     /// same way `play` does and queues a download for THIS episode, with the episode's `PlaybackMeta`.
     private var episodeDownloadHandler: ((CoreStream, URL) -> Void)? {
         { stream, url in
-            let owner = NativeDownloadOwner()
+            let owner = sourcesOwner
+            guard owner.ownsDevice else { return }
             Task { await downloadStream(stream, url: url, owner: owner) }
         }
     }
 
     private var episodeDownloadWithAddonHandler: ((CoreStream, URL, String) -> Void)? {
         { stream, url, addon in
-            let owner = NativeDownloadOwner()
+            let owner = sourcesOwner
+            guard owner.ownsDevice else { return }
             Task { await downloadStream(stream, url: url, sourceAddon: addon, owner: owner) }
         }
     }
@@ -8452,8 +8490,9 @@ extension iOSSourceList: @MainActor Equatable {
     }
 }
 
-/// Source rows retain the add-on's authored formatter by default, matching the TV detail page.
-/// Parsed quality/flavour/size labels remain available through the explicit compact preference.
+/// Source rows retain the add-on's authored formatter by default, matching the TV detail page. Quality, range
+/// and audio pills come from the shared row parse; the Mac adds a facts line, and iPhone and iPad keep the
+/// parsed flavour/size line behind the explicit compact preference.
 struct iOSStreamLabel: View {
     let addon: String
     let stream: CoreStream
@@ -8468,64 +8507,21 @@ struct iOSStreamLabel: View {
     @AppStorage("vortx.streams.compactLabels") private var compactLabels = false
 
     var body: some View {
-        let quality = StreamRanking.qualityLabel(stream)        // "4K" / "1080p" / "Best"
-        // A row is cached when EITHER the native coordinator confirmed this raw torrent's hash
-        // (`debridCached`) OR the add-on's own text carries a cache marker (⚡ / [RD+] / "cached" / …).
-        // Owner's streams are pre-resolved debrid-ADDON links, so the native hash check collects nothing;
-        // the text-marker path is what actually lights the badge for him. `signature` is the public
-        // wrapper over the private `qualityText`, so it's the same text `isCached` parses internally.
-        let cached = debridCached || StreamRanking.isCached(stream, StreamRanking.signature(stream))
-        // Drop the plain "Cached" flavour chip when the row already shows the prominent "⚡ CACHED" badge,
-        // so a cached row reads as one bolt badge, not a doubled bolt-plus-plain-"Cached".
-        // The expanded label below already preserves the add-on's authored text. Skip parsing an
-        // additional set of compact flavor/size labels for every visible row unless compact mode shows them.
-        let flavors = compactLabels
-            ? StreamRanking.flavorTags(stream).filter { !($0 == "Cached" && cached) }
-            : []
-        let size = compactLabels ? StreamRanking.sizeText(stream) : nil
+        // One parse per row: the quality, range and audio pills, the Mac facts line and the CACHED pill. A row
+        // is cached when EITHER the native coordinator confirmed this raw torrent's hash (`debridCached`) OR
+        // the add-on's own text carries a cache marker (⚡ / [RD+] / "cached" / …), never for the viewer's own
+        // media server. Owner's streams are pre-resolved debrid-ADDON links, so the native hash check collects
+        // nothing; the text-marker path is what actually lights the badge for him.
+        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached)
+        // A usenet release this device remembers: missing on every provider (listed last) or played.
+        let release = StreamRanking.releaseLabel(stream)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: enabled ? (stream.isTorrent ? "arrow.down.circle.fill" : "play.circle.fill") : "lock.circle")
                 .font(.system(size: 26))
                 .foregroundStyle(enabled ? Theme.Palette.accent : Theme.Palette.textTertiary)
             VStack(alignment: .leading, spacing: 6) {
-                // Whole badges wrap on phones, so the add-on/cache facts are visible without a nested
-                // horizontal gesture. Wide windows naturally retain one row; raw authored text stays below.
-                FlowLayout(spacing: 8, constrainOversizedItems: true) {
-                    if pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(Theme.Palette.accent)
-                            .accessibilityLabel("Pinned source")
-                    }
-                    badge(quality, prominent: true)
-                    // Skip the add-on badge when it only repeats the resolution: some add-on configs are
-                    // literally named "1080p" / "4K", which rendered as a second quality pill next to the
-                    // one above (the reported double tag). Real add-on names still show.
-                    if addon.uppercased() != quality.uppercased() { badge(addon.uppercased()) }
-                    if stream.isTorrent { badge("TORRENT") }
-                    // Cache chip: instant from the user's debrid account (coordinator-confirmed raw torrent)
-                    // OR the add-on already advertises the source as cached. Reuses the prominent (accent)
-                    // badge style with a bolt glyph; only shows when cached.
-                    if cached { badge("⚡ CACHED", prominent: true) }
-                }
-                // Parsed flavour tags + size, the clean line tvOS shows, minus the resolution (it is
-                // the prominent badge above), so the row never reads as a doubled "4K · 4K · HDR".
-                if compactLabels && (!flavors.isEmpty || size != nil) {
-                    HStack(spacing: 8) {
-                        if !flavors.isEmpty {
-                            Text(flavors.joined(separator: " · "))
-                                .font(Theme.Typography.label)
-                                .foregroundStyle(enabled ? Theme.Palette.textPrimary : Theme.Palette.textTertiary)
-                                .lineLimit(1)
-                        }
-                        if let size {
-                            Text(size)
-                                .font(Theme.Typography.label)
-                                .foregroundStyle(Theme.Palette.textTertiary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
+                iOSSourceRowBadges(addon: addon, stream: stream, facts: facts, pinned: pinned, enabled: enabled,
+                                   release: release, compactLabels: compactLabels)
                 if !compactLabels {
                     let lines = SourcePresentationPolicy.text(
                         name: stream.name, description: stream.description,
@@ -8544,25 +8540,6 @@ struct iOSStreamLabel: View {
         }
         .padding(Theme.Space.md)
         .opacity(enabled ? 1 : 0.55)
-    }
-
-    @ViewBuilder private func badge(_ text: String, prominent: Bool = false) -> some View {
-        let label = Text(text).font(Theme.Typography.eyebrow).tracking(1)
-            // The flow places whole pills at natural width rather than compressing sibling labels into
-            // vertical slivers. Only a single name wider than the entire row truncates on one line.
-            .lineLimit(1)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 10).padding(.vertical, 4)
-            .foregroundStyle(prominent ? Theme.Palette.accent : Theme.Palette.textSecondary)
-        if prominent {
-            // The prominent (quality / CACHED) badge carries meaning through its ember accent tint, so it
-            // stays a SOLID accent pill rather than glass.
-            label.background(Theme.Palette.accent.opacity(0.22), in: Capsule())
-        } else {
-            // Neutral stream badges (add-on name, TORRENT) become badge-alpha glass pills so they read as
-            // raised chrome; the flat shadow keeps them inline without floating.
-            label.vortxGlass(in: Capsule(), fillAlpha: VortXGlass.badgeFillAlpha, shadow: .flat)
-        }
     }
 }
 

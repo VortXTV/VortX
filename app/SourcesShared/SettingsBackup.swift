@@ -79,9 +79,26 @@ enum SettingsBackup {
         "vortx.effects.artwork",
         // Infuse launches waiting for Infuse's callback on this device; meaningless anywhere else.
         "vortx.infuse.handoffs",
+        // Which account this device's last streams, prepared picks and pending handoffs belong to. It
+        // describes values that never leave the device, so it must not arrive from another one either.
+        "vortx.devicePlaybackMemory.owner",
+        // Usenet releases this device found missing on every provider or played. The verdict depends on this
+        // device's providers, it is forgotten at this device's account boundary, and an account copy would
+        // bring a purged memory back.
+        "vortx.usenetReleaseMemory.v1",
+        // The local engine's forget owed since this device's last account boundary, and the last one it
+        // confirmed. A copy from another device could pay a debt that is not its own, or bring a paid one back.
+        "vortx.usenetReleaseMemory.engineForgetOwed",
+        "vortx.usenetReleaseMemory.engineForgetPaid",
         // Network shares are addresses on this device's network, and their passwords stay in this
         // device's Keychain, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",
+        // The Apple TV Top Shelf's per-install salt of the PIN opt-in marker. It makes a marker valid on this
+        // device only, so it must never leave it.
+        "vortx.topShelf.pinOptInSalt",
+        // The recommended titles the Apple TV Top Shelf last published, which a trailer link from the shelf is
+        // checked against. It describes this television's shelf only.
+        "vortx.topShelf.trailerLedger",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
@@ -129,6 +146,15 @@ enum SettingsBackup {
         // here can only evict THIS device's own resume memory and bloat the payload, so it is per-device
         // by prefix: the profile UUID in the key name is open-ended, exactly like the sync bookkeeping.
         "stremiox.lastStream.",
+        // Per-profile, per-series subtitle On/Off memory (SeriesSubtitleMemory). Device-local until it has its
+        // own synced model; an encoded blob here would also be opaque to the backup archive inspection.
+        "stremiox.seriesSubtitleMemory.",
+        // Per-profile prepared next-episode picks (PreparedEpisodePickStore): the same session-provenance
+        // links as lastStream, kept only so THIS device's Continue Watching "Up next" can start directly.
+        "stremiox.preparedEpisodePick.",
+        // Per-profile saved subtitle hand timings (SubtitleTimingMemory, SubtitleTimingContract.MEMORY_KEY_PREFIX).
+        // Device-local by design (subtitle timing design 5.9): a delay tuned for one file on this device.
+        "vortx.subtitleTiming.v3.",
         // Region-keyed collection artwork and provider data plus freshness stamps are derived caches.
         // Their open-ended region suffixes are device-local; the collection cadence and provider-selection
         // preferences have separate keys and remain portable.
@@ -138,6 +164,9 @@ enum SettingsBackup {
         "vortx.collections.discoverBackdropsAt.",
         "vortx.collections.providers.v2.",
         "vortx.collections.providersAt.v2.",
+        // A PIN profile's choice to appear on THIS Apple TV's Home screen, one key per profile id. The shelf is
+        // visible without the PIN, so the choice belongs to the television it was made on and never travels.
+        "vortx.topShelf.pinnedProfileVisible.",
     ]
 
     /// SECRETS, which must never leave this device in any form. Kept as its OWN list rather than folded into

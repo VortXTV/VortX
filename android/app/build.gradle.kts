@@ -116,7 +116,7 @@ val releaseStoreFile: File? = if (releaseSigningReady) {
 
 android {
     namespace = "com.vortx.android"
-    // Core 1.19.1 and Lifecycle 2.11.0 require API 37 / AGP >= 9.1 in AAR metadata.
+    // Core 1.19.1 and Lifecycle 2.11 require API 37 / AGP >= 9.1 in AAR metadata.
     // Compile against stable API 37.0 without opting into Android 17 target behavior.
     // targetSdk remains 36 and minSdk remains 26 for phones and Android TV.
     compileSdk = 37
@@ -129,8 +129,8 @@ android {
         minSdk = 26          // Android 8.0; covers phones and Android TV (Fire TV / Google TV)
         targetSdk = 36
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 302
-        versionName = "0.5.7"
+        versionCode = 303
+        versionName = "0.5.8"
 
         // External sync credentials -> BuildConfig (read by com.vortx.android.integrations.TraktAuth /
         // SIMKLAuth). Empty default keeps the feature dormant on a public/unprovisioned build; see the
@@ -174,8 +174,8 @@ android {
     }
 
     // Product flavors split by DISTRIBUTION + LICENSING boundary (CONTRIBUTING.md, "One package per flavor").
-    //   - `full`  = the sideloaded VortX release. Carries libmpv (the GPLv3 mpv/ffmpeg native .so via
-    //               dev.jdtech.mpv:libmpv, scoped to `fullImplementation` in dependencies {}), so
+    //   - `full`  = the sideloaded VortX release. Carries libmpv (the GPL mpv/ffmpeg native .so via
+    //               the reviewed component AAR, scoped to `fullImplementation` in dependencies {}), so
     //               libmpv is the PRIMARY player with Media3/ExoPlayer as the DV/Atmos fallback. This
     //               is the flavor we ship FIRST (mirrors the Apple sideload-IPA model).
     //   - `play`  = a lean Play-Store/Google-TV-bound build with NO GPL native libs (ExoPlayer only).
@@ -273,10 +273,11 @@ dependencies {
     // Tink, for `com.google.crypto.tink.subtle.X25519` ONLY -- the raw RFC 7748 X25519 scalar mult used by
     // the VortX E2E-account device-pairing crypto (com.vortx.android.sync.VortXPairingCrypto). Its shared
     // secret is byte-identical to the Apple app's CryptoKit Curve25519 and the webapp's WebCrypto X25519,
-    // which is what lets a pairing handoff cross platforms. Pinned (libs.versions.toml) to the SAME version
-    // security-crypto already pulls transitively, so this is an explicit re-declaration (self-documenting +
-    // stable), not a new artifact. All other account crypto (PBKDF2 / AES-GCM / HKDF) is hand-rolled over
-    // the JDK's javax.crypto in VortXCrypto, so Tink is the sole crypto dependency the account layer needs.
+    // which is what lets a pairing handoff cross platforms. security-crypto 1.1.0 also pulls Tink (it asks
+    // for 1.8.0); this explicit pin (libs.versions.toml) is newer, so Gradle resolves both to the pinned
+    // version and there is still one Tink artifact. All other account crypto (PBKDF2 / AES-GCM / HKDF) is
+    // hand-rolled over the JDK's javax.crypto in VortXCrypto, so Tink is the sole crypto dependency the
+    // account layer needs.
     implementation(libs.tink.android)
 
     // QR generation for VortX account device sign-in. Core is Apache-2.0 and contains no camera UI;
@@ -316,23 +317,20 @@ dependencies {
     // publisher fail-softs (every ContentResolver call is guarded).
     implementation(libs.tv.provider)
 
-    // libmpv (PRIMARY player, sideloaded `full` flavor ONLY). The maven artifact ships the libmpv +
-    // ffmpeg + player native .so set built from the mpv-android buildscripts: mpv 0.41.0 (the SAME
-    // 0.41.0 line the Apple MPVKit-GPL build runs), ffmpeg 8.1 (--enable-gpl --enable-version3,
-    // mediacodec + jni hwaccel), libplacebo 7.360.1 (the gpu-next renderer), dav1d 1.5.3.
+    // libmpv (PRIMARY player, sideloaded `full` flavor ONLY). The native .so set (libmpv, FFmpeg,
+    // libplacebo and friends) comes from ONE reviewed component AAR selected by URL and SHA-256 in
+    // android/mpv-component.properties and re-hashed on every consuming build (root build.gradle.kts).
+    // There is no Maven fallback: without that exact component the Full build fails.
     //
-    // Since W1-B (AND-PLY-01) this artifact is consumed for its PREBUILT NATIVE SET ONLY: the
-    // source-built :mpv-seam module (fullImplementation below) replaces the artifact's JNI glue
+    // Since W1-B (AND-PLY-01) the AAR is consumed for its PREBUILT NATIVE SET ONLY: the
+    // source-built :mpv-seam module (fullImplementation below) replaces the AAR's JNI glue
     // class + libplayer.so with an auditable fork that carries mpv_event_end_file reason/error to
     // Kotlin, so dev.jdtech.mpv classes are no longer referenced by app code and libplayer.so is
     // excluded from packaging further down (packaging {}).
     //
-    // LICENSING: the mpv/ffmpeg native code is GPLv3 (ffmpeg built --enable-gpl --enable-version3),
-    // so this dependency is confined to the `full` (sideload) flavor via `fullImplementation` and is
-    // NEVER pulled into the `play` (Play-Store) flavor. This mirrors the Apple sideloaded MPVKit-GPL
-    // distribution model. Coordinate resolves from mavenCentral() (already in settings.gradle.kts).
-    // Shared root selection: original Maven baseline OR one SHA-pinned component AAR.
-    // Local component bytes never impersonate dev.jdtech.mpv:libmpv:1.0.0.
+    // LICENSING: the mpv/ffmpeg native code is GPL, so this dependency is confined to the `full`
+    // (sideload) flavor via `fullImplementation` and is NEVER pulled into the `play` (Play-Store)
+    // flavor. This mirrors the Apple sideloaded MPVKit-GPL distribution model.
     "fullImplementation"(checkNotNull(rootProject.extra["vortxMpvAarDependency"]))
 
     // The W1-B terminal seam itself: the source-built fork of the upstream JNI glue that exposes

@@ -47,17 +47,23 @@ enum TopShelfSnapshot {
     /// Closed, identifier-free diagnostic reason. Never expose App Group ids, paths, teams, or entitlement bytes.
     static var appGroupResolutionSource: String { appGroupResolution.source.rawValue }
     static var appGroupResolutionDecision: String { appGroupResolution.decision.rawValue }
+    /// How many usable groups the signed copy offered, capped at nine: a count, never a name.
+    static var appGroupCandidateCount: Int { appGroupResolution.candidateCount }
+    static let maxReportedAppGroupCandidates = 9
 
     /// `dedicated` is a signer's copy of VortX's own group; `signer` is a signer group other apps can share.
     enum AppGroupSource: String, Sendable { case canonical, dedicated, signer, none }
 
     /// Which kind of group this copy uses; the identifier itself is not logged. Trakt and SIMKL rows go only
     /// to a group no other app shares (`TopShelfSnapshotWriter.publishCurrent`).
-    static var appGroupSource: AppGroupSource {
+    ///
+    /// Classified once: the signed bundle cannot change inside a process, and a signer group would otherwise
+    /// reread and reparse the provisioning profile on every publication.
+    static let appGroupSource: AppGroupSource = {
         guard let appGroupID else { return .none }
         if appGroupID == canonicalAppGroupID { return .canonical }
         return isDedicatedSignerGroup(appGroupID, bundle: .main) ? .dedicated : .signer
-    }
+    }()
 
     static func isDedicatedSignerGroup(_ id: String, bundle: Bundle) -> Bool {
         let profile = bundle.url(forResource: "embedded", withExtension: "mobileprovision")
@@ -94,6 +100,7 @@ enum TopShelfSnapshot {
         let id: String?
         let source: AppGroupResolutionSource
         let decision: AppGroupResolutionDecision
+        var candidateCount = 0
     }
 
     /// A valid XML claim is authoritative. An uninspected representation retains the exact original
@@ -109,6 +116,16 @@ enum TopShelfSnapshot {
         }
     ) -> String? {
         resolveAppGroup(bundle: bundle, hasContainer: hasContainer).id
+    }
+
+    /// The count `appGroupCandidateCount` reports, for any bundle: the same field of the same resolution.
+    static func resolveAppGroupCandidateCount(
+        bundle: Bundle,
+        hasContainer: (String) -> Bool = {
+            FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0) != nil
+        }
+    ) -> Int {
+        resolveAppGroup(bundle: bundle, hasContainer: hasContainer).candidateCount
     }
 
     private static func resolveAppGroup(
@@ -142,11 +159,26 @@ enum TopShelfSnapshot {
             return hasContainer(candidate)
         }
         let decision: AppGroupResolutionDecision = id != nil ? .selected : (checkedContainer ? .containerDenied : .noCandidate)
-        return .init(id: id, source: source, decision: decision)
+        let candidateCount = min(appGroupCandidates(recordedGroups: recorded, profileGroups: provisioned, signedGroups: signed).count,
+                                 maxReportedAppGroupCandidates)
+        return .init(id: id, source: source, decision: decision, candidateCount: candidateCount)
     }
 
-    /// Choose before checking access. A signed executable group set is authoritative; it is never unioned with
-    /// mutable Info/profile hints. The final FileManager probe remains the operating system's authority.
+    /// The usable group names one signed copy offers. A signed executable group set is authoritative; it is
+    /// never unioned with mutable Info/profile hints.
+    static func appGroupCandidates(recordedGroups: [String], profileGroups: [String], signedGroups: [String]?) -> Set<String> {
+        func identifiers(_ groups: [String]) -> Set<String> {
+            Set(groups.filter { $0.hasPrefix("group.") && $0.count > "group.".count && !$0.contains("*") })
+        }
+        if let signedGroups { return identifiers(signedGroups) }
+        let recorded = identifiers(recordedGroups)
+        let provisioned = identifiers(profileGroups)
+        if recorded.isEmpty && provisioned.isEmpty { return [canonicalAppGroupID] }
+        if recorded.isEmpty || provisioned.isEmpty { return recorded.union(provisioned) }
+        return recorded.intersection(provisioned)
+    }
+
+    /// Choose before checking access. The final FileManager probe remains the operating system's authority.
     static func selectAppGroup(
         recordedGroups: [String],
         profileGroups: [String],
@@ -154,33 +186,26 @@ enum TopShelfSnapshot {
         teamIdentifiers: [String] = [],
         hasContainer: (String) -> Bool
     ) -> String? {
-        func identifiers(_ groups: [String]) -> Set<String> {
-            Set(groups.filter { $0.hasPrefix("group.") && $0.count > "group.".count && !$0.contains("*") })
-        }
-        let recorded = identifiers(recordedGroups)
-        let provisioned = identifiers(profileGroups)
-        let candidates: Set<String>
-        if let signedGroups {
-            candidates = identifiers(signedGroups)
-        } else if recorded.isEmpty && provisioned.isEmpty {
-            candidates = [canonicalAppGroupID]
-        } else if recorded.isEmpty || provisioned.isEmpty {
-            candidates = recorded.union(provisioned)
-        } else {
-            candidates = recorded.intersection(provisioned)
-        }
+        let candidates = appGroupCandidates(recordedGroups: recordedGroups, profileGroups: profileGroups,
+                                            signedGroups: signedGroups)
         let candidate: String
         if candidates.contains(canonicalAppGroupID) {
             candidate = canonicalAppGroupID
-        } else if candidates.count == 1, let only = candidates.first {
-            candidate = only
         } else {
+            // A signing service can grant a numbered pool of groups (one Apple TV reported five). Refusing every
+            // set of two or more left both processes without a container, so the shelf stayed the static image.
+            // The app and the extension derive this set from the same extension bundle, so a total order over
+            // it gives both the same answer: a VortX-specific signer copy first, otherwise the first group by
+            // UTF-8 bytes. Never "any member": `Set` iteration order is seeded per process and would split them.
             let dedicated = candidates.filter {
                 isDedicatedSignerGroup($0, recordedGroups: recordedGroups, teamIdentifiers: teamIdentifiers)
             }
-            guard dedicated.count == 1, let only = dedicated.first else { return nil }
-            candidate = only
+            let pool = dedicated.isEmpty ? candidates : dedicated
+            guard let first = pool.min(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) else { return nil }
+            candidate = first
         }
+        // One access check and no second choice: a process that cannot open the shared pick turns the feature
+        // off instead of publishing to, or reading from, a container the other process is not using.
         return hasContainer(candidate) ? candidate : nil
     }
 
@@ -351,16 +376,27 @@ enum TopShelfSnapshot {
     /// the file passed to the extension's decoder.
     static let maxItems = 8
 
-    /// Ceiling for the complete UTF-8 JSON cache, including metadata and all eight items. A 256 KiB
-    /// budget allows roughly 32 KiB per row for existing titles/URLs without admitting an unbounded file into
-    /// the extension. This is a conservative cache policy, not a measured system memory allowance.
-    /// The producer also enforces this limit. An oversized publication becomes a compact display-only
-    /// projection, never a reason to retain the previous owner's visible cache.
+    /// Most recommended titles one publication carries beside the Continue Watching rows. The writer keeps the
+    /// first eight; the decoder stops reading there, so a longer list in a shared file costs nothing.
+    static let maxRecommended = 8
+
+    /// Ceiling for the complete UTF-8 JSON cache, including metadata and both parts (at most sixteen rows).
+    /// A 256 KiB budget allows roughly 16 KiB per row for titles, summaries and URLs without admitting an
+    /// unbounded file into the extension. This is a conservative cache policy, not a measured system memory
+    /// allowance. The producer also enforces this limit. An oversized publication gives up its summaries,
+    /// then its recommended titles, then becomes a compact display-only projection, never a reason to retain
+    /// the previous owner's visible cache.
     static let maxSnapshotBytes = 256 * 1024
 
     /// Overflow-only title allowance. Unicode scalars bound encoded bytes even for a pathological
     /// single grapheme with thousands of combining marks; ordinary publications are not truncated.
     static let maxOverflowTitleScalars = 512
+
+    /// Longest text the reader shows beside a title, counted in Unicode scalars so that one character built
+    /// from many combining marks cannot pass as short. The file is untrusted, so the reader applies these on
+    /// every read: a context label or a genre over its bound is removed, a summary over its bound is cut to
+    /// its first scalars, and a section title over its bound is replaced by its English literal.
+    static let maxContextScalars = 80, maxSummaryScalars = 400, maxGenreScalars = 80, maxLabelScalars = 60
 
     /// Payload schema version. Bumped when the shape changes so an OLD extension paired with a NEW
     /// app (or the reverse, mid-update) rejects a payload it cannot read instead of mis-rendering it.
@@ -369,8 +405,8 @@ enum TopShelfSnapshot {
 
     // MARK: Model
 
-    /// One Continue Watching entry, flattened to exactly what the Top Shelf can render and what a
-    /// tap needs to route back into the app.
+    /// One shelf row, a Continue Watching entry or a recommended title, flattened to exactly what the
+    /// Top Shelf can render and what a tap needs to route back into the app.
     struct Item: Codable, Equatable, Sendable {
         /// The engine library id (an imdb `tt…` id for most titles), used as the item's stable
         /// Top Shelf identifier and as the deep link's `id`.
@@ -384,11 +420,122 @@ enum TopShelfSnapshot {
         let poster: String?
         /// 0…1 watch progress, matching `TVTopShelfSectionedItem.playbackProgress`'s required range.
         let progress: Double
+        /// File address of the row's 16:9 artwork inside the app's managed wide-art folder. Never a remote
+        /// address: the system draws this image across the whole shelf, so it must be a file the app itself stored.
+        let wide: String?
+        /// Why the row is on the shelf, already localized by the app (the extension has no string catalog).
+        let context: String?
+        let summary: String?
+        let genre: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case id, type, title, poster, progress, wide, context, summary, genre
+        }
+
+        /// The four fields added at version 1 default to nil, so a call that names only the original five
+        /// builds the row an earlier build would have built.
+        init(id: String, type: String, title: String, poster: String?, progress: Double, wide: String? = nil,
+             context: String? = nil, summary: String? = nil, genre: String? = nil) {
+            self.id = id
+            self.type = type
+            self.title = title
+            self.poster = poster
+            self.progress = progress
+            self.wide = wide
+            self.context = context
+            self.summary = summary
+            self.genre = genre
+        }
+
+        /// The five original keys decode exactly as before: a missing or wrong-typed one fails the row, and
+        /// with it the payload. Each key added at version 1 is read on its own and a malformed value reads as
+        /// absent, so a bad new field costs that field and never a Continue Watching row. The encoder is the
+        /// synthesized one, which leaves out every nil field: a row without new data has the earlier bytes.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            id = try container.decode(String.self, forKey: .id)
+            type = try container.decode(String.self, forKey: .type)
+            title = try container.decode(String.self, forKey: .title)
+            poster = try container.decodeIfPresent(String.self, forKey: .poster)
+            progress = try container.decode(Double.self, forKey: .progress)
+            wide = try? container.decode(String.self, forKey: .wide)
+            context = try? container.decode(String.self, forKey: .context)
+            summary = try? container.decode(String.self, forKey: .summary)
+            genre = try? container.decode(String.self, forKey: .genre)
+        }
 
         /// Home distinguishes a movie and series with the same provider id. The system shelf
         /// needs that same distinction, while actions must keep the original provider id.
         /// Length-prefix the type so even delimiter-bearing future types cannot collide.
         var shelfIdentifier: String { "\(type.utf8.count):\(type):\(id)" }
+
+        // Copies that change one field. Every place that rebuilds a row goes through these, so a field added
+        // to the row later cannot be dropped by a rebuild that was written before it existed.
+
+        func replacingPoster(_ poster: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        func replacingProgress(_ progress: Double) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        func replacingWide(_ wide: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        func replacingSummary(_ summary: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        func replacingContext(_ context: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        func replacingGenre(_ genre: String?) -> Item {
+            Item(id: id, type: type, title: title, poster: poster, progress: progress,
+                 wide: wide, context: context, summary: summary, genre: genre)
+        }
+
+        /// The overflow projection of a row: its action identity and progress unchanged, its title cut to
+        /// `titleScalars` Unicode scalars, and the short context label that says why it is shown. Art, summary
+        /// and genre are dropped. A zero or negative allowance gives an empty title.
+        func compacted(titleScalars: Int) -> Item {
+            Item(id: id, type: type,
+                 title: String(String.UnicodeScalarView(title.unicodeScalars.prefix(max(0, titleScalars)))),
+                 poster: nil, progress: progress, context: context)
+        }
+    }
+
+    /// How the app asks the extension to present a publication. The extension still falls back to rows by
+    /// itself when a spotlight cannot be shown from what the file and the disk hold.
+    enum Layout: String, Codable, Sendable { case spotlight, rows }
+
+    /// The two section titles, already localized by the app because the extension has no string catalog.
+    struct Labels: Codable, Equatable, Sendable {
+        let continueWatching: String
+        let recommended: String
+    }
+
+    /// Everything one publication shows: the Continue Watching rows, the recommended titles after them, the
+    /// requested layout and the section titles. This is the unit the writer compares, so a publication that
+    /// changes none of it writes nothing and wakes nothing.
+    struct Content: Equatable, Sendable {
+        let items: [Item]
+        let recommended: [Item]
+        let layout: Layout
+        let labels: Labels?
+    }
+
+    /// The content of a publication that carries Continue Watching rows and nothing else. Its wire form has
+    /// exactly the keys an earlier build wrote.
+    private static func continueWatchingOnly(_ items: [Item]) -> Content {
+        Content(items: items, recommended: [], layout: .rows, labels: nil)
     }
 
     struct Payload: Codable, Equatable, Sendable {
@@ -396,16 +543,47 @@ enum TopShelfSnapshot {
         /// Wall-clock write time. Diagnostics only; the extension does not expire on it, because a
         /// stale resume row is still a useful row and the app rewrites on every Home refresh anyway.
         let writtenAt: Date
+        /// The Continue Watching rows. Their meaning and their cap of eight are those of every earlier build.
         let items: [Item]
+        /// Added at version 1 and optional: absent when there are no recommended titles.
+        let recommended: [Item]?
+        /// Added at version 1 and optional: a `Layout` raw value. Absent or unknown means rows.
+        let layout: String?
+        /// Added at version 1 and optional.
+        let labels: Labels?
 
-        private enum CodingKeys: String, CodingKey { case version, writtenAt, items }
+        private enum CodingKeys: String, CodingKey { case version, writtenAt, items, recommended, layout, labels }
 
-        init(version: Int, writtenAt: Date, items: [Item]) {
+        init(version: Int, writtenAt: Date, items: [Item], recommended: [Item]? = nil, layout: String? = nil,
+             labels: Labels? = nil) {
             self.version = version
             self.writtenAt = writtenAt
             self.items = items
+            self.recommended = recommended
+            self.layout = layout
+            self.labels = labels
         }
 
+        /// The wire form of one content at the current version. An empty recommended part, the rows layout and
+        /// missing labels are left out, so a publication with only Continue Watching rows has exactly the three
+        /// keys an earlier reader decodes.
+        init(content: Content, writtenAt: Date) {
+            self.init(version: TopShelfSnapshot.currentVersion, writtenAt: writtenAt, items: content.items,
+                      recommended: content.recommended.isEmpty ? nil : content.recommended,
+                      layout: content.layout == .rows ? nil : content.layout.rawValue,
+                      labels: content.labels)
+        }
+
+        /// What the payload shows, with every absent or unreadable addition at its default.
+        var content: Content {
+            Content(items: items, recommended: recommended ?? [],
+                    layout: layout.flatMap(Layout.init(rawValue:)) ?? .rows, labels: labels)
+        }
+
+        /// The three original keys are strict, as before: a ninth item or one item that does not decode fails
+        /// the payload. The keys added at version 1 are lenient, each on its own: a wrong-typed layout or labels
+        /// value reads as absent, and the recommended list ends at its first element that does not decode and
+        /// at `maxRecommended`. So nothing a new key holds can cost the Continue Watching rows.
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             version = try container.decode(Int.self, forKey: .version)
@@ -423,6 +601,18 @@ enum TopShelfSnapshot {
                 decoded.append(try rows.decode(Item.self))
             }
             items = decoded
+
+            var suggestions: [Item] = []
+            if var list = try? container.nestedUnkeyedContainer(forKey: .recommended) {
+                // A failed element does not advance the list, so reading stops there instead of skipping it.
+                while !list.isAtEnd, suggestions.count < TopShelfSnapshot.maxRecommended,
+                      let item = try? list.decode(Item.self) {
+                    suggestions.append(item)
+                }
+            }
+            recommended = suggestions.isEmpty ? nil : suggestions
+            layout = try? container.decode(String.self, forKey: .layout)
+            labels = try? container.decode(Labels.self, forKey: .labels)
         }
     }
 
@@ -472,13 +662,22 @@ enum TopShelfSnapshot {
                 guard let poster = managedPosters[RowKey(id: item.id, type: item.type)] else {
                     return item
                 }
-                return Item(
-                    id: item.id,
-                    type: item.type,
-                    title: item.title,
-                    poster: poster,
-                    progress: item.progress
-                )
+                return item.replacingPoster(poster)
+            }
+        }
+
+        /// The managed posters live in the group's cache folder, which the system may empty while the app
+        /// that warmed them is still alive. A progress-only publication may carry the remembered file URLs
+        /// forward only while every one of those files is still on disk; otherwise the caller starts a new
+        /// warm pass instead of publishing tiles that point at nothing. Rows without a managed poster
+        /// (still pending, or remote) are never looked up.
+        static func retainsManagedArtwork(
+            previouslyPublished: [Item],
+            fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
+        ) -> Bool {
+            previouslyPublished.allSatisfy { item in
+                guard let poster = item.poster, let url = URL(string: poster), url.isFileURL else { return true }
+                return fileExists(url)
             }
         }
 
@@ -529,8 +728,25 @@ enum TopShelfSnapshot {
         return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
     }
 
-    private static var fileURL: URL? {
-        containerURL?.appendingPathComponent(filename, isDirectory: false)
+    /// Where the snapshot and its managed artwork live inside a group container.
+    ///
+    /// Not the container root. On Apple TV hardware the app's own container accepts writes only under
+    /// `Library/Caches` and `tmp`, and the one group container inspected on a real Apple TV held nothing but a
+    /// system-made `Library/Caches` and `Library/Preferences`. Whether tvOS lets a process create a file at a
+    /// group container's root is unproven, so both processes use the folder the system itself creates. The
+    /// file is a display cache: the app republishes it on every Home refresh, so a purge costs one publication
+    /// for the rows and one warm pass for private artwork. The reader does not look at the root, so an
+    /// earlier build's copy stops showing with the update and the shelf returns on the app's next launch.
+    static func storageDirectoryURL(inContainer container: URL) -> URL {
+        container.appendingPathComponent("Library", isDirectory: true).appendingPathComponent("Caches", isDirectory: true)
+    }
+
+    static func snapshotFileURL(inContainer container: URL) -> URL {
+        storageDirectoryURL(inContainer: container).appendingPathComponent(filename, isDirectory: false)
+    }
+
+    static func artworkDirectoryURL(inContainer container: URL) -> URL {
+        storageDirectoryURL(inContainer: container).appendingPathComponent(artworkDirectoryName, isDirectory: true)
     }
 
     // MARK: Managed private artwork
@@ -546,10 +762,6 @@ enum TopShelfSnapshot {
     /// shared-container storage before the image reaches the system shelf.
     static let maxArtworkBytes = 12 * 1024 * 1024
 
-    private static var artworkDirectoryURL: URL? {
-        containerURL?.appendingPathComponent(artworkDirectoryName, isDirectory: true)
-    }
-
     /// Deterministic, path-safe filename for one exact source URL. A short FNV-1a key avoids putting
     /// query strings or title ids into a path while keeping the cache Foundation-only (the extension
     /// target deliberately does not link CryptoKit). The source URL is never logged or serialized.
@@ -563,13 +775,7 @@ enum TopShelfSnapshot {
     }
 
     /// The local file URL for an exact source URL. This only computes a path; it does not create the
-    /// directory or touch disk. Callers must validate the source URL before requesting a path here.
-    static func localArtworkURL(for sourceURL: String) -> URL? {
-        guard !sourceURL.isEmpty, let directory = artworkDirectoryURL else { return nil }
-        return localArtworkURL(for: sourceURL, in: directory)
-    }
-
-    /// Pure path calculation also used by disposable source-unit fixtures; it never resolves an App Group.
+    /// directory, touch disk or resolve an App Group. Callers must validate the source URL first.
     static func localArtworkURL(for sourceURL: String, in directory: URL) -> URL? {
         guard !sourceURL.isEmpty else { return nil }
         let sourceExtension = URL(string: sourceURL)?.pathExtension.lowercased()
@@ -583,9 +789,16 @@ enum TopShelfSnapshot {
     /// intentionally silent: the row remains useful with title/progress and a missing poster.
     @discardableResult
     static func storeArtwork(_ data: Data, for sourceURL: String) -> URL? {
+        guard let container = containerURL else { return nil }
+        return storeArtwork(data, for: sourceURL, inContainer: container)
+    }
+
+    /// The same store into one group container: the folder comes from the function the reader's check uses.
+    @discardableResult
+    static func storeArtwork(_ data: Data, for sourceURL: String, inContainer container: URL) -> URL? {
+        let directory = artworkDirectoryURL(inContainer: container)
         guard !data.isEmpty, data.count <= maxArtworkBytes,
-              let url = localArtworkURL(for: sourceURL),
-              let directory = artworkDirectoryURL else { return nil }
+              let url = localArtworkURL(for: sourceURL, in: directory) else { return nil }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: url, options: .atomic)
@@ -598,8 +811,137 @@ enum TopShelfSnapshot {
     /// Remove only the managed Trakt artwork directory. This is cache cleanup, never account data;
     /// still keep the target exact so a broken path can never broaden into the rest of the App Group.
     static func clearArtworkCache() {
-        guard let directory = artworkDirectoryURL else { return }
-        try? FileManager.default.removeItem(at: directory)
+        guard let container = containerURL else { return }
+        clearArtworkCache(inContainer: container)
+    }
+
+    static func clearArtworkCache(inContainer container: URL) {
+        try? FileManager.default.removeItem(at: artworkDirectoryURL(inContainer: container))
+    }
+
+    // MARK: Managed wide artwork
+
+    /// Exact App Group subfolder for the 16:9 images a spotlight shows, beside the poster folder. The app is
+    /// its only writer. The reader accepts a row's wide address only when it names a file in this folder and
+    /// never lists the folder, so a file that no row names is never shown.
+    static let wideArtworkDirectoryName = "top-shelf-wide"
+
+    /// Most bytes one stored wide image may have. A larger temporary file is never renamed into place.
+    static let maxWideArtworkBytes = 4 * 1024 * 1024
+
+    private static let wideArtworkExtension = "jpg"
+    private static let temporaryWideArtworkExtension = "part"
+
+    static func wideArtworkDirectoryURL(inContainer container: URL) -> URL {
+        storageDirectoryURL(inContainer: container).appendingPathComponent(wideArtworkDirectoryName, isDirectory: true)
+    }
+
+    /// The file one source address is stored at: the key the poster names use, always with the extension
+    /// `jpg`, because a stored wide image is a JPEG whatever its source address ends in. It depends on the
+    /// address alone, so publishing the same titles again names the same files and changes nothing. This only
+    /// computes a path; it does not create the folder or touch the disk.
+    static func wideArtworkURL(for sourceURL: String, in directory: URL) -> URL? {
+        guard !sourceURL.isEmpty else { return nil }
+        return directory.appendingPathComponent("\(artworkKey(sourceURL)).\(wideArtworkExtension)", isDirectory: false)
+    }
+
+    /// Where the bytes for one source address are written before they are committed: the same key with the
+    /// extension `part`, in the same folder, so the commit is one rename. The reader never accepts this name.
+    static func temporaryWideArtworkURL(for sourceURL: String, in directory: URL) -> URL? {
+        guard !sourceURL.isEmpty else { return nil }
+        return directory.appendingPathComponent("\(artworkKey(sourceURL)).\(temporaryWideArtworkExtension)", isDirectory: false)
+    }
+
+    /// Move one finished temporary file to the final name of its source address and return that name.
+    ///
+    /// The move is a single rename inside the wide folder, so the extension sees the previous image or the
+    /// new one and never a partly written file. Nothing is moved, created or removed unless the temporary
+    /// file is a regular `.part` file directly inside this container's wide folder, that folder is a real
+    /// folder and not a link, and the file is neither empty nor larger than `maxWideArtworkBytes`. A refused
+    /// temporary file is left for the task that wrote it to delete.
+    static func commitWideArtwork(temporary: URL, for sourceURL: String, inContainer container: URL) -> URL? {
+        let directory = wideArtworkDirectoryURL(inContainer: container)
+        guard let destination = wideArtworkURL(for: sourceURL, in: directory),
+              temporary.isFileURL, temporary.pathExtension == temporaryWideArtworkExtension,
+              isRealDirectory(directory), isDirectChild(temporary, of: directory),
+              let attributes = try? FileManager.default.attributesOfItem(atPath: temporary.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = (attributes[.size] as? NSNumber)?.int64Value,
+              size > 0, size <= Int64(maxWideArtworkBytes) else { return nil }
+        guard rename(temporary.path, destination.path) == 0 else { return nil }
+        return destination
+    }
+
+    /// Remove the wide folder with everything in it, and nothing above it. A link found in its place is
+    /// removed as a link: the folder it points at is left alone.
+    static func clearWideArtworkCache() {
+        guard let container = containerURL else { return }
+        clearWideArtworkCache(inContainer: container)
+    }
+
+    static func clearWideArtworkCache(inContainer container: URL) {
+        try? FileManager.default.removeItem(atPath: wideArtworkDirectoryURL(inContainer: container).path)
+    }
+
+    /// Remove every entry of the wide folder except the files named in `urls`. Files are matched by name, so
+    /// two spellings of one container path keep the same files. Only direct entries of the folder are removed
+    /// and the folder itself stays. A link found where the folder should be is removed as a link and never
+    /// followed. This is the app's cleanup: the reader never calls it and never lists the folder.
+    static func pruneWideArtwork(keeping urls: Set<URL>, inContainer container: URL) {
+        let directory = wideArtworkDirectoryURL(inContainer: container)
+        guard isRealDirectory(directory) else {
+            if entryType(of: directory) == .typeSymbolicLink { try? FileManager.default.removeItem(atPath: directory.path) }
+            return
+        }
+        let kept = Set(urls.map(\.lastPathComponent))
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names where !kept.contains(name) {
+            try? FileManager.default.removeItem(atPath: directory.appendingPathComponent(name, isDirectory: false).path)
+        }
+    }
+
+    /// The wide files `content` names: the `wide` value of every row of both parts that is a file address. A folder
+    /// pruned to these keeps exactly the files that content can show, so on a group other apps can read no backdrop
+    /// outlives the titles it was stored for. A value that is not a file address names nothing. Nothing is read.
+    static func wideArtworkNamed(by content: Content) -> Set<URL> {
+        Set((content.items + content.recommended).compactMap { (item: Item) -> URL? in
+            guard let wide = item.wide, let url = URL(string: wide), url.isFileURL else { return nil }
+            return url
+        })
+    }
+
+    /// What a path names on disk right now. The answer describes the entry itself, never the target of a
+    /// link, and is read without the per-URL resource cache, so a check made after the disk changed sees the
+    /// change.
+    private static func entryType(of url: URL) -> FileAttributeType? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+    }
+
+    /// True only for a real folder. A link put where a managed folder should be is not one, so nothing is
+    /// read, stored or removed through it.
+    private static func isRealDirectory(_ url: URL) -> Bool {
+        entryType(of: url) == .typeDirectory
+    }
+
+    /// Whether `url` names an entry directly inside `directory`. The folder's real location is compared, so
+    /// two spellings of one container path agree; the entry's own last component is not resolved.
+    private static func isDirectChild(_ url: URL, of directory: URL) -> Bool {
+        url.standardizedFileURL.deletingLastPathComponent().resolvingSymlinksInPath().path
+            == directory.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    /// Whether a row's `wide` value is an image this container's app stored: a file address with no host,
+    /// query or fragment whose name ends in `.jpg` and which resolves, links followed, to a regular `.jpg`
+    /// file directly inside the managed wide folder. A remote address, a file anywhere else, a temporary
+    /// name, a missing file and a link that leaves the folder all fail. Exactly one path is examined.
+    private static func acceptsWideArtwork(_ wide: String, wideDirectory: URL?) -> Bool {
+        guard let directory = wideDirectory, let url = URL(string: wide), url.isFileURL,
+              (url.host ?? "").isEmpty, url.query == nil, url.fragment == nil,
+              url.pathExtension == wideArtworkExtension, isRealDirectory(directory) else { return false }
+        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        return resolved.pathExtension == wideArtworkExtension
+            && isDirectChild(resolved, of: directory)
+            && entryType(of: resolved) == .typeRegular
     }
 
     // MARK: Read (extension side)
@@ -619,21 +961,47 @@ enum TopShelfSnapshot {
 
     struct ReadResult: Sendable {
         let status: ReadStatus
+        /// The Continue Watching rows.
         let items: [Item]
+        let recommended: [Item]
+        let layout: Layout
+        let labels: Labels?
+
+        /// A result with no readable file has no recommended titles, the rows layout and no labels.
+        init(status: ReadStatus, items: [Item], recommended: [Item] = [], layout: Layout = .rows, labels: Labels? = nil) {
+            self.status = status
+            self.items = items
+            self.recommended = recommended
+            self.layout = layout
+            self.labels = labels
+        }
     }
 
     /// The same single bounded read used by read(); not an additional diagnostic probe.
     static func readResult() -> ReadResult {
-        readResult(from: fileURL)
+        guard let container = containerURL else { return .init(status: .noContainer, items: []) }
+        return readResult(inContainer: container)
+    }
+
+    static func readResult(inContainer container: URL) -> ReadResult {
+        readResult(from: snapshotFileURL(inContainer: container))
     }
 
     /// nil models an unavailable group without probing any real container in fixtures.
     static func readResult(from url: URL?) -> ReadResult {
         guard let url else { return .init(status: .noContainer, items: []) }
         let result = inspectPayload(from: url)
-        let directory = url.deletingLastPathComponent().appendingPathComponent(artworkDirectoryName, isDirectory: true)
-        return .init(status: result.status,
-                     items: (result.payload?.items ?? []).compactMap { displayable($0, artworkDirectory: directory) })
+        guard let content = result.payload?.content else { return .init(status: result.status, items: []) }
+        // Both managed folders sit beside the snapshot file, so a row can only name art of its own container.
+        let storage = url.deletingLastPathComponent()
+        let artwork = storage.appendingPathComponent(artworkDirectoryName, isDirectory: true)
+        let wide = storage.appendingPathComponent(wideArtworkDirectoryName, isDirectory: true)
+        // Both parts come from the same untrusted file, so a recommended row passes the same checks.
+        let rows = uniqueRows(
+            continueWatching: content.items.compactMap { displayable($0, artworkDirectory: artwork, wideDirectory: wide) },
+            recommended: content.recommended.compactMap { displayable($0, artworkDirectory: artwork, wideDirectory: wide) })
+        return .init(status: result.status, items: rows.continueWatching, recommended: rows.recommended,
+                     layout: content.layout, labels: content.labels.map { displayLabels($0) })
     }
 
     /// An explicit file seam keeps fixtures out of the real App Group. Invalid input is read-only:
@@ -644,22 +1012,142 @@ enum TopShelfSnapshot {
 
     /// The snapshot file is untrusted input: under a signing service's shared group another app could have
     /// written it. A row is shown only when its action round-trips through the app's own link parser, and
-    /// its progress satisfies TVServices' 0...1 contract, and its poster is https or a file inside
-    /// the managed artwork folder. Reject malformed rows without repairing the shared cache.
-    static func displayable(_ item: Item, artworkDirectory: URL?) -> Item? {
+    /// its progress satisfies TVServices' 0...1 contract. A row that passes is never dropped for anything
+    /// else it carries; a field that fails its own check is removed alone:
+    /// - the poster must be https or a file inside the managed artwork folder;
+    /// - the wide image must be a regular `.jpg` file directly inside the managed wide folder;
+    /// - a context label or a genre over its bound is removed, and a summary over its bound is cut to it.
+    /// Reject malformed rows without repairing the shared cache.
+    static func displayable(_ item: Item, artworkDirectory: URL?, wideDirectory: URL?) -> Item? {
         guard hasValidAction(type: item.type, id: item.id),
               item.progress.isFinite, (0...1).contains(item.progress) else { return nil }
-        guard let poster = item.poster else { return item }
-        let accepted: Bool
-        if let url = URL(string: poster), url.scheme?.lowercased() == "https", url.host?.isEmpty == false {
-            accepted = true
-        } else if let url = URL(string: poster), url.isFileURL, let directory = artworkDirectory {
-            let base = directory.standardizedFileURL.resolvingSymlinksInPath().path + "/"
-            accepted = url.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(base)
-        } else {
-            accepted = false
+        var shown = item
+        if let poster = item.poster {
+            let accepted: Bool
+            if let url = URL(string: poster), url.scheme?.lowercased() == "https", url.host?.isEmpty == false {
+                accepted = true
+            } else if let url = URL(string: poster), url.isFileURL, let directory = artworkDirectory {
+                let base = directory.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+                accepted = url.standardizedFileURL.resolvingSymlinksInPath().path.hasPrefix(base)
+            } else {
+                accepted = false
+            }
+            if !accepted { shown = shown.replacingPoster(nil) }
         }
-        return accepted ? item : Item(id: item.id, type: item.type, title: item.title, poster: nil, progress: item.progress)
+        if let wide = item.wide, !acceptsWideArtwork(wide, wideDirectory: wideDirectory) {
+            shown = shown.replacingWide(nil)
+        }
+        if let context = item.context, context.unicodeScalars.count > maxContextScalars {
+            shown = shown.replacingContext(nil)
+        }
+        if let summary = item.summary, summary.unicodeScalars.count > maxSummaryScalars {
+            shown = shown.replacingSummary(clipped(summary, toScalars: maxSummaryScalars))
+        }
+        if let genre = item.genre, genre.unicodeScalars.count > maxGenreScalars {
+            shown = shown.replacingGenre(nil)
+        }
+        return shown
+    }
+
+    /// The first `limit` Unicode scalars of a text, or the whole text when it is no longer than that.
+    static func clipped(_ text: String, toScalars limit: Int) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.prefix(max(0, limit))))
+    }
+
+    /// The two section titles in English, shown for a file that carries no usable title of its own. The
+    /// extension has no string catalog, so these literals are the only text it holds itself.
+    static let fallbackLabels = Labels(continueWatching: "Continue Watching", recommended: "Recommended")
+
+    /// The section titles to show for what a file carried: each title as written when it is not empty and
+    /// within `maxLabelScalars`, otherwise its English literal. Missing labels give both literals.
+    static func displayLabels(_ labels: Labels?) -> Labels {
+        func title(_ written: String?, or literal: String) -> String {
+            guard let written, !written.isEmpty, written.unicodeScalars.count <= maxLabelScalars else { return literal }
+            return written
+        }
+        return Labels(continueWatching: title(labels?.continueWatching, or: fallbackLabels.continueWatching),
+                      recommended: title(labels?.recommended, or: fallbackLabels.recommended))
+    }
+
+    /// Both parts with every row that repeats an earlier row's shelf identifier removed, Continue Watching
+    /// rows first. The system requires each identifier to be unique among the items it is handed, so a
+    /// recommended title that is also in progress is shown once, as the row the viewer can resume.
+    private static func uniqueRows(continueWatching: [Item], recommended: [Item])
+        -> (continueWatching: [Item], recommended: [Item]) {
+        var seen = Set<String>()
+        let first = continueWatching.filter { seen.insert($0.shelfIdentifier).inserted }
+        let second = recommended.filter { seen.insert($0.shelfIdentifier).inserted }
+        return (first, second)
+    }
+
+    // MARK: Presentation
+
+    /// The most items one spotlight holds, and the fewest it is shown with. Below the fewest the shelf is rows.
+    static let maxSpotlightItems = 10, minSpotlightItems = 3
+
+    /// The slots in-progress titles keep when recommended titles could fill every other slot, and the most
+    /// slots recommended titles ever take.
+    private static let reservedContinueWatchingSlots = 4, maxRecommendedSlots = 6
+
+    /// Which part of a publication a spotlight item came from. The extension gives the two kinds different
+    /// buttons, and the app uses the same value to say which slots it stores wide art for.
+    enum SpotlightKind: String, Sendable { case continueWatching, recommended }
+
+    /// One slot of a spotlight: the row, and the part it came from.
+    struct SpotlightEntry: Equatable, Sendable {
+        let item: Item
+        let kind: SpotlightKind
+    }
+
+    /// The slots of a spotlight in the order they are shown: in-progress titles first, then recommended ones.
+    ///
+    /// Normally four in-progress titles and six recommended. In-progress titles take more than four slots
+    /// only when there are too few recommended titles to fill the rest, never more than eight, and the
+    /// whole list never passes `maxSpotlightItems`. A title is given one slot: a row that repeats an earlier
+    /// row's type and id is left out before the slots are counted. This looks at no wide art and at nothing
+    /// outside its arguments, so the app and the extension name the same slots for the same two lists.
+    static func spotlightOrder(continueWatching: [Item], recommended: [Item]) -> [SpotlightEntry] {
+        let rows = uniqueRows(continueWatching: continueWatching, recommended: recommended)
+        let continueCount = min(rows.continueWatching.count, maxItems,
+                                max(reservedContinueWatchingSlots, maxSpotlightItems - rows.recommended.count))
+        let recommendedCount = min(rows.recommended.count, maxRecommendedSlots, maxSpotlightItems - continueCount)
+        return rows.continueWatching.prefix(continueCount).map { SpotlightEntry(item: $0, kind: .continueWatching) }
+            + rows.recommended.prefix(recommendedCount).map { SpotlightEntry(item: $0, kind: .recommended) }
+    }
+
+    /// What the extension shows for one read.
+    enum Presentation: Equatable, Sendable {
+        /// No shelf content: the system shows the app's static image.
+        case none
+        /// Up to two sections of posters, each at most eight titles, under these section titles.
+        case rows(continueWatching: [Item], recommended: [Item], labels: Labels)
+        /// A carousel of these items in this order. Every one has a wide image.
+        case spotlight([SpotlightEntry])
+    }
+
+    /// The single place that decides between nothing, rows and a spotlight.
+    ///
+    /// - Nothing, when neither part has a row. Leftover files in the wide folder change nothing here.
+    /// - A spotlight, only when the file asks for one, every in-progress title in a slot has a wide image
+    ///   and at least `minSpotlightItems` slots have one. A recommended title without a wide image is left
+    ///   out. An in-progress title is never left out: if one in a slot has no wide image the shelf is rows.
+    /// - Rows otherwise, with a section title that is missing or unusable replaced by its English literal.
+    ///
+    /// The decision is made from the rows of the result alone, with no clock, disk or stored setting, so the
+    /// same result always gives the same answer. A `wide` value in a result from `readResult` has already
+    /// been checked against the disk by `displayable`, which is what makes a non-nil value mean a stored image.
+    static func presentation(for result: ReadResult) -> Presentation {
+        let rows = uniqueRows(continueWatching: result.items, recommended: result.recommended)
+        guard !rows.continueWatching.isEmpty || !rows.recommended.isEmpty else { return .none }
+        if result.layout == .spotlight {
+            let slots = spotlightOrder(continueWatching: rows.continueWatching, recommended: rows.recommended)
+            let shown = slots.filter { $0.item.wide != nil }
+            let everyContinueWatchingSlotIsShown = slots.allSatisfy { $0.kind == .recommended || $0.item.wide != nil }
+            if everyContinueWatchingSlotIsShown, shown.count >= minSpotlightItems { return .spotlight(shown) }
+        }
+        return .rows(continueWatching: Array(rows.continueWatching.prefix(maxItems)),
+                     recommended: Array(rows.recommended.prefix(maxRecommended)),
+                     labels: displayLabels(result.labels))
     }
 
     private static func readPayload(from url: URL) -> Payload? {
@@ -683,7 +1171,9 @@ enum TopShelfSnapshot {
                 return (nil, .invalidPayload)
             }
             guard payload.version == currentVersion else { return (nil, .unsupportedVersion) }
-            return (payload, payload.items.isEmpty ? .empty : .ready)
+            // Empty means both parts are empty: a shelf of recommended titles alone is content.
+            let isEmpty = payload.items.isEmpty && (payload.recommended ?? []).isEmpty
+            return (payload, isEmpty ? .empty : .ready)
         } catch {
             // Includes missing files, denied metadata/open and other filesystem errors.
             return (nil, .unavailableFile)
@@ -711,7 +1201,7 @@ enum TopShelfSnapshot {
 
     // MARK: Write (app side)
 
-    /// Replace the snapshot with `items` (capped at `maxItems`).
+    /// Replace the snapshot with `items` (capped at `maxItems`) and no recommended titles.
     ///
     /// Pass [] to CLEAR the shelf. Clearing has to be an explicit write rather than "stop writing":
     /// the file outlives the app, so a user who turns the feature off, signs out, or switches to a
@@ -729,6 +1219,14 @@ enum TopShelfSnapshot {
         case written, unchanged, noContainer, invalidDestination, encodingFailed, writeFailed
     }
 
+    /// What one write did and what the file holds after it: for `written` and `unchanged`, the content now in the
+    /// file, which an overflow can make smaller than the content asked for (no summaries, no recommended part, or
+    /// compacted rows); nil for any other result, because the file still holds whatever it held before.
+    struct WriteOutcome: Equatable, Sendable {
+        let result: WriteResult
+        let content: Content?
+    }
+
     struct ContentNotification {
         private var didNotify = false
 
@@ -743,9 +1241,51 @@ enum TopShelfSnapshot {
 
     /// Outcomes come from the actual operation. The compatibility Bool remains true ONLY for
     /// a changed successful write; unchanged content is not diagnosed as a failure.
+    ///
+    /// The three item-array forms publish Continue Watching rows with an empty recommended part, the rows
+    /// layout and no labels. They are the clear paths, so a clear can never leave recommended titles behind.
     static func writeResult(_ items: [Item]) -> WriteResult {
-        guard let url = fileURL else { return .noContainer }
-        return writeResult(items, to: url)
+        writeResult(continueWatchingOnly(items))
+    }
+
+    static func writeResult(_ items: [Item], inContainer container: URL) -> WriteResult {
+        writeResult(continueWatchingOnly(items), inContainer: container)
+    }
+
+    /// Replace the snapshot with one content: both parts, the layout and the labels.
+    static func writeResult(_ content: Content) -> WriteResult {
+        writeOutcome(content).result
+    }
+
+    /// The same write, reporting what the file holds after it.
+    static func writeOutcome(_ content: Content) -> WriteOutcome {
+        guard let container = containerURL else { return WriteOutcome(result: .noContainer, content: nil) }
+        return writeOutcome(content, inContainer: container)
+    }
+
+    /// The app-side publication into one group container. The cache folder is created when the system has not
+    /// made it yet; a failure there surfaces as the write's own `writeFailed`.
+    static func writeResult(_ content: Content, inContainer container: URL) -> WriteResult {
+        writeOutcome(content, inContainer: container).result
+    }
+
+    /// The same publication into one group container, reporting what the file holds after it.
+    static func writeOutcome(_ content: Content, inContainer container: URL) -> WriteOutcome {
+        try? FileManager.default.createDirectory(at: storageDirectoryURL(inContainer: container),
+                                                 withIntermediateDirectories: true)
+        let outcome = writeOutcome(content, to: snapshotFileURL(inContainer: container))
+        // Not tied to the outcome. A clear can report `unchanged` (the cache folder already holds the empty
+        // shelf after a downgrade and a second update) or fail in the cache folder, and neither may leave rows
+        // behind at the root. Once the copy is gone this is two lookups of names that do not exist.
+        removeEarlierRootCopy(inContainer: container)
+        return outcome
+    }
+
+    /// Builds up to 0.5.7 published at the container root. A signer's group can be shared with other apps, so
+    /// rows left there must not outlive the move. Exactly these two names are removed and nothing else.
+    private static func removeEarlierRootCopy(inContainer container: URL) {
+        try? FileManager.default.removeItem(at: container.appendingPathComponent(filename, isDirectory: false))
+        try? FileManager.default.removeItem(at: container.appendingPathComponent(artworkDirectoryName, isDirectory: true))
     }
 
     /// Explicit destination is for the same cache contract and disposable fixtures, not account data.
@@ -755,43 +1295,79 @@ enum TopShelfSnapshot {
     }
 
     static func writeResult(_ items: [Item], to url: URL) -> WriteResult {
-        guard url.isFileURL else { return .invalidDestination }
-        var capped = Array(items.prefix(maxItems))
+        writeResult(continueWatchingOnly(items), to: url)
+    }
+
+    static func writeResult(_ content: Content, to url: URL) -> WriteResult {
+        writeOutcome(content, to: url).result
+    }
+
+    /// The one write every form above ends in, reporting what the file holds after it.
+    static func writeOutcome(_ content: Content, to url: URL) -> WriteOutcome {
+        func failed(_ result: WriteResult) -> WriteOutcome { WriteOutcome(result: result, content: nil) }
+        guard url.isFileURL else { return failed(.invalidDestination) }
+        var bounded = Content(items: Array(content.items.prefix(maxItems)),
+                              recommended: Array(content.recommended.prefix(maxRecommended)),
+                              layout: content.layout, labels: content.labels)
         // Compare CONTENT, not the encoded bytes: `writtenAt` changes on every call, so comparing
-        // payloads would always report a change and defeat the point of the check.
+        // payloads would always report a change and defeat the point of the check. The whole content is
+        // compared: both parts, the layout and the labels.
         // A failed read is not evidence of an already-empty file: an explicit [] must still clear
         // a malformed/oversized prior publication on sign-out, profile change or feature-off.
-        let previous = readPayload(from: url)
-        if let previous, capped == previous.items { return .unchanged }
+        let previous = readPayload(from: url)?.content
+        if let previous, bounded == previous { return WriteOutcome(result: .unchanged, content: bounded) }
         let writtenAt = Date()
-        var payload = Payload(version: currentVersion, writtenAt: writtenAt, items: capped)
-        guard var data = try? encoder.encode(payload) else { return .encodingFailed }
+        guard var data = try? encoder.encode(Payload(content: bounded, writtenAt: writtenAt)) else {
+            return failed(.encodingFailed)
+        }
         if data.count > maxSnapshotBytes {
-            // This file is only the system's display cache, never saved history. Keep current titles
-            // actionable where possible instead of writing bytes the extension must reject. Drop art
-            // and bound titles only on overflow; raw action identities and progress are never changed.
-            var compact: [Item] = []
-            for item in capped {
-                let candidate = Item(id: item.id, type: item.type,
-                    title: String(String.UnicodeScalarView(item.title.unicodeScalars.prefix(maxOverflowTitleScalars))),
-                    poster: nil, progress: item.progress)
-                let trial = Payload(version: currentVersion, writtenAt: writtenAt, items: compact + [candidate])
-                guard let bytes = try? encoder.encode(trial) else { return .encodingFailed }
-                guard bytes.count <= maxSnapshotBytes else { continue }
-                compact.append(candidate)
-            }
-            capped = compact
-            if let previous, capped == previous.items { return .unchanged }
-            payload = Payload(version: currentVersion, writtenAt: writtenAt, items: capped)
-            guard let bounded = try? encoder.encode(payload), bounded.count <= maxSnapshotBytes else {
-                return .encodingFailed
-            }
-            data = bounded
+            guard let fitted = fittingByteCeiling(bounded, writtenAt: writtenAt) else { return failed(.encodingFailed) }
+            bounded = fitted.content
+            if let previous, bounded == previous { return WriteOutcome(result: .unchanged, content: bounded) }
+            data = fitted.data
         }
         // Atomic: the extension can be reading this file in another process at any moment, and a
         // torn read would decode to nothing (harmless, but it would blank the shelf for a cycle).
-        do { try data.write(to: url, options: .atomic) } catch { return .writeFailed }
-        return .written
+        do { try data.write(to: url, options: .atomic) } catch { return failed(.writeFailed) }
+        return WriteOutcome(result: .written, content: bounded)
+    }
+
+    /// The projection of an oversized content that fits `maxSnapshotBytes`, with its encoded bytes.
+    ///
+    /// This file is only the system's display cache, never saved history, so on overflow it gives up the least
+    /// important parts first instead of writing bytes the extension must reject:
+    /// 1. every summary, in both parts;
+    /// 2. then the whole recommended part, because the Continue Watching rows are the older promise;
+    /// 3. then the Continue Watching rows are compacted one by one (`Item.compacted`): art, genre and long
+    ///    titles go, raw action identities and progress are never changed, and a row that still does not fit
+    ///    is left out. This last form carries no layout and no labels, so it is always representable: at
+    ///    worst it is a valid empty shelf, never a reason to keep a previous owner's rows on screen.
+    /// Nil only when the encoder itself fails.
+    private static func fittingByteCeiling(_ content: Content, writtenAt: Date) -> (content: Content, data: Data)? {
+        func encoded(_ candidate: Content) -> Data? {
+            try? encoder.encode(Payload(content: candidate, writtenAt: writtenAt))
+        }
+        let withoutSummaries = Content(items: content.items.map { $0.replacingSummary(nil) },
+                                       recommended: content.recommended.map { $0.replacingSummary(nil) },
+                                       layout: content.layout, labels: content.labels)
+        guard let first = encoded(withoutSummaries) else { return nil }
+        if first.count <= maxSnapshotBytes { return (withoutSummaries, first) }
+
+        let withoutRecommended = Content(items: withoutSummaries.items, recommended: [],
+                                         layout: content.layout, labels: content.labels)
+        guard let second = encoded(withoutRecommended) else { return nil }
+        if second.count <= maxSnapshotBytes { return (withoutRecommended, second) }
+
+        var compact: [Item] = []
+        for item in content.items {
+            let candidate = item.compacted(titleScalars: maxOverflowTitleScalars)
+            guard let bytes = encoded(continueWatchingOnly(compact + [candidate])) else { return nil }
+            guard bytes.count <= maxSnapshotBytes else { continue }
+            compact.append(candidate)
+        }
+        let compacted = continueWatchingOnly(compact)
+        guard let last = encoded(compacted), last.count <= maxSnapshotBytes else { return nil }
+        return (compacted, last)
     }
 
     // MARK: Deep links
@@ -813,13 +1389,28 @@ enum TopShelfSnapshot {
     enum Link: Equatable {
         /// Open a title's detail page.
         case open(type: String, id: String)
+        /// Ask for a title's trailer. The link names the title and nothing else: what the app presents for
+        /// it is the app's decision, taken when the link is handled.
+        case trailer(type: String, id: String)
     }
+
+    private static let openHost = "open", trailerHost = "trailer"
 
     /// `vortx://open?type=<movie|series>&id=<id>` for a title's detail page.
     static func openURL(type: String, id: String) -> URL? {
+        linkURL(host: openHost, type: type, id: id)
+    }
+
+    /// `vortx://trailer?type=<movie|series>&id=<id>` for a title's trailer. It differs from an open link in
+    /// its host alone, so both kinds are built and validated by the same code.
+    static func trailerURL(type: String, id: String) -> URL? {
+        linkURL(host: trailerHost, type: type, id: id)
+    }
+
+    private static func linkURL(host: String, type: String, id: String) -> URL? {
         var c = URLComponents()
         c.scheme = urlScheme
-        c.host = "open"
+        c.host = host
         c.queryItems = [URLQueryItem(name: "type", value: type), URLQueryItem(name: "id", value: id)]
         return c.url
     }
@@ -832,8 +1423,8 @@ enum TopShelfSnapshot {
 
     /// Content types a link may address. A URL scheme is an OPEN door: any app on the device can send
     /// us one, so what arrives is untrusted input and is validated against what we actually emit
-    /// rather than passed through. The shelf only ever carries Continue Watching, which is movies and
-    /// series, so nothing else is accepted and no third party can drive arbitrary engine lookups
+    /// rather than passed through. The shelf only ever carries movies and series, in progress or
+    /// recommended, so nothing else is accepted and no third party can drive arbitrary engine lookups
     /// through our front door. Widen this deliberately if a later link type needs it.
     private static let allowedTypes: Set<String> = ["movie", "series"]
 
@@ -846,7 +1437,8 @@ enum TopShelfSnapshot {
     /// Checks the scheme (so an unrelated URL handed to `onOpenURL` is ignored), the host, that both
     /// query values are present, that the type is one we serve, and that the id is a sane length.
     /// Anything failing those is dropped rather than routed, so a malformed or hostile link can never
-    /// open a blank or unexpected page.
+    /// open a blank or unexpected page. The hosts `open` and `trailer` pass through one validation, so
+    /// neither kind of link accepts a type or an id the other refuses.
     static func parse(_ url: URL) -> Link? {
         guard url.scheme?.lowercased() == urlScheme.lowercased(),
               let c = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -855,12 +1447,14 @@ enum TopShelfSnapshot {
         // name, and the strict initializer TRAPS on a duplicate key. That would turn a hand-crafted
         // `vortx://open?id=a&id=b` into a crash, from an input any app on the device can send.
         let q = Dictionary((c.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
-        switch url.host?.lowercased() {
-        case "open":
-            let type = (q["type"] ?? "").lowercased()
-            let id = (q["id"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard allowedTypes.contains(type), !id.isEmpty, id.count <= maxIDLength else { return nil }
+        let type = (q["type"] ?? "").lowercased()
+        let id = (q["id"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard allowedTypes.contains(type), !id.isEmpty, id.count <= maxIDLength else { return nil }
+        switch url.host?.lowercased() ?? "" {
+        case openHost:
             return .open(type: type, id: id)
+        case trailerHost:
+            return .trailer(type: type, id: id)
         default:
             return nil
         }

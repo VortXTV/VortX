@@ -13,10 +13,50 @@ import subprocess
 import tempfile
 
 
-PACKAGES = {
-    "aetherengine": ("AetherEngine", "7.53.0", "4a82484b256deb70a2ae80d6923707d1fe54c6e7"),
-    "libdovi": ("LibDovi", "2.1.0", "0d7cce1d6836a30d13a3a2326e50a153af53f014"),
+UPSTREAM = "https://github.com/superuser404notfound/"
+# Reviewed SwiftPM pins per protected build ref: identity -> (checkout, repository, version, commit).
+# A ref's map never changes after its candidate is cut, so its evidence keeps its original meaning; a
+# new candidate gets a new entry. The published 0.5.6 Beta 12 through 0.5.7 refs checked only these two
+# pins, and the hosted checker froze that receipt shape for them (verify-ci-direct-beta.py BETA12_AETHER_PACKAGES).
+AETHER_7_53 = {
+    "aetherengine": ("AetherEngine", UPSTREAM + "AetherEngine", "7.53.0", "4a82484b256deb70a2ae80d6923707d1fe54c6e7"),
+    "libdovi": ("LibDovi", UPSTREAM + "LibDovi", "2.1.0", "0d7cce1d6836a30d13a3a2326e50a153af53f014"),
 }
+# Every package the AetherEngine 7.53.0 graph resolves. AetherEngine declares FFmpegBuild (the nine AetherLib*
+# frameworks), SMBClient, LibDovi and LibTrueHD as upToNextMinor ranges, and Package.resolved is not tracked, so
+# the release build itself holds each one to its exact commit and repository. The packaging lane binds the same
+# four commits (release-packaging-validation.yml, "Resolve Aether packages into this job's owned directory").
+AETHER_7_53_GRAPH = {
+    **AETHER_7_53,
+    "ffmpegbuild": ("FFmpegBuild", UPSTREAM + "FFmpegBuild", "3.11.1", "6b5d084664234649c258248d16111dbac64684be"),
+    "smbclient": ("SMBClient", "https://github.com/kishikawakatsumi/SMBClient", "0.3.1",
+                  "e636c2b2458930770932a36d311ec9d478575b90"),
+    # Trait-gated (see TRAIT_GATED) and reviewed absent only: no version or commit, so any LibTrueHD pin or
+    # checkout fails, the same rule the packaging lane applies.
+    "libtruehd": ("LibTrueHD", UPSTREAM + "LibTrueHD", None, None),
+}
+# Packages AetherEngine reaches only through a trait that is off by default, so they are never linked into
+# VortX. AetherEngine 7.53.0 declares LibTrueHD behind its TrueHDObjectAudio trait, and Xcode 26.6 does not
+# resolve it at all (v0.5.7 run 43995790455: every one of its seven resolves lists AetherEngine, FFmpegBuild,
+# LibDovi, SMBClient, GoogleCast and GTMSessionFetcher only). A map lists such a package either with no version
+# and commit (absent only) or with its exact pin (absent or exactly that pin); the receipt records which case
+# was seen. Either way inspect_link_map and inspect_app reject any link of the decoder.
+TRAIT_GATED = {"libtruehd": "TrueHDObjectAudio"}
+# The pins app/project.yml builds today.
+CURRENT_PACKAGES = AETHER_7_53_GRAPH
+PACKAGES_BY_REF = {
+    "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
+    "refs/tags/v0.5.6-beta.13-candidate.1": AETHER_7_53,
+    "refs/tags/v0.5.6-beta.14-candidate.2": AETHER_7_53,
+    "refs/tags/v0.5.6-beta.15-candidate.6": AETHER_7_53,
+    "refs/tags/v0.5.7": AETHER_7_53,
+    # candidate.1 was built and cancelled before publication; it keeps the map it was cut with.
+    "refs/tags/v0.5.8-beta.1-candidate.1": AETHER_7_53_GRAPH,
+    "refs/tags/v0.5.8-beta.1-candidate.2": AETHER_7_53_GRAPH,
+    "refs/tags/v0.5.8-beta.1-candidate.3": AETHER_7_53_GRAPH,
+}
+# A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
+RELEASE_REF = re.compile(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?(?:-candidate\.[0-9]+)?")
 FRAMEWORKS = ("AetherLibavcodec", "AetherLibavfilter", "AetherLibavformat", "AetherLibavutil",
               "AetherLibdav1d", "AetherLibswresample", "AetherLibswscale", "AetherLibzimg", "AetherLibzvbi")
 PLATFORMS = {
@@ -26,6 +66,8 @@ PLATFORMS = {
 LINK_MAP_OBJECT = re.compile(r"^\[\s*(\d+)\]\s+(.+?/libdovi\.a)\([^)]+\)$", re.MULTILINE)
 LINK_MAP_SYMBOL = re.compile(r"^0x[0-9A-Fa-f]+\s+0x[0-9A-Fa-f]+\s+\[\s*(\d+)\]", re.MULTILINE)
 OTHER_PLAYER = re.compile(r"MPVKit-DVFEL/|Libmpv(?:-GPL)?\.xcframework/|Libav(?:codec|filter|format|util)\.xcframework/")
+# The LibTrueHD package's own archive, not AetherEngine's TrueHD*.swift objects, which compile whatever the trait.
+TRUEHD_DECODER = re.compile(r"libtruehd_atmos\.a\(|/LibTrueHD/|/TrueHD\.xcframework/")
 METADATA_LIMIT = 8 * 1024 * 1024
 LINK_MAP_LIMIT = 64 * 1024 * 1024
 BITCODE_BINARY_LIMIT = 128 * 1024 * 1024
@@ -76,9 +118,7 @@ def identity():
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     require(os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and
             os.environ["GITHUB_REPOSITORY"] == "VortXTV/VortX" and
-            ref in ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
-                    "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
-                    "refs/tags/v0.5.7") and
+            ref in PACKAGES_BY_REF and
             re.fullmatch(r"[0-9a-f]{40}", source) and source == workflow == run("git", "rev-parse", "HEAD") and
             all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run_id, attempt)),
             "Aether evidence requires the exact candidate workflow and checkout")
@@ -86,27 +126,60 @@ def identity():
             "ref": ref, "runId": int(run_id), "attempt": int(attempt)}
 
 
+def release_build_mode():
+    """Fail closed: a dispatched release, beta or candidate build must have a reviewed package map.
+
+    Returns "protected" for a listed ref and "unprotected" for a branch test build or an operational
+    tag; raises for any other release ref, so a new tag stops the build instead of skipping the pins.
+    """
+    ref = os.environ["GITHUB_REF"]
+    release_tag = os.environ.get("RELEASE_TAG", "")
+    if not release_tag and not RELEASE_REF.fullmatch(ref):
+        return "unprotected"
+    require(ref in PACKAGES_BY_REF,
+            f"release build {ref} (release tag {release_tag or 'none'}) has no reviewed Aether package map; "
+            "add it to PACKAGES_BY_REF in scripts/verify-protected-apple-aether.py")
+    return "protected"
+
+
 def resolution(args):
+    build = identity()
     lock_bytes = read_bounded(args.lock)
     lock = json.loads(lock_bytes)
     require(lock["version"] in (2, 3), "unsupported SwiftPM lock schema")
     pins = lock["pins"]
     observed = {}
-    for key, (name, version, revision) in PACKAGES.items():
+    trait_gated = {}
+    for key, (name, url, version, revision) in PACKAGES_BY_REF[build["ref"]].items():
         rows = [pin for pin in pins if pin["identity"] == key]
+        checkout_dir = args.packages / "checkouts" / name
+        if key in TRAIT_GATED and (revision is None or not rows):
+            require(not rows, f"{name} is pinned but reviewed absent ({TRAIT_GATED[key]} trait off)")
+            # Absent means absent: a checkout nobody pinned came from outside this lock.
+            require(not checkout_dir.exists() and not checkout_dir.is_symlink(),
+                    f"{name} has a checkout but no SwiftPM pin")
+            trait_gated[key] = "absent"
+            continue
+        require(version is not None and revision is not None, f"{name} has no reviewed pin")
         require(len(rows) == 1, f"missing or ambiguous SwiftPM pin for {name}")
         row = rows[0]
-        checkout = (args.packages / "checkouts" / name).resolve(strict=True)
+        require(checkout_dir.is_dir(), f"{name} is pinned but has no checkout")
+        checkout = checkout_dir.resolve(strict=True)
         require(checkout == args.packages.resolve(strict=True) / "checkouts" / name,
                 f"{name} checkout escapes the owned SwiftPM directory")
-        url = f"https://github.com/superuser404notfound/{name}"
         require(row["kind"] == "remoteSourceControl" and row["location"].removesuffix(".git") == url and
                 row["state"] == {"revision": revision, "version": version} and
                 run("git", "-C", checkout, "rev-parse", "HEAD") == revision and
                 not run("git", "-C", checkout, "status", "--porcelain=v1", "--untracked-files=all"),
                 f"{name} checkout or lock differs from the reviewed clean pin")
         observed[key] = {"version": version, "revision": revision, "location": url}
-    return {**identity(), "packageResolvedSha256": hashlib.sha256(lock_bytes).hexdigest(), "packages": observed}
+        if key in TRAIT_GATED:
+            trait_gated[key] = "pinned"
+    receipt = {**build, "packageResolvedSha256": hashlib.sha256(lock_bytes).hexdigest(), "packages": observed}
+    # Maps without a trait-gated package (the published two-pin refs) keep the receipt shape the hosted checker froze.
+    if trait_gated:
+        receipt["traitGatedPackages"] = trait_gated
+    return receipt
 
 
 def admit_provider(args, architecture, map_text):
@@ -159,6 +232,8 @@ def inspect_link_map(args):
     map_text = map_bytes.decode("utf-8", errors="surrogateescape")
     require(re.search(r"^# Arch: arm64$", map_text, re.MULTILINE) and not OTHER_PLAYER.search(map_text),
             "Aether map architecture or native player isolation failed")
+    require(not TRUEHD_DECODER.search(map_text.partition("# Symbols:")[0]),
+            "Aether link map contains the trait-gated LibTrueHD decoder")
     return link_map, map_bytes, map_text
 
 
@@ -179,10 +254,12 @@ def inspect_app(args, resolved, resolution_bytes):
                           run("otool", "-L", app_binary)),
             "main executable must load Aether only at runtime")
     kit_libraries = run("otool", "-L", kit)
+    kit_undefined = run("nm", "-u", kit)
     require("@rpath/AetherLibavcodec.framework/" in kit_libraries and
             not re.search(r"@rpath/(?:Libmpv|Libav(?:codec|filter|format|util))[^/]*\.framework/", kit_libraries) and
-            not re.search(r"\b_dovi_", run("nm", "-u", kit)),
+            not re.search(r"\b_dovi_", kit_undefined),
             "Aether lacks isolated dynamic FFmpeg or has unresolved Dolby Vision calls")
+    require(not re.search(r"\b_truehd_atmos_", kit_undefined), "Aether calls the trait-gated LibTrueHD decoder")
 
     binaries = {}
     for name in ("VortXAetherKit", *FRAMEWORKS):
@@ -402,6 +479,9 @@ def main():
     with args.output.open("x") as stream:
         json.dump(resolved, stream, indent=2, sort_keys=True)
         stream.write("\n")
+    if not args.key:
+        for key, case in resolved.get("traitGatedPackages", {}).items():
+            print(f"Trait-gated {key} ({TRAIT_GATED[key]} off): {case}")
     print(f"Protected Apple Aether evidence verified: {args.key or 'resolved packages'}")
 
 

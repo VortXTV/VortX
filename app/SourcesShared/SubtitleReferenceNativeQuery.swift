@@ -1,5 +1,14 @@
 import Foundation
 
+/// What the reference track told the adapter: how many timings it held and, where the player can say, its
+/// language and forced flag. Unknown values are nil, and every rule that needs them fails closed. App-side only:
+/// none of it is sent to the engine or anywhere else.
+struct SubtitleReferenceFacts: Hashable, Sendable {
+    let cueCount: Int
+    let language: String?
+    let forced: Bool?
+}
+
 /// Transport-only adapter for the additive pure native query. It grants no player/account/track
 /// authority. Call from the bounded subtitle worker, never from a foreground playback tick.
 enum SubtitleReferenceNativeQuery {
@@ -32,6 +41,33 @@ enum SubtitleReferenceNativeQuery {
         let driftPpm: Int32
         let confidence: UInt16
     }
+
+    /// The four adapter outcomes (design 5.5). Only `rejected` says the engine looked and found that the pair
+    /// does not line up; `invalidInput` and `engineUnavailable` never claim anything about the subtitle.
+    enum Outcome: Sendable {
+        case aligned(RetimedFile, SubtitleReferenceFacts)
+        case rejected(SubtitleReferenceFacts)
+        /// The adapter or the engine refused the input itself; nothing was judged.
+        case invalidInput
+        /// No usable answer: an error reply, an unreadable or oversized reply, a thrown transport error, or an
+        /// engine that could not decide (too little or ambiguous evidence, its work budget, its arithmetic).
+        case engineUnavailable
+
+        var file: RetimedFile? {
+            if case .aligned(let file, _) = self { return file }
+            return nil
+        }
+    }
+
+    /// Engine refusal reasons, read by the minimal rejection decode. Only a confident "these do not line up"
+    /// is a rejection, so a subtitle is never marked as not fitting because the evidence was thin or ambiguous.
+    static let mismatchReasons: Set<String> = ["low_confidence"]
+    /// The engine refused the input before judging it.
+    static let inputRefusalReasons: Set<String> = [
+        "payload_limit", "invalid_payload", "external_file_limit", "unsupported_or_repaired_file",
+        "invalid_external_cues", "too_many_cues", "invalid_retimed_cues", "invalid_options", "invalid_cues",
+        "time_range",
+    ]
 
     private struct External: Encodable, Sendable {
         let kind = "srt"
@@ -70,27 +106,44 @@ enum SubtitleReferenceNativeQuery {
         let kind: String
         let result: Result
     }
+    /// The minimal decode every reply must pass (the recorded rejection carries no job id, correction, cues,
+    /// residual or work fields). A job id, when present, must be this query's.
+    private struct Status: Decodable, Sendable {
+        let version: Int
+        let status: String
+        let reason: String?
+        let originalJob: String?
+    }
+    private struct StatusReply: Decodable, Sendable {
+        let kind: String
+        let result: Status
+    }
 
-    /// A concrete existing-C/JSON-ABI implementation; an older engine's unknown-kind error fails
-    /// decoding and returns nil. Never emulate drift with repeated sub-delay nudges or claim an old
-    /// native asset supports this query just because its seven legacy C symbols link successfully.
+    /// A concrete existing-C/JSON-ABI implementation returning one typed outcome (design 5.5). The reference
+    /// language and forced flag are carried into the outcome for the app's own rules and are never sent. Never
+    /// emulate drift with repeated sub-delay nudges or claim an old native asset supports this query just
+    /// because its seven legacy C symbols link successfully.
     nonisolated static func align(
         externalSRT: Data,
         reference: [Timing],
         originalJob: UUID,
+        referenceLanguage: String? = nil,
+        referenceForced: Bool? = nil,
         resolve: @Sendable (String) throws -> String = resolveWithEphemeralRuntime
-    ) -> RetimedFile? {
+    ) -> Outcome {
         guard !externalSRT.isEmpty, externalSRT.count <= 1024 * 1024,
               let text = String(data: externalSRT, encoding: .utf8),
-              (8...1024).contains(reference.count) else { return nil }
+              (8...1024).contains(reference.count) else { return .invalidInput }
         // Equal-start dialogue and long whole cues are real evidence. Keep every occurrence;
         // the native estimator separately requires independent temporal evidence.
         var previousReferenceStart: UInt64?
         for cue in reference {
             guard cue.startMs < cue.endMs, cue.endMs <= referenceWindowEndMs,
-                  previousReferenceStart.map({ cue.startMs >= $0 }) ?? true else { return nil }
+                  previousReferenceStart.map({ cue.startMs >= $0 }) ?? true else { return .invalidInput }
             previousReferenceStart = cue.startMs
         }
+        let facts = SubtitleReferenceFacts(cueCount: reference.count, language: referenceLanguage,
+                                           forced: referenceForced)
         let encoder = JSONEncoder()
         guard let payload = try? encoder.encode(Payload(
             originalJob: originalJob.uuidString, external: External(text: text), referenceCues: reference
@@ -98,13 +151,20 @@ enum SubtitleReferenceNativeQuery {
               let payloadText = String(data: payload, encoding: .utf8),
               let query = try? encoder.encode(Query(payload: payloadText)),
               query.count <= 16 * 1024 * 1024,
-              let queryText = String(data: query, encoding: .utf8),
-              let raw = try? resolve(queryText), raw.utf8.count <= 16 * 1024 * 1024,
-              let reply = try? JSONDecoder().decode(Reply.self, from: Data(raw.utf8)),
-              reply.kind == "subtitle_reference", reply.result.version == 1,
-              reply.result.status == "aligned", reply.result.originalJob == originalJob.uuidString else {
-            return nil
+              let queryText = String(data: query, encoding: .utf8) else { return .invalidInput }
+        guard let raw = try? resolve(queryText), raw.utf8.count <= 16 * 1024 * 1024 else { return .engineUnavailable }
+        let replyData = Data(raw.utf8)
+        guard let status = try? JSONDecoder().decode(StatusReply.self, from: replyData),
+              status.kind == "subtitle_reference", status.result.version == 1,
+              status.result.originalJob.map({ $0 == originalJob.uuidString }) ?? true else { return .engineUnavailable }
+        guard status.result.status == "aligned" else {
+            guard status.result.status == "rejected", let reason = status.result.reason else { return .engineUnavailable }
+            if mismatchReasons.contains(reason) { return .rejected(facts) }
+            if inputRefusalReasons.contains(reason) { return .invalidInput }
+            return .engineUnavailable
         }
+        guard let reply = try? JSONDecoder().decode(Reply.self, from: replyData),
+              reply.result.originalJob == originalJob.uuidString else { return .engineUnavailable }
         let correction = reply.result.correction
         guard correction.offsetMs >= -120_000, correction.offsetMs <= 120_000,
               correction.driftPpm >= -50_000, correction.driftPpm <= 50_000,
@@ -113,10 +173,11 @@ enum SubtitleReferenceNativeQuery {
               correction.confidence == UInt16(correction.matched * 1000 / correction.total),
               reply.result.medianResidualMs <= 150,
               (1...40_000_000).contains(reply.result.workUsed),
-              (1...12_000).contains(reply.result.cues.count),
-              let srt = serialize(reply.result.cues) else { return nil }
-        return RetimedFile(originalJob: originalJob, srt: srt, cues: reply.result.cues, offsetMs: correction.offsetMs,
-            driftPpm: correction.driftPpm, confidence: correction.confidence)
+              (1...12_000).contains(reply.result.cues.count) else { return .rejected(facts) }
+        // A returned cue list the app cannot write back is a broken reply, not evidence about the subtitle.
+        guard let srt = serialize(reply.result.cues) else { return .engineUnavailable }
+        return .aligned(RetimedFile(originalJob: originalJob, srt: srt, cues: reply.result.cues,
+            offsetMs: correction.offsetMs, driftPpm: correction.driftPpm, confidence: correction.confidence), facts)
     }
 
     /// Empty in-memory runtime only; no hydration, disk checkpoint, migration, account binding or

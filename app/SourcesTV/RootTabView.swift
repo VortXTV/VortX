@@ -196,6 +196,18 @@ struct RootView: View {
     @State private var acknowledgedShellCover: ShellCover?
     @State private var shellCoverDismissing = false
     @State private var shellDismissalReason: ShellDismissalReason = .user
+    /// A parked link waiting for a Kids profile's own Continue Watching to load, and when the wait began.
+    @State private var linkHold: LinkHold?
+
+    private struct LinkHold: Equatable {
+        let target: DeepLinkDetailTarget
+        let since: Date
+    }
+
+    /// How long a parked link may wait for a Kids profile's Continue Watching before it is dropped.
+    private static let linkHoldLimit: TimeInterval = 10
+    /// How often a held link is looked at again while it waits.
+    private static let linkHoldPoll: TimeInterval = 1
 
     private enum ShellDismissalReason {
         case user
@@ -203,7 +215,7 @@ struct RootView: View {
     }
 
     private enum ShellCoverID: Hashable {
-        case deepLink(type: String, id: String)
+        case deepLink(type: String, id: String, action: TopShelfPlan.LinkAction)
         case queueDetail(UUID)
         case queueEditor(UUID)
     }
@@ -211,13 +223,14 @@ struct RootView: View {
     /// One shell-child cover owns all ordinary detail/editor presentations. Typed IDs remain stable while the
     /// underlying queue ticket/deep-link is alive; a new queue ticket can never be mistaken for its predecessor.
     private enum ShellCover: Identifiable {
-        case deepLink(DeepLinkDetailTarget)
+        /// A parked link and the action it was decided to present.
+        case deepLink(DeepLinkDetailTarget, TopShelfPlan.LinkAction)
         case queueDetail(PlaybackTitleQueue.Route)
         case queueEditor(UUID)
 
         var id: ShellCoverID {
             switch self {
-            case .deepLink(let target): return .deepLink(type: target.type, id: target.id)
+            case .deepLink(let target, let action): return .deepLink(type: target.type, id: target.id, action: action)
             case .queueDetail(let route): return .queueDetail(route.id)
             case .queueEditor(let id): return .queueEditor(id)
             }
@@ -247,8 +260,13 @@ struct RootView: View {
                 // already on the ZStack, and two presentation modifiers on ONE view do not both present.
                 .fullScreenCover(item: shellCoverBinding, onDismiss: acknowledgeShellCover) { cover in
                     switch cover {
-                    case .deepLink(let target):
-                        NavigationStack { DetailView(type: target.type, id: target.id) }
+                    case .deepLink(let target, let action):
+                        // A link never plays a title by itself: the page opens as any title page does, and only
+                        // a link presented as a trailer hands it the one claim that lets it run its trailer.
+                        NavigationStack {
+                            DetailView(type: target.type, id: target.id,
+                                       shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action))
+                        }
                     case .queueDetail(let route):
                         NavigationStack {
                             DetailView(type: route.entry.candidate.type,
@@ -313,6 +331,12 @@ struct RootView: View {
         .onAppear { syncShellCover() }
         .onChange(of: playbackQueue.change) { _, _ in syncShellCover() }
         .onChange(of: router.detailTarget) { _, _ in syncShellCover() }
+        // A link held for a Kids profile is looked at again when Continue Watching changes. The publisher fires
+        // before the new value is stored, so the look waits one main-queue turn.
+        .onReceive(core.$continueWatching) { _ in
+            guard linkHold != nil else { return }
+            DispatchQueue.main.async { syncShellCover() }
+        }
         // Re-sync the bar's visibility after playback ends: two shots, because the desync can
         // assert itself after the first layout settles.
         .onChange(of: presenter.request?.id) {
@@ -320,6 +344,11 @@ struct RootView: View {
             // foreground even while its source is loading or showing an error; the queue ticket stays pending
             // because host-boundary dismissal never calls dismissRoute.
             syncShellCover()
+            // The title now playing is the one the publication on leaving the player puts first, so its wide
+            // image is asked for now. The writer decides whether this profile and group allow it.
+            if let meta = presenter.request?.meta {
+                TopShelfSnapshotWriter.prefetchWideArtwork(type: meta.type, id: meta.libraryId)
+            }
             guard presenter.request == nil else { return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { TabBarHealer.heal("player-closed") }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { TabBarHealer.heal("player-closed+3s") }
@@ -400,7 +429,7 @@ struct RootView: View {
 
     private func dismissShellCover(_ cover: ShellCover) {
         switch cover {
-        case .deepLink(let target):
+        case .deepLink(let target, _):
             // Clear only the exact link the cover displayed. A newer link remains parked.
             guard router.detailTarget == target else { return }
             router.detailTarget = nil
@@ -421,7 +450,7 @@ struct RootView: View {
         guard !shellCoverDismissing else { return }
         if let presented = presentedShellCover {
             switch presented {
-            case .deepLink(let target):
+            case .deepLink(let target, _):
                 guard shellVisible, router.detailTarget == target else {
                     beginHostDismissal(); return
                 }
@@ -443,13 +472,90 @@ struct RootView: View {
         } else if let editorID = playbackQueue.editorID {
             next = .queueEditor(editorID)
         } else if let target = router.detailTarget {
-            next = .deepLink(target)
+            // Decided here, where the title page would be presented, because the profile picker and a PIN have
+            // run by now: the link may have arrived before either.
+            let isKids = profiles.active?.isKids == true
+            let kids = isKids ? kidsContinueWatching(target) : (loaded: false, contains: false)
+            switch TopShelfPlan.linkDecision(
+                requested: target.action, isKids: isKids, selectionLoaded: kids.loaded,
+                isInContinueWatching: kids.contains,
+                isPublishedRecommendation: TopShelfSnapshotWriter.isPublishedRecommendation(type: target.type, id: target.id),
+                trailersEnabled: RemoteConfig.snapshot.isFeatureOn("trailers", default: true)) {
+            case .present(let action):
+                linkHold = nil
+                next = .deepLink(target, action)
+            case .hold:
+                holdLink(target)
+                return
+            case .drop:
+                dropLink(target)
+                return
+            }
         } else {
             next = nil
         }
         guard let next else { return }
         acknowledgedShellCover = next
         presentedShellCover = next
+    }
+
+    /// Keeps `target` parked while a Kids profile's Continue Watching loads, and drops it once it has waited longer
+    /// than the limit. The wait starts at the first hold, not when the link was parked, so time spent in the
+    /// profile picker does not count against it.
+    private func holdLink(_ target: DeepLinkDetailTarget) {
+        guard let hold = linkHold, hold.target == target else {
+            linkHold = LinkHold(target: target, since: Date())
+            lookAgainWhileHeld(target)
+            return
+        }
+        guard Date().timeIntervalSince(hold.since) > Self.linkHoldLimit else { return }
+        dropLink(target)
+    }
+
+    /// Looks at a held link again every second while it waits, and once more just after the limit. The engine's
+    /// Continue Watching announces itself, but a selection from Trakt or SIMKL does not, so without these looks a
+    /// Kids profile on either would wait the whole limit for a link it may open; and a selection that never loads
+    /// still ends the wait. A look does nothing once the link is presented, dropped or replaced.
+    private func lookAgainWhileHeld(_ target: DeepLinkDetailTarget) {
+        let delays: [TimeInterval] = Array(stride(from: Self.linkHoldPoll, to: Self.linkHoldLimit, by: Self.linkHoldPoll))
+            + [Self.linkHoldLimit + 0.5]
+        for delay in delays {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard linkHold?.target == target else { return }
+                syncShellCover()
+            }
+        }
+    }
+
+    /// Forgets `target` without presenting anything. Only the exact link decided is cleared; a newer one stays parked.
+    private func dropLink(_ target: DeepLinkDetailTarget) {
+        linkHold = nil
+        DiagnosticsLog.log("deeplink", "dropped for a Kids profile")
+        guard router.detailTarget == target else { return }
+        router.detailTarget = nil
+    }
+
+    /// Whether the active Kids profile's own Continue Watching has loaded, and whether it holds the link's title. It
+    /// is the selection the shelf publishes for that profile. One that is not current for the profile, or still
+    /// empty, has not loaded: the link waits for it rather than being dropped before the engine has answered.
+    private func kidsContinueWatching(_ target: DeepLinkDetailTarget) -> (loaded: Bool, contains: Bool) {
+        let snapshot = TopShelfSnapshotWriter.publicationSnapshot(core: core, profiles: profiles)
+        guard snapshot.intent.isCurrent(core: core, profiles: profiles), !snapshot.selection.items.isEmpty else {
+            return (loaded: false, contains: false)
+        }
+        let contains = snapshot.selection.items.contains { (item: CoreCWItem) -> Bool in
+            item.type == target.type && item.id == target.id
+        }
+        return (loaded: true, contains: contains)
+    }
+
+    /// The claim the title page of a link asks before it runs its trailer: none unless the link was decided to
+    /// present a trailer, and then true once for that parked link.
+    private func shelfTrailerClaim(for target: DeepLinkDetailTarget,
+                                   presenting action: TopShelfPlan.LinkAction) -> (@MainActor () -> Bool)? {
+        guard action == .trailer else { return nil }
+        let claim: @MainActor () -> Bool = { () -> Bool in DeepLinkRouter.shared.claimTrailer(for: target) }
+        return claim
     }
 }
 

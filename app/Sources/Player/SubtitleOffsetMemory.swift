@@ -22,8 +22,16 @@ enum SubtitleOffsetMemory {
     /// The remembered offset for the complete scope, or nil when no valid nonzero value is stored.
     static func savedOffset(for scope: SubtitleTimingScope?) -> Double? {
         guard let scope else { return nil }
+        return legacyValue(for: scope)
+    }
+
+    /// Read only: the value saved under the complete scope, or nil when no valid nonzero value is stored.
+    /// The per-subtitle hand timing store (`SubtitleTimingMemory`) adopts it once per release and never
+    /// writes or removes it: this store still rides the settings blob, so removing a value here would
+    /// remove it from devices that still read it (design 5.9).
+    static func legacyValue(for scope: SubtitleTimingScope, defaults: UserDefaults = .standard) -> Double? {
         lock.lock(); defer { lock.unlock() }
-        guard let entry = load()[scope.storageKey],
+        guard let entry = load(from: defaults)[scope.storageKey],
               entry.seconds.isFinite,
               entry.seconds != 0,
               abs(entry.seconds) <= maxAbsSeconds else {
@@ -56,8 +64,8 @@ enum SubtitleOffsetMemory {
         (seconds * 10).rounded() / 10
     }
 
-    private static func load() -> [String: Entry] {
-        guard let data = UserDefaults.standard.data(forKey: storeKey),
+    private static func load(from defaults: UserDefaults = .standard) -> [String: Entry] {
+        guard let data = defaults.data(forKey: storeKey),
               let map = try? JSONDecoder().decode([String: Entry].self, from: data) else {
             return [:]
         }

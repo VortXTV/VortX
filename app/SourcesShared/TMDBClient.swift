@@ -374,7 +374,7 @@ enum TMDBClient {
         let key = ApiKeys.bundledTMDBKey
         async let movieRows = rulePage(media: "movie", query: movieQuery, key: key)
         async let tvRows = rulePage(media: "tv", query: tvQuery, key: key)
-        return await resolveRows(interleave(await movieRows, await tvRows), key: key, limit: limit)
+        return await resolveRows(interleave(await movieRows, await tvRows), key: key, limit: limit, remembersWideArt: true)
     }
 
     private static func rulePage(media: String, query: String?, key: String) async -> [DiscoverRow] {
@@ -404,10 +404,11 @@ enum TMDBClient {
             if !Set((entry["genre_ids"] as? [Int]) ?? []).isDisjoint(with: appearanceGenres) { continue }
             let name = (entry["title"] as? String) ?? (entry["name"] as? String) ?? ""
             let poster = (entry["poster_path"] as? String).map { "https://image.tmdb.org/t/p/w342\($0)" }
-            ranked.append(((tmdbID, media, name, poster), (entry["vote_count"] as? Int) ?? 0))
+            ranked.append(((tmdbID, media, name, poster, backdropAddress(entry["backdrop_path"])),
+                           (entry["vote_count"] as? Int) ?? 0))
         }
         let rows = ranked.sorted { $0.votes > $1.votes }.map(\.row)
-        return await resolveRows(rows, key: key, limit: limit)
+        return await resolveRows(rows, key: key, limit: limit, remembersWideArt: true)
     }
 
     /// "Top New": the most popular movies + shows released in the last `newWindowMonths`, merged and
@@ -456,8 +457,10 @@ enum TMDBClient {
     /// resolve each tmdb id in CAPPED chunks (~6 in flight) so several rails don't burst hundreds of
     /// concurrent requests at TMDB (429s silently thin rails), preserve order, de-dup, and cap at `limit`.
     /// Thin wrapper over `resolveRowsDetailed` for the callers that only need the items.
-    private static func resolveRows(_ rows: [DiscoverRow], key: String, limit: Int, providerFallback: Bool = false) async -> [MetaPreview] {
-        await resolveRowsDetailed(rows, key: key, limit: limit, providerFallback: providerFallback).items
+    private static func resolveRows(_ rows: [DiscoverRow], key: String, limit: Int, providerFallback: Bool = false,
+                                    remembersWideArt: Bool = false) async -> [MetaPreview] {
+        await resolveRowsDetailed(rows, key: key, limit: limit, providerFallback: providerFallback,
+                                  remembersWideArt: remembersWideArt).items
     }
 
     /// The resolved items PLUS why some rows dropped, so the honest empty-state can tell region-empty from a
@@ -482,7 +485,10 @@ enum TMDBClient {
         case droppedTransient     // external-id lookup never resolved (still throttled/offline)
     }
 
-    private static func resolveRowsDetailed(_ rows: [DiscoverRow], key: String, limit: Int, providerFallback: Bool) async -> ResolveOutcome {
+    /// `remembersWideArt` is set by the For You routes only: each preview returned then leaves the backdrop
+    /// address its own row carried as `wideArtHint(for:)`, with no further request.
+    private static func resolveRowsDetailed(_ rows: [DiscoverRow], key: String, limit: Int, providerFallback: Bool,
+                                            remembersWideArt: Bool = false) async -> ResolveOutcome {
         // Read the tmdb:-meta gate ONCE for the whole page (a nonisolated UserDefaults read; see AddonMetaGate).
         let tmdbMetaAddon = AddonMetaGate.tmdbMetaInstalled()
         let slice = Array(rows.prefix(limit * 2))
@@ -542,8 +548,11 @@ enum TMDBClient {
             }
         }
         var seen = Set<String>()
-        let ordered = resolved.sorted { $0.0 < $1.0 }.map(\.1).filter { seen.insert($0.id).inserted }
-        return ResolveOutcome(items: Array(ordered.prefix(limit)), rowsSeen: rows.count,
+        let ordered = resolved.sorted { $0.0 < $1.0 }.filter { seen.insert($0.1.id).inserted }.prefix(limit)
+        if remembersWideArt {
+            for (index, preview) in ordered { rememberWideArtHint(slice[index].backdrop, for: preview.id) }
+        }
+        return ResolveOutcome(items: ordered.map(\.1), rowsSeen: rows.count,
                               droppedAddonGated: addonGated, droppedTransient: transientDropped)
     }
 
@@ -575,8 +584,9 @@ enum TMDBClient {
         }
     }
 
-    /// A discover-result row, shared by the genre / recent / provider pages: (tmdb id, media, title, poster).
-    private typealias DiscoverRow = (tmdbID: Int, media: String, name: String, poster: String?)
+    /// A discover-result row, shared by the genre / recent / provider pages: (tmdb id, media, title, poster, and
+    /// the backdrop address the same result carried, if any).
+    private typealias DiscoverRow = (tmdbID: Int, media: String, name: String, poster: String?, backdrop: String?)
 
     /// One TMDB discover-by-genre page, popularity-desc, US-English titles.
     private static func discoverGenrePage(media: String, genreID: Int, key: String) async -> [DiscoverRow] {
@@ -595,14 +605,68 @@ enum TMDBClient {
         return parseDiscover(await get(path, publicCatalog: true), media: media)
     }
 
-    /// Decode a TMDB discover/results payload into `DiscoverRow`s (id + title/name + poster).
+    /// Decode a TMDB discover/results payload into `DiscoverRow`s (id + title/name + poster + backdrop).
     private static func parseDiscover(_ obj: [String: Any]?, media: String) -> [DiscoverRow] {
         guard let obj, let results = obj["results"] as? [[String: Any]] else { return [] }
         return results.compactMap { r in
             guard let id = r["id"] as? Int else { return nil }
             let name = (r["title"] as? String) ?? (r["name"] as? String) ?? ""
             let poster = (r["poster_path"] as? String).map { "https://image.tmdb.org/t/p/w342\($0)" }
-            return (id, media, name, poster)
+            return (id, media, name, poster, backdropAddress(r["backdrop_path"]))
+        }
+    }
+
+    /// The 16:9 backdrop of a result as an address on the image host that serves its poster, at the width the
+    /// Top Shelf asks for, or nil when the result carries no usable path. Builds a string and asks nothing.
+    private static func backdropAddress(_ path: Any?) -> String? {
+        guard let path = path as? String, path.hasPrefix("/"), path.count > 1 else { return nil }
+        return "https://image.tmdb.org/t/p/w1280\(path)"
+    }
+
+    // MARK: - Wide art hints
+
+    /// The most titles whose backdrop address is remembered at once. Past it the address remembered longest ago
+    /// is forgotten first.
+    static let maxWideArtHints = 256
+
+    /// The backdrop address that arrived with title `id` on a For You row, on the image host that served its
+    /// poster, or nil. Reading it asks nothing: the map is filled only from responses the For You rows were
+    /// already resolved from, and lives in memory for this launch.
+    static func wideArtHint(for id: String) -> String? {
+        wideArtHints.address(for: id)
+    }
+
+    /// Remembers `address` for `id`. A title whose newer row carries no backdrop keeps the address it had.
+    private static func rememberWideArtHint(_ address: String?, for id: String) {
+        guard let address, !id.isEmpty else { return }
+        wideArtHints.remember(address, for: id)
+    }
+
+    private static let wideArtHints = WideArtHints()
+
+    /// The hint map behind one lock, because rows are resolved from any task. Holds at most `maxWideArtHints`
+    /// entries, forgetting the least recently remembered first.
+    private final class WideArtHints: @unchecked Sendable {
+        private let lock = NSLock()
+        private var addresses: [String: String] = [:]
+        private var order: [String] = []
+
+        func address(for id: String) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return addresses[id]
+        }
+
+        func remember(_ address: String, for id: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            if addresses.updateValue(address, forKey: id) != nil {
+                order.removeAll { (known: String) -> Bool in known == id }
+            }
+            order.append(id)
+            while order.count > TMDBClient.maxWideArtHints {
+                addresses.removeValue(forKey: order.removeFirst())
+            }
         }
     }
 
@@ -615,10 +679,10 @@ enum TMDBClient {
     /// ONE constant, shared by every streaming-scoped discover query, so a policy change is a one-line edit.
     static let streamingMonetizationTypes = "flatrate%7Cads%7Cfree"
 
-    /// One TMDB discover-by-provider page: (tmdb id, media, title, poster URL) rows, streaming tiers
+    /// One TMDB discover-by-provider page: (tmdb id, media, title, poster URL, backdrop URL) rows, streaming tiers
     /// (`streamingMonetizationTypes`) + most popular.
     private static func discoverProviderPage(media: String, providerID: Int, region: String, key: String)
-        async -> [(tmdbID: Int, media: String, name: String, poster: String?)] {
+        async -> [DiscoverRow] {
         // Query the whole brand FAMILY (canonical + region aliases), exactly like the hub's providerScope, so the
         // Home rail matches the hub (Paramount+ US = 531%7C2303%7C2304%7C2616, not the retired single 531). Joined
         // with a percent-encoded pipe ONLY: a raw `|` nils URL(string:) on iOS 16 (our deployment floor) and
@@ -632,7 +696,7 @@ enum TMDBClient {
             guard let id = r["id"] as? Int else { return nil }
             let name = (r["title"] as? String) ?? (r["name"] as? String) ?? ""
             let poster = (r["poster_path"] as? String).map { "https://image.tmdb.org/t/p/w342\($0)" }
-            return (id, media, name, poster)
+            return (id, media, name, poster, backdropAddress(r["backdrop_path"]))
         }
     }
 

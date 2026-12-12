@@ -166,9 +166,10 @@ struct FeaturedHeroView: View {
             // never leaves the band black; the artwork always shows through. Reduce-motion skips the
             // clip entirely.
             // The gate line rides the always-present backdrop: on the clip itself it never ran when the gate was
-            // closed, since an empty view starts no task.
+            // closed, since an empty view starts no task. Keyed on the gate state too, so it logs once when the
+            // decision changes (a player opening or closing) rather than once per featured title.
             backdrop
-                .task(id: model.hero?.id) { logHeroTrailerGate() }
+                .task(id: heroTrailerGateKey) { logHeroTrailerGate() }
             heroClip
             if let hero = model.hero {
                 content(hero)
@@ -294,6 +295,11 @@ struct FeaturedHeroView: View {
         return reduceMotion ? "reduce_motion" : nil
     }
 
+    /// The hero title plus its gate decision: the eligibility line is written once per change of either.
+    private var heroTrailerGateKey: String {
+        "\(model.hero?.id ?? "")|\(heroTrailerBlockReason ?? "allowed")"
+    }
+
     /// Log trailer eligibility without claiming that a decoder started. No title identity is logged.
     private func logHeroTrailerGate() {
         guard let hero = model.hero else { return }
@@ -348,8 +354,10 @@ struct FeaturedHeroView: View {
                 // sibling hero TEXT via Core Text (~55% of a core on idle Home, #178). Painting the backdrop
                 // on its own layer and animating THAT keeps the exact motion at ~0% main-thread cost. The
                 // host loads the 16:9 backdrop (poster fallback) through the shared PosterImageLoader.
+                // The pan also rests while a fullscreen player covers the screen (macOS keeps this shell mounted
+                // at opacity 0 under the player); reconcile re-adds it on the host's own epoch when it closes.
                 KenBurnsLayerHost(backdrop: model.hero?.backdrop, poster: model.hero?.poster,
-                                  reduceMotion: reduceMotion,
+                                  reduceMotion: reduceMotion || playbackGate.playerActive,
                                   usesAcceptedImageFallback: navigationArtworkInset > 0)
             }
             .frame(width: geo.size.width, height: geo.size.height)

@@ -1386,6 +1386,57 @@ enum VortxLegacyDeltaSummary {
     }
 }
 
+/// Detail-page provider leg admission. Two metadata and eight stream legs run at once, so one detail load
+/// never holds more than ten native provider connections. A provider that recently timed out or answered
+/// 5xx (including 522) is admitted after every healthy peer; rows keep install order. Only a 5xx shortens
+/// the budget: slow but healthy add-ons routinely answer in 25 to 35 s, so a timeout alone keeps 40 s.
+enum VortxProviderLegPolicy {
+    static let metaWindow = 2
+    static let streamWindow = 8
+    static let maximumConcurrentLegs = 10
+    static let degradedStreamBudgetMs: UInt64 = 8_000
+    /// How long a degraded result is remembered for this session; a ready result clears it at once.
+    static let degradedMemory: TimeInterval = 600
+
+    static func budgetMs(_ resource: VortxResourceRequest.Resource, health: VortxProviderHealthMemory.Health) -> UInt64 {
+        guard resource == .stream else { return 20_000 }
+        return health == .failing ? degradedStreamBudgetMs : 40_000
+    }
+
+    /// Healthy providers in install order, then recently degraded providers in install order.
+    static func streamOrder(count: Int, degraded: Set<Int>) -> [Int] {
+        (0..<count).filter { !degraded.contains($0) } + (0..<count).filter { degraded.contains($0) }
+    }
+}
+
+/// Session-scoped memory of providers whose last stream answer was a timeout or a 5xx.
+struct VortxProviderHealthMemory: Sendable {
+    enum Health: Sendable { case healthy, slow, failing }
+    private var degraded: [String: (health: Health, since: Date)] = [:]
+
+    /// `budgetMs` is the budget the leg actually ran with. A timeout under the short budget records nothing:
+    /// the short budget, not the provider, ended that leg, and refreshing the window from it would keep a slow
+    /// add-on on the short budget for the whole session. The window ends `degradedMemory` after the last
+    /// failure seen on a budget that could have succeeded.
+    mutating func record(_ group: VortxResourceGroup, budgetMs: UInt64, now: Date) {
+        if group.status == .ready {
+            degraded.removeValue(forKey: group.addonId)
+        } else if group.error?.code == "http", (group.error?.status ?? 0) >= 500 {
+            degraded[group.addonId] = (.failing, now)
+        } else if group.status == .timeout, budgetMs > VortxProviderLegPolicy.degradedStreamBudgetMs {
+            degraded[group.addonId] = (.slow, now)
+        }
+    }
+
+    func health(_ addonID: String, now: Date) -> Health {
+        guard let entry = degraded[addonID],
+              now.timeIntervalSince(entry.since) <= VortxProviderLegPolicy.degradedMemory else { return .healthy }
+        return entry.health
+    }
+
+    func isDegraded(_ addonID: String, now: Date) -> Bool { health(addonID, now: now) != .healthy }
+}
+
 actor VortxNativeSession {
     enum CatalogScreen: String, Sendable { case board, discover, search }
     /// Installed by the real opener, never synthesized from a later account capture.
@@ -1396,6 +1447,8 @@ actor VortxNativeSession {
     private let abi: any VortxRuntimeABI
     private let store: any VortxCheckpointStore
     private let transport: any VortxResourceTransport
+    /// Stream providers that recently timed out or answered 5xx; scheduled last on the next detail load.
+    private var providerHealth = VortxProviderHealthMemory()
     private let ownerHistoryLocalCheckpointPreparation: OwnerHistoryLocalCheckpointPreparation?
     // Quarantined before transfer retirement; no generic route may reuse it afterward.
     private var runtime: VortxNativeRuntime!
@@ -3363,7 +3416,7 @@ actor VortxNativeSession {
         // A native multi-addon call spends its deadline waiting for its internal slots. Schedule
         // singleton calls here instead: each admitted leg receives its own network budget.
         // Metadata keeps 20s; stream aggregators may need up to 40s for upstream collection.
-        // Separate two-meta/four-stream windows still bound work and publish fast peers early.
+        // Separate two-meta/eight-stream windows still bound work and publish fast peers early.
         // Queue time never consumes a leg's budget; changing screen/profile still cancels it.
         let jobs = addons.indices.flatMap { index -> [(Int, VortxResourceRequest)] in
             [(index, request)] + (stream.map { [(index, $0)] } ?? [])
@@ -3412,20 +3465,26 @@ actor VortxNativeSession {
             return value
         }
         _ = try publish(logStreams: true)
+        let scheduledAt = Date()
+        let health = addons.map { providerHealth.health($0.id, now: scheduledAt) }
+        let degraded = Set(addons.indices.filter { health[$0] != .healthy })
+        let streamOrder = stream == nil ? [] : VortxProviderLegPolicy.streamOrder(count: addons.count, degraded: degraded)
         return try await withThrowingTaskGroup(of: (Int, Result<VortxResourceSnapshot, VortxResourceGroup.Failure>).self) { group in
             func schedule(_ offset: Int) {
                 let job = jobs[offset], bridge = workers[offset], addon = addons[job.0]
+                let budget = VortxProviderLegPolicy.budgetMs(job.1.resource, health: health[job.0])
                 group.addTask {
                     do { return (offset, .success(try await bridge.load(ownerID: profile, request: job.1, addons: [addon],
-                        budgetMs: job.1.resource == .stream ? 40_000 : 20_000,
+                        budgetMs: budget,
                         maxResponseBytes: 8_388_608, maxTotalResponseBytes: 33_554_432))) }
                     catch { return (offset, .failure(.from(error))) }
                 }
             }
             let metaStride = stream == nil ? 1 : 2
-            var scheduledMeta = min(2, addons.count), scheduledStreams = stream == nil ? 0 : min(4, addons.count)
+            var scheduledMeta = min(VortxProviderLegPolicy.metaWindow, addons.count)
+            var scheduledStreams = min(VortxProviderLegPolicy.streamWindow, streamOrder.count)
             for index in 0..<scheduledMeta { schedule(index * metaStride) }
-            for index in 0..<scheduledStreams { schedule(index * 2 + 1) }
+            for index in 0..<scheduledStreams { schedule(streamOrder[index] * 2 + 1) }
             while let (offset, result) = try await group.next() {
                 try Task.checkCancellation()
                 guard current(name, ticket, capturedEpoch) else { throw VortxNativeError.superseded }
@@ -3459,7 +3518,11 @@ actor VortxNativeSession {
                         value = .init(addonId: addon.id, status: .error, content: nil, error: .init(code: "invalid_response"))
                     }
                 }
-                if job.1.resource == .meta { metas[job.0] = value } else { streams[job.0] = value }
+                if job.1.resource == .meta { metas[job.0] = value } else {
+                    streams[job.0] = value
+                    providerHealth.record(value, budgetMs: VortxProviderLegPolicy.budgetMs(.stream, health: health[job.0]),
+                        now: Date())
+                }
                 completed += 1
                 _ = try publish(logStreams: job.1.resource == .stream)
                 // Publish/log the accepted terminal leg once, not every snapshot of prior legs.
@@ -3470,8 +3533,8 @@ actor VortxNativeSession {
                     request: job.1, sourceOrdinal: job.0 + 1))
                 if job.1.resource == .meta, scheduledMeta < addons.count {
                     schedule(scheduledMeta * metaStride); scheduledMeta += 1
-                } else if job.1.resource == .stream, scheduledStreams < addons.count {
-                    schedule(scheduledStreams * 2 + 1); scheduledStreams += 1
+                } else if job.1.resource == .stream, scheduledStreams < streamOrder.count {
+                    schedule(streamOrder[scheduledStreams] * 2 + 1); scheduledStreams += 1
                 }
             }
             return try publish(logStreams: true, settled: true)

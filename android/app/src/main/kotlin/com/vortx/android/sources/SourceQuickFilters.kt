@@ -101,7 +101,7 @@ internal fun sourceQuickFilterFacts(source: StreamSource, currentCacheRevision: 
     val text = sourceFacetText(source)
     val ranges = linkedSetOf<SourceRangeFacet>()
     if (reported(text, "dolby[ ._-]?vision|dovi|dv(?:hdr)?|bl[+]?rpu")) ranges += SourceRangeFacet.DOLBY_VISION
-    if (reported(text, "hdr[ ._-]?10(?:[+]|plus)")) ranges += SourceRangeFacet.HDR10_PLUS
+    if (reported(text, "hdr[ ._-]?10(?:[+]|plus|p)")) ranges += SourceRangeFacet.HDR10_PLUS
     if (reported(text, "hdr[ ._-]?10(?![+]|plus)")) ranges += SourceRangeFacet.HDR10
     if (reported(text, "hlg")) ranges += SourceRangeFacet.HLG
     if (reported(text, "hdr(?![ ._-]?10)")) ranges += SourceRangeFacet.HDR
@@ -139,7 +139,7 @@ private fun sourceFacetText(source: StreamSource): String {
 }
 
 private val SOURCE_FACET_TOKENS = listOf(
-    "dolby[ ._-]?vision|dovi|dv(?:hdr)?|bl[+]?rpu", "hdr[ ._-]?10(?:[+]|plus)",
+    "dolby[ ._-]?vision|dovi|dv(?:hdr)?|bl[+]?rpu", "hdr[ ._-]?10(?:[+]|plus|p)",
     "hdr[ ._-]?10(?![+]|plus)", "hlg", "hdr(?![ ._-]?10)", "sdr", "hevc|[xh][ ._-]?265",
     "avc|[xh][ ._-]?264", "av[ ._-]?1", "vp[ ._-]?9", "mpeg[ ._-]?2",
 ).associateWith { Regex("(?<![a-z0-9])(?:$it)(?![a-z0-9])") }

@@ -27,6 +27,11 @@ private enum TVSettingsCategoryPolicyTests {
                 "every category supplies a label, hint and symbol")
         require(TVSettingsCategory.advanced.sections == [.advanced],
                 "mpv and diagnostic controls have a direct category")
+        let engineNames = ["libmpv", "mpv", "ExoPlayer", "AVPlayer", "KSPlayer", "AetherEngine"]
+        require(categories.allSatisfy { category in
+                    !engineNames.contains { category.summary.localizedCaseInsensitiveContains($0) }
+                },
+                "category descriptions name no player engine")
 
         require(SettingsSearchSection.matchingSections(for: "") == SettingsSearchSection.allCases,
                 "empty search preserves the complete inventory")

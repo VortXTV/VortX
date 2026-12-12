@@ -156,8 +156,9 @@ struct FocusedHero: Codable, Equatable, Hashable, Identifiable {
 }
 
 /// The standard Stremio background art for an IMDB-identified title: real 16:9 backdrop art at
-/// screen resolution, instead of a portrait poster stretched across the TV.
-private func metahubBackground(for id: String) -> String? {
+/// screen resolution, instead of a portrait poster stretched across the TV. The Top Shelf writer asks the
+/// same address for a title's wide art, so the hero and the shelf name one image.
+func metahubBackground(for id: String) -> String? {
     guard id.hasPrefix("tt") else { return nil }
     return "https://images.metahub.space/background/big/\(id)/img"
 }
@@ -281,6 +282,13 @@ extension CoreCWItem {
         guard enrichmentCache[id] != hero else { return }
         storeEnrichment(id, hero)
         saveCache()
+    }
+
+    /// The cached hero of `id`, from the cache this model already keeps, with no request and no change to its
+    /// recency order. Nil for a title never focused or opened. The Top Shelf writer reads text and a backdrop here.
+    static func cachedHero(for id: String) -> FocusedHero? {
+        loadCacheIfNeeded()
+        return enrichmentCache[id]
     }
 
     // MARK: persistence (survives relaunch, so heroes stay rich without re-opening titles)

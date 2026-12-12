@@ -18,14 +18,18 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import com.vortx.android.engine.StreamRanking
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassRow
 
 /// One ranked source (DESIGN-SYSTEM.md §3 "Source row"): a surface-card row, leading play/download
-/// icon, a prominent [quality] badge (4K/1080p) + [addon] badge + a TORRENT badge when [isTorrent],
-/// then [flavorTags] + [size], then the add-on-authored [title] and [description]. Tapping resolves + plays;
-/// [enabled] dims + disables the row while another resolve is in flight.
+/// icon, then the badge line in a fixed order: Pinned, the edged [quality] pill (none when the quality is
+/// unknown), the [addon] badge, TORRENT when [isTorrent], the cached badge, the remembered usenet [release]
+/// ("Unavailable" or "Played fine"), then the range and audio [pills]. Under it one quiet [facts] line
+/// (source class, codec, Direct, size, seeders, language codes), then the add-on-authored [title] and
+/// [description]. Tapping resolves + plays; [enabled] dims + disables the row while another resolve is in
+/// flight.
 ///
 /// [pinned] marks the stream the user's source pin floats to the top (Apple's per-row pin badge, #15);
 /// [onLongClick] (additive: null keeps every existing call site unchanged) opens the pin menu the
@@ -39,21 +43,24 @@ fun SourceRow(
     modifier: Modifier = Modifier,
     quality: String? = null,
     isTorrent: Boolean = false,
-    flavorTags: List<String> = emptyList(),
-    size: String? = null,
+    /// Range pills, then the audio pill or a plain junk word, drawn after the cached badge.
+    pills: List<String> = emptyList(),
+    /// The quiet facts line pieces ([com.vortx.android.engine.SourceRowFacts.facts]), joined with " · ".
+    facts: List<String> = emptyList(),
+    /// The same facts with formats spelled out, appended to the row's spoken label.
+    spokenFacts: String? = null,
     enabled: Boolean = true,
     pinned: Boolean = false,
-    /// DET-8: a prominent "Cached" badge when the ranker marks this source instant-from-cache; the caller
-    /// drops the plain "Cached" flavour tag so a cached row reads as one badge. False by default (no badge).
+    /// DET-8: the cached badge when the ranker marks this source instant-from-cache (never for the
+    /// viewer's own media server). False by default (no badge).
     cached: Boolean = false,
-    /// DET-8: the advertised seeder count for a torrent source, appended to the detail line ("N seeders").
-    /// Null (the default) omits it, for a non-torrent source or when no count was advertised.
-    seeders: Int? = null,
     // Compact rows (Apple `vortx.streams.compactLabels`, #117): drop the raw release-title line, leaving the
-    // parsed badges + flavour tags + size. Additive default keeps every existing call site unchanged.
+    // parsed badges and the facts line. Additive default keeps every existing call site unchanged.
     compact: Boolean = false,
     onLongClick: (() -> Unit)? = null,
     description: String? = null,
+    /// What this device remembers about a usenet release ("Unavailable" or "Played fine"), null for none.
+    release: String? = null,
 ) {
     val colors = VortXTheme.colors
     Row(
@@ -61,13 +68,8 @@ fun SourceRow(
             .fillMaxWidth()
             .vortxGlassRow()
             .semantics {
-                contentDescription = "$addon source, $title"
-                stateDescription = when {
-                    !enabled -> "Unavailable while another source is starting"
-                    cached -> "Cached"
-                    pinned -> "Pinned"
-                    else -> "Available"
-                }
+                contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)
+                stateDescription = sourceRowStateDescription(enabled, cached, pinned, release)
             }
             .then(
                 if (onLongClick != null) {
@@ -93,16 +95,17 @@ fun SourceRow(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (pinned) Badge("Pinned")
-                quality?.let { Badge(it) }
+                quality?.let { Badge(it, style = BadgeStyle.Quality) }
                 Badge(addon)
                 if (isTorrent) Badge("Torrent")
-                // DET-8: the instant-from-cache badge, prominent so it reads as the decisive signal.
-                if (cached) Badge("⚡ Cached", prominent = true)
+                // DET-8: the instant-from-cache badge, cream on the accent tint so it reads as the decisive signal.
+                if (cached) Badge("⚡ Cached", style = BadgeStyle.Status)
+                release?.let { Badge(it) }
+                pills.forEach { Badge(it) }
             }
-            val detailParts = flavorTags + listOfNotNull(size) + listOfNotNull(seeders?.let { "$it seeders" })
-            if (detailParts.isNotEmpty()) {
+            if (facts.isNotEmpty()) {
                 Text(
-                    text = detailParts.joinToString(" · "),
+                    text = facts.joinToString(" · "),
                     style = VortXTheme.type.label.copy(color = colors.textTertiary),
                 )
             }
@@ -115,3 +118,27 @@ fun SourceRow(
         }
     }
 }
+
+/**
+ * What TalkBack says about a source row's state. The row's semantics replace its badge texts, so the release label
+ * the row shows is spoken here too: a known-dead release is "Unavailable on your providers" (never "Available"), and
+ * one that played is "Played fine". The waiting state does not say "Unavailable", so the two never read alike.
+ */
+internal fun sourceRowStateDescription(enabled: Boolean, cached: Boolean, pinned: Boolean, release: String?): String {
+    val state = when {
+        !enabled -> "Waiting for another source to start"
+        cached -> "Cached"
+        pinned -> "Pinned"
+        else -> null
+    }
+    val remembered = release?.let(::sourceRowSpokenRelease)
+    return when {
+        state == null -> remembered ?: "Available"
+        remembered == null -> state
+        else -> "$state, ${remembered.replaceFirstChar { it.lowercase() }}"
+    }
+}
+
+/** A remembered usenet release as TalkBack says it, on the phone and TV rows alike. */
+internal fun sourceRowSpokenRelease(release: String): String =
+    if (release == StreamRanking.RELEASE_DEAD_LABEL) "Unavailable on your providers" else release

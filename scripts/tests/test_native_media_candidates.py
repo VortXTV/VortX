@@ -112,7 +112,7 @@ for name in names:
             self.assertNotIn(name, names)
             names.add(name)
             self.assertEqual(hashlib.sha256((ROOT / name).read_bytes()).hexdigest(), expected)
-        self.assertEqual(len(names), 36)
+        self.assertEqual(len(names), 37)
         self.assertEqual(names, {
             'scripts/assemble-mpvkit-dvfel.sh',
             'scripts/build-mpvkit-dvfel.sh',
@@ -126,6 +126,7 @@ for name in names:
             'scripts/mpv-original-transport-evidence.patch',
             'scripts/ffmpeg-finite-reference-reader.patch',
             'scripts/mpv-finite-reference-reader.patch',
+            'scripts/mpv-avfoundation-feed-backoff.patch',
             'scripts/mpv-coreaudio-hotplug-lifecycle.patch',
             'scripts/mpv-http-seek-interrupt.patch',
             'scripts/mpv-moltenvk-resize.patch',
@@ -3582,13 +3583,15 @@ class AndroidMpvComponentBinding(unittest.TestCase):
                 archive.writestr("classes.jar", b"duplicate")
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def test_empty_selection_has_no_network_and_both_consumers_share_full_only_input(self):
+    def test_empty_selection_is_refused_without_network_and_both_consumers_share_full_only_input(self):
+        # The Maven libmpv fallback is gone: an empty descriptor must fail, never build something else.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "android").mkdir()
             (root / "android/mpv-component.properties").write_text("url=\nsha256=\n")
             with patch.object(ACQUIRE, "build_opener", side_effect=AssertionError("unexpected network")), patch("builtins.print"):
-                self.assertIsNone(ACQUIRE.acquire(root))
+                with self.assertRaisesRegex(ValueError, "no Maven libmpv fallback"):
+                    ACQUIRE.acquire(root)
             self.assertFalse((root / "android/.gradle").exists())
         # Source contracts only; real Gradle resolution/package-content gates remain separate.
         app = (ROOT / "android/app/build.gradle.kts").read_text()
@@ -3599,7 +3602,7 @@ class AndroidMpvComponentBinding(unittest.TestCase):
         self.assertEqual(seam.count('mpvLinkAar(checkNotNull(rootProject.extra["vortxMpvAarDependency"]))'), 1)
         self.assertIn("dependsOn(mpvLinkAar)", seam)
         self.assertIn('extra["vortxMpvAarDependency"] = files(aar).builtBy(verifyMpvComponent)', root_build)
-        self.assertIn('extra["vortxMpvAarDependency"] = libs.mpv.libmpv', root_build)
+        self.assertNotIn('libs.mpv.libmpv', root_build)
         self.assertNotIn('"playImplementation"(rootProject.extra["vortxMpvAarDependency"])', app)
         self.assertNotIn('"playImplementation"(project(":mpv-seam"))', app)
 
@@ -3607,6 +3610,7 @@ class AndroidMpvComponentBinding(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             descriptor = Path(directory) / "component.properties"
             for text in (
+                "url=\nsha256=\n",
                 f"url={self.URL}\nsha256=\n", "url=\nsha256=" + "a" * 64 + "\n",
                 "url=https://example.com/private.aar\nsha256=" + "a" * 64 + "\n",
                 f"url={self.URL}?token=not-a-credential\nsha256=" + "a" * 64 + "\n",

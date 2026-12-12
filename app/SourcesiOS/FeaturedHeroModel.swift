@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// The ambient billboard hero's per-screen model, the touch/Mac analogue of the tvOS
@@ -71,6 +72,51 @@ final class FeaturedHeroModel: ObservableObject {
     /// `accessibilityReduceMotion`; when false, the hero shows a single static featured item.
     private var motionEnabled = true
 
+    /// The clock behind the rotation cadence, the interaction resume and the seed debounce. Production uses
+    /// `ContinuousClock` (what `Task.sleep(for:)` uses); a test injects a manual clock to step the timers.
+    private let clock: any Clock<Duration>
+
+    /// Set while a fullscreen player covers the screen (`FullscreenPlaybackGate`). The billboard is frozen:
+    /// no rotation, interaction resume, seed debounce or enrichment runs, and seeds are only remembered.
+    private var playbackSuspended = false
+    /// Whether the owning screen has the billboard up: a seed arrived and no `stop()` (screen hidden) followed.
+    /// A player closing re-seeds only a live screen, so a tab hidden before playback stays quiet.
+    private var screenLive = false
+    /// The newest seed a screen offered, in caller order. Applied once when a player closes.
+    private var latestSeed: (candidates: [FeaturedHeroItem], reduceMotion: Bool)?
+    private var playbackObservation: AnyCancellable?
+
+    init(clock: any Clock<Duration> = ContinuousClock()) {
+        self.clock = clock
+        // The gate publishes on the main actor (its mutators are MainActor-isolated).
+        playbackObservation = FullscreenPlaybackGate.shared.$activePlayers
+            .map { $0 > 0 }
+            .removeDuplicates()
+            .sink { [weak self] active in
+                MainActor.assumeIsolated { self?.setPlaybackActive(active) }
+            }
+    }
+
+    /// Freeze the billboard while a fullscreen player covers its screen, then re-seed it once when the player
+    /// closes. macOS keeps the whole browse shell mounted (opacity 0) under the root player overlay and iOS keeps
+    /// it under the cover, so the 12 s rotation, its animated cross-fade and the enrichment publications kept
+    /// re-rendering a hidden screen (on Mac, laying out the entire window) behind the video for the whole
+    /// session. Seeds offered meanwhile are only remembered; close applies the newest one through `seed`, which
+    /// keeps the visible hero and simply re-arms rotation when the pool did not change.
+    func setPlaybackActive(_ active: Bool) {
+        guard active != playbackSuspended else { return }
+        playbackSuspended = active
+        if active {
+            rotationTask?.cancel(); rotationTask = nil
+            resumeTask?.cancel(); resumeTask = nil
+            pendingSeedTask?.cancel(); pendingSeedTask = nil; pendingSeed = nil
+            cancelAllEnrichments()
+            interactionHeld = false
+        } else if screenLive, let request = latestSeed {
+            seed(request.candidates, reduceMotion: request.reduceMotion)
+        }
+    }
+
     /// Session-wide enrichment cache (logo + trailer + synopsis + better art), keyed by id, shared
     /// across all three screens' models so a title enriched on Home is instant on Discover. Bounded by
     /// `enrichmentCacheCap` (FIFO) so it cannot grow for the whole process lifetime under heavy browsing.
@@ -123,6 +169,10 @@ final class FeaturedHeroModel: ObservableObject {
     /// applied without replacing a visible hero that survives into the new pool, so the launch burst of
     /// per-row engine emits refreshes the pool quietly instead of cycling the billboard.
     func seed(_ candidates: [FeaturedHeroItem], reduceMotion: Bool) {
+        latestSeed = (candidates, reduceMotion)
+        screenLive = true
+        // Under a fullscreen player only the newest request is kept; `setPlaybackActive(false)` applies it once.
+        guard !playbackSuspended else { return }
         motionEnabled = !reduceMotion
         let capped = Array(candidates.prefix(Self.heroPoolCap))
         for item in capped where Self.enrichmentCache[item.id]?.type == item.type {
@@ -190,8 +240,9 @@ final class FeaturedHeroModel: ObservableObject {
         // re-showing per emit.
         pendingSeed = capped
         pendingSeedTask?.cancel()
+        let clock = clock
         pendingSeedTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.seedDebounce)
+            try? await clock.sleep(for: Self.seedDebounce)
             guard !Task.isCancelled else { return }
             self?.applyPendingSeed()
         }
@@ -235,14 +286,15 @@ final class FeaturedHeroModel: ObservableObject {
         for item in pool { enrichIfNeeded(item) }
     }
 
-    /// Kick off (or restart) the auto-advance loop. No-op when motion is disabled or the pool has a
-    /// single item.
+    /// Kick off (or restart) the auto-advance loop. No-op when motion is disabled, the pool has a
+    /// single item, or a fullscreen player covers the screen.
     private func startRotation() {
         rotationTask?.cancel()
-        guard motionEnabled, pool.count > 1 else { return }
+        guard motionEnabled, pool.count > 1, !playbackSuspended else { return }
+        let clock = clock
         rotationTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: Self.heroRotateInterval)
+                try? await clock.sleep(for: Self.heroRotateInterval)
                 guard !Task.isCancelled else { return }
                 self?.advanceIfNotHeld()
             }
@@ -258,7 +310,7 @@ final class FeaturedHeroModel: ObservableObject {
     }
 
     private func advance() {
-        guard motionEnabled, pool.count > 1 else { return }
+        guard motionEnabled, pool.count > 1, !playbackSuspended else { return }
         rotationIndex = (rotationIndex + 1) % pool.count
         page = rotationIndex
         show(pool[rotationIndex], animated: true)
@@ -291,6 +343,9 @@ final class FeaturedHeroModel: ObservableObject {
         pendingSeedTask?.cancel(); pendingSeedTask = nil; pendingSeed = nil
         cancelAllEnrichments()
         interactionHeld = false
+        // A hidden screen is not re-seeded when a player closes; its next appearance seeds it again.
+        screenLive = false
+        latestSeed = nil
     }
 
     /// A popped screen must not leave the ambient billboard's wake tasks looping (the tasks capture self
@@ -341,11 +396,13 @@ final class FeaturedHeroModel: ObservableObject {
     /// further interaction. No-op when motion is disabled. Decoupled from selection: this never pins,
     /// rings, or opens any poster; it only quiets the billboard while the user is busy (issue #53).
     func noteInteraction() {
-        guard motionEnabled else { return }
+        // Under a fullscreen player there is no rotation to hold; close re-arms it through `seed`.
+        guard motionEnabled, !playbackSuspended else { return }
         interactionHeld = true
         resumeTask?.cancel()
+        let clock = clock
         resumeTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.heroResumeAfter)
+            try? await clock.sleep(for: Self.heroResumeAfter)
             guard !Task.isCancelled else { return }
             self?.releaseInteractionHold()
         }

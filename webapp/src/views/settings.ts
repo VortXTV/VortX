@@ -2,6 +2,7 @@ import { actionOf, escapeHtml } from "../lib/dom";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
 import { exportBackup, importBackup } from "../lib/store";
+import { webReleaseMemory } from "../lib/usenetReleaseMemory";
 import {
   profiles,
   activeProfileId,
@@ -38,9 +39,10 @@ import {
   type SubtitleEdge,
   type SourceType,
 } from "../lib/settings";
+import { TIMING_COPY } from "../lib/subtitleTimingContract";
 
 // The Settings screen: the web twin of the Apple Settings Form, built section-for-section to match the
-// app (Account, Metadata, Playback, Notifications, Streams, Appearance, Audio & Subtitles, Subtitle
+// app (Account, Metadata, Playback, Notifications, Streams, Usenet, Appearance, Audio & Subtitles, Subtitle
 // Style, Backup, About). The four app sections a serverless browser tab cannot honour - Streaming Server,
 // Advanced (mpv) options, audio-output device routing, Dolby-Vision/HDR tone-map - and Profiles (a
 // separate subsystem) are intentionally omitted. Theme, text size, performance, and subtitle style apply
@@ -94,6 +96,7 @@ function isKnownSourceType(value: unknown): value is SourceType {
 
 let host: HTMLElement | null = null;
 let logoutNotice = "";
+let releasesNotice = "";
 
 export function renderSettings(target: HTMLElement): void {
   host = target;
@@ -107,8 +110,9 @@ export function renderSettings(target: HTMLElement): void {
       ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers)}
       ${notificationsSection(s.episodeAlerts)}
       ${streamsSection(s)}
+      ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
-      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode)}
+      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming)}
       ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge)}
       ${backupSection()}
       ${aboutSection()}
@@ -125,12 +129,13 @@ function group(eyebrow: string, body: string, footer?: string): string {
     </section>`;
 }
 
-function row(label: string, control: string, sub?: string): string {
+/** A labelled settings row. `sub` is the description under the label; `note` is one more line below it. */
+function row(label: string, control: string, sub?: string, note?: string): string {
   return `
     <div class="settings-row">
       <div class="settings-row-label">
         <span>${escapeHtml(label)}</span>
-        ${sub ? `<span class="settings-row-sub">${escapeHtml(sub)}</span>` : ""}
+        ${sub ? `<span class="settings-row-sub">${escapeHtml(sub)}</span>` : ""}${note ? `<span class="settings-row-sub">${escapeHtml(note)}</span>` : ""}
       </div>
       <div class="settings-row-control">${control}</div>
     </div>`;
@@ -323,6 +328,22 @@ function streamsSection(s: Settings): string {
   );
 }
 
+/** What this browser remembers about the profile's usenet links, and the one way to forget it (the web twin of
+ *  the app's usenet settings row). */
+function usenetReleasesSection(): string {
+  const remembered = webReleaseMemory.rememberedCount();
+  if (remembered > 0) releasesNotice = "";
+  const forget = `<button class="chip" data-action="forget-usenet-releases"${remembered ? "" : " disabled"}>Forget remembered releases</button>`;
+  const body =
+    row("Remembered releases", forget, remembered === 1 ? "1 link" : `${remembered} links`) +
+    `<p class="settings-footer" role="status">${escapeHtml(releasesNotice)}</p>`;
+  return group(
+    "Usenet",
+    body,
+    "For this profile, this browser remembers add-on usenet links that could not be loaded twice for 30 days, and links that played for 14 days. Missing ones are listed last and marked Unavailable, and played ones are marked Played fine.",
+  );
+}
+
 function appearanceSection(accentID: string, background: string, textScale: number, performance: Performance): string {
   const swatches = ACCENTS.map(
     (a) =>
@@ -349,7 +370,7 @@ function appearanceSection(accentID: string, background: string, textScale: numb
   return group("Appearance", body, "Accent, background, text size, and performance apply across the whole app instantly.");
 }
 
-function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: SubtitlesMode): string {
+function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: SubtitlesMode, autoTiming: boolean): string {
   // Order and ids follow TrackPreferences.ForcedPolicy (off / forced / always). "Always" is what the webapp
   // used to call "on".
   const subMode = segmented([
@@ -360,7 +381,10 @@ function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: Su
   const body =
     row("Audio language", langSelect("audio-lang", audioLang, "Original")) +
     row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None")) +
-    row("Subtitles", subMode);
+    row("Subtitles", subMode) +
+    // Stored on this device only. The web player cannot check timing itself yet, so the extra line says
+    // where the hand timing is instead (design S1 and S5).
+    row(TIMING_COPY.S_NAME, toggle("toggle-sub-timing", autoTiming), TIMING_COPY.S_DESCRIPTION, TIMING_COPY.S_WEB_EXTRA);
   return group("Audio & Subtitles", body, "Preferred languages are requested when a source offers multiple tracks.");
 }
 
@@ -538,6 +562,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ directLinksOnly: !getSettings().directLinksOnly });
     case "toggle-autoplay":
       return commit({ autoplayTrailers: !getSettings().autoplayTrailers });
+    case "toggle-sub-timing":
+      return commit({ subtitleAutoTiming: !getSettings().subtitleAutoTiming });
     case "toggle-alerts":
       return toggleAlerts();
     case "source-move":
@@ -608,6 +634,11 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return true;
     case "select-backup":
       host?.querySelector<HTMLInputElement>("[data-import-backup]")?.click();
+      return true;
+    case "forget-usenet-releases":
+      webReleaseMemory.forgetAll();
+      releasesNotice = "Remembered releases forgotten.";
+      rerender();
       return true;
     default:
       return false;

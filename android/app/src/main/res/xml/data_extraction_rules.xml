@@ -9,6 +9,10 @@
     - device-transfer: the media is a physical file on ONE device. Carrying index.json to a new device would
                       list downloads whose bytes never made the trip, which is exactly the "syncing the LIST
                       to a device that lacks the file is misleading" rule the store's own doc comment states.
+
+  Device-local playback memory kept in a file of its own is excluded from both. The memories kept in
+  vortx_settings.xml (last played source, saved subtitle timings, per-series subtitle choices) share that file
+  with the settings a restore brings back; each names the owner that saved it, so only that owner reads it.
 -->
 <data-extraction-rules>
     <cloud-backup>
@@ -35,6 +39,9 @@
         <exclude domain="sharedpref" path="community_js_providers.xml" />
         <!-- A LAN server is an explicit choice on this device, not transferable network authority. -->
         <exclude domain="sharedpref" path="vortx_streaming_server_device.xml" />
+        <!-- This device's usenet release memory: marks found on this device's providers for the owner signed in
+             here, and the engine forget this device's engine still owes. A copy elsewhere is not its own. -->
+        <exclude domain="sharedpref" path="vortx_usenet_release_memory.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="Downloads" />
@@ -60,5 +67,8 @@
         <exclude domain="sharedpref" path="community_js_providers.xml" />
         <!-- A LAN server is an explicit choice on this device, not transferable network authority. -->
         <exclude domain="sharedpref" path="vortx_streaming_server_device.xml" />
+        <!-- This device's usenet release memory: marks found on this device's providers for the owner signed in
+             here, and the engine forget this device's engine still owes. A copy elsewhere is not its own. -->
+        <exclude domain="sharedpref" path="vortx_usenet_release_memory.xml" />
     </device-transfer>
 </data-extraction-rules>

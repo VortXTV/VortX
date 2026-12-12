@@ -1,7 +1,8 @@
 import type { Stream } from "./types";
 import type { StreamGroup } from "./addon";
-import type { Settings } from "./settings";
+import type { Settings, SourceType } from "./settings";
 import { torrentsAvailable } from "./desktop";
+import { EMPTY_RELEASES, type ReleaseSnapshot } from "./usenetReleaseMemory";
 
 // Ranks loaded streams so the strongest source surfaces first and "Watch" can auto-pick one, and
 // groups them per add-on for the source filter + quality picker. A focused port of the Apple app's
@@ -51,13 +52,15 @@ export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
 
 // ---- Quality text parsing ----------------------------------------------------------------------
 
-/** The lower-cased name + title + description + filename, where add-ons put their quality tags. */
+/** The lower-cased name + title + description + filename, where add-ons put their quality tags. Ranking,
+ *  Watch, the quality picker and the Streams filters read this text as it is; only the row facts leave out
+ *  add-on template blobs (see rowText). */
 function qualityText(s: Stream): string {
   return [s.name, s.title, s.description, s.behaviorHints?.filename]
     .filter(Boolean)
     .join(" ")
     .toLowerCase()
-    .replace(/️/g, ""); // strip the variation selector so an emoji + selector matches the bare glyph
+    .replace(/\uFE0F/g, ""); // strip the variation selector so an emoji + selector matches the bare glyph
 }
 
 /** A token matched only at delimiter boundaries (no alphanumeric either side). */
@@ -88,13 +91,14 @@ function resolution(t: string): number {
   return 100; // unknown: below any labelled stream
 }
 
-/** A short resolution tag for the Watch button ("4K" / "1080p" / ...), or "Best" when unknown. */
+/** A short resolution tag ("4K" / "1080p" / ...), or "Other" when the release names none: an untagged
+ *  source is of unknown quality, not the best one, so its row draws no quality pill. */
 export function qualityLabel(s: Stream): string {
   const t = qualityText(s);
   const r = explicitResolution(t);
   if (r !== null) return r >= 4000 ? "4K" : `${r}p`;
   if (bounded(t, "4k") || bounded(t, "uhd")) return "4K";
-  return "Best";
+  return "Other";
 }
 
 function sizeGB(t: string): number {
@@ -157,20 +161,118 @@ export function score(s: Stream): number {
   return value;
 }
 
+// ---- Source type (the saved source-type order) --------------------------------------------------
+
+const SOURCE_TYPES: readonly SourceType[] = ["debrid", "usenet", "torrent", "direct"];
+const DEBRID_CODES = "rd|ad|pm|tb|dl|oc|ed|st|db|pp";
+const DEBRID_TAG_RE = new RegExp(`\\[(${DEBRID_CODES}|putio)([+⚡⏳⬇🔄]|\\s+download|\\s+[cu])?\\]`, "u");
+const DEBRID_CODE_RE = new RegExp(`(?<![a-z0-9])(${DEBRID_CODES})(?![a-z0-9])\\s*[⚡⏳⬇)]`, "u");
+const DEBRID_INSTANT_RE = new RegExp(`\\(instant\\s+(${DEBRID_CODES})\\)`, "u");
+// Service names in the release text. A word match, not a URL check: "put.io" is a name here.
+const DEBRID_SERVICE_NAME_RE = /debrid|premiumize|torbox|offcloud|pikpak|put\.io/;
+const typeCache = new WeakMap<Stream, SourceType>();
+
+/** The source type a stream ranks under. The same grammar as the Apple and Android apps
+ *  (StreamRanking.sourceType), without their media-server tier, which the web has no source for. */
+export function sourceTypeOf(s: Stream): SourceType {
+  const known = typeCache.get(s);
+  if (known) return known;
+  const type = classify(s, qualityText(s));
+  typeCache.set(s, type);
+  return type;
+}
+
+function classify(s: Stream, t: string): SourceType {
+  // Usenet first: a debrid service's usenet results carry the same service code.
+  if (t.includes("usenet") || t.includes("nzb") || t.includes("easynews") || t.includes("📰")) return "usenet";
+  // A torrent a service already resolved to a link keeps its infoHash and gains a url.
+  if (s.url && s.infoHash) return "debrid";
+  if (DEBRID_TAG_RE.test(t) || DEBRID_CODE_RE.test(t) || DEBRID_INSTANT_RE.test(t)) return "debrid";
+  if (DEBRID_SERVICE_NAME_RE.test(t)) return "debrid";
+  if (isTorrent(s)) return "torrent";
+  // An instant link from a service whose tag is not in the grammar above ranks with debrid.
+  if (isCached(s, t)) return "debrid";
+  return "direct";
+}
+
+// The 15,000-point step between types is larger than the whole quality spread of score() (about
+// 13,000 with the cache bonus), so the saved order always decides first and quality ranks within a type.
+const TIER_WEIGHTS: readonly number[] = [45_000, 30_000, 15_000, 0];
+
+/** The weight of a stream's type under the saved order, highest first. Entries this client does not
+ *  know are skipped; a type the order leaves out ranks with the last listed one. No order means no
+ *  weighting, so callers without settings keep ranking by quality alone. */
+function tierWeight(type: SourceType, sourceOrder?: readonly unknown[]): number {
+  if (!Array.isArray(sourceOrder)) return 0;
+  const order = sourceOrder.filter((x): x is SourceType => SOURCE_TYPES.includes(x as SourceType));
+  if (!order.length) return 0;
+  const index = order.indexOf(type);
+  return TIER_WEIGHTS[index >= 0 ? index : order.length - 1] ?? 0;
+}
+
+/** The ranking score: the saved source-type order first, then quality. */
+export function rankScore(s: Stream, sourceOrder?: readonly unknown[]): number {
+  return score(s) + tierWeight(sourceTypeOf(s), sourceOrder);
+}
+
+// ---- Remembered usenet releases ----------------------------------------------------------------
+// A usenet link this browser could not load at all is listed after every other source (in both ranking
+// modes) and labelled; it is never hidden, so a list of only those still offers one.
+
+/** Below any quality score, so a known-dead link never outranks a live one. */
+const DEAD_RELEASE_SINK = -1_000_000;
+
+/** The order kept, with known-dead streams moved after the rest. */
+function knownDeadLast(streams: Stream[], releases: ReleaseSnapshot): Stream[] {
+  if (releases.isEmpty) return streams;
+  const dead = streams.filter((s) => releases.verdict(s) === "dead");
+  if (!dead.length) return streams;
+  return [...streams.filter((s) => releases.verdict(s) !== "dead"), ...dead];
+}
+
+/** The streams not known to be dead, or the whole pool when every one is. */
+function preferNotDead(pool: Stream[], releases: ReleaseSnapshot): Stream[] {
+  if (releases.isEmpty) return pool;
+  const alive = pool.filter((s) => releases.verdict(s) !== "dead");
+  return alive.length ? alive : pool;
+}
+
+/** The viewer-facing label for a remembered release, or null. */
+export function releaseLabel(s: Stream, releases: ReleaseSnapshot = EMPTY_RELEASES): string | null {
+  switch (releases.verdict(s)) {
+    case "dead":
+      return "Unavailable";
+    case "played":
+      return "Played fine";
+    default:
+      return null;
+  }
+}
+
 /** Group the add-on stream responses into playable, per-add-on, best-first ranked groups. When
  *  `keepAddonOrder` is set (the "Use add-on ranking order" setting), the add-on's own order is preserved
- *  instead of VortX's quality ranking. */
-export function rankedGroups(groups: StreamGroup[], keepAddonOrder = false): RankedGroup[] {
+ *  instead of VortX's ranking; otherwise `sourceOrder` (the saved source-type order) ranks first. Known-dead
+ *  usenet links go last either way. */
+export function rankedGroups(
+  groups: StreamGroup[],
+  keepAddonOrder = false,
+  sourceOrder?: readonly unknown[],
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
+): RankedGroup[] {
   const ranked: RankedGroup[] = [];
   for (const group of groups) {
     const playable = group.streams.filter(isPlayable);
     if (!playable.length) continue;
-    const scored = playable.map((stream, index) => ({ stream, index, s: keepAddonOrder ? 0 : score(stream) }));
+    const scored = playable.map((stream, index) => ({
+      stream,
+      index,
+      s: keepAddonOrder ? 0 : rankScore(stream, sourceOrder),
+    }));
     scored.sort((a, b) => (a.s !== b.s ? b.s - a.s : a.index - b.index));
     ranked.push({
       base: group.transportUrl,
       addon: group.addonName,
-      streams: scored.map((x) => x.stream),
+      streams: knownDeadLast(scored.map((x) => x.stream), releases),
     });
   }
   return ranked;
@@ -248,14 +350,19 @@ export function isWebReady(s: Stream): boolean {
 /** An ordered fallback chain of playable sources for one title/episode, best-first, with sources whose audio
  *  the browser can decode preferred ahead of the rest. The player walks this list: it starts on the best
  *  source, and on a decode error or detected silent-audio it advances to the next entry. Sources are still
- *  ranked by quality WITHIN each audio-decodability bucket, so we never drop from a decodable 4K to a
- *  decodable 480p unnecessarily, and undecodable-audio sources stay as a last resort rather than vanishing
- *  (some browsers/OSes DO carry the codec, so they can still work). On mobile the mobile-friendly filter is
- *  applied to the decodable bucket first as well. */
-export function playbackFallbacks(groups: RankedGroup[]): Stream[] {
+ *  ranked by the saved source-type order, then quality, WITHIN each audio-decodability bucket, so we never
+ *  drop from a decodable 4K to a decodable 480p unnecessarily, and undecodable-audio sources stay as a last
+ *  resort rather than vanishing (some browsers/OSes DO carry the codec, so they can still work). On mobile
+ *  the mobile-friendly filter is applied to the decodable bucket first as well. Known-dead usenet links go
+ *  last. */
+export function playbackFallbacks(
+  groups: RankedGroup[],
+  sourceOrder?: readonly unknown[],
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
+): Stream[] {
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return [];
-  const byScore = (a: Stream, b: Stream): number => score(b) - score(a);
+  const byScore = (a: Stream, b: Stream): number => rankScore(b, sourceOrder) - rankScore(a, sourceOrder);
   const decodable = all.filter(hasDecodableAudio).sort(byScore);
   const undecodable = all.filter((s) => !hasDecodableAudio(s)).sort(byScore);
   // On mobile, float the mobile-friendly decodable sources to the very front (they also avoid MKV/HEVC),
@@ -263,20 +370,27 @@ export function playbackFallbacks(groups: RankedGroup[]): Stream[] {
   if (isMobileBrowser()) {
     const friendly = decodable.filter(isMobileFriendly);
     const rest = decodable.filter((s) => !isMobileFriendly(s));
-    return [...friendly, ...rest, ...undecodable];
+    return knownDeadLast([...friendly, ...rest, ...undecodable], releases);
   }
-  return [...decodable, ...undecodable];
+  return knownDeadLast([...decodable, ...undecodable], releases);
 }
 
 /** The single best playable stream across all groups, for the one-press "Watch". In a browser, prefers a
  *  web-ready source (decodable audio, no HEVC, a browser-muxable container) so Watch doesn't auto-pick a
  *  DTS-HD/TrueHD or MKV remux that plays silently or renders a black <video>; falls back to the ranked best
  *  when nothing is web-ready. */
-export function best(groups: RankedGroup[]): Stream | undefined {
+export function best(
+  groups: RankedGroup[],
+  sourceOrder?: readonly unknown[],
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
+): Stream | undefined {
   const all = groups.flatMap((g) => g.streams).filter(isPlayable);
   if (!all.length) return undefined;
-  const pool = webReadyPool(all);
-  return pool.reduce((b, s) => (score(s) > score(b) ? s : b));
+  return highest(webReadyPool(preferNotDead(all, releases)), sourceOrder);
+}
+
+function highest(pool: Stream[], sourceOrder?: readonly unknown[]): Stream {
+  return pool.reduce((b, s) => (rankScore(s, sourceOrder) > rankScore(b, sourceOrder) ? s : b));
 }
 
 /** A stream's resolution as a number (2160 / 1080 / ...), or null when the source doesn't declare one. */
@@ -290,23 +404,29 @@ export function resolutionOf(s: Stream): number | null {
 /** Auto-pick honoring a preferred max resolution: the highest-SCORED playable stream at or under `maxRes`
  *  (sources with no declared resolution are allowed through). maxRes = 0 means "Auto" -> the absolute best.
  *  Falls back to the absolute best when nothing meets the cap, so the user is never left with no source. */
-export function pickPreferred(groups: RankedGroup[], maxRes: number): Stream | undefined {
-  if (!maxRes) return best(groups);
-  const all = groups.flatMap((g) => g.streams).filter(isPlayable);
+export function pickPreferred(
+  groups: RankedGroup[],
+  maxRes: number,
+  sourceOrder?: readonly unknown[],
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
+): Stream | undefined {
+  if (!maxRes) return best(groups, sourceOrder, releases);
+  const all = preferNotDead(groups.flatMap((g) => g.streams).filter(isPlayable), releases);
   if (!all.length) return undefined;
   const eligible = all.filter((s) => {
     const r = resolutionOf(s);
     return r === null || r <= maxRes;
   });
-  const pool = webReadyPool(eligible.length ? eligible : all);
-  return pool.reduce((b, s) => (score(s) > score(b) ? s : b));
+  return highest(webReadyPool(eligible.length ? eligible : all), sourceOrder);
 }
 
-/** Enriched label for the Watch button, from the EXACT stream best() plays ("4K - HDR - Remux"). */
+/** Enriched label for the Watch button, from the EXACT stream best() plays ("4K - HDR - Remux"). The
+ *  Watch wording keeps its leading "Best" when the quality is unknown. */
 export function watchLabel(s: Stream): string {
   const t = qualityText(s);
-  const tags = [qualityLabel(s)];
-  if (t.includes("dolby vision") || t.includes("dolbyvision") || t.includes("dovi")) tags.push("DV");
+  const label = qualityLabel(s);
+  const tags = [label === "Other" ? "Best" : label];
+  if (isDolbyVisionDisplay(t)) tags.push("DV");
   else if (t.includes("hdr")) tags.push("HDR");
   if (t.includes("remux")) tags.push("Remux");
   else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
@@ -342,8 +462,14 @@ export interface QualityOption {
 }
 
 /** Distinct flavor variants inside one resolution tier ("Dolby Vision - Remux - 12.4 GB"), best-first. */
-export function variantOptions(groups: RankedGroup[], wanted: string): QualityOption[] {
+export function variantOptions(
+  groups: RankedGroup[],
+  wanted: string,
+  releases: ReleaseSnapshot = EMPTY_RELEASES,
+): QualityOption[] {
   const playable = groups.flatMap((g) => g.streams).filter((s) => tierOf(s) === wanted);
+  // A known-dead usenet link only stands for its flavor when no other source of that flavor exists.
+  const rank = (s: Stream): number => score(s) + (releases.verdict(s) === "dead" ? DEAD_RELEASE_SINK : 0);
   const bestByKey: Record<string, { score: number; stream: Stream }> = {};
   for (const s of playable) {
     const t = qualityText(s);
@@ -357,7 +483,7 @@ export function variantOptions(groups: RankedGroup[], wanted: string): QualityOp
     else if (t.includes("truehd")) tags.push("TrueHD");
     else if (t.includes("dts-hd") || t.includes("dts hd")) tags.push("DTS-HD");
     const key = tags.length ? tags.join(" · ") : "Standard";
-    const sc = score(s);
+    const sc = rank(s);
     if (bestByKey[key] && bestByKey[key].score >= sc) continue;
     bestByKey[key] = { score: sc, stream: s };
   }
@@ -367,30 +493,370 @@ export function variantOptions(groups: RankedGroup[], wanted: string): QualityOp
       const size = sizeMatch ? sizeMatch[0].toUpperCase().replace("GIB", "GB") : null;
       return { label: size ? `${key}  ·  ${size}` : key, stream: v.stream };
     })
-    .sort((a, b) => score(b.stream) - score(a.stream))
+    .sort((a, b) => rank(b.stream) - rank(a.stream))
     .slice(0, 8);
 }
 
-/** Source-class / cache tags for a stream row, the way the Apple app's sourceDetail labels them. */
-/** The quality/source signals for a stream, as a list (resolution, source type, HDR, audio, cache). The
- *  detail UI renders each as its own colored chip; sourceTags keeps the joined-string form for any caller. */
-export function sourceTagList(s: Stream): string[] {
-  const t = qualityText(s);
-  const tags: string[] = [qualityLabel(s)];
+// ---- Row facts: the pills and the quiet facts line on one source row ------------------------------
+// The same rules as the Apple and Android rankers (StreamRanking.flavorTags and rowFacts there). The shared
+// corpus test/fixtures/source-row-facts-v1.json holds all three to the same pills and facts. Display only:
+// ranking, Watch, the quality picker and the Streams filters keep reading qualityText exactly as before.
+
+/** A pattern matched only at delimiter boundaries, compiled once. */
+function boundedPattern(pattern: string): RegExp {
+  return new RegExp(`(?<![a-z0-9])(?:${pattern})(?![a-z0-9])`);
+}
+
+const TEMPLATE_BLOB_RE = /\{[^{}]*\}/g;
+const MAX_TEMPLATE_PASSES = 4;
+const CONTAINER_EXTENSION_RE = /\.(ts|m2ts|mkv|mp4|avi|webm|mov)(?![a-z0-9])/g;
+
+/** The quality text the way the Apple and Android rows read it: add-on template blobs ("{...}") and container
+ *  extensions removed, so a leaked "{replace('2160p','4k')}" is not a format and a ".ts" file is not a
+ *  TeleSync release. Row facts only: ranking and the filters keep reading qualityText, and the web-ready
+ *  checks must still see ".mkv". Blobs come out innermost first, a few passes deep so nesting cannot loop. */
+function rowText(s: Stream): string {
+  let text = qualityText(s);
+  for (let pass = 0; pass < MAX_TEMPLATE_PASSES && text.includes("{"); pass++) {
+    const next = text.replace(TEMPLATE_BLOB_RE, " ");
+    if (next === text) break;
+    text = next;
+  }
+  return text.replace(CONTAINER_EXTENSION_RE, "");
+}
+
+// Dolby Vision as the row and the Watch text show it. A profile number counts only next to DV ("dv p8",
+// "dvp8.1") or with its FEL or MEL layer ("p7 fel"), so a bare "p5" in a release name is not DV.
+const DOLBY_VISION_DISPLAY_RE =
+  /(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)/;
+
+export function isDolbyVisionDisplay(text: string): boolean {
+  return DOLBY_VISION_DISPLAY_RE.test(text.toLowerCase());
+}
+
+const HDR10_PLUS_SHORT_RE = boundedPattern("hdr10p");
+const DTS_HD_MA_RE = /dts[ .-]?hd[ .-]?ma/;
+// "DD5.1" and "DD 2.0" are Dolby Digital; "DDP5.1" is not (it reads as DD+ first).
+const DOLBY_DIGITAL_RE = /(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))/;
+// A channel layout, never part of a bigger number or a size: "17.1 GB", "7.1 GB" and "p7.1080p" are not 7.1.
+const CHANNELS_7_1_RE = /(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
+const CHANNELS_5_1_RE = /(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))/;
+const AVC_RE = boundedPattern("avc");
+
+function audioFormatTag(t: string): string | null {
+  if (t.includes("atmos")) return "Atmos";
+  if (t.includes("truehd") || t.includes("true-hd")) return "TrueHD";
+  if (DTS_HD_MA_RE.test(t)) return "DTS-HD MA";
+  if (t.includes("dts-hd") || t.includes("dts hd") || t.includes("dtshd")) return "DTS-HD";
+  if (t.includes("dts")) return "DTS";
+  if (t.includes("eac3") || t.includes("e-ac3") || t.includes("ddp") || t.includes("dd+")) return "DD+";
+  if (t.includes("ac3") || DOLBY_DIGITAL_RE.test(t)) return "DD";
+  if (t.includes("aac")) return "AAC";
+  return null;
+}
+
+function channelTag(t: string): string | null {
+  if (CHANNELS_7_1_RE.test(t)) return "7.1";
+  if (CHANNELS_5_1_RE.test(t)) return "5.1";
+  return null;
+}
+
+function videoCodecTag(t: string): string | null {
+  if (t.includes("hevc") || t.includes("x265") || t.includes("h265") || t.includes("h.265")) return "HEVC";
+  if (t.includes("av1")) return "AV1";
+  if (t.includes("x264") || t.includes("h264") || t.includes("h.264") || AVC_RE.test(t)) return "H.264";
+  return null;
+}
+
+const JUNK_CAM_RE = boundedPattern(String.raw`h[dq][ .\-_]?cam(rip)?|cam[ .\-_]?rip|s[ .\-]+print`);
+const JUNK_TS_RE = boundedPattern(String.raw`telesynch?|hd[ .\-_]?ts(rip)?|ts[ .\-_]?rip`);
+const JUNK_TC_RE = boundedPattern(String.raw`telecine|hd[ .\-_]?tc`);
+const JUNK_SCR_RE = boundedPattern(String.raw`(dvd|bd|br|web|hd)[ .\-_]?scr|p(re)?dvd(rip)?`);
+const JUNK_R5_RE = boundedPattern("r5");
+// Negation guard: "real 4K, NOT upscaled" advertises the opposite.
+const JUNK_UPSCALED_RE = boundedPattern(
+  String.raw`1xbet|read[ .\-_]?note|(?<!not[ .\-_])(?<!non[ .\-_])(upscaled?|up[ .\-_]?rez)|ai[ .\-_]?(upscaled?|enhanced?)|re[ .\-_]?graded?`,
+);
+const GOOD_SOURCE_RE = boundedPattern(String.raw`b[dr][ .\-_]?rip|web[ .\-_]?(dl|rip)?|hdtv|dvd[ .\-_]?rip`);
+const BARE_CAM_RE = boundedPattern("cam");
+const BARE_TS_RE = boundedPattern("ts");
+const BARE_SCR_RE = boundedPattern("scr");
+
+/** Theatrical-rip or fake-release class (CAM, TS, TC, SCR, Workprint, R5, Upscaled), null for anything
+ *  legitimate. Long forms always count; the bare cam, ts and scr tokens count only when nothing marks the
+ *  release as a real source, so "Cam.2018.1080p.WEB-DL" stays a WEB-DL. */
+function junkClass(t: string): string | null {
+  if (JUNK_CAM_RE.test(t)) return "CAM";
+  if (JUNK_TS_RE.test(t)) return "TS";
+  if (JUNK_TC_RE.test(t)) return "TC";
+  // "screener" by substring: run-together forms (DVDScreener) defeat the boundary check.
+  if (t.includes("screener") || JUNK_SCR_RE.test(t)) return "SCR";
+  if (t.includes("workprint")) return "Workprint";
+  if (JUNK_R5_RE.test(t)) return "R5";
+  if (JUNK_UPSCALED_RE.test(t)) return "Upscaled";
+  const goodSource = t.includes("remux") || t.includes("bluray") || t.includes("blu-ray") || GOOD_SOURCE_RE.test(t);
+  if (goodSource) return null;
+  if (BARE_CAM_RE.test(t)) return "CAM";
+  if (BARE_TS_RE.test(t)) return "TS";
+  if (BARE_SCR_RE.test(t)) return "SCR";
+  return null;
+}
+
+/** The parsed tags without the resolution: class, Dolby Vision, HDR, audio, channels, codec, Cached and a
+ *  junk class. "Cached" uses the same cache reading as ranking and the instant-only filter. */
+function flavorTagsIn(s: Stream, t: string): string[] {
+  const tags: string[] = [];
   if (t.includes("remux")) tags.push("Remux");
   else if (t.includes("bluray") || t.includes("blu-ray")) tags.push("BluRay");
   else if (t.includes("web")) tags.push("WEB");
-  if (t.includes("dolby vision") || t.includes("dolbyvision") || t.includes("dovi")) tags.push("DV");
+  // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so DV is additive.
+  if (isDolbyVisionDisplay(t)) tags.push("DV");
+  if (t.includes("hdr10+") || t.includes("hdr10plus") || HDR10_PLUS_SHORT_RE.test(t)) tags.push("HDR10+");
+  else if (t.includes("hdr10")) tags.push("HDR10");
   else if (t.includes("hdr")) tags.push("HDR");
-  if (t.includes("atmos")) tags.push("Atmos");
-  else if (t.includes("dts-hd") || t.includes("dts hd")) tags.push("DTS-HD");
-  else if (t.includes("dts")) tags.push("DTS");
-  if (isCached(s, t)) tags.push("Cached");
-  return tags.filter(Boolean);
+  const parsed = [audioFormatTag(t), channelTag(t), videoCodecTag(t)];
+  for (const tag of parsed) if (tag) tags.push(tag);
+  if (isCached(s, qualityText(s))) tags.push("Cached");
+  const junk = junkClass(t);
+  if (junk) tags.push(junk);
+  return tags;
 }
 
-export function sourceTags(s: Stream): string {
-  return sourceTagList(s).join(" · ");
+export function flavorTags(s: Stream): string[] {
+  return flavorTagsIn(s, rowText(s));
+}
+
+function sizeText(t: string): string | null {
+  const gb = /(\d+(?:\.\d+)?)\s*(gb|gib)/.exec(t);
+  if (gb) return gb[0].toUpperCase().replace("GIB", "GB");
+  const mb = /(\d+(?:\.\d+)?)\s*(mb|mib)/.exec(t);
+  return mb ? mb[0].toUpperCase().replace("MIB", "MB") : null;
+}
+
+const SEEDER_CAP = 1_000_000;
+const INT64_MAX_DIGITS = "9223372036854775807";
+const SEEDER_COUNT_RES: readonly RegExp[] = [/👤[:\s]*([0-9]+)/, /(?<![a-z0-9])seed(er)?s?\s*:\s*([0-9]+)/];
+// Seeds without a colon only before a peers or leechers count, so "The Bad Seed 2018" is never 2018 seeders.
+const DISPLAY_SEEDERS_RE = /(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,\/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))/;
+
+/** The colon or emoji seeder count ("Seeders: 47", "👤 47"), read the way the app rankers read it: a count
+ *  past the largest whole number they hold is no count, any other is capped at a million. */
+function seederCount(t: string): number | null {
+  for (const re of SEEDER_COUNT_RES) {
+    const match = re.exec(t);
+    if (!match) continue;
+    const digits = match[0].replace(/[^0-9]/g, "").replace(/^0+(?=[0-9])/, "");
+    const tooLarge =
+      digits.length > INT64_MAX_DIGITS.length || (digits.length === INT64_MAX_DIGITS.length && digits > INT64_MAX_DIGITS);
+    return tooLarge ? null : Math.min(Number(digits), SEEDER_CAP);
+  }
+  return null;
+}
+
+function displaySeedersIn(t: string): number | null {
+  const counted = seederCount(t);
+  if (counted !== null) return counted;
+  const match = DISPLAY_SEEDERS_RE.exec(t);
+  return match ? Math.min(Number(match[1]), SEEDER_CAP) : null;
+}
+
+/** The seeder count a row shows: the colon or emoji count first, else "Seeds 212 Peers 19". Display only. */
+export function displaySeeders(s: Stream): number | null {
+  return displaySeedersIn(rowText(s));
+}
+
+/** "1 seeder", "1,402 seeders": grouped the same way on every platform, whatever the browser's locale. */
+export function seedersText(n: number): string {
+  if (n === 1) return "1 seeder";
+  return `${String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",")} seeders`;
+}
+
+// Audio language markers per code, the app rankers' table: whole words by substring, short tokens (up to
+// three characters, flags and CJK included) at boundaries. Sorted by code.
+const LANGUAGE_TOKENS: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["ar", ["arabic", "العربية"]],
+  ["de", ["german", "deutsch"]],
+  ["en", ["english", "🇬🇧", "🇺🇸"]],
+  ["es", ["spanish", "español", "espanol", "castellano", "latino"]],
+  ["fr", ["french", "français", "francais", "truefrench", "vostfr"]],
+  ["hi", ["hindi", "🇮🇳"]],
+  ["it", ["italian", "italiano"]],
+  ["ja", ["japanese", "日本", "日本語"]],
+  ["ko", ["korean", "한국", "korsub"]],
+  ["pt", ["portuguese", "português", "portugues", "dublado", "legendado"]],
+  ["ru", ["russian", "русск"]],
+  ["zh", ["chinese", "mandarin", "cantonese", "中文", "中字", "国语", "粤语", "简体", "繁體"]],
+];
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Tokens in the table that name subtitles, not audio: Korean, French and Portuguese subtitles. The apps skip
+// them when they read audio (claimsAudioLanguage there), so the row does too.
+const SUBTITLE_CONTEXT_TOKENS: ReadonlySet<string> = new Set(["korsub", "vostfr", "legendado"]);
+
+const AUDIO_LANGUAGE_MATCHERS: ReadonlyArray<readonly [string, ReadonlyArray<(t: string) => boolean>]> =
+  LANGUAGE_TOKENS.map(([code, tokens]) => [
+    code,
+    tokens
+      .filter((token) => !SUBTITLE_CONTEXT_TOKENS.has(token))
+      .map((token) => {
+        if (Array.from(token).length > 3) return (t: string) => t.includes(token);
+        const re = boundedPattern(escapeRegExp(token));
+        return (t: string) => re.test(t);
+      }),
+  ]);
+
+// The first year or resolution in a release name. The title comes before it, the technical tags after.
+const TECHNICAL_TAGS_START_RE = /(?:19|20)\d{2}|2160p?|1080p?|720p?|480p?/;
+
+/** The text from the first year or resolution onward, where audio language tags live (technicalTags in the
+ *  apps). The whole text when there is no such marker. */
+function technicalTags(t: string): string {
+  const start = TECHNICAL_TAGS_START_RE.exec(t)?.index;
+  return start === undefined ? t : t.slice(start);
+}
+
+/** The audio language codes a row shows, sorted, read the way the apps read audio: only in the technical
+ *  tags, so a title word ("The English Patient") is not a language, and without the subtitle tags. */
+function audioLanguageCodes(t: string): string[] {
+  const tags = technicalTags(t);
+  return AUDIO_LANGUAGE_MATCHERS.filter(([, matchers]) => matchers.some((claims) => claims(tags))).map(([code]) => code);
+}
+
+const RANGE_TAGS: ReadonlySet<string> = new Set(["DV", "HDR10+", "HDR10", "HDR"]);
+const AUDIO_TAGS: ReadonlySet<string> = new Set(["Atmos", "TrueHD", "DTS-HD MA", "DTS-HD", "DTS", "DD+", "DD", "AAC"]);
+const CHANNEL_TAGS: ReadonlySet<string> = new Set(["7.1", "5.1"]);
+const CLASS_TAGS: ReadonlySet<string> = new Set(["Remux", "BluRay", "WEB"]);
+const CODEC_TAGS: ReadonlySet<string> = new Set(["HEVC", "AV1", "H.264"]);
+const JUNK_WORDS: ReadonlyMap<string, string> = new Map([
+  ["CAM", "CAM"],
+  ["TS", "TELESYNC"],
+  ["TC", "TELECINE"],
+  ["SCR", "SCREENER"],
+  ["Workprint", "WORKPRINT"],
+  ["R5", "R5"],
+  ["Upscaled", "UPSCALED"],
+]);
+const MAX_RANGE_PILLS = 2;
+const FACTS_SEPARATOR = " · ";
+
+/** What one source row shows after the add-on and TORRENT badges. */
+export interface SourceRowFacts {
+  /** The quality pill ("4K", "1080p"), or null when the quality is unknown: no pill. */
+  quality: string | null;
+  /** Up to two range pills, then the audio pill ("ATMOS 7.1") or a plain junk word ("TELESYNC"). */
+  pills: string[];
+  /** Source class, codec, size, seeders (torrents only) and the advertised audio languages. */
+  facts: string[];
+  /** The facts joined for the row's quiet line, empty when there are none. */
+  factsLine: string;
+  /** The add-on marks the source cached, or it is a plain link. */
+  showsCached: boolean;
+}
+
+/** The viewer's audio language first, then the rest in sorted order. */
+function viewerLanguageFirst(codes: string[], viewerLang: string): string[] {
+  const viewer = viewerLang.trim().toLowerCase();
+  return [...codes.filter((code) => code === viewer), ...codes.filter((code) => code !== viewer)];
+}
+
+/** The language a row lists first: the audio language setting, or the browser's own language when that
+ *  setting is Original (""), the way the apps fall back to the device languages. "" when neither is known. */
+export function rowViewerLanguage(audioLang: string): string {
+  const browser = typeof navigator === "undefined" ? "" : navigator.language || navigator.languages?.[0] || "";
+  return languageSubtag(audioLang) || languageSubtag(browser);
+}
+
+/** "en-GB" and "pt_BR" read as "en" and "pt". */
+function languageSubtag(tag: string): string {
+  return tag.trim().toLowerCase().split(/[-_]/)[0] ?? "";
+}
+
+/** One parse of a stream into its row pills and facts. `viewerLang` (see rowViewerLanguage, "" when none)
+ *  leads the advertised language codes. */
+export function rowFacts(s: Stream, viewerLang = ""): SourceRowFacts {
+  const t = rowText(s);
+  const tags = flavorTagsIn(s, t);
+  const label = qualityLabel(s);
+  const junkWord = tags.map((tag) => JUNK_WORDS.get(tag)).find((word) => word !== undefined) ?? null;
+  const format = tags.find((tag) => AUDIO_TAGS.has(tag));
+  const channels = tags.find((tag) => CHANNEL_TAGS.has(tag));
+  // The audio pill names a format, with its channels when known; channels alone draw no pill.
+  const audioPill = format ? [format.toUpperCase(), channels].filter((part) => part).join(" ") : "";
+  const lastPill = junkWord ?? audioPill;
+  const pills = [...tags.filter((tag) => RANGE_TAGS.has(tag)).slice(0, MAX_RANGE_PILLS), ...(lastPill ? [lastPill] : [])];
+
+  const size = sizeText(t);
+  const seeders = isTorrent(s) ? displaySeedersIn(t) : null;
+  const languages = viewerLanguageFirst(audioLanguageCodes(t), viewerLang);
+  const facts = [
+    ...tags.filter((tag) => CLASS_TAGS.has(tag)),
+    ...tags.filter((tag) => CODEC_TAGS.has(tag)),
+    ...(size ? [size] : []),
+    ...(seeders !== null ? [seedersText(seeders)] : []),
+    ...(languages.length ? [languages.map((code) => code.toUpperCase()).join(" ")] : []),
+  ];
+  return {
+    quality: label === "Other" ? null : label,
+    pills,
+    facts,
+    factsLine: facts.join(FACTS_SEPARATOR),
+    showsCached: tags.includes("Cached"),
+  };
+}
+
+// ---- Spoken row facts (the row's screen reader label) -------------------------------------------
+
+const SPOKEN_FORMATS: ReadonlyMap<string, string> = new Map([
+  ["DV", "Dolby Vision"],
+  ["HDR10+", "HDR10 plus"],
+  ["ATMOS", "Dolby Atmos"],
+  ["TRUEHD", "Dolby TrueHD"],
+  ["DTS-HD MA", "DTS-HD Master Audio"],
+  ["DD+", "Dolby Digital Plus"],
+  ["DD", "Dolby Digital"],
+  ["CAM", "cam"],
+  ["TELESYNC", "telesync"],
+  ["TELECINE", "telecine"],
+  ["SCREENER", "screener"],
+  ["WORKPRINT", "workprint"],
+  ["UPSCALED", "upscaled"],
+  ["BluRay", "Blu-ray"],
+  ["WEB", "web"],
+]);
+const LANGUAGE_NAMES: ReadonlyMap<string, string> = new Map([
+  ["AR", "Arabic"],
+  ["DE", "German"],
+  ["EN", "English"],
+  ["ES", "Spanish"],
+  ["FR", "French"],
+  ["HI", "Hindi"],
+  ["IT", "Italian"],
+  ["JA", "Japanese"],
+  ["KO", "Korean"],
+  ["PT", "Portuguese"],
+  ["RU", "Russian"],
+  ["ZH", "Chinese"],
+]);
+
+function spokenPiece(piece: string): string {
+  const audio = /^(.+) ([57]\.1)$/.exec(piece);
+  if (audio) return `${SPOKEN_FORMATS.get(audio[1]) ?? audio[1]} ${audio[2]}`;
+  const size = /^([0-9.]+) (GB|MB)$/.exec(piece);
+  if (size) return `${size[1]} ${size[2] === "GB" ? "gigabytes" : "megabytes"}`;
+  const codes = piece.split(" ");
+  if (codes.every((code) => LANGUAGE_NAMES.has(code))) {
+    return codes.map((code) => LANGUAGE_NAMES.get(code) ?? code).join(", ");
+  }
+  return SPOKEN_FORMATS.get(piece) ?? piece;
+}
+
+/** The row's pills and facts with formats spelled out for a screen reader, in the Apple rows' words:
+ *  "Dolby Vision, HDR10 plus, Dolby Atmos 5.1, web, HEVC, 18.4 gigabytes, 212 seeders, English, Spanish". */
+export function spokenRowFacts(facts: SourceRowFacts): string {
+  return [...facts.pills, ...facts.facts].map(spokenPiece).join(", ");
 }
 
 // ---- Source filtering (the Streams settings group) ----------------------------------------------

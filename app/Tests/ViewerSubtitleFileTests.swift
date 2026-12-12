@@ -1,0 +1,328 @@
+// A viewer's own subtitle file (design S6, task A9): the bytes a viewer picks are sniffed, decoded, converted to
+// plain SRT by the app's own parser and wrapped as a local source on a non-fetchable `.invalid` identity.
+//
+// Run by scripts/test-subtitle-timing-surface.sh with the real parser span of SubtitleCueRenderer.swift, the
+// real local source (PooledSubtitleSelectionPolicy.swift) and the timing contract and math, under a
+// network-denying sandbox with TMPDIR inside the runner's temporary build folder. No app build, player, engine
+// or network. The last group is a source contract: the own-file path never reaches the community.
+
+import Foundation
+
+@MainActor private var checks = 0
+@MainActor private var failures = 0
+
+@MainActor private func check(_ condition: Bool, _ name: String) {
+    checks += 1
+    if condition { return }
+    failures += 1
+    print("FAIL  \(name)")
+}
+
+@MainActor private func group(_ name: String, _ body: () -> Void) {
+    let before = failures
+    body()
+    print(failures == before ? "PASS  \(name)" : "FAIL  \(name) (group)")
+}
+
+private enum Sample {
+    static let max = SubtitleTimingContract.VIEWER_FILE_MAX_BYTES
+
+    /// What every accepted sample below must become: plain SRT, numbered from one, no tags.
+    static let plain = "1\n00:00:01,000 --> 00:00:02,500\nHello there\n\n2\n00:01:01,000 --> 00:01:03,000\nSecond line\n\n"
+
+    static let srt = "1\r\n00:00:01,000 --> 00:00:02,500\r\n<i>Hello</i> there\r\n\r\n"
+        + "2\r\n00:01:01,000 --> 00:01:03,000\r\nSecond line\r\n"
+
+    static let vtt = "WEBVTT\n\nNOTE made by hand\n\n00:00:01.000 --> 00:00:02.500 align:start\nHello there\n\n"
+        + "cue-2\n01:01.000 --> 01:03.000\n<c.yellow>Second line</c>\n"
+
+    /// An ASS file that names a font of its own, embeds a font file and a picture, and uses override tags that
+    /// name another font and a picture. None of it may reach the player.
+    static let ass = """
+    [Script Info]
+    Title: Sample
+    ScriptType: v4.00+
+
+    [V4+ Styles]
+    Format: Name, Fontname, Fontsize, PrimaryColour, Bold
+    Style: Default,Secret Font,20,&H00FFFFFF,0
+
+    [Fonts]
+    fontname: secret.ttf
+    M8P1:FAKEUUENCODEDFONTDATA
+
+    [Graphics]
+    filename: logo.png
+    M8P1:FAKEUUENCODEDPICTURE
+
+    [Events]
+    Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+    Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,{\\fnOther Font\\b1}Hello{\\b0} there
+    Dialogue: 0,0:01:01.00,0:01:03.00,Default,,0,0,0,,{\\img(logo.png)}Second line
+
+    """
+
+    static let accented = "1\n00:00:01,000 --> 00:00:02,500\nCafé\n"
+    static let accentedPlain = "1\n00:00:01,000 --> 00:00:02,500\nCafé\n\n"
+
+    static func data(_ text: String) -> Data { Data(text.utf8) }
+}
+
+private final class Flag: @unchecked Sendable {
+    var on = true
+}
+
+private func loaded(_ data: Data, _ name: String = "Movie.en.srt") -> ViewerSubtitleFile.Loaded? {
+    if case .success(let file) = ViewerSubtitleFile.load(data, fileName: name) { return file }
+    return nil
+}
+
+private func refusal(_ data: Data) -> ViewerSubtitleFile.Failure? {
+    if case .failure(let failure) = ViewerSubtitleFile.load(data, fileName: "Movie.en.srt") { return failure }
+    return nil
+}
+
+private func text(_ file: ViewerSubtitleFile.Loaded?) -> String {
+    file.map { String(decoding: $0.source.data, as: UTF8.self) } ?? ""
+}
+
+// MARK: - Formats
+
+@MainActor private func srtVttAndAssBecomePlainSRT() {
+    for (name, sample) in [("SRT", Sample.srt), ("VTT", Sample.vtt), ("ASS", Sample.ass)] {
+        let file = loaded(Sample.data(sample))
+        check(file != nil, "\(name) is accepted")
+        check(text(file) == Sample.plain, "\(name) is emitted as plain SRT")
+        check(file?.source.format == "srt", "\(name) is handed over as SRT")
+        let native = file?.source.preparedNativeSubtitle()
+        check(native?.format == "srt" && native?.data == Data(Sample.plain.utf8),
+              "\(name): the player is handed the plain SRT, never the raw bytes")
+    }
+}
+
+@MainActor private func assReferencesNeverReachThePlayer() {
+    let output = text(loaded(Sample.data(Sample.ass)))
+    check(!output.isEmpty, "the ASS file is read")
+    for reference in ["Secret Font", "Other Font", "secret.ttf", "logo.png", "FAKEUUENCODED", "[Fonts]",
+                      "[Graphics]", "Script Info", "Style:", "\\fn", "\\img", "{", "}", "\\"] {
+        check(!output.contains(reference), "the plain SRT carries no \(reference)")
+    }
+}
+
+// MARK: - Refusals
+
+/// A stored zip whose member is a readable SRT, so the cue lines are visible inside the archive bytes.
+private func storedZip() -> Data {
+    var bytes: [UInt8] = [0x50, 0x4B, 0x03, 0x04, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00]
+    bytes += [UInt8](repeating: 0, count: 16)
+    bytes += [0x05, 0x00, 0x00, 0x00]
+    bytes += Array("a.srt".utf8) + Array(Sample.srt.utf8)
+    bytes += [0x50, 0x4B, 0x05, 0x06] + [UInt8](repeating: 0, count: 18)
+    return Data(bytes)
+}
+
+@MainActor private func archivesPagesAndJunkAreRefused() {
+    check(refusal(storedZip()) == .unreadable, "a zip is refused even when its member is readable SRT")
+    let page = "<!DOCTYPE html>\n<html><body>\n\n1\n00:00:01,000 --> 00:00:02,500\nHello there\n\n</body></html>\n"
+    check(refusal(Sample.data(page)) == .unreadable, "an HTML page with a cue inside is refused")
+    check(refusal(Sample.data("<html>\n" + Sample.srt)) == .unreadable, "an HTML start is refused")
+    check(refusal(Data()) == .unreadable, "an empty file is refused")
+    check(refusal(Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])) == .unreadable,
+          "a picture is refused")
+    check(refusal(Sample.data("Just some notes about the film.\n")) == .unreadable, "text with no cues is refused")
+    check(refusal(Sample.data("1\n00:00:05,000 --> 00:00:01,000\nBackwards\n")) == .unreadable,
+          "a file whose only cue ends before it starts is refused")
+    check(refusal(Sample.data("{1}{25}Hello there\n")) == .unreadable, "an unsupported format is refused")
+}
+
+@MainActor private func theByteBoundHolds() {
+    check(refusal(Data(repeating: 0x41, count: Sample.max + 1)) == .tooBig, "one byte over 8 MiB is too big")
+    check(refusal(Sample.data(Sample.srt) + Data(repeating: 0x20, count: Sample.max)) == .tooBig,
+          "a readable SRT over 8 MiB is too big")
+    let head = "WEBVTT\n\nNOTE "
+    let tail = "\n\n00:00:01.000 --> 00:00:02.500\nHello there\n"
+    let filler = String(repeating: "x", count: Sample.max - head.utf8.count - tail.utf8.count)
+    let exact = Sample.data(head + filler + tail)
+    check(exact.count == Sample.max, "the boundary sample is exactly 8 MiB")
+    check(text(loaded(exact)) == "1\n00:00:01,000 --> 00:00:02,500\nHello there\n\n", "exactly 8 MiB is read")
+    check(Sample.max == 8 * 1024 * 1024, "the bound is 8 MiB")
+}
+
+// MARK: - Encodings
+
+@MainActor private func encodingsAreDecoded() {
+    let le = Sample.accented.data(using: .utf16LittleEndian)!
+    let be = Sample.accented.data(using: .utf16BigEndian)!
+    check(text(loaded(Data([0xFF, 0xFE]) + le)) == Sample.accentedPlain, "UTF-16 little-endian with a mark")
+    check(text(loaded(Data([0xFE, 0xFF]) + be)) == Sample.accentedPlain, "UTF-16 big-endian with a mark")
+    check(text(loaded(le)) == Sample.accentedPlain, "UTF-16 little-endian without a mark")
+    check(text(loaded(be)) == Sample.accentedPlain, "UTF-16 big-endian without a mark")
+    check(text(loaded(Data([0xEF, 0xBB, 0xBF]) + Sample.data(Sample.accented))) == Sample.accentedPlain,
+          "UTF-8 with a mark")
+    var latin = Array("1\n00:00:01,000 --> 00:00:02,500\nCaf".utf8)
+    latin += [0xE9, 0x0A]
+    check(text(loaded(Data(latin))) == Sample.accentedPlain, "Latin-1")
+    var quote = Array("1\n00:00:01,000 --> 00:00:02,500\nIt".utf8)
+    quote += [0x92, 0x73, 0x0A]
+    check(text(loaded(Data(quote))) == "1\n00:00:01,000 --> 00:00:02,500\nIt\u{2019}s\n\n",
+          "Windows Latin-1 quotes")
+}
+
+// MARK: - Identity, key and title
+
+@MainActor private func theIdentityCanNeverBeFetched() {
+    guard let file = loaded(Sample.data(Sample.srt), "/private/var/mobile/Secret Movie.en.srt") else {
+        check(false, "the SRT is accepted")
+        return
+    }
+    let identity = file.source.identityURL
+    check(identity.host?.hasSuffix(SubtitleTimingContract.VIEWER_FILE_IDENTITY_HOST_SUFFIX) == true,
+          "the identity host ends in .invalid")
+    check(identity.host?.hasSuffix(".invalid") == true, "the reserved domain is .invalid")
+    check(identity.scheme == "https", "the identity keeps the https-only rule of the local source")
+    check(!identity.absoluteString.contains("Secret") && !identity.absoluteString.contains("Movie"),
+          "the identity never holds the file name")
+}
+
+@MainActor private func theSameBytesGiveTheSameKey() {
+    let a = loaded(Sample.data(Sample.srt), "First.srt")
+    let b = loaded(Sample.data(Sample.srt), "Renamed copy.srt")
+    let c = loaded(Sample.data(Sample.vtt), "First.srt")
+    guard let a, let b, let c else {
+        check(false, "the samples are accepted")
+        return
+    }
+    check(a.subtitleKey == b.subtitleKey, "the same bytes under another name give the same key")
+    check(a.source.identityURL == b.source.identityURL, "the same bytes give the same identity")
+    check(a.subtitleKey != c.subtitleKey, "other bytes give another key")
+    check(a.subtitleKey.hasPrefix(SubtitleTimingContract.SUBTITLE_KEY_FILE_PREFIX), "the key starts with file:")
+    check(a.subtitleKey.utf8.count <= 128, "the key fits the saved-timing key bound")
+    let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:-_.")
+    check(a.subtitleKey.allSatisfy { allowed.contains($0) }, "the key uses only saved-timing key characters")
+    check(!a.subtitleKey.contains("First"), "the key never holds the file name")
+    let utf16 = loaded(Sample.accented.data(using: .utf16LittleEndian)!)
+    let utf8 = loaded(Sample.data(Sample.accented))
+    check(utf16 != nil && utf8 != nil && utf16?.subtitleKey != utf8?.subtitleKey, "the key hashes the file's own bytes")
+}
+
+@MainActor private func theTitleIsTheFileName() {
+    check(loaded(Sample.data(Sample.srt), "/private/var/mobile/Movie.en.srt")?.title == "Movie.en.srt",
+          "the subtitle is named by its file name")
+    check(loaded(Sample.data(Sample.srt), "Bad\u{7}Na\nme.srt")?.title == "BadName.srt", "control characters are dropped")
+    let long = String(repeating: "a", count: 400) + ".srt"
+    let title = loaded(Sample.data(Sample.srt), long)?.title ?? ""
+    check(!title.isEmpty && title.count <= 120, "a long name is shortened")
+}
+
+@MainActor private func theFileEndsWithItsTitle() {
+    let flag = Flag()
+    let permits: @Sendable () -> Bool = { flag.on }
+    guard case .success(let file) = ViewerSubtitleFile.load(Sample.data(Sample.srt), fileName: "a.srt",
+                                                            permitsUse: permits) else {
+        check(false, "the SRT is accepted")
+        return
+    }
+    check(file.source.preparedNativeSubtitle() != nil, "the file is usable while its title plays")
+    flag.on = false
+    check(file.source.preparedNativeSubtitle() == nil, "the file is unusable once its title ends")
+    check(ViewerSubtitleFile.Failure.unreadable.notice == SubtitleTimingContract.N_FILE_UNREADABLE,
+          "an unreadable file says N_FILE_UNREADABLE")
+    check(ViewerSubtitleFile.Failure.tooBig.notice == SubtitleTimingContract.N_FILE_TOO_BIG,
+          "a file over the bound says N_FILE_TOO_BIG")
+}
+
+// MARK: - Reading the picked file
+
+@MainActor private func onlyLocalFilesAreReadWithinTheBound() {
+    check(ViewerSubtitleFile.read(contentsOf: URL(string: "https://example.com/a.srt")!) == .failure(.unreadable),
+          "a web address is never fetched")
+    let folder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("viewer-subtitle-file-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let small = folder.appendingPathComponent("small.srt")
+    let exact = folder.appendingPathComponent("exact.srt")
+    let big = folder.appendingPathComponent("big.srt")
+    try? Sample.data(Sample.srt).write(to: small)
+    try? Data(repeating: 0x41, count: Sample.max).write(to: exact)
+    try? Data(repeating: 0x41, count: Sample.max + 1).write(to: big)
+    check(ViewerSubtitleFile.read(contentsOf: small) == .success(Sample.data(Sample.srt)), "a local file is read")
+    check(ViewerSubtitleFile.read(contentsOf: exact) == .success(Data(repeating: 0x41, count: Sample.max)),
+          "a file of exactly 8 MiB is read")
+    check(ViewerSubtitleFile.read(contentsOf: big) == .failure(.tooBig), "a file over 8 MiB is too big")
+    check(ViewerSubtitleFile.read(contentsOf: folder) == .failure(.unreadable), "a folder is refused")
+    check(ViewerSubtitleFile.read(contentsOf: folder.appendingPathComponent("missing.srt")) == .failure(.unreadable),
+          "a missing file is refused")
+}
+
+// MARK: - Source contract: an own file never reaches the community
+
+private func source(_ url: URL) -> String {
+    (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+}
+
+/// The declaration starting at `marker`, through its balanced closing brace; empty when missing or repeated.
+private func declaration(_ value: String, _ marker: String) -> String {
+    guard let start = value.range(of: marker),
+          value.range(of: marker, range: start.upperBound..<value.endIndex) == nil,
+          let open = value.range(of: "{", range: start.upperBound..<value.endIndex) else { return "" }
+    var depth = 0
+    var index = open.lowerBound
+    while index < value.endIndex {
+        if value[index] == "{" { depth += 1 }
+        if value[index] == "}" {
+            depth -= 1
+            if depth == 0 { return String(value[start.lowerBound...index]) }
+        }
+        index = value.index(after: index)
+    }
+    return ""
+}
+
+private let ownFileNames = ["ViewerSubtitleFile", "SUBTITLE_KEY_FILE_PREFIX", "\"file:\""]
+
+/// Neither the pool client nor either surface's community offset post names the own file or its key prefix.
+private func ownFileStaysOutOfTheCommunity(pool: String, surfaces: [String]) -> Bool {
+    guard !pool.isEmpty, ownFileNames.allSatisfy({ !pool.contains($0) }) else { return false }
+    for surface in surfaces {
+        let post = declaration(surface, "private func captureSubOffset(")
+        guard !post.isEmpty, ownFileNames.allSatisfy({ !post.contains($0) }) else { return false }
+    }
+    return true
+}
+
+@MainActor private func ownFilesNeverReachTheCommunity() {
+    let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let pool = source(app.appendingPathComponent("SourcesShared/SubtitlePoolClient.swift"))
+    let iOS = source(app.appendingPathComponent("Sources/PlayerScreen.swift"))
+    let tv = source(app.appendingPathComponent("SourcesTV/TVPlayerView.swift"))
+    check(ownFileStaysOutOfTheCommunity(pool: pool, surfaces: [iOS, tv]),
+          "SubtitlePoolClient.swift and captureSubOffset never name the own file or its key prefix")
+    let marker = "private func captureSubOffset(_ seconds: Double) {"
+    check(iOS.contains(marker) && tv.contains(marker), "both surfaces post through captureSubOffset")
+    let poolMutant = pool + "\n// SubtitleTimingContract.SUBTITLE_KEY_FILE_PREFIX\n"
+    check(!ownFileStaysOutOfTheCommunity(pool: poolMutant, surfaces: [iOS, tv]), "a pool client naming the prefix is caught")
+    let postMutant = iOS.replacingOccurrences(of: marker, with: marker + "\n        _ = ViewerSubtitleFile.self")
+    check(postMutant != iOS && !ownFileStaysOutOfTheCommunity(pool: pool, surfaces: [postMutant, tv]),
+          "a post naming the own file is caught")
+    check(!ownFileStaysOutOfTheCommunity(pool: "", surfaces: [iOS, tv]), "a missing pool client is caught")
+}
+
+@main
+enum ViewerSubtitleFileTests {
+    @MainActor static func main() {
+        group("SRT, VTT and ASS are emitted as plain SRT", srtVttAndAssBecomePlainSRT)
+        group("an ASS file's fonts and pictures never reach the player", assReferencesNeverReachThePlayer)
+        group("archives, pages, empty and unknown files are refused", archivesPagesAndJunkAreRefused)
+        group("the 8 MiB bound holds", theByteBoundHolds)
+        group("UTF-16 and Latin-1 are decoded", encodingsAreDecoded)
+        group("the identity is on .invalid and never holds the name", theIdentityCanNeverBeFetched)
+        group("the same bytes give the same key", theSameBytesGiveTheSameKey)
+        group("the subtitle is named by its file name", theTitleIsTheFileName)
+        group("the file is usable only while its title plays", theFileEndsWithItsTitle)
+        group("only local files are read, within the bound", onlyLocalFilesAreReadWithinTheBound)
+        group("an own file never reaches the community", ownFilesNeverReachTheCommunity)
+        print("viewer subtitle file: \(checks - failures)/\(checks) checks passed")
+        exit(failures == 0 ? 0 : 1)
+    }
+}

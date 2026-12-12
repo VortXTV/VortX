@@ -1,0 +1,178 @@
+package com.vortx.android.sources
+
+import android.content.Context
+import com.vortx.android.profile.LastStreamStore
+import com.vortx.android.profile.ProfileStore
+import com.vortx.android.profile.UserProfile
+import com.vortx.android.sync.RevisionContext
+import java.io.File
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+/**
+ * The per-series subtitle on and off choices are kept per profile on this device, and the owner profile id is
+ * the same fixed value in every account. So the profile key alone does not keep two accounts on one device
+ * apart: a choice is read back only by the owner that made it, under the same fence as the last played source
+ * ([LastStreamStore.activateAccount]). Until the session manager confirms who owns the device, and while it
+ * cannot tell, nothing is read or written. Apple forgets the same choices at every account boundary
+ * (`DevicePlaybackMemory`).
+ */
+class SeriesSubtitleMemoryAccountOwnerTest {
+    private class MemoryPersistence : SeriesSourceStickyPersistence {
+        val values = mutableMapOf<String, String>()
+        override fun read(key: String): String? = values[key]
+        override fun write(key: String, value: String): Boolean { values[key] = value; return true }
+        override fun contains(key: String): Boolean = key in values
+    }
+
+    private val persistence = MemoryPersistence()
+    private var profile = UserProfile.OWNER_ID
+    private var clock = 1_000L
+
+    /** The memory as the player builds it: the device owner comes from the session manager's fence. */
+    private fun memory() = SeriesSubtitleMemory(persistence, activeProfileId = { profile }, nowMs = { clock++ })
+
+    private val ownerKey = SeriesSubtitleMemory.storageKey(UserProfile.OWNER_ID)
+    private fun savedSeries(key: String = ownerKey): Set<String> =
+        persistence.values[key]?.let { JSONObject(it).keys().asSequence().toSet() }.orEmpty()
+
+    // A new process: nobody is confirmed as the owner yet.
+    @Before fun launch() = LastStreamStore.resetOwnerForTest()
+    @After fun quit() = LastStreamStore.resetOwnerForTest()
+
+    @Test fun `a second account's owner profile does not read the first account's per-series choice`() {
+        LastStreamStore.activateAccount("account-a")
+        val first = memory()
+        first.recordOn("tt0001", "jpn", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        first.recordOff("tt0001")
+        first.recordOn("tt0002", "eng", SeriesSubtitleChoice.Kind.ADDON, forced = false)
+        assertEquals(false, first.choice("tt0001")?.enabled)
+        assertEquals(true, first.choice("tt0002")?.enabled)
+
+        LastStreamStore.activateAccount("account-b")
+        assertNull("the next account's owner profile does not inherit the explicit Off", memory().choice("tt0001"))
+        assertNull("nor the explicit On", memory().choice("tt0002"))
+        assertNull("nor through the memory the first account used, from its in-memory view", first.choice("tt0001"))
+        assertNull(first.choice("tt0002"))
+
+        memory().recordOn("tt0003", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        assertEquals("the next account's first choice does not carry the first account's choices",
+            setOf("tt0003"), savedSeries())
+        LastStreamStore.activateAccount("account-a")
+        assertNull("one value per profile: the first account's choices are gone once the next account chose",
+            memory().choice("tt0001"))
+        assertNull("and the first account does not read the next account's choice", memory().choice("tt0003"))
+    }
+
+    @Test fun `the account that chose reads its choice back, also after a restart`() {
+        LastStreamStore.activateAccount("account-a")
+        memory().recordOff("tt0001")
+        assertEquals(false, memory().choice("tt0001")?.enabled)
+        // A new process binds the same saved account again before anything reads the memory.
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        assertEquals(false, memory().choice("tt0001")?.enabled)
+        memory().recordOn("tt0002", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        assertEquals("the account's own choices are extended, not replaced", setOf("tt0001", "tt0002"), savedSeries())
+    }
+
+    @Test fun `a signed-out device and an account do not read each other's choices`() {
+        LastStreamStore.activateAccount(null)
+        memory().recordOn("tt0001", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        assertEquals("a signed-out device keeps its own choice", true, memory().choice("tt0001")?.enabled)
+        LastStreamStore.activateAccount("account-b")
+        assertNull(memory().choice("tt0001"))
+        memory().recordOff("tt0002")
+        LastStreamStore.activateAccount(null)
+        assertNull(memory().choice("tt0002"))
+    }
+
+    @Test fun `before the session manager confirms an owner, and while it cannot tell, nothing is read or written`() {
+        LastStreamStore.activateAccount("account-a")
+        memory().recordOff("tt0001")
+        val saved = persistence.values[ownerKey]
+
+        LastStreamStore.resetOwnerForTest()
+        val early = memory()
+        assertNull("a cold start reads nothing before the session is read", early.choice("tt0001"))
+        early.recordOn("tt0002", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        assertEquals("nothing is saved under an owner nobody confirmed", saved, persistence.values[ownerKey])
+
+        LastStreamStore.activateAccount(null, confirmed = false)
+        assertNull(memory().choice("tt0001"))
+        memory().recordOn("tt0002", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        LastStreamStore.activateAccount("account-a")
+        LastStreamStore.ownerUnknown()
+        assertNull("an unreadable session is not the account it named before", memory().choice("tt0001"))
+        memory().recordOn("tt0002", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        assertEquals(saved, persistence.values[ownerKey])
+
+        LastStreamStore.activateAccount("account-a")
+        assertEquals("the session is read again and names the same account", false, memory().choice("tt0001")?.enabled)
+    }
+
+    @Test fun `choices saved before owners were recorded are read by nobody and replaced by the next choice`() {
+        persistence.values[ownerKey] =
+            """{"tt0001":{"enabled":false,"language":"ja","kind":"embedded","forced":false,"ts":1.0}}"""
+        for (owner in listOf("account-a", null, "account-b")) {
+            LastStreamStore.activateAccount(owner)
+            assertNull("no owner reads a choice that names nobody ($owner)", memory().choice("tt0001"))
+        }
+        memory().recordOn("tt0002", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        assertEquals(setOf("tt0002"), savedSeries())
+    }
+
+    @Test fun `profiles of one account keep separate choices and no account id is stored`() {
+        LastStreamStore.activateAccount("5b0e6a4c-account-a")
+        memory().recordOff("tt0001")
+        profile = "profile-two"
+        assertNull(memory().choice("tt0001"))
+        memory().recordOn("tt0001", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        profile = UserProfile.OWNER_ID
+        assertEquals(false, memory().choice("tt0001")?.enabled)
+        assertFalse("the saved values name their owner without the account id",
+            persistence.values.values.any { it.contains("5b0e6a4c-account-a") })
+    }
+
+    @Test fun `a removed profile's choices are forgotten and nothing else is touched`() {
+        // The settings file the app keeps the choices in, shared by the profile store's removal.
+        val prefs = RevisionContext().getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
+        val settings = object : SeriesSourceStickyPersistence {
+            override fun read(key: String): String? = prefs.getString(key, null)
+            override fun write(key: String, value: String): Boolean = prefs.edit().putString(key, value).commit()
+            override fun contains(key: String): Boolean = prefs.contains(key)
+        }
+        LastStreamStore.activateAccount("account-a")
+        val removed = SeriesSubtitleMemory(settings, activeProfileId = { "profile-two" })
+        val kept = SeriesSubtitleMemory(settings, activeProfileId = { UserProfile.OWNER_ID })
+        removed.recordOff("tt0001")
+        kept.recordOn("tt0001", "en", SeriesSubtitleChoice.Kind.EMBEDDED, forced = false)
+        prefs.edit().putString("stremiox.autoSkip", "kept").apply()
+        assertEquals(false, removed.choice("tt0001")?.enabled)
+
+        SeriesSubtitleMemory.forget(prefs, "profile-two")
+        assertFalse(prefs.contains(SeriesSubtitleMemory.storageKey("profile-two")))
+        assertNull("nor is it read from the memory's in-memory view", removed.choice("tt0001"))
+        assertEquals("every other profile keeps its choices", true, kept.choice("tt0001")?.enabled)
+        assertEquals("kept", prefs.getString("stremiox.autoSkip", null))
+    }
+
+    private fun read(relative: String): String = listOf(File(relative), File("app/$relative"), File("android/app/$relative"))
+        .first(File::isFile).readText()
+
+    @Test fun `an acknowledged profile removal forgets that profile's choices`() {
+        val profiles = read("src/main/kotlin/com/vortx/android/profile/ProfileStore.kt")
+        val from = profiles.indexOf("    fun remove(profile: UserProfile): SwitchOutcome? = withDirectProfileWrite {")
+        val body = profiles.substring(from, profiles.indexOf("\n    }\n", from))
+        val applied = body.indexOf("applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))")
+        val forgotten = body.indexOf("SeriesSubtitleMemory.forget(prefs, profile.id)")
+        assertTrue("profile removal forgets the removed profile's per-series subtitle choices", forgotten >= 0)
+        assertTrue("only after the removal was acknowledged", applied in 0 until forgotten)
+    }
+}

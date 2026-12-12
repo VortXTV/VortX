@@ -33,8 +33,10 @@ final class ProbeEffects {
     func seek(to time: Double) { seeks.append(time) }
 }
 struct ProbeCoordinator { var player: ProbeEffects? }
-final class ProbeThumbnails {
-    var image: Int?
+typealias ScrubThumbnailsStore = ProbeThumbnails
+/// Stands in for the production preview store: observable like it, so the leaves observe it unchanged.
+final class ProbeThumbnails: ObservableObject {
+    @Published var image: Int?
     var shown: [Double] = []
     var clears = 0
     func show(time: Double) { shown.append(time) }
@@ -84,10 +86,22 @@ struct PlayerScreen {
     }
     @ProbeValue var scrubbing = false
     @ProbeValue var scrubTarget = 30.0
-    @ProbeValue var hoverPreviewTime: Double? = nil
-    @ProbeValue var hoverPreviewRatio: CGFloat? = nil
+    // Production holds hover and the buffered edge in the leaf clocks; these are its forwarders.
+    let seekHoverPreview = SeekHoverPreview()
+    var hoverPreviewTime: Double? {
+        get { seekHoverPreview.time }
+        nonmutating set { seekHoverPreview.time = newValue }
+    }
+    var hoverPreviewRatio: CGFloat? {
+        get { seekHoverPreview.ratio }
+        nonmutating set { seekHoverPreview.ratio = newValue }
+    }
     @ProbeValue var showExternalChooser = false
-    var bufferedTime = 60.0
+    let bufferClock: PlaybackBufferClock = {
+        let clock = PlaybackBufferClock()
+        clock.update(60)
+        return clock
+    }()
     var chapterFractions = [0.1, 0.5, 0.9]
     var skipSegments = [SkipSegment(kind: .intro, start: 0, end: 60),
                         SkipSegment(kind: .credits, start: 2_600, end: 2_700)]
@@ -252,7 +266,7 @@ enum PlayerBottomBarConstructionProbe {
             let track = screen.bottomTimeline.track(CGSize(width: width, height: 44))
             return PlayerStyledSeekSlider(clock: screen.timePosClock,
                 scrubbing: track.$scrubbing, scrubTarget: track.$scrubTarget,
-                duration: track.duration, bufferedTime: track.bufferedTime,
+                buffer: track.buffer, duration: track.duration,
                 width: width, accent: track.accent, animated: animated,
                 onScrubChanged: track.onScrubChanged, onEditingChanged: track.onEditingChanged)
         }

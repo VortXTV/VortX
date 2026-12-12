@@ -5,15 +5,15 @@ import Foundation
 /// The in-app "What's New" screen (Settings > What's New) renders the full bundled CHANGELOG.md and only falls
 /// back to these highlights when that resource is absent. Pure logic so it compiles on every target.
 enum WhatsNew {
-    static let version = "0.5.7"
+    static let version = "0.5.8"
     static let highlights: [String] = [
-        "Tools on the profile picker: back up, repair, restore and verify your account, or export diagnostics, without opening a profile.",
-        "AetherEngine comes to iPhone and iPad on iOS or iPadOS 18 or later and to Mac on macOS 15 or later, alongside Apple TV.",
-        "Saved playlists and playback queues, with Play next and a queue you can manage in the player.",
-        "Play downloaded movies and episodes from the title page, with Continue Watching and autoplay working offline.",
-        "Google Cast on iPhone and iPad, keyboard shortcuts in the player, and add-on subtitles in the built-in players.",
-        "Surprise me picks, a richer Quick View, nested Collections and Library genre filters.",
-        "Your Stremio library and watch history carry over, and Trakt stays signed in across your devices."
+        "Automatic subtitle timing that says what it did, in a new Timing section with Match a line I heard, Time it by ear and Frame rate fix.",
+        "Add your own subtitle file, and subtitle choices that carry over to the next episode of a series.",
+        "Usenet releases marked Unavailable or Played fine, with clear reasons when one will not play.",
+        "A Top Shelf spotlight on Apple TV with what you are watching and recommendations.",
+        "Clearer source rows with quality, range and audio pills.",
+        "Player controls hide after 3 seconds, and watch progress syncs when you pause or close the player.",
+        "Subtitles turn on and off without a stall, and sources arrive sooner."
     ]
 
     // Kept as release-history fallback text for older bundled changelogs. The current screen uses

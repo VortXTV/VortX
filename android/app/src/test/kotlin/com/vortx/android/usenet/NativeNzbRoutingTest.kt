@@ -58,6 +58,71 @@ class NativeNzbRoutingTest {
         assertEquals(true, allowed)
     }
 
+    @Test fun `own providers timing out let TorBox download this NZB once`() = runBlocking {
+        val claimed = mutableSetOf<String>()
+        val allowed = mutableListOf<Boolean>()
+        repeat(2) {
+            NativeNzbRouting.resolve(mirrors, emptyList(), saved, null, true, isCurrent = { true },
+                claimFallbackCreate = { claimed.add(it) },
+                local = { _, _ -> throw NativeNzbTransport.Unavailable("provider_timeout") },
+                torBox = { _, allowCreate -> allowed += allowCreate; "https://cloud.invalid/media" })
+        }
+        assertEquals("one TorBox download per NZB, never a second", listOf(true, false), allowed)
+    }
+
+    @Test fun `a play nobody tapped reuses a TorBox job but never starts a download`() = runBlocking {
+        // Automatic picks and next-episode preparation pass no claim: the default refuses the one download.
+        val allowed = mutableListOf<Boolean>()
+        val result = NativeNzbRouting.resolve(mirrors, emptyList(), saved, null, true, isCurrent = { true },
+            local = { _, _ -> throw NativeNzbTransport.Unavailable("provider_timeout") },
+            torBox = { _, allowCreate -> allowed += allowCreate; "https://cloud.invalid/existing-job" })
+        assertEquals(listOf(false), allowed)
+        assertEquals("https://cloud.invalid/existing-job", result?.url)
+    }
+
+    @Test fun `an indexer refusal never starts a TorBox download and says the indexer refused`() = runBlocking {
+        var allowed: Boolean? = null
+        val error = try {
+            NativeNzbRouting.resolve(mirrors, emptyList(), saved, null, true, isCurrent = { true },
+                claimFallbackCreate = { fail("An indexer refusal must not claim a TorBox download"); true },
+                local = { _, _ -> throw NativeNzbTransport.Unavailable("nzb_indexer_error_code_501") },
+                torBox = { _, allowCreate -> allowed = allowCreate; null })
+            null
+        } catch (error: NativeNzbTransport.Unavailable) { error }
+        assertEquals(false, allowed)
+        assertEquals("nzb_indexer_error_code_501", error?.reason)
+        assertFalse("TorBox would fetch the same refused link", error?.torBoxNotTried ?: true)
+        assertTrue(UsenetFailureMessages.forLocalReason(error!!.reason)!!.contains("download limit"))
+    }
+
+    @Test fun `a withheld TorBox leg without a job explains the local reason and that TorBox wasn't tried`() = runBlocking {
+        val error = try {
+            NativeNzbRouting.resolve(mirrors, addon, saved, null, true, isCurrent = { true },
+                claimFallbackCreate = { false },
+                local = { _, _ -> throw NativeNzbTransport.Unavailable("nzb_segment_gap") },
+                torBox = { _, allowCreate -> assertFalse(allowCreate); null })
+            null
+        } catch (error: NativeNzbTransport.Unavailable) { error }
+        assertEquals("nzb_segment_gap", error?.reason)
+        assertEquals(true, error?.torBoxNotTried)
+        assertEquals(UsenetFailureMessages.forLocalReason("nzb_segment_gap") + " " + UsenetFailureMessages.TORBOX_NOT_TRIED,
+            UsenetFailureMessages.forFailure(error!!))
+    }
+
+    @Test fun `failure classes and messages follow the engine's fixed codes`() {
+        for (reason in listOf("provider_timeout", "timeout_35s", "nzb_segment_gap", "yenc_crc", "article_missing", "unsupported_archive"))
+            assertTrue(reason, UsenetLocalFailure.cloudCanRecover(reason))
+        for (reason in listOf("nzb_indexer_error", "nzb_indexer_http_429", "nzb_unreadable", "provider_unavailable", "unknown", null))
+            assertFalse("$reason", UsenetLocalFailure.cloudCanRecover(reason))
+        assertTrue(UsenetFailureMessages.forLocalReason("nzb_indexer_error_code_100")!!.contains("API key"))
+        assertTrue(UsenetFailureMessages.forLocalReason("nzb_indexer_error_code_300")!!.contains("removed"))
+        assertTrue(UsenetFailureMessages.forLocalReason("nzb_indexer_http_429")!!.contains("download limit"))
+        assertTrue(UsenetFailureMessages.forLocalReason("nzb_claim_mismatch")!!.contains("incomplete or damaged"))
+        assertTrue(UsenetFailureMessages.forLocalReason("provider_timeout")!!.contains("in time"))
+        assertNull(UsenetFailureMessages.forLocalReason("unknown"))
+        assertNull(UsenetFailureMessages.forFailure(NativeNzbTransport.Unavailable()))
+    }
+
     @Test fun `add-on pattern alone is the second selection only when the add-on gave one`() {
         val strict = NativeNzbTransport.Selection(3, "/Naruto - 088/i", 2, 53)
         assertEquals(NativeNzbTransport.Selection(fileMustInclude = "/Naruto - 088/i"), strict.addonPatternOnly)

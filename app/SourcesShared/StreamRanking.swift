@@ -203,6 +203,60 @@ enum StreamRanking {
         return 1_000_000
     }
 
+    // MARK: Remembered usenet releases
+
+    /// How far a release missing on every provider sinks: below every junk and avoid demotion and every caller
+    /// bonus, so it is tried last but stays listed (never hidden). Smaller than a pin, which is the viewer's
+    /// explicit "play THIS" and still wins, exactly as it does in add-on order.
+    static let deadReleaseSink = -500_000
+
+    /// What is remembered about a usenet row's release: the local engine's verdict for one of its links when
+    /// the engine holds one (a dead hint never counts), else this device's own marks; nil for every other row
+    /// and whenever nothing is remembered. The off-main source-list worker passes its captured snapshot;
+    /// everything else reads the device memory.
+    static func releaseVerdict(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> UsenetReleaseMemory.Verdict? {
+        guard s.isUsenet else { return nil }
+        if let captured = snapshot ?? UsenetReleaseMemory.readingOverride.get() {
+            return captured.verdict(forNZBURLs: s.usenetURLs)
+        }
+        return UsenetReleaseMemory.shared.verdict(forNZBURLs: s.usenetURLs)
+    }
+
+    /// The row label for a remembered release: "Unavailable" when it was missing on every provider, "Played
+    /// fine" when it played on this device.
+    static func releaseLabel(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> String? {
+        switch releaseVerdict(s, in: snapshot) {
+        case .dead?: return "Unavailable"
+        case .played?: return "Played fine"
+        case nil: return nil
+        }
+    }
+
+    private static func releaseSink(_ s: CoreStream, in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> Int {
+        releaseVerdict(s, in: snapshot) == .dead ? deadReleaseSink : 0
+    }
+
+    /// Add-on order is the viewer's "don't re-rank", so only a known-dead release moves, to the end, and the
+    /// rest keep the add-on's order.
+    private static func knownDeadLast(_ streams: [CoreStream], in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> [CoreStream] {
+        var live: [CoreStream] = []
+        var dead: [CoreStream] = []
+        for stream in streams {
+            if releaseVerdict(stream, in: snapshot) == .dead { dead.append(stream) } else { live.append(stream) }
+        }
+        return dead.isEmpty ? streams : live + dead
+    }
+
+    private static func knownDeadLast(_ groups: [CoreStreamSourceGroup],
+                                      in snapshot: UsenetReleaseMemory.Snapshot? = nil) -> [CoreStreamSourceGroup] {
+        groups.map { CoreStreamSourceGroup(id: $0.id, addon: $0.addon, streams: knownDeadLast($0.streams, in: snapshot)) }
+    }
+
+    /// The add-on-order pick: the first playable row, skipping a known-dead release while another is left.
+    static func firstPlayable(_ groups: [CoreStreamSourceGroup]) -> CoreStream? {
+        knownDeadLast(groups.flatMap { $0.streams }).first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+    }
+
     /// The source the viewer last chose BY HAND for this show, remembered across episodes and launches
     /// (`SeriesSourceSticky`). Either signal earns the bonus ONCE: the add-on name - the app-owned identity,
     /// matched the same case-insensitive way a pin matches it - or the add-on's own bingeGroup id. A stream
@@ -299,7 +353,7 @@ enum StreamRanking {
             // Add-on order is the user's explicit "don't re-rank" choice, but a pin is an even more
             // explicit "play THIS" - so an applicable pin still wins, falling back to add-on order.
             if pin != nil, let hit = firstPinned(groups, pin: pin) { return hit }
-            return groups.flatMap { $0.streams }.first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+            return firstPlayable(groups)
         }
         let hasHint = hint?.isEmpty == false
         let hasBinge = binge?.isEmpty == false
@@ -360,9 +414,9 @@ enum StreamRanking {
             // "play THIS", so front the pinned stream ahead of add-on/list order. The URL de-dup below
             // drops the pinned stream's second appearance, so candidates.first == best()'s winner.
             if pin != nil, let hit = firstPinned(groups, pin: pin) {
-                ordered = [hit] + pairs.map { $0.stream }
+                ordered = [hit] + knownDeadLast(pairs.map { $0.stream })
             } else {
-                ordered = pairs.map { $0.stream }
+                ordered = knownDeadLast(pairs.map { $0.stream })
             }
         } else {
             ordered = pairs.enumerated()
@@ -460,8 +514,11 @@ enum StreamRanking {
         // the key and again in languageScore would cache the result under the wrong preference.
         let preferredAudioLanguages = canonicalAudioLanguagePreference()
         let preferences = ScorePreferences(SourcePreferences.reading)
+        // A remembered dead release sinks outside the memo: the memo is keyed only by stream fields and
+        // preferences, and the memory changes on its own.
         return score(s, debridCachedHashes: debridCachedHashes,
                      preferredAudioLanguages: preferredAudioLanguages, preferences: preferences)
+            + releaseSink(s)
     }
 
     /// Pure shared memo path. Both UI-live and explicit worker captures use the
@@ -1095,7 +1152,7 @@ enum StreamRanking {
     static func rankedGroups(_ groups: [CoreStreamSourceGroup], pin: ResolvedPin? = nil,
                              debridCachedHashes: Set<String> = []) -> [CoreStreamSourceGroup] {
         let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes)
-        guard !SourcePreferences.reading.useAddonOrder else { return groups }
+        guard !SourcePreferences.reading.useAddonOrder else { return knownDeadLast(groups) }
         return groups.map { group in
             var scored: [(stream: CoreStream, score: Int, index: Int)] = []
             for (i, stream) in group.streams.enumerated() {
@@ -1112,7 +1169,7 @@ enum StreamRanking {
         let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes)
         if SourcePreferences.reading.useAddonOrder {
             if pin != nil, let hit = firstPinned(groups, pin: pin) { return hit }
-            return groups.flatMap { $0.streams }.first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+            return firstPlayable(groups)
         }
         return playablePairs(groups).max { (score($0.stream, debridCachedHashes: debridCachedHashes) + pinBonus($0.stream, addon: $0.addon, pin: pin)) < (score($1.stream, debridCachedHashes: debridCachedHashes) + pinBonus($1.stream, addon: $1.addon, pin: pin)) }?.stream
     }
@@ -1155,6 +1212,8 @@ enum StreamRanking {
         let source: SourcePreferences.Snapshot
         let audioLanguages: [String]
         let isKids: Bool
+        /// The remembered usenet releases, captured with the rest; empty ranks exactly as before.
+        var releases: UsenetReleaseMemory.Snapshot = .empty
     }
 
     /// Exact SourceList presentation policy: ordinary (non-preserveChosenRelease)
@@ -1184,14 +1243,16 @@ enum StreamRanking {
         }
         // The optional fallback can restore only rows admitted by all ordinary/parental filters.
         let groups = titleMatched(admitted, target: titleMatch, threshold: titleMatchThreshold)
+        let releases = preferences.releases
         let ranked: [CoreStreamSourceGroup]
-        if prefs.useAddonOrder { ranked = groups }
+        if prefs.useAddonOrder { ranked = knownDeadLast(groups, in: releases) }
         else {
             ranked = groups.map { group in
                 var scored: [(stream: CoreStream, score: Int, index: Int)] = []
                 for (index, stream) in group.streams.enumerated() {
                     scored.append((stream, score(stream, debridCachedHashes: debridCachedHashes,
                         preferredAudioLanguages: audio, preferences: scorePreferences)
+                        + releaseSink(stream, in: releases)
                         + pinBonus(stream, addon: group.addon, pin: pin), index))
                 }
                 scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.index < $1.index }
@@ -1201,17 +1262,22 @@ enum StreamRanking {
         let best: CoreStream?
         if prefs.useAddonOrder {
             if pin != nil, let hit = firstPinned(ranked, pin: pin) { best = hit }
-            else { best = ranked.flatMap(\.streams).first { $0.playableURL != nil && !$0.isYouTubeTrailer } }
+            else {
+                best = knownDeadLast(ranked.flatMap(\.streams), in: releases)
+                    .first { $0.playableURL != nil && !$0.isYouTubeTrailer }
+            }
         } else {
             best = playablePairs(ranked).max { lhs, rhs in
                 (score(lhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
+                    + releaseSink(lhs.stream, in: releases)
                     + callerBonuses(lhs.stream, addon: lhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
                     + pinBonus(lhs.stream, addon: lhs.addon, pin: pin)
                     + healthPenalty(addon: lhs.addon, isUnhealthy: providerPenalty))
                 < (score(rhs.stream, debridCachedHashes: debridCachedHashes,
                     preferredAudioLanguages: audio, preferences: scorePreferences)
+                    + releaseSink(rhs.stream, in: releases)
                     + callerBonuses(rhs.stream, addon: rhs.addon, hint: hint, binge: nil,
                         sticky: sticky, stickyAuthoritative: false)
                     + pinBonus(rhs.stream, addon: rhs.addon, pin: pin)
@@ -1222,6 +1288,7 @@ enum StreamRanking {
         // used an empty cache set even when the main source rank used cache hits.
         let resolutions = resolutionOptions(ranked, scoring: {
             score($0, debridCachedHashes: [], preferredAudioLanguages: audio, preferences: scorePreferences)
+                + releaseSink($0, in: releases)
         })
         return (ranked, best, tiers(ranked), resolutions)
     }
@@ -1369,28 +1436,36 @@ enum StreamRanking {
         else if t.contains("web") { tags.append("WEB") }
         // HDR formats are layered (Dolby Vision often sits over an HDR10 base), so they're additive
         // rather than exclusive, mirrors Stremio's "HDR10 | DV | HDR" line.
-        if t.contains("dolby vision") || t.contains("dolbyvision") || t.contains("dovi")
-            || matches(t, #"\bdv\b"#) { tags.append("DV") }
-        if t.contains("hdr10+") || t.contains("hdr10plus") { tags.append("HDR10+") }
+        // The DV tag uses the display test, not the router's wide `isDolbyVision`, so a bare profile token
+        // ("x264 p5") draws no DV.
+        if isDolbyVisionDisplay(t) { tags.append("DV") }
+        if t.contains("hdr10+") || t.contains("hdr10plus") || boundedMatch(t, "hdr10p") { tags.append("HDR10+") }
         else if t.contains("hdr10") { tags.append("HDR10") }
         else if t.contains("hdr") { tags.append("HDR") }
         // Audio format (one, best-first)
         if t.contains("atmos") { tags.append("Atmos") }
         else if t.contains("truehd") || t.contains("true-hd") { tags.append("TrueHD") }
+        else if matches(t, #"dts[ .-]?hd[ .-]?ma"#) { tags.append("DTS-HD MA") }
         else if t.contains("dts-hd") || t.contains("dts hd") || t.contains("dtshd") { tags.append("DTS-HD") }
         else if t.contains("dts") { tags.append("DTS") }
         else if t.contains("eac3") || t.contains("e-ac3") || t.contains("ddp") || t.contains("dd+") { tags.append("DD+") }
-        else if t.contains("ac3") || matches(t, #"\bdd\b"#) { tags.append("DD") }
+        // "DD5.1": the channel digits right after DD defeat a word boundary, so DD is bounded by hand.
+        else if t.contains("ac3") || matches(t, #"(?<![a-z0-9])dd(?=[ .]?[257]\.[01]|(?![a-z0-9]))"#) { tags.append("DD") }
         else if t.contains("aac") { tags.append("AAC") }
-        // Channel layout
-        if t.contains("7.1") { tags.append("7.1") }
-        else if t.contains("5.1") { tags.append("5.1") }
+        // Channel layout. Bounded so a size ("17.1 GB", "7.1 GB") or "p7.1080p" is not read as channels.
+        if matches(t, #"(?<![0-9])7\.1(?![0-9])(?!\s*(gb|gib|mb|mib))"#) { tags.append("7.1") }
+        else if matches(t, #"(?<![0-9])5\.1(?![0-9])(?!\s*(gb|gib|mb|mib))"#) { tags.append("5.1") }
         // Video codec
         if t.contains("hevc") || t.contains("x265") || t.contains("h265") || t.contains("h.265") { tags.append("HEVC") }
         else if t.contains("av1") { tags.append("AV1") }
-        else if t.contains("x264") || t.contains("h264") || t.contains("h.264") { tags.append("H.264") }
-        if isCached(s, t) { tags.append("Cached") }
-        if let junk = junkClass(t) { tags.append(junk) }   // why this source sits at the bottom
+        else if t.contains("x264") || t.contains("h264") || t.contains("h.264") || boundedMatch(t, "avc") {
+            tags.append("H.264")
+        }
+        // The viewer's own media server plays directly from their server, so it reads Direct, never Cached.
+        if s.vortxProvider != nil { tags.append("Direct") }
+        else if isCached(s, t) { tags.append("Cached") }
+        // Why this source sits at the bottom. `score` sinks a junk name on a media server too, so it shows there.
+        if let junk = junkClass(t) { tags.append(junk) }
         return tags
     }
 
@@ -1405,10 +1480,174 @@ enum StreamRanking {
         return nil
     }
 
+    /// The parsed tags and size of a source, as the Watch button, the download picker and the source rows read
+    /// them. It never carries a release label: a source row adds one (`sourceRowDetail`).
     static func sourceDetail(_ s: CoreStream) -> (tags: String, size: String?) {
         let tags = [qualityLabel(s)] + flavorTags(s)
         return (tags.joined(separator: " · "), sizeText(s))
     }
+
+    /// A source row's detail line: the release this device remembers ("Unavailable", "Played fine") first,
+    /// then `sourceDetail`. `showsRelease` false leaves the label out (a row that already says it played).
+    static func sourceRowDetail(_ s: CoreStream, showsRelease: Bool = true) -> (tags: String, size: String?) {
+        let detail = sourceDetail(s)
+        guard showsRelease, let label = releaseLabel(s) else { return detail }
+        return ("\(label) · \(detail.tags)", detail.size)
+    }
+
+    // MARK: - Source row facts (display only; nothing here feeds ranking)
+
+    /// Range tags in the order the row draws them: DV, then at most one of the others.
+    private static let rangePillTags = ["DV", "HDR10+", "HDR10", "HDR"]
+    /// Audio format tags as `flavorTags` emits them (it already keeps only the best one), with the pill text.
+    private static let audioPillText: [String: String] = [
+        "Atmos": "ATMOS", "TrueHD": "TRUEHD", "DTS-HD MA": "DTS-HD MA", "DTS-HD": "DTS-HD", "DTS": "DTS",
+        "DD+": "DD+", "DD": "DD", "AAC": "AAC",
+    ]
+    /// `junkClass` values in plain words. The word takes the audio pill's place on the row.
+    private static let junkWords: [String: String] = [
+        "CAM": "CAM", "TS": "TELESYNC", "TC": "TELECINE", "SCR": "SCREENER", "Workprint": "WORKPRINT",
+        "R5": "R5", "Upscaled": "UPSCALED",
+    ]
+    private static let sourceClassTags: Set<String> = ["Remux", "BluRay", "WEB"]
+    private static let codecTags: Set<String> = ["HEVC", "AV1", "H.264"]
+
+    /// What one source row shows besides the add-on's own text: the quality pill (nil when the quality is
+    /// unknown), the range and audio pills (or a junk word in the audio pill's place), the quiet facts
+    /// (source class, codec, Direct, size, seeders for torrents, advertised audio languages) and whether
+    /// the CACHED pill shows. `debridCached` is the coordinator's proof for a raw torrent. A media server
+    /// is never shown as cached: it plays directly from the viewer's own server.
+    static func rowFacts(_ s: CoreStream, debridCached: Bool = false) -> SourceRowFacts {
+        let parse = rowParseCache.value(for: ScoreStreamKey(s)) { parseRow(s) }
+        let codes = viewerFirst(parse.languageCodes)
+        let languages = codes.isEmpty ? [] : [codes.map { $0.uppercased() }.joined(separator: " ")]
+        return SourceRowFacts(quality: parse.quality, pills: parse.pills, facts: parse.facts + languages,
+                              showsCached: s.vortxProvider == nil && (debridCached || parse.tags.contains("Cached")),
+                              languageCodes: codes, flavorTags: parse.tags, size: parse.size)
+    }
+
+    /// The part of a row's facts that depends on the stream alone. The viewer's languages and the
+    /// coordinator's cache proof are applied on every call instead.
+    private struct RowParse: Sendable {
+        let quality: String?
+        let pills: [String]
+        /// The facts line without the language codes.
+        let facts: [String]
+        let tags: [String]
+        let size: String?
+        /// Sorted; `rowFacts` puts the viewer's languages first.
+        let languageCodes: [String]
+    }
+
+    /// One parse per stream. A row's body runs again on every focus move, scroll and list update, and those
+    /// runs only look the parse up. Keyed like the score memo (the text plus the URL, info hash, media server
+    /// and torrent flags), which covers everything `parseRow` reads: the cache and Direct tags and the
+    /// torrent-only seeder count. Only drawn rows land here, so it is bounded well below the ranking memos.
+    private static let rowParseCache = RankingMemo<ScoreStreamKey, RowParse>(capacity: 4_096)
+
+    private static func parseRow(_ s: CoreStream) -> RowParse {
+        let tags = flavorTags(s)
+        let label = qualityLabel(s)
+        var pills = rangePillTags.filter(tags.contains).prefix(2).map { $0 }
+        if let junk = tags.lazy.compactMap({ junkWords[$0] }).first {
+            pills.append(junk)
+        } else if let format = tags.lazy.compactMap({ audioPillText[$0] }).first {
+            let channels = tags.first { $0 == "7.1" || $0 == "5.1" }
+            pills.append(channels.map { "\(format) \($0)" } ?? format)
+        }
+        var facts = tags.filter { sourceClassTags.contains($0) } + tags.filter { codecTags.contains($0) }
+        if s.vortxProvider != nil { facts.append("Direct") }
+        let size = sizeText(s)
+        if let size { facts.append(size) }
+        if s.isTorrent, let seeders = displaySeeders(s) { facts.append(seedersText(seeders)) }
+        return RowParse(quality: label == "Other" ? nil : label, pills: pills, facts: facts, tags: tags, size: size,
+                        languageCodes: audioLanguageCodes(s))
+    }
+
+    /// The audio language codes a row shows, read the way the ranker reads audio (`languageScore`): only in
+    /// the technical tags after the year or resolution, so a title word ("The English Patient") is not a
+    /// language, and without the subtitle tags (VOSTFR, legendado, korsub), which name subtitles, not audio.
+    /// Always a subset of `languageCodesAdvertised`, which the language index keeps using.
+    private static func audioLanguageCodes(_ s: CoreStream) -> [String] {
+        let tags = technicalTags(qualityText(s))
+        return langTokens.keys.filter { claimsAudioLanguage(tags, $0) }.sorted()
+    }
+
+    /// The viewer's own audio languages first, then the rest, each part sorted. The viewer's preference is
+    /// read only for a row that names languages.
+    private static func viewerFirst(_ codes: [String]) -> [String] {
+        guard !codes.isEmpty else { return [] }
+        let viewer = Set(canonicalAudioLanguagePreference())
+        return codes.filter(viewer.contains).sorted() + codes.filter { !viewer.contains($0) }.sorted()
+    }
+
+    /// Seeder count for the facts line only. It reads `seederCount` first (the colon and emoji forms), then
+    /// the plural worded form without a colon ("Seeds 212 Peers 19", "Seeders 640 | Leechers 51"), but only
+    /// when a peers or leech token follows, so a title such as "The Bad Seeds 2018" never reads as a count.
+    /// Ranking, Sort by Seeders, the hide-dead filter and the source-index upload keep `seederCount`.
+    static func displaySeeders(_ s: CoreStream) -> Int? {
+        let t = qualityText(s)
+        if let count = seederCount(t) { return count }
+        guard let re = regex(#"(?<![a-z0-9])seed(?:s|ers)\s+([0-9]{1,7})(?=\s*[|,/]?\s*(?:peers?|leech(?:ers|es)?)(?![a-z]))"#),
+              let m = re.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)),
+              let r = Range(m.range(at: 1), in: t), let count = Int(t[r]) else { return nil }
+        return min(count, 1_000_000)
+    }
+
+    /// "1 seeder", "1,402 seeders". Grouped with commas on every device so every platform prints the same text.
+    static func seedersText(_ n: Int) -> String {
+        guard n != 1 else { return "1 seeder" }
+        let digits = Array(String(n.magnitude))
+        var grouped = n < 0 ? "-" : ""
+        for (i, digit) in digits.enumerated() {
+            if i > 0, (digits.count - i) % 3 == 0 { grouped.append(",") }
+            grouped.append(digit)
+        }
+        return grouped + " seeders"
+    }
+
+    // Spoken forms for VoiceOver, so a screen reader says "Dolby Vision" instead of spelling D, V.
+    private static let spokenRanges = ["DV": "Dolby Vision", "HDR10+": "HDR10 plus", "HDR10": "HDR10", "HDR": "HDR"]
+    private static let spokenAudio: [(pill: String, spoken: String)] = [
+        ("DTS-HD MA", "DTS-HD Master Audio"), ("DTS-HD", "DTS-HD"), ("DTS", "DTS"), ("ATMOS", "Dolby Atmos"),
+        ("TRUEHD", "Dolby TrueHD"), ("DD+", "Dolby Digital Plus"), ("DD", "Dolby Digital"), ("AAC", "AAC"),
+    ]
+    private static let spokenJunk = ["CAM": "cam", "TELESYNC": "telesync", "TELECINE": "telecine",
+                                     "SCREENER": "screener", "WORKPRINT": "workprint", "R5": "R5", "UPSCALED": "upscaled"]
+    private static let spokenLanguageLocale = Locale(identifier: "en_US")
+
+    /// The spoken form of one range, audio or junk pill.
+    static func spokenPill(_ pill: String) -> String {
+        if let range = spokenRanges[pill] { return range }
+        if let junk = spokenJunk[pill] { return junk }
+        if let audio = spokenAudio.first(where: { pill == $0.pill || pill.hasPrefix($0.pill + " ") }) {
+            return audio.spoken + pill.dropFirst(audio.pill.count)
+        }
+        return pill
+    }
+
+    /// The spoken form of the facts line: sizes in words, Blu-ray, and language names instead of codes.
+    static func spokenFacts(_ f: SourceRowFacts) -> String {
+        let languagePiece = f.languageCodes.map { $0.uppercased() }.joined(separator: " ")
+        return f.facts.map { piece in
+            if !f.languageCodes.isEmpty, piece == languagePiece {
+                return f.languageCodes.map { spokenLanguageLocale.localizedString(forLanguageCode: $0) ?? $0 }
+                    .joined(separator: ", ")
+            }
+            switch piece {
+            case "BluRay": return "Blu-ray"
+            case "WEB": return "web"
+            default: break
+            }
+            // `sizeText` keeps the add-on's spacing: "18.4 GB" and "5.1GB" are both sizes.
+            for (unit, word) in spokenSizeUnits where piece.hasSuffix(unit) {
+                let number = piece.dropLast(unit.count).trimmingCharacters(in: .whitespaces)
+                if Double(number) != nil { return number + " " + word }
+            }
+            return piece
+        }.joined(separator: ", ")
+    }
+    private static let spokenSizeUnits = [("GB", "gigabytes"), ("MB", "megabytes")]
 
     /// Explicit numeric resolution token ("1080p", "2160p", ...) parsed boundary-checked.
     /// It must WIN over the marketing tokens ("UHD", "4K"): a "UHD.BluRay.1080p.Remux" is a
@@ -1447,8 +1686,7 @@ enum StreamRanking {
     static func watchLabel(_ s: CoreStream) -> String {
         let t = qualityText(s)
         var tags = [qualityLabel(s)]
-        if t.contains("dolby vision") || t.contains("dolbyvision") || t.contains("dovi")
-            || matches(t, #"\bdv\b"#) { tags.append("DV") }
+        if isDolbyVisionDisplay(t) { tags.append("DV") }
         else if t.contains("hdr") { tags.append("HDR") }
         if t.contains("remux") { tags.append("Remux") }
         else if t.contains("bluray") || t.contains("blu-ray") { tags.append("BluRay") }
@@ -1471,7 +1709,7 @@ enum StreamRanking {
         let prefs = SourcePreferences.reading
         let t = qualityText(s)
         var why: [String] = []
-        if isCached(s, t) { why.append("instant from cache") }
+        if isCached(s, t) { why.append(s.vortxProvider != nil ? "instant from your server" : "instant from cache") }
         if prefs.typeOrder.first == sourceType(s, t) { why.append("your preferred source type") }
         // Smart Source Selection (Lane A): surface WHY the chips nudged this source, using the actual term
         // that matched so the reason is concrete. Prefer applies in both modes; "ranked down" only in "rank".
@@ -1501,6 +1739,14 @@ enum StreamRanking {
         // "2160p" from reading as profile 5. A false positive is harmless here: it only routes to AVPlayer
         // (which plays the file regardless) and the AVPlayer -> libmpv fallback backstops any mis-route.
         return matches(t, #"(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bp(?:rofile[ ._-]?)?[578](?:\.[0-9])?\b|\bdv[ ._-]?p?[578]\b)"#)
+    }
+
+    /// The Dolby Vision test for what the viewer READS (the DV pill, `flavorTags`, `watchLabel`). It is the
+    /// router's test above without the bare profile branch: a profile only counts next to DV ("dv.p8") or
+    /// with its FEL / MEL layer ("p7 fel"), so "x264 p5", "| p8" or "s01e05.p7" never draw a DV pill. Routing
+    /// and the ranking bonus keep `isDolbyVision`, where a false positive is harmless.
+    static func isDolbyVisionDisplay(_ text: String) -> Bool {
+        matches(text.lowercased(), #"(dolby[ ._-]?vision|dolbyvision|\bdovi\b|dovihdr|\bdv\b|\bdvhdr\b|bl\+?rpu|\bdv[ ._-]?p?[578]\b|\bp(?:rofile[ ._-]?)?7(?:\.[0-9])?[ ._-]?(?:fel|mel)\b)"#)
     }
 
     private static func qualityText(_ s: CoreStream) -> String {
@@ -1605,6 +1851,25 @@ enum StreamRanking {
         }
         return s.url != nil && s.infoHash == nil   // plain URL with no contrary marker
     }
+}
+
+/// One source row's parsed facts, from `StreamRanking.rowFacts`. Every Apple surface splits the tags the
+/// same way, and the shared fixture test/fixtures/source-row-facts-v1.json pins the result on every platform.
+struct SourceRowFacts: Equatable, Sendable {
+    /// The quality pill, nil when the quality is unknown (no pill).
+    let quality: String?
+    /// Range pills (at most two), then the junk word or the audio pill.
+    let pills: [String]
+    /// Source class, codec, Direct, size, seeders (torrents only) and advertised audio language codes.
+    let facts: [String]
+    /// The CACHED pill: text marker or coordinator proof, never on the viewer's own media server.
+    let showsCached: Bool
+    /// Advertised audio language codes, the viewer's language first.
+    let languageCodes: [String]
+    /// Every parsed tag (`StreamRanking.flavorTags`) and the size, so the Compact labels line reuses this parse.
+    let flavorTags: [String]
+    let size: String?
+    var factsLine: String { facts.joined(separator: " · ") }
 }
 
 /// Opaque add-on binge groups are compared for equality only, and scoped to their add-on when known.

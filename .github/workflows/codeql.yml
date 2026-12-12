@@ -36,13 +36,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: ${{ matrix.language }}
           build-mode: none
 
       - name: Perform CodeQL analysis
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:${{ matrix.language }}"
 
@@ -56,13 +56,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699 # v4.0.1
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           packages: "platform-tools platforms;android-37.0 build-tools;36.0.0 cmake;4.1.2"
 
@@ -72,8 +72,14 @@ jobs:
           yes | sdkmanager "ndk;30.0.16248370"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
 
+      # Same pinned setup as the other Android lanes. Main and scheduled runs save the Gradle home and
+      # pull requests restore it, so the traced build does not fetch every plugin from Maven Central
+      # on a fresh runner. It runs before CodeQL starts tracing.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: java-kotlin
           build-mode: manual
@@ -84,10 +90,11 @@ jobs:
 
       # CodeQL only extracts Kotlin from a compilation it traces. This task configures the Android
       # modules and compiles the Play variant without invoking the private-engine release pipeline.
+      # --no-build-cache keeps the restored Gradle home from ever replacing this compile with a cache hit.
       - name: Compile Android Kotlin for CodeQL
         id: android_compile
         working-directory: android
-        run: ./gradlew :app:compilePlayDebugKotlin -Pvortx.nativeEngine=true -Pvortx.nativeResourceHost=true --no-daemon --stacktrace
+        run: ./gradlew :app:compilePlayDebugKotlin -Pvortx.nativeEngine=true -Pvortx.nativeResourceHost=true --no-build-cache --no-daemon --stacktrace
 
       # Gradle uses current app/test dependencies from this checked-out source.
       - name: Test Android sync and account recovery
@@ -113,7 +120,7 @@ jobs:
 
       - name: Retain Android recovery unit test results
         if: ${{ always() && !cancelled() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: CodeQL-Android-recovery-unit-results
           path: android/app/build/test-results/testPlayDebugUnitTest/*.xml
@@ -122,6 +129,6 @@ jobs:
 
       - name: Perform CodeQL analysis
         if: ${{ always() && !cancelled() && steps.android_compile.outcome == 'success' }}
-        uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:java-kotlin"

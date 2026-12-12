@@ -70,6 +70,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var videoDynamicRange = "unknown"
     var mediaChapters: [[String: Any]] = []
     var videoFormat = "sdr", sourceVideoFormat = "sdr", audioDelivery = "pcm", videoRoute = "fake"
+    var keepsPlayingInBackground = true
     var sourceDolbyVisionProfile: Int?
     var videoDecoder: String?, audioDecoder: String?
     var isDolbyVisionPresented = false
@@ -98,6 +99,14 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
         return result
     }
     static func main() async throws {
+        do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
+            bridge.keepsPlayingInBackground = false
+            check(!fake.keepsPlayingInBackground && !bridge.keepsPlayingInBackground,
+                  "bridge hands an off background choice to the engine wrapper")
+            bridge.keepsPlayingInBackground = true
+            check(fake.keepsPlayingInBackground, "bridge hands an on background choice to the engine wrapper")
+        }
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
             let completion = issue(bridge, sourceA); bridge.stop()

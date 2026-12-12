@@ -4,12 +4,12 @@ project(vortx_mpv_seam CXX)
 
 # VortX seam build of the forked libmpv-android JNI glue (see README.md for provenance). The glue is
 # compiled FROM SOURCE here; the heavy libmpv/ffmpeg binaries are NEVER rebuilt or vendored -- they
-# come from the single root-selected AAR (original Maven baseline or reviewed component).
+# come from the single root-selected reviewed component AAR.
 # The AAR is resolved + its jni/<abi> .so files extracted by the Gradle task in this
 # module's build.gradle.kts into ${MPV_AAR_JNI_DIR}, purely so the linker can resolve symbols; at
 # runtime those same AAR-packaged .so files are what the app loads.
 if(NOT DEFINED MPV_AAR_JNI_DIR)
-    message(FATAL_ERROR "MPV_AAR_JNI_DIR is not set. The Gradle build must pass -DMPV_AAR_JNI_DIR=<dir with the extracted dev.jdtech.mpv:libmpv jni/<abi> libs>.")
+    message(FATAL_ERROR "MPV_AAR_JNI_DIR is not set. The Gradle build must pass -DMPV_AAR_JNI_DIR=<dir with the extracted component AAR jni/<abi> libs>.")
 endif()
 
 set(MPV_IMPORTED_LIB "${MPV_AAR_JNI_DIR}/${ANDROID_ABI}/libmpv.so")

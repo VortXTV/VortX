@@ -91,6 +91,29 @@ class SettingsBackupInteropTest {
         assertTrue(SettingsBackup.plistSettingsFrom(mapOf("stremiox.tracks.preferAddonSubtitles" to "true")).isEmpty())
     }
 
+    @Test
+    fun automaticSubtitleTimingRidesAccountSettingsAsABool() {
+        // One account-wide bool on Apple's key, beside its sibling track keys (subtitle timing design 5.9, K10).
+        val key = com.vortx.android.model.TrackPreferencesStore.KEY_AUTO_SUBTITLE_TIMING
+        assertEquals(com.vortx.android.player.subtitles.SubtitleTimingContract.SETTING_KEY, key)
+        assertEquals(SettingsBackup.SettingType.BOOL, SettingsBackup.SYNCABLE_SETTING_TYPES[key])
+        assertTrue(SettingsBackup.isSyncable(key))
+        // Off is the value worth carrying: the default is on, so a peer must see an explicit false.
+        val values = mapOf<String, Any>(key to false, "stremiox.autoSkip" to true)
+        assertEquals(values, SettingsBackup.plistSettingsFrom(values))
+        val restored = SettingsBackup.settingsFromBlob(blobFromDomain(values))
+        assertEquals(SettingsBackup.BackupValue.Bool(false), restored?.get(key))
+        val backup = requireNotNull(SettingsBackup.makeBackup(values, "com.vortx.android", now = Date(0)))
+        assertEquals(SettingsBackup.BackupValue.Bool(false), requireNotNull(SettingsBackup.restoreValues(backup))[key])
+        // A wrongly typed value never lands where the typed getter would throw.
+        assertTrue(SettingsBackup.plistSettingsFrom(mapOf(key to "false")).isEmpty())
+        val mistyped = requireNotNull(SettingsBackup.settingsFromBlob(blobFromDomain(mapOf(key to 0L, "stremiox.autoSkip" to true))))
+        assertNull(mistyped[key])
+        assertEquals(SettingsBackup.BackupValue.Bool(true), mistyped["stremiox.autoSkip"])
+        // The saved hand timing beside it stays on the device.
+        assertFalse(SettingsBackup.isSyncable(com.vortx.android.player.subtitles.SubtitleTimingMemory.storageKey("profile-a")))
+    }
+
     private val deniedKeys = listOf(
         "AppleLanguages",
         "NSNavLastRootDirectory",
@@ -110,6 +133,7 @@ class SettingsBackupInteropTest {
         "vortx.downloads.maxConcurrent",
         "vortx.moveSeeding.launchNagDismissedBuild",
         "vortx.subtitleOffsetMemory.v1",
+        "vortx.subtitleTiming.v3.10000000-0000-0000-0000-000000000001",
         "vortx.sync.lastSyncedVersion.account",
         "kcinvalidated.account",
         "kcfallback.account",
@@ -471,6 +495,31 @@ class SettingsBackupInteropTest {
         assertEquals("KEEP-THIS-ACTIVE-ID", domain[SettingsBackup.ACTIVE_KEY])
         assertEquals(listOf(after), SettingsBackup.rosterFromBlob(rebuilt))
         assertEquals(9.5, requireNotNull(SettingsBackup.rosterModifiedFromBlob(rebuilt)), 0.0)
+    }
+
+    @Test
+    fun savedSubtitleTimingNeverLeavesTheDevice() {
+        val timing = com.vortx.android.player.subtitles.SubtitleTimingMemory.storageKey("profile-a")
+        val values = mapOf<String, Any>(timing to "{\"records\":{}}", "stremiox.autoSkip" to true)
+        assertFalse(SettingsBackup.isSyncable(timing))
+        val deviceSettings = SettingsBackup.plistSettingsFrom(values)
+        assertFalse(deviceSettings.containsKey(timing))
+        assertEquals(true, deviceSettings["stremiox.autoSkip"])
+        val backup = requireNotNull(SettingsBackup.makeBackup(values, "com.vortx.android", now = Date(0)))
+        assertFalse(requireNotNull(SettingsBackup.decodeDomain(backup)).containsKey(timing))
+        assertFalse(requireNotNull(SettingsBackup.restoreValues(backup)).containsKey(timing))
+        // A peer that wrongly carried the key: the pushed blob still drops it.
+        val pushed = SettingsBackup.settingsBlobFor(
+            pulledBlob = blobFromDomain(values),
+            roster = listOf(profile(name = "Local")),
+            rosterModifiedSeconds = 1.0,
+            bundleId = "com.vortx.android",
+            deviceSettings = deviceSettings,
+            now = Date(0L),
+        )
+        assertFalse(rawDomain(pushed).containsKey(timing))
+        assertEquals(true, rawDomain(pushed)["stremiox.autoSkip"])
+        assertFalse("the legacy store stays device-local too", SettingsBackup.isSyncable("vortx.subtitleOffsetMemory.v1"))
     }
 
     @Test

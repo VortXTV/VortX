@@ -2,6 +2,10 @@ package com.vortx.android.player
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import com.vortx.android.player.subtitles.SubtitleMountBase
+import com.vortx.android.player.subtitles.SubtitleTimingState
+import com.vortx.android.player.subtitles.TimedCue
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /// The engine-agnostic seam the Compose chrome drives. Both players (libmpv and ExoPlayer) implement
@@ -32,6 +36,21 @@ interface PlayerEngine {
 
     /** True only when this engine can shift subtitle presentation time while playback is live. */
     val subtitleDelayAvailable: Boolean get() = false
+
+    /** True when an external subtitle this engine mounts can be shifted once it is on screen. */
+    val externalSubtitleDelayAvailable: Boolean get() = subtitleDelayAvailable
+
+    /**
+     * True when a subtitle track of the video itself can be shifted. Read before a pick is selected, so it must
+     * not depend on what the subtitle before it left on screen.
+     */
+    val embeddedSubtitleDelayAvailable: Boolean get() = subtitleDelayAvailable
+
+    /**
+     * True only when this engine can run the automatic timing attempt against the video's own subtitle track
+     * (design S1). An engine that cannot leaves subtitles as delivered and the status line says so.
+     */
+    val canCheckSubtitleTiming: Boolean get() = false
 
     /** True only when this engine can shift audio presentation time while playback is live. */
     val audioDelayAvailable: Boolean get() = false
@@ -114,13 +133,24 @@ interface PlayerEngine {
     /** Background preparation witness only; final commands still require the concrete engine gate. */
     fun isSubtitlePreparationCurrent(request: PlayerSubtitleSelection): Boolean = false
     fun selectSubtitleTrack(id: Int?, request: PlayerSubtitleSelection): Boolean = false
+
+    /**
+     * Applies a load-time subtitle decision. libmpv holds [track] selected and switches only its visibility, so a
+     * later On never reselects a demuxer stream; other engines select [track] when [visible], else Off.
+     */
+    fun applySubtitleDecision(track: Int?, visible: Boolean, request: PlayerSubtitleSelection): Boolean =
+        selectSubtitleTrack(track?.takeIf { visible && it >= 0 }, request)
     fun addExternalSubtitle(url: String, request: PlayerSubtitleSelection): Boolean = false
 
-    /** Mount the requested file first; unsupported/unmatched alignment keeps that ordinary selection. */
+    /**
+     * Mount the requested file first; unsupported/unmatched alignment keeps that ordinary selection. [subtitleKey]
+     * is the timing key of the file (SubtitleTimingMemory); without one, players derive it from the address.
+     */
     suspend fun selectExternalSubtitleAutomatically(
         url: String,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String? = null,
     ): PlayerExternalSubtitleSelectionResult = if (addExternalSubtitle(url, request))
         PlayerExternalSubtitleSelectionResult.SELECTED_WITHOUT_ALIGNMENT else PlayerExternalSubtitleSelectionResult.FAILED
     /** Already-fetched installed add-on bytes. Unsupported engines must never refetch the identity URL. */
@@ -128,9 +158,64 @@ interface PlayerEngine {
         source: PlayerAddonSubtitleSource,
         language: String,
         request: PlayerSubtitleSelection,
+        subtitleKey: String? = null,
     ): PlayerExternalSubtitleSelectionResult = PlayerExternalSubtitleSelectionResult.FAILED
 
     fun setSubtitleDelay(seconds: Double, request: PlayerSubtitleSelection): Boolean = false
+
+    /**
+     * The receipt a subtitle delay is written with. libmpv begins a manual choice; an engine whose app-drawn
+     * subtitle would be retired by a new choice (the Media3 overlay) captures the current one instead.
+     */
+    fun subtitleDelayReceipt(): PlayerSubtitleSelection? = beginSubtitleSelection()
+
+    /**
+     * The cues of the app-drawn subtitle with their text, as delivered, or null when the player draws none
+     * itself. Read by the hand timing tools; kept in app memory only.
+     */
+    val activeSubtitleCues: List<TimedCue>? get() = null
+
+    /** The playhead now, for the hand timing tools; the published state may lag it. Main thread only. */
+    val currentPositionMs: Long get() = state.value.positionMs
+
+    /**
+     * Set by the host: reads the subtitle timing state of this playback. A player that can replace what it
+     * draws after the mount asks it first, so a late correction never lands on a subtitle timed by hand.
+     */
+    var subtitleTimingStateReader: (() -> SubtitleTimingState)?
+        get() = null
+        set(_) {}
+
+    /**
+     * Subtitle timing (design 5.5): [PlayerSubtitleTimingEvent.Mounted] when a picked subtitle is drawn as
+     * delivered, then at most one [PlayerSubtitleTimingEvent.Verdict] for the same request. Players without
+     * automatic timing never emit.
+     */
+    val subtitleTimingEvents: SharedFlow<PlayerSubtitleTimingEvent> get() = NO_SUBTITLE_TIMING_EVENTS
+
+    /** The reference read for the current load, or null. Held for the candidate check; never sent anywhere. */
+    val retainedSubtitleReference: SubtitleReferenceSnapshot? get() = null
+
+    /** Write the subtitle delay to exactly 0 and report whether the player confirmed it. */
+    suspend fun resetSubtitleDelay(): Boolean = false
+
+    /**
+     * Mount a prepared timing variant of [subtitleKey] with no automatic attempt, or select it again when this
+     * load already holds it. The mount ledger decides; a full ledger mounts nothing and changes nothing.
+     */
+    suspend fun mountPreparedSubtitle(
+        srt: ByteArray,
+        language: String,
+        request: PlayerSubtitleSelection,
+        subtitleKey: String,
+        base: SubtitleMountBase,
+    ): PlayerSubtitleMountResult = PlayerSubtitleMountResult.FAILED
+
+    /** Select again a variant this load already mounted. Writes only a track the app itself mounted. */
+    fun reselectMountedSubtitle(subtitleKey: String, base: SubtitleMountBase, request: PlayerSubtitleSelection): Boolean = false
+
+    /** The timing key of a subtitle track the app mounted in this load, or null for a track of the file itself. */
+    fun mountedSubtitleKey(trackId: Int): String? = null
 
     /// Mount and select the exact additional external subtitle file. Re-selecting a mounted file
     /// must not depend on inventory growth or its order. Subtitle timing is a separate command.
@@ -409,6 +494,9 @@ internal fun freshPlayerStateForLoad(): PlayerState = PlayerState(isBuffering = 
 
 /** A result describes this exact selection, never a claim about another source/engine or device. */
 enum class PlayerExternalSubtitleSelectionResult {
-    ALIGNED, SELECTED_WITHOUT_ALIGNMENT, SUPERSEDED, NEEDS_STOP, FAILED;
+    ALIGNED, SELECTED_WITHOUT_ALIGNMENT, SUPERSEDED, NEEDS_STOP, FAILED,
+
+    /** No room in this load (N_SUB_LIMIT): nothing was mounted and the active subtitle is unchanged. */
+    LIMIT;
     val selected: Boolean get() = this == ALIGNED || this == SELECTED_WITHOUT_ALIGNMENT
 }

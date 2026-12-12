@@ -168,7 +168,8 @@ private struct VortxAccountScope {
         return RestoreAdmissionFixture()
     }
     var slot: String { "vortx.native.backupSeen." + credentialAuthority.capture().namespace }
-    private func expectAdmission(_ expected: NativeRestoreAdmissionFailure, pulled: VersionedPull = .doc(doc: [:], version: 1, plaintext: Data("{}".utf8), observation: nil)) async {
+    // The default is a rosterless document with no website evidence; an empty {} adopts the website owner.
+    private func expectAdmission(_ expected: NativeRestoreAdmissionFailure, pulled: VersionedPull = .doc(doc: ["opaque": 1], version: 1, plaintext: Data(#"{"opaque":1}"#.utf8), observation: nil)) async {
         do {
             _ = try await nativeRestoreDocument(pulled, capture: credentialAuthority.capture(),
                 selectedProfile: ProfileStore.shared.activeID, generation: nativeCheckpointGeneration, cloudAuthority: .init())
@@ -288,6 +289,17 @@ private struct VortxAccountScope {
         let progressDocument = try JSONSerialization.jsonObject(with: progressBytes) as! [String: Any]
         let progressAdoption = try NativeWebsiteAccountAdoption(progressDocument, plaintext: progressBytes, revision: 7)
         check(progressAdoption != nil, "website owner-only progress has the webapp's actual array shape")
+        for dashboard in [#"{"household":{"wrappedHhKey":"c3ludGhldGlj","hhKeyVersion":1.0E0}}"#,
+                          #"{"stremio":{"email":"fixture@example.invalid","importedAt":1}}"#, "{}"] {
+            let raw = Data(dashboard.utf8)
+            let source = try JSONSerialization.jsonObject(with: raw) as! [String: Any]
+            let adopted = try NativeWebsiteAccountAdoption(source, plaintext: raw, revision: 7)
+            check(adopted != nil, "inert dashboard account siblings and the emptied document adopt the deterministic owner")
+            let before = try OwnerHistoryExactJSON.Object(raw)
+            let base = try OwnerHistoryExactJSON.Object(adopted?.exportBase() ?? Data("{}".utf8))
+            check(before.fields.allSatisfy { base[$0.key] == $0.value } && base["vortx"] != nil,
+                  "dashboard sibling bytes are retained exactly beside the zero-clock owner")
+        }
         VortxEncryptedCheckpointStore.checkpointAdoption = false
         await web.expectAdmission(.rosterUnavailable, pulled: pulled)
         VortxEncryptedCheckpointStore.checkpointAdoption = true
@@ -320,7 +332,11 @@ private struct VortxAccountScope {
             #"{"addons":[],"vortx":{"deletedProfiles":[]}}"#,
             #"{"addons":[],"webProgress":{"byProfile":{"p":{}}}}"#,
             #"{"addons":[],"webProgress":{"removed":{"byProfile":{"p":[]}}}}"#,
-            #"{"future":1}"#
+            #"{"future":1}"#,
+            #"{"vortx":{}}"#,
+            #"{"household":null}"#,
+            #"{"household":[]}"#,
+            #"{"stremio":"linked"}"#
         ] {
             let raw = Data(forbidden.utf8)
             let existing = try JSONSerialization.jsonObject(with: raw) as! [String: Any]

@@ -4290,7 +4290,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             let result = await Task.detached(priority: .utility) {
                 () -> (SubtitleReferencePresentation.Prepared?, [SubtitleCue]) in
                 guard let file = SubtitleReferenceNativeQuery.align(externalSRT: source.data,
-                    reference: timings, originalJob: job),
+                    reference: timings, originalJob: job).file,
                       let prepared = try? SubtitleReferencePresentation.prepare(file) else {
                     return (nil, [])
                 }
@@ -4504,7 +4504,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             let job = UUID()
             let prepared = await Task.detached(priority: .utility) { () -> SubtitleReferencePresentation.Prepared? in
                 guard let file = SubtitleReferenceNativeQuery.align(externalSRT: data,
-                    reference: timings, originalJob: job) else { return SubtitleReferencePresentation.Prepared?.none }
+                    reference: timings, originalJob: job).file else { return SubtitleReferencePresentation.Prepared?.none }
                 return try? SubtitleReferencePresentation.prepare(file)
             }.value
             guard self.ownsAutomaticSubtitle(request), !Task.isCancelled else {
@@ -5478,6 +5478,29 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         #endif
     }
 
+    // The AVPlayerItem observers registered above. AVPlayerItem documents that its notifications may be posted
+    // on another thread than the one that registered. This class is @MainActor, so a main-actor selector's @objc
+    // thunk would trap on such a post before the handler ran (the hazard behind the 0.5.8 build 303 crash).
+    // Each selector is a nonisolated entry that hands the note to its main-actor handler: at once on the main
+    // thread, where these notes arrive today, so their order is unchanged; through the main queue otherwise.
+    @objc private nonisolated func didPlayToEnd(_ note: Notification) {
+        MainActorNotificationDelivery.deliver(note) { [weak self] (note: Notification) -> Void in
+            self?.handleDidPlayToEnd(note)
+        }
+    }
+
+    @objc private nonisolated func failedToEnd(_ note: Notification) {
+        MainActorNotificationDelivery.deliver(note) { [weak self] (note: Notification) -> Void in
+            self?.handleFailedToEnd(note)
+        }
+    }
+
+    @objc private nonisolated func mediaSelectionDidChange(_ note: Notification) {
+        MainActorNotificationDelivery.deliver(note) { [weak self] (note: Notification) -> Void in
+            self?.handleMediaSelectionDidChange(note)
+        }
+    }
+
     #if canImport(UIKit)
     /// System memory warning: lower the current item's forward buffer to its phase cap (default 0 = "system
     /// decides", which on a high-bitrate stream is far too generous for a jetsam-bound app). Never increase an
@@ -6028,7 +6051,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             "first frame produced -> preferredPeakBitRate pinned to declared DV bandwidth \(declared)")
     }
 
-    @objc private func didPlayToEnd(_ note: Notification) {
+    private func handleDidPlayToEnd(_ note: Notification) {
         guard let endedItem = note.object as? AVPlayerItem,
               let loadToken = activeLoadToken,
               owns(endedItem, loadToken: loadToken) else { return }
@@ -6116,7 +6139,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             emit(MPVProperty.endFileError, reason, loadToken: loadToken)
         }
     }
-    @objc private func failedToEnd(_ note: Notification) {
+    private func handleFailedToEnd(_ note: Notification) {
         guard !fatalErrorEmitted,
               !terminalLatch.hasEmitted,
               let failedItem = note.object as? AVPlayerItem,
@@ -6517,7 +6540,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }
     }
 
-    @objc private func mediaSelectionDidChange(_ note: Notification) {
+    private func handleMediaSelectionDidChange(_ note: Notification) {
         guard let changedItem = note.object as? AVPlayerItem,
               changedItem === player.currentItem,
               selectionTopologyGeneration == itemGeneration,

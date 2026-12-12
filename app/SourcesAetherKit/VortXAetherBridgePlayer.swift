@@ -136,6 +136,10 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         get { player.volume }
         set { player.volume = newValue }
     }
+    public var keepsPlayingInBackground: Bool {
+        get { player.keepsPlayingInBackground }
+        set { player.keepsPlayingInBackground = newValue }
+    }
 
     public var currentTime: Double { acceptsCallbacks ? (player.currentTime) : 0 }
     public var duration: Double { acceptsCallbacks ? (player.duration) : 0 }

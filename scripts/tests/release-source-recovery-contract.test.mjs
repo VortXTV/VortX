@@ -10,7 +10,7 @@ const workflow = readFileSync(new URL('../../.github/workflows/release-tvos.yml'
 const androidWorkflow = readFileSync(new URL('../../.github/workflows/android-release.yml', import.meta.url), 'utf8');
 const beta13 = 'v0.5.6-beta.13', beta13Candidate = beta13 + '-candidate.1';
 const source = '844782d29a93ae51991bfadc639d50bc3619d40b', code = 'a'.repeat(40), tag = 'v0.5.0-beta.1';
-const normalNative = '2ea2e0f27dd2e53b7b28228435ca35a70f92831f';
+const normalNative = '4ad78b652dfa09bc2c4c0f3d6f6cb6bc6e4d87ac';
 // Desktop is outside the seven mobile/Apple release assets; adoption remains a separate gate. f08bb89b9 adopted
 // vortx-core 7b79b45d6 (archive and constant-time dependency updates) for Desktop alone.
 const desktopNative = '7b79b45d62dd06716661ff196a845e76330a140f';
@@ -397,8 +397,8 @@ test('normal and historical native selection wiring rejects scoped workflow muta
 
 test('only the Apple build job receives the extended CI wall-clock budget', () => {
   const build = workflow.split('  build-tvos:\n')[1].split('  attach-release:\n')[0];
-  assert.match(build, /^    timeout-minutes: 210$/m);
-  assert.equal((workflow.match(/^    timeout-minutes: 210$/gm) ?? []).length, 1);
+  assert.match(build, /^    timeout-minutes: 300$/m);
+  assert.equal((workflow.match(/^    timeout-minutes: 300$/gm) ?? []).length, 1);
   assert.match(workflow.split('  attach-release:\n')[1], /^    timeout-minutes: 35$/m);
 });
 

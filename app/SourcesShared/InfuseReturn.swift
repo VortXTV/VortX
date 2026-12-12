@@ -31,6 +31,8 @@ struct InfuseHandoff: Codable, Equatable {
 }
 
 enum InfuseReturnPolicy {
+    /// Where the pending handoffs are saved on this device. `DevicePlaybackMemory` purges it.
+    static let storeKey = "vortx.infuse.handoffs"
     static let successHost = "infuse-return"
     static let errorHost = "infuse-error"
     /// A handoff Infuse never answered is forgotten after this long.

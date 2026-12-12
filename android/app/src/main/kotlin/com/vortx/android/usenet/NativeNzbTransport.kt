@@ -2,6 +2,7 @@ package com.vortx.android.usenet
 
 import com.vortx.android.diagnostics.DiagnosticsLog
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +16,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
@@ -28,6 +30,7 @@ import java.io.IOException
 import java.net.Proxy
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
@@ -49,15 +52,37 @@ internal class NativeNzbTransport(
     private val diskAllowance: () -> Long? = { null },
 ) {
     private val client = client.newBuilder().proxy(Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false).build()
-    class Unavailable : IllegalStateException("Native NZB transport is unavailable")
+    /**
+     * [reason] is the engine's enumerated failure code (never a body, URL or credential), null when the failure
+     * is not the engine's. [torBoxNotTried] marks a failure where TorBox is configured but was not asked to
+     * download, because the viewer's own providers are saved.
+     */
+    class Unavailable(val reason: String? = null, val torBoxNotTried: Boolean = false) :
+        IllegalStateException("Native NZB transport is unavailable")
 
     /** Record why the on-device route failed (an enumerated reason only), then fail it. */
-    private fun unavailable(reason: String): Unavailable {
+    private fun unavailable(reason: String, engineReason: String? = null): Unavailable {
         DiagnosticsLog.log("usenet", "native_create result=failed reason=$reason")
-        return Unavailable()
+        return Unavailable(engineReason)
     }
     /** The engine opened the NZB but no file matched the selection (Rust `selection_unmatched`). */
     class SelectionUnmatched : IllegalStateException("No NZB file matched the selection")
+
+    /**
+     * What an engine that advertises release outcomes says about one create: the post's hash, whether every
+     * article was missing on every provider tried, and whether the release opened. Never a URL, body or
+     * credential. The engine keeps the dead and played book itself ([lookUpReleaseOutcomes]).
+     */
+    data class ReleaseReport(
+        val postHash: String?,
+        val missingOnEveryProvider: Boolean,
+        val opened: Boolean,
+    )
+
+    /** One lookup, already inside the engine's limits. [servers] holds provider endpoints only. */
+    data class OutcomeLookup(val nzbUrls: List<String>, val postHashes: List<String>, val servers: List<String>) {
+        override fun toString(): String = "OutcomeLookup(links=${nzbUrls.size}, posts=${postHashes.size}, servers=${servers.size})"
+    }
 
     data class Selection(val fileIdx: Int? = null, val fileMustInclude: String? = null,
         val season: Int? = null, val episode: Int? = null) {
@@ -88,6 +113,8 @@ internal class NativeNzbTransport(
         mirrors: List<String>, servers: List<String>, timeoutMs: Long,
         selection: Selection = Selection(),
         playbackIsCurrent: (() -> Boolean)? = null,
+        /** Hears this create's release report, only from an engine that advertises release outcomes. */
+        onRelease: ((ReleaseReport) -> Unit)? = null,
         isCurrent: () -> Boolean,
     ): NativeNzbPlayback {
         require(timeoutMs > 0) { "Invalid NZB deadline" }
@@ -109,18 +136,25 @@ internal class NativeNzbTransport(
                         throw unavailable("capabilities_${capability.first}")
                     }
                     if (advertisesDiskPreload(capability.second)) diskAllowance()?.let { postDiskAllowance(base, it) }
+                    // An older engine sends none of the release fields; reading them anyway could only mislead.
+                    val releaseSink = onRelease.takeIf { advertisesReleaseOutcomes(capability.second) }
                     checkCurrent(admission)
                     val owned = Operation(base, UUID.randomUUID().toString(), playbackIsCurrent ?: isCurrent).also { operation = it }
                     payload.put("operationId", owned.id)
                     val response = request(Request.Builder().url("$base/nzb/create")
                         .post(payload.toString().toRequestBody("application/json".toMediaType())).build(), timeoutMs)
-                    val engineError = runCatching { JSONObject(response.second).optString("error") }.getOrNull().orEmpty()
+                    releaseSink?.let { sink -> runCatching { sink(releaseReport(response.first, response.second)) } }
+                    val engineBody = runCatching { JSONObject(response.second) }.getOrNull()
+                    val engineError = engineBody?.optString("error").orEmpty()
                     if (response.first == 422 && engineError == "selection_unmatched") {
                         DiagnosticsLog.log("usenet", "native_create result=selection_unmatched servers=${providers.size}")
                         throw SelectionUnmatched()
                     }
                     // The engine's error is an enumerated code (never a body, URL or credential).
-                    if (response.first !in 200..299) throw unavailable("create_${response.first}_${engineError.take(48).ifEmpty { "none" }}")
+                    if (response.first !in 200..299) {
+                        val reason = engineReason(engineBody)
+                        throw unavailable("create_${response.first}_$reason", reason)
+                    }
                     val key = try { JSONObject(response.second).opt("key") as? String } catch (_: Exception) { null }
                     // Rust keys are opaque random lowercase hex. Never accept another URL or path from the response.
                     if (key == null || !key.matches(Regex("[a-f0-9]{32}"))) throw unavailable("invalid_key")
@@ -133,7 +167,7 @@ internal class NativeNzbTransport(
             operation?.close()
             // Our own attempt deadline is a route failure; a canceled caller/owner must stay terminal.
             currentCoroutineContext().ensureActive()
-            throw unavailable("timeout_${timeoutMs / 1000}s")
+            throw unavailable("timeout_${timeoutMs / 1000}s", "timeout_${timeoutMs / 1000}s")
         } catch (cancel: CancellationException) {
             operation?.close()
             throw cancel
@@ -145,17 +179,60 @@ internal class NativeNzbTransport(
             // No provider URL, credential JSON, response body, or underlying exception escapes diagnostics:
             // the line names only the failure's class.
             // Always a fresh, causeless Unavailable: a rethrown one can carry a recovered copy as its cause.
-            if (error is Unavailable) throw Unavailable()
+            if (error is Unavailable) throw Unavailable(error.reason)
             throw unavailable("error_${error.javaClass.simpleName}")
         }
     }
 
-    /** Cancels precisely this request, including unknown/pending creates; never stops the shared server. */
+    /**
+     * Asks the local engine at [base] what it remembers about [lookup]'s links and posts. Only a literal
+     * loopback engine that advertises release outcomes is asked; nothing is sent to any other, and the server
+     * is never started for it.
+     */
+    suspend fun lookUpReleaseOutcomes(base: String, lookup: OutcomeLookup): UsenetOutcomeEngine.Answer =
+        withContext(Dispatchers.IO) {
+            try {
+                val origin = localBase(base)
+                val capability = request(Request.Builder().url("$origin/nzb/capabilities").get().build(), 2_000)
+                if (capability.first != 200) return@withContext UsenetOutcomeEngine.Answer.Unreachable
+                if (!advertisesReleaseOutcomes(capability.second)) return@withContext UsenetOutcomeEngine.Answer.NotAdvertised
+                val response = request(Request.Builder().url("$origin$OUTCOMES_LOOKUP_PATH")
+                    .post(outcomeLookupBody(lookup).toRequestBody("application/json".toMediaType())).build(), 4_000)
+                releaseOutcomes(response.first, response.second, lookup)?.let { UsenetOutcomeEngine.Answer.Answered(it) }
+                    ?: UsenetOutcomeEngine.Answer.Unreachable
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                UsenetOutcomeEngine.Answer.Unreachable
+            }
+        }
+
+    /** Asks the local engine at [base] to forget every release it remembers; true when it did (204). */
+    suspend fun forgetReleaseOutcomes(base: String): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val origin = localBase(base)
+            val capability = request(Request.Builder().url("$origin/nzb/capabilities").get().build(), 2_000)
+            if (capability.first != 200 || !advertisesReleaseOutcomes(capability.second)) return@withContext false
+            request(Request.Builder().url("$origin$OUTCOMES_FORGET_PATH").post(ByteArray(0).toRequestBody(null)).build(),
+                4_000).first == 204
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Cancels precisely this request, including unknown/pending creates; never stops the shared server. Every
+     * operation not closed yet is known to the process ([retireAllOperations]), and so is every cancel still on
+     * its way to the engine ([settleOperationCancels]).
+     */
     private inner class Operation(private val base: String, val id: String,
         playbackIsCurrent: () -> Boolean) : AutoCloseable {
         private val closed = AtomicBoolean(false)
         private val lifetime = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         init {
+            liveOperations += this
             lifetime.launch {
                 while (isActive) {
                     delay(100)
@@ -165,24 +242,34 @@ internal class NativeNzbTransport(
         }
         override fun close() {
             if (!closed.compareAndSet(false, true)) return
+            liveOperations -= this
             lifetime.cancel()
-            cancel(attempt = 0)
+            // Known before the cancel is sent, so an account boundary that closed this operation waits for it.
+            val taken = CompletableDeferred<Unit>()
+            cancelsInFlight += taken
+            taken.invokeOnCompletion { cancelsInFlight -= taken }
+            cancel(attempt = 0, taken)
         }
-        private fun cancel(attempt: Int) {
+        private fun cancel(attempt: Int, taken: CompletableDeferred<Unit>) {
             val call = client.newCall(Request.Builder().url("$base/nzb/operations/$id/cancel")
                 .post(ByteArray(0).toRequestBody(null)).build())
             call.timeout().timeout(5, TimeUnit.SECONDS)
             // Idempotent UUID tombstone allows bounded retries, including response-loss after successful cancel.
             // No global server stop and no provider credentials in this request or its diagnostics.
-            runCatching {
+            val sent = runCatching {
                 call.enqueue(object : Callback {
-                    override fun onFailure(call: Call, e: IOException) { if (attempt < 2) cancel(attempt + 1) }
+                    override fun onFailure(call: Call, e: IOException) = retry(attempt, taken)
                     override fun onResponse(call: Call, response: Response) {
                         val accepted = response.use { it.code == 204 }
-                        if (!accepted && attempt < 2) cancel(attempt + 1)
+                        if (accepted) taken.complete(Unit) else retry(attempt, taken)
                     }
                 })
             }
+            if (sent.isFailure) taken.complete(Unit)
+        }
+        /** The third try that fails gives up: the engine's forget still keeps nothing this operation finds. */
+        private fun retry(attempt: Int, taken: CompletableDeferred<Unit>) {
+            if (attempt < 2) cancel(attempt + 1, taken) else taken.complete(Unit)
         }
         override fun toString(): String = "NativeNzbOperation(<local lease>)"
     }
@@ -227,12 +314,144 @@ internal class NativeNzbTransport(
     }
 
     companion object {
+        private val engineCode = Regex("[a-z0-9_]{1,48}")
+
+        /** Every operation of this process not closed yet, whichever transport made it. */
+        private val liveOperations: MutableSet<AutoCloseable> = ConcurrentHashMap.newKeySet()
+        /** Every cancel still on its way to the engine: done once the engine took it or the third try failed. */
+        private val cancelsInFlight: MutableSet<CompletableDeferred<Unit>> = ConcurrentHashMap.newKeySet()
+        /** Three tries of five seconds each, and a little more. */
+        private const val CANCEL_SETTLE_MS = 16_000L
+
+        /**
+         * The account boundary: closes every operation of this process, a stream being played and a create still
+         * being prepared alike, so nothing the previous owner started keeps running.
+         */
+        fun retireAllOperations() {
+            for (operation in liveOperations.toList()) runCatching { operation.close() }
+        }
+
+        /**
+         * Returns once the engine took every cancel sent so far, or each gave up. The account boundary waits for
+         * this before it asks the engine to forget.
+         */
+        suspend fun settleOperationCancels() {
+            withTimeoutOrNull(CANCEL_SETTLE_MS) { for (taken in cancelsInFlight.toList()) taken.await() }
+        }
+
+        /**
+         * The engine's failure code from a create answer: its enumerated `error`, with the indexer's Newznab code
+         * appended to an indexer refusal when the engine names one. Anything else is "unknown", so no body,
+         * URL or credential can become a reason.
+         */
+        internal fun engineReason(body: JSONObject?): String {
+            val error = body?.optString("error").orEmpty()
+            if (!engineCode.matches(error)) return "unknown"
+            val indexerCode = (body?.opt("indexerCode") as? Int)?.takeIf { it in 100..999 }
+            return if (error == "nzb_indexer_error" && indexerCode != null) "${error}_code_$indexerCode" else error
+        }
+
         fun localBase(raw: String): String {
             val uri = try { URI(raw) } catch (_: Exception) { throw Unavailable() }
             if (uri.scheme != "http" || uri.host != "127.0.0.1" || uri.port !in 1..65535 ||
                 uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
                 uri.rawPath !in listOf("", "/") || uri.rawAuthority != "127.0.0.1:${uri.port}") throw Unavailable()
             return "http://127.0.0.1:${uri.port}"
+        }
+
+        /** The engine's code for a release missing on every provider asked: the only failure it records as dead. */
+        const val MISSING_ON_EVERY_PROVIDER = "missing_on_every_provider"
+        const val OUTCOMES_VERSION = 2
+        const val OUTCOMES_LOOKUP_PATH = "/nzb/outcomes"
+        const val OUTCOMES_FORGET_PATH = "/nzb/outcomes/forget"
+        /** The engine refuses a lookup with more entries in any list, or a longer link (400 invalid_request). */
+        const val OUTCOME_LOOKUP_LIMIT = 512
+        const val OUTCOME_LINK_BYTES = 8192
+
+        /** True only for the release-outcome contract this app reads (`"outcomes"`, version 2). */
+        fun advertisesReleaseOutcomes(raw: String): Boolean =
+            runCatching { JSONObject(raw).optJSONObject("outcomes")?.opt("version") == OUTCOMES_VERSION }.getOrDefault(false)
+
+        /** The release fields of one create answer; anything malformed reads as absent. */
+        fun releaseReport(status: Int, raw: String): ReleaseReport {
+            val body = runCatching { JSONObject(raw) }.getOrNull()
+            val succeeded = status in 200..299
+            return ReleaseReport(
+                postHash = UsenetReleaseMemory.validPostHash(body?.opt("postHash") as? String),
+                missingOnEveryProvider = !succeeded && body?.opt("error") == MISSING_ON_EVERY_PROVIDER,
+                opened = succeeded && !(body?.opt("key") as? String).isNullOrEmpty(),
+            )
+        }
+
+        /**
+         * Builds a lookup the engine accepts: at most [OUTCOME_LOOKUP_LIMIT] links (each at most
+         * [OUTCOME_LINK_BYTES] bytes) and well-formed post hashes, each once, in order. Each saved server is reduced
+         * to the provider endpoint the engine compares ([outcomeServer]), so no account name or password ever
+         * leaves in a lookup.
+         */
+        fun outcomeLookup(urls: List<String>, postHashes: List<String>, servers: List<String>): OutcomeLookup = OutcomeLookup(
+            nzbUrls = urls.filter { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= OUTCOME_LINK_BYTES }
+                .distinct().take(OUTCOME_LOOKUP_LIMIT),
+            postHashes = postHashes.mapNotNull(UsenetReleaseMemory::validPostHash).distinct().take(OUTCOME_LOOKUP_LIMIT),
+            servers = servers.mapNotNull(::outcomeServer).distinct().take(OUTCOME_LOOKUP_LIMIT),
+        )
+
+        /**
+         * `nntps://user:password@News.Example:563/8` -> `nntps://news.example:563/1`: scheme, host and port, with the
+         * connection count path the engine's server parser requires. Null for anything else.
+         */
+        fun outcomeServer(raw: String): String? {
+            val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "nntp" && scheme != "nntps") return null
+            val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            if (uri.rawQuery != null || uri.rawFragment != null) return null
+            val port = if (uri.port == -1) (if (scheme == "nntps") 563 else 119) else uri.port
+            if (port !in 1..65535) return null
+            return "$scheme://$host:$port/1"
+        }
+
+        /** The JSON body of a lookup; `servers` is left out when empty, so the engine judges by its last providers. */
+        fun outcomeLookupBody(lookup: OutcomeLookup): String {
+            val body = JSONObject().put("nzbUrls", JSONArray(lookup.nzbUrls)).put("postHashes", JSONArray(lookup.postHashes))
+            if (lookup.servers.isNotEmpty()) body.put("servers", JSONArray(lookup.servers))
+            return body.toString()
+        }
+
+        /**
+         * One answer entry. A posts entry is never dead: a lookup by post hash alone can only hint. Anything
+         * malformed reads as nothing known; an unknown outcome reads as known without a verdict.
+         */
+        fun releaseOutcome(entry: Any?, fromPosts: Boolean): ReleaseOutcome? {
+            val value = entry as? JSONObject ?: return null
+            val hash = UsenetReleaseMemory.validPostHash(value.opt("postHash") as? String) ?: return null
+            fun seconds(raw: Any?): Long? = (raw as? Number)?.takeIf { raw !is Double || raw.isFinite() }?.toLong()
+            value.optJSONObject("deadHint")?.let { hint ->
+                val at = seconds(hint.opt("at")) ?: return ReleaseOutcome.Known(hash)
+                val expires = seconds(hint.opt("expires")) ?: return ReleaseOutcome.Known(hash)
+                return ReleaseOutcome.DeadHint(hash, at, expires)
+            }
+            val outcome = value.opt("outcome") as? String ?: return ReleaseOutcome.Known(hash)
+            val at = seconds(value.opt("at")) ?: return ReleaseOutcome.Known(hash)
+            val expires = seconds(value.opt("expires")) ?: return ReleaseOutcome.Known(hash)
+            return when (outcome) {
+                "dead" -> if (fromPosts) ReleaseOutcome.DeadHint(hash, at, expires) else ReleaseOutcome.Dead(hash, at, expires)
+                "played" -> ReleaseOutcome.Played(hash, at, expires)
+                else -> ReleaseOutcome.Known(hash)
+            }
+        }
+
+        /** The engine's answer to [lookup], or null for a refusal or an answer that does not match the request. */
+        fun releaseOutcomes(status: Int, raw: String, lookup: OutcomeLookup): ReleaseOutcomes? {
+            if (status != 200) return null
+            val body = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            val links = body.optJSONArray("links") ?: return null
+            val posts = body.optJSONArray("posts") ?: return null
+            if (links.length() != lookup.nzbUrls.size || posts.length() != lookup.postHashes.size) return null
+            return ReleaseOutcomes(
+                links = (0 until links.length()).map { releaseOutcome(links.opt(it), fromPosts = false) },
+                posts = (0 until posts.length()).map { releaseOutcome(posts.opt(it), fromPosts = true) },
+            )
         }
 
         fun advertisesDiskPreload(raw: String): Boolean =

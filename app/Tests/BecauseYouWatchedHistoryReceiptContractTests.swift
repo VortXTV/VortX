@@ -252,15 +252,40 @@ private struct BecauseYouWatchedHistoryReceiptContractTests {
             until: "    private func hasPendingReceivedProviderApply(")
         let nativeHydration = boundedBody(sync, after: "func hydrateEngineFromOwnedAddons(",
             until: "    /// Compute the account-owned add-on descriptors")
+        // The checkpoint pull reads once for the captured credential, lets the website roster
+        // publication promote that one read under the same capture and authority, and admits only
+        // the promoted result. Each step must follow the one before it.
+        let rosterPromotion = boundedBody(sync, after: "private func promoteUnpublishedWebsiteRoster(",
+            until: "    private func acceptsWebsiteRosterReadback(")
+        func orderedInCheckpointPull(_ steps: [String]) -> Bool {
+            var cursor = checkpointPull.startIndex
+            for step in steps {
+                guard let found = checkpointPull.range(of: step, range: cursor..<checkpointPull.endIndex) else { return false }
+                cursor = found.upperBound
+            }
+            return true
+        }
+        let checkpointPullSteps: [String] = [
+            "guard let authority, authority.capture == capture, authority.isCurrent else",
+            "let original = await pullDocVersionedResult(credentialCapture: capture)",
+            "let pulled = await promoteUnpublishedWebsiteRoster(original, capture: capture, authority: authority)",
+            "guard isCurrent(capture), account?.id == originalAccount, dataKey == originalKey,",
+            "requireReceivedProviderCloudSource(pulled, authority: authority)",
+        ]
+        let checkpointPullIsOrdered: Bool = orderedInCheckpointPull(checkpointPullSteps)
+        let checkpointPullReadsOnce: Bool = checkpointPull.components(separatedBy: "pullDocVersionedResult(").count == 2
         check(sync.contains("credentialScopeDidChangeNote") &&
                 nativeHydration.contains("_ = await ensureNativeCheckpoint(credentialCapture: suppliedCapture)") &&
                 nativeRestore.contains("guard isSignedIn, isCurrent(capture), case .account = capture.scope else") &&
                 nativeRestore.contains("pullNativeCheckpointCloudSource(capture: capture, authority: cloudRead)") &&
                 nativeRestore.contains("guard let cloudAuthority = candidate.authority else") &&
-                checkpointPull.contains("guard let authority, authority.capture == capture, authority.isCurrent else") &&
-                checkpointPull.contains("let pulled = await pullDocVersionedResult(credentialCapture: capture)") &&
-                checkpointPull.contains("guard isCurrent(capture), account?.id == originalAccount, dataKey == originalKey,") &&
-                checkpointPull.contains("requireReceivedProviderCloudSource(pulled, authority: authority)") &&
+                checkpointPullIsOrdered && checkpointPullReadsOnce &&
+                rosterPromotion.contains("guard authority.document == nil else { return pulled }") &&
+                rosterPromotion.contains("guard isCurrent(capture), authority.isCurrent, let accountID = account?.id,") &&
+                rosterPromotion.contains("CredentialScope(canonicalRemoteAccountID: accountID) == capture.scope,") &&
+                rosterPromotion.contains("self.account?.id == accountID && self.dataKey == key &&") &&
+                rosterPromotion.contains("self.nativeCheckpointGeneration == generation && ProfileStore.shared.activeID == selection &&") &&
+                rosterPromotion.contains("let readback = await self.pullDocVersionedResult(credentialCapture: capture)") &&
                 nativeRestore.contains("ProfileStore.shared.activeID == selectedProfile") &&
                 !sync.contains("awaitLocalHistoryHydrationReset"),
               "VortX owner transitions hydrate only an authenticated native checkpoint for the captured account and profile")

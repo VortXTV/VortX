@@ -554,6 +554,35 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
         precondition(!cancelledJobResumable)
         print("PASS provider-cancelled job is retired from retry admission")
 
+        // The coordinator rebuilds the resolver on every credential revision. For the same account the job
+        // ledger moves over, so the acknowledged ID is polled without a new download, even when TorBox's own
+        // hash for the job does not match the link's.
+        fixture.reset(.init(hash: "provider-derived-hash"))
+        let beforeRebuild = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session,
+                                                 pollInterval: .zero, pollAttempts: 2)
+        do { _ = try await resolve(beforeRebuild); preconditionFailure("pending job must not mint media") }
+        catch { precondition(error as? DebridError == .notReady) }
+        precondition(fixture.snapshot().creates == 1)
+        fixture.ready()
+        let rebuilt = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero,
+                                           jobLedger: beforeRebuild.ledgerForReplacement(apiKey: "fixture-key-a"))
+        let rebuiltHasJob = await rebuilt.hasJob(nzbURL: nzb, knownHash: "fixture-hash")
+        let resumedAfterRebuild = try await rebuilt.resolve(nzbUrl: nzb, knownHash: "fixture-hash", fileMustInclude: nil,
+                                                            fileIdx: 0, episode: .init(season: 2, episode: 34),
+                                                            allowCreate: false)
+        precondition(rebuiltHasJob && resumedAfterRebuild.path == "/fixture-video.mkv"
+                     && fixture.snapshot().creates == 1,
+                     "a rebuilt resolver for the same account must resume the acknowledged job")
+        precondition(beforeRebuild.ledgerForReplacement(apiKey: "fixture-key-b") == nil,
+                     "another account must never receive this account's job ledger")
+        let firstClaim = await beforeRebuild.claimFallbackCreate(nzbURL: nzb, knownHash: "fixture-hash")
+        let claimAfterRebuild = await rebuilt.claimFallbackCreate(nzbURL: nzb, knownHash: "fixture-hash")
+        let otherAccountClaim = await TorBoxUsenetResolver(apiKey: "fixture-key-b", session: session)
+            .claimFallbackCreate(nzbURL: nzb, knownHash: "fixture-hash")
+        precondition(firstClaim && !claimAfterRebuild && otherAccountClaim,
+                     "one fallback download per NZB per account must survive a resolver rebuild")
+        print("PASS a rebuilt same-account resolver keeps job IDs and the one fallback download per NZB")
+
         let secretError = NSError(domain: NSURLErrorDomain, code: -1001,
                                   userInfo: [NSLocalizedDescriptionKey: "secret-fixture https://fixture.invalid/?key=secret-fixture"])
         DebridProbe.log("usenet-cloud", DebridProbe.usenetFailure(secretError))

@@ -323,6 +323,11 @@ check("disk cache settings: unconfirmed offload exposes an honest automatic RAM-
         && P.unavailableDiskCacheState == "Automatic RAM-bounded buffer"
         && P.unavailableDiskCacheAccessibilityHint.contains("unavailable")
         && P.unavailableDiskCacheAccessibilityHint.contains("RAM-bounded"))
+check("disk cache settings: the unavailable footer names VortX Player, not an engine",
+      P.unavailableDiskCacheAccessibilityHint.contains("VortX Player")
+        && !["libmpv", "mpv", "AVPlayer", "KSPlayer", "AetherEngine"].contains {
+            P.unavailableDiskCacheAccessibilityHint.localizedCaseInsensitiveContains($0)
+        })
 check("disk cache settings: dormant nonzero and unlimited preferences cannot appear selected",
       P.presentedDiskCacheSizeSelection(storedBytes: 2 << 30) == nil
         && P.presentedDiskCacheSizeSelection(storedBytes: -1) == nil)

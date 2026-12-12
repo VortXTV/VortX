@@ -1,7 +1,9 @@
 # One Android version catalog for both app flavors and :mpv-seam.
 # Coordinated stable candidate: AGP built-in Kotlin + matching Compose compiler plugin.
-# Gradle 9.7.0 is within KGP 2.4.21's tested Gradle range; AGP 9.4.1 is newer than
-# KGP's published fully-tested AGP maximum (9.3.1), so the hosted composition gate is required.
+# Gradle 9.9.4 is the first release that fixes GHSA-3cfg-jpcr-gfp3 and GHSA-586q-8676-p43g (both
+# critical). It is newer than KGP 2.4.21's fully-tested Gradle maximum (9.7.0; no released KGP is
+# tested past 9.8.1), and AGP 9.5.3 is newer than KGP's fully-tested AGP maximum (9.3.1), so the
+# hosted composition gate is required.
 # compileSdk 37 satisfies current Core/Lifecycle AAR metadata; targetSdk 36 / minSdk 26 stay fixed.
 # Media3 1.11.1 is already selected independently; this wave does not change it.
 # The libmpv AAR is still full-only. Updating the source-built seam's NDK does not rebuild its
@@ -13,26 +15,25 @@
 # Cast/TV/Coil/Work/OkHttp remain plain dependencies in both flavors, never a GPL boundary change.
 
 [versions]
-agp = "9.5.0"
+agp = "9.5.3"
 kotlin = "2.4.21"
 composeBom = "2026.09.00"
 activityCompose = "1.13.0"
 coreKtx = "1.19.1"
 coreSplashscreen = "1.2.0"
-lifecycle = "2.11.0"
+lifecycle = "2.11.1"
 coroutines = "1.11.0"
 media3 = "1.11.1"
 securityCrypto = "1.1.0"
 tink = "1.24.0"
-mpvLibmpv = "1.0.0"
 tvMaterial = "1.1.0"
 tvProvider = "1.1.0"
 coil = "3.6.3"
 work = "2.12.0"
-okhttp = "5.5.0"
+okhttp = "5.5.1"
 smbj = "0.15.0"
 playServicesCast = "23.0.0"
-mediarouter = "1.9.0-rc01"
+mediarouter = "1.9.0"
 junit = "4.13.2"
 androidxTestRunner = "1.7.0"
 androidxTestExtJunit = "1.3.0"
@@ -62,8 +63,6 @@ media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", versi
 media3-exoplayer-hls = { group = "androidx.media3", name = "media3-exoplayer-hls", version.ref = "media3" }
 media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
-
-mpv-libmpv = { group = "dev.jdtech.mpv", name = "libmpv", version.ref = "mpvLibmpv" }
 
 tv-material = { group = "androidx.tv", name = "tv-material", version.ref = "tvMaterial" }
 tv-provider = { group = "androidx.tvprovider", name = "tvprovider", version.ref = "tvProvider" }
