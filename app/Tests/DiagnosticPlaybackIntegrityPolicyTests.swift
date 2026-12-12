@@ -967,8 +967,17 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
                 .components(separatedBy: "\n    private func ").first!
             expect(source.contains("private func hopIfBelowQualityFloor"), "\(path): the quality floor gate exists")
             expect(gate.contains("EpisodicAssetSanityPolicy.qualityVerdict(")
-                   && gate.contains("automatic: !currentPickWasExplicit && !currentPlaybackIsResume"),
-                   "\(path): only automatic picks are checked; a manual pick and a Continue Watching resume are exempt")
+                   && gate.contains("automatic: decodedQualityGateApplies"),
+                   "\(path): only binge picks are checked; a manual pick, a resume and a fresh start are exempt")
+            expect(source.contains("EpisodicAssetSanityPolicy.gatesDecodedQuality(\n            explicitPick: currentPickWasExplicit, resume: currentPlaybackIsResume,\n            inPlayerAdvance: currentEpisodeIsInPlayerAdvance\n        )"),
+                   "\(path): the gate scope is the shared policy over the pick, the resume and the in-player advance")
+            expect(source.contains("@State private var currentEpisodeIsInPlayerAdvance = false")
+                   && !source.contains("currentEpisodeIsInPlayerAdvance = false\n"),
+                   "\(path): a player starts outside the binge, and once it advances in place it stays there")
+            let settleScope = source.components(separatedBy: "private func settleAssetSanityIfPossible").last!
+                .components(separatedBy: "private func recheckParkedAssetAfterTelemetry").first!
+            expect(settleScope.contains("awaitingPicture: decodedQualityGateApplies\n"),
+                   "\(path): only a gated pick waits for the decoded picture before it commits")
             expect(gate.contains("let hasAlternative = !qualityFloorHopUsed && nextUntriedStream() != nil")
                    && gate.contains("qualityFloorHopUsed = true"),
                    "\(path): at most one quality hop per advance")
@@ -1008,5 +1017,18 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
         expect(tvSourceReset.contains("if userInitiated {\n            qualityFloorHopUsed = false")
                && tvEpisodeReset.contains("qualityFloorHopUsed = false"),
                "tvOS: an advance or a manual pick resets the quality hop, never the hop itself")
+        // LC-2: only an episode the player itself advanced to is a binge pick. Watch Now, Random Episode and
+        // Up Next on Home start a fresh player; an audio restart or a retry of the same episode keeps its scope.
+        let playerAdvance = player.components(separatedBy: "private func goToEpisode(").last!
+            .components(separatedBy: "\n    private func ").first!
+        expect(playerAdvance.contains("let advancesEpisode = videoId != curMeta?.videoId")
+               && playerAdvance.contains("if issued, advancesEpisode { currentEpisodeIsInPlayerAdvance = true }"),
+               "iOS/macOS: an issued in-place switch to another episode puts the player in the binge")
+        let tvAdvance = tv.components(separatedBy: "private func play(episode v: CoreVideo").last!
+            .components(separatedBy: "/// FIRST-FRAME COMMIT").first!
+        expect(tvAdvance.contains("let advancesEpisode = v.id != m.videoId")
+               && tvAdvance.components(separatedBy: "pendingAdvance?.issued = true\n").count - 1 == 2
+               && tvAdvance.components(separatedBy: "if advancesEpisode { currentEpisodeIsInPlayerAdvance = true }").count - 1 == 2,
+               "tvOS: both the prepared and the cold issue put the player in the binge")
     }
 }
