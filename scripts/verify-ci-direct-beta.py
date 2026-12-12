@@ -58,7 +58,8 @@ PROTECTED_RELEASES = {
     NATIVE_BETA15_TAG: ("v0.5.6-beta.15-candidate.6", "301", "beta15-candidate-preflight"),
     # Candidate 1 was cancelled and candidate 2 failed its tvOS build. Only candidate 3 can back Build 303.
     NATIVE_058_BETA1_TAG: ("v0.5.8-beta.1-candidate.3", "303", "beta058-1-candidate-preflight"),
-    NATIVE_058_BETA2_TAG: ("v0.5.8-beta.2-candidate.1", "304", "beta058-2-candidate-preflight"),
+    # Candidate 1 was cut from the code before the binge fixes. Only candidate 2 can back Build 304.
+    NATIVE_058_BETA2_TAG: ("v0.5.8-beta.2-candidate.2", "304", "beta058-2-candidate-preflight"),
 }
 NATIVE_BACKUP_CAS_TAGS = (NATIVE_BETA13_TAG, NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)
 NATIVE_ACCOUNT_REGRESSION_TAGS = (NATIVE_BETA14_TAG, NATIVE_BETA15_TAG, *NATIVE_058_TAGS)

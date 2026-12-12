@@ -1277,17 +1277,21 @@ class NativeBeta058Contract(NativeBeta12Contract):
 
 
 class NativeBeta058Beta2Contract(NativeBeta058Contract):
-    """Replay every protected 0.5.8 gate for Build 304 and reject cross-beta receipts."""
+    """Replay every protected 0.5.8 gate for Build 304 and reject cross-beta receipts.
+
+    Candidate 1 was cut from the code before the binge fixes and keeps Build 304. Only candidate 2 backs the tag.
+    """
 
     tag = "v0.5.8-beta.2"
     dispatch_step = "Verify protected Beta 2 artifact-only dispatch"
-    candidate = "v0.5.8-beta.2-candidate.1"
+    candidate = "v0.5.8-beta.2-candidate.2"
     prior = {**NativeBeta058Contract.prior,
-             NativeBeta058Contract.candidate: NativeBeta058Contract.frozen_source}
+             NativeBeta058Contract.candidate: NativeBeta058Contract.frozen_source,
+             "v0.5.8-beta.2-candidate.1": "44375796520459fee7cdf55e4715fa81d0177f0a"}
     frozen_source = None
     build = "304"
     preflight_mode = "beta058-2-candidate-preflight"
-    rejected_candidates = ("2", "3", "4", "9")
+    rejected_candidates = ("1", "3", "4", "9")
 
     def test_beta_1_and_2_require_their_own_dispatch_and_preflight(self):
         for current, other in ((self, NativeBeta058Contract), (NativeBeta058Contract, self)):

@@ -29,11 +29,12 @@ VERIFIER = load("protected_apple_aether", "scripts/verify-protected-apple-aether
 CHECKER = load("ci_direct_beta", "scripts/verify-ci-direct-beta.py")
 SOURCE = "a" * 40
 CANDIDATE = "refs/tags/v0.5.8-beta.1-candidate.3"
-BETA2 = "refs/tags/v0.5.8-beta.2-candidate.1"
+BETA2 = "refs/tags/v0.5.8-beta.2-candidate.2"
 # Earlier candidates retain their own maps even when the hosted checker moves to a new build.
-PRIOR = ("refs/tags/v0.5.8-beta.1-candidate.1", "refs/tags/v0.5.8-beta.1-candidate.2")
+PRIOR = ("refs/tags/v0.5.8-beta.1-candidate.1", "refs/tags/v0.5.8-beta.1-candidate.2",
+         "refs/tags/v0.5.8-beta.2-candidate.1")
 # Unreviewed refs that must fail closed in every gate.
-UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.2",
+UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.3",
               "refs/tags/v0.5.8-beta.2", "refs/tags/v0.5.8-beta.3-candidate.1")
 HISTORICAL = ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
               "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
@@ -233,6 +234,8 @@ class ProtectedResolution(ResolutionCase):
 
     def test_earlier_candidates_keep_their_original_evidence_meaning(self):
         self.assertEqual("refs/tags/" + CHECKER.build_tag("v0.5.8-beta.1"), CANDIDATE)
+        self.assertEqual("refs/tags/" + CHECKER.build_tag("v0.5.8-beta.2"), BETA2)
+        self.assertNotIn("refs/tags/" + CHECKER.build_tag("v0.5.8-beta.2"), PRIOR)
         for previous in PRIOR:
             with self.subTest(ref=previous):
                 receipt = self.resolve(previous, self.GRAPH)
