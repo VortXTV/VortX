@@ -14,7 +14,7 @@ Build 304 for Apple TV, iPhone, iPad, Mac and Android phones, tablets and TVs. T
 - **The player checks picture quality.** When the player moves on to the next episode, at the end of an episode or when you press Next, it checks the picture size against the resolution you were watching. If a file labelled 1080p actually plays at 480p, the player tries one other qualifying source. If none is left, it says why and you can choose another source. Episodes you start with Watch Now, Up Next on Home or Random Episode are not checked, and a 2560x1080 widescreen episode counts as 1080p.
 - **Sync Now handles uploads already in progress.** If an upload is still running when you tap Sync Now, Settings says your changes are still waiting to sync, and the running upload sends them when it finishes.
 - **Pressing Next early on Apple TV keeps a torrent going.** If the next episode's torrent was still getting ready, it keeps the peers it had already found instead of starting again from nothing.
-- **Android sign-in, fixed since beta 1.** Signing in on Android phones and TVs finishes again for accounts whose backup was made on vortx.tv, such as a new account that created or joined a family group there.
+- **Android sign-in, fixed in beta 1.** Signing in on Android phones and TVs finishes again for accounts whose backup was made on vortx.tv, such as a new account that created or joined a family group there.
 
 ## 0.5.8 beta 1 - Subtitle timing, usenet memory and a Top Shelf spotlight - 2026-12-11
 
