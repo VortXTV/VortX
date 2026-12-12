@@ -138,13 +138,21 @@ extension SubtitleLineIndex {
 
 /// "Match a line I heard" (design S3), shown in place of the Timing page's rows. Opened during playback it
 /// shows only the prompt and its Pause control, and no list; once the viewer pauses it lists the subtitle's
-/// lines around the pause with the nearest one in view, the rest coming in as the viewer scrolls. A remote
-/// moves `picker.focus` through the player's press handler; touch and pointer pick a line directly.
+/// lines around the pause with the nearest one in view, the rest coming in as the viewer scrolls. A search box
+/// over the lines lists only those holding the words typed, whatever their case, accents and punctuation, and
+/// keeps the viewer's line in focus while it matches. A remote moves `picker.focus` and types its search
+/// through the player's press handler; touch and pointer search here and pick a line directly.
 struct SubtitleLinePickerView: View {
     let picker: SubtitleLinePicker
     let onPause: @MainActor () -> Void
     let onPick: @MainActor (Int) -> Void
     let onReveal: @MainActor (_ earlier: Bool) -> Void
+
+    #if !os(tvOS)
+    /// The touch and pointer search. It lives here, so the player hands the picker nothing new, and it stays
+    /// while the picker is open.
+    @State private var query = ""
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
@@ -158,6 +166,7 @@ struct SubtitleLinePickerView: View {
                     .foregroundStyle(Theme.Palette.textSecondary)
                 pauseControl
             } else if let list = picker.list {
+                searchControl
                 lines(list)
             } else {
                 ProgressView()
@@ -178,33 +187,117 @@ struct SubtitleLinePickerView: View {
         #endif
     }
 
+    /// The words searched for: the remote's on Apple TV, this view's own elsewhere.
+    private var search: String {
+        #if os(tvOS)
+        picker.query
+        #else
+        query
+        #endif
+    }
+
+    /// The lines listed for the search, and the one to light: on Apple TV the remote's focus, which the
+    /// player's select picks.
+    private var listing: SubtitleLineListing {
+        let listing = picker.listing(query: search)
+        #if os(tvOS)
+        return SubtitleLineListing(lines: listing.lines, focus: picker.focus)
+        #else
+        return listing
+        #endif
+    }
+
+    @ViewBuilder private var searchControl: some View {
+        #if os(tvOS)
+        // A remote types its search through the player; here it is only shown, and nothing takes focus.
+        if SubtitleLineSearch.searches(picker.query) {
+            HStack(spacing: Theme.Space.xs) {
+                Image(systemName: "magnifyingglass")
+                    .accessibilityHidden(true)
+                Text(picker.query)
+                    .lineLimit(1)
+            }
+            .font(Theme.Typography.body)
+            .foregroundStyle(Theme.Palette.textSecondary)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(SubtitleTimingContract.T_LINE_SEARCH.text)
+            .accessibilityValue(picker.query)
+        }
+        #else
+        HStack(spacing: Theme.Space.xs) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .accessibilityHidden(true)
+            TextField(SubtitleTimingContract.T_LINE_SEARCH.text, text: $query)
+                .textFieldStyle(.plain)
+                .font(Theme.Typography.body)
+                .foregroundStyle(Theme.Palette.textPrimary)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .submitLabel(.search)
+                #endif
+                .accessibilityLabel(SubtitleTimingContract.T_LINE_SEARCH.text)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(Theme.Palette.textSecondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(SubtitleTimingContract.T_LINE_SEARCH_CLEAR.text)
+            }
+        }
+        .padding(.leading, Theme.Space.md)
+        .padding(.trailing, Theme.Space.xs)
+        .frame(minHeight: 40)
+        .background(Theme.Palette.surface2, in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
+        #endif
+    }
+
     private func lines(_ list: SubtitleLineList) -> some View {
-        ScrollViewReader { proxy in
+        let listing = listing
+        let searching = SubtitleLineSearch.searches(search)
+        let findsNothing = searching && listing.lines.isEmpty
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(picker.shown, id: \.self) { index in
-                        line(list.cues[index].text, index: index)
+                    if findsNothing {
+                        Text(SubtitleTimingContract.T_LINE_NO_MATCH.text)
+                            .font(Theme.Typography.body)
+                            .foregroundStyle(Theme.Palette.textSecondary)
+                            .padding(.horizontal, Theme.Space.md)
+                            .padding(.vertical, Theme.Space.xs)
+                    }
+                    ForEach(listing.lines, id: \.self) { index in
+                        line(list.cues[index].text, index: index, focused: index == listing.focus)
                             .id(index)
-                            .onAppear { revealPast(index, count: list.cues.count) }
+                            // Under a search the list stays as it is: no lines come in past its edges.
+                            .onAppear { if !searching { revealPast(index, count: list.cues.count) } }
                     }
                 }
             }
-            .onAppear { scroll(proxy, to: picker.focus) }
-            .onValueChange(of: picker.focus) { focus in scroll(proxy, to: focus) }
+            .onAppear { scroll(proxy, to: listing.focus) }
+            .onValueChange(of: listing.focus) { focus in scroll(proxy, to: focus) }
             // Lines added above keep the ones in view where they were; a focus that moved above them leads.
             .onValueChange(of: picker.shown.lowerBound) { old, new in
                 guard new < old else { return }
-                if let focus = picker.focus, focus < old {
+                if let focus = listing.focus, focus < old {
                     proxy.scrollTo(focus, anchor: .center)
                 } else {
                     proxy.scrollTo(old, anchor: .top)
                 }
             }
+            .onValueChange(of: findsNothing) { none in
+                if none { announce(SubtitleTimingContract.T_LINE_NO_MATCH.text) }
+            }
         }
     }
 
-    @ViewBuilder private func line(_ text: String, index: Int) -> some View {
-        let focused = index == picker.focus
+    @ViewBuilder private func line(_ text: String, index: Int, focused: Bool) -> some View {
         #if os(tvOS)
         lineLabel(text, focused: focused)
         #else
@@ -228,6 +321,7 @@ struct SubtitleLinePickerView: View {
             .background(focused ? Theme.Palette.accent : Color.clear,
                         in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
             .contentShape(Rectangle())
+            .accessibilityAddTraits(focused ? .isSelected : [])
     }
 
     /// The first or last line shown came into view: show more past it.
@@ -242,6 +336,15 @@ struct SubtitleLinePickerView: View {
     private func scroll(_ proxy: ScrollViewProxy, to focus: Int?) {
         guard let focus else { return }
         proxy.scrollTo(focus, anchor: .center)
+    }
+
+    /// Says `text` to VoiceOver as it appears: a line of text alone is read only once it is reached.
+    private func announce(_ text: String) {
+        #if os(macOS)
+        AccessibilityNotification.Announcement(text).post()
+        #else
+        UIAccessibility.post(notification: .announcement, argument: text)
+        #endif
     }
 }
 
@@ -365,9 +468,9 @@ private struct SubtitleToolChip: View {
 // MARK: - Own subtitle file (design S6, task A9)
 
 #if os(iOS) || os(macOS)
-/// A viewer's own subtitle file: the system file picker the subtitle list's last row opens and, on Mac, a file
-/// dropped onto the player window. Cancelling the picker changes nothing; a picker that cannot hand over its
-/// file passes nil. Reading the file, and every check on it, belongs to `ViewerSubtitleFile`.
+/// A viewer's own subtitle file: the system file picker the subtitle list's last row opens, or a file dropped
+/// onto the player. Cancelling the picker changes nothing; a picker or a drop that cannot hand over its file
+/// passes nil. Reading the file, and every check on it, belongs to `ViewerSubtitleFile`.
 struct ViewerSubtitleFileTargets: ViewModifier {
     @Binding var isPicking: Bool
     let onFile: @MainActor (URL?) -> Void
@@ -384,13 +487,35 @@ struct ViewerSubtitleFileTargets: ViewModifier {
                         }
                     }
             }
-            #if os(macOS)
+            #if os(iOS)
+            // From Files or another app on iPhone and iPad the drop hands over a copy that lasts only as long as
+            // the drop, so the app keeps its own, within the bound.
+            .dropDestination(for: ViewerSubtitleDrop.self) { drops, _ in
+                guard let drop = drops.first else { return false }
+                onFile(drop.url)
+                return true
+            }
+            #elseif os(macOS)
             .dropDestination(for: URL.self) { urls, _ in
                 guard let url = urls.first, url.isFileURL else { return false }
                 onFile(url)
                 return true
             }
             #endif
+    }
+}
+#endif
+
+#if os(iOS)
+/// A file dropped onto the player on iPhone and iPad: only a file, never a link, kept by
+/// `ViewerSubtitleFile.keepDropped` while the drop's own copy still exists. Nil when it could not be kept.
+struct ViewerSubtitleDrop: Transferable {
+    let url: URL?
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .data) { received in
+            ViewerSubtitleDrop(url: ViewerSubtitleFile.keepDropped(received.file))
+        }
     }
 }
 #endif

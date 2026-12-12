@@ -255,6 +255,62 @@ private func storedZip() -> Data {
           "a missing file is refused")
 }
 
+// MARK: - A dropped file (iPhone and iPad)
+
+/// Another app's copy of a dropped file lasts only as long as the drop: the app keeps its own copy, at most one
+/// byte past the bound, under the file's own name, and drops it once read. A picked file is never removed.
+@MainActor private func droppedFilesAreKeptWithinTheBoundAndRemovedOnceRead() async {
+    let folder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("viewer-subtitle-drop-test-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let small = folder.appendingPathComponent("Episode 1.en.srt")
+    let big = folder.appendingPathComponent("big.srt")
+    try? Sample.data(Sample.srt).write(to: small)
+    try? Data(repeating: 0x41, count: Sample.max + 4096).write(to: big)
+
+    check(ViewerSubtitleFile.keepDropped(URL(string: "https://example.com/a.srt")!) == nil,
+          "a dropped web address is never fetched")
+    check(ViewerSubtitleFile.keepDropped(folder) == nil, "a dropped folder is refused")
+    check(ViewerSubtitleFile.keepDropped(folder.appendingPathComponent("missing.srt")) == nil,
+          "a dropped file that is gone is refused")
+
+    guard let kept = ViewerSubtitleFile.keepDropped(small) else {
+        check(false, "a dropped file is kept")
+        return
+    }
+    let drops = ViewerSubtitleFile.dropFolder.standardizedFileURL.path
+    check(kept.standardizedFileURL.path.hasPrefix(drops + "/"), "the copy is in the app's own drop folder")
+    check(kept.lastPathComponent == "Episode 1.en.srt", "the copy keeps the file's name")
+    check((try? Data(contentsOf: kept)) == Sample.data(Sample.srt), "the copy holds the dropped bytes")
+    check(FileManager.default.fileExists(atPath: small.path), "the dropped file itself is left alone")
+
+    guard let second = ViewerSubtitleFile.keepDropped(big) else {
+        check(false, "a big dropped file is kept up to the bound")
+        return
+    }
+    check(!FileManager.default.fileExists(atPath: kept.path), "a new drop clears an earlier copy")
+    check((try? Data(contentsOf: second))?.count == Sample.max + 1, "no more than one byte past the bound is copied")
+    let tooBig = await ViewerSubtitleFile.open(second, permitsUse: { true })
+    check(tooBig.failure == .tooBig, "a dropped file past the bound is refused as too big")
+    check(!FileManager.default.fileExists(atPath: second.path), "the copy is removed once read")
+
+    guard let third = ViewerSubtitleFile.keepDropped(small) else {
+        check(false, "a dropped file is kept again")
+        return
+    }
+    let opened = await ViewerSubtitleFile.open(third, permitsUse: { true })
+    check(opened.loaded?.title == "Episode 1.en.srt", "the dropped file is named by its own name")
+    check(!FileManager.default.fileExists(atPath: third.path), "the copy is removed once read")
+    let picked = await ViewerSubtitleFile.open(small, permitsUse: { true })
+    check(picked.loaded != nil && FileManager.default.fileExists(atPath: small.path), "a picked file is never removed")
+}
+
+private extension Result where Success == ViewerSubtitleFile.Loaded, Failure == ViewerSubtitleFile.Failure {
+    var loaded: ViewerSubtitleFile.Loaded? { if case .success(let value) = self { value } else { nil } }
+    var failure: ViewerSubtitleFile.Failure? { if case .failure(let value) = self { value } else { nil } }
+}
+
 // MARK: - Source contract: an own file never reaches the community
 
 private func source(_ url: URL) -> String {
@@ -310,7 +366,7 @@ private func ownFileStaysOutOfTheCommunity(pool: String, surfaces: [String]) -> 
 
 @main
 enum ViewerSubtitleFileTests {
-    @MainActor static func main() {
+    @MainActor static func main() async {
         group("SRT, VTT and ASS are emitted as plain SRT", srtVttAndAssBecomePlainSRT)
         group("an ASS file's fonts and pictures never reach the player", assReferencesNeverReachThePlayer)
         group("archives, pages, empty and unknown files are refused", archivesPagesAndJunkAreRefused)
@@ -321,6 +377,10 @@ enum ViewerSubtitleFileTests {
         group("the subtitle is named by its file name", theTitleIsTheFileName)
         group("the file is usable only while its title plays", theFileEndsWithItsTitle)
         group("only local files are read, within the bound", onlyLocalFilesAreReadWithinTheBound)
+        let before = failures
+        await droppedFilesAreKeptWithinTheBoundAndRemovedOnceRead()
+        print(failures == before ? "PASS  a dropped file is kept within the bound and removed once read"
+              : "FAIL  a dropped file is kept within the bound and removed once read (group)")
         group("an own file never reaches the community", ownFilesNeverReachTheCommunity)
         print("viewer subtitle file: \(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)

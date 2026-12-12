@@ -7,11 +7,13 @@ coordinator the same way. Source checks only; no compiler, simulator or network.
 - Neither contains the removed "Auto-align" rows.
 - Both renderers draw status rows as status rows: not capitalised, up to two lines, never focusable.
 - Both host the two hand tools (design S3): the line picker inside the Timing page of the options panel or
-  sheet, as a lazy list; the ear bar over the picture, outside every panel and sheet, with no dimming layer,
-  and on Apple TV as one control the remote's press handler drives (nothing in it takes focus).
-- A viewer's own file (design S6): iPhone, iPad and Mac add it from the last row of the subtitle list (and on
-  Mac by a drop) and mount it as kind `.file` with no community gate; Apple TV has no file picker and shows the
-  information row instead.
+  sheet, as a lazy list with a search box over it on iPhone, iPad and Mac (on Apple TV the search is only
+  shown, and nothing in the picker takes focus); the ear bar over the picture, outside every panel and sheet,
+  with no dimming layer, and on Apple TV as one control the remote's press handler drives.
+- A viewer's own file (design S6): iPhone, iPad and Mac add it from the last row of the subtitle list or by a
+  drop (iPhone and iPad keep a bounded private copy of the dropped file, Mac takes the file's own address) and
+  mount it as kind `.file` with no community gate; Apple TV has no file picker and shows the information row
+  instead.
 - "Automatic subtitle timing" (design S1 and 5.9, task A10): both players hand the coordinator the stored
   setting (`TrackPreferences.autoSubtitleTiming`) and the remote `subtitleSync` gate; the iPhone, iPad and Mac
   settings and the Apple TV settings (VortX and VortX Lite share that file) offer it right after "Prefer add-on
@@ -59,6 +61,8 @@ TV_LIST = ('            var rows = [OptionRow(label: String(localized: "Subtitle
            "        case .subtitleLanguage:\n")
 OWN_FILE_TARGETS = "struct ViewerSubtitleFileTargets: ViewModifier {"
 LINE_PICKER = "struct SubtitleLinePickerView: View {"
+LINE_SEARCH = "@ViewBuilder private var searchControl: some View {"
+DROP = "struct ViewerSubtitleDrop: Transferable {"
 EAR_BAR = "struct SubtitleEarTimingBar: View {"
 TV_PANEL = "private var optionsPanel: some View {"
 IOS_SHEET = "private func selectionSheet(_ p: Panel) -> some View {"
@@ -226,10 +230,37 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         picker = declaration(views, LINE_PICKER)
         lazy = picker.find("LazyVStack(")
         self.assertGreaterEqual(lazy, 0, "the line list is lazy")
-        self.assertGreater(picker.find("ForEach(picker.shown", lazy), lazy, "the lines are built inside the lazy stack")
+        self.assertGreater(picker.find("ForEach(listing.lines", lazy), lazy, "the lines are built inside the lazy stack")
         self.assertFalse_in("ForEach(list.cues", picker, "never every line at once")
+        self.assertTrue_in("picker.listing(query:", picker, "the lines listed are the shared search's")
         self.assertTrue_in("SubtitleLinePickerView(", declaration(self.tv, TV_PANEL), "TV: inside the options panel")
         self.assertTrue_in("SubtitleLinePickerView(", declaration(self.ios, IOS_SHEET), "iOS: inside the sheet")
+
+    def test_the_line_picker_searches_its_lines(self):
+        picker = declaration(read(VIEWS), LINE_PICKER)
+        search = declaration(picker, LINE_SEARCH)
+        start = search.find("#if os(tvOS)")
+        middle = search.find("#else", start)
+        end = search.rfind("#endif")  # the touch form holds an #if of its own
+        self.assertGreaterEqual(start, 0, "the search has an Apple TV form")
+        self.assertGreater(middle, start)
+        self.assertGreater(end, middle)
+        tv, touch = search[start:middle], search[middle:end]
+        for focusable in ["TextField(", "Button(", ".focusable(", ".focused(", "FocusState"]:
+            self.assertFalse_in(focusable, tv, f"the Apple TV search uses {focusable}")
+        self.assertTrue_in("picker.query", tv, "Apple TV shows the search a remote typed")
+        self.assertTrue_in("TextField(SubtitleTimingContract.T_LINE_SEARCH.text, text: $query)", touch)
+        self.assertTrue_in(".accessibilityLabel(SubtitleTimingContract.T_LINE_SEARCH.text)", touch)
+        self.assertTrue_in(".accessibilityLabel(SubtitleTimingContract.T_LINE_SEARCH_CLEAR.text)", touch)
+        self.assertTrue_in(".autocorrectionDisabled()", touch, "names and made-up words are never corrected")
+        state = picker.find("@State private var query")
+        self.assertGreaterEqual(state, 0, "touch and pointer keep their search in the view")
+        self.assertGreater(state, picker.rfind("#if !os(tvOS)", 0, state), "no search state on Apple TV")
+        self.assertTrue_in("SubtitleTimingContract.T_LINE_NO_MATCH.text", picker, "a search with no match says so")
+        self.assertTrue_in(".isSelected", picker, "VoiceOver hears which line is in focus")
+        self.assertTrue_in("if !searching { revealPast(", picker, "no lines are added under a search")
+        for name, text in (("PlayerScreen.swift", self.ios), ("TVPlayerView.swift", self.tv)):
+            self.assertFalse_in("T_LINE_SEARCH", text, f"{name}: the picker's words stay in the picker")
 
     def test_the_ear_bar_is_over_the_picture_outside_every_panel(self):
         for name, text, panel, body in (("PlayerScreen.swift", self.ios, IOS_SHEET, IOS_BODY),
@@ -288,10 +319,22 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         self.assertGreater(views.rfind("#if os(iOS) || os(macOS)", 0, views.find(OWN_FILE_TARGETS)),
                            views.rfind("#endif", 0, views.find(OWN_FILE_TARGETS)), "no picker on Apple TV")
         self.assertTrue_in(".fileImporter(isPresented: $isPicking", targets)
-        mac = targets.find("#if os(macOS)")
-        self.assertGreaterEqual(mac, 0, "Mac takes a drop")
-        self.assertTrue_in(".dropDestination(for: URL.self)", targets[mac:])
-        self.assertTrue_in("url.isFileURL", targets[mac:], "a dropped web address is never fetched")
+        touch = targets.find("#if os(iOS)")
+        mac = targets.find("#elseif os(macOS)", touch)
+        end = targets.find("#endif", mac)
+        self.assertGreaterEqual(touch, 0, "iPhone and iPad take a drop")
+        self.assertGreater(mac, touch, "Mac takes a drop")
+        self.assertGreater(end, mac)
+        self.assertTrue_in(".dropDestination(for: ViewerSubtitleDrop.self)", targets[touch:mac])
+        self.assertTrue_in("onFile(drop.url)", targets[touch:mac], "a drop that cannot be kept says why")
+        self.assertTrue_in(".dropDestination(for: URL.self)", targets[mac:end])
+        self.assertTrue_in("url.isFileURL", targets[mac:end], "a dropped web address is never fetched")
+        drop = declaration(views, DROP)
+        self.assertGreater(views.find(DROP), views.rfind("#if os(iOS)", 0, views.find(DROP)), "the drop is iOS only")
+        self.assertTrue_in("FileRepresentation(importedContentType: .data)", drop, "only a file is taken, never a link")
+        self.assertTrue_in("ViewerSubtitleFile.keepDropped(", drop, "the dropped file is kept within the bound")
+        for fetch in ["URLSession", "Data(contentsOf", "URL.self"]:
+            self.assertFalse_in(fetch, drop, f"a drop never fetches: {fetch}")
 
     def test_apple_tv_explains_own_files(self):
         rows = between(self.tv, TV_LIST)
