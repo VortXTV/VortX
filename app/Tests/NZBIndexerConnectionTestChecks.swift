@@ -138,7 +138,7 @@ private actor FixtureIndexer {
             check(outcome.isSuccess == (outcome.key == "working"), "\(outcome.key) success flag")
         }
         let keys = Set(outcomes.map(\.key))
-        let outcomeCopy = Set(copy.keys.filter { !$0.hasPrefix("capabilities") && !["timeTaken", "button", "running"].contains($0) })
+        let outcomeCopy = Set(copy.keys.filter { !$0.hasPrefix("capabilities") && !["timeTaken", "button", "running", "hint", "note"].contains($0) })
         check(keys == outcomeCopy, "every outcome has copy and every copy line has an outcome")
         for (capabilities, key) in [(both, "capabilitiesBoth"), (.init(movieSearch: true, tvSearch: false), "capabilitiesMovieOnly"),
                                     (.init(movieSearch: false, tvSearch: true), "capabilitiesTvOnly"),
@@ -147,6 +147,8 @@ private actor FixtureIndexer {
         }
         check(NZBIndexerConnectionTest.buttonTitle == copy["button"] as? String, "button title")
         check(NZBIndexerConnectionTest.runningTitle == copy["running"] as? String, "running title")
+        check(NZBIndexerConnectionTest.buttonHint == copy["hint"] as? String, "button hint")
+        check(NZBIndexerConnectionTest.requestNote == copy["note"] as? String, "request note")
         let template = copy["timeTaken"] as? String ?? ""
         for raw in durations {
             guard let pair = raw as? [Any], let ms = pair.first as? Int, let seconds = pair.last as? String else { throw FixtureError.bad("\(raw)") }

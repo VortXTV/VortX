@@ -89,7 +89,9 @@
     "capabilitiesNeither": "Movie and TV searches aren't listed, so results may be limited.",
     "timeTaken": "Time taken: {seconds} seconds.",
     "button": "Test connection",
-    "running": "Testing…"
+    "running": "Testing…",
+    "hint": "Checks the address and API key without saving them.",
+    "note": "A test uses up to two of the indexer's API requests."
   },
   "durations": [
     [0, "0.1"], [49, "0.1"], [149, "0.1"], [150, "0.2"], [420, "0.4"], [999, "1.0"], [1049, "1.0"], [1050, "1.1"], [12345, "12.3"], [20000, "20.0"]

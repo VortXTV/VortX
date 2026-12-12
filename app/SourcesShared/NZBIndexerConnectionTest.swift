@@ -15,6 +15,8 @@ enum NZBIndexerConnectionTest {
     static let timeout: TimeInterval = 20
     static let buttonTitle = "Test connection"
     static let runningTitle = "Testing…"
+    static let buttonHint = "Checks the address and API key without saving them."
+    static let requestNote = "A test uses up to two of the indexer's API requests."
 
     enum Step: String, Sendable { case caps, search }
     enum TransportFailure: String, Sendable, Equatable { case timedOut, unreachable, insecure, redirected, tooLarge }

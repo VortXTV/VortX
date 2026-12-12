@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Shared iOS/tvOS/macOS editor.  Endpoint metadata and the API key both remain Keychain-only;
 /// this screen intentionally has no AppStorage fields and never renders a saved key.
@@ -43,7 +46,14 @@ private struct NZBIndexerEditor: View {
     let scope: NZBIndexerStore.Scope
     let config: NZBIndexerConfig; let saved: () -> Void
     @State private var name = ""; @State private var endpoint = ""; @State private var apiKey = ""; @State private var enabled = true; @State private var error: String?
+    @State private var testing = false
+    @State private var testReport: NZBIndexerConnectionTest.Report?
+    @State private var testedDraft: TestedDraft?
+    @State private var testTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
+    /// What a shown result was measured against. Editing the address or key hides a result that no longer applies;
+    /// the key is kept only as its in-memory hash.
+    private struct TestedDraft: Equatable { let endpoint: String; let typedKey: Int }
     init(config: NZBIndexerConfig, scope: NZBIndexerStore.Scope, saved: @escaping () -> Void) { self.config = config; self.scope = scope; self.saved = saved; _name = State(initialValue: config.name); _endpoint = State(initialValue: config.endpoint); _enabled = State(initialValue: config.enabled) }
     var body: some View {
         NavigationStack { Form {
@@ -51,6 +61,7 @@ private struct NZBIndexerEditor: View {
             Text("Leave the API key blank to keep the existing saved key.").font(.footnote).foregroundStyle(.secondary)
             Toggle("Enabled", isOn: $enabled)
             if let error { Text(error).foregroundStyle(.red) }
+            testSection
             if NZBIndexerStore.load(scope: scope).indexers.contains(where: { $0.id == config.id }) {
                 Button("Remove indexer", role: .destructive) { guard NZBIndexerStore.isCurrent(scope), NZBIndexerStore.remove(indexerID: config.id, scope: scope) != nil else { error = "Could not remove this indexer."; return }; apiKey = ""; CoreBridge.shared.nzbIndexerConfigurationDidChange(); saved(); dismiss() }
             }
@@ -58,6 +69,8 @@ private struct NZBIndexerEditor: View {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { apiKey = ""; dismiss() } }
             ToolbarItem(placement: .confirmationAction) { Button("Save") { save() } }
         }}
+        // Closing the editor (Cancel, Save, Remove or a swipe) stops a test that is still waiting on the indexer.
+        .onDisappear { testTask?.cancel() }
         #if os(macOS)
         // A macOS sheet sizes to its content, and a Form in a NavigationStack has none: give it a real size.
         .formStyle(.grouped)
@@ -72,6 +85,48 @@ private struct NZBIndexerEditor: View {
         guard NZBIndexerStore.save(next, apiKey: apiKey.isEmpty ? nil : apiKey, scope: scope) != nil else { error = "Could not securely save this indexer."; return }
         apiKey = ""; CoreBridge.shared.nzbIndexerConfigurationDidChange(); saved(); dismiss()
     }
+    /// Test connection: never disabled while running, so Apple TV focus stays on it; a second press is ignored.
+    @ViewBuilder private var testSection: some View {
+        Section {
+            Button { startTest() } label: {
+                HStack(spacing: 12) {
+                    Label(testing ? NZBIndexerConnectionTest.runningTitle : NZBIndexerConnectionTest.buttonTitle,
+                          systemImage: "checkmark.seal")
+                    if testing { Spacer(); ProgressView() }
+                }
+            }
+            .accessibilityHint(NZBIndexerConnectionTest.buttonHint)
+            if let testReport, testedDraft == currentDraft { NZBIndexerTestResultRow(report: testReport) }
+        } footer: {
+            Text(NZBIndexerConnectionTest.requestNote)
+        }
+    }
+    private var currentDraft: TestedDraft { TestedDraft(endpoint: endpoint, typedKey: apiKey.hashValue) }
+    private func startTest() {
+        guard !testing else { return }
+        guard NZBIndexerStore.isCurrent(scope) else { error = "The active account or profile changed. Reopen this page."; return }
+        let typed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A blank key on a saved indexer tests the saved key: read for the request only, never shown or kept.
+        let key = typed.isEmpty ? (NZBIndexerStore.apiKey(for: config.id, scope: scope) ?? "") : typed
+        let address = endpoint
+        let draft = currentDraft
+        testing = true; testReport = nil; error = nil
+        testTask = Task { @MainActor in
+            defer { testing = false }
+            guard let report = try? await NZBIndexerConnectionTest.run(endpoint: address, apiKey: key) else { return }
+            testReport = report; testedDraft = draft
+            Self.announce(NZBIndexerConnectionTest.spokenSummary(report))
+        }
+    }
+    /// VoiceOver reads the result as soon as it arrives, wherever focus is.
+    private static func announce(_ text: String) {
+        #if os(macOS)
+        AccessibilityNotification.Announcement(text).post()
+        #else
+        if #available(iOS 17.0, tvOS 17.0, *) { AccessibilityNotification.Announcement(text).post() }
+        else { UIAccessibility.post(notification: .announcement, argument: text) }
+        #endif
+    }
     @ViewBuilder private var endpointField: some View {
         #if os(iOS) || os(tvOS)
         TextField("HTTPS API endpoint", text: $endpoint).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -84,6 +139,34 @@ private struct NZBIndexerEditor: View {
         SecureField("API key", text: $apiKey).textInputAutocapitalization(.never).autocorrectionDisabled()
         #else
         SecureField("API key", text: $apiKey)
+        #endif
+    }
+}
+
+/// The test's answer: what happened in plain words, what the indexer can search, and how long it took.
+private struct NZBIndexerTestResultRow: View {
+    let report: NZBIndexerConnectionTest.Report
+    var body: some View {
+        let success = report.outcome.isSuccess
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(success ? Color.green : Color.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(NZBIndexerConnectionTest.headline(report.outcome))
+                if let capabilities = report.outcome.capabilities {
+                    Text(NZBIndexerConnectionTest.capabilitiesLine(capabilities)).font(.footnote).foregroundStyle(.secondary)
+                }
+                if let elapsed = report.elapsedMilliseconds {
+                    Text(NZBIndexerConnectionTest.timeTaken(milliseconds: elapsed)).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(NZBIndexerConnectionTest.spokenSummary(report))
+        #if os(tvOS)
+        // Lets the Apple TV remote (and VoiceOver) move onto the result to read it again.
+        .focusable()
         #endif
     }
 }
