@@ -1270,6 +1270,130 @@ struct PreparedEpisodeRetentionPolicyTests {
             "a retained HTTP value gets no near credits keep warm"
         )
 
+        // A retained HTTP link whose final URL the advance may hand to the player gets one small refresh inside
+        // the last 150 s, so that URL is minutes old at the advance, not most of an episode old.
+        expect(PreparedEpisodeAttemptPolicy.transportRefreshRemainingSeconds == 150,
+               "the near credits transport refresh window is the last 150 s")
+        expect(PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: 850, duration: 1_000)
+                   && !PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: 849, duration: 1_000)
+                   && !PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: .nan, duration: 1_000)
+                   && PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: 300, duration: 0)
+                   && !PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: 299, duration: 0),
+               "the window opens 150 s before the end, or at the five minute gate without a duration")
+        var refreshHTTP = PreparedEpisodeAttemptPolicy()
+        let refreshFirst = refreshHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 1_600, duration: 3_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshHTTP, refreshFirst, succeeded: true, now: 10)
+        let refreshTransport = refreshHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 2_260, duration: 3_000, now: 2_250, retainedRefreshesTransport: true
+        )
+        expect(
+            refreshTransport?.refreshesReadyValue == true && refreshTransport?.nearCredits == false,
+            "the 75 percent re-warm of an HTTP link runs as before"
+        )
+        _ = completeIfLaunched(&refreshHTTP, refreshTransport, succeeded: true, now: 2_260)
+        expect(
+            refreshHTTP.evaluate(
+                targetEpisodeID: "show:1:2", position: 2_849, duration: 3_000, now: 2_849, retainedRefreshesTransport: true
+            ) == nil,
+            "nothing more runs before the last 150 s"
+        )
+        let refreshCredits = refreshHTTP.evaluate(
+            targetEpisodeID: "show:1:2", position: 2_850, duration: 3_000, now: 2_850, retainedRefreshesTransport: true
+        )
+        expect(
+            refreshCredits?.refreshesReadyValue == true && refreshCredits?.nearCredits == true
+                && refreshCredits?.sequence == 3,
+            "inside the last 150 s the retained link is refreshed in place once, as a small near credits read"
+        )
+        expect(
+            completeIfLaunched(&refreshHTTP, refreshCredits, succeeded: true, now: 2_852) == .ready
+                && refreshHTTP.readyAt == 2_852,
+            "a completed refresh renews the retained value"
+        )
+        expect(
+            refreshHTTP.evaluate(
+                targetEpisodeID: "show:1:2", position: 2_900, duration: 3_000, now: 2_900, retainedRefreshesTransport: true
+            ) == nil
+                && refreshHTTP.evaluate(
+                    targetEpisodeID: "show:1:2", position: 2_990, duration: 3_000, now: 2_990,
+                    retainedRefreshesTransport: true
+                ) == nil,
+            "then nil on every later tick: exactly one refresh per target"
+        )
+
+        var refreshMissed = PreparedEpisodeAttemptPolicy()
+        let refreshMissedFirst = refreshMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 1_600, duration: 3_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshMissed, refreshMissedFirst, succeeded: true, now: 10)
+        let refreshMissedTransport = refreshMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 2_260, duration: 3_000, now: 2_250, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshMissed, refreshMissedTransport, succeeded: true, now: 2_260)
+        let refreshMissedCredits = refreshMissed.evaluate(
+            targetEpisodeID: "show:1:2", position: 2_860, duration: 3_000, now: 2_860, retainedRefreshesTransport: true
+        )
+        expect(
+            completeIfLaunched(&refreshMissed, refreshMissedCredits, succeeded: false, now: 2_870) == .keptPrevious
+                && refreshMissed.ready && refreshMissed.readyAt == 2_260
+                && refreshMissed.evaluate(
+                    targetEpisodeID: "show:1:2", position: 2_900, duration: 3_000, now: 2_900,
+                    retainedRefreshesTransport: true
+                ) == nil,
+            "a refresh that proves nothing keeps the retained value and is not retried"
+        )
+
+        var refreshSeek = PreparedEpisodeAttemptPolicy()
+        let refreshSeekFirst = refreshSeek.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshSeek, refreshSeekFirst, succeeded: true, now: 10)
+        let refreshSeekCredits = refreshSeek.evaluate(
+            targetEpisodeID: "show:1:2", position: 950, duration: 1_000, now: 600, retainedRefreshesTransport: true
+        )
+        expect(
+            refreshSeekCredits?.refreshesReadyValue == true && refreshSeekCredits?.nearCredits == true,
+            "a viewer who seeks straight into the credits gets one re-warm that is also the refresh"
+        )
+        _ = completeIfLaunched(&refreshSeek, refreshSeekCredits, succeeded: true, now: 605)
+        expect(
+            refreshSeek.evaluate(
+                targetEpisodeID: "show:1:2", position: 960, duration: 1_000, now: 610, retainedRefreshesTransport: true
+            ) == nil,
+            "no second refresh follows it"
+        )
+
+        var refreshFresh = PreparedEpisodeAttemptPolicy()
+        let refreshFreshFirst = refreshFresh.evaluate(
+            targetEpisodeID: "show:1:2", position: 860, duration: 1_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshFresh, refreshFreshFirst, succeeded: true, now: 20)
+        expect(
+            refreshFresh.evaluate(
+                targetEpisodeID: "show:1:2", position: 870, duration: 1_000, now: 30, retainedRefreshesTransport: true
+            ) == nil
+                && refreshFresh.evaluate(
+                    targetEpisodeID: "show:1:2", position: 990, duration: 1_000, now: 150,
+                    retainedRefreshesTransport: true
+                ) == nil,
+            "a link resolved moments before the window is already fresh and is not resolved again"
+        )
+
+        var refreshDead = PreparedEpisodeAttemptPolicy()
+        let refreshDeadFirst = refreshDead.evaluate(
+            targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedRefreshesTransport: true
+        )
+        _ = completeIfLaunched(&refreshDead, refreshDeadFirst, succeeded: true, now: 10)
+        refreshDead.retainedValueDied()
+        expect(
+            refreshDead.evaluate(
+                targetEpisodeID: "show:1:2", position: 900, duration: 1_000, now: 900, retainedRefreshesTransport: true
+            ) == nil,
+            "a dead retained link gets no refresh"
+        )
+
         var keepWarmSeek = PreparedEpisodeAttemptPolicy()
         let seekFirst = keepWarmSeek.evaluate(
             targetEpisodeID: "show:1:2", position: 400, duration: 1_000, now: 0, retainedIsRawTorrent: true

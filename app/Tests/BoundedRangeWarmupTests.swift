@@ -9,6 +9,7 @@ private final class WarmupRedirectProbeURLProtocol: URLProtocol, @unchecked Send
         let authorization: String?
         let proxyAuthorization: String?
         let privateHeader: String?
+        let userAgent: String?
     }
 
     private static let lock = NSLock()
@@ -34,7 +35,8 @@ private final class WarmupRedirectProbeURLProtocol: URLProtocol, @unchecked Send
             cookie: targetHeaders["cookie"],
             authorization: targetHeaders["authorization"],
             proxyAuthorization: targetHeaders["proxy-authorization"],
-            privateHeader: targetHeaders["x-addon-private"]
+            privateHeader: targetHeaders["x-addon-private"],
+            userAgent: targetHeaders["user-agent"]
         )
     }
 
@@ -67,7 +69,8 @@ private final class WarmupRedirectProbeURLProtocol: URLProtocol, @unchecked Send
                 httpVersion: "HTTP/1.1",
                 headerFields: [
                     "Content-Length": "4",
-                    "Content-Range": "bytes 0-3/4"
+                    "Content-Range": "bytes 0-3/4",
+                    "Content-Type": "video/x-matroska"
                 ]
             )!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -120,6 +123,7 @@ private final class WarmupTailProbeURLProtocol: URLProtocol, @unchecked Sendable
 
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "warmup-tail.test" || request.url?.host == "warmup-prefix.test"
+            || request.url?.host == "warmup-whole.test"
     }
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest {
@@ -135,6 +139,17 @@ private final class WarmupTailProbeURLProtocol: URLProtocol, @unchecked Sendable
         Self.lock.lock()
         Self.lastRange = range
         Self.lock.unlock()
+        if url.host == "warmup-whole.test" {
+            // A server that ignores Range and answers the whole file.
+            let whole = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
+                "Content-Length": String(Self.fileLength),
+                "Content-Type": "application/octet-stream"
+            ])!
+            client?.urlProtocol(self, didReceive: whole, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(repeating: 0x2A, count: Self.fileLength))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         var start = 0
         var end = 99
         if url.host == "warmup-tail.test", let range, range.hasPrefix("bytes=") {
@@ -334,6 +349,22 @@ private enum BoundedRangeWarmupTests {
                 && crossOrigin?.httpShouldHandleCookies == false,
             "cross-origin redirect strips private, cookie and authorization-like state"
         )
+
+        // FFmpeg sends its user agent on every hop. The warm does too, so a resolver behind the redirect sees
+        // the same client the player is; nothing else the add-on supplied crosses the origin.
+        var identified = source
+        identified.setValue("Mozilla/5.0 PlayerIdentity", forHTTPHeaderField: "User-Agent")
+        let identifiedCrossOrigin = BoundedRangeWarmup.redirectRequest(from: identified, to: crossOriginProposed)
+        expect(
+            identifiedCrossOrigin?.allHTTPHeaderFields
+                == ["Range": "bytes=0-16777215", "User-Agent": "Mozilla/5.0 PlayerIdentity"],
+            "a cross-origin hop keeps the player's user agent and the range, nothing else"
+        )
+        let identifiedSameOrigin = BoundedRangeWarmup.redirectRequest(from: identified, to: sameOriginProposed)
+        expect(
+            identifiedSameOrigin?.value(forHTTPHeaderField: "User-Agent") == "Mozilla/5.0 PlayerIdentity",
+            "a same-origin hop keeps the user agent with the other add-on headers"
+        )
     }
 
     private static func testEmpiricalCrossOriginRedirect() async {
@@ -348,6 +379,7 @@ private enum BoundedRangeWarmupTests {
         request.setValue("Bearer private", forHTTPHeaderField: "Authorization")
         request.setValue("Basic proxy-private", forHTTPHeaderField: "Proxy-Authorization")
         request.setValue("addon-private", forHTTPHeaderField: "X-Addon-Private")
+        request.setValue("Mozilla/5.0 PlayerIdentity", forHTTPHeaderField: "User-Agent")
 
         let result = try? await BoundedRangeWarmup.fetch(
             request,
@@ -368,6 +400,10 @@ private enum BoundedRangeWarmupTests {
                 && snapshot.proxyAuthorization == nil
                 && snapshot.privateHeader == nil,
             "real redirected target observes Range and no private add-on headers"
+        )
+        expect(
+            snapshot.userAgent == "Mozilla/5.0 PlayerIdentity",
+            "real redirected target sees the player's user agent, not the URL loading system's own"
         )
     }
 
@@ -481,13 +517,13 @@ private enum BoundedRangeWarmupTests {
         expect(
             BoundedRangeWarmup.Receipt(outcome: .ok, statusCode: 206, redirectHops: 1, finalHost: "cdn.example.test",
                                        ttfbMs: 40, totalMs: 120, byteCount: 8_388_608).logFields
-                == "status=206 hops=1 host=cdn.example.test ttfbMs=40 totalMs=120 bytes=8388608 outcome=ok",
+                == "status=206 hops=1 host=cdn.example.test ttfbMs=40 totalMs=120 bytes=8388608 total=- type=- outcome=ok",
             "a warm receipt prints its fields in one fixed order"
         )
         expect(
             BoundedRangeWarmup.Receipt(outcome: .transport, statusCode: nil, redirectHops: 0, finalHost: nil,
                                        ttfbMs: nil, totalMs: 9, byteCount: 0).logFields
-                == "status=- hops=0 host=- ttfbMs=- totalMs=9 bytes=0 outcome=transport",
+                == "status=- hops=0 host=- ttfbMs=- totalMs=9 bytes=0 total=- type=- outcome=transport",
             "a warm that never got a response prints dashes"
         )
 
@@ -507,6 +543,23 @@ private enum BoundedRangeWarmupTests {
                "the first response arrives no later than the warm ends")
         expect(ok.count == 1 && !ok[0].logFields.contains("private") && !ok[0].logFields.contains("/start"),
                "the receipt carries the host only, never the path or query")
+        expect(ok.count == 1 && ok[0].hops == [.init(statusCode: 302, fromHost: "warmup-source.test",
+                                                     toHost: "warmup-target.test")]
+                   && ok[0].finalURL == URL(string: "https://warmup-target.test/media")
+                   && ok[0].contentType == "video/x-matroska" && ok[0].totalLength == 4,
+               "the receipt records each hop, the final URL, the media type and the Content-Range total")
+        expect(ok.count == 1 && ok[0].logFields.hasSuffix("bytes=4 total=4 type=video/x-matroska outcome=ok"),
+               "the log line adds the total and the media type, still without the final URL: \(ok.first?.logFields ?? "-")")
+        expect(ok.count == 1 && String(describing: ok[0]) == ok[0].logFields
+                   && String(reflecting: ok[0]) == ok[0].logFields,
+               "printing a receipt prints its log fields, never the captured final URL")
+        expect(
+            BoundedRangeWarmup.Receipt(outcome: .ok, statusCode: 206, redirectHops: 0, finalHost: "a.test",
+                                       ttfbMs: 1, totalMs: 2, byteCount: 3,
+                                       contentType: "video/mp4; codecs=\"avc1\"\nX: y").logFields
+                .hasSuffix("type=video/mp4 outcome=ok"),
+            "only the bare media type reaches the log"
+        )
 
         let refusedConfiguration = URLSessionConfiguration.ephemeral
         refusedConfiguration.protocolClasses = [WarmupTailProbeURLProtocol.self]
@@ -521,6 +574,26 @@ private enum BoundedRangeWarmupTests {
                    && refused[0].redirectHops == 0 && refused[0].finalHost == "warmup-prefix.test"
                    && refused[0].byteCount == 0,
                "a refused range reports the refusing status and keeps no bytes: \(refused)")
+
+        // A server that ignores Range is still refused, but its receipt keeps the length and type it stated.
+        var whole = URLRequest(url: URL(string: "https://warmup-whole.test/media")!)
+        whole.setValue("bytes=0-99", forHTTPHeaderField: "Range")
+        let wholeProbe = await BoundedRangeWarmup.probe(whole, limit: 100, configuration: refusedConfiguration)
+        expect(wholeProbe.result == .failure(.rangeNotHonored(statusCode: 200))
+                   && wholeProbe.receipt.outcome == .refused && wholeProbe.receipt.statusCode == 200
+                   && wholeProbe.receipt.totalLength == WarmupTailProbeURLProtocol.fileLength
+                   && wholeProbe.receipt.contentType == "application/octet-stream"
+                   && wholeProbe.receipt.finalURL == URL(string: "https://warmup-whole.test/media")
+                   && wholeProbe.receipt.byteCount == 0,
+               "a 200 answer records its Content-Length total and type and keeps no bytes")
+
+        // `probe` hands back the result and its receipt together, so a caller can capture without a callback.
+        WarmupRedirectProbeURLProtocol.reset()
+        let probed = await BoundedRangeWarmup.probe(redirected, limit: 4, configuration: redirectConfiguration)
+        expect(probed.result == .success(.init(statusCode: 206, byteCount: 4, totalLength: 4))
+                   && probed.receipt.outcome == .ok && probed.receipt.redirectHops == 1
+                   && probed.receipt.finalURL == URL(string: "https://warmup-target.test/media"),
+               "probe returns the bounded result and the receipt of the same warm")
     }
 
     private static func expect(

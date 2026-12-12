@@ -37,6 +37,18 @@ enum SourceIndexLifecycleClock {
     }
 }
 
+// The prepared subtitle-contribution admission reaches three more app types. Inert here: this harness never
+// starts a contribution task.
+enum CredentialScopeRegistry { struct Capture: Sendable {} }
+
+enum LegacyWatchOwnership { enum TaskAdmission { case stale } }
+
+extension SourceIndexLifecycleClock {
+    static func resumeContributionTask(_ task: URLSessionTask, ifCurrent lifecycle: SourceIndexLifecycleSnapshot,
+                                       credential: CredentialScopeRegistry.Capture,
+                                       applicationEpoch: UUID) -> LegacyWatchOwnership.TaskAdmission { .stale }
+}
+
 // MARK: - Harness
 
 nonisolated(unsafe) var failures = 0
@@ -76,6 +88,9 @@ let escapeHatches: [(key: String, bakedDefault: Bool, site: String)] = [
     // two paths that CONTRIBUTE user data upstream, where a working kill switch matters most.
     ("subtitleUpload",            true,  "SubtitlePoolClient.swift:426"),
     ("languageIndexContribute",   true,  "LanguageIndexClient.swift:180"),
+    // The binge final transport (libmpv opens the prepared next episode's resolved media URL). Baked ON;
+    // false sends every advance back through the add-on link without shipping a build.
+    ("bingeFinalTransport",       true,  "PreparedTransportPolicy.swift"),
 ]
 
 /// A LITERAL transcription of the set-vs-absent idiom in `PlayerEngineRouter.plainRemuxEnabled` /
