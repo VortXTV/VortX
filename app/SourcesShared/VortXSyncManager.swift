@@ -7002,9 +7002,10 @@ final class VortXSyncManager: ObservableObject {
     /// Settings Sync now, once rosterConflictWithAccount() found no conflict. An upload or receive this
     /// account already runs is not a failure: wait for that exact operation, then upload this device and
     /// acknowledge the generation it captured, as flushBackgroundSync does, so the worker does not repeat
-    /// it. The wait is bounded (Android's manual sync uses the same 20 seconds) because the Settings screen
-    /// holds its Back button for the whole action; at the limit the request stays queued and the outcome is
-    /// `.pending`, never `.failed`.
+    /// it. The whole wait, this device's own upload included, is bounded (Android's manual sync uses the same
+    /// 20 seconds) because the Settings screen holds its Back button for the whole action; at the limit the
+    /// request stays queued and the outcome is `.pending`, never `.failed`. A slow own upload is never
+    /// cancelled: it keeps sending, and the queued request uploads after it.
     func pushThisDeviceForSyncNow(waitLimit: Duration = .seconds(20)) async -> ConflictResolutionOutcome {
         let capture = credentialAuthority.capture()
         let capturedDataKey = dataKey
@@ -7040,16 +7041,32 @@ final class VortXSyncManager: ObservableObject {
                 break
             }
             let generation = nativePushQueue.generation
-            var queued = false
-            let accepted = await syncUp(credentialCapture: capture, reportQueued: { () -> Void in queued = true })
-            deferralLogged = queued
+            // Its own task, so the limit (or leaving Settings) stops only this wait, never the upload.
+            let upload = Task { @MainActor () async -> ManualUploadResult in
+                var queued = false
+                let accepted = await self.syncUp(credentialCapture: capture, reportQueued: { () -> Void in queued = true })
+                // Acknowledge in the same turn the upload ends, before a worker waiting on it runs again,
+                // so that worker finds nothing left to upload.
+                if accepted, self.isCurrent(capture), self.dataKey == capturedDataKey {
+                    self.nativePushQueue.acknowledge(generation, accepted: true)
+                    if !self.nativePushQueue.hasPendingPush { self.nativeDurablePushPending = false }
+                }
+                return ManualUploadResult(accepted: accepted, queued: queued)
+            }
+            let answered = await Self.value(of: upload, upTo: deadline - clock.now)
             guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
-            if accepted {
-                nativePushQueue.acknowledge(generation, accepted: true)
-                if !nativePushQueue.hasPendingPush { nativeDurablePushPending = false }
+            guard let answered else {
+                // Still sending at the limit: queue this request so its worker uploads after the slow one.
+                if !requestQueued { nativeMutationDidCommit(credentialCapture: capture) }
+                outcome = .pending
+                break
+            }
+            deferralLogged = answered.queued
+            if answered.accepted {
                 outcome = .completed
                 break
             }
+            let queued = answered.queued
             // Another operation took the slot while this upload was suspended before claiming it.
             // syncUp already queued this request behind it; wait for that operation while time remains.
             guard queued else { break }
@@ -7060,6 +7077,28 @@ final class VortXSyncManager: ObservableObject {
             }
         }
         return outcome
+    }
+
+    /// What Sync now's own upload answered: accepted, or refused because another upload took the slot first.
+    private struct ManualUploadResult: Sendable { let accepted: Bool; let queued: Bool }
+
+    /// The task's value when it finishes within `limit`. Nil when the limit runs out first or the caller is
+    /// cancelled. Either way only the wait ends: the task keeps running, so a slow upload is never cut off.
+    nonisolated private static func value<Value: Sendable>(of task: Task<Value, Never>, upTo limit: Duration) async -> Value? {
+        let (answers, answer) = AsyncStream.makeStream(of: Value?.self)
+        Task { () async -> Void in
+            answer.yield(await task.value)
+            answer.finish()
+        }
+        let timer = Task { () async -> Void in
+            if limit > .zero { try? await Task.sleep(for: limit) }
+            answer.yield(nil)
+            answer.finish()
+        }
+        var iterator = answers.makeAsyncIterator()
+        let first = await iterator.next()
+        timer.cancel()
+        return first ?? nil
     }
 
     /// The user saw the three-way conflict prompt (shown only after accountHasSyncData() positively READ the
