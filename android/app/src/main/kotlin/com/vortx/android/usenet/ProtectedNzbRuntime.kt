@@ -243,7 +243,7 @@ internal class ProtectedNzbRuntime(
             restricted: NativeNzbInputs.RestrictedSaved? = null,
             completeSet: Boolean = true,
         ): NativeNzbPlayback {
-            if (restricted != null && (!owner.launch.savedEligibility || route != ProtectedNzbCommands.Route.SAVED ||
+            if (restricted != null && (!owner.launch.permits(restricted) || route != ProtectedNzbCommands.Route.SAVED ||
                     restricted.servers != providers)) throw NativeNzbTransport.Unavailable(UsenetLoginBlock.RESTRICTED.reason)
             val allowed = { admitted() && current() && lifetime() }
             val operation = Operation(lifetime)

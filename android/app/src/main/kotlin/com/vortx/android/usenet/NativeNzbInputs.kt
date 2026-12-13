@@ -105,12 +105,17 @@ internal object NativeNzbInputs {
         return enabled.mapNotNull(::savedEndpoint)
     }
 
+    fun needsBackupPrimary(rows: List<UsenetProviderServer>): Boolean =
+        rows.any { it.enabled && it.automaticUse == UsenetAutomaticUse.BACKUP } &&
+            rows.none { it.enabled && savedEndpoint(it) != null }
+
     /** Only a negotiated saved create can carry this complete, ordered set. Never prune or deduplicate it. */
     class RestrictedSaved private constructor(val servers: List<String>, val usage: List<UsenetAutomaticUse>) {
         companion object {
             fun from(rows: List<UsenetProviderServer>): RestrictedSaved? {
                 val enabled = rows.filter { it.enabled }
-                if (enabled.size !in 1..MAX_SERVERS || enabled.none { it.restricted } || enabled.all { it.restricted }) return null
+                if (enabled.size !in 1..MAX_SERVERS || enabled.none { it.restricted } ||
+                    enabled.none { it.automaticUse == UsenetAutomaticUse.UNMETERED }) return null
                 return RestrictedSaved(enabled.map { endpoint(it) ?: return null }, enabled.map { it.automaticUse })
             }
         }

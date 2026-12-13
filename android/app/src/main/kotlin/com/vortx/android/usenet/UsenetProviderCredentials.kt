@@ -50,7 +50,7 @@ internal data class UsenetProviderCredentials(
 }
 
 internal enum class UsenetAutomaticUse(val wire: String) {
-    UNMETERED("unmetered"), METERED("metered"), BLOCKED("blocked"),
+    UNMETERED("unmetered"), METERED("metered"), BLOCKED("blocked"), BACKUP("backup"),
 }
 
 /** One named saved NNTP account. Array order in [UsenetProviderServerList] is fallback priority. */
@@ -182,6 +182,8 @@ internal data class UsenetProviderServerList(
                     val row = array.requiredObject(index)
                     if (guarded && !row.has("automaticUse")) return null
                     val server = UsenetProviderServer.fromJson(row) ?: return@runCatching null
+                    // Earlier metered/excluded records may still be v2. Backups always require v3.
+                    if (!guarded && server.automaticUse == UsenetAutomaticUse.BACKUP) return null
                     servers += server
                 }
                 if (guarded && servers.none { it.automaticUse != UsenetAutomaticUse.UNMETERED }) return null
@@ -189,7 +191,7 @@ internal data class UsenetProviderServerList(
                 // an explicit edit removing the final restriction restores v2 compatibility.
                 UsenetProviderServerList(servers = servers).takeIf(::isReadable)
             } else {
-                if (document.has("servers")) return null
+                if (document.has("servers") || document.has("automaticUse")) return null
                 UsenetProviderCredentials.fromJson(document)?.let { UsenetProviderServerList(servers = listOf(UsenetProviderServer.legacy(it))) }
             }
         }.getOrNull()

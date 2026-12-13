@@ -52,7 +52,7 @@ internal enum class UsenetLocalFailure {
 /** A configured login that could not be tried. Reasons and copy never carry data from the provider. */
 internal enum class UsenetLoginBlock(val reason: String, val message: String) {
     RESTRICTED("saved_usage_restricted",
-        "Metered or excluded servers limit automatic playback. In Settings under Usenet servers, disable those entries to try the other servers, or choose another source."),
+        "Check Usenet servers in Settings. Enable an unmetered primary. If your player cannot enforce these limits, disable backup, metered and excluded servers or choose another source."),
     TLS_REQUIRED("secure_login_required",
         "A Usenet login needs TLS. Check the secure port in Settings under Usenet servers, or choose another source."),
     STORE_UNAVAILABLE("provider_store_unavailable",

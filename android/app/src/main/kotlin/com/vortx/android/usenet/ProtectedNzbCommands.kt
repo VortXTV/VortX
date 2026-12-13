@@ -31,7 +31,13 @@ internal class ProtectedNzbCommands(
 ) {
     enum class Route(internal val wire: String) { SAVED("saved"), ADDON("addon") }
 
-    class Launch(val runtime: String, val port: Int, val savedEligibility: Boolean, val selectedGapBytes: Boolean)
+    class Launch(
+        val runtime: String, val port: Int, private val savedEligibility: Boolean,
+        private val savedBackup: Boolean, val selectedGapBytes: Boolean,
+    ) {
+        fun permits(policy: NativeNzbInputs.RestrictedSaved): Boolean = savedEligibility &&
+            (UsenetAutomaticUse.BACKUP !in policy.usage || savedBackup)
+    }
 
     class Owner internal constructor(
         internal val launch: Launch,
@@ -102,6 +108,7 @@ internal class ProtectedNzbCommands(
         verifyCapabilities(caps)
         Launch(runtime, bound.toInt(),
             attempt { caps.integer("savedProviderEligibility") } == 1L,
+            attempt { caps.integer("savedProviderBackup") } == 1L,
             attempt { caps.integer("selectedGapBytes") } == 1L)
     }
 
@@ -230,7 +237,7 @@ internal class ProtectedNzbCommands(
                         val create = Obj(input)
                         require(create.keys.all { it in CREATE_FIELDS } && "servers" in create.keys)
                         if (restricted != null) {
-                            require(route == Route.SAVED && owner.launch.savedEligibility &&
+                            require(route == Route.SAVED && owner.launch.permits(restricted) &&
                                 create.strings("servers") == restricted.servers && restricted.servers.size == restricted.usage.size)
                             val policy = Obj().number("version", 1)
                                 .set("byOrdinal", OHJson.array(restricted.usage.map { OHJson.quote(it.wire) }))

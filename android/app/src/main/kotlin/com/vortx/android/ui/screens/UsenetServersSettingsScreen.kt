@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vortx.android.R
+import com.vortx.android.usenet.NativeNzbInputs
 import com.vortx.android.usenet.UsenetAutomaticUse
 import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderServer
@@ -48,6 +50,7 @@ private val UsenetAutomaticUse.label: Int get() = when (this) {
     UsenetAutomaticUse.UNMETERED -> R.string.usenet_usage_unmetered
     UsenetAutomaticUse.METERED -> R.string.usenet_usage_metered
     UsenetAutomaticUse.BLOCKED -> R.string.usenet_usage_excluded
+    UsenetAutomaticUse.BACKUP -> R.string.usenet_usage_backup
 }
 
 /**
@@ -159,6 +162,9 @@ internal fun UsenetServersSettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(stringResource(R.string.usenet_usage_intro))
+            if (remember(renderedServers) { NativeNzbInputs.needsBackupPrimary(renderedServers) }) {
+                Text(stringResource(R.string.usenet_usage_backup_primary), color = MaterialTheme.colorScheme.error)
+            }
             message?.let { Text(it) }
             renderedServers.forEachIndexed { index, server ->
                 if (!server.useSSL) Text(stringResource(R.string.usenet_tls_blocked))

@@ -26,7 +26,7 @@ class NativeNzbRoutingTest {
     @Test fun restrictedAccountsNeverProveAbsenceOrConsentToAPaidFallback() = withExplicitPlay {
         val owner = DebridOwnerToken(DebridOwnerScope.SignedOutLocal, 1)
         val normal = UsenetProviderServer("one", "One", "news.example", 563, "name", "pass", 4, true)
-        for (mode in listOf(UsenetAutomaticUse.METERED, UsenetAutomaticUse.BLOCKED)) {
+        for (mode in listOf(UsenetAutomaticUse.METERED, UsenetAutomaticUse.BLOCKED, UsenetAutomaticUse.BACKUP)) {
             val withheld = normal.copy(id = "two", automaticUse = mode)
             for (rows in listOf(listOf(withheld), listOf(normal, withheld), listOf(withheld, normal.copy(useSSL = false)),
                 listOf(normal.copy(password = "x".repeat(1025)), withheld))) {
