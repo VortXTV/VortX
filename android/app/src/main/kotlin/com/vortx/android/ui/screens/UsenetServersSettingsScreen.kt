@@ -7,11 +7,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -24,12 +27,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vortx.android.R
+import com.vortx.android.usenet.UsenetAutomaticUse
 import com.vortx.android.usenet.UsenetProviderRead
 import com.vortx.android.usenet.UsenetProviderServer
 import com.vortx.android.usenet.UsenetProviderStore
@@ -37,6 +43,12 @@ import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.usenet.editedForTls
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+
+private val UsenetAutomaticUse.label: Int get() = when (this) {
+    UsenetAutomaticUse.UNMETERED -> R.string.usenet_usage_unmetered
+    UsenetAutomaticUse.METERED -> R.string.usenet_usage_metered
+    UsenetAutomaticUse.BLOCKED -> R.string.usenet_usage_excluded
+}
 
 /**
  * Reusable phone settings content for encrypted saved NNTP servers. It deliberately takes a constructed
@@ -62,11 +74,13 @@ internal fun UsenetServersSettingsScreen(
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var connections by remember { mutableStateOf("4") }
+    var automaticUse by remember { mutableStateOf(UsenetAutomaticUse.UNMETERED) }
     val editing = renderedServers.firstOrNull { it.id == editingId }
     val needsLogin = stringResource(R.string.usenet_tls_reenter)
 
     fun clearEditor() {
         editingId = null; name = ""; host = ""; port = "563"; username = ""; password = ""; connections = "4"
+        automaticUse = UsenetAutomaticUse.UNMETERED
     }
 
     fun refresh(clearMessage: Boolean = true) {
@@ -96,6 +110,7 @@ internal fun UsenetServersSettingsScreen(
     fun edit(server: UsenetProviderServer) {
         if (!isRenderedCurrent()) return
         editingId = server.id
+        automaticUse = server.automaticUse
         name = server.name; host = server.host; port = server.port.toString(); connections = server.maxConnections.toString()
         // Never load a saved login into either input field.
         username = ""; password = ""
@@ -107,7 +122,7 @@ internal fun UsenetServersSettingsScreen(
         if (existing?.id != editingId) return
         val candidate = existing.editedForTls(
             name, host, port.toIntOrNull() ?: 0, username, password, connections.toIntOrNull() ?: 0,
-        )
+        ).copy(automaticUse = automaticUse)
         if (!candidate.isValid) {
             message = if (existing == null && (username.isBlank() || password.isBlank())) {
                 "A new server needs a username and password."
@@ -143,10 +158,13 @@ internal fun UsenetServersSettingsScreen(
             modifier = modifier.fillMaxSize().padding(padding).padding(16.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Servers are tried from top to bottom. TLS credentials stay encrypted on this device and are never displayed.")
+            Text(stringResource(R.string.usenet_usage_intro))
             message?.let { Text(it) }
             renderedServers.forEachIndexed { index, server ->
                 if (!server.useSSL) Text(stringResource(R.string.usenet_tls_blocked))
+                if (server.automaticUse != UsenetAutomaticUse.UNMETERED) {
+                    Text(stringResource(R.string.usenet_usage_saved, server.name, stringResource(server.automaticUse.label)))
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(Modifier.weight(1f)) {
                         Text(server.redactedSummary)
@@ -181,6 +199,20 @@ internal fun UsenetServersSettingsScreen(
             OutlinedTextField(username, { if (isRenderedCurrent()) username = it }, label = { Text("Username") }, modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
             OutlinedTextField(password, { if (isRenderedCurrent()) password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
             OutlinedTextField(connections, { if (isRenderedCurrent()) connections = it }, label = { Text("Connections") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(), enabled = renderedOwner != null)
+            Text(stringResource(R.string.usenet_usage_title))
+            Column(Modifier.selectableGroup()) {
+                UsenetAutomaticUse.entries.forEach { choice ->
+                    val selected = automaticUse == choice
+                    Row(Modifier.fillMaxWidth().selectable(
+                        selected = selected, enabled = renderedOwner != null, role = Role.RadioButton,
+                        onClick = { if (isRenderedCurrent() && editingId == editing?.id) automaticUse = choice },
+                    ).padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = selected, onClick = null, enabled = renderedOwner != null)
+                        Text(stringResource(choice.label), Modifier.padding(start = 12.dp))
+                    }
+                }
+            }
+            Text(stringResource(R.string.usenet_usage_hint))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = ::saveEditor, enabled = renderedOwner != null) {
                     Text(when {

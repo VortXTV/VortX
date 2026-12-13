@@ -48,6 +48,10 @@ internal data class UsenetProviderCredentials(
     }
 }
 
+internal enum class UsenetAutomaticUse(val wire: String) {
+    UNMETERED("unmetered"), METERED("metered"), BLOCKED("blocked"),
+}
+
 /** One named saved NNTP account. Array order in [UsenetProviderServerList] is fallback priority. */
 internal data class UsenetProviderServer(
     val id: String = UUID.randomUUID().toString(),
@@ -59,7 +63,9 @@ internal data class UsenetProviderServer(
     val maxConnections: Int,
     val useSSL: Boolean,
     val enabled: Boolean = true,
+    val automaticUse: UsenetAutomaticUse = UsenetAutomaticUse.UNMETERED,
 ) {
+    val restricted: Boolean get() = enabled && automaticUse != UsenetAutomaticUse.UNMETERED
     internal val isReadable: Boolean get() = credentials.isReadable && id.isNotBlank() && name.trim().isNotEmpty()
     val isValid: Boolean get() = isReadable && useSSL
     val credentials: UsenetProviderCredentials get() = UsenetProviderCredentials(host, port, username, password, maxConnections, useSSL)
@@ -69,6 +75,7 @@ internal data class UsenetProviderServer(
         .put("id", id).put("name", name).put("host", host).put("port", port)
         .put("username", username).put("password", password).put("maxConnections", maxConnections)
         .put("useSSL", useSSL).put("enabled", enabled)
+        .apply { if (automaticUse != UsenetAutomaticUse.UNMETERED) put("automaticUse", automaticUse.wire) }
 
     companion object {
         const val LEGACY_ID = "legacy-usenet-provider"
@@ -86,6 +93,10 @@ internal data class UsenetProviderServer(
                 username = json.requiredString("username"), password = json.requiredString("password"),
                 maxConnections = json.requiredInt("maxConnections"), useSSL = json.requiredBoolean("useSSL"),
                 enabled = json.requiredBoolean("enabled"),
+                automaticUse = if (json.has("automaticUse")) {
+                    val value = json.requiredString("automaticUse")
+                    UsenetAutomaticUse.entries.single { it.wire == value }
+                } else UsenetAutomaticUse.UNMETERED,
             ).takeIf { it.isReadable }
         }.getOrNull()
     }
@@ -111,6 +122,7 @@ internal fun UsenetProviderServer?.editedForTls(
         id = saved?.id ?: UUID.randomUUID().toString(),
         name = name.trim(), host = host.trim(), port = port, username = login, password = secret,
         maxConnections = maxConnections, useSSL = true, enabled = saved?.enabled ?: true,
+        automaticUse = saved?.automaticUse ?: UsenetAutomaticUse.UNMETERED,
     )
 }
 
@@ -121,7 +133,8 @@ internal data class UsenetProviderServerList(
 ) {
     val enabledServers: List<UsenetProviderServer> get() = servers.filter { it.enabled }
     private val firstEligible: UsenetProviderServer? get() = enabledServers.firstOrNull { it.isValid }
-    val firstEnabledCredentials: UsenetProviderCredentials? get() = firstEligible?.credentials
+    val firstEnabledCredentials: UsenetProviderCredentials? get() =
+        if (servers.any { it.restricted }) null else firstEligible?.credentials
     val legacySaveTarget: UsenetProviderServer? get() =
         firstEligible ?: enabledServers.firstOrNull() ?: servers.firstOrNull()
 

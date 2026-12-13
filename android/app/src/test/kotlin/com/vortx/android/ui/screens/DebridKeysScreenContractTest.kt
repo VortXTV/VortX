@@ -13,6 +13,27 @@ import org.junit.Test
 
 class DebridKeysScreenContractTest {
     @Test
+    fun phoneAndTvShareTheOwnerBoundServerUsageEditor() {
+        val route = "ConfiguredUsenetServersSettingsScreen(onBack = "
+        assertTrue(readSource("../VortXApp.kt").contains(route))
+        assertTrue(readSource("../tv/TvSettingsScreen.kt").contains(route))
+        assertTrue(readSource("ConfiguredUsenetSettings.kt").contains("UsenetServersSettingsScreen(store = store"))
+        val source = readSource("UsenetServersSettingsScreen.kt")
+        assertTrue(source.contains("automaticUse = server.automaticUse"))
+        assertTrue(source.contains("if (isRenderedCurrent() && editingId == editing?.id) automaticUse = choice"))
+        assertTrue(source.contains("copy(automaticUse = automaticUse)"))
+        assertTrue(source.contains("automaticUse = UsenetAutomaticUse.UNMETERED"))
+        assertTrue(source.contains("store.saveServers(next, renderedRead.revision, owner)"))
+        val row = com.vortx.android.usenet.UsenetProviderServer("saved", "News", "news.example", 563, "login",
+            "hidden", 4, true, automaticUse = com.vortx.android.usenet.UsenetAutomaticUse.METERED)
+        val owner = com.vortx.android.debrid.DebridOwnerToken(com.vortx.android.debrid.DebridOwnerScope.SignedOutLocal, 4)
+        val status = com.vortx.android.usenet.UsenetProviderRead.Available(owner,
+            com.vortx.android.usenet.UsenetProviderServerList(servers = listOf(row)), 1).editorStatus()
+        assertTrue(status.startsWith("Configured") && status.contains("Usenet servers"))
+        assertFalse(status.contains(row.username) || status.contains(row.password))
+    }
+
+    @Test
     fun blockedServerStatusExplainsRepairWithoutExposingLogins() {
         val owner = com.vortx.android.debrid.DebridOwnerToken(com.vortx.android.debrid.DebridOwnerScope.SignedOutLocal, 3)
         val row = com.vortx.android.usenet.UsenetProviderServer("legacy", "Old", "old.example", 119,
