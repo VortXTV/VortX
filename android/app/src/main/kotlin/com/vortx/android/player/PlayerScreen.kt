@@ -2040,10 +2040,11 @@ fun PlayerScreen(
     // SRT on libmpv and on the app overlay on Media3. FAILED when the player could not take it; null when the
     // player was never asked. Nothing here reaches the network or the community pool.
     suspend fun mountOwnSubtitleFileRaw(file: ViewerSubtitleFile.Result.Loaded, key: String,
-        original: PlayerSubtitleSelection, preparationCancelled: AtomicBoolean): PlayerExternalSubtitleSelectionResult? {
+        original: PlayerSubtitleSelection, preparationCancelled: AtomicBoolean,
+        permitsUse: () -> Boolean): PlayerExternalSubtitleSelectionResult? {
         val originalOwner = originalPlaybackOwner ?: return null
         val preparationPermitsUse: () -> Boolean = {
-            originalOwner.isActive && engine.isSubtitlePreparationCurrent(original)
+            originalOwner.isActive && engine.isSubtitlePreparationCurrent(original) && permitsUse()
         }
         if (!preparationPermitsUse()) return null
         val source = AddonSubtitleFileClient.prepareViewerFile(file, preparationPermitsUse) { preparationCancelled.get() }
@@ -2063,7 +2064,7 @@ fun PlayerScreen(
         permitsUse: () -> Boolean, preparationCancelled: AtomicBoolean,
         ownFile: ViewerSubtitleFile.Result.Loaded? = null): PlayerExternalSubtitleSelectionResult? {
         if (!permitsUse() || !engine.isSubtitleSelectionCurrent(original)) return null
-        if (ownFile != null) return mountOwnSubtitleFileRaw(ownFile, key, original, preparationCancelled)
+        if (ownFile != null) return mountOwnSubtitleFileRaw(ownFile, key, original, preparationCancelled, permitsUse)
         if (sub.originalInstalledBase == null) {
             return engine.selectExternalSubtitleAutomatically(sub.url, sub.lang, original, key)
         }
@@ -3114,6 +3115,60 @@ fun PlayerScreen(
         }
     }
 
+    val jellyfinText = remember(serverLease, engine, playbackSessionKey, sourceSwitchState.revision, partySession) {
+        serverLease?.let { lease ->
+            val media3 = engine as? ExoPlayerEngine ?: return@let null
+            JellyfinTextChoice(lease, playback = {
+                jellyfinPlayback(lease)?.let { media3.jellyfinTextEvidence(lease, it) }
+            }, capture = { evidence ->
+                sourceSwitchCoordinator.captureSourceWitness(outerPlaybackSessionId)?.let { sourceCurrent ->
+                    val initial = media3.state.value
+                    val stillCurrent: () -> Boolean = {
+                        val current = media3.state.value
+                        val phase = partySession?.state?.value?.phase
+                        sourceCurrent() && engineHolder.get() === media3 && originalPlaybackOwner?.isActive == true &&
+                            phase != WatchPartyClientSession.UiState.Phase.CONNECTING &&
+                            phase != WatchPartyClientSession.UiState.Phase.CONNECTED &&
+                            current.audioTracks == initial.audioTracks && current.metadata == initial.metadata &&
+                            media3.isSubtitlePreparationCurrent(evidence.selection) && !current.hasError && !current.hasEnded &&
+                            current.engineFallbackReason == null && current.durationMs == evidence.output.durationMs
+                    }
+                    stillCurrent
+                }
+            }, mount = mountText@{ file, prepared ->
+                if (jellyfinPlayback(lease) == null || !prepared.isCurrent()) return@mountText false
+                cancelAutomaticPoolSelection()
+                cancelAddonSubtitlePreparation()
+                val request = media3.beginSubtitleSelection() ?: return@mountText false
+                trackSelectionPhases = trackSelectionPhases.holdSubtitle()
+                val key = file.subtitleKey
+                val admitMount = {
+                    jellyfinPlayback(lease) != null && prepared.isCurrent() &&
+                        admitCurrentSubtitleEngine { media3.isSubtitleSelectionCurrent(request) }
+                }
+                subtitleTimingHost.updateCapabilities(subtitleTimingCapabilities())
+                var mounted = false
+                // This explicit choice is the checked text, never a previously retimed variant.
+                subtitleTimingHost.mount(key, SubtitleKind.FILE, eligible = true, record = null,
+                    request = request, admit = admitMount) {
+                    val result = if (admitMount()) media3.selectAddonSubtitle(prepared, "", request, key) else null
+                    mounted = result?.selected == true
+                    if (mounted) {
+                        subtitleTimingFiles[key] = SubtitleTimingFile(file.asExternalSubtitle(), lease::active, file)
+                        prepared.snapshotIfCurrent()?.cues?.let { subtitleTimingKeptLines.set(key to it) }
+                    }
+                    subtitleTimingHost.mountEnded(request, result)
+                }
+                mounted
+            })
+        }
+    }
+    if (jellyfinText != null) {
+        val phase = partySession?.state?.collectAsStateWithLifecycle()?.value?.phase
+        RetireJellyfinText(jellyfinText, lifecycleOwner, pip.isInPip || !evidenceActive() ||
+            phase == WatchPartyClientSession.UiState.Phase.CONNECTING || phase == WatchPartyClientSession.UiState.Phase.CONNECTED)
+    }
+
     fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS && evidenceActive()
     val serverFile = serverLease
     val serverRead = if (serverFile != null && controlSheet.value == ControlSheet.INFO && evidenceActive())
@@ -3498,6 +3553,7 @@ fun PlayerScreen(
             queueCount = queueCount,
             onShowQueue = onShowQueue,
             jellyfinProgress = jellyfinProgress,
+            jellyfinText = jellyfinText,
             controlSheet = controlSheet,
             // The watchdog's stall verdict and the runtime-mismatch verdict both ride the same
             // hasError the engines publish, so the chrome has exactly one error surface (the overlay

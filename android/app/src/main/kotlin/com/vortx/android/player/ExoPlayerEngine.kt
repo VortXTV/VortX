@@ -408,6 +408,46 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     internal fun serverReadKey(lease: com.vortx.android.mediaserver.MediaServerPlayback): Any? =
         if (holdsServerFile(lease)) ServerRead(embeddedReferenceLoad, player.currentTracks, ownedSubtitle) else null
 
+    /** Match actual decoder inputs and selected groups. A native selector is never a server track ID. */
+    internal fun jellyfinTextEvidence(lease: MediaServerPlayback, state: PlayerState): JellyfinTextEvidence? {
+        val key = serverReadKey(lease) ?: return null
+        if (state.startupEvidence != PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME &&
+            state.startupEvidence != PlaybackStartupEvidence.SAME_MEDIA_REMOUNT) return null
+        val (video, audio) = activeInputFormats()
+        if (video == null || audio == null || state.metadata != activeMetadata() || !state.matchesDecodedAudio()) return null
+        val audioTrack = state.audioTracks.singleOrNull()?.takeIf { it.selected } ?: return null
+        if (matchingAudioTrackId(audio) != audioTrack.id) return null
+        fun handles(type: Int, input: Format): Boolean {
+            val group = player.currentTracks.groups.singleOrNull { it.type == type } ?: return false
+            if (group.length != 1 || !group.isTrackSelected(0) || group.getTrackSupport(0) != C.FORMAT_HANDLED) return false
+            val selected = group.getTrackFormat(0)
+            return input == selected || !input.id.isNullOrBlank() && input.id == selected.id &&
+                input.sampleMimeType == selected.sampleMimeType && input.width == selected.width &&
+                input.height == selected.height && input.channelCount == selected.channelCount
+        }
+        if (!handles(C.TRACK_TYPE_VIDEO, video) || !handles(C.TRACK_TYPE_AUDIO, audio)) return null
+        val videoCodec = when (video.sampleMimeType) {
+            "video/avc" -> "h264"
+            "video/hevc" -> "hevc"
+            "video/av01" -> "av1"
+            "video/x-vnd.on2.vp9" -> "vp9"
+            else -> return null
+        }
+        val audioCodec = when (audio.sampleMimeType) {
+            "audio/mp4a-latm" -> "aac"
+            "audio/ac3" -> "ac3"
+            "audio/eac3" -> "eac3"
+            "audio/opus" -> "opus"
+            "audio/flac" -> "flac"
+            "audio/mpeg" -> "mp3"
+            else -> return null
+        }
+        val output = com.vortx.android.mediaserver.JellyfinOutput(state.durationMs, videoCodec,
+            video.width, video.height, audioCodec, audio.channelCount)
+        return JellyfinTextEvidence(key, output, captureSubtitleSelection() ?: return null)
+            .takeIf { serverReadKey(lease) == key }
+    }
+
     /** Media3 only. The active item must still be the exact reader installed for this load. */
     private fun holdsServerFile(lease: com.vortx.android.mediaserver.MediaServerPlayback): Boolean {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true || metadataInputs.isReleased ||

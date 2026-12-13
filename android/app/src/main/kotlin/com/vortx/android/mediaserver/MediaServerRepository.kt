@@ -508,10 +508,10 @@ object MediaServerRepository {
         val identity = if (hit.kind == MediaServerKind.PLEX && hit.editionId != null)
             "$legacyId\u0000${hit.editionId}\u0000${hit.partId}" else legacyId
         val quality = hit.resolution?.let { "${it}p" }
+        val rowId = "server-${hit.kind.wire}-" + UUID.nameUUIDFromBytes(identity.toByteArray())
         val source = StreamSource(
-            id = "server-${hit.kind.wire}-" + UUID.nameUUIDFromBytes(
-                identity.toByteArray()
-            ),
+            id = rowId,
+            serverDecoderRow = rowId.takeIf { hit.kind == MediaServerKind.JELLYFIN && hit.decoderMatch },
             addon = hit.serverName.ifEmpty { "My Server" },
             title = title,
             description = descParts.joinToString(" · "),

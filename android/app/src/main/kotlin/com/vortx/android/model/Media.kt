@@ -539,7 +539,11 @@ data class StreamSource(
     @Transient val accountConfirmedCacheRevision: Long? = null,
     @Transient val sourceInstallation: SourceInstallation? = null,
     @Transient val measurement: SourceMeasurement? = null,
+    @Transient internal val serverDecoderRow: String? = null,
 ) {
+    internal val hasServerDecoders: Boolean get() = isMediaServer && !nativePlaybackToken.isNullOrBlank() &&
+        !vortxProvider.isNullOrBlank() && serverDecoderRow == id
+
     // Some wire readers coerce strings and fractions to an index. Only an explicit integer can
     // identify a file for list comparisons. Outside the constructor so this never changes row identity.
     @Transient internal var indexedTorrentEvidence: Int? = null

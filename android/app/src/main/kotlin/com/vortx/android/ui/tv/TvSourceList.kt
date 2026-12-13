@@ -1017,7 +1017,7 @@ private fun TvSourceDepthRow(
     val spokenLabel = remember(source, facts) {
         sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description), StreamRanking.spokenRowFacts(facts))
     }
-    val route = LocalTorrentLabel.current(source)
+    val route = if (source.hasServerDecoders) stringResource(R.string.jf_decoder_hint) else LocalTorrentLabel.current(source)
     val spokenState = listOfNotNull(
         route,
         "Instant".takeIf { cached },

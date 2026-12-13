@@ -76,6 +76,7 @@ data class MediaServerHit(
     val canDownload: Boolean? = null,
     val itemVersion: String? = null,
     val durationTicks: Long? = null, // 100 ns units for exact file-rate filters
+    internal val decoderMatch: Boolean = false,
 ) {
     override fun toString() = "MediaServerHit($kind)"
 }

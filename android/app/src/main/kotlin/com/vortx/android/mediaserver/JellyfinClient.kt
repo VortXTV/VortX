@@ -196,7 +196,8 @@ internal class JellyfinClient(private val http: MediaServerHttp = MediaServerHtt
 /// the server filter alone. Series resolve the SERIES by its id, then query its episodes and pick the SxEy
 /// child. Jellyfin playback credentials belong exclusively to the local static-file reader.
 internal class JellyfinProvider(private val config: MediaServerConfig,
-                                private val http: MediaServerHttp = MediaServerHttp()) : MediaServerProvider {
+                                private val http: MediaServerHttp = MediaServerHttp(),
+                                private val decoder: (JellyfinDecoder.Input) -> Boolean = JellyfinDecoder::supported) : MediaServerProvider {
 
     override val kind: MediaServerKind = config.kind
     private val base: String = MediaServerResolve.normalizedBase(config.baseUrl).orEmpty()
@@ -315,6 +316,9 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             canDownload = if (!source.isNull("CanDownload") && source.opt("CanDownload") != true)
                 false else item.canDownload,
             itemVersion = item.etag,
+            decoderMatch = kind == MediaServerKind.JELLYFIN && item.canPlay && item.etag != null &&
+                item.sourceCount in 1..32 && item.mediaSources.count { (it.opt("Id") as? String).equals(id, ignoreCase = true) } == 1 &&
+                source.serverAmount("Size") != null && ticks != null && JellyfinDecoder.input(source)?.let(decoder) == true,
         )
     }
 
@@ -363,6 +367,7 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         val sourceCount: Int,
         val mediaSources: List<JSONObject>,
         val canDownload: Boolean?,
+        val canPlay: Boolean,
         val etag: String?,
     )
 
@@ -386,6 +391,8 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
             mediaSources = if (direct && sources != null)
                 (0 until sources.length()).mapNotNull { sources.optJSONObject(it) } else emptyList(),
             canDownload = o.opt("CanDownload") as? Boolean,
+            canPlay = o.opt("PlayAccess") == "Full" && (!o.has("MediaSourceCount") ||
+                o.opt("MediaSourceCount") == sources?.length()),
             etag = if (kind == MediaServerKind.JELLYFIN) (o.opt("Etag") as? String)?.takeIf { it.isNotBlank() } else null,
         )
     }

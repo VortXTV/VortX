@@ -2807,7 +2807,7 @@ private fun StreamRowWithPinMenu(
     Box {
         SourceRow(
             addon = source.addon,
-            route = route,
+            route = if (source.hasServerDecoders) stringResource(R.string.jf_decoder_hint) else route,
             title = source.title,
             description = source.description,
             quality = facts.quality,
