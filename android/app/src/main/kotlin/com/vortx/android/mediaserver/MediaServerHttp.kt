@@ -2,6 +2,8 @@ package com.vortx.android.mediaserver
 
 import com.vortx.android.integrations.IntegrationsHttp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
@@ -21,15 +23,27 @@ internal class MediaServerHttp(private val calls: Call.Factory = client) {
     }
 
     suspend fun request(method: String, urlString: String, headers: Map<String, String>,
-                        body: String? = null): IntegrationsHttp.Response = withContext(Dispatchers.IO) {
+                        body: String? = null, libraryCurrent: (() -> Boolean)? = null): IntegrationsHttp.Response = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder().url(urlString).apply {
                 headers.forEach { (name, value) -> header(name, value) }
                 method(method, if (method == "POST")
                     body.orEmpty().toRequestBody("application/json".toMediaType()) else null)
             }.build()
-            calls.newCall(request).execute().use {
-                IntegrationsHttp.Response(it.code, if (it.isSuccessful) it.body.string() else "")
+            val call = calls.newCall(request)
+            if (libraryCurrent != null) {
+                currentCoroutineContext().ensureActive()
+                check(libraryCurrent()) { "Library changed" }
+            }
+            call.execute().use {
+                if (!it.isSuccessful) return@withContext IntegrationsHttp.Response(it.code, "")
+                if (libraryCurrent != null) {
+                    currentCoroutineContext().ensureActive()
+                    check(libraryCurrent()) { "Library changed" }
+                    // Limit the decoded body as well as the requested page, even without Content-Length.
+                    check(!it.body.source().request(1_048_577L)) { "Library page too large" }
+                }
+                IntegrationsHttp.Response(it.code, it.body.string())
             }
         } catch (_: IllegalArgumentException) {
             // Invalid request text must never reach error messages with a token attached.
