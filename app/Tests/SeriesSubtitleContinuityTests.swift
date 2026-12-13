@@ -213,6 +213,120 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
         check("no track in the language gives nothing to turn on",
               SeriesSubtitleContinuity.toggleOnTrack(forcedFirst, language: "de", rejectTerms: [], heldHiddenID: 3) == nil)
 
+        // Sharing is per choice. Reopening the settings page, even after a pull, is never consent.
+        let account = UUID(), show = "tt4574334"
+        let field = SeriesSubtitleShare.field(account: account, profile: profileA, series: show)!
+        check("sharedFieldBindsAccountProfileAndSeriesWithoutPlaintext",
+              !field.contains(show) && !field.contains(profileA.uuidString) && !field.contains(account.uuidString)
+                && field == SeriesSubtitleShare.field(account: account, profile: profileA, series: show)
+                && field != SeriesSubtitleShare.field(account: UUID(), profile: profileA, series: show)
+                && field != SeriesSubtitleShare.field(account: account, profile: profileB, series: show)
+                && field != SeriesSubtitleShare.field(account: account, profile: profileA, series: "tt104"))
+        for invalid in ["", "https://example.invalid/movie", "file:///tmp/video", "a/b", "a?key=x", "a\nb"] {
+            check("unrecognised show identities cannot be enrolled",
+                  SeriesSubtitleShare.field(account: account, profile: profileA, series: invalid) == nil)
+        }
+        let recorded = SeriesSubtitleChoice(enabled: true, language: "en", kind: .community, forced: true, ts: Date())
+        let outbound = SeriesSubtitleShare(local: recorded, saved: nil)!
+        check("saveSendsOnlyLanguageAndForcedFlag",
+              outbound.actions == [.save] && outbound.localValue == "forced.en")
+        var disabled = recorded
+        disabled.enabled = false
+        let offWire = SeriesSubtitleShare(local: disabled, saved: nil)!.localValue
+        check("sharedOffDoesNotDisclosePreviousChoice", offWire == "off")
+        var untagged = recorded
+        untagged.language = nil
+        check("untagged choices remain local", SeriesSubtitleShare(local: untagged, saved: nil)?.actions == [])
+        for invalid in ["", "Off", "off.en", "full.und", "full.zz", "full.eng", "forced.EN", "full.en-US",
+                        "full.en.3", "full.en\n", "forced.1", "full.https://example.invalid/sub"] {
+            check("a malformed register cannot replace the local choice or be overwritten",
+                  SeriesSubtitleShare(local: recorded, saved: invalid) == nil)
+        }
+        let transferred = [field: outbound.localValue!]
+        let foreign = SeriesSubtitleShare.field(account: UUID(), profile: profileA, series: show)!
+        let sibling = SeriesSubtitleShare.field(account: account, profile: profileB, series: show)!
+        check("sameLocalProfileIDOnAnotherAccountCannotSeeTransfer",
+              transferred[foreign] == nil && transferred[sibling] == nil)
+        let receivingKey = SeriesSubtitleShare.field(account: account, profile: profileA, series: show)!
+        let inbound = SeriesSubtitleShare(local: nil, saved: transferred[receivingKey])!
+        check("unrequestedPullNeverChangesDeviceChoice",
+              inbound.actions == [.use, .remove] && SeriesSubtitleMemory.choice(for: show) == nil)
+        ProfileStore.shared.activeID = profileB
+        check("differentViewerCannotAcceptHeldChoice",
+              !inbound.adopt(series: show, profile: profileA) && SeriesSubtitleMemory.choice(for: show) == nil)
+        ProfileStore.shared.activeID = profileA
+        check("explicitUseAcceptsSyncedChoice", inbound.adopt(series: show, profile: profileA))
+        SeriesSubtitleMemory.invalidateCache() // reload the second device's persisted local choice
+        let reordered = [sub(1, "fre", "French"), sub(5, "eng", "English"), sub(83, "eng", "Signs", forced: true)]
+        let imported = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: reordered, preferences: forcedOnly,
+            memory: SeriesSubtitleMemory.choice(for: show), preferAddonSubtitles: true)
+        check("secondDeviceMatchesForcedTrackAfterReordering",
+              imported.visible && imported.track == 83 && imported.external == .none)
+        let shareFull = SeriesSubtitleShare(local: SeriesSubtitleMemory.choice(for: show), saved: "full.en")!
+        check("fullAndForcedAreDistinctChoices", shareFull.actions == [.save, .use, .remove]
+              && shareFull.adopt(series: show, profile: profileA))
+        let importedFull = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: reordered, preferences: forcedOnly,
+            memory: SeriesSubtitleMemory.choice(for: show), preferAddonSubtitles: true)
+        check("sharedFullMatchesReorderedTrackWithoutSourcePreference",
+              importedFull.visible && importedFull.track == 5 && importedFull.external == .none)
+        let absent = [sub(1, "fre"), sub(2, "eng", forced: true)]
+        let withoutMatch = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: absent, preferences: forcedOnly,
+            memory: SeriesSubtitleMemory.choice(for: show), preferAddonSubtitles: true)
+        check("missingSharedTrackLeavesNormalPolicyIntact",
+              withoutMatch == SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: absent,
+                  preferences: forcedOnly, memory: nil, preferAddonSubtitles: true))
+        let heldOff = SeriesSubtitleShare(local: SeriesSubtitleMemory.choice(for: show), saved: offWire)!
+        SeriesSubtitleMemory.recordOn(seriesKey: show, language: "fra", kind: .embedded, forced: false)
+        check("localManualOverrideRejectsStaleUse",
+              !heldOff.adopt(series: show, profile: profileA) && SeriesSubtitleMemory.choice(for: show)?.language == "fr")
+        let acceptOff = SeriesSubtitleShare(local: SeriesSubtitleMemory.choice(for: show), saved: offWire)!
+        check("explicitOffCanBeImported", acceptOff.adopt(series: show, profile: profileA))
+        let importedOff = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: reordered,
+            preferences: prefs(.always), memory: SeriesSubtitleMemory.choice(for: show))
+        check("sharedOffWinsOverAlwaysEvenWithDifferentLocalTrackIDs",
+              !importedOff.visible && importedOff.external == .none)
+        check("removingASharedPreferenceLeavesDeviceChoiceAlone",
+              SeriesSubtitleShare(local: SeriesSubtitleMemory.choice(for: show), saved: nil)?.actions == [.save]
+                && SeriesSubtitleMemory.choice(for: show)?.enabled == false)
+
+        // A profile Use may race the first track pass or the later add-on/pool completion.
+        // The same media load must see its original policy in both cases, including a nil memory.
+        let delayedShow = "tt612345"
+        var held = SeriesSubtitleLoadHold<Int>()
+        let beforeFirstPass = SeriesSubtitleShare(local: nil, saved: "off")!
+        check("useBeforeFirstTrackPassFreezesAnAbsentChoice",
+              beforeFirstPass.adopt(series: delayedShow, profile: profileA) {
+                  held.freeze($0, series: delayedShow, load: 10)
+              })
+        let storedOff = SeriesSubtitleMemory.choice(for: delayedShow)
+        let initialMemory = held.memory(series: delayedShow, load: 10, current: storedOff)
+        let initialPass = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs,
+            preferences: prefs(.always), memory: initialMemory)
+        check("firstPassKeepsGlobalPolicyUntilNextLoad",
+              initialMemory == nil && initialPass.visible && initialPass.external == .policy
+                && held.memory(series: delayedShow, load: 11, current: storedOff)?.enabled == false)
+        let nextUse = SeriesSubtitleShare(local: storedOff, saved: "full.ja")!
+        check("useAfterOffAndBeforeAddonCompletion", nextUse.adopt(series: delayedShow, profile: profileA) {
+            held.freeze($0, series: delayedShow, load: 11)
+        })
+        let storedLanguage = SeriesSubtitleMemory.choice(for: delayedShow)
+        let lateResult = SeriesSubtitleContinuity.decide(audio: nextAudio, subtitles: nextSubs,
+            preferences: prefs(.always), memory: held.memory(series: delayedShow, load: 11, current: storedLanguage))
+        check("delayedPoolOrAddonCannotOverrideTheCurrentOff",
+              !lateResult.visible && lateResult.external == .none
+                && SeriesSubtitleContinuity.externalLanguages(lateResult.external, policyWants: { true },
+                                                            policyLanguages: ["fr"]) == nil)
+        held.freeze(storedLanguage, series: delayedShow, load: 11)
+        check("repeatedUseKeepsOriginalUntilLoadChanges",
+              held.memory(series: delayedShow, load: 11, current: storedLanguage) == storedOff
+                && held.memory(series: delayedShow, load: 12, current: storedLanguage)?.language == "ja"
+                && held.memory(series: show, load: 11, current: nil) == nil
+                && held.memory(series: nil, load: 11, current: nil) == nil)
+        held.clear()
+        SeriesSubtitleMemory.recordOn(seriesKey: delayedShow, language: "fra", kind: .embedded, forced: false)
+        check("manualChoiceReleasesTheLoadHold",
+              held.memory(series: delayedShow, load: 11, current: SeriesSubtitleMemory.choice(for: delayedShow))?.language == "fr")
+
         // 12. The memory is per profile, read through the ACTIVE profile. A player that outlives its profile or
         // account (a switch while it is still mounted, or after it closed) must neither write its pick into the
         // new profile's store nor read that profile's choice, so every player access goes through one fenced key.
@@ -232,6 +346,14 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
             ].joined(separator: "\n")
             check("\(name) fences the subtitle memory key to the playback that owns the profile",
                   source.contains(fenced))
+            check("\(name) exposes explicit profile actions only through the fenced settings page",
+                  source.contains("+= seriesSubtitleRows()")
+                    && source.contains("let offer = core.seriesSubtitleOffer(series: series, target: target)")
+                    && source.contains("core.performSeriesSubtitleAction(action, offer: offer")
+                    && source.contains("seriesSubtitleMemoryKey == series")
+                    && source.contains("seriesSubtitleHold.freeze(")
+                    && source.contains("memory: seriesSubtitleHold.memory(")
+                    && source.components(separatedBy: "seriesSubtitleHold.clear()").count >= 4)
             let memoryUses = lines.filter { $0.contains("SeriesSubtitleMemory.") }
             check("\(name) never reaches the subtitle memory through the unfenced series key",
                   !memoryUses.isEmpty && memoryUses.allSatisfy { line in
@@ -241,6 +363,22 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
             check("\(name) remembers an embedded pick or Off only under the fenced key",
                   source.contains("guard let series = seriesSubtitleMemoryKey else { return }"))
         }
+
+        // The host adapter remains an app dependency. Keep the real mutation and publication
+        // seams in this source contract, alongside the executable device/transfer checks above.
+        let bridge = try String(contentsOfFile: "app/SourcesShared/CoreBridge.swift", encoding: .utf8)
+        let adapter = bridge.components(separatedBy: "struct SeriesSubtitleOffer {").last ?? ""
+        check("profileTransferRequiresAuthenticatedViewerAndCurrentPlayback",
+              adapter.contains("sync.account?.id == account.uuidString.lowercased()")
+                && adapter.contains("nativeWatchlistTargetIsCurrent(viewer)")
+                && adapter.contains("PlaybackMutationOwnershipPolicy.allowsNative(target, binding: viewer.owner)")
+                && adapter.contains("playerIsCurrent() && seriesSubtitleViewerIsCurrent(offer.viewer)"))
+        check("profileTransferComparesOriginalRegisterAfterPreparationAndAtCommit",
+              adapter.contains("VortxNativeHostFieldEvidence.json(fresh.baseline, offer.baseline)")
+                && adapter.contains("guard unchanged(), nativeXperienceTargetIsCurrent(target)")
+                && adapter.contains("expectedRegister: offer.baseline")
+                && adapter.contains("setCapturedHostProfileField(edit,")
+                && adapter.contains("sourceAuthority: target.authority, checkpointValidator: budget"))
 
         print("\(checks) checks, \(failures) failures")
         exit(failures == 0 ? 0 : 1)
