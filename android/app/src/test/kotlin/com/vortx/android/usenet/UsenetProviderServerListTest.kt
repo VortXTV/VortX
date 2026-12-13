@@ -52,10 +52,64 @@ class UsenetProviderServerListTest {
             val saved = list.copy(servers = listOf(list.servers.last(), edited))
             val json = saved.toJson()
             val rows = json.getJSONArray("servers")
-            assertFalse(rows.getJSONObject(0).has("automaticUse"))
+            assertEquals(3, json.getInt("version"))
+            assertEquals("unmetered", rows.getJSONObject(0).get("automaticUse"))
             assertEquals(mode, rows.getJSONObject(1).opt("automaticUse"))
             assertEquals(saved, UsenetProviderServerList.decode(json.toString()))
         }
+    }
+
+    @Test fun onlyAnExplicitRemovalOfTheLastRestrictionReturnsToTheOlderReadableFormat() {
+        for (mode in listOf(UsenetAutomaticUse.METERED, UsenetAutomaticUse.BLOCKED)) {
+            val first = server("first").copy(automaticUse = mode)
+            val second = server("second", enabled = false).copy(automaticUse = mode)
+            val document = UsenetProviderServerList(servers = listOf(first, second))
+            val restricted = document.toJson()
+            assertEquals(3, restricted.getInt("version"))
+            val saved = requireNotNull(UsenetProviderServerList.decode(restricted.toString()))
+            assertEquals(document, saved)
+            val unmetered = first.copy(automaticUse = UsenetAutomaticUse.UNMETERED)
+            val disabledOnly = saved.copy(servers = listOf(unmetered, second))
+            assertTrue(disabledOnly.canSaveOver(saved.servers))
+            val disabled = disabledOnly.toJson()
+            assertEquals(3, disabled.getInt("version"))
+            assertEquals(mode.wire, disabled.getJSONArray("servers").getJSONObject(1).get("automaticUse"))
+            val restored = requireNotNull(UsenetProviderServerList.decode(disabled.toString()))
+            val ordinary = restored.copy(servers = listOf(unmetered, second.copy(automaticUse = UsenetAutomaticUse.UNMETERED)))
+            assertTrue(ordinary.canSaveOver(restored.servers))
+            val compatible = ordinary.toJson()
+            assertEquals(2, compatible.getInt("version"))
+            assertFalse(compatible.toString().contains("automaticUse"))
+            assertEquals(ordinary, UsenetProviderServerList.decode(compatible.toString()))
+        }
+    }
+
+    @Test fun aVersionThreeDocumentRequiresAnExactPolicyForEveryRow() {
+        fun fixture() = UsenetProviderServerList(servers = listOf(server("sibling"),
+            server("off", enabled = false).copy(automaticUse = UsenetAutomaticUse.METERED))).toJson().apply {
+            put("version", 3)
+            getJSONArray("servers").getJSONObject(0).put("automaticUse", "unmetered")
+        }
+        assertTrue(UsenetProviderServerList.decode(fixture().toString()) != null)
+        for (index in 0..1) for (bad in listOf(null, org.json.JSONObject.NULL, "default", "METERED", "", 0, true,
+            org.json.JSONArray(), org.json.JSONObject())) {
+            val document = fixture()
+            val row = document.getJSONArray("servers").getJSONObject(index)
+            if (bad == null) row.remove("automaticUse") else row.put("automaticUse", bad)
+            assertTrue(UsenetProviderServerList.decode(document.toString()) == null)
+        }
+        val exact = fixture().toString()
+        assertTrue(UsenetProviderServerList.decode(exact.replace("\"version\":3", "\"version\":3.00000000000001")) == null)
+        assertTrue(UsenetProviderServerList.decode(exact.replace("\"metered\"", "\"metered\",\"automaticUse\":\"unmetered\"")) == null)
+    }
+
+    @Test fun aPolicyDocumentCannotImplyTheLastRestrictionWasRemoved() {
+        val original = UsenetProviderServerList(servers = listOf(server("one").copy(automaticUse = UsenetAutomaticUse.BLOCKED)))
+        val document = original.toJson()
+        document.getJSONArray("servers").getJSONObject(0).put("automaticUse", "unmetered")
+        assertTrue(UsenetProviderServerList.decode(document.toString()) == null)
+        document.put("servers", org.json.JSONArray())
+        assertTrue(UsenetProviderServerList.decode(document.toString()) == null)
     }
 
     @Test fun repairablePlainRowsPreserveOrderWithoutHidingTheFirstEligibleLogin() {
