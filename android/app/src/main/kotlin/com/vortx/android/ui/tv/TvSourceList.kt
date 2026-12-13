@@ -72,6 +72,7 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.SourceRowFacts
 import com.vortx.android.R
 import com.vortx.android.sources.SourceQuickFilterIndex
 import com.vortx.android.sources.SourceQuickFilterMemory
@@ -258,7 +259,10 @@ private fun TvSourceListContent(
     // A late section jump adds at most one 40-row window to the normal global render budget.
     val items = tvSourceWindow(facetGroups, collapsed, renderLimit, jumpGroupKey) { tvSortedStreamsInGroup(it, sort) }
     val shownRows = items.count { it is TvSourceItem.Row }
-    SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving)
+    val firstRow = items.firstOrNull { it is TvSourceItem.Row } as? TvSourceItem.Row
+    val reading = StreamRanking.reading()
+    val preview = remember(firstRow, reading) { firstRow?.let { it to StreamRanking.badgeFacts(it.source, reading) } }
+    SourceBadgeChooser(hasRows = shownRows > 0, resolving = resolving, previewFacts = preview?.second)
     val expandableTotal = facetGroups.mapIndexed { index, group ->
         if (tvSourceGroupKey(group, index) in collapsed) 0 else group.streams.size
     }.sum()
@@ -347,6 +351,7 @@ private fun TvSourceListContent(
         }
         TvSourceResultsList(
             items = items,
+            preview = preview,
             releases = releases,
             listState = listState,
             total = facetCount,
@@ -406,6 +411,7 @@ private fun TvSourceSectionTabs(
 @Composable
 private fun TvSourceResultsList(
     items: List<TvSourceItem>,
+    preview: Pair<TvSourceItem.Row, SourceRowFacts>?,
     releases: UsenetReleaseMemory.Snapshot,
     listState: LazyListState,
     total: Int,
@@ -507,6 +513,7 @@ private fun TvSourceResultsList(
                     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
                         TvSourceDepthRow(
                             source = entry.source,
+                            previewFacts = preview?.takeIf { it.first == entry }?.second,
                             release = StreamRanking.releaseLabel(entry.source, releases),
                             pinned = pinned,
                             resolving = resolving,
@@ -901,6 +908,7 @@ private fun TvSourceGroupHeader(addon: String, count: Int, collapsed: Boolean, o
 @Composable
 private fun TvSourceDepthRow(
     source: StreamSource,
+    previewFacts: SourceRowFacts?,
     // What this device remembers about a usenet release: "Unavailable" (listed last) or "Played fine", read by
     // the caller from the list state it renders.
     release: String?,
@@ -923,11 +931,10 @@ private fun TvSourceDepthRow(
     val art = LocalBadgeArt.current
     // One reading per row, recomputed only when the source or the installed preference reading changes.
     val reading = StreamRanking.reading()
-    val facts = remember(source, reading) { StreamRanking.rowFacts(source, reading) }
+    val facts = previewFacts ?: remember(source, reading) { StreamRanking.badgeFacts(source, reading) }
     val cached = facts.showsCached
-    // Display-only seeder reading (torrents only); Sort by Seeders keeps seedersForSort.
-    val seeders = remember(source) { if (source.isTorrent) StreamRanking.displaySeeders(source) else null }
-    val size = StreamRanking.sizeText(source)
+    val seeders = facts.seeders
+    val size = facts.size
     // What a screen reader hears: the add-on, its own text, then the formats spelled out ("Dolby Vision",
     // "18.4 gigabytes", "212 seeders"), the same wording as the phone row. Instant, Pinned and the remembered
     // release stay a state; the label replaces the badge texts, so the release is spoken here.

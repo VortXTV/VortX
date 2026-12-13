@@ -646,18 +646,43 @@ object StreamRanking {
         return if (why.isEmpty()) null else why.joinToString(" · ")
     }
 
-    /// The pills and the facts line one source row shows, read from a single [flavorTags] call. Seeders
-    /// come from the display-only [displaySeeders] reading and show for torrents only; the viewer's audio
-    /// languages lead the advertised language codes, in the viewer's order. Display only: ranking never reads it.
+    /** Preserve the shared v1 corpus's capped readings. Live lists only report exact counts. */
     fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
-        SourceRowFacts.from(
-            tags = flavorTags(source),
-            qualityLabel = qualityLabel(source),
+        rowFacts(source, prefs, exact = false)
+
+    internal fun badgeFacts(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): SourceRowFacts =
+        rowFacts(source, prefs, exact = true)
+
+    private fun rowFacts(source: StreamSource, prefs: SourcePrefsSnapshot, exact: Boolean): SourceRowFacts {
+        val text = qualityText(source)
+        val tags = flavorTags(source, text)
+        return SourceRowFacts.from(
+            tags = tags,
+            qualityLabel = qualityLabel(text),
             size = sizeText(source),
-            seeders = if (source.isTorrent) displaySeeders(source) else null,
+            seeders = swarmCount(source, tags, exact),
             languageCodes = audioLanguageCodes(source),
             viewerLanguages = prefs.audioLanguages,
         )
+    }
+
+    /** Only a raw torrent can advertise a swarm. A resolved or mixed transport is insufficient.
+     * Read the whole integer token once. The sorting parser can truncate fractions and cap overflow. */
+    private fun swarmCount(source: StreamSource, tags: List<String>, exact: Boolean): Int? {
+        if ("Cached" in tags || !SourceRowFacts.rawSwarm(source)) return null
+        // An unnamed stream repeats its description as its title. Never splice a label in one
+        // field to unrelated digits in another or read a grouped/fractional number as a prefix.
+        val labelled = re("""(?:👤[:\s]*|(?<![a-z0-9])seed(?:er)?s?\s*:\s*)([0-9]+)(?=$|\s|[|/,])(?![\s,/]+[0-9])""")
+        val paired = re(DISPLAY_SEEDERS)
+        val fields = listOfNotNull(source.title, source.description, source.filename, source.quality).distinct()
+        val reports = fields.asSequence().flatMap { field ->
+            val text = cleanedText(listOf(field))
+            labelled.findAll(text) + paired.findAll(text)
+        }
+        val digits = reports.singleOrNull()?.groupValues?.get(1) ?: return null
+        val count = digits.toIntOrNull()?.takeIf { it > 0 } ?: return null
+        return if (exact) count.takeIf { it <= 1_000_000 } else count.coerceAtMost(1_000_000)
+    }
 
     /// The audio language codes a row shows, read the way [languageScore] reads audio: only in the technical
     /// tags after the year or resolution, so a title word ("The English Patient") is not a language, and
