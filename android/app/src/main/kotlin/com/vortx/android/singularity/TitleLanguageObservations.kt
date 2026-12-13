@@ -24,6 +24,13 @@ internal data class TitleLanguageObservations(
     val isEmpty: Boolean
         get() = claimedAudio.isEmpty() && claimedSub.isEmpty() && verifiedAudio.isEmpty() && verifiedSub.isEmpty()
 
+    /**
+     * One listed source as the title row remembers it: the exact file it names, if any, and the folded codes its
+     * name and description claim. Small and comparable, so a page can keep every source it has listed and still
+     * read a file played later through its verified tracks.
+     */
+    data class SourceClaim(val fileKey: VerifiedTrackFacts.FileKey?, val audio: List<String>, val sub: List<String>)
+
     companion object {
         val NONE = TitleLanguageObservations(emptyList(), emptyList(), emptyList(), emptyList())
 
@@ -34,29 +41,53 @@ internal data class TitleLanguageObservations(
         fun from(
             groups: List<StreamGroup>,
             facts: (VerifiedTrackFacts.FileKey) -> VerifiedTrackFacts?,
+        ): TitleLanguageObservations = from(claims(groups), facts)
+
+        /** [from] for sources already reduced to their [SourceClaim]s. */
+        fun from(
+            claims: Collection<SourceClaim>,
+            facts: (VerifiedTrackFacts.FileKey) -> VerifiedTrackFacts?,
         ): TitleLanguageObservations {
-            val names = ArrayList<String>()
+            val claimedAudio = sortedSetOf<String>()
+            val claimedSub = sortedSetOf<String>()
             val heardAudio = sortedSetOf<String>()
             val heardSubs = sortedSetOf<String>()
-            for (group in groups) {
-                for (source in group.streams) {
-                    val verified = fileKey(source)?.let(facts)
-                    if (verified != null) {
-                        verified.audioLanguages.mapNotNullTo(heardAudio, LanguageIndexClient::foldLanguage)
-                        verified.subtitleLanguages.mapNotNullTo(heardSubs, LanguageIndexClient::foldLanguage)
-                    } else {
-                        names += claimTexts(source)
-                    }
+            for (claim in claims) {
+                val verified = claim.fileKey?.let(facts)
+                if (verified != null) {
+                    verified.audioLanguages.mapNotNullTo(heardAudio, LanguageIndexClient::foldLanguage)
+                    verified.subtitleLanguages.mapNotNullTo(heardSubs, LanguageIndexClient::foldLanguage)
+                } else {
+                    claimedAudio += claim.audio
+                    claimedSub += claim.sub
                 }
             }
-            val claims = LanguageIndexClient.audioSubCodes(names)
             return TitleLanguageObservations(
-                claimedAudio = claims.audio.mapNotNull(LanguageIndexClient::foldLanguage).distinct().sorted(),
-                claimedSub = claims.sub.mapNotNull(LanguageIndexClient::foldLanguage).distinct().sorted(),
+                claimedAudio = claimedAudio.toList(),
+                claimedSub = claimedSub.toList(),
                 verifiedAudio = heardAudio.toList(),
                 verifiedSub = heardSubs.toList(),
             )
         }
+
+        /**
+         * Each listed source as a [SourceClaim], each distinct one once. A source that names no exact file and
+         * claims nothing says nothing, now or later, so it is left out.
+         */
+        fun claims(groups: List<StreamGroup>): List<SourceClaim> {
+            val out = LinkedHashSet<SourceClaim>()
+            for (group in groups) {
+                for (source in group.streams) {
+                    val codes = LanguageIndexClient.audioSubCodes(claimTexts(source))
+                    val claim = SourceClaim(fileKey(source), folded(codes.audio), folded(codes.sub))
+                    if (claim.fileKey != null || claim.audio.isNotEmpty() || claim.sub.isNotEmpty()) out += claim
+                }
+            }
+            return out.toList()
+        }
+
+        private fun folded(codes: List<String>): List<String> =
+            codes.mapNotNull(LanguageIndexClient::foldLanguage).distinct().sorted()
 
         /**
          * The exact file a source names, in the store's key form: a torrent with its file index, or an NZB by the

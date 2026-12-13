@@ -1,6 +1,5 @@
 package com.vortx.android.ui.components
 
-import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -35,13 +34,11 @@ import com.vortx.android.config.RemoteConfig
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.singularity.LanguageIndexClient
 import com.vortx.android.singularity.TitleLanguageObservations
+import com.vortx.android.singularity.TitleLanguageRow
 import com.vortx.android.sources.VerifiedTrackFactsStore
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.theme.vortxGlassChip
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
@@ -57,25 +54,21 @@ private const val TV_CHIPS_PER_ROW = 4
 /** Sources arrive add-on by add-on; settle before working the row out again (Apple's 400 ms). */
 private const val SOURCE_SETTLE_MS = 400L
 
-/** What TMDB and the community said about one title, asked once per title. */
-private data class TitleLanguageWitnesses(
-    val availability: LanguageIndexClient.LanguageAvailability?,
-    val spoken: Set<String>?,
-)
-
 /**
- * The "Also available in" languages for a title page, on phone and TV alike.
+ * The "Also available in" languages for a title page, on phone and TV alike. The decisions live in
+ * [TitleLanguageRow]; this only schedules them.
  *
  * Once per title, and only while the language index feature is on, it asks the community index
  * ([LanguageIndexClient.fetch]) and TMDB's spoken languages ([SpokenLanguagesClient]) together, and waits for both
  * so the row never shows a language and then takes it away. Then, each time more sources arrive (settled for
- * [SOURCE_SETTLE_MS]) and each time the page comes back into view (a file may have just been played), it reads the
- * sources: a file this device played speaks through its verified tracks, every other source through its name
- * ([TitleLanguageObservations]). The row is Apple's `verifiedAvailabilityChips`, and the name claims are told to
- * the index (deduplicated, only with the community switch on) on the app's own scope, so a send is never cut off
- * by the page.
+ * [SOURCE_SETTLE_MS]) and each time the page comes back into view (a file may have just been played), it reads every
+ * source the page has listed for the title ([TitleLanguageRow.SeenSources]): a file this device played speaks
+ * through its verified tracks, every other source through its name ([TitleLanguageObservations]). A series keeps
+ * what earlier episodes' sources said, so choosing an episode or refreshing (the list empties while it reloads)
+ * never empties the row or makes the page jump. The name claims are told to the index (deduplicated, only with the
+ * community switch on) on the app's own scope, so leaving the page never cuts a send off.
  *
- * Only a real IMDb title id has a row. [groups] null means the sources are not in yet.
+ * Only a real IMDb title id has a row. [groups] null means the sources are not in yet, or are reloading.
  */
 @Composable
 fun rememberTitleLanguageChips(
@@ -87,20 +80,20 @@ fun rememberTitleLanguageChips(
     val appContext = LocalContext.current.applicationContext
     val contentKey = remember(titleId) { LanguageIndexClient.titleContentKey(titleId) }
     var chips by remember(contentKey) { mutableStateOf(emptyList<LanguageIndexClient.Chip>()) }
-    var witnesses by remember(contentKey) { mutableStateOf<TitleLanguageWitnesses?>(null) }
+    var witnesses by remember(contentKey) { mutableStateOf<TitleLanguageRow.Witnesses?>(null) }
+    val seenSources = remember(contentKey) { TitleLanguageRow.SeenSources() }
     val currentGroups by rememberUpdatedState(groups.orEmpty())
     val streamCount = groups?.sumOf { it.streams.size } ?: 0
     val returns = rememberResumeCount()
 
     LaunchedEffect(contentKey, isSeries) {
         val key = contentKey ?: return@LaunchedEffect
-        if (!LanguageIndexClient.isEnabled) return@LaunchedEffect
         witnesses = withContext(Dispatchers.IO) {
-            coroutineScope {
-                val availability = async { quietly { LanguageIndexClient.fetch(appContext, key) } }
-                val spoken = async { quietly { SpokenLanguagesClient.spokenLanguages(titleId, isSeries) } }
-                TitleLanguageWitnesses(availability.await(), spoken.await())
-            }
+            TitleLanguageRow.witnesses(
+                enabled = LanguageIndexClient.isEnabled,
+                readIndex = { LanguageIndexClient.fetch(appContext, key) },
+                readSpoken = { SpokenLanguagesClient.spokenLanguages(titleId, isSeries) },
+            )
         }
     }
 
@@ -109,41 +102,18 @@ fun rememberTitleLanguageChips(
         val known = witnesses ?: return@LaunchedEffect
         if (streamCount > 0) delay(SOURCE_SETTLE_MS)
         val sources = currentGroups
-        val (row, observed) = withContext(Dispatchers.IO) { titleLanguageRow(appContext, sources, known, limit) }
-        chips = row
-        if (observed.claimedAudio.isNotEmpty() || observed.claimedSub.isNotEmpty()) {
-            LanguageIndexClient.contributeLater(
-                appContext,
-                key,
-                observed.claimedAudio,
-                observed.claimedSub,
-                LanguageIndexClient.PROVENANCE_NAME,
-            )
+        val outcome = withContext(Dispatchers.IO) {
+            val facts = VerifiedTrackFactsStore.shared(appContext).snapshot()
+            val listed = seenSources.add(TitleLanguageObservations.claims(sources))
+            val observed = TitleLanguageObservations.from(listed) { facts.facts(it) }
+            TitleLanguageRow.outcome(observed, known, RemoteConfig.current().langIndexMinSeen, limit)
+        }
+        chips = outcome.chips
+        outcome.contribution?.let { told ->
+            LanguageIndexClient.contributeLater(appContext, key, told.audio, told.sub, told.provenance)
         }
     }
     return chips
-}
-
-/** The row for the listed sources, read against one snapshot of the verified track facts. */
-private fun titleLanguageRow(
-    context: Context,
-    groups: List<StreamGroup>,
-    witnesses: TitleLanguageWitnesses,
-    limit: Int,
-): Pair<List<LanguageIndexClient.Chip>, TitleLanguageObservations> {
-    val facts = VerifiedTrackFactsStore.shared(context).snapshot()
-    val observed = TitleLanguageObservations.from(groups) { facts.facts(it) }
-    val row = LanguageIndexClient.verifiedAvailabilityChips(
-        observedAudio = observed.claimedAudio,
-        observedSub = observed.claimedSub,
-        availability = witnesses.availability,
-        tmdbSpoken = witnesses.spoken,
-        minSeen = RemoteConfig.current().langIndexMinSeen,
-        limit = limit,
-        verifiedAudio = observed.verifiedAudio,
-        verifiedSub = observed.verifiedSub,
-    )
-    return row to observed
 }
 
 /** How many times the page has come (back) into view: returning from the player re-reads the played facts. */
@@ -159,15 +129,6 @@ private fun rememberResumeCount(): Int {
         onDispose { lifecycle.removeObserver(observer) }
     }
     return resumes
-}
-
-/** A best-effort read: any failure is no answer, never a crash; leaving the page still cancels. */
-private suspend fun <T> quietly(block: suspend () -> T?): T? = try {
-    block()
-} catch (cancelled: CancellationException) {
-    throw cancelled
-} catch (_: Exception) {
-    null
 }
 
 /**

@@ -55,6 +55,19 @@ class TitleLanguageChipsWiringContractTest {
         assertFalse("the row uses no button chip", Regex("\\bChip\\(").containsMatchIn(row))
     }
 
+    @Test fun `the row's decisions are the tested ones`() {
+        val row = source("ui/components/TitleLanguageChips.kt")
+        // The witnesses are asked only behind the feature flag, through the tested helper.
+        assertTrue(row.contains("TitleLanguageRow.witnesses(\n                enabled = LanguageIndexClient.isEnabled,"))
+        // Every source the page has listed for the title, kept per title, so a reload never empties the row.
+        assertTrue(row.contains("remember(contentKey) { TitleLanguageRow.SeenSources() }"))
+        assertTrue(row.contains("seenSources.add(TitleLanguageObservations.claims(sources))"))
+        assertTrue(row.contains("TitleLanguageRow.outcome(observed, known, RemoteConfig.current().langIndexMinSeen, limit)"))
+        // The contribution is the outcome's, sent on the app's scope; the page never sends one itself.
+        assertTrue(row.contains("LanguageIndexClient.contributeLater(appContext, key, told.audio, told.sub, told.provenance)"))
+        assertFalse(row.contains("LanguageIndexClient.contribute("))
+    }
+
     @Test fun `the words`() {
         val strings = source("../../../../res/values/strings_title_languages.xml")
         assertEquals("Also available in", string(strings, "title_languages_heading"))
@@ -67,6 +80,7 @@ class TitleLanguageChipsWiringContractTest {
             "ui/components/TitleLanguageChips.kt",
             "singularity/LanguageIndexClient.kt",
             "singularity/TitleLanguageObservations.kt",
+            "singularity/TitleLanguageRow.kt",
             "catalog/SpokenLanguagesClient.kt",
             "../../../../res/values/strings_title_languages.xml",
         )

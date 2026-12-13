@@ -21,12 +21,23 @@ object SpokenLanguagesClient {
     private val imdbTitle = Regex("^tt\\d+$")
 
     /** The spoken languages for an IMDb title, or null when TMDB gave no answer. */
-    suspend fun spokenLanguages(imdbId: String?, isSeries: Boolean): Set<String>? {
+    suspend fun spokenLanguages(imdbId: String?, isSeries: Boolean): Set<String>? =
+        spokenLanguages(imdbId, isSeries) { path, maxBodyBytes -> CatalogTmdbEdge.getJson(path, maxBodyBytes) }
+
+    /**
+     * The lookup itself, reading each TMDB path through [read] (the edge in the app, fixtures in tests): the IMDb
+     * id's find reply, then the details of its first match of the title's own kind.
+     */
+    internal suspend fun spokenLanguages(
+        imdbId: String?,
+        isSeries: Boolean,
+        read: suspend (path: String, maxBodyBytes: Int) -> JSONObject?,
+    ): Set<String>? {
         val id = imdbId?.trim()?.lowercase()?.takeIf(imdbTitle::matches) ?: return null
-        val found = CatalogTmdbEdge.getJson("/find/$id?external_source=imdb_id", MAX_BODY_BYTES) ?: return null
+        val found = read("/find/$id?external_source=imdb_id", MAX_BODY_BYTES) ?: return null
         val first = firstResult(found, isSeries) ?: return null
         val tmdbId = first.optInt("id", 0).takeIf { it > 0 } ?: return null
-        val details = CatalogTmdbEdge.getJson(detailsPath(isSeries, tmdbId), MAX_BODY_BYTES) ?: return null
+        val details = read(detailsPath(isSeries, tmdbId), MAX_BODY_BYTES) ?: return null
         return spokenLanguages(first, details)
     }
 
