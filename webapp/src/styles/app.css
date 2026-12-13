@@ -2092,6 +2092,22 @@ video::cue {
   justify-content: space-between;
   gap: var(--space-sm);
 }
+.library-head {
+  flex-wrap: wrap;
+  margin-bottom: 0.6rem;
+}
+.library-head .rail-title {
+  margin-bottom: 0;
+}
+.library-head label {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.library-head select {
+  max-width: 100%;
+  margin-inline-start: 0.25rem;
+}
+
 .rail-hide {
   flex: none;
   width: 1.6rem;
