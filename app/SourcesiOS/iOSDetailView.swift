@@ -7763,6 +7763,7 @@ struct iOSSourceList: View {
     var quickFilters = SourceQuickFilterPolicy.Selection()
     var onQuickFiltersChange: (@MainActor (SourceQuickFilterPolicy.Selection) -> Void)? = nil
 
+    @FocusState private var sourceSearchFocused: Bool
     @State private var sourceFilter: String? = nil      // Exact group ID; nil = all add-ons.
     @State private var selectedSourceAddon: String? = nil
     /// The tab (All = 0) the add-on row's ‹ › buttons last scrolled to the leading edge.
@@ -7981,6 +7982,49 @@ struct iOSSourceList: View {
         .buttonStyle(.plain)
     }
 
+    /// Search the full display projection, including rows beyond the render window.
+    private func sourceSearchField(change: @escaping @MainActor (SourceQuickFilterPolicy.Selection) -> Void) -> some View {
+        let count = visibleGroups.reduce(0) { $0 + $1.rows.count }
+        return VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            HStack(spacing: Theme.Space.sm) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(Theme.Palette.textTertiary)
+                    .accessibilityHidden(true)
+                TextField("Search sources", text: Binding(
+                    get: { quickFilters.search.text },
+                    set: { change(quickFilters.searching($0)) }))
+                    .textFieldStyle(.plain)
+                    .autocorrectionDisabled(true)
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .focused($sourceSearchFocused)
+                    .submitLabel(.search)
+                    .onSubmit { sourceSearchFocused = false }
+                    .accessibilityLabel("Search sources")
+                if !quickFilters.search.text.isEmpty {
+                    Button {
+                        change(quickFilters.searching(""))
+                        sourceSearchFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
+                }
+            }
+            .frame(minHeight: 44)
+            .padding(.horizontal, Theme.Space.md)
+            .background { Color.clear.vortxGlassChip(selected: sourceSearchFocused, tint: Theme.Palette.accent) }
+            Text("Sources · \(count) of \(streamCount) · Every word must match the add-on, release or format.")
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     @ViewBuilder private var sourceListBody: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             HStack(alignment: .bottom, spacing: Theme.Space.sm) {
@@ -8015,6 +8059,7 @@ struct iOSSourceList: View {
                 if showAllSources || !showsPrimaryControls {
                     if groups.count > 1 { sourceAddonTabs }
                     if let onQuickFiltersChange {
+                        sourceSearchField(change: onQuickFiltersChange)
                         ScrollView(.horizontal, showsIndicators: false) {
                             SourceQuickFilterControls(selection: quickFilters, change: onQuickFiltersChange)
                                 .padding(.vertical, Theme.Space.xs)

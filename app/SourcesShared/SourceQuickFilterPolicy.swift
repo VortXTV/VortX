@@ -13,6 +13,12 @@ enum SourceQuickFilterPolicy {
         /// remembered: a new title always opens with an empty search.
         var search: SourceSearch.Query = .empty
         var isActive: Bool { confirmedCacheOnly || range != nil || codec != nil || search.isActive }
+        /// Editing or clearing the field leaves the current chips in place.
+        func searching(_ text: String) -> Self {
+            var next = self
+            next.search = SourceSearch.Query(String(text.prefix(SourceSearch.queryLimit)))
+            return next
+        }
         /// The chips alone, without the search: what Remember filters may keep for the next title.
         var pills: Selection { Selection(confirmedCacheOnly: confirmedCacheOnly, range: range, codec: codec) }
     }

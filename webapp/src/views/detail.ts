@@ -24,6 +24,7 @@ import {
 } from "../lib/streamRanking";
 import { fetchSkipSegments } from "../lib/skip";
 import { paginateSourceRows, sourceRows } from "../lib/sourcePaging";
+import { EMPTY_SOURCE_SEARCH, SOURCE_SEARCH_QUERY_LIMIT, searchSourceGroups, sourceSearchQuery, type SourceSearchQuery } from "../lib/sourceSearch";
 import { focusedControl, restoreControlFocus, tvFocusOn, type ControlData } from "./detailFocus";
 import { NO_QUICK_FILTERS, SourceQuickFilterIndex, quickFiltersActive, type SourceQuickFilters } from "../lib/sourceQuickFilters";
 import {
@@ -66,6 +67,14 @@ import type { HopFacts } from "../lib/sourceStall";
 
 const TRAILER_HOST = "https://www.youtube-nocookie.com";
 
+interface SourceListSnapshot {
+  listed: RankedGroup[];
+  visible: RankedGroup[];
+  rules: string;
+  kept: Set<Stream> | null;
+  hidden: number;
+}
+
 interface DetailState {
   type: string;
   id: string;
@@ -76,6 +85,9 @@ interface DetailState {
   sourceListMode: "viewer" | "held" | null;
   sourceFilter: string | null; // addon transport base, or null for "All"
   sourcePage: number;
+  sourceSearch: SourceSearchQuery;
+  renderedSources?: SourceListSnapshot;
+  sourcesCurrent?: () => boolean;
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
   // hide are listed too. All three are for this title or episode only and never saved.
   quickFilters: SourceQuickFilters;
@@ -148,6 +160,7 @@ export async function openDetail(
     sourceListMode: null,
     sourceFilter: null,
     sourcePage: 0,
+    sourceSearch: EMPTY_SOURCE_SEARCH,
     quickFilters: NO_QUICK_FILTERS,
     quickMenu: null,
     showFiltered: false,
@@ -192,6 +205,7 @@ export async function openDetail(
 
   const series = isSeries(type);
   state.meta = meta;
+  state.sourcesCurrent = current;
   if (series) {
     const videos = listedEpisodes(state, meta, "original");
     state.meta = { ...meta, videos };
@@ -413,17 +427,18 @@ function listedGroups(snapshot: ReleaseSnapshot): RankedGroup[] {
   return state?.showFiltered ? rankedUnfiltered(snapshot) : rankedFiltered(snapshot);
 }
 
-/** What the source list shows: the listed groups after the range and codec filters. A row's add-on and index
+/** What the source list shows after the query, range and codec filters. A row's add-on and index
  *  point into this projection, so a click resolves against the same one the viewer saw. The order (Best, Size,
  *  Seeders) only rearranges rows and never changes an index. */
-function displayedGroups(snapshot: ReleaseSnapshot): readonly RankedGroup[] {
-  const listed = listedGroups(snapshot);
+function displayedGroups(snapshot: ReleaseSnapshot, query = EMPTY_SOURCE_SEARCH): readonly RankedGroup[] {
+  const listed = searchSourceGroups(listedGroups(snapshot), query);
   return state ? new SourceQuickFilterIndex(listed).matchingGroups(state.quickFilters) : listed;
 }
 
 /** A new title or episode starts its source list unfiltered: the list filters and Show them last one visit. */
 function resetListSession(s: DetailState): void {
   s.torrentRejected = false;
+  s.sourceSearch = EMPTY_SOURCE_SEARCH;
   s.quickFilters = NO_QUICK_FILTERS;
   s.quickMenu = null;
   s.showFiltered = false;
@@ -491,9 +506,20 @@ export function closeDetail(): void {
   hostEl = null;
 }
 
+/** A profile or add-on change can leave this overlay mounted while its replacement loads. */
+function sourcesCurrent(owner: DetailState): boolean {
+  if (state !== owner) return false;
+  if (owner.sourcesCurrent?.()) return true;
+  owner.sourcesCurrent = undefined;
+  owner.renderedSources = undefined;
+  owner.sourceSearch = EMPTY_SOURCE_SEARCH;
+  hostEl?.querySelector(".stream-panel")?.remove();
+  return false;
+}
+
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
 export async function handleDetailClick(target: EventTarget | null): Promise<boolean> {
-  if (!state || (state.episodeChoice && !state.episodeChoice.current())) return false;
+  if (!state || !state.meta || !sourcesCurrent(state)) return false;
   const hit = actionOf(target);
   // Menu actions bubble through the same body listener, even if the menu
   // has already redrawn and detached the button.
@@ -580,7 +606,14 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
       }
       return true;
     }
+    case "clear-source-search":
+      state.sourceSearch = EMPTY_SOURCE_SEARCH;
+      state.sourcePage = 0;
+      render();
+      hostEl?.querySelector<HTMLInputElement>(".source-query")?.focus({ preventScroll: true });
+      return true;
     case "quick-reset":
+      state.sourceSearch = EMPTY_SOURCE_SEARCH;
       state.quickFilters = NO_QUICK_FILTERS;
       state.quickMenu = null;
       state.sourcePage = 0;
@@ -629,13 +662,16 @@ function renderFocusing(...wishes: ControlData[]): void {
 }
 
 function render(): void {
-  if (!hostEl || !state?.meta || (state.episodeChoice && !state.episodeChoice.current())) return;
+  if (!hostEl || !state?.meta || !sourcesCurrent(state)) return;
   // Every draw replaces the overlay's buttons, so on the TV the remote's place is carried across it.
+  const editing = state.renderedSources ? hostEl.querySelector<HTMLInputElement>(".source-query") : null;
+  const caret = editing && editing === document.activeElement ? [editing.selectionStart, editing.selectionEnd] : null;
   const keepFocus = tvFocusOn() || (state.episodeChoice &&
     document.activeElement === hostEl.querySelector('[data-action="find-episodes"]'));
   const before = keepFocus ? focusedControl(hostEl) : null;
   const wishes = focusWishes;
   focusWishes = [];
+  state.renderedSources = undefined;
   renderedReleases = releases();
   document.title = `${state.meta.name} · VortX`;
   if (isSeries(state.type)) renderSeries(hostEl, state.meta);
@@ -644,6 +680,7 @@ function render(): void {
   if (!dismissBadges) landLinkFocus(hostEl);
   badgeSizes?.disconnect();
   if (state.sourceListMode) {
+    bindSourceSearch(hostEl, state, wishes.length ? null : caret);
     badgeSizes = fitBadges(hostEl);
     if (state.sourceListMode === "viewer") offerBadges(hostEl);
     // Focus moves from Next to the first held row. Selecting it needs a fresh press.
@@ -904,7 +941,7 @@ const BINGE_HELD_NOTE =
 function streamPanel(groups: RankedGroup[]): string {
   if (!state || !(state.pickerOpen || state.sourceListMode)) return "";
   return `<div class="surface-card stream-panel">${qualityPicker(groups)}${
-    state.sourceListMode ? sourceList(shownReleases()) : ""
+    state.sourceListMode ? sourceList(groups) : ""
   }</div>`;
 }
 
@@ -929,12 +966,88 @@ function qualityPicker(groups: RankedGroup[]): string {
   return `<div class="quality-panel"><span class="quality-eyebrow">Pick a quality</span><div class="quality-tiers">${chips}</div></div>`;
 }
 
+// Only the saved rules that affect list admission and order. The query itself is session-only.
+function sourceRules(s: ReturnType<typeof getSettings>): string {
+  return JSON.stringify([s.directLinksOnly, s.instantOnly, s.hideDeadTorrents, s.hdrOnly, s.hideAV1,
+    s.safetyFilter, s.maxQuality, s.maxFileSizeGB, s.minResolution, s.hideUnknownResolution,
+    s.preferredAudioOnly, s.audioLang, s.keywordsAreRegex, s.hideWords, s.requireWords,
+    s.useAddonOrder, s.sourceOrder, s.preferKeywords]);
+}
+
 /** The all-sources list: add-on chips, the order and list filters, the hidden count, then one page of rows in
  *  the chosen order, across add-ons. */
-function sourceList(snapshot: ReleaseSnapshot): string {
+function sourceList(filtered: RankedGroup[]): string {
   if (!state) return "";
+  const all = rankedUnfiltered(shownReleases());
+  const savedCount = streamCount(filtered), total = streamCount(all);
   const settings = getSettings();
-  const listed = listedGroups(snapshot);
+  const snapshot: SourceListSnapshot = {
+    rules: sourceRules(settings),
+    listed: state.showFiltered ? all : filtered,
+    visible: [],
+    kept: state.showFiltered ? new Set(filteredGroups().flatMap((g) => g.streams)) : null,
+    hidden: total - savedCount,
+  };
+  state.renderedSources = snapshot;
+  const rule = settings.keywordsAreRegex
+    ? "Each field uses one pattern. Invalid patterns are ignored."
+    : "Any required term can match.";
+  const saved = settings.hideWords.trim() || settings.requireWords.trim()
+    ? `<p class="muted small source-help">${savedCount} of ${total} ${total === 1 ? "source passes" : "sources pass"} your saved filters. ${rule} Hide takes priority.</p>` : "";
+  const results = sourceResults(snapshot);
+  return `${saved}<div class="source-search">
+      <input type="text" class="search-input source-query" placeholder="Search sources" aria-label="Search sources"
+        aria-describedby="source-search-help" maxlength="${SOURCE_SEARCH_QUERY_LIMIT}" autocomplete="off" spellcheck="false" autocapitalize="none">
+      <button class="chip" data-action="clear-source-search" ${state.sourceSearch.text ? "" : "hidden"}>Clear search</button>
+      <span class="source-count small" ${state.sourceListMode === "held" ? "" : 'role="status"'}>${results.count}</span>
+    </div>
+    <p id="source-search-help" class="muted small source-help">Every word must match the add-on, release or format. Watch and Quality stay the same.</p>
+    <div class="source-results">${results.html}</div>`;
+}
+
+/** Only repaint the projection while typing. Keep the native editing node, keyboard, caret and composition. */
+function bindSourceSearch(host: HTMLElement, owner: DetailState, caret: (number | null)[] | null): void {
+  const field = host.querySelector<HTMLInputElement>(".source-query");
+  const results = host.querySelector<HTMLElement>(".source-results");
+  const count = host.querySelector<HTMLElement>(".source-count");
+  const clear = host.querySelector<HTMLButtonElement>('[data-action="clear-source-search"]');
+  const snapshot = owner.renderedSources;
+  if (!field || !results || !count || !clear || !snapshot) return;
+  field.value = owner.sourceSearch.text;
+  if (caret && !isPlayerOpen() && !dismissBadges) {
+    field.focus({ preventScroll: true });
+    if (caret[0] != null && caret[1] != null) field.setSelectionRange(caret[0], caret[1]);
+  }
+  const update = () => {
+    if (owner.renderedSources !== snapshot || !host.contains(field) || !sourcesCurrent(owner)) return;
+    owner.sourceSearch = sourceSearchQuery(field.value);
+    owner.sourcePage = 0;
+    if (sourceRules(getSettings()) !== snapshot.rules) return render();
+    const next = sourceResults(snapshot);
+    results.innerHTML = next.html;
+    // A held episode announces its reason alone until the viewer starts filtering.
+    count.setAttribute("role", "status");
+    count.textContent = next.count;
+    clear.hidden = !field.value;
+    badgeSizes?.disconnect();
+    badgeSizes = fitBadges(host);
+    if (owner.sourceListMode === "held") results.querySelector<HTMLElement>(".streams")?.addEventListener("keydown", blockHeldActivation);
+  };
+  field.addEventListener("input", update);
+  field.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || (!field.value && !event.isComposing)) return;
+    event.stopPropagation();
+    if (event.isComposing) return;
+    event.preventDefault();
+    field.value = "";
+    update();
+  });
+}
+
+function sourceResults(snapshot: SourceListSnapshot): { count: string; html: string } {
+  if (!state) return { count: "", html: "" };
+  const settings = getSettings();
+  const listed = searchSourceGroups(snapshot.listed, state.sourceSearch);
   const index = new SourceQuickFilterIndex(listed);
   const shown = index.matchingGroups(state.quickFilters);
   // An add-on the list filters leave empty drops out of the chips, unless it is the one chosen.
@@ -958,26 +1071,31 @@ function sourceList(snapshot: ReleaseSnapshot): string {
   // sources; the add-on chips above keep counting every add-on.
   const scoped = state.sourceFilter === null ? index : new SourceQuickFilterIndex(listed.filter((g) => g.base === state!.sourceFilter));
   const tools = sourceTools({ sort, filters: state.quickFilters, menu: state.quickMenu, index: scoped });
-  const hidden = hiddenSourcesLine(hiddenByFilters(snapshot), state.showFiltered);
+  const hidden = hiddenSourcesLine(snapshot.hidden, state.showFiltered);
   const visible = shown.filter((g) => state!.sourceFilter === null || g.base === state!.sourceFilter);
+  snapshot.visible = visible;
   const page = paginateSourceRows(sortedSourceRows(sourceRows(visible), sort), state.sourcePage);
   // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
-  const kept = state.showFiltered ? new Set(filteredGroups().flatMap((g) => g.streams)) : null;
+  const kept = snapshot.kept;
   const paint = settings[STYLE] === "plain" || settings[STYLE] === "tinted" ? badgePainter(settings) : null;
   const rows = page.rows
-    .map(({ group, stream, index: at }) => streamRow(group, stream, at, kept !== null && !kept.has(stream), settings.compactLabels, paint))
+    .map(({ group, stream, index: at }) => streamRow(group, stream, at, visible.indexOf(group), kept !== null && !kept.has(stream), settings.compactLabels, paint))
     .join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
-  const empty = !page.rows.length && narrowed
-    ? `<p class="muted small source-empty">No sources match these list filters. Choose All or Reset list filters.</p>`
-    : "";
+  const empty = page.rows.length ? "" : state.sourceSearch.terms.length
+    ? `<p class="muted small source-empty">No sources match. Clear search or change the list filters.</p>`
+    : narrowed ? `<p class="muted small source-empty">No sources match these list filters. Choose All or Reset list filters.</p>` : "";
   const pageNav = page.pageCount > 1
     ? `<nav class="source-filter source-pagination" aria-label="Source pages">
         <button class="chip" data-action="source-page" data-page="${page.page - 1}" ${page.page === 0 ? "disabled" : ""}>Previous</button>
         <span class="muted small" role="status">Sources ${page.first}–${page.last} of ${page.total}</span>
         <button class="chip" data-action="source-page" data-page="${page.page + 1}" ${page.page === page.pageCount - 1 ? "disabled" : ""}>Next</button>
       </nav>` : "";
-  return `${filterBar}${tools}${hidden}<div class="streams">${rows}</div>${empty}${pageNav}`;
+  const total = streamCount(snapshot.listed);
+  return {
+    count: `${page.total} of ${total} ${total === 1 ? "source" : "sources"}`,
+    html: `${filterBar}${tools}${hidden}<div class="streams">${rows}</div>${empty}${pageNav}`,
+  };
 }
 
 /** The row's screen reader label: what the row shows, in reading order, with formats spelled out. */
@@ -1001,7 +1119,7 @@ function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, r
  *  Streams settings would hide it, then range and audio (or a plain junk word), a quiet facts line, and the
  *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
-function streamRow(group: RankedGroup, stream: Stream, index: number, hiddenByFilter = false, compact = false,
+function streamRow(group: RankedGroup, stream: Stream, index: number, slot: number, hiddenByFilter = false, compact = false,
   paint: ReturnType<typeof badgePainter> | null = null): string {
   const facts = rowFacts(stream, rowViewerLanguage(getSettings().audioLang ?? ""));
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
@@ -1023,7 +1141,7 @@ function streamRow(group: RankedGroup, stream: Stream, index: number, hiddenByFi
   const drawn = paint ? sourceBadgeRow(facts, isTorrent(stream), paint, badge, torrentBadge, release + filtered) : undefined;
   const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText, hiddenByFilter, drawn));
   return `
-    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" aria-label="${spoken}">
+    <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" data-group="${slot}" aria-label="${spoken}">
       <span class="stream-icon">${icon("play")}</span>
       <span class="stream-text${drawn ? " sb-row" : ""}">
         <span class="stream-meta">${drawn?.meta ?? quality + badge + torrentBadge + cached + release + filtered + pills}</span>
@@ -1554,6 +1672,7 @@ function holdSources(owner: DetailState, unresolved = false): void {
   if (!keepPlaying) closePlayer();
   if (streamCount(listedGroups(releases())) === 0) return;
   owner.sourceFilter = null;
+  owner.sourceSearch = EMPTY_SOURCE_SEARCH;
   owner.quickFilters = NO_QUICK_FILTERS;
   owner.quickMenu = null;
   owner.pickerOpen = false;
@@ -1688,13 +1807,22 @@ async function playVariant(node: HTMLElement): Promise<boolean> {
 }
 
 async function playStreamRow(node: HTMLElement): Promise<boolean> {
-  if (!state) return true;
-  const base = node.dataset.base;
-  const index = Number(node.dataset.index);
-  if (Number.isNaN(index)) return true;
-  const group = displayedGroups(shownReleases()).find((g) => g.base === base);
-  const stream = group?.streams[index];
-  if (stream) await playStream(stream);
+  const snapshot = state?.renderedSources;
+  if (!state || !snapshot || !hostEl?.contains(node)) return true;
+  // A transport base can occur more than once. Resolve the exact displayed group and row,
+  // then confirm the same stream still occupies that position under today's saved filters.
+  const slot = Number(node.dataset.group), index = Number(node.dataset.index);
+  const selected = snapshot.visible[slot];
+  const stream = selected?.streams[index];
+  if (!stream || selected.base !== node.dataset.base) return true;
+  const filter = state.sourceFilter;
+  const current = displayedGroups(shownReleases(), state.sourceSearch)
+    .filter((group) => filter === null || group.base === filter)[slot];
+  if (current?.base !== selected.base || current.streams[index] !== stream) {
+    render();
+    return true;
+  }
+  await playStream(stream);
   return true;
 }
 

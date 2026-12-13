@@ -128,6 +128,10 @@ function contract(s) {
     'private typealias SourceRow = SourceQuickFilterPolicy.Row', 'Array(sortedStreams(display).prefix(take))',
     'lhs.sourceRows == rhs.sourceRows', 'lhs.quickFilters == rhs.quickFilters', 'No sources match these list filters.',
     'var onQuickFiltersChange: (@MainActor (SourceQuickFilterPolicy.Selection) -> Void)? = nil'], 'iOS displayed rows and immutable play choice');
+  const list = between(s.ios, 'struct iOSSourceList: View', 'extension iOSSourceList:');
+  has(list, ['sourceSearchField(change: onQuickFiltersChange)', 'TextField("Search sources", text:',
+    'quickFilters.search.text', 'change(quickFilters.searching($0))', 'change(quickFilters.searching(""))',
+    'visibleGroups.reduce(0)', 'Every word must match', 'Clear search'], 'iPhone, iPad and Mac list search and count');
   has(s.tv, ['let groups = sourceList.groups', 'let best = sourceList.best',
     'let visible = sourceList.quickFilterGroups.filter', 'for row in g.rows {', 'rows.append(row)',
     'private typealias SourceRow = SourceQuickFilterPolicy.Row',
@@ -182,6 +186,9 @@ const mutations = [
   ['controls', 'let change: @MainActor', 'let change:'],
   ['ios', 'sourceRows: suspended ? [] : sourceList.quickFilterGroups', 'sourceRows: []'],
   ['ios', 'lhs.quickFilters == rhs.quickFilters', 'true'],
+  ['ios', 'sourceSearchField(change: onQuickFiltersChange)', ''],
+  ['ios', 'change(quickFilters.searching($0))', 'change(.init())'],
+  ['ios', 'visibleGroups.reduce(0)', 'groups.reduce(0)'],
   ['ios', 'sourceRows.filter { sourceFilter == nil || $0.group.id == sourceFilter }', 'sourceRows.filter { sourceFilter == nil || $0.group.addon == sourceFilter }'],
   ['tv', 'let visible = sourceList.quickFilterGroups.filter', 'let visible = sourceList.groups.filter'],
   ['tv', 'filterBarOwnsUpEscape(groupsCount: groups.count, hasQuickFilters: true)', 'filterBarOwnsUpEscape(groupsCount: groups.count)'],

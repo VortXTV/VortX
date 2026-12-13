@@ -44,6 +44,7 @@ class Element {
   constructor(dataset = {}) { this.dataset = dataset; }
   closest() { return this; }
   querySelector() { return null; }
+  contains(node) { return node.parentNode === this; }
 }
 globalThis.HTMLElement = Element;
 globalThis.document = { title: "" };
@@ -69,7 +70,7 @@ test("source pages keep add-on order, exact click identity and reset on filterin
   assert.equal((host.innerHTML.match(/data-action="play-stream"/g) ?? []).length, 40);
   await action("source-page", { page: "1" });
   assert.match(host.innerHTML, /Sources 41–80 of 100/);
-  await action("play-stream", { base: "b", index: "0" });
+  await playRow(host, "b", "0");
   assert.equal(f.played[0].url, "https://media.invalid/b/0");
   await action("filter", { base: "b" });
   assert.match(host.innerHTML, /Sources 1–40 of 50/);
@@ -178,7 +179,7 @@ test("a usenet link that failed twice before playing is remembered, labelled, li
     assert.equal(f.played[0].url, missing);
     f.played[0].options.onSourceOutcome(missing, { kind: "failed", code: 4 });
     await action("toggle-sources");
-    await action("play-stream", { base: "nzb", index: "1" });
+    await playRow(host, "nzb", "1");
     assert.equal(f.played[1].url, works);
     f.played[1].options.onSourceOutcome(works, { kind: "played" });
     await action("toggle-sources");
@@ -245,12 +246,12 @@ test("a row click plays the row the viewer saw, even after a verdict learned sin
     await action("toggle-sources");
     const rows = host.innerHTML.slice(host.innerHTML.indexOf('class="streams"'));
     assert.ok(rows.indexOf("Usenet 2160p") < rows.indexOf("Usenet 1080p"), "the rows as the viewer sees them");
-    await action("play-stream", { base: "nzb", index: "0" });
+    await playRow(host, "nzb", "0");
     assert.equal(f.played[0].url, missing);
     // Two load failures while the player is open: the link is dead now, but the page has not rendered since.
     f.played[0].options.onSourceOutcome(missing, { kind: "failed", code: 4 });
     f.played[0].options.onSourceOutcome(missing, { kind: "failed", code: 4 });
-    await action("play-stream", { base: "nzb", index: "0" });
+    await playRow(host, "nzb", "0");
     assert.equal(f.played[1].url, missing, "the first row the viewer saw is the one that plays");
     closeDetail();
   } finally {
@@ -264,6 +265,14 @@ test("a row click plays the row the viewer saw, even after a verdict learned sin
 const rowsOf = (html) => html.split('<button class="stream').slice(1).map((row) => row.slice(0, row.indexOf("</button>")));
 /** Each rendered row's add-on and index, the identity a click plays. */
 const rowIds = (html) => rowsOf(html).map((row) => `${row.match(/data-base="([^"]*)"/)[1]}/${row.match(/data-index="(\d+)"/)[1]}`);
+function playRow(host, base, index) {
+  const markup = rowsOf(host.innerHTML).find(row => row.includes(`data-base="${base}" data-index="${index}"`));
+  assert.ok(markup, "the chosen row is on the current page");
+  const group = markup.match(/data-group="(\d+)"/)[1];
+  const row = new Element({ action: "play-stream", base, index, group });
+  row.parentNode = host;
+  return handleDetailClick(row);
+}
 const titled = (base, titles) => ({ transportUrl: base, addonName: base,
   streams: titles.map((name, i) => ({ url: `https://media.invalid/${base}/${i}`, name })) });
 async function withSettings(patch, run) {
@@ -284,7 +293,7 @@ test("the sort control orders the rows across add-ons, starts from the saved cho
     assert.deepEqual(rowIds(host.innerHTML), ["a/1", "b/0", "a/0"], "largest file first, across add-ons");
     assert.match(host.innerHTML, /data-sort="size" aria-pressed="true">Size</);
     assert.equal(globalThis.detailSettings.defaultSourceSort, "size", "the choice is saved, as in the apps");
-    await action("play-stream", { base: "b", index: "0" });
+    await playRow(host, "b", "0");
     assert.equal(f.played.at(-1).url, "https://media.invalid/b/0", "a sorted row still plays itself");
     await action("source-sort", { sort: "newest" });
     assert.equal(globalThis.detailSettings.defaultSourceSort, "size", "an unknown order changes nothing");
@@ -317,7 +326,7 @@ test("sources hidden by the filters are counted and can be shown for this visit,
     assert.doesNotMatch(kept, /qtag-filtered/);
     assert.match(cam, /<span class="qtag qtag-filtered">Filtered<\/span>/);
     assert.match(cam, /aria-label="[^"]*Hidden by your filters/);
-    await action("play-stream", { base: "a", index: "1" });
+    await playRow(host, "a", "1");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "a shown row plays itself");
     await action("play-best");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/0", "Watch still follows the filters");
@@ -398,7 +407,7 @@ test("range and codec filters narrow the list only, count each choice, and reset
     assert.match(host.innerHTML, /data-menu="range" aria-expanded="false">Range: Unknown</);
     assert.doesNotMatch(host.innerHTML, /aria-expanded="true"/, "picking closes the choices");
     assert.match(host.innerHTML, /data-action="quick-reset">Reset list filters</);
-    await action("play-stream", { base: "a", index: "0" });
+    await playRow(host, "a", "0");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/2", "the row plays what it shows");
     await action("play-best");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "Watch ignores the list filters");
@@ -409,7 +418,7 @@ test("range and codec filters narrow the list only, count each choice, and reset
     assert.match(host.innerHTML, /No sources match these list filters\. Choose All or Reset list filters\./);
     await action("quick-pick", { menu: "range", facet: "" });
     assert.deepEqual(rowIds(host.innerHTML), ["a/0"], "All clears one filter");
-    await action("play-stream", { base: "a", index: "0" });
+    await playRow(host, "a", "0");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1");
     await action("quick-reset");
     assert.equal(rowIds(host.innerHTML).length, 4);
@@ -546,7 +555,7 @@ test("Prefer words lift Watch and the list within a source type", async () => {
     await openDetail(host, [], "movie", "tt1"); await flush();
     await action("toggle-sources");
     assert.match(rowsOf(host.innerHTML)[0], /Film 720p WEB-DL IMAX/, "the IMAX source moves up within its type");
-    await action("play-stream", { base: "a", index: "0" });
+    await playRow(host, "a", "0");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "the top row is the IMAX source");
     await action("play-best");
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "Watch follows the lift");
