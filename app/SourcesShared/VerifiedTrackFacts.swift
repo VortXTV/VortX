@@ -227,16 +227,21 @@ struct VerifiedTrackFacts: Codable, Equatable, Sendable {
     private static let unknownLanguages: Set<String> = ["", "und", "unknown", "mul", "zxx"]
 
     /// Canonical base language, the form the audio-language policy compares with; nil for an empty or
-    /// undetermined tag, and for anything that is not a two or three letter code.
+    /// undetermined tag, and for anything whose base is not a two or three letter code. A full name such as
+    /// `german` is refused rather than cut down to its first letters, which would record a wrong language.
     static func canonicalLanguage(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let base = trimmed.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
-        guard !unknownLanguages.contains(base) else { return nil }
+        guard !unknownLanguages.contains(base), isLanguageCode(base) else { return nil }
         let code = AudioLanguagePolicy.canonical(trimmed)
-        guard !unknownLanguages.contains(code), (2...3).contains(code.count),
-              code.allSatisfy({ $0.asciiValue.map { (97...122).contains($0) } ?? false }) else { return nil }
+        guard !unknownLanguages.contains(code), isLanguageCode(code) else { return nil }
         return code
+    }
+
+    /// Two or three ASCII lower case letters.
+    private static func isLanguageCode(_ text: String) -> Bool {
+        (2...3).contains(text.count) && text.allSatisfy { $0.asciiValue.map { (97...122).contains($0) } ?? false }
     }
 
     /// A channel layout as a decoder names it (`5.1(side)`, `7.1`, `5.1.4`, `stereo`, `6ch`) as a channel count.

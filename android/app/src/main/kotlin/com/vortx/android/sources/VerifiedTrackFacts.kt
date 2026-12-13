@@ -184,16 +184,20 @@ data class VerifiedTrackFacts(
 
         /**
          * Canonical base language, the form the audio-language filter compares with; null for an empty or
-         * undetermined tag, and for anything that is not a two or three letter code.
+         * undetermined tag, and for anything whose base is not a two or three letter code. A full name such as
+         * `german` is refused rather than cut down to its first letters, which would record a wrong language.
          */
         fun canonicalLanguage(raw: String?): String? {
             val trimmed = raw?.trim()?.lowercase() ?: return null
             val base = trimmed.split('-', '_').first()
-            if (base in unknownLanguages) return null
+            if (base in unknownLanguages || !isLanguageCode(base)) return null
             val code = TrackSelector.canonical(base)
-            if (code in unknownLanguages || code.length !in 2..3 || !code.all { it in 'a'..'z' }) return null
+            if (code in unknownLanguages || !isLanguageCode(code)) return null
             return code
         }
+
+        /** Two or three ASCII lower case letters. */
+        private fun isLanguageCode(text: String): Boolean = text.length in 2..3 && text.all { it in 'a'..'z' }
 
         /** A channel layout as a decoder names it (`5.1(side)`, `7.1`, `5.1.4`, `stereo`, `6ch`) as a count. */
         fun channelsFromLayout(layout: String): Int? {
