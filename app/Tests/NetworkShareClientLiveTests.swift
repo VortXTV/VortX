@@ -41,6 +41,26 @@ enum NetworkShareClientLiveTests {
         let directShows = try? await NetworkShareClient.list(web.appendingPathComponent("Shows", isDirectory: true),
                                                             kind: .http, root: web, login: good)
         check("the actual directory supplies the sibling", directShows?.first?.subtitles.count == 1)
+        for path in ["roundtrip", "partial", "encoded"] {
+            let folder = web.appendingPathComponent(path, isDirectory: true)
+            let listing = try? await NetworkShareClient.directory(folder, kind: .http, root: web, login: good)
+            check("uncertain \(path) still permits direct browse but never grants matching",
+                  listing?.allowsMatching == false && listing?.visible.map(\.name) == ["Bird.S01E01.mp4"]
+                    && listing?.visible.first?.subtitles.isEmpty == true)
+        }
+        let switched = web.appendingPathComponent("roundtrip.mkv")
+        let bounced = try? await NetworkShareClient.playbackRoute(switched, root: web, login: good)
+        check("returning to the initial video cannot restore subtitle authority",
+              bounced?.url == switched && bounced?.direct == false)
+        let clean = try? await NetworkShareClient.directory(web, kind: .http, root: web, login: good)
+        check("redirect history belongs to one request", clean?.allowsMatching == true)
+        for (base, kind) in [(dav, NetworkShareKind.webdav), (web, .http)] {
+            let privatePath = base.appendingPathComponent("Private", isDirectory: true)
+            let directory = try? await NetworkShareClient.directory(privatePath, kind: kind, root: base, login: good)
+            check("marked \(kind.label) folders still browse without matching",
+                  directory?.allowsMatching == false && directory?.visible.map(\.name) == ["Family.S01E02.mkv"]
+                    && directory?.visible.first?.subtitles.isEmpty == true)
+        }
         do {
             _ = try await NetworkShareClient.list(URL(string: "\(dav.absoluteString)away/")!, kind: .webdav, root: dav, login: good)
             check("a redirect off the share is refused", false)

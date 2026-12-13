@@ -43,6 +43,8 @@ struct NetworkShareEntry: Identifiable, Equatable, Sendable {
     let isFolder: Bool
     let size: Int64?
     var subtitles: [NetworkShareSubtitle] = []
+    var episode: NetworkShareEpisode?
+    var matching: NetworkShareScan?
 
     var id: String { url.absoluteString }
     var isVideo: Bool { !isFolder && NetworkSharePolicy.isVideo(name) }
@@ -52,6 +54,147 @@ struct NetworkShareEntry: Identifiable, Equatable, Sendable {
 struct NetworkShareSubtitle: Equatable, Sendable {
     let url: URL
     let label: String
+}
+
+/// One listing only. An inherited exclusion is checked independently by the
+/// browser. A redirected listing may be browsed but cannot authorise matching.
+struct NetworkShareDirectory: Sendable {
+    private let entries: [NetworkShareEntry]
+    let allowsMatching: Bool
+
+    init(_ entries: [NetworkShareEntry], direct: Bool = true) {
+        self.entries = entries
+        allowsMatching = direct && !NetworkSharePolicy.hasMarker(entries)
+    }
+
+    func rows(matching scan: NetworkShareScan?) -> [NetworkShareEntry] {
+        let allowed = scan != nil && allowsMatching
+        var rows = NetworkSharePolicy.visible(entries, matchingSubtitles: allowed)
+        guard allowed, let scan else { return rows }
+        var episodes: [Data: Set<String>] = [:]
+        for i in rows.indices where rows[i].isVideo {
+            rows[i].matching = scan
+            guard let episode = NetworkSharePolicy.episode(rows[i].url) else { continue }
+            episodes[episode.series, default: []].insert(episode.code)
+            rows[i].episode = episode
+        }
+        for i in rows.indices {
+            if let episode = rows[i].episode {
+                rows[i].episode?.count = episodes[episode.series]?.count ?? 1
+            }
+        }
+        return rows
+    }
+
+    var visible: [NetworkShareEntry] { NetworkSharePolicy.visible(entries, matchingSubtitles: allowsMatching) }
+}
+
+struct NetworkShareEpisode: Equatable, Sendable {
+    let series: Data
+    let title: String
+    let code: String
+    var count = 1
+}
+
+/// Paths and labels live only in memory. A mount UUID alone cannot identify
+/// two different directories. Compare whole decoded components, byte for byte.
+private struct NetworkShareFolder: Hashable, Sendable {
+    let share: UUID
+    let root: URL
+    var components: [Data]
+
+    func contains(_ other: Self) -> Bool {
+        share == other.share && root == other.root && other.components.starts(with: components)
+    }
+}
+
+struct NetworkShareScan: Hashable, Sendable {
+    fileprivate let folder: NetworkShareFolder
+    let id = UUID()
+    var shareID: UUID { folder.share }
+}
+
+/// A reload closes the prior directory and its descendants *before* the
+/// request, including failures and cancellation. Never infer parent access.
+struct NetworkShareMatching<Viewer: Equatable> {
+    enum Mode { case off, enabled, excluded, blocked }
+    private struct Edit { let title: String; let previous: String? }
+    private var viewer: Viewer?
+    private var scans: [NetworkShareFolder: (id: UUID, allowed: Bool)] = [:]
+    private var modes: [NetworkShareFolder: Mode] = [:]
+    private var edits: [NetworkShareFolder: [Data: Edit]] = [:]
+
+    func belongs(to viewer: Viewer) -> Bool { self.viewer == nil || self.viewer == viewer }
+
+    mutating func begin(share: UUID, root: URL, directory: URL, viewer: Viewer) -> NetworkShareScan? {
+        if self.viewer != viewer { self = Self(); self.viewer = viewer }
+        guard NetworkSharePolicy.isInside(directory, root: root),
+              let base = NetworkSharePolicy.folderComponents(root),
+              let path = NetworkSharePolicy.folderComponents(directory), path.starts(with: base) else {
+            scans = scans.filter { $0.key.share != share }
+            return nil
+        }
+        let folder = NetworkShareFolder(share: share, root: root, components: Array(path.dropFirst(base.count)))
+        scans = scans.filter { !folder.contains($0.key) }
+        let scan = NetworkShareScan(folder: folder)
+        scans[folder] = (scan.id, false)
+        return scan
+    }
+
+    mutating func finish(_ scan: NetworkShareScan, viewer: Viewer, allowed: Bool) {
+        guard self.viewer == viewer, scans[scan.folder]?.id == scan.id else { return }
+        scans[scan.folder] = (scan.id, allowed)
+        if !allowed { discardMatches(under: scan.folder) }
+    }
+
+    func mode(_ scan: NetworkShareScan, viewer: Viewer) -> Mode {
+        guard self.viewer == viewer, scans[scan.folder]?.id == scan.id else { return .blocked }
+        var current = scan.folder
+        while true {
+            guard scans[current]?.allowed == true else { return .blocked }
+            if current != scan.folder, modes[current] == .excluded { return .blocked }
+            if current.components.isEmpty { break }
+            current.components.removeLast()
+        }
+        return modes[scan.folder] ?? .off
+    }
+
+    mutating func set(_ value: Mode, for scan: NetworkShareScan, viewer: Viewer) {
+        let before = mode(scan, viewer: viewer)
+        guard before != .blocked, value != .blocked, before != .excluded || value == .off else { return }
+        if value == .excluded { discardMatches(under: scan.folder) }
+        if value != .enabled { edits[scan.folder] = nil }
+        modes[scan.folder] = value
+    }
+
+    private mutating func discardMatches(under folder: NetworkShareFolder) {
+        modes = modes.filter { $0.value == .excluded || !folder.contains($0.key) }
+        edits = edits.filter { !folder.contains($0.key) }
+    }
+
+    mutating func remove(share: UUID) {
+        scans = scans.filter { $0.key.share != share }
+        modes = modes.filter { $0.key.share != share }
+        edits = edits.filter { $0.key.share != share }
+    }
+
+    func name(_ episode: NetworkShareEpisode, in scan: NetworkShareScan, viewer: Viewer) -> String? {
+        guard mode(scan, viewer: viewer) == .enabled else { return nil }
+        return edits[scan.folder]?[episode.series]?.title
+    }
+
+    mutating func rename(_ episode: NetworkShareEpisode, to raw: String, in scan: NetworkShareScan, viewer: Viewer) {
+        guard mode(scan, viewer: viewer) == .enabled, let title = NetworkSharePolicy.seriesTitle(raw) else { return }
+        let previous = name(episode, in: scan, viewer: viewer)
+        guard (previous ?? episode.title) != title else { return }
+        edits[scan.folder, default: [:]][episode.series] = Edit(title: title, previous: previous)
+    }
+
+    mutating func undo(_ episode: NetworkShareEpisode, in scan: NetworkShareScan, viewer: Viewer) {
+        guard mode(scan, viewer: viewer) == .enabled else { return }
+        let previous = edits[scan.folder]?[episode.series]?.previous
+        edits[scan.folder]?[episode.series] = previous.map { Edit(title: $0, previous: nil) }
+    }
 }
 
 enum NetworkSharePolicy {
@@ -164,7 +307,7 @@ enum NetworkSharePolicy {
               effectivePort(url) == effectivePort(root) else { return false }
         let path = decodedPath(url), rootPath = decodedPath(root)
         guard !path.split(separator: "/").contains("..") else { return false }
-        return path.hasPrefix(rootPath)
+        return path.utf8.starts(with: rootPath.utf8)
     }
 
     /// "Basic ..." for a share with a login, nil without one.
@@ -257,6 +400,64 @@ enum NetworkSharePolicy {
                 name[name.index(after: dot)...].lowercased())
     }
 
+    fileprivate static func folderComponents(_ url: URL) -> [Data]? {
+        guard url.absoluteString.utf8.count <= 8192,
+              let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              c.query == nil, c.fragment == nil, !c.percentEncodedPath.contains("//"),
+              !c.percentEncodedPath.lowercased().contains("%2f"),
+              let path = c.percentEncodedPath.removingPercentEncoding,
+              !path.contains("%"), !path.contains("\\"), !path.contains(";"),
+              path.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        let parts = path.split(separator: "/")
+        guard parts.count <= 128, !parts.contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+        return parts.map { Data($0.utf8) }
+    }
+
+    static func isMarker(_ name: String) -> Bool {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == ".nomedia"
+    }
+
+    static func hasMarker(_ entries: [NetworkShareEntry]) -> Bool {
+        entries.contains { isMarker($0.name) || isMarker($0.url.lastPathComponent) }
+    }
+
+    /// Some indexes use unquoted links or an inaccessible WebDAV response
+    /// with no parseable child. Those must still be able to deny matching.
+    static func hasRawMarker(_ data: Data) -> Bool {
+        guard let raw = String(data: data, encoding: .utf8), let decoded = raw.removingPercentEncoding else { return true }
+        // The browser is intentionally a small quoted-link parser. Ambiguous
+        // links remain browseable but cannot prove the absence of a marker.
+        let text = decoded.replacingOccurrences(of: "&amp;", with: "&")
+        return text.range(of: #"(?i)(?:^|[/=>\s"'])\.nomedia(?=$|[/?#<>\s"'\]])"#,
+                          options: .regularExpression) != nil
+            || text.range(of: #"(?i)\bhref\s*=\s*[^"'\s]|<!\[CDATA\[|&#|&(?:period|percnt|sol);|%[a-f0-9]{2}"#,
+                          options: .regularExpression) != nil
+    }
+
+    static func seriesTitle(_ raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 96, text.utf8.count <= 384,
+              !text.contains("/"), !text.contains("\\"),
+              text.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return text
+    }
+
+    /// Only a single terminal SxxEyy tag is proof. Keep the exact series prefix
+    /// for grouping, even if punctuation is made friendlier for display.
+    private static let episodeTag = try? NSRegularExpression(pattern: #"(?i)[ ._-]+S([0-9]{1,3})E([0-9]{1,4})(?=$|[ ._-])"#)
+    fileprivate static func episode(_ url: URL) -> NetworkShareEpisode? {
+        guard let file = fileParts(url), videoExtensions.contains(file.ext), let episodeTag else { return nil }
+        let text = file.stem as NSString
+        let tags = episodeTag.matches(in: file.stem, range: NSRange(location: 0, length: text.length))
+        guard tags.count == 1, let tag = tags.first, NSMaxRange(tag.range) == text.length,
+              let season = Int(text.substring(with: tag.range(at: 1))),
+              let number = Int(text.substring(with: tag.range(at: 2))) else { return nil }
+        let prefix = text.substring(to: tag.range.location)
+        guard let title = seriesTitle(prefix.replacingOccurrences(of: ".", with: " ")
+            .replacingOccurrences(of: "_", with: " ")) else { return nil }
+        return .init(series: Data(prefix.utf8), title: title, code: String(format: "S%02dE%02d", season, number))
+    }
+
     /// Accept a bare stem or one language (optionally regional) and/or role.
     /// Refuse ambiguous stems, including two different encodes of the same video.
     private static func stems(_ stem: String) -> [String] {
@@ -283,23 +484,28 @@ enum NetworkSharePolicy {
         guard isInside(video, root: root), isInside(file, root: root),
               let movie = fileParts(video), videoExtensions.contains(movie.ext),
               let caption = fileParts(file), captionFormats.contains(caption.ext),
-              movie.directory == caption.directory else { return false }
+              movie.directory.utf8.elementsEqual(caption.directory.utf8) else { return false }
         return stems(caption.stem).contains { $0.utf8.elementsEqual(movie.stem.utf8) }
     }
 
     /// Keep one bounded set of exact subtitle choices from this listing only.
     /// The browser still shows just folders and videos.
     static func visible(_ entries: [NetworkShareEntry], matchingSubtitles: Bool = true) -> [NetworkShareEntry] {
+        let canMatch = matchingSubtitles && !hasMarker(entries)
         var rows = entries
-            .filter { !$0.name.hasPrefix(".") && ($0.isFolder || $0.isVideo) }
+            .filter { !$0.name.hasPrefix(".") && !$0.url.lastPathComponent.hasPrefix(".") && ($0.isFolder || $0.isVideo) }
             .sorted { lhs, rhs in
                 if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
                 return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
             }
-        guard matchingSubtitles else { return rows }
+        for i in rows.indices {
+            rows[i].subtitles = []
+            rows[i].episode = nil
+            rows[i].matching = nil
+        }
+        guard canMatch else { return rows }
         var byStem: [Data: [Int]] = [:]
         for i in rows.indices where rows[i].isVideo {
-            rows[i].subtitles = []
             guard let file = fileParts(rows[i].url), videoExtensions.contains(file.ext) else { continue }
             byStem[Data((file.directory + file.stem).utf8), default: []].append(i)
         }
@@ -335,7 +541,8 @@ enum NetworkSharePolicy {
         guard isInside(url, root: root) else { return nil }
         let childParts = decodedPath(url).split(separator: "/")
         let directoryParts = decodedPath(directory).split(separator: "/")
-        guard childParts.count == directoryParts.count + 1, Array(childParts.prefix(directoryParts.count)) == directoryParts else { return nil }
+        guard childParts.count == directoryParts.count + 1,
+              zip(childParts, directoryParts).allSatisfy({ $0.0.utf8.elementsEqual($0.1.utf8) }) else { return nil }
         return url
     }
 

@@ -53,8 +53,10 @@ struct TVNetworkFolderView: View {
     let folder: URL?
     let title: String
     @EnvironmentObject private var presenter: PlayerPresenter
-    @State private var entries: [NetworkShareEntry]?
-    @State private var listingViewer: NetworkShareViewer?
+    @ObservedObject private var store = NetworkShareStore.shared
+    @State private var folderListing: NetworkShareListing?
+    private var entries: [NetworkShareEntry]? { folderListing?.rows }
+    private var listingViewer: NetworkShareViewer? { folderListing?.viewer }
     @State private var listingID = UUID()
     @State private var playTask: Task<Void, Never>?
     @State private var errorMessage: String?
@@ -71,7 +73,11 @@ struct TVNetworkFolderView: View {
                     Text(errorMessage).font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                     Button { Task { await load() } } label: { Label("Try again", systemImage: "arrow.clockwise") }
                         .buttonStyle(ChipButtonStyle(selected: false))
-                } else if let entries {
+                } else if let entries, let viewer = listingViewer, viewer == .current() {
+                    NetworkShareMatchingControls(listing: $folderListing) {
+                        playTask?.cancel()
+                        listingID = UUID()
+                    }
                     if entries.isEmpty {
                         Text("No folders or videos here.").font(Theme.Typography.body).foregroundStyle(Theme.Palette.textSecondary)
                     }
@@ -82,13 +88,24 @@ struct TVNetworkFolderView: View {
                             }
                             .vortxCardButton()
                         } else {
+                            let episode = entry.matching.flatMap { store.mode($0, viewer: viewer) == .enabled ? entry.episode : nil }
+                            let series = episode.map { store.seriesName(entry, viewer: viewer) ?? $0.title }
                             Button { play(entry) } label: {
-                                TVNetworkShareRow(icon: "play.rectangle.fill", title: entry.name,
-                                                  detail: entry.size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) })
+                                TVNetworkShareRow(icon: "play.rectangle.fill",
+                                    title: series.map { $0 + " · " + (episode?.code ?? "") } ?? entry.name,
+                                    detail: series == nil ? entry.size.map {
+                                        ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                                    } : entry.name)
                             }
                             .vortxCardButton()
+                            if let scan = entry.matching, episode != nil {
+                                NetworkShareSeriesEditor(entry: entry, viewer: viewer).id(scan.id)
+                            }
                         }
                     }
+                } else if folderListing != nil {
+                    Button("Reopen this folder") { Task { await load() } }
+                        .buttonStyle(ChipButtonStyle(selected: false))
                 } else {
                     ProgressView().tint(Theme.Palette.textSecondary)
                 }
@@ -105,16 +122,14 @@ struct TVNetworkFolderView: View {
         playTask?.cancel()
         let request = UUID()
         listingID = request
-        listingViewer = nil
-        entries = nil
+        folderListing = nil
         let viewer = NetworkShareViewer.current()
         errorMessage = nil
         do {
-            let rows = try await NetworkShareStore.shared.list(share, folder: folder)
+            let listing = try await store.list(share, folder: folder, viewer: viewer)
             guard !Task.isCancelled, listingID == request, viewer == .current(),
                   NetworkShareStore.shared.shares.contains(share) else { return }
-            listingViewer = viewer
-            entries = rows
+            folderListing = listing
         } catch {
             guard !Task.isCancelled, listingID == request else { return }
             errorMessage = (error as? NetworkShareError)?.message ?? NetworkShareError.unreachable.message
