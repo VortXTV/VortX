@@ -61,7 +61,14 @@ export interface PlayOptions {
   onNextEpisode?: () => void;
   /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
   onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
+  /** Where to start, in seconds, in place of the saved place: a VortX link's time. Needs `item`. Used once, by the
+   *  first source of this play that loads; a source that fails before loading passes it on to the next one. */
+  startSeconds?: number;
 }
+
+/** Seconds before the end inside which a start or a saved place is not used, so playback never opens on the
+ *  last moments of a title. */
+const START_END_MARGIN_SECONDS = 10;
 
 // The web player sink. The detail page resolves a direct/debrid HTTP(S) url and hands it here. Unlike
 // the desktop player (libmpv via Tauri) the web client plays in a plain HTML5 <video> element:
@@ -158,6 +165,8 @@ let sessionIndex = 0;
 let sessionTitle = "";
 let sessionOptions: PlayOptions = {};
 let sessionProgressAdmission: () => boolean = () => true;
+// The play's start from a link (PlayOptions.startSeconds) until a source of this play loads, then null.
+let sessionStartSeconds: number | null = null;
 // Per-source generation, bumped every time we mount a new source (play + each advanceSource). Error/silent
 // handlers capture the generation of the source they were wired to and refuse to advance once it is stale,
 // so a late fatal error queued against an already-superseded source can't chain-advance past the good source
@@ -188,6 +197,8 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   sessionTitle = title;
   sessionOptions = opts;
   sessionProgressAdmission = captureProgressAdmission();
+  const start = opts.startSeconds;
+  sessionStartSeconds = start !== undefined && Number.isFinite(start) && start > 0 ? start : null;
   sessionFallbacks = opts.fallbacks && opts.fallbacks.length ? opts.fallbacks.slice() : [url];
   const startAt = sessionFallbacks.indexOf(url);
   sessionIndex = startAt >= 0 ? startAt : 0;
@@ -523,15 +534,29 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   return true;
 }
 
+/** Start `video` at this play's link time, once, when its source has loaded; true when it did. The time is spent
+ *  either way, so a later fallback keeps the place playback reached. A time too near the end is not used, and the
+ *  saved place applies as usual. */
+function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
+  const start = sessionStartSeconds;
+  if (start === null || token !== playToken) return false;
+  sessionStartSeconds = null;
+  if (isFinite(video.duration) && start >= video.duration - START_END_MARGIN_SECONDS) return false;
+  video.currentTime = start;
+  return true;
+}
+
 /** Record Continue Watching progress for `item` while it plays, and resume from the saved position.
  *  Throttled to once every 5s; passing 95% drops it from Continue Watching (treated as finished). */
 function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionProgressAdmission): void {
+  const token = playToken;
   video.addEventListener(
     "loadedmetadata",
     () => {
+      if (startAtLinkTime(video, token)) return;
       if (!admitted()) return;
       const pos = cwPosition(item.resumeId ?? item.id);
-      if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - 10)) video.currentTime = pos;
+      if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - START_END_MARGIN_SECONDS)) video.currentTime = pos;
     },
     { once: true },
   );
@@ -1231,6 +1256,7 @@ function showError(host: HTMLElement, message: string): void {
 export function close(): void {
   if (nativePlaybackOwned()) releaseNative();
   playToken++; // invalidate any play() still awaiting its hls.js import
+  sessionStartSeconds = null;
   sessionFallbacks = [];
   sessionIndex = 0;
   sessionOptions = {};
