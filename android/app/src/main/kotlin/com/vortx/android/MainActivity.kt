@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.view.MotionEvent
 import android.view.animation.AnticipateInterpolator
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -32,6 +33,14 @@ import java.util.Locale
 /// once per process, not per Activity instance) -- see that class's doc comment for why that matters
 /// (engine double-init / event-listener orphaning safety across Activity recreation).
 class MainActivity : ComponentActivity() {
+    // Observe trigger axes only while a player owns them. Android still handles the stick and D-pad.
+    internal var playerGamepadMotion: ((MotionEvent) -> Unit)? = null
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        playerGamepadMotion?.invoke(event)
+        return super.dispatchGenericMotionEvent(event)
+    }
+
     override fun attachBaseContext(base: Context) {
         val wrapped = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) base else {
             // WHY audit row 09: API 26-32 stored the override but did not apply it before Activity creation.

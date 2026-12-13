@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -158,6 +159,7 @@ internal fun PlayerChrome(
     /// The relative-seek step (ms + whole seconds) for the transport +/- buttons, from the viewer's Skip
     /// step setting (Apple `stremiox.seekStep`). Defaults keep the chrome usable in isolation at 10s.
     seekStepMs: Long = 10_000L,
+    backStepMs: Long = seekStepMs,
     seekStepSeconds: Int = 10,
     /// In-player volume (0..100) + mute, driving the engine at [onSetVolume] / [onToggleMute] (Apple
     /// `stremiox.playerVolume` / `stremiox.playerMuted`). The same value the right-half swipe moves.
@@ -316,6 +318,7 @@ internal fun PlayerChrome(
     shareLink: String? = null,
     isTvPlayer: Boolean = false,
     keyboardEpisodeShortcutsAvailable: Boolean = false,
+    gamepadHints: List<Pair<String, String>>? = null,
     modifier: Modifier = Modifier,
 ) {
     var openSheet by controlSheet
@@ -581,6 +584,7 @@ internal fun PlayerChrome(
             onSeek = onSeek,
             onSeekBy = onSeekBy,
             seekStepMs = seekStepMs,
+            backStepMs = backStepMs,
             seekStepSeconds = seekStepSeconds,
             onInteraction = onInteraction,
             scrubPreview = scrubPreview,
@@ -854,7 +858,7 @@ internal fun PlayerChrome(
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
             ControlSheet.SUBTITLE -> ControlSelectionSheet(
-                title = "Subtitles",
+                title = if (gamepadHints == null) "Subtitles" else stringResource(R.string.pad_tracks),
                 options = buildList {
                     // When a second subtitle is active, mpv flags BOTH the primary and secondary tracks
                     // `selected`, so the per-track flag can no longer identify the primary: key the primary
@@ -879,6 +883,11 @@ internal fun PlayerChrome(
                             onPick = { onSelectSubtitle(null) },
                         ),
                     )
+                    if (gamepadHints != null) {
+                        // Keep Off first. A gamepad reaches audio with one Down even on long subtitle lists.
+                        add(SheetOption(context.getString(R.string.pad_audio), false, detail = "›",
+                            dismissOnPick = false, onPick = { openSheet = ControlSheet.AUDIO }))
+                    }
                     state.subtitleTracks.forEach { track ->
                         val primary = if (dualActive) track.id == primarySubtitleId else track.selected
                         add(
@@ -1146,6 +1155,10 @@ internal fun PlayerChrome(
             ControlSheet.PLAYER_SETTINGS -> ControlSelectionSheet(
                 title = "Player Settings",
                 options = buildList {
+                    if (gamepadHints != null) {
+                        add(SheetOption(context.getString(R.string.pad_hints), false, detail = "›",
+                            dismissOnPick = false, onPick = { openSheet = ControlSheet.GAMEPAD_SHORTCUTS }))
+                    }
                     add(
                         SheetOption(
                             label = "Keyboard Shortcuts",
@@ -1399,6 +1412,31 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
+            ControlSheet.GAMEPAD_SHORTCUTS -> ControlSelectionSheet(
+                title = stringResource(R.string.pad_hints),
+                options = listOf(
+                    SheetOption(stringResource(R.string.pad_hints_back), false, dismissOnPick = false,
+                        onPick = { openSheet = ControlSheet.PLAYER_SETTINGS }),
+                ),
+                accessory = {
+                    // A remote can scroll to every hint without pretending the instructions are buttons.
+                    Column {
+                        gamepadHints.orEmpty().forEach { (action, key) ->
+                            var focused by remember { mutableStateOf(false) }
+                            Text(
+                                text = "$key   ·   $action",
+                                color = if (focused) emberAccent else Color.White,
+                                fontSize = 15.sp,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                                    .onFocusChanged { focused = it.isFocused }.focusable()
+                                    .padding(vertical = 12.dp, horizontal = 4.dp),
+                            )
+                        }
+                    }
+                },
+                emberAccent = emberAccent,
+                onDismiss = { openSheet = ControlSheet.PLAYER_SETTINGS },
+            )
             ControlSheet.KEYBOARD_SHORTCUTS -> ControlSelectionSheet(
                 title = "Keyboard Shortcuts",
                 options = listOf(
@@ -1573,6 +1611,7 @@ internal enum class ControlSheet {
     SHARE,
     INFO,
     KEYBOARD_SHORTCUTS,
+    GAMEPAD_SHORTCUTS,
     ENGINE,
     // TV-only sheets (reached only when the host opts in via shareLink / isTvPlayer).
     AUDIO_LANGUAGE,
@@ -2499,6 +2538,7 @@ private fun TransportBar(
     onSeek: (Long) -> Unit,
     onSeekBy: (Long) -> Unit,
     seekStepMs: Long = 10_000L,
+    backStepMs: Long = seekStepMs,
     seekStepSeconds: Int = 10,
     /// Reported on every scrub drag frame so the host's auto-hide timer cannot expire mid-gesture and
     /// yank the slider out from under the finger. No-op by default.
@@ -2572,8 +2612,8 @@ private fun TransportBar(
             modifier = Modifier.semantics {
                 customActions = listOf(
                     CustomAccessibilityAction("Play or pause") { onTogglePause(); true },
-                    CustomAccessibilityAction("Back $seekStepSeconds seconds") {
-                        if (duration > 0L) onSeekBy(-seekStepMs)
+                    CustomAccessibilityAction("Back ${backStepMs / 1000} seconds") {
+                        if (duration > 0L) onSeekBy(-backStepMs)
                         true
                     },
                     CustomAccessibilityAction("Forward $seekStepSeconds seconds") {
@@ -2607,16 +2647,16 @@ private fun TransportBar(
             // is under a pixel of slider travel). The step follows the viewer's Skip step (Apple
             // `stremiox.seekStep`); the glyph picks the nearest available Replay/Forward icon. Gated like the
             // slider on a known duration.
-            val backIcon = if (seekStepSeconds >= 30) Icons.Filled.Replay30 else Icons.Filled.Replay10
+            val backIcon = if (backStepMs >= 30_000L) Icons.Filled.Replay30 else Icons.Filled.Replay10
             val forwardIcon = if (seekStepSeconds >= 30) Icons.Filled.Forward30 else Icons.Filled.Forward10
             IconButton(
-                onClick = { onSeekBy(-seekStepMs) },
+                onClick = { onSeekBy(-backStepMs) },
                 enabled = duration > 0L,
                 modifier = tvTransportControlModifier(isTvPlayer, tvHeaderFocus),
             ) {
                 Icon(
                     imageVector = backIcon,
-                    contentDescription = "Back $seekStepSeconds seconds",
+                    contentDescription = "Back ${backStepMs / 1000} seconds",
                     tint = if (duration > 0L) Color.White else Color.White.copy(alpha = 0.4f),
                 )
             }
@@ -2688,8 +2728,9 @@ private fun TransportBar(
                 // transport focus properties, preserving the deterministic Up exit to the header.
                 tvSeekStepMs = seekStepMs,
                 onTvSeekBy = if (isTvPlayer) {
-                    { delta ->
+                    { direction ->
                         onInteraction()
+                        val delta = if (direction < 0L) -backStepMs else seekStepMs
                         onSeekBy(delta)
                     }
                 } else {

@@ -522,6 +522,7 @@ internal fun BoxScope.PlayerTouchSurface(
     holdable: Boolean,
     partyState: StateFlow<WatchPartyClientSession.UiState>?,
     wheelStepMs: Long,
+    backStepMs: Long = wheelStepMs,
     onWheelSeekBy: (Long) -> Unit,
     emberAccent: Color,
     modifier: Modifier,
@@ -540,6 +541,7 @@ internal fun BoxScope.PlayerTouchSurface(
     val exploring = rememberUpdatedState(touchExploration)
     val wheelOn = rememberUpdatedState(seekable)
     val wheelStep = rememberUpdatedState(wheelStepMs)
+    val wheelBack = rememberUpdatedState(backStepMs)
     val wheelSeek = rememberUpdatedState(onWheelSeekBy)
     var held by remember(engine) { mutableStateOf<Double?>(null) }
     Box(
@@ -561,7 +563,7 @@ internal fun BoxScope.PlayerTouchSurface(
             )
             .playerWheelSeek(
                 enabled = { wheelOn.value },
-                stepMs = { wheelStep.value },
+                stepMs = { forward -> if (forward) wheelStep.value else wheelBack.value },
                 onSeekBy = { wheelSeek.value(it) },
             ),
     )
@@ -632,7 +634,7 @@ private suspend fun AwaitPointerEventScope.awaitHoldBreak(down: PointerInputChan
 /// [enabled]. A scroll it used is consumed; a scroll while disabled is left alone and starts the count again.
 internal fun Modifier.playerWheelSeek(
     enabled: () -> Boolean,
-    stepMs: () -> Long,
+    stepMs: (Boolean) -> Long,
     onSeekBy: (Long) -> Unit,
 ): Modifier = pointerInput(Unit) {
     var total = 0f
@@ -646,7 +648,7 @@ internal fun Modifier.playerWheelSeek(
             }
             val step = PlayerWheelMath.step(total, event.changes.fold(0f) { sum, change -> sum + change.scrollDelta.y })
             total = step.total
-            if (step.step != 0) onSeekBy(step.step * stepMs())
+            if (step.step != 0) onSeekBy(step.step * stepMs(step.step > 0))
             event.changes.forEach { it.consume() }
         }
     }

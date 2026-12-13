@@ -678,6 +678,7 @@ fun TvSettingsScreen(
 
             if (show(
                     "playback", "player", "still watching", "seek", "volume", "default volume",
+                    "gamepad", "game controller", "skip forward", "skip back", "chapter",
                     "audio description", "hearing", "sdh", "forced", "track priorities", "subtitle language",
                     "match frame rate", "afr", "refresh rate", "24p", "community scrub previews",
                     "trickplay", "scrub", "trailers", "time label", "time left", "ends at", "total time", "clock",

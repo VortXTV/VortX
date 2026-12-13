@@ -76,7 +76,7 @@ internal fun playerKeyboardShortcut(
  * into centre, back and focus moves (ControllerActionTable.systemOwns). The map is the shared one in
  * scripts/fixtures/controller-actions-v1.json.
  *
- * When this is wired, the player must consume both the down and the up of a button it handles. Android sends an
+ * The player consumes both the down and the up of a button it handles. Android sends an
  * unhandled X, Y or Start on as a fallback key (centre or back), so a Y the player ignored would leave it.
  */
 internal fun playerGamepadButton(keyCode: Int, fromGamepad: Boolean): ControllerButton? {
