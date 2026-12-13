@@ -3,7 +3,9 @@ package com.vortx.android.player.warm
 import com.vortx.android.model.StreamSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 /**
  * Coverage for [SourceWarmer.warmTargetUrl], the direct/HTTP-only eligibility policy. The rule keeps the
@@ -29,9 +31,9 @@ class SourceWarmerPolicyTest {
     )
 
     @Test
-    fun `a plain direct https source is warm-eligible`() {
+    fun `a file suffix does not prove a media origin`() {
         val url = "https://cdn.example.com/movie.mkv"
-        assertEquals(url, SourceWarmer.warmTargetUrl(source(url = url)))
+        assertNull(SourceWarmer.warmTargetUrl(source(url = url)))
     }
 
     @Test
@@ -52,9 +54,9 @@ class SourceWarmerPolicyTest {
     }
 
     @Test
-    fun `a media-server direct-play source is always eligible`() {
+    fun `a media-server flag does not prove a media origin`() {
         val url = "https://real-debrid.com/looks-debrid-but-is-media-server"
-        assertEquals(url, SourceWarmer.warmTargetUrl(source(url = url, isMediaServer = true)))
+        assertNull(SourceWarmer.warmTargetUrl(source(url = url, isMediaServer = true)))
     }
 
     @Test
@@ -65,5 +67,46 @@ class SourceWarmerPolicyTest {
     @Test
     fun `a youtube-trailer source is never warmed`() {
         assertNull(SourceWarmer.warmTargetUrl(source(ytId = "abc123")))
+    }
+
+    @Test
+    fun `settings cannot turn an unproven source into an authorized media request`() {
+        val direct = source(url = "https://origin.invalid/video.mkv")
+        val rows = listOf(direct, direct.copy(infoHash = "a".repeat(40)), direct.copy(fileIdx = 0),
+            direct.copy(nzbUrl = "hidden"), direct.copy(nzbUrls = listOf("mirror")), direct.copy(ytId = "clip"),
+            direct.copy(externalUrl = "external"), direct.copy(communityJsTransport = true),
+            direct.copy(url = "https://origin.invalid/token?access=fixture", isMediaServer = true),
+            direct.copy(requestHeaders = mapOf("X-Fixture" to "inert")), direct.copy(url = "https://origin.invalid/opaque"),
+            direct.copy(url = "https://origin.invalid/resolve/real-debrid"), direct.copy(usenetKnownHash = "hash"),
+            direct.copy(usenetServers = listOf("server")), direct.copy(fileMustInclude = "file"))
+        var reads = 0
+        repeat(100) { focus ->
+            val row = rows[focus % rows.size]
+            for (enabled in listOf(false, true)) {
+                if (enabled && SourceWarmer.warmTargetUrl(row) != null) reads++
+            }
+        }
+        assertEquals(0, reads)
+    }
+
+    @Test
+    fun `focus and both player shells deny speculative requests`() {
+        fun sourceFile(file: String) = File("src/main/kotlin/com/vortx/android/$file.kt").readText()
+        val warmer = sourceFile("player/warm/SourceWarmer")
+        val cw = warmer.substringAfter("fun warmForContinueWatching(").substringBefore("\n    }")
+        val gate = cw.indexOf("if (!canReadMediaBeforePlay || !isAllowed()) return")
+        assertTrue(gate >= 0 && cw.indexOf("repo.streams(") > gate)
+        assertTrue(warmer.contains("instanceFollowRedirects = false"))
+        val detail = sourceFile("ui/viewmodel/DetailViewModel")
+        val preparation = detail.substringAfter("suspend fun warmNextEpisode(").substringBefore("\n    }")
+        assertTrue(preparation.contains("?.takeIf(SourceWarmer::canStageLocally)"))
+        assertTrue(detail.contains("warmTorrent = { false }"))
+        assertTrue(detail.contains("SourceWarmer.canReadMediaBeforePlay && finalTransportEnabled()"))
+        val prefetch = detail.substringAfter("fun preparedNextForPrefetch(").substringBefore("\n    }")
+        assertTrue(prefetch.contains("if (!SourceWarmer.canReadMediaBeforePlay) return null"))
+        val rewarm = detail.substringAfter("suspend fun rewarmPreparedNextEpisode(").substringBefore("\n    }")
+        assertTrue(rewarm.contains("if (!SourceWarmer.canReadMediaBeforePlay) return false"))
+        val repository = sourceFile("engine/NativeCatalogRepository")
+        assertTrue(repository.contains("if (!context.prepared && target != null && authorization != null"))
     }
 }
