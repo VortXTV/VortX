@@ -473,7 +473,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         // The engine's answer lands in the release memory, whose change rebuilds this list with the rows marked.
         // Rows with their own add-on servers are created on those first, so the engine never judges them here.
         releaseLookups.ask(nzbURLs: UsenetReleaseOutcomes.judgedLinks(raw.flatMap { group in
-                               group.streams.map { (nzbURLs: $0.usenetURLs, addonServers: $0.usenetServers) }
+                               group.streams.map { (nzbURLs: $0.usenetURLs, addonServers: $0.servers ?? []) }
                            }),
                            list: "\(ctx.metaId)\u{1F}\(ctx.streamId ?? "")")
         // An own indexer that refused an NZB for this title today ranks below the other indexers' rows, through
@@ -635,6 +635,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                 // A contributor can finish or retry while detached ranking is running. Never attach a
                 // complete receipt to a rank built from a different contributor generation.
                 guard core.streamsEpoch == signature.streamsEpoch,
+                      workerPreferences.releases.revision == UsenetReleaseMemory.shared.revision,
                       torbox.epoch == signature.torboxEpoch,
                       singularity.epoch == signature.singularityEpoch,
                       mediaServers.epoch == signature.mediaServerEpoch,

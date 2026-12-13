@@ -59,11 +59,41 @@ private func direct(_ name: String, _ link: String) throws -> CoreStream {
         memory.recordDead(nzbURLs: [deadLink], postHash: nil)
         memory.recordPlayed(nzbURLs: [playedLink], postHash: nil)
         let remembered = memory.snapshot()
+        let observed = Date().timeIntervalSince1970
+        memory.applyEngineAnswers([.init(nzbURL: playedLink, postHash: nil, verdict: .dead,
+                                         at: observed, expires: observed + 3600)])
+        let laterAbsence = memory.snapshot()
 
         func live<T>(_ snapshot: UsenetReleaseMemory.Snapshot, addonOrder: Bool = false, _ body: () -> T) -> T {
             UsenetReleaseMemory.readingOverride.withValue(snapshot) {
                 SourcePreferences.readingOverride.withValue(prefs(addonOrder: addonOrder)) { body() }
             }
+        }
+
+        for hint in ["invalid", "nntps://u:p@news.example:563/3"] {
+            func row(_ link: String) throws -> CoreStream {
+                try JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject:
+                    ["nzbUrl": link, "servers": [hint]]))
+            }
+            let own = try row(deadLink), known = try row(playedLink)
+            check(StreamRanking.releaseVerdict(own, in: remembered) == nil,
+                  "a saved-only absence cannot label an add-on release, even for a rejected hint")
+            let pinnedID = "https://saved.example/manifest.json"
+            let pin = ResolvedPin(pin: SourcePin(
+                installation: PlaybackInstallation.pinToken(for: pinnedID, profile: "viewer"),
+                addon: "Saved", quality: "4K", flavor: "", bingeGroup: nil), scope: .global, profile: "viewer")
+            let shared = [CoreStreamSourceGroup(id: pinnedID, addon: "Saved", streams: [dead]),
+                          CoreStreamSourceGroup(id: "alternate", addon: "Alternate", streams: [own])]
+            for order in [shared, Array(shared.reversed())] {
+                check(live(remembered) { StreamRanking.best(order) } == own &&
+                      live(remembered) { StreamRanking.best(order, pin: pin) } == dead &&
+                      live(remembered) { StreamRanking.rankedGroups(order).flatMap(\.streams).count } == 2,
+                      "shared links preserve add-on eligibility, explicit pin priority and both rows")
+            }
+            check(live(remembered) { StreamRanking.releaseLabel(known) } == "Played fine"
+                  && StreamRanking.releaseVerdict(known, in: laterAbsence) == .played
+                  && StreamRanking.releaseVerdict(played, in: laterAbsence) == .dead,
+                  "a later saved-only absence cannot hide an add-on's confirmed play")
         }
 
         let before = live(empty) { StreamRanking.rankedGroups(groups) }

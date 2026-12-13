@@ -83,7 +83,7 @@ printf '%s\n' 'Usenet release memory, report and vocabulary'
   sed -n '/^    static func rememberRelease(/,/^    }/p' app/SourcesShared/UsenetProvider.swift
   printf '%s\n' '}'
 } > "$release_dir/resolver.swift"
-grep -q 'memory.engineAnswersStale(nzbURLs: nzbURLs)' "$release_dir/resolver.swift"
+grep -Fq 'memory.engineAnswersStale(nzbURLs: nzbURLs, generation: asked)' "$release_dir/resolver.swift"
 if grep -q 'recordDead' "$release_dir/resolver.swift"; then echo 'The resolver records dead from a report' >&2; exit 1; fi
 nice -n 15 xcrun swiftc "${swift_flags[@]}" \
   app/SourcesShared/NativeTransportPolicy.swift app/SourcesShared/UsenetNodeClient.swift \
@@ -128,7 +128,7 @@ printf '%s\n' 'Usenet release memory, the forget in settings'
 # "Forget remembered releases" pays the forget owed since an account boundary only through forgetOnEngine, which
 # the outcome contract below checks; the plain engine forget would leave the debt owed.
 settings_forget=$(sed -n '/^    private static func forgetEngineReleases() {$/,/^    }$/p' app/SourcesShared/UsenetProvider.swift)
-if ! grep -Eq '^ *[^ /].*UsenetReleaseOutcomes\.forgetOnEngine\(base: base, memory: memory\)' <<<"$settings_forget"; then
+if ! grep -Eq '^ *[^ /].*UsenetReleaseOutcomes\.forgetOnEngine\(base: base, memory: memory, generation: generation\)' <<<"$settings_forget"; then
   echo 'FAIL: UsenetProvider.forgetEngineReleases does not call UsenetReleaseOutcomes.forgetOnEngine' >&2; exit 1
 fi
 printf '%s\n' 'PASS: the forget in settings calls UsenetReleaseOutcomes.forgetOnEngine'

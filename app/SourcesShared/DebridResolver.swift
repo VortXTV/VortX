@@ -2446,7 +2446,9 @@ extension DebridCoordinator {
             guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision) else { return nil }
             // With their own providers configured, a play never starts a new TorBox download; an existing
             // or already-finished TorBox job for this NZB is still used. TorBox-only users are unchanged.
-            var allowCloudCreate = !UsenetStreamValidation.hasPlainLogin(stream.servers)
+            // Preserve original membership. A filtered add-on list, even an empty
+            // one, cannot prove that the viewer chose cloud-only playback.
+            var allowCloudCreate = stream.servers?.isEmpty != false
             if resumingCloudJob { nativeFallbackOwner = nativeOwner }
             // BUILT-IN NNTP (full targets only): when the user configured their OWN usenet providers, resolve
             // the nzb on device through the embedded server's dormant NNTP engine (no debrid). Preferred over
@@ -2465,11 +2467,12 @@ extension DebridCoordinator {
             // any await: the resolver routes through all of them and never reads the account/Keychain again
             // inside the network awaits below.
             let providerSnapshot = UsenetProviderStore.loadEnabledServers(ownerCapture: usenetCapture)
-            let usenetSavedServers = providerSnapshot ?? []
+            let usenetSavedServers = (providerSnapshot ?? []).filter(\.enabled)
             let loginBlocked = providerSnapshot == nil || usenetSavedServers.contains { !$0.canConnect }
                 || UsenetStreamValidation.hasPlainLogin(stream.servers)
-            // A cache hint permits a lookup. Only a real existing job can be reused after a login is blocked.
-            allowCloudCreate = !loginBlocked && (torBoxHasItCached || usenetSavedServers.isEmpty)
+            // A cache marker allows checking for an existing job. It is not
+            // evidence that any local provider was tried.
+            allowCloudCreate = allowCloudCreate && providerSnapshot != nil && usenetSavedServers.isEmpty
             if loginBlocked {
                 lastLocalUsenetFailure[nzb] = providerSnapshot == nil ? "provider_store_unavailable" : "secure_login_required"
             }
@@ -2486,8 +2489,8 @@ extension DebridCoordinator {
                     }
                     let local = try await runProvider(capture: usenetCapture, revision: usenetRevision) {
                         try await UsenetLocalResolver.resolveRouted(
-                            nzbURLs: stream.usenetURLs, servers: stream.usenetServers,
-                            savedServers: usenetSavedServers,
+                            nzbURLs: stream.usenetURLs, servers: stream.servers ?? [],
+                            savedServers: providerSnapshot,
                             waitForNode: waitForLocalUsenetNode, excluding: excludingUsenetRoutes,
                             selection: .init(fileIdx: stream.fileIdx, fileMustInclude: stream.fileMustInclude,
                                              episode: selectionEpisode.map { .init(season: $0.season, episode: $0.episode) },
@@ -2518,20 +2521,21 @@ extension DebridCoordinator {
                     DebridProbe.log("usenet-local", "cancelled")
                     return nil
                 } catch {
+                    if let nativeFallbackOwner, !(await nativeFallbackOwner.isCurrent()) { return nil }
+                    guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision),
+                          (error as? DebridError) != .sessionChanged else { return nil }
                     let reason: String
-                    if case UsenetLocalResolver.ResolveError.attemptsFailed(let last) = error { reason = last }
-                    else { reason = DebridProbe.usenetFailure(error) }
+                    if case UsenetLocalResolver.ResolveError.attemptsFailed(let summary, let complete) = error {
+                        reason = summary
+                        if complete { localFailureReason = summary }
+                    } else { reason = DebridProbe.usenetFailure(error) }
                     // An incomplete set cannot prove absence everywhere. Preserve unrelated errors such
                     // as an indexer refusal so the viewer can act on the actual failure.
                     let failure = UsenetLocalFailure(reason: reason)
                     if !loginBlocked || (failure != .missingOnEveryProvider && failure != .other) {
                         lastLocalUsenetFailure[nzb] = reason
                     }
-                    localFailureReason = reason
                     DebridProbe.log("usenet-local", "unavailable reason=\(reason)")
-                    if let nativeFallbackOwner, !(await nativeFallbackOwner.isCurrent()) { return nil }
-                    guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision),
-                          (error as? DebridError) != .sessionChanged else { return nil }
                 }
                 // A protected refusal never grants a second provider or a new cloud job.
                 // Already acknowledged cloud jobs bypass this local branch above.
@@ -2561,7 +2565,7 @@ extension DebridCoordinator {
             let fileIdx = stream.fileIdx
             let knownHash = stream.usenetKnownHash
             #if !VORTX_NO_EMBEDDED_SERVER
-            // Own providers failed in a way TorBox can fix (timeout, incomplete or damaged NZB, unsupported
+            // Own providers failed in a way TorBox can fix (incomplete or damaged NZB, unsupported
             // archive): an explicit tap may start ONE TorBox download for this NZB, never for an indexer refusal.
             // Only a create TorBox acknowledges uses it up; the claim is handed back below otherwise.
             var claimedFallbackCreate = false
@@ -2732,7 +2736,8 @@ extension DebridCoordinator {
                               permitsProviderCreate: Bool) async -> WatchResolution {
         guard !Task.isCancelled, candidates.contains(labeledBest) else { return .stopped }
         guard labeledBest.url == nil else { return .unattempted }
-        let owner = UsenetLocalResolver.captureNativeOwner()
+        let captured = UsenetLocalResolver.captureNativeOwner()
+        let owner = labeledBest.usenetURLs.isEmpty ? captured : captured.forUsenet()
         let revision = DebridKeys.shared.revision
         let available: Bool
         if !labeledBest.usenetURLs.isEmpty {
@@ -2746,12 +2751,21 @@ extension DebridCoordinator {
         guard !Task.isCancelled, await owner.isCurrent(), !Task.isCancelled else { return .stopped }
         guard available, let confirmedService, revision == DebridKeys.shared.revision,
               labeledBest.usenetURLs.isEmpty || confirmedService == .torBox else { return .stopped }
-        guard let ref = await resolvePlaybackRef(for: labeledBest, episode: episode,
+        var resolved = await resolvePlaybackRef(for: labeledBest, episode: episode,
                                                 confirmedCachedHashes: cachedHashes, confirmedUsenetURLs: cachedUsenetURLs,
                                                 nativeOwner: owner, confirmedService: confirmedService,
-                                                confirmedRevision: revision, permitsProviderCreate: permitsProviderCreate) else {
-            return .stopped
+                                                confirmedRevision: revision, permitsProviderCreate: permitsProviderCreate)
+        #if !VORTX_NO_EMBEDDED_SERVER
+        // A cache marker can be stale. Keep the same explicit Watch action on
+        // the selected row, with no second cloud attempt or change of owner.
+        if resolved == nil, permitsProviderCreate, !labeledBest.usenetURLs.isEmpty,
+           !Task.isCancelled, await owner.isCurrent(), !Task.isCancelled, revision == DebridKeys.shared.revision {
+            resolved = await resolvePlaybackRef(for: labeledBest, episode: episode,
+                                                waitForLocalUsenetNode: true, excludingUsenetRoutes: [.torBoxCloud],
+                                                nativeOwner: owner, confirmedRevision: revision)
         }
+        #endif
+        guard let ref = resolved else { return .stopped }
         guard !Task.isCancelled, await owner.isCurrent(), !Task.isCancelled, revision == DebridKeys.shared.revision else {
             ref.nativeUsenetLease?.close()
             return .stopped

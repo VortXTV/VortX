@@ -186,6 +186,7 @@ actor DefaultResolver: DebridResolving {
     }
 }
 
+enum DebridUsenetRoute { case torBoxCloud }
 struct CoreStream: Sendable, Equatable {
     let infoHash: String?
     var url: String? = nil
@@ -224,6 +225,7 @@ struct DebridPlaybackRef: Sendable {
     static var releases = 0
     static func retire() { valid = false }
     struct NativeOwner: Sendable {
+        func forUsenet() -> Self { self }
         func isCurrent() async -> Bool { await UsenetLocalResolver.valid }
     }
     static func captureNativeOwner() -> NativeOwner { NativeOwner() }
@@ -254,9 +256,10 @@ actor DebridCoordinator {
         dispatches = []
     }
     func resolvePlaybackRef(for stream: CoreStream, episode: DebridEpisode?,
-                            confirmedCachedHashes: Set<String>, confirmedUsenetURLs: Set<String>,
+                            confirmedCachedHashes: Set<String>? = nil, confirmedUsenetURLs: Set<String>? = nil,
+                            waitForLocalUsenetNode: Bool = false, excludingUsenetRoutes: Set<DebridUsenetRoute> = [],
                             nativeOwner: UsenetLocalResolver.NativeOwner, confirmedService: DebridService? = nil,
-                            confirmedRevision: UInt64? = nil, permitsProviderCreate: Bool) async -> DebridPlaybackRef? {
+                            confirmedRevision: UInt64? = nil, permitsProviderCreate: Bool = false) async -> DebridPlaybackRef? {
         guard stream.url == nil else { return nil }
         if permitsProviderCreate { dispatches.append(stream.infoHash ?? "nzb") }
         if retire { await UsenetLocalResolver.retire() }

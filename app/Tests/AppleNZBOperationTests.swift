@@ -366,10 +366,10 @@ extension UsenetNodeClient {
         let ordinaryFallback = await CoordinatorFixture().resolvedPlaybackRef(
             for: failureStream, permitsUsenetFallbackCreate: true)
         let cloudAfterNormalFallback = await FixtureCloudResolver.shared.calls
-        check(ordinaryFallback?.usenetRoute == .torBoxCloud && cloudAfterNormalFallback == beforeExplicit + 1,
-              "actual live-owner local failure preserves configured cloud fallback")
+        check(ordinaryFallback == nil && cloudAfterNormalFallback == beforeExplicit + 1,
+              "an add-on-only refusal permits reuse checks without starting a job")
         let fallbackAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
-        check(fallbackAllowedCreate == true, "without own providers the cloud fallback may start a download")
+        check(fallbackAllowedCreate == false, "an add-on counts as local coverage even without saved providers")
         let unreadable = CoordinatorFixture(savedServers: nil)
         let noServers = FixtureStream(usenetURLs: ["https://fixture.invalid/unreadable"], usenetServers: [],
                                       fileIdx: nil, fileMustInclude: nil)
@@ -428,19 +428,120 @@ extension UsenetNodeClient {
                   "explicit failure explains the provider route's actual reason and that TorBox wasn't tried")
         } else { check(false, "explicit failure explains the provider route's actual reason and that TorBox wasn't tried") }
 
-        // An explicit tap on a row TorBox already has cached plays from TorBox (a cached create starts no new
-        // download) instead of trying the own providers first.
+        // A cache hint permits only a reuse check while a local route is configured.
         let cachedNZB = "https://fixture.invalid/failure"
         let createsBeforeCachedTap = try await creates().count
         let cachedTap = await ownProviders.resolveExplicitUsenetPlayback(for: failureStream,
                                                                          torBoxCachedUsenetURLs: [cachedNZB])
         let cachedTapAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
         let createsAfterCachedTap = try await creates().count
-        if case .ready(let ref) = cachedTap {
-            check(ref.usenetRoute == .torBoxCloud && cachedTapAllowedCreate == true
-                  && createsAfterCachedTap == createsBeforeCachedTap,
-                  "an explicit tap honours TorBox's cached marker without trying own providers")
-        } else { check(false, "an explicit tap honours TorBox's cached marker without trying own providers") }
+        if case .failed = cachedTap {
+            check(cachedTapAllowedCreate == false && createsAfterCachedTap == createsBeforeCachedTap + 2,
+                  "a cache miss retries the add-on and saved backup without cloud create")
+        } else { check(false, "a cache hint cannot substitute for verified job ownership") }
+
+        let firstHint = stream.usenetServers[0]
+        let blockedHint = "nntps://fixture:synthetic@127.0.0.1:563/2"
+        var paused = secureBackup
+        paused.enabled = false
+        var local = secureBackup
+        local.host = "192.168.1.2"
+        var oversized = secureBackup
+        oversized.password = String(repeating: "x", count: 1025)
+        for (id, hints, saved, outcome, mayCreate) in [
+            ("no-local", [], [], "failure", true),
+            ("disabled", [], [paused], "failure", true),
+            ("invalid", ["invalid"], [], "failure", false),
+            ("omitted", ["invalid", firstHint], [secureBackup], "segment-gap", false),
+            ("private", [blockedHint], [], "provider-timeout", false),
+            ("saved-private", [], [local, secureBackup], "all-missing", false),
+            ("oversized", [], [oversized, secureBackup], "all-missing", false),
+            ("oversized-hint", [oversized.nntpServerURL, firstHint], [secureBackup], "segment-gap", false),
+            ("too-many", Array(repeating: firstHint, count: 17), [], "segment-gap", false),
+            ("unknown", [firstHint], [], "echo", false),
+            ("timeout", [firstHint], [], "bare-timeout", false),
+            ("bad-status", [firstHint], [], "wrong-status", false),
+            ("refused", [firstHint], [secureBackup], "pair-indexer-refused_segment-gap", false),
+            ("typed-timeout", [firstHint], [], "provider-timeout", false),
+            ("typed-plus-known", [firstHint], [secureBackup], "pair-provider-timeout_segment-gap", false),
+            ("no-post", [firstHint], [], "unknown-post", false),
+            ("contradiction", [firstHint], [], "conflict", false),
+            ("different-posts", [firstHint], [secureBackup], "pair-other-post_all-missing", false),
+            ("unknown-first", [firstHint], [secureBackup], "pair-echo_all-missing", false),
+            ("denied-first", [firstHint], [secureBackup], "pair-denied_segment-gap", false),
+            ("denied-last", [firstHint], [secureBackup], "pair-segment-gap_denied", false),
+            ("valid", [firstHint, firstHint], [secureBackup, secureBackup], "pair-article-missing_segment-gap", true),
+            ("all-missing", [firstHint], [secureBackup], "all-missing", true),
+        ] as [(String, [String], [UsenetProviderServer], String, Bool)] {
+            let row = FixtureStream(usenetURLs: ["https://fixture.invalid/coverage/\(id)/\(outcome)"],
+                                    usenetServers: hints, fileIdx: nil, fileMustInclude: nil)
+            let tested = CoordinatorFixture(savedServers: saved)
+            let answer = await tested.resolveExplicitUsenetPlayback(for: row)
+            let allowed = await FixtureCloudResolver.shared.lastAllowCreate
+            let played: Bool
+            if case .ready(let ref) = answer { played = ref.usenetRoute == .torBoxCloud } else { played = false }
+            check(allowed == mayCreate && played == mayCreate, "original provider coverage: " + id)
+            if outcome.contains("all-missing"), id != "all-missing" {
+                let reason = await tested.lastLocalUsenetFailure[row.usenetURLs[0]]
+                check(reason?.contains("missing_on_every_provider") != true,
+                      "partial evidence cannot remember every provider as missing: " + id)
+            }
+        }
+        for hints in [[firstHint], ["invalid"], [blockedHint], [firstHint, "invalid"]] {
+            let row = FixtureStream(usenetURLs: ["https://fixture.invalid/coverage/cached/ready"],
+                                    usenetServers: hints, fileIdx: nil, fileMustInclude: nil)
+            let cacheMiss = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: row, torBoxCachedUsenetURLs: Set(row.usenetURLs))
+            let allowed = await FixtureCloudResolver.shared.lastAllowCreate
+            if case .ready(let ref) = cacheMiss {
+                check(ref.usenetRoute == .addonNNTP && allowed == false, "add-on cache miss can retry locally only")
+                ref.nativeUsenetLease?.close()
+            } else { check(allowed == false && !hints.contains(firstHint), "refused hints cannot create a paid cache job") }
+        }
+        let peer = FixtureStream(usenetURLs: ["https://fixture.invalid/not-chosen/ready"],
+                                 usenetServers: [firstHint], fileIdx: nil, fileMustInclude: nil)
+        for (id, hints, explicit, mayPlay) in [("addon", [firstHint], true, true),
+                                               ("blocked", [blockedHint], true, false),
+                                               ("automatic", [firstHint], false, false),
+                                               ("saved", [], true, true)] {
+            let watch = CoordinatorFixture(savedServers: id == "saved" ? [secureBackup] : [])
+            let row = FixtureStream(usenetURLs: ["https://fixture.invalid/watch/" + id + "/ready"],
+                                    usenetServers: hints, fileIdx: nil, fileMustInclude: nil)
+            let before = try await creates().count
+            let cloudBefore = await FixtureCloudResolver.shared.calls
+            let selected = await watch.resolveFirstPlayable(candidates: [peer, row], cachedHashes: [],
+                cachedUsenetURLs: Set(peer.usenetURLs + row.usenetURLs), labeledBest: row,
+                confirmedService: .torBox, permitsProviderCreate: explicit)
+            let after = try await creates()
+            let cloudAfter = await FixtureCloudResolver.shared.calls
+            let allowed = await FixtureCloudResolver.shared.lastAllowCreate
+            check(!selected.permitsFallback && after.count == before + (mayPlay ? 1 : 0)
+                  && (mayPlay ? selected.winner?.stream == row && after.last?["nzbUrls"] as? [String] == row.usenetURLs
+                              : selected.winner == nil)
+                  && cloudAfter == cloudBefore + 1 && allowed == false,
+                  "Watch retries only its explicitly selected local row after a cloud miss: " + id)
+            selected.winner?.ref.nativeUsenetLease?.close()
+        }
+        let watchGate = FixtureWarmGate()
+        await ProviderCircuitBreaker.shared.gateAdmission(watchGate)
+        let beforeRetiredWatch = try await creates().count
+        let retiringWatch = Task { await coordinator.resolveFirstPlayable(candidates: [peer, stream], cachedHashes: [],
+            cachedUsenetURLs: Set(stream.usenetURLs), labeledBest: stream, confirmedService: .torBox,
+            permitsProviderCreate: true) }
+        let heldWatch = await eventually { await watchGate.entered }
+        CoreBridge.shared.generation = UUID()
+        await watchGate.release()
+        let droppedWatch = await retiringWatch.value
+        let afterRetiredWatch = try await creates().count
+        check(heldWatch && droppedWatch.winner == nil && !droppedWatch.permitsFallback
+              && beforeRetiredWatch == afterRetiredWatch, "a retired Watch miss cannot start a local retry")
+
+        let backupOnly = await CoordinatorFixture(savedServers: [local, oversized, secureBackup]).resolvedPlaybackRef(
+            for: FixtureStream(usenetURLs: ["https://fixture.invalid/backup/ready"], usenetServers: [],
+                               fileIdx: nil, fileMustInclude: nil))
+        let backupServers = try await creates().last?["servers"] as? [String]
+        check(backupOnly?.usenetRoute == .savedNNTP && backupServers == [secureBackup.nntpServerURL],
+              "a denied literal cannot displace or join a public backup")
+        backupOnly?.nativeUsenetLease?.close()
 
         // TorBox failing a row it marked cached still leaves the viewer's own providers: one more try, local only.
         let markedReady = [stream.usenetURLs[0]]
@@ -487,26 +588,26 @@ extension UsenetNodeClient {
 
         // Own providers failing in a way TorBox can fix lets TorBox download this NZB once per account, even
         // after the resolver is rebuilt; later taps never start another download.
-        let timeoutStream = FixtureStream(usenetURLs: ["https://fixture.invalid/provider-timeout"],
+        let incompleteStream = FixtureStream(usenetURLs: ["https://fixture.invalid/segment-gap"],
                                           usenetServers: [], fileIdx: nil, fileMustInclude: nil)
-        let firstFallback = await ownProviders.resolveExplicitUsenetPlayback(for: timeoutStream)
+        let firstFallback = await ownProviders.resolveExplicitUsenetPlayback(for: incompleteStream)
         let firstFallbackAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
         if case .ready(let ref) = firstFallback {
             check(ref.usenetRoute == .torBoxCloud && firstFallbackAllowedCreate == true,
-                  "own providers timing out let TorBox download this NZB once")
-        } else { check(false, "own providers timing out let TorBox download this NZB once") }
+                  "a verified incomplete post lets TorBox download this NZB once")
+        } else { check(false, "a verified incomplete post lets TorBox download this NZB once") }
         let rebuiltCoordinator = CoordinatorFixture(savedServers: ownProviders.savedServers)
-        let repeatedFallback = await rebuiltCoordinator.resolveExplicitUsenetPlayback(for: timeoutStream)
+        let repeatedFallback = await rebuiltCoordinator.resolveExplicitUsenetPlayback(for: incompleteStream)
         let repeatedAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
         if case .failed(let message) = repeatedFallback {
             check(repeatedAllowedCreate == false
-                  && message.hasPrefix(UsenetFailureMessage.forLocalReason("http_504_provider_timeout")!),
+                  && message.hasPrefix(UsenetFailureMessage.forLocalReason("http_502_nzb_segment_gap")!),
                   "a failed local try never starts repeated TorBox downloads")
         } else { check(false, "a failed local try never starts repeated TorBox downloads") }
 
         // A failed or refused TorBox create never uses up that one download: the next tap may still start it,
         // and only once TorBox acknowledges a create does the next tap stop asking.
-        let refusedCreateStream = FixtureStream(usenetURLs: ["https://fixture.invalid/refused-create/provider-timeout"],
+        let refusedCreateStream = FixtureStream(usenetURLs: ["https://fixture.invalid/refused-create/segment-gap"],
                                                 usenetServers: [], fileIdx: nil, fileMustInclude: nil)
         await FixtureCloudResolver.shared.setError(.providerError("fixture"))
         let refusedCreate = await ownProviders.resolveExplicitUsenetPlayback(for: refusedCreateStream)
@@ -619,7 +720,7 @@ extension UsenetNodeClient {
               "the engine's incomplete or damaged NZB sub-codes share the incomplete message")
         let timeout = UsenetFailureMessage.forLocalReason("http_504_provider_timeout")
         check(timeout != nil && timeout != incomplete && timeout != refusal, "a provider timeout keeps its own message")
-        check(UsenetLocalFailure.cloudCanRecover("http_504_provider_timeout")
+        check(!UsenetLocalFailure.cloudCanRecover("http_504_provider_timeout")
               && UsenetLocalFailure.cloudCanRecover("http_502_nzb_segment_gap")
               && UsenetLocalFailure.cloudCanRecover("http_502_article_integrity_failed")
               && UsenetLocalFailure.cloudCanRecover("unsupported_archive")
