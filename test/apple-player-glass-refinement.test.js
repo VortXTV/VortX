@@ -44,7 +44,12 @@ test("time-label protection hugs actual text before fixed widths, leaving the ti
     assert(clockLabel.includes('.vortxPlayerTimeLabelProtection()\n            .opacity(!showWhenPositive'),
         "LIVE zero-time opacity must hide the text and its protection together");
     const tvTimeline = section(tv, "private var trickplayControls:", "private func trickplayStatusBubble(");
-    assert.equal((tvTimeline.match(/vortxPlayerTimeLabelProtection/g) || []).length, 3);
+    // The elapsed time stays in the row; the cycling label and its credits line live in their own leaf.
+    const tvLabel = section(tv, "private struct TVPlayerTimeLabel: View", "private struct TVPlayerClock: View");
+    assert.equal((tvTimeline.match(/vortxPlayerTimeLabelProtection/g) || []).length, 1);
+    assert.equal((tvLabel.match(/vortxPlayerTimeLabelProtection/g) || []).length, 2,
+        "TV cycling label and its credits line keep the protection");
+    assert(tvTimeline.includes("TVPlayerTimeLabel("), "TV timeline renders the cycling label leaf");
     assert(tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                        .frame(width: sideWidth, alignment: .leading)'),
         "TV elapsed-time capsule must hug text before its fixed layout width");
     assert(!tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                .frame(maxHeight: .infinity'),
