@@ -109,13 +109,15 @@ enum ExternalPlayer {
     /// Open `stream` in `target` and report the platform's actual asynchronous launch result. The
     /// completion is delivered on the main queue so callers can safely keep or dismiss the built-in
     /// player from it. Infuse starts at `startSeconds` (the saved resume point when nil) and reports its
-    /// stopping point back; `durationSeconds` is the runtime that position is saved against.
+    /// stopping point back; `durationSeconds` is the runtime that position is saved against. `subtitle` goes
+    /// only to Infuse, the one player here whose documentation names a subtitle parameter.
     @MainActor static func open(
         _ target: Target,
         stream: URL,
         metadata: PlaybackMeta? = nil,
         startSeconds: Double? = nil,
         durationSeconds: Double? = nil,
+        subtitle: ExternalSubtitle? = nil,
         completion: @escaping @MainActor @Sendable (Bool) -> Void
     ) {
         let finish: @Sendable (Bool) -> Void = { launched in
@@ -128,7 +130,8 @@ enum ExternalPlayer {
         if target.id == infuseID {
             Task { @MainActor in
                 guard let link = await InfuseReturnCoordinator.launchURL(
-                    stream: stream, meta: metadata, startSeconds: startSeconds, durationSeconds: durationSeconds) else {
+                    stream: stream, meta: metadata, startSeconds: startSeconds, durationSeconds: durationSeconds,
+                    subtitle: subtitle) else {
                     finish(false)
                     return
                 }

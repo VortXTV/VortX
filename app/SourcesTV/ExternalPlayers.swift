@@ -88,14 +88,17 @@ enum ExternalPlayers {
 
     /// Open `streamURL` in `player`. `metadata` names the title for Infuse, which also starts at
     /// `startSeconds` (the saved resume point when nil) and reports its stopping point back to VortX;
-    /// `durationSeconds` is the runtime that position is saved against.
+    /// `durationSeconds` is the runtime that position is saved against. `subtitle` goes only to Infuse, the one
+    /// player here whose documentation names a subtitle parameter.
     @MainActor @discardableResult
     static func open(_ streamURL: URL, in player: Player, metadata: PlaybackMeta? = nil,
-                     startSeconds: Double? = nil, durationSeconds: Double? = nil) -> Bool {
+                     startSeconds: Double? = nil, durationSeconds: Double? = nil,
+                     subtitle: ExternalSubtitle? = nil) -> Bool {
         if player.scheme == "infuse" {
             Task { @MainActor in
                 guard let url = await InfuseReturnCoordinator.launchURL(
-                    stream: streamURL, meta: metadata, startSeconds: startSeconds, durationSeconds: durationSeconds) else { return }
+                    stream: streamURL, meta: metadata, startSeconds: startSeconds, durationSeconds: durationSeconds,
+                    subtitle: subtitle) else { return }
                 // Inside a Task this resolves to the async open(_:options:); the Bool is not needed.
                 _ = await UIApplication.shared.open(url)
             }
