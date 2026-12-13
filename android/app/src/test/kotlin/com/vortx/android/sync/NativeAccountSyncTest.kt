@@ -16,6 +16,7 @@ import java.lang.reflect.Proxy
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.test.resetMain
@@ -209,9 +210,12 @@ class NativeAccountSyncTest {
      * Never fabricate a native schema carrier or a verified streaming UID. UNRUN proposal.
      */
     private inner class GenericPlaylistFixture(val padding: Int = 0,
-        val initialXperience: Pair<String, ByteArray>? = null) {
+        val initialXperience: Pair<String, ByteArray>? = null,
+        scheduler: TestCoroutineScheduler? = null) {
         val context = TestContext()
-        val manager = VortXSyncManager(context)
+        val manager = if (scheduler == null) VortXSyncManager(context) else
+            VortXSyncManager(context, kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() +
+                UnconfinedTestDispatcher(scheduler))).also { it.uploadClockMs = { scheduler.currentTime } }
         val directory = java.nio.file.Files.createTempDirectory(java.io.File("build").toPath(), "generic-playlist-admission-").toFile()
         val disk = VortxEncryptedCheckpointStore(directory) { javax.crypto.spec.SecretKeySpec(key, "AES") }
         var forks = 0
@@ -232,10 +236,11 @@ class NativeAccountSyncTest {
         var getCount = 0
         var beforeGet: (() -> Unit)? = null
         var controlledAdmissionEpoch = 0L
+        var admissionCaptures = 0
         var putCount = 0
         var rejectNextPut = false
         var updateServerAfterPut = false
-        var beforePut: (() -> Unit)? = null
+        var beforePut: (suspend () -> Unit)? = null
         val sentCandidates = mutableListOf<ByteArray>()
         var onFork: (() -> Unit)? = null
         val field = com.vortx.android.engine.NativePlaylist.field(java.util.UUID.fromString("00000000-0000-0000-0000-000000000101"))
@@ -284,6 +289,7 @@ class NativeAccountSyncTest {
             }
             runtime = NativeAccountCoordinator(hooked, checkpoints, { noNetwork() }, { manager.sessionOwnerSnapshot() == it },
                 { it() }, {}, captureOwnAccountAdmission = { captured ->
+                    admissionCaptures++
                     val originalEpoch = controlledAdmissionEpoch // Explicit controlled credential-admission retirement.
                     manager.captureLocalLibraryMutationAdmission()?.let { admission -> { action ->
                         admission { controlledAdmissionEpoch == originalEpoch && manager.sessionOwnerSnapshot() == captured && action() }
@@ -356,6 +362,7 @@ class NativeAccountSyncTest {
             val reopened = VortxEncryptedCheckpointStore(directory) { javax.crypto.spec.SecretKeySpec(key, "AES") }
             runtime = NativeAccountCoordinator(bindings(), reopened, { noNetwork() }, { manager.sessionOwnerSnapshot() == it },
                 { it() }, {}, captureOwnAccountAdmission = { captured ->
+                    admissionCaptures++
                     manager.captureLocalLibraryMutationAdmission()?.let { admission -> { action ->
                         admission { manager.sessionOwnerSnapshot() == captured && action() }
                     } }
@@ -559,7 +566,18 @@ class NativeAccountSyncTest {
         val event = com.vortx.android.engine.OHJson.Obj().set("clock", "1e0".toByteArray())
             .set("actor", com.vortx.android.engine.OHJson.quote("00000000-0000-0000-0000-000000000222"))
             .set("value", value.encoded()).encoded()
-        val fixture = GenericPlaylistFixture(if (mode.endsWith("Budget")) 2_000_000 else 0, append.field to event)
+        val scheduler = TestCoroutineScheduler()
+        val fixture = GenericPlaylistFixture(if (mode.endsWith("Budget")) 2_000_000 else 0, append.field to event, scheduler)
+        // The provider edit arms the real debounce worker. Public syncUp refuses to race
+        // that worker. Advance one upload window and read its completion receipt instead.
+        fun runUpload(delayMs: Long): Boolean {
+            val before = fixture.manager.uploadReceipts.value
+            scheduler.advanceTimeBy(delayMs)
+            scheduler.runCurrent()
+            val delta = fixture.manager.uploadReceipts.value - before
+            assertTrue("One worker window can complete at most one upload", delta in 0L..1L)
+            return delta == 1L
+        }
         fixture.updateServerAfterPut = true
         val notifications = mutableListOf<() -> Unit>()
         NativeSettingsFence.queuedNotificationsForTest = notifications
@@ -718,8 +736,9 @@ class NativeAccountSyncTest {
                 // Same plaintext, new authenticated encrypted-file capability outside Session.
                 fixture.disk.commit(savedScope, checkNotNull(fixture.disk.captureCheckpoint(savedScope).plaintext))
             }
-            val cancellation = kotlinx.coroutines.SupervisorJob()
-            if (mode == "cancel") fixture.beforePut = { cancellation.cancel() }
+            if (mode == "cancel") fixture.beforePut = {
+                checkNotNull(kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]).cancel()
+            }
             assertTrue(com.vortx.android.integrations.NativeProviderAccess.edit(mapOf("tmdb" to "fixture-raw-upload")))
             if (mode == "providerBudget") assertTrue(com.vortx.android.integrations.NativeProviderAccess.edit(mapOf("tmdb" to "p".repeat(1_200_000))))
             if (mode == "settingBudget") {
@@ -752,10 +771,17 @@ class NativeAccountSyncTest {
                 assertEquals(false, clear.invoke(fixture.manager, mapOf("stremiox.languageOverride" to 1.0), mapOf("stremiox.languageOverride" to "accepted-old-value")))
                 assertEquals(raw, dirty.getString(key, null))
             }
-            val success = try {
-                if (mode == "cancel") runCatching { kotlinx.coroutines.withContext(cancellation) { fixture.manager.syncUp() } }.getOrDefault(false)
-                else fixture.manager.syncUp()
-            } finally { cancellation.cancel() }
+            assertFalse(fixture.manager.syncUp())
+            assertEquals(0, fixture.putCount)
+            val admissions = fixture.admissionCaptures
+            val forks = fixture.forks
+            val attempts = fixture.checkpointAttempts
+            val success = runUpload(2_500)
+            assertTrue("The worker must capture actual account admission for $mode", fixture.admissionCaptures > admissions)
+            if (mode in setOf("retire", "auth", "cancel", "ackFileDrift", "lateEdit", "lateSettings")) {
+                assertEquals("The controlled change must run inside the first PUT", 1, fixture.putCount)
+                assertNull(fixture.beforePut)
+            }
             if (mode == "lateSettings") {
                 assertFalse(success); assertEquals(1, fixture.putCount) // Older immutable wire PUT was accepted.
                 assertEquals("later-queued-value", fixture.context.getSharedPreferences("vortx_settings", 0).getString("stremiox.languageOverride", null))
@@ -763,7 +789,8 @@ class NativeAccountSyncTest {
                 val dirty = fixture.context.getSharedPreferences("vortx_sync_dirty", 0)
                     .getString("vortx.sync.dirtySettings.${fixture.principal.id}", null)?.let(::JSONObject)
                 assertFalse(dirty?.has("stremiox.languageOverride") == true) // No fabricated stamp.
-                assertTrue(fixture.manager.syncUp())
+                assertTrue(runUpload(5_000)) // First failure doubles the worker's retry delay.
+                assertEquals(2, fixture.putCount)
                 val latest = com.vortx.android.engine.OHJson.Obj(requireNotNull(fixture.uploaded)).obj("nativeHostPreferences")
                     .obj("globals").obj("fields").obj("stremiox.languageOverride")
                 assertEquals("later-queued-value", com.vortx.android.engine.OHJson.text(latest.raw("value")))
@@ -775,8 +802,16 @@ class NativeAccountSyncTest {
                 val durable = com.vortx.android.engine.OHJson.Obj(checkNotNull(fixture.disk.captureCheckpoint(savedScope).plaintext).toByteArray())
                     .obj("nativeHostPreferenceState")
                 assertEquals("true", com.vortx.android.engine.OHJson.utf8(durable.raw("pending")))
-                if (mode.endsWith("Budget")) assertEquals(0, fixture.putCount)
-                if (mode == "equalConflict") assertEquals(1, fixture.putCount) // First PUT rejected; contradictory GET is never rebuilt.
+                if (mode.endsWith("Budget")) {
+                    assertEquals(gets + 1, fixture.getCount)
+                    assertTrue("The budget check follows fresh account admission",
+                        fixture.forks > forks || fixture.checkpointAttempts > attempts)
+                    assertEquals(0, fixture.putCount)
+                }
+                if (mode == "equalConflict") {
+                    assertEquals(gets + 2, fixture.getCount)
+                    assertEquals(1, fixture.putCount) // Rejection triggers a fresh GET, never a contradictory second PUT.
+                }
                 if (mode == "ackFileDrift") {
                     assertTrue(fixture.runtime.session().requiresRecovery())
                     assertNull(fixture.runtime.currentMountToken(fixture.principal)) // Original health contract retained.
