@@ -601,6 +601,13 @@ private struct MPVPrefetchVerdict: Sendable {
     let outcome: MPVPrefetchReplaceOutcome
 }
 
+private struct MPVDownloadSubtitle: Sendable {
+    let load: PlayerLoadToken
+    let file: URL
+    let track: Int
+    let permits: @Sendable () -> Bool
+}
+
 private final class MPVNativeState: Sendable {
     struct State: Sendable {
         var context: MPVNativeHandle?
@@ -632,6 +639,7 @@ private final class MPVNativeState: Sendable {
         var cacheReadaheadRampLastFrameDrop = 0
         var cacheReadaheadRampStartSecs = 0
         var externalSubtitleRequestGeneration: UInt64 = 0
+        var downloadSubtitle: MPVDownloadSubtitle?
         var subtitleAlignmentGeneration: UInt64 = 0
         var subtitleAlignmentCancellation: SubtitleEmbeddedExtractor.TimingWindowCancellation?
         var subtitleRemoteCancellation: MPVRemoteReferenceCancellation?
@@ -5629,6 +5637,112 @@ final class MPVMetalViewController: PlatformViewController {
         return match
     }
 
+    /// A queued primary, secondary or timing reselect must not bring back an
+    /// expired companion, including an Off that left its sid held but hidden.
+    private nonisolated func permitsSubtitleTrack(_ id: Int, load: PlayerLoadToken?, handle: OpaquePointer) -> Bool {
+        guard id >= 0, let record = native.read({ $0.downloadSubtitle }), record.load == load else { return true }
+        if record.track >= 0 { return record.track != id || record.permits() }
+
+        // MPV may publish a pickable id before the private file's path. A missing
+        // path is not evidence of a different track. Require one positively
+        // identified embedded row or a different local external file at dispatch.
+        let count = getInt("track-list/count", handle: handle)
+        guard id > 0, (1...4096).contains(count) else { return false }
+        var matched = false
+        for row in 0..<count {
+            let prefix = "track-list/\(row)/"
+            guard getString(prefix + "type", handle: handle) == "sub",
+                  getInt(prefix + "id", handle: handle) == id else { continue }
+            guard !matched, let external = diagnosticFlag(prefix + "external", handle: handle) else { return false }
+            let filename = getString(prefix + "external-filename", handle: handle)
+            if external {
+                guard let filename, filename.hasPrefix("/"),
+                      URL(fileURLWithPath: filename).standardizedFileURL.path != record.file.standardizedFileURL.path
+                else { return false }
+            } else if let filename, !filename.isEmpty { return false }
+            matched = true
+        }
+        return matched
+    }
+
+    /// Identify the exact added local file even if the user selected another
+    /// track before retirement. Never infer ownership from the selected ID.
+    private nonisolated func downloadTrack(_ file: URL, handle: OpaquePointer) -> Int? {
+        let count = getInt("track-list/count", handle: handle)
+        guard (1...4096).contains(count) else { return nil }
+        for row in 0..<count {
+            let prefix = "track-list/\(row)/"
+            guard getString(prefix + "type", handle: handle) == "sub",
+                  getFlag(prefix + "external", handle: handle),
+                  getString(prefix + "external-filename", handle: handle) == file.path else { continue }
+            let id = getInt(prefix + "id", handle: handle)
+            return id > 0 ? id : nil
+        }
+        return nil
+    }
+
+    /// Private files are added without selecting them. Require the track for this
+    /// exact file and a live grant before either selecting it or turning visibility on.
+    private nonisolated func selectDownloadTrack(_ file: URL, load: PlayerLoadToken, handle: OpaquePointer,
+                                                 permits: @escaping @Sendable () -> Bool) -> Int? {
+        guard let id = downloadTrack(file, handle: handle) else {
+            // Remember the unselected path even if mpv publishes its id late.
+            native.update { $0.downloadSubtitle = MPVDownloadSubtitle(load: load, file: file,
+                                                                        track: -1, permits: { false }) }
+            return nil
+        }
+        let record = MPVDownloadSubtitle(load: load, file: file, track: id, permits: permits)
+        native.update { $0.downloadSubtitle = record }
+        guard permits() else { removeDownloadTrack(record, handle: handle); return nil }
+        setString(MPVProperty.sid, String(id), handle: handle)
+        guard permits(), getInt(MPVProperty.sid, handle: handle) == id else {
+            removeDownloadTrack(record, handle: handle)
+            return nil
+        }
+        setString(MPVProperty.subVisibility, "yes", handle: handle)
+        return id
+    }
+
+    // Called under the native load transaction, on the same queue as sub-add.
+    private nonisolated func removeDownloadTrack(_ record: MPVDownloadSubtitle, handle: OpaquePointer) {
+        guard let track = downloadTrack(record.file, handle: handle),
+              record.track < 0 || record.track == track else { return }
+        if getInt(MPVProperty.sid, handle: handle) == track {
+            setString(MPVProperty.subVisibility, "no", handle: handle)
+        }
+        if getInt(MPVProperty.secondarySid, handle: handle) == track {
+            setString(MPVProperty.secondarySid, "no", handle: handle)
+        }
+        let arguments = ["sub-remove", String(track)]
+        var pointers: [UnsafePointer<CChar>?] = arguments.map { UnsafePointer(strdup($0)) } + [nil]
+        defer { for case let p? in pointers { free(UnsafeMutablePointer(mutating: p)) } }
+        _ = mpv_command(handle, &pointers)
+    }
+
+    func isDownloadSubtitle(track: Int, load: PlayerLoadToken) -> Bool {
+        guard let record = native.read({ $0.downloadSubtitle }) else { return false }
+        return record.load == load && record.track == track && record.permits()
+    }
+
+    func withdrawExpiredDownloadSubtitle(load: PlayerLoadToken) {
+        guard activeLoadToken == load, let context = nativeContext else { return }
+        if let record = native.read({ $0.downloadSubtitle }), record.load == load, !record.permits() {
+            if secondarySubtitleID == record.track { secondarySubtitleID = -1 }
+            mountedSubtitleTracks = mountedSubtitleTracks.filter { $0.value != record.track }
+        }
+        queue.async { [weak self, context] in
+            guard let self else { return }
+            context.withBorrow { handle in
+                self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
+                guard self.nativeContext === context, !context.isRetired,
+                      self.callbackLoadToken(requiresLoadedFile: true) == load,
+                      let record = self.native.read({ $0.downloadSubtitle }),
+                      record.load == load, !record.permits() else { return }
+                self.removeDownloadTrack(record, handle: handle)
+            }
+        }
+    }
+
     /// Manual property writes share the same native queue as final local fallback admission.
     /// A manual action retires the scalar choice immediately, and its queued write follows any
     /// already-admitted predecessor mount. The existing accepted-load lock fences same-context
@@ -5642,6 +5756,8 @@ final class MPVMetalViewController: PlatformViewController {
                 self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
                 guard self.nativeContext === context,
                       self.callbackLoadToken(requiresLoadedFile: false) == load else { return }
+                if name == MPVProperty.secondarySid, let id = Int(value),
+                   !self.permitsSubtitleTrack(id, load: load, handle: handle) { return }
                 self.setString(name, value, handle: handle)
             }
         }
@@ -5658,6 +5774,7 @@ final class MPVMetalViewController: PlatformViewController {
                 self.loadTokenLock.lock(); defer { self.loadTokenLock.unlock() }
                 guard self.nativeContext === context,
                       self.callbackLoadToken(requiresLoadedFile: false) == load else { return }
+                guard self.permitsSubtitleTrack(id, load: load, handle: handle) else { return }
                 if id >= 0, self.getInt(MPVProperty.sid, handle: handle) != id {
                     self.setString(MPVProperty.sid, String(id), handle: handle)
                 }
@@ -6118,8 +6235,8 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     private nonisolated func mountLocalExternalSubtitle(_ localFile: URL, title: String, lang: String,
-        handle: OpaquePointer) -> Bool {
-        var arguments = makeCArgs("sub-add", [localFile.path, "select", title, lang])
+        handle: OpaquePointer, select: Bool = true) -> Bool {
+        var arguments = makeCArgs("sub-add", [localFile.path, select ? "select" : "auto", title, lang])
             .map { $0.flatMap { UnsafePointer<CChar>(strdup($0)) } }
         defer {
             for case let pointer? in arguments { free(UnsafeMutablePointer(mutating: pointer)) }
@@ -6127,7 +6244,7 @@ final class MPVMetalViewController: PlatformViewController {
         let status = mpv_command(handle, &arguments)
         checkError(status)
         // `select` makes the added file the primary; draw it even if subtitles were hidden by an earlier Off.
-        if status >= 0 { setString(MPVProperty.subVisibility, "yes", handle: handle) }
+        if status >= 0, select { setString(MPVProperty.subVisibility, "yes", handle: handle) }
         return status >= 0
     }
 
@@ -6241,6 +6358,7 @@ final class MPVMetalViewController: PlatformViewController {
         subtitleTimingGate.reset()
         subtitleReferenceRetention.load(nil)
         mountedSubtitleTracks = [:]
+        native.update { $0.downloadSubtitle = nil }
         preparedSubtitleTrackIDs = []
         automaticSubtitleTracks = [:]
         originalSubtitleMounts.reset()
@@ -6320,9 +6438,22 @@ final class MPVMetalViewController: PlatformViewController {
                       self.externalSubtitleRequestGeneration == mountGeneration,
                       self.callbackLoadToken(requiresLoadedFile: true) == load,
                       context.reserveAutomaticSubtitleFile(bytes: bytes) else { return (false, nil) }
-                guard sourcePermit?() != false, self.mountLocalExternalSubtitle(file, title: title, lang: lang, handle: handle) else {
+                let offline = mount.subtitleKey.hasPrefix("file:download:")
+                if offline {
+                    guard sourcePermit != nil, let count = self.diagnosticInt("track-list/count", handle: handle),
+                          (0..<4096).contains(count) else {
+                        context.releaseUninstalledAutomaticSubtitleFile(bytes: bytes)
+                        return (false, nil)
+                    }
+                }
+                guard sourcePermit?() != false, self.mountLocalExternalSubtitle(file, title: title, lang: lang,
+                                                                                 handle: handle, select: !offline) else {
                     context.releaseUninstalledAutomaticSubtitleFile(bytes: bytes)
                     return (false, nil)
+                }
+                if offline, let sourcePermit {
+                    let track = self.selectDownloadTrack(file, load: load, handle: handle, permits: sourcePermit)
+                    return (track != nil, track)
                 }
                 return (true, Self.selectedExternalSubtitle(handle, localFile: file).flatMap { Int(exactly: $0) })
             } ?? (false, nil)
@@ -6333,6 +6464,9 @@ final class MPVMetalViewController: PlatformViewController {
             if added { self.retireSubtitleAlignment() }
             let mounted = result.track
             Task { @MainActor [weak self] in
+                if mount.subtitleKey.hasPrefix("file:download:"), sourcePermit?() == false {
+                    self?.withdrawExpiredDownloadSubtitle(load: load)
+                }
                 guard let self, let mounted, self.activeLoadToken == load,
                       self.externalSubtitleRequestGeneration == mountGeneration, sourcePermit?() != false else {
                     completion(nil)

@@ -3642,6 +3642,9 @@ struct DownloadsView: View {
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .lineLimit(2)
                 subtitle(record)
+                if !readyOnly, record.state == .completed {
+                    DownloadSubtitleButton(record: record)
+                }
                 if record.state == .downloading || record.state == .paused {
                     ProgressView(value: record.fractionComplete)
                         .tint(Theme.Palette.accent)

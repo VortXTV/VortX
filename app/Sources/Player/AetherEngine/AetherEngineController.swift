@@ -544,6 +544,20 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
         return request
     }
+    func isDownloadSubtitle(track: Int, file: URL) -> Bool {
+        externalRecords[track]?.source.identityURL == file
+    }
+
+    func withdrawExpiredDownloadSubtitle(load: PlayerLoadToken, file: URL) {
+        guard activeLoadToken == load else { return }
+        for (id, record) in externalRecords where record.source.identityURL == file && !record.source.permitsUse() {
+            let drawn = primarySubtitleID == id
+            externalRecords[id] = nil
+            player?.removeExternalSubtitleTrack(id: id)
+            if drawn { subtitleOverlay.setText(nil) }
+        }
+    }
+
     private func retireSubtitlePublication(secondary: Bool) {
         let original = subtitlePublications[secondary]
         original?.close()

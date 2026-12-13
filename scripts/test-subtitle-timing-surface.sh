@@ -148,6 +148,7 @@ compile app/SourcesShared/AddonPairingProtocol.swift \
   app/SourcesShared/SubtitleTimingContract.swift \
   app/SourcesShared/SubtitleTimingMath.swift \
   app/SourcesShared/ViewerSubtitleFile.swift \
+  app/SourcesiOS/DownloadSubtitleFile.swift \
   app/Sources/Player/ViewerSubtitleDropCopy.swift \
   app/Tests/ViewerSubtitleFileTests.swift -o "$out/viewer-file-tests"
 mkdir -p "$out/tmp"
