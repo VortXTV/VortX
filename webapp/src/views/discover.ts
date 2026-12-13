@@ -3,6 +3,8 @@ import type { Addon, MetaItem } from "../lib/types";
 import { catalogRefs, fetchCatalog, type CatalogRef } from "../lib/addon";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { hashFor } from "../lib/router";
+import { isLiveType } from "../lib/liveGuide";
+import { guideAddress } from "./discoverGuide";
 import { mountFeatured, posterCard } from "./board";
 import { dismissDiscoverPreview, previewAccess, showDiscoverPreview } from "./discoverPreview";
 
@@ -52,6 +54,7 @@ interface CatState {
   seen: Set<string>;
   token: number;
   canPreview: () => boolean;
+  canGuide: () => boolean;
   current: () => boolean;
 }
 let cat: CatState | null = null;
@@ -118,9 +121,17 @@ async function loadSelectedCatalog(): Promise<void> {
     if (wrap) wrap.innerHTML = "";
     return;
   }
+  // Discover can admit posters alone. A guide also needs the ordinary Live grant on this
+  // exact installation and a single selected catalogue, including on later pages.
+  const live = isLiveType(ref.def.type) && refs.filter(r => catalogKey(r) === curKey).length === 1
+    ? addonOrder([ref.addon], "catalog") : null;
   const state: CatState = {
     ref, skip: 0, done: false, loading: false, seen: new Set<string>(), token,
     canPreview: previewAccess(ref.addon.transportUrl),
+    // The default Discover URL may render a different first available type. previewAccess
+    // checks the original route independently, including changes before the next render.
+    canGuide: () => !!live?.addons.includes(ref.addon) && live.current() && order.current() &&
+      curType === ref.def.type && catalogKey(ref) === curKey,
     current: order.current,
   };
   cat = state;
@@ -187,20 +198,24 @@ export async function loadMoreDiscover(): Promise<void> {
 function appendCards(grid: HTMLElement, items: MetaItem[], state: CatState): void {
   const allowed = () => state === cat && state.token === reqToken && state.canPreview();
   const offer = allowed();
+  const offerGuide = offer && state.canGuide();
   for (const item of items) {
     const card = document.createElement("div");
     card.className = "discover-card";
     card.setAttribute("role", "listitem");
     card.innerHTML = posterCard(item);
     card.querySelector("a.poster")?.removeAttribute("role");
-    if (offer && (item.type === "movie" || item.type === "series") && item.name?.trim() && item.id.trim()) {
+    const guide = offerGuide ? guideAddress(state.ref, item) : null;
+    if (guide || (offer && (item.type === "movie" || item.type === "series") && item.name?.trim() && item.id.trim())) {
       const button = document.createElement("button");
-      button.className = "chip discover-preview-trigger";
+      button.className = guide ? "chip discover-guide-trigger" : "chip discover-preview-trigger";
       button.type = "button";
       button.setAttribute("aria-haspopup", "dialog");
-      button.setAttribute("aria-label", `Preview ${item.name}`);
-      button.textContent = "Preview";
-      button.addEventListener("click", () => showDiscoverPreview(button, item, allowed));
+      const label = guide ? "TV guide" : "Preview";
+      button.setAttribute("aria-label", `${label} ${item.name}`);
+      button.textContent = label;
+      const current = guide ? () => allowed() && state.canGuide() : allowed;
+      button.addEventListener("click", () => showDiscoverPreview(button, item, current, guide));
       card.appendChild(button);
     }
     grid.appendChild(card);

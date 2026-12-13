@@ -3039,15 +3039,25 @@ video::cue {
   outline-offset: 3px;
 }
 
-/* Discover previews use only catalogue text, leaving the poster link and grid position intact. */
+/* Discover previews and channel guides leave the poster link and grid position intact. */
 .discover-card { min-width: 0; }
-.discover-card .discover-preview-trigger {
+.discover-card .discover-preview-trigger, .discover-card .discover-guide-trigger {
   width: 100%;
   min-height: 44px;
   justify-content: center;
   margin-top: 0.55rem;
   font-size: 0.85rem;
 }
+.discover-guide { margin-top: 1rem; }
+.discover-guide ol { list-style: none; margin: 0; padding: 0; }
+.discover-guide li {
+  display: grid;
+  grid-template-columns: minmax(5rem, 30%) 1fr;
+  gap: 0.75rem;
+  padding: 0.75rem 0.3rem;
+  border-bottom: 1px solid var(--hairline);
+}
+.discover-guide time { color: var(--muted); font-variant-numeric: tabular-nums; }
 #discover-preview[open] {
   position: fixed;
   z-index: 19;
