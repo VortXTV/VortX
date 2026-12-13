@@ -1706,6 +1706,7 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
         }
       : undefined,
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
+    subtitleEpisode: episode ? { season: episode.season, episode: episode.episode } : undefined,
     fallbacks,
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
     sourcePresentation: owner && !kids ? url => {

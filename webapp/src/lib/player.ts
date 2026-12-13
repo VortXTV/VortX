@@ -11,7 +11,8 @@ import type { SpeedMemory } from "./playbackSpeed";
 import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
 import { releaseNative } from "./nativePlayer";
-import { decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtitleTextToVtt, type Cue } from "./subtitleCues";
+import { memberMatch, readSubtitleArchive, zipSignature, type SubtitleEpisode } from "./subtitleArchive";
+import { cuesToVtt, decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtitleTextToVtt, type Cue } from "./subtitleCues";
 import { baseLanguage, keepingPreferredSubtitleLanguages } from "./subtitleLanguageFilter";
 import { resetBingeStreak } from "./stillWatching";
 import { autoSkipState, type AutoSkipState } from "./autoSkip";
@@ -20,6 +21,8 @@ import {
   SUBTITLE_KEY_PREFIXES,
   TIMING_COPY,
   VIEWER_FILE_MAX_BYTES,
+  WEB_MAX_PER_LANGUAGE,
+  WEB_MAX_TRACKS,
   frameRatioById,
   type FrameRatio,
   type FrameRatioId,
@@ -64,6 +67,7 @@ export interface PlayOptions {
   /** Live or scheduled metadata can describe a finite window on a series or movie. */
   live?: boolean;
   subtitles?: Promise<SubtitleTrack[]>;
+  subtitleEpisode?: SubtitleEpisode;
   /** Best-first alternative sources (from streamRanking.playbackFallbacks) to auto-advance to when the
    *  current source fails to decode or plays silently. Includes the current url as its first entry. */
   fallbacks?: string[];
@@ -389,6 +393,7 @@ async function mountAndLoad(
   nativeAudio(vid)?.addEventListener?.("addtrack", audio.select);
   let manualSubtitle: TextTrack | null | undefined;
   let subtitleReason = "Subtitles off";
+  let unlistedSubtitles = 0;
   let explainedTrack: TextTrack | null = null;
   // What the play session showed on the source before this one (a fallback): that file is shown again here
   // instead of the language policy's pick, and the session's timing is applied to it.
@@ -440,10 +445,16 @@ async function mountAndLoad(
       const settings = getSettings();
       const tracks = keepingPreferredSubtitleLanguages(selectableSubtitleTracks(vid), settings.subtitleLang,
         settings.subOnlyPreferred, track => track.language, settings.subtitleFallbackLang,
-        track => track.mode === "showing" || forcedCaption(track) ||
+        track => track.mode === "showing" || forcedCaption(track) || needsMemberChoice.has(track) ||
           sourceAppSubtitles.some(sub => sub.track === track && sub.key.startsWith(SUBTITLE_KEY_PREFIXES.file)));
       const active = tracks.find(track => track.mode === "showing") ?? null;
-      return { tracks, reason: active === explainedTrack ? subtitleReason : active ? "Browser choice" : "Subtitles off" };
+      let reason = active === explainedTrack ? subtitleReason : active ? "Browser choice" : "Subtitles off";
+      if (!active && manualSubtitle === undefined && restoreChoice?.kind !== "off" && tracks.some(t => needsMemberChoice.has(t)) &&
+          !(restoreChoice?.kind === "app" && restoreChoice.archive && restoreChoice.manual)) {
+        reason = "Choose a subtitle file below";
+      }
+      if (unlistedSubtitles) reason += `. ${unlistedSubtitles} more not shown`;
+      return { tracks, reason };
     },
     // A file picked or dropped on this source is read for the play session; it joins whichever source is
     // current when the read ends, and is dropped if the title ended meanwhile.
@@ -498,8 +509,9 @@ async function mountAndLoad(
   // keyboard selection. Each add-on track attaches (and refreshes the subtitle menu) as soon as its file is
   // ready. After a fallback the file the session showed before is shown again as it arrives; the language
   // policy runs only when there is none.
-  const refreshSubtitles = () => {
+  const refreshSubtitles = (unlisted = unlistedSubtitles) => {
     if (!ownsPlay()) return;
+    unlistedSubtitles = unlisted;
     syncSubtitleTiming(vid, "policy");
     controller?.refreshSubtitles();
   };
@@ -512,7 +524,8 @@ async function mountAndLoad(
       rewriteAppSubtitles();
       if (sub.track.mode === "showing") controller?.refreshSubtitles();
     });
-    if (restoreChoice?.kind !== "app" || restoreChoice.key !== sub.key) return;
+    if (restoreChoice?.kind !== "app" || restoreChoice.key !== sub.key ||
+        (!restoreChoice.manual && needsMemberChoice.has(sub.track))) return;
     restoredAttached = true;
     if (manualSubtitle === undefined) {
       explainedTrack = sub.track;
@@ -556,9 +569,16 @@ async function mountAndLoad(
       showOnly(explainedTrack);
       return;
     }
+    if (restoreChoice?.kind === "app" && restoreChoice.archive && restoreChoice.manual && !restoredAttached) {
+      showOnly(null);
+      explainedTrack = null;
+      subtitleReason = settled ? "Selected subtitle unavailable. Choose another file" : "Looking for selected subtitle";
+      return;
+    }
     if (restoreChoice?.kind === "app" && (!settled || restoredAttached)) return;
     const settings = getSettings();
-    let candidates = tracks.filter(track => !sourceAppSubtitles.some(sub =>
+    for (const track of tracks) if (needsMemberChoice.has(track)) track.mode = "disabled";
+    let candidates = tracks.filter(track => !needsMemberChoice.has(track) && !sourceAppSubtitles.some(sub =>
       sub.track === track && sub.key.startsWith(SUBTITLE_KEY_PREFIXES.file)));
     if (settings.subtitlesMode === "always" && !languagePick(candidates, settings.subtitleLang, settings.subtitleFallbackLang)) {
       // The old first-file fallback applies only to add-ons. Leave a browser default in place,
@@ -587,7 +607,8 @@ async function mountAndLoad(
     void opts.subtitles
       .then(async (subs) => {
         if (!ownsPlay()) return;
-        await addSubtitleTracks(vid, listedSubtitles(subs), ownsPlay, () => true, refreshSubtitles, onAttached, subs, applyPolicy);
+        await addSubtitleTracks(vid, listedSubtitles(subs), ownsPlay, () => true, refreshSubtitles, onAttached, subs, applyPolicy,
+          opts.subtitleEpisode ?? (opts.item?.type === "series" ? {} : undefined));
       })
       .catch(() => undefined)
       .then(() => {
@@ -1397,7 +1418,7 @@ function selectableSubtitleTracks(video: HTMLVideoElement): TextTrack[] {
 }
 
 function togglePreferredSubtitle(video: HTMLVideoElement, selectSubtitle: (track: TextTrack | null) => void): boolean {
-  const tracks = selectableSubtitleTracks(video);
+  const tracks = selectableSubtitleTracks(video).filter(track => !needsMemberChoice.has(track));
   const settings = getSettings();
   const preferred = languagePick(tracks, settings.subtitleLang, settings.subtitleFallbackLang)?.track;
   if (!preferred) return false;
@@ -1449,12 +1470,19 @@ export interface AppSubtitle {
   readonly label: string;
   readonly cues: readonly Cue[];
   readonly track: TextTrack;
+  readonly archive?: boolean;
   readonly index?: number; // Position in this play's unfiltered add-on list, never a browser track ID.
 }
 
-/** A fetched file ready to attach: a blob: URL of its WebVTT, its parsed cues, and its subtitle key. */
+// These members are listed in the CC menu but never candidates for automatic selection.
+const needsMemberChoice = new WeakSet<TextTrack>();
+
+/** Only admitted tracks need a blob URL. Archive members render directly from their parsed cues. */
 interface LoadedSubtitleFile {
-  readonly url: string;
+  readonly member?: string;
+  readonly choose?: boolean;
+  readonly matched?: boolean;
+  readonly vtt?: string;
   readonly cues: readonly Cue[];
   readonly key: string;
 }
@@ -1467,32 +1495,60 @@ async function addSubtitleTracks(
   subs: SubtitleTrack[],
   isCurrentSource: () => boolean = () => true,
   shouldApplyPreference: (allSettled: boolean) => boolean = () => true,
-  onTracksChanged: () => void = () => undefined,
+  onTracksChanged: (unlisted: number) => void = () => undefined,
   onAttached: (sub: AppSubtitle, element: HTMLTrackElement) => void = () => undefined,
   original = subs,
   applyPolicy?: (settled: boolean) => void,
+  episode?: SubtitleEpisode,
 ): Promise<void> {
   let attached: AttachedSubtitle[] = [];
   let pending = subs.length;
   const indices = subs.map(sub => original.indexOf(sub));
-  const settle = (index: number, file: LoadedSubtitleFile | null) => {
+  const choice = liveSubtitleTiming()?.choice;
+  const selected = choice?.kind === "app" && choice.manual ? choice : null;
+  const languages = subs.map(sub => baseLanguage(sub.lang));
+  const order = subs.map((_, i) => i).sort((a, b) => Number(indices[b] === selected?.index) - Number(indices[a] === selected?.index));
+  // Reserve one place per original response so the fastest pack cannot crowd out other files.
+  // Fill spare places in listing order only after all responses have settled.
+  const reserved = new Set(order.filter((i, n) => n < WEB_MAX_TRACKS &&
+    order.slice(0, n).filter(j => languages[j] === languages[i]).length < WEB_MAX_PER_LANGUAGE));
+  const counts = new Map<string, number>();
+  const waiting = subs.map(() => [] as { file: LoadedSubtitleFile; position: number; priority: number }[]);
+  const attachNext = (index: number) => {
+    const count = counts.get(languages[index]) ?? 0;
+    if (attached.length >= WEB_MAX_TRACKS || count >= WEB_MAX_PER_LANGUAGE) return false;
+    const next = waiting[index].shift();
+    if (!next) return false;
+    const { file, position } = next;
+    const sub = file.member ? { ...subs[index], label: file.member } : subs[index];
+    attached = attachSubtitleTrack(video, attached, position, sub, subtitleBlob(file.vtt ?? cuesToVtt(file.cues)));
+    counts.set(languages[index], count + 1);
+    const element = attached.find(entry => entry.index === position)!.element;
+    if (file.choose) needsMemberChoice.add(element.track);
+    onAttached(appSubtitle(sub, file, element, indices[index]), element);
+    return true;
+  };
+  const settle = (index: number, files: LoadedSubtitleFile[] | null) => {
     pending -= 1;
     if (!isCurrentSource()) return;
-    if (file) {
-      attached = attachSubtitleTrack(video, attached, index, subs[index], file.url);
-      const element = attached.find((entry) => entry.index === index)?.element;
-      if (element) onAttached(appSubtitle(subs[index], file, element, indices[index]), element);
+    if (files?.length) {
+      waiting[index] = files.map((file, i) => ({
+        file, position: index + i / files.length,
+        priority: file.key === selected?.key ? 2 : file.matched ? 1 : 0,
+      })).sort((a, b) => b.priority - a.priority);
+      if (reserved.has(index)) attachNext(index);
     }
+    if (!pending) for (const i of order) while (attachNext(i)) { /* fill available places */ }
     const applyPreference = shouldApplyPreference(pending === 0);
     if (applyPreference && applyPolicy) applyPolicy(pending === 0);
     else if (applyPreference) {
       const settings = getSettings();
-      const tracks = attached.map(({ element }) => element.track);
+      const tracks = attached.map(({ element }) => element.track).filter(track => !needsMemberChoice.has(track));
       applySubtitlePreference(tracks, settings.subtitlesMode, settings.subtitleLang, pending === 0, settings.subtitleFallbackLang);
     }
-    if (file || applyPreference) onTracksChanged();
+    if (files?.length || applyPreference) onTracksChanged(pending ? 0 : waiting.reduce((sum, group) => sum + group.length, 0));
   };
-  await Promise.all(subs.map(async (sub, index) => settle(index, await loadSubtitleFile(sub, indices[index]))));
+  await Promise.all(subs.map(async (sub, index) => settle(index, await loadSubtitleFile(sub, indices[index], episode, isCurrentSource))));
 }
 
 /** Attach one track before any later listed track already attached, and before the viewer's own files,
@@ -1521,14 +1577,48 @@ function attachSubtitleTrack(
 }
 
 function appSubtitle(sub: SubtitleTrack, file: LoadedSubtitleFile, element: HTMLTrackElement, index: number): AppSubtitle {
-  return Object.freeze({ index, key: file.key, lang: sub.lang, label: element.label, cues: file.cues, track: element.track });
+  return Object.freeze({ index, archive: !!file.member, key: file.key, lang: sub.lang, label: element.label, cues: file.cues, track: element.track });
+}
+
+function subtitleBlob(vtt: string): string {
+  const url = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
+  subtitleBlobs.push(url);
+  return url;
+}
+
+async function archiveSubtitles(
+  bytes: Uint8Array, sub: SubtitleTrack, index: number, episode: SubtitleEpisode | undefined,
+  signal: AbortSignal, current: () => boolean,
+): Promise<LoadedSubtitleFile[] | null> {
+  const members = await readSubtitleArchive(bytes, signal);
+  const files = [];
+  for (const { name, bytes, checksum } of members) {
+    if (signal.aborted || !current()) return null;
+    const text = decodeSubtitleBytes(bytes);
+    const parsed = text && parseSubtitle(text);
+    if (!parsed) return null;
+    const match = memberMatch(name, episode, sub.lang, baseLanguage);
+    if (match === "exclude") continue;
+    const digest = await addonSubtitleKey(JSON.stringify([sub.url, name, text]), index);
+    // Without Web Crypto the # key is already session-only. A pack's index alone cannot
+    // distinguish two cuts or survive an archive whose members arrive in a different order.
+    const key = digest.includes("#") ? `${digest}:${checksum}:${name}` : digest;
+    files.push({ member: name, cues: parsed.cues, key, match });
+  }
+  if (signal.aborted || !current()) return null;
+  const unique = files.filter(file => file.match === "match").length === 1;
+  return files.map(({ member, cues, key, match }) => ({
+    member, cues, key, matched: match === "match", choose: !unique || match !== "match",
+  }));
 }
 
 /** Fetch a subtitle file, convert it to WebVTT, and return a blob: URL for a <track> with the file's cues
  *  and key. Null for a failed fetch, a file over VIEWER_FILE_MAX_BYTES (refused before it is parsed), bytes
  *  that do not decode as text, text that is not SRT, WebVTT or ASS (decided from the content, not the URL),
  *  or a play session that ended meanwhile. */
-async function loadSubtitleFile(sub: SubtitleTrack, index: number): Promise<LoadedSubtitleFile | null> {
+async function loadSubtitleFile(
+  sub: SubtitleTrack, index: number, episode: SubtitleEpisode | undefined, current: () => boolean,
+): Promise<LoadedSubtitleFile[] | null> {
   const abortCtrl = new AbortController();
   const timer = setTimeout(() => abortCtrl.abort(), 12_000);
   // Also abort if the player session ends while this fetch is in flight, so it can't push a stale blob URL.
@@ -1539,15 +1629,14 @@ async function loadSubtitleFile(sub: SubtitleTrack, index: number): Promise<Load
     const res = await fetch(sub.url, { signal: abortCtrl.signal });
     if (!res.ok) return null;
     const bytes = await readCappedBytes(res, VIEWER_FILE_MAX_BYTES);
-    if (!bytes || abortCtrl.signal.aborted) return null;
+    if (!bytes || abortCtrl.signal.aborted || !current()) return null;
+    if (zipSignature(bytes)) return await archiveSubtitles(bytes, sub, index, episode, abortCtrl.signal, current);
     const text = decodeSubtitleBytes(bytes);
     const vtt = text === null ? null : subtitleTextToVtt(text);
     if (text === null || vtt === null) return null;
     const key = await addonSubtitleKey(sub.url, index);
-    if (abortCtrl.signal.aborted) return null;
-    const blobUrl = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
-    subtitleBlobs.push(blobUrl);
-    return { url: blobUrl, cues: parseSubtitle(text)?.cues ?? [], key };
+    if (abortCtrl.signal.aborted || !current()) return null;
+    return [{ vtt, cues: parseSubtitle(text)?.cues ?? [], key }];
   } catch {
     return null;
   } finally {
@@ -1659,7 +1748,7 @@ const TIMING_REWRITE_DEBOUNCE_MS = 120;
 
 /** Restore a file by key, a manual embedded choice by description, or an explicit Off. */
 type SubtitleChoice =
-  | { kind: "app"; key: string; index?: number; manual: boolean }
+  | { kind: "app"; key: string; index?: number; manual: boolean; archive?: boolean }
   | { kind: "embedded"; language: string; label: string; trackKind: string }
   | { kind: "off" };
 
@@ -1729,7 +1818,7 @@ function syncSubtitleTiming(video: HTMLVideoElement, origin: "viewer" | "policy"
   const app = showing ? sourceAppSubtitles.find((sub) => sub.track === showing) ?? null : null;
   if (app) {
     const manual = origin === "viewer" || (session.choice?.kind === "app" && session.choice.key === app.key && session.choice.manual);
-    subtitleTiming = { ...session, choice: { kind: "app", key: app.key, index: app.index, manual } };
+    subtitleTiming = { ...session, choice: { kind: "app", key: app.key, index: app.index, manual, archive: app.archive } };
     if (session.machine.subtitle?.key === app.key) {
       rewriteAppSubtitles();
       return;
