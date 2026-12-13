@@ -126,7 +126,7 @@ class SourceQuickFilterMemoryAccountOwnerTest {
         }
         profile = UserProfile.OWNER_ID
         SourceQuickFilterMemory(context, activeProfileId = { profile }).remember(confirmedDolbyVision)
-        prefs.edit().putString("stremiox.autoSkip", "kept").apply()
+        prefs.edit().putString("vortx.unrelated.setting", "kept").apply()
         assertTrue(prefs.contains(SourceQuickFilterMemory.storageKey("profile-two")))
 
         SourceQuickFilterMemory.forget(prefs, "profile-two")
@@ -137,7 +137,7 @@ class SourceQuickFilterMemoryAccountOwnerTest {
         assertEquals("every other profile keeps its chips", confirmedDolbyVision,
             SourceQuickFilterMemory(context, activeProfileId = { profile }).restored())
         assertTrue("the setting stays", prefs.getBoolean(SourceQuickFilterMemory.ENABLED_KEY, false))
-        assertEquals("kept", prefs.getString("stremiox.autoSkip", null))
+        assertEquals("kept", prefs.getString("vortx.unrelated.setting", null))
     }
 
     private fun read(relative: String): String = listOf(File(relative), File("app/$relative"), File("android/app/$relative"))

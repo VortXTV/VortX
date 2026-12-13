@@ -43,6 +43,6 @@ class SourceSearchFieldTalkBackTest {
 
     @Test fun `the long spoken description is gone from the strings`() {
         assertEquals(null, string("source_search_description"))
-        listOf("—", "–").forEach { dash -> assertFalse("no em or en dashes in the strings", strings.contains(dash)) }
+        listOf('\u2014', '\u2013').forEach { dash -> assertFalse("no em or en dashes in the strings", strings.contains(dash)) }
     }
 }
