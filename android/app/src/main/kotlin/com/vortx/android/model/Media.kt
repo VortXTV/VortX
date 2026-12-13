@@ -779,6 +779,7 @@ data class Playable(
     /// Opaque, in-memory proof for the provider file accepted by this player. Not logged or synced.
     val providerRenewal: com.vortx.android.debrid.ProviderRenewal? = null,
     private val providerAdmission: (() -> Boolean)? = null,
+    @Transient val torrentObservation: com.vortx.android.engine.LocalTorrentObservation? = null,
 ) {
     internal fun providerIsCurrent(): Boolean = runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
 

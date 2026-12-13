@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import com.vortx.android.ui.components.activeDownloadLine
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -403,17 +404,10 @@ private fun stateIcon(state: DownloadState): ImageVector = when (state) {
 
 /// The per-state subtitle. The batch auto-retry note, when present, is appended rather than replacing the
 /// state line: the user should see BOTH that the episode was retried and what it is doing now.
+@Composable
 private fun subtitle(record: DownloadRecord): String {
     val parts = when (record.state) {
-        DownloadState.DOWNLOADING -> listOf(
-            if (record.bytesTotal > 0) {
-                "Downloading ${(record.fractionComplete * 100).toInt()}%"
-            } else {
-                // No declared size: report the bytes we actually have rather than a fake percentage.
-                "Downloading ${DownloadStore.formatBytes(record.bytesDone)}"
-            },
-            record.sourceName,
-        )
+        DownloadState.DOWNLOADING -> listOf(activeDownloadLine(record), record.sourceName)
         DownloadState.QUEUED -> listOf("Waiting", record.qualityText)
         DownloadState.PAUSED -> listOf(
             if (record.bytesTotal > 0) "Paused at ${(record.fractionComplete * 100).toInt()}%" else "Paused",
