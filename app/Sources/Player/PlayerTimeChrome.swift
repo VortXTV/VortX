@@ -211,13 +211,11 @@ enum PlayerTVBarRow: Equatable, Sendable {
 }
 
 /// Scroll to seek on a Mac. Over the picture or the bar the wheel or a two finger scroll seeks by the skip step,
-/// up for forward as on the web player. Small trackpad movements add up to a step, turning round starts over,
-/// and one event moves at most one step so a fast fling never races away.
+/// up for forward as on the web player. Each notch of a wheel is one step; small trackpad movements add up to a
+/// step, turning round starts over, and one event moves at most one step so a fast fling never races away.
 struct PlayerWheelSeek: Equatable, Sendable {
-    /// Points of scrolling per step, the web player's 100 px.
+    /// Points of trackpad scrolling per step, the web player's 100 px.
     static let distancePerStep = 100.0
-    /// A notched wheel reports lines; a line counts as 40 points, as the web reads a line based wheel.
-    static let pointsPerLine = 40.0
 
     private(set) var pending = 0.0
 
@@ -225,8 +223,14 @@ struct PlayerWheelSeek: Equatable, Sendable {
     /// 1 to step forward, -1 to step back and 0 to wait for more.
     mutating func step(scrollingDeltaY: Double, precise: Bool) -> Int {
         guard scrollingDeltaY.isFinite, scrollingDeltaY != 0 else { return 0 }
+        guard precise else {
+            // A notched wheel sends one event a notch, in lines that acceleration stretches or shrinks (a gentle
+            // notch can be a tenth of a line), so the event itself is the step and its size says nothing more.
+            pending = 0
+            return scrollingDeltaY > 0 ? 1 : -1
+        }
         // The web's wheel delta points the other way: down is positive there.
-        let delta = -scrollingDeltaY * (precise ? 1 : Self.pointsPerLine)
+        let delta = -scrollingDeltaY
         let next = (pending < 0) == (delta < 0) ? pending + delta : delta
         guard abs(next) >= Self.distancePerStep else {
             pending = next
