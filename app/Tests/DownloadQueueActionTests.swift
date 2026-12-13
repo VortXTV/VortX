@@ -116,6 +116,18 @@ enum DownloadQueueActionTests {
         host.current = row
         host.perform(.resume, for: row)
         precondition(host.attempts == [row.id])
+        for url in ["http://127.0.0.1:18181/jellyfin/fixture",
+                    "https://example.invalid/library/parts/1/file?X-Plex-Token=fixture",
+                    "https://example.invalid/Videos/123/stream?Static=true&api_key=fixture"] {
+            row.remoteURL = url
+            host.current = row
+            precondition(host.retryAction(for: row) == nil)
+            host.perform(.resume, for: row)
+            precondition(host.attempts == [row.id])
+        }
+        row.remoteURL = "https://example.invalid/ordinary.mp4?api_key=fixture"
+        host.current = row
+        precondition(host.retryAction(for: row) == .resume)
         row.remoteURL = ButtonHost.nativeSourceMarker
         host.current = row
         host.perform(.resume, for: row)

@@ -486,7 +486,7 @@ final class SourcePreferences: ObservableObject {
     /// Dominant-tier score added to a stream so its source type is the primary sort key.
     func tierWeight(for type: SourceType) -> Int {
         let idx = typeOrder.firstIndex(of: type) ?? (typeOrder.count - 1)
-        return idx < Self.tierWeights.count ? Self.tierWeights[idx] : 0
+        return Self.tierWeights.indices.contains(idx) ? Self.tierWeights[idx] : 0
     }
 
     /// Move the type at `index` one step toward the top (direction = -1) or bottom (+1).
@@ -554,7 +554,7 @@ extension SourcePreferences {
         /// Same logic as `SourcePreferences.tierWeight`, over the snapshotted `typeOrder`.
         func tierWeight(for type: SourceType) -> Int {
             let idx = typeOrder.firstIndex(of: type) ?? (typeOrder.count - 1)
-            return idx < SourcePreferences.tierWeights.count ? SourcePreferences.tierWeights[idx] : 0
+            return SourcePreferences.tierWeights.indices.contains(idx) ? SourcePreferences.tierWeights[idx] : 0
         }
         /// Same matching as `SourcePreferences.matches` (pure; `NSRegularExpression` matching is thread-safe).
         func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {

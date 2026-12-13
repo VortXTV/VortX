@@ -167,6 +167,10 @@ private func stream(_ fields: [String: String]) -> CoreStream {
 }
 
 private func checkServerEditions(_ failures: inout Failures) {
+    let neutral = plainPreferences()
+    for type in SourceType.allCases {
+        failures.check("empty source order", type.rawValue, neutral.tierWeight(for: type), 0)
+    }
     let server = UUID().uuidString
     let versions = (1...10).map { number -> CoreStream in
         var row = stream(["url": "vortx-media://\(server)/copy-\(number)", "vortxProvider": server,

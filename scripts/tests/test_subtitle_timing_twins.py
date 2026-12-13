@@ -135,7 +135,14 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
             self.assertTrue_in(member, source, member)
 
     def test_both_surfaces_make_the_same_coordinator_calls(self):
-        ios, tv = coordinator_calls(self.ios), coordinator_calls(self.tv)
+        def outside_share_notice(text):
+            # Both players report unreadable share captions. Keep the file picker iOS-only.
+            share = declaration(text, "    private func selectShareCaption(")
+            notice = "subtitleTiming.viewerFileNotice(SubtitleTimingContract.N_FILE_UNREADABLE)"
+            self.assertEqual(share.count(notice), 1)
+            return coordinator_calls(text.replace(share, without(share, notice), 1))
+
+        ios, tv = outside_share_notice(self.ios), outside_share_notice(self.tv)
         self.assertTrue(REQUIRED_CALLS <= ios, f"PlayerScreen.swift lacks {sorted(REQUIRED_CALLS - ios)}")
         self.assertTrue(REQUIRED_CALLS <= tv, f"TVPlayerView.swift lacks {sorted(REQUIRED_CALLS - tv)}")
         self.assertEqual(ios - IOS_ONLY, tv - TV_REMOTE_ONLY, "the two surfaces call the coordinator differently")
