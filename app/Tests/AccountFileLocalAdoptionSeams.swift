@@ -114,17 +114,15 @@ enum ApiKeySlots {
     static func fanart(_ scope: CredentialScope) -> String { "fanart" }
 }
 @MainActor enum Keychain {
+    nonisolated static let fallbackKeyPrefix = "kcfallback."
+    nonisolated static let invalidationKeyPrefix = "kcinvalidated."
     enum Read { case missing, value(String), unavailable }
     static func confirmedString(_ slot: String) -> Read {
         switch slot { case "tmdb": return .value(ApiKeys.shared.tmdb); case "mdblist": return .value(ApiKeys.shared.mdblist); default: return .value(ApiKeys.shared.fanart) }
     }
 }
 enum SettingsBackup {
-    static let schema = 1, formatTag = "vortx-backup"
-    // Declared pure fixture policy: all authored keys are syncable and already migrated. Actual
-    // serialization/applied-key methods are inserted unchanged. No UserDefaults is accessed.
-    static func isSyncable(_ key: String) -> Bool { true }
-    static func migratedKey(_ key: String) -> String { key }
+    // Real pure key policy, serialization and applied keys. Storage remains synthetic.
     // @@ACTUAL_SETTINGS_PURE@@
     @MainActor static func restore(from: Data, skipping: Set<String>, excluding: Set<String>) throws -> Int {
         let w = AdoptionWorld.current
@@ -947,6 +945,22 @@ extension VortxAccountFileRestoreJournal {
             _ = await manager.syncDown(routineReceive: true)
             check(manager.fixtureHasPendingApply() && w.commits == 0 && w.mediaApplies == 0 && w.iptvApplies == 0,
                 "newer \(media ? "media" : "IPTV") row cannot discard uncovered independent removal history")
+        }
+
+        // A file may carry per-owner badges. Applying the same bytes as account
+        // settings must neither restore those maps nor stamp them as applied.
+        do {
+            let keys = ["vortx.streams.badgeStyle", "vortx.streams.badgeStyleChooserSeen", "vortx.streams.badgeTints"]
+            var values: [String: Any] = ["fixture.global": "keep", "stremiox.diskCacheBytes": 42]
+            for key in keys { values[key] = ["owner:p1": "mine", "other:p1": "theirs"] }
+            let data = try SettingsBackup.encode(domain: values, bundleID: "fixture", app: "fixture")
+            let account = try SettingsBackup.decodeDomain(from: data)
+            check(Set(account.keys) == ["fixture.global"] && SettingsBackup.appliedKeys(from: data) == ["fixture.global"],
+                  "account adoption excludes file-only badges and device-only settings from its baseline")
+            let file = try SettingsBackup.decodeDomain(from: data, badgeOwnerPrefix: "owner:")
+            check(Set(file.keys) == Set(keys + ["fixture.global"])
+                && keys.allSatisfy { file[$0] as? [String: String] == ["owner:p1": "mine"] },
+                  "the same file restores badge maps only for the specified owner")
         }
 
         // F3: actual SettingsBackup decoding + exclusion arguments preserve the cold store baseline.

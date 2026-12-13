@@ -108,9 +108,10 @@ function extract(root,directory,f1Baseline=false){
  assert.equal(seam.split('// @@ACTUAL_LOCAL_ADOPTION_MANAGER@@').length,2);
  seam=seam.replace('// @@ACTUAL_LOCAL_ADOPTION_MANAGER@@',actual);
  const settingsSlot='// @@ACTUAL_SETTINGS_PURE@@';assert.equal(seam.split(settingsSlot).length,2);
- seam=seam.replace(settingsSlot,['    struct Envelope: Codable {','    enum RestoreError: LocalizedError {',
+ const settings=select(S+'SettingsBackup.swift','    static let schema = 1\n','\n    struct Envelope: Codable {');
+ seam=seam.replace(settingsSlot,settings+['    struct Envelope: Codable {','    enum RestoreError: LocalizedError {',
   '    static func encode(domain: [String: Any], bundleID: String, app: String, now: Date = Date()) throws -> Data {',
-  '    static func decodeDomain(from data: Data) throws -> [String: Any] {',
+  '    static func decodeDomain(from data: Data, badgeOwnerPrefix: String? = nil) throws -> [String: Any] {',
   '    static func appliedKeys(from data: Data, excluding excludedKeys: Set<String> = []) -> Set<String> {'].map(a=>select(S+'SettingsBackup.swift',a)).join(''));
 
  for(const [name,marker] of [['MediaServerStore','MEDIA'],['IPTVPlaylistStore','IPTV']]){
