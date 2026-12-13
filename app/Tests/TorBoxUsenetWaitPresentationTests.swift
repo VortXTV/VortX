@@ -25,10 +25,12 @@ import Foundation
         copy(vectors)
         rows(vectors)
         announcements(vectors)
+        news(vectors)
         keys(vectors)
         actionWords()
         tickets()
         rowCarriesMessage()
+        desk()
         print("RESULT \(passes) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -70,6 +72,22 @@ import Foundation
             let id = vector["id"] as? String ?? "?"
             let said = TorBoxUsenetWaitPresentation.announcement(from: status(vector["from"]), to: status(vector["to"]))
             check(said == vector["expect"] as? String, "announcement \(id)", said ?? "nil")
+        }
+    }
+
+    static func news(_ vectors: [String: Any]) {
+        for vector in vectors["news"] as? [[String: Any]] ?? [] {
+            let id = vector["id"] as? String ?? "?"
+            var said: [String: TorBoxUsenetWaitPresentation.Phase]?
+            for (index, step) in (vector["steps"] as? [[String: Any]] ?? []).enumerated() {
+                let raw = step["statuses"] as? [String: Any] ?? [:]
+                let statuses = raw.compactMapValues { status($0) }
+                check(statuses.count == raw.count, "news \(id), step \(index + 1) parses")
+                let news = TorBoxUsenetWaitPresentation.news(said: said, statuses: statuses,
+                                                             starting: Set(step["starting"] as? [String] ?? []))
+                said = news.said
+                check(news.lines == step["expect"] as? [String], "news \(id), step \(index + 1)", "\(news.lines)")
+            }
         }
     }
 
@@ -190,6 +208,65 @@ import Foundation
         let newer = second.begin(key: "c", owner: owner, torBoxConfigured: true, board: board)
         second.finished(older)
         check(second.tickets["c"]?.isSame(as: newer) == true, "an older resolve returning keeps the newer wait")
+    }
+
+    // MARK: - The announcement desk
+
+    /// Every page watching this device's waits shares one desk: a pushed episode page and the series page under it
+    /// say each stage once between them, and Ready waits for the tapped play that waited to return.
+    static func desk() {
+        let owner = "owner-a"
+        let ready = TorBoxUsenetWaitPresentation.announcement(for: .ready)
+        let board = TorBoxUsenetWaitBoard()
+        let desk = TorBoxUsenetWaitAnnouncements()
+        var page = TorBoxUsenetWaitPage(announcements: desk)
+        desk.attach(board.statuses(owner: owner))
+        desk.attach(board.statuses(owner: owner))
+        guard let played = page.begin(key: "r", owner: owner, torBoxConfigured: true, board: board) else {
+            check(false, "a tapped NZB play with TorBox begins a wait"); return
+        }
+        check(desk.startingKeys == ["r"], "a tapped play that waits is starting until it returns")
+        let first = desk.news(board.statuses(owner: owner))
+        let second = desk.news(board.statuses(owner: owner))
+        check(first == "Getting this NZB ready." && second == nil, "two pages watching say each stage once",
+              "\(String(describing: first)) then \(String(describing: second))")
+        board.apply(.ready, key: "r", token: played.wait.token, sequence: 1)
+        check(desk.news(board.statuses(owner: owner)) == nil, "ready is held while the play that waited starts")
+        played.played()
+        page.finished(played)
+        check(desk.startingKeys.isEmpty, "a play that returned is no longer starting")
+        check(desk.news(board.statuses(owner: owner)) == nil, "a play that started clears the row without a word")
+
+        guard let kept = page.begin(key: "r", owner: owner, torBoxConfigured: true, board: board) else {
+            check(false, "a second wait begins"); return
+        }
+        _ = desk.news(board.statuses(owner: owner))
+        board.apply(.ready, key: "r", token: kept.wait.token, sequence: 1)
+        check(desk.news(board.statuses(owner: owner)) == nil, "the second ready is held too")
+        page.finished(kept)
+        check(desk.news(board.statuses(owner: owner)) == ready, "an offer that outlives its play is said")
+        check(desk.news(board.statuses(owner: owner)) == nil, "and said once")
+
+        var other = TorBoxUsenetWaitPage(announcements: desk)
+        _ = other.begin(key: "x", owner: owner, torBoxConfigured: true, board: board)
+        _ = other.begin(key: "x", owner: owner, torBoxConfigured: true, board: board)
+        check(desk.starting.count == 1, "a newer tap on the same release settles the older play")
+        other.leave()
+        check(desk.startingKeys.isEmpty, "leaving a page settles every play it began")
+
+        let quiet = TorBoxUsenetWaitBoard()
+        let opening = TorBoxUsenetWaitAnnouncements()
+        TorBoxUsenetWaitTicket.begin(key: "q", owner: owner, torBoxConfigured: true, board: quiet)?.leavePage()
+        opening.attach(quiet.statuses(owner: owner))
+        check(opening.news(quiet.statuses(owner: owner)) == nil, "the first page to open says nothing already showing")
+        _ = TorBoxUsenetWaitTicket.begin(key: "q2", owner: owner, torBoxConfigured: true, board: quiet)
+        opening.attach(quiet.statuses(owner: owner))
+        check(opening.news(quiet.statuses(owner: owner)) == "Getting this NZB ready.",
+              "a second page opening never swallows a stage the first page has not said yet")
+        opening.detach()
+        opening.detach()
+        opening.attach(quiet.statuses(owner: owner))
+        check(opening.news(quiet.statuses(owner: owner)) == nil, "a page opening after every page left starts afresh")
     }
 
     // MARK: - The message a failed play would show

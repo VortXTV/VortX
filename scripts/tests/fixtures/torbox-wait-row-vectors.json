@@ -1,7 +1,7 @@
 {
   "schema": "vortx.torbox-wait-row.vectors",
   "version": 1,
-  "note": "What a source row shows while a viewer waits for an uncached NZB on TorBox. Replayed word for word by the Apple and Android tests, so every app shows and says the same thing. {n} is a whole number.",
+  "note": "What a source row shows while a viewer waits for an uncached NZB on TorBox. Replayed word for word by the Apple and Android tests, so every app shows and says the same thing. {n} is a whole number. Each news vector is a page watching its waits step by step: the first step is the page opening, and starting lists the releases whose tapped play is still starting.",
   "copy": {
     "headline.starting": "Getting this NZB ready",
     "headline.preparing": "Preparing in TorBox",
@@ -179,6 +179,56 @@
     {"id": "a forgotten wait says nothing", "from": {"kind": "waiting", "stage": "downloading"}, "to": null, "expect": null},
     {"id": "a fresh wait after a final word is announced", "from": {"kind": "stopped"}, "to": {"kind": "waiting"},
      "expect": "Getting this NZB ready."}
+  ],
+  "news": [
+    {"id": "a page that opens says nothing about rows already showing",
+     "steps": [
+       {"statuses": {"r": {"kind": "stopped"}}, "starting": [], "expect": []},
+       {"statuses": {"r": {"kind": "stopped"}}, "starting": [], "expect": []}
+     ]},
+    {"id": "each new stage is said once, never a new percent",
+     "steps": [
+       {"statuses": {}, "starting": [], "expect": []},
+       {"statuses": {"r": {"kind": "waiting"}}, "starting": ["r"], "expect": ["Getting this NZB ready."]},
+       {"statuses": {"r": {"kind": "waiting", "stage": "downloading", "fraction": 0.1}}, "starting": ["r"],
+        "expect": ["TorBox is downloading this NZB."]},
+       {"statuses": {"r": {"kind": "waiting", "stage": "downloading", "fraction": 0.5}}, "starting": ["r"], "expect": []}
+     ]},
+    {"id": "ready is held while the play that waited starts, and a play that starts clears the row unsaid",
+     "steps": [
+       {"statuses": {"r": {"kind": "waiting", "stage": "finishing"}}, "starting": ["r"], "expect": []},
+       {"statuses": {"r": {"kind": "ready"}}, "starting": ["r"], "expect": []},
+       {"statuses": {}, "starting": [], "expect": []}
+     ]},
+    {"id": "a ready offer that outlives the play is said once the play returns",
+     "steps": [
+       {"statuses": {"r": {"kind": "waiting", "stage": "finishing"}}, "starting": ["r"], "expect": []},
+       {"statuses": {"r": {"kind": "ready"}}, "starting": ["r"], "expect": []},
+       {"statuses": {"r": {"kind": "ready"}}, "starting": [], "expect": ["Ready to play. Choose Play now on this source."]},
+       {"statuses": {"r": {"kind": "ready"}}, "starting": [], "expect": []}
+     ]},
+    {"id": "a page that opens on a held offer says it once the play returns",
+     "steps": [
+       {"statuses": {"r": {"kind": "ready"}}, "starting": ["r"], "expect": []},
+       {"statuses": {"r": {"kind": "ready"}}, "starting": [], "expect": ["Ready to play. Choose Play now on this source."]}
+     ]},
+    {"id": "ready with no play starting is said at once",
+     "steps": [
+       {"statuses": {"r": {"kind": "waiting", "stage": "finishing"}}, "starting": [], "expect": []},
+       {"statuses": {"r": {"kind": "ready"}}, "starting": [], "expect": ["Ready to play. Choose Play now on this source."]}
+     ]},
+    {"id": "only ready is held: stopped and the limit are said at once",
+     "steps": [
+       {"statuses": {"a": {"kind": "waiting"}, "b": {"kind": "waiting"}}, "starting": ["a", "b"], "expect": []},
+       {"statuses": {"a": {"kind": "stopped"}, "b": {"kind": "stillPreparing"}}, "starting": ["a", "b"],
+        "expect": ["Stopped waiting.", "TorBox is still preparing this NZB. It carries on in your account."]}
+     ]},
+    {"id": "a row that goes away and comes back is said again",
+     "steps": [
+       {"statuses": {"r": {"kind": "stopped"}}, "starting": [], "expect": []},
+       {"statuses": {}, "starting": [], "expect": []},
+       {"statuses": {"r": {"kind": "waiting"}}, "starting": ["r"], "expect": ["Getting this NZB ready."]}
+     ]}
   ],
   "keys": [
     {"id": "the NZB's own hash wins, lower case", "urls": ["https://indexer.invalid/a.nzb", "https://mirror.invalid/a.nzb"],

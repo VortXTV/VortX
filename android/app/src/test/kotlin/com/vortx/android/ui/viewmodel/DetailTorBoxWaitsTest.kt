@@ -53,11 +53,13 @@ class DetailTorBoxWaitsTest {
         val ticket = requireNotNull(waits.begin(nzb, owner) { true })
         val result = waits.run(ticket) {
             assertSame(ticket.wait, currentCoroutineContext()[TorBoxUsenetWaitElement]?.wait)
+            assertEquals("the play is starting, so its Ready is held", setOf(key), waits.starting.value)
             ticket.wait.onUpdate(TorBoxUsenetWait.Update.Ready)
             Result.success("https://cdn.invalid/video.mkv")
         }
         assertEquals("https://cdn.invalid/video.mkv", result?.getOrNull())
         assertNull("the row goes back to a plain source row", board.status(key, owner))
+        assertTrue("a play that returned is no longer starting", waits.starting.value.isEmpty())
         assertNull("a play without a wait is passed straight through", waits.run<String>(null) { null })
     }
 
@@ -159,6 +161,7 @@ class DetailTorBoxWaitsTest {
             Result.failure<String>(IllegalStateException("No playable video matched this Usenet source."))
         }
         assertFalse(failed?.exceptionOrNull() is TorBoxWaitShownOnRow)
+        assertTrue(waits.starting.value.isEmpty())
         assertEquals("No playable video matched this Usenet source.", failed?.exceptionOrNull()?.message)
         assertNull("a wait that ends with no word on an open page is forgotten", board.status(key, owner))
     }

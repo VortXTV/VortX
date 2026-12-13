@@ -74,6 +74,22 @@ class TorBoxUsenetWaitPresentationTest {
         }
     }
 
+    @Test fun newsMatchesTheSharedVectors() {
+        each("news") { vector, id ->
+            var said: Map<String, TorBoxWaitPhase>? = null
+            val steps = vector.getJSONArray("steps")
+            for (i in 0 until steps.length()) {
+                val step = steps.getJSONObject(i)
+                val raw = step.getJSONObject("statuses")
+                val statuses = raw.keys().asSequence().associateWith { requireNotNull(status(raw.getJSONObject(it))) }
+                val news = TorBoxUsenetWaitPresentation.news(said, statuses, strings(step.getJSONArray("starting")).toSet())
+                said = news.said
+                assertEquals("$id, step ${i + 1}", strings(step.getJSONArray("expect")),
+                    news.phases.map { words("announce.${it.id}") })
+            }
+        }
+    }
+
     @Test fun keysMatchTheSharedVectors() {
         each("keys") { vector, id ->
             val key = TorBoxUsenetWaitPresentation.key(strings(vector.getJSONArray("urls")),
@@ -147,20 +163,25 @@ class TorBoxUsenetWaitPresentationTest {
         first.begin("b", owner, true, board)
         second.begin("c", owner, true, board)
         assertTrue(first.isWaiting("a") && !second.isWaiting("a") && !first.isWaiting(null))
+        assertEquals("a tapped play is starting until it returns", setOf("a", "b"), first.starting.value)
         first.finished(a)
         assertEquals(setOf("b"), first.keys())
+        assertEquals(setOf("b"), first.starting.value)
         requireNotNull(a).wait.onUpdate(TorBoxUsenetWait.Update.Ready)
         first.leave()
         assertEquals(TorBoxUsenetWaitBoard.Status.Ready, board.status("a", owner))
         assertEquals(TorBoxUsenetWaitBoard.Status.Stopped, board.status("b", owner))
         assertEquals(TorBoxUsenetWaitBoard.Status.Waiting(null), board.status("c", owner))
         assertTrue(first.keys().isEmpty())
+        assertTrue("leaving settles every play the page began", first.starting.value.isEmpty())
         val older = second.begin("c", owner, true, board)
         val newer = second.begin("c", owner, true, board)
         second.finished(older)
         assertTrue("an older resolve returning keeps the newer wait", second.isWaiting("c"))
+        assertEquals("and the newer play is still starting", setOf("c"), second.starting.value)
         second.finished(newer)
         assertFalse(second.isWaiting("c"))
+        assertTrue(second.starting.value.isEmpty())
     }
 
     @Test fun theScreensAndTheRouteAreWired() {
@@ -177,7 +198,9 @@ class TorBoxUsenetWaitPresentationTest {
                 "src/main/kotlin/com/vortx/android/ui/tv/TvDetailScreen.kt")) {
             val screen = flat(path)
             assertTrue("$path passes the waits to its rows", screen.contains("torBoxWaits = torBoxWaits,"))
-            assertTrue("$path: TalkBack hears each new stage", screen.contains("TorBoxWaitAnnouncer(torBoxStatuses)"))
+            assertTrue("$path: TalkBack hears each new stage, and Ready once the play has returned",
+                screen.contains("TorBoxWaitAnnouncer(torBoxStatuses, torBoxStarting)") &&
+                    screen.contains("viewModel.torBoxWaitStarting.collectAsStateWithLifecycle()"))
             assertTrue("$path: leaving the page stops waiting",
                 screen.contains("viewModel.showTorBoxWaits() onDispose { viewModel.leaveTorBoxWaits() }"))
         }
@@ -185,9 +208,19 @@ class TorBoxUsenetWaitPresentationTest {
             flat("src/main/kotlin/com/vortx/android/ui/screens/DetailScreen.kt").contains("SourceTorBoxWait(source, torBoxWaits) { onPlay(source) }"))
         val tv = flat("src/main/kotlin/com/vortx/android/ui/tv/TvSourceList.kt")
         assertTrue("the TV best row and depth rows show the wait",
-            tv.contains("TvSourceRowWait(top, onPlay = { onPlay(top) }, onFocused = onFocused)") &&
-                tv.contains("TvSourceRowWait(entry.source, onPlay = { onPlay(entry.source) }, onFocused = onFocused)"))
-        assertTrue("the remote lands on Stop waiting", tv.contains("runCatching { first.requestFocus() }"))
+            tv.contains("TvSourceRowWait(top, TvTorBoxWaitPlacement.BEST_ROW, listedAnchor, waitFocus, fallback = { true }, " +
+                "onPlay = { onPlay(top) }, onFocused = onFocused)") &&
+                tv.contains("TvSourceRowWait(entry.source, menuKey, listedAnchor, waitFocus, " +
+                    "fallback = { best == null || !sameTorBoxRelease(best, entry.source) }, " +
+                    "onPlay = { onPlay(entry.source) }, onFocused = onFocused)"))
+        assertTrue("each TV row remembers it was the one pressed, so its wait shows under it",
+            tv.contains("onPlay = { pressed(TvTorBoxWaitPlacement.BEST_ROW, top); onPlay(top) }") &&
+                tv.contains("onPlay = { pressed(menuKey, it); onPlay(it) },") &&
+                tv.contains("pressed(menuKey, source); onPlayWithEngine(source, engine)"))
+        assertTrue("the remote lands on Stop waiting once per wait",
+            tv.contains("if (!focus.claim(key, row.isWaiting)) return@LaunchedEffect") &&
+                tv.contains("runCatching { first.requestFocus() }") &&
+                tv.contains("LaunchedEffect(waits.rows) { waitFocus.settle(waits.rows) }"))
     }
 
     private fun each(section: String, check: (JSONObject, String) -> Unit) {
