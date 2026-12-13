@@ -2731,7 +2731,7 @@ struct PlayerScreen: View {
     @State private var curIsTorrent = false
     @State private var curSourceStream: CoreStream?
     @State private var torrentWarmupsUsed = 0          // bounded torrent peer-discovery warm-up rounds
-    @State private var torrentStatus: String?          // "Connecting to peers · N connected" shown during warm-up
+    @State private var torrentStatus: TorrentWarmup.Status?
     // Auto-failover: when a source spends its retry / stall budget, hop to the best-ranked UNTRIED
     // source instead of dropping the viewer at the error overlay (parity with tvOS).
     @State private var exhaustedURLs: Set<URL> = []
@@ -6645,7 +6645,10 @@ struct PlayerScreen: View {
     /// × 90s and capped by the overall recovery deadline, so a genuinely dead torrent still surfaces the
     /// error overlay. Ported from tvOS `warmUpTorrent`.
     private func warmUpTorrent() {
-        guard torrentWarmupsUsed < 2, let u = curURL, u.pathComponents.count >= 2 else {
+        let base = StremioServer.base
+        let isCustom = StremioServer.isCustom
+        guard torrentWarmupsUsed < 2, let playback = curURL,
+              let warmup = TorrentWarmup(playback: playback, base: base, isCustom: isCustom) else {
             srcProbe("warmUpTorrent EXHAUSTED (used=\(torrentWarmupsUsed)) -> hop or error")
             reconnecting = false; torrentStatus = nil
             if hopToNextSource(reason: "torrent warm-up exhausted") { return }
@@ -6655,32 +6658,33 @@ struct PlayerScreen: View {
             return
         }
         torrentWarmupsUsed += 1
-        let hash = u.pathComponents[1]
+        let round = UUID()
+        let target = playbackMutationTarget
+        let episode = episodeSwitchGeneration
+        let source = sourceSwitchGeneration
+        let resume = resumeRetryGeneration
+        let token = coordinator.player?.activeLoadToken
         buffering = true
         reconnectMsg = "Starting torrent…"
-        srcProbe("OVERLAY SET (spinner): torrent warm-up round \(torrentWarmupsUsed) hash=\(hash) (NOT error)")
         withAnimation { reconnecting = true }
-        torrentStatus = "Starting torrent…"
-        NSLog("%@", "[Player] torrent warm-up round \(torrentWarmupsUsed) for \(hash)")
+        torrentStatus = .init(id: round, line: "Starting torrent…")
         loadTimeout?.cancel()
         autoRetryTask?.cancel()
         autoRetryTask = Task { @MainActor in
-            let deadline = Date().addingTimeInterval(90)
-            var warm = false
-            while Date() < deadline, !Task.isCancelled, !hasStartedPlaying {
-                if let stats = await Self.torrentStats(hash: hash) {
-                    let peers = stats.swarmConnections ?? stats.peers ?? 0
-                    let speed = stats.downloadSpeed ?? 0
-                    var line = "Connecting to peers · \(peers) connected"
-                    if speed > 10_000 { line += String(format: " · %.1f MB/s", speed / 1_048_576) }
-                    torrentStatus = line
-                    if (stats.downloaded ?? 0) > 3_000_000 { warm = true; break }   // a few MB down = mpv can demux
-                }
-                try? await Task.sleep(for: .seconds(2))
+            defer { if torrentStatus?.id == round { torrentStatus = nil } }
+            let current = {
+                !Task.isCancelled && torrentStatus?.id == round && !hasStartedPlaying && !loadFailed
+                    && !playbackExited && target == playbackMutationTarget && target.stillOwnsCurrentContext(core: core)
+                    && episode == episodeSwitchGeneration && source == sourceSwitchGeneration
+                    && resume == resumeRetryGeneration && token == coordinator.player?.activeLoadToken
+                    && curURL == playback && StremioServer.base == base && StremioServer.isCustom == isCustom
             }
-            guard !Task.isCancelled, !hasStartedPlaying else { torrentStatus = nil; return }
+            let outcome = await warmup.run(current: current) { line in
+                torrentStatus = .init(id: round, line: line)
+            }
+            guard current(), outcome != .retired else { return }
             torrentStatus = nil
-            if warm {
+            if outcome == .warm {
                 srcProbe("warmUpTorrent WARM (>3MB down) -> retryLoad")
                 retryLoad(resetAutoRetries: true)   // hand the now-warm torrent back to mpv
             } else {
@@ -6690,23 +6694,6 @@ struct PlayerScreen: View {
                 presentTerminalLoadFailure()
             }
         }
-    }
-
-    private struct TorrentStats: Decodable {
-        let peers: Int?
-        let swarmConnections: Int?
-        let downloaded: Double?
-        let downloadSpeed: Double?
-    }
-
-    /// Poll the embedded server's per-hash stats.json (peers + bytes), short timeout so a stalled
-    /// request doesn't block the warm-up loop.
-    private static func torrentStats(hash: String) async -> TorrentStats? {
-        guard let url = URL(string: "\(StremioServer.base)/\(hash)/stats.json") else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 4
-        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return nil }
-        return try? JSONDecoder().decode(TorrentStats.self, from: data)
     }
 
     /// Tell the embedded server to destroy a torrent engine (GET /{hash}/remove). Each engine holds
@@ -10438,7 +10425,8 @@ struct PlayerScreen: View {
         VStack(spacing: 14) {
             ProgressView().controlSize(.large).tint(Theme.Palette.accent)
             if let status = torrentStatus {   // live peer/byte progress during torrent warm-up
-                Text(status).font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.9))
+                Text(status.line).font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.9))
+                    .multilineTextAlignment(.center).padding(.horizontal, 16)
             } else if reconnecting {
                 Text(reconnectMsg).font(.callout.weight(.medium)).foregroundStyle(.white.opacity(0.9))
             }
