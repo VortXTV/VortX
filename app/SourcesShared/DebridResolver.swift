@@ -688,7 +688,8 @@ actor TorBoxUsenetResolver {
         if wait?.token.isStopped == true { throw CancellationError() }
         // Pure local validation cannot retire another caller's healthy pending cloud job.
         // Keep this outside the catch that clears admission after a real provider/selection failure.
-        let selector = try usenetFileSelector(fileMustInclude)
+        let selector: NSRegularExpression?
+        do { selector = try usenetFileSelector(fileMustInclude) } catch { wait?.onUpdate(.ended); throw error }
         let key = Self.jobKey(nzbURL: nzbUrl, knownHash: knownHash)
         do {
             return try await resolveJob(nzbURL: nzbUrl, key: key, selector: selector,
@@ -697,22 +698,36 @@ actor TorBoxUsenetResolver {
         } catch {
             // Back ends the wait as a cancellation and keeps the job waiting for the next play.
             if wait?.token.isStopped == true { throw CancellationError() }
+            let pending = (error as? DebridError) == .notReady
             // A real status/auth/selection failure must not leave a stale "still preparing" message.
             // Cancellation at the outer deadline retains a last-known pending job for same-ID Retry.
-            if (error as? DebridError) != .notReady, !(error is CancellationError), !Task.isCancelled {
+            if !pending, !(error is CancellationError), !Task.isCancelled {
                 jobs.markNotWaiting(key)
-                if Self.isTorBoxFailure(error) { wait?.onUpdate(.failed) }
             }
+            // Still preparing has said so already. Otherwise the wait ends with TorBox's own verdict, or with none
+            // (TorBox never asked or unreachable, no matching file, the account changed, the play cancelled).
+            if !pending { wait?.onUpdate(Self.isTorBoxVerdict(error) ? .failed : .ended) }
             throw error
         }
     }
 
-    /// Whether an error means TorBox itself could not deliver. Not when TorBox was never asked (no key, the
-    /// download withheld) or the account changed under the wait.
-    private static func isTorBoxFailure(_ error: Error) -> Bool {
+    private static let jobFailed = "TorBox Usenet job failed"
+    private static let jobMissing = "TorBox Usenet job missing"
+    private static let createRefused = "TorBox rejected the Usenet create request"
+
+    /// TorBox's own verdict: a refused key, a failed or vanished job, or a refused request (a 4xx other than 429).
+    /// Not a dropped connection, a busy or failing TorBox, an unreadable reply, no matching file, TorBox never
+    /// asked, or the account changing under the wait.
+    private static func isTorBoxVerdict(_ error: Error) -> Bool {
         switch error as? DebridError {
-        case .noKey, .notCached, .sessionChanged: return false
-        default: return true
+        case .invalidKey:
+            return true
+        case .providerError(let detail):
+            if [jobFailed, jobMissing, createRefused].contains(detail) { return true }
+            guard detail.hasPrefix("HTTP "), let status = Int(detail.dropFirst("HTTP ".count)) else { return false }
+            return (400...499).contains(status) && status != 429
+        default:
+            return false
         }
     }
 
@@ -778,7 +793,7 @@ actor TorBoxUsenetResolver {
             try await validateOwner(ownerIsCurrent)
             let ready = item.ready && !(item.files ?? []).isEmpty
             if TorBoxUsenetProgress.isTerminalFailure(item.downloadState) {
-                throw DebridError.providerError("TorBox Usenet job failed")
+                throw DebridError.providerError(Self.jobFailed)
             }
             jobs.setJob(key, Job(id: item.id, waiting: !ready, ready: ready))
             DebridProbe.log("usenet-cloud", "adopt existing job ready=\(item.ready)")
@@ -795,7 +810,7 @@ actor TorBoxUsenetResolver {
             throw DebridError.providerError("Invalid Usenet create request")
         }
         let created: Envelope<Created> = try await send(request)
-        guard created.success else { throw DebridError.providerError("TorBox rejected the Usenet create request") }
+        guard created.success else { throw DebridError.providerError(Self.createRefused) }
         jobs.setJob(key, Job(id: created.data?.usenetId, waiting: true, ready: false))
         // Only an acknowledged create uses up the one fallback download; a failed or refused one gives it back.
         jobs.spendFallbackCreate(key)
@@ -960,11 +975,8 @@ actor TorBoxUsenetResolver {
     /// Looks a job that cannot be found up this many times in a row (about half a minute) before the wait gives
     /// up on it: TorBox lists a new job within seconds, so a longer absence means it was removed.
     private static let missingLooksBeforeGivingUp = 10
-    /// Brief TorBox or network blips a wait rides out in a row. A run of them ends the wait; the job is kept.
-    private static let blipsBeforeGivingUp = 3
-
-    /// A busy TorBox (429), a TorBox server error, or a dropped connection: worth another look. A refused key,
-    /// a failed job, an owner change or a cancellation never is.
+    /// A busy TorBox (429), a TorBox server error, or a dropped connection: worth another look within the
+    /// schedule's offline grace. A refused key, a failed job, an owner change or a cancellation never is.
     private static func isBlip(_ error: Error) -> Bool {
         if error is CancellationError || Task.isCancelled { return false }
         if let urlError = error as? URLError { return urlError.code != .cancelled }
@@ -999,7 +1011,9 @@ actor TorBoxUsenetResolver {
         let deadline = clock.now.advanced(by: wait.limit)
         var looks = 0
         var missing = 0
-        var blips = 0
+        // When the current run of failed looks began. A spell offline or a busy TorBox is ridden out for the
+        // schedule's grace, however many looks fail in it; the job is never given up for it.
+        var offlineSince: ContinuousClock.Instant?
         var last: TorBoxUsenetProgress?
         repeat {
             if looks > 0 {
@@ -1010,12 +1024,19 @@ actor TorBoxUsenetResolver {
             let found: (item: Item, progress: TorBoxUsenetProgress, files: [DebridFile]?)?
             do {
                 found = try await lookAtJob(key: key, ownerIsCurrent: ownerIsCurrent)
-                blips = 0
+                offlineSince = nil
             } catch let error where Self.isBlip(error) {
                 looks += 1
-                blips += 1
-                DebridProbe.log("usenet-cloud", "look \(looks) blip \(blips) reason=\(DebridProbe.usenetFailure(error))")
-                if blips >= Self.blipsBeforeGivingUp { throw error }
+                let since = offlineSince ?? clock.now
+                offlineSince = since
+                DebridProbe.log("usenet-cloud", "look \(looks) unanswered reason=\(DebridProbe.usenetFailure(error))")
+                // Still unanswered after the grace: TorBox keeps the job, so this ends as still preparing, never
+                // as a TorBox failure, and the next play continues the same job.
+                if since.duration(to: clock.now) >= wait.schedule.offlineGrace {
+                    DebridProbe.log("usenet-cloud", "unanswered for the offline grace after \(looks) looks; job retained")
+                    wait.onUpdate(.stillPreparing(last))
+                    throw DebridError.notReady
+                }
                 continue
             }
             looks += 1
@@ -1024,7 +1045,7 @@ actor TorBoxUsenetResolver {
                 if missing >= Self.missingLooksBeforeGivingUp {
                     jobs.setJob(key, nil)
                     DebridProbe.log("usenet-cloud", "job not found after \(looks) looks")
-                    throw DebridError.providerError("TorBox Usenet job missing")
+                    throw DebridError.providerError(Self.jobMissing)
                 }
                 continue
             }
@@ -1062,7 +1083,7 @@ actor TorBoxUsenetResolver {
         if ready { return (item, progress, (item.files ?? []).map(file(from:))) }
         if progress.stage == .failed {
             jobs.setJob(key, nil)
-            throw DebridError.providerError("TorBox Usenet job failed")
+            throw DebridError.providerError(Self.jobFailed)
         }
         return (item, progress, nil)
     }
@@ -1943,6 +1964,9 @@ extension DebridCoordinator {
                                        titleID: String? = nil,
                                        torBoxCachedUsenetURLs: Set<String>? = nil,
                                        wait: TorBoxUsenetWait? = nil) async -> ExplicitUsenetResolution {
+        // Every way out ends the wait, so no row keeps showing it: the viewer's own providers played it, TorBox was
+        // never asked, the account changed. The board keeps a final word TorBox already gave.
+        defer { wait?.onUpdate(.ended) }
         guard stream.isUsenet else {
             return .unsupported("This source is not an NZB stream.")
         }

@@ -65,6 +65,7 @@ final class TorBoxFixture: @unchecked Sendable {
         var pendingProgress: Any? = nil
         var pendingETA: Any? = nil
         /// Job looks (by count) that answer `blipStatus` instead of the job, like a brief TorBox or network blip.
+        /// A status of 0 drops the connection instead.
         var blipPolls: Set<Int> = []
         var blipStatus = 503
     }
@@ -72,6 +73,8 @@ final class TorBoxFixture: @unchecked Sendable {
     func reset(_ value: State = .init()) { lock.withLock { state = value } }
     func snapshot() -> State { lock.withLock { state } }
     func ready() { lock.withLock { state.readyAt = 0 } }
+    /// The connection is back: no more blips, and the job is ready.
+    func reconnectReady() { lock.withLock { state.blipPolls = []; state.readyAt = 0 } }
     func setStatus(_ status: Int) { lock.withLock { state.lookupStatus = status } }
     func response(_ request: URLRequest) -> (Int, Data) {
         lock.withLock {
@@ -155,6 +158,8 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let (status, data) = TorBoxFixture.shared.response(request)
+        // Status 0 stands for a dropped connection: no reply at all.
+        if status == 0 { client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)); return }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
                                        headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -341,9 +346,10 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
     }
 
     static func makeWait(_ updates: WaitUpdates, token: TorBoxUsenetWaitToken = TorBoxUsenetWaitToken(),
-                         limit: Duration = .seconds(60), pause: Duration = .zero) -> TorBoxUsenetWait {
+                         limit: Duration = .seconds(60), pause: Duration = .zero,
+                         offlineGrace: Duration = .seconds(60)) -> TorBoxUsenetWait {
         TorBoxUsenetWait(token: token, limit: limit,
-                         schedule: .init(early: pause, earlyCount: 10, later: pause),
+                         schedule: .init(early: pause, earlyCount: 10, later: pause, offlineGrace: offlineGrace),
                          onUpdate: { updates.append($0) })
     }
 
@@ -559,19 +565,34 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
         }
         print("PASS failed, missing and other TorBox failure states end the wait at once")
 
-        // A ten-minute wait rides out a brief blip on a look, but not a run of them, and never a refused key.
-        fixture.reset(.init(readyAt: 6, blipPolls: [2, 3]))
-        let blipped = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
-        let blipUpdates = WaitUpdates()
-        _ = try await waitResolve(blipped, makeWait(blipUpdates))
-        require(fixture.snapshot().creates == 1 && blipUpdates.snapshot().last == .ready,
-                "two blips in a row do not end a wait")
-        fixture.reset(.init(blipPolls: [2, 3, 4]))
+        // A ten-minute wait rides out a spell offline or a busy TorBox, however many looks fail in it, and never a
+        // refused key.
+        for (label, status) in [("a dropped connection", 0), ("a busy TorBox", 503)] {
+            fixture.reset(.init(readyAt: 7, blipPolls: [2, 3, 4, 5], blipStatus: status))
+            let blipped = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+            let blipUpdates = WaitUpdates()
+            do {
+                _ = try await waitResolve(blipped, makeWait(blipUpdates))
+                require(fixture.snapshot().creates == 1 && blipUpdates.snapshot().last == .ready,
+                        "four failed looks in a row from \(label) do not end a wait")
+            } catch { require(false, "four failed looks in a row from \(label) do not end a wait") }
+        }
+        // A long spell offline ends as still preparing: TorBox keeps the job, and nothing says TorBox failed.
+        fixture.reset(.init(pendingProgress: 0.3, blipPolls: Set(2...400), blipStatus: 0))
         let outage = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
-        do { _ = try await waitResolve(outage, makeWait(WaitUpdates())); require(false, "an outage must not play") }
-        catch { require(error as? DebridError == .providerError("HTTP 503") && fixture.snapshot().polls == 4,
-                        "three blips in a row end the wait") }
-        fixture.ready()
+        let outageUpdates = WaitUpdates()
+        do {
+            _ = try await waitResolve(outage, makeWait(outageUpdates, pause: .milliseconds(5),
+                                                       offlineGrace: .milliseconds(80)))
+            require(false, "an outage must not play")
+        } catch { require(error as? DebridError == .notReady, "a long spell offline ends as still preparing") }
+        let outageWaiting = await outage.isWaiting(nzbURL: nzb, knownHash: "fixture-hash")
+        let outageSeen = outageUpdates.snapshot()
+        if case .stillPreparing(let last) = outageSeen.last {
+            require(last?.percent == 30 && outageWaiting && !outageSeen.contains(.failed),
+                    "a long spell offline keeps the job and never says TorBox failed")
+        } else { require(false, "a long spell offline ends as still preparing") }
+        fixture.reconnectReady()
         _ = try await resolve(outage)
         require(fixture.snapshot().creates == 1, "after an outage the next play continues the same TorBox job")
         fixture.reset(.init(blipPolls: [2], blipStatus: 401))
@@ -580,7 +601,7 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
         do { _ = try await waitResolve(refusedKey, makeWait(refusedUpdates)); require(false, "a refused key must not play") }
         catch { require(error as? DebridError == .invalidKey && fixture.snapshot().polls == 2
                         && refusedUpdates.snapshot().last == .failed, "a refused key ends the wait at once") }
-        print("PASS a wait rides out brief blips, ends on a run of them, and ends at once on a refused key")
+        print("PASS a wait rides out a spell offline, ends a long one as still preparing, and ends at once on a refused key")
 
         // TorBox never asked (the download was withheld): the wait does not claim TorBox failed.
         fixture.reset()
@@ -592,9 +613,40 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
                                            wait: makeWait(withheldUpdates))
             require(false, "a withheld create must not play")
         } catch { require(error as? DebridError == .notCached, "a withheld create is not cached") }
-        require(withheldUpdates.snapshot().isEmpty && fixture.snapshot().creates == 0,
-                "a wait TorBox was never asked about reports no TorBox failure")
+        require(withheldUpdates.snapshot() == [.ended] && fixture.snapshot().creates == 0,
+                "a wait TorBox was never asked about ends without reporting a TorBox failure")
         print("PASS a wait TorBox was never asked about reports no TorBox failure")
+
+        // Only TorBox's own verdict says failed: a create that never reached TorBox, or met a busy TorBox, just ends.
+        for (label, state, expected) in [("a dropped connection", TorBoxFixture.State(createStatus: 0), TorBoxUsenetWait.Update.ended),
+                                         ("a busy TorBox", TorBoxFixture.State(createStatus: 503), .ended),
+                                         ("a refused create", TorBoxFixture.State(createSuccess: false), .failed)] {
+            fixture.reset(state)
+            let creating = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+            let createUpdates = WaitUpdates()
+            do { _ = try await waitResolve(creating, makeWait(createUpdates)); require(false, "\(label) must not play") }
+            catch {}
+            require(createUpdates.snapshot() == [expected], "\(label) on the create ends the wait as \(expected)")
+        }
+        print("PASS only TorBox's own verdict reports a failure; a create that never reached TorBox just ends")
+
+        // An account change while waiting ends the wait without a TorBox verdict.
+        fixture.reset(.init(pendingProgress: 0.2))
+        let changing = FixtureOwner()
+        let owned = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let ownedUpdates = WaitUpdates()
+        let ownedWait = makeWait(ownedUpdates, pause: .milliseconds(5))
+        let ownedTask = Task {
+            try await owned.resolve(nzbUrl: nzb, knownHash: "fixture-hash", fileMustInclude: nil, fileIdx: 0,
+                                    episode: .init(season: 2, episode: 34), ownerIsCurrent: { changing.isCurrent() },
+                                    wait: ownedWait)
+        }
+        while fixture.snapshot().polls < 2 { try await Task.sleep(for: .milliseconds(1)) }
+        changing.retire()
+        do { _ = try await ownedTask.value; require(false, "a wait for a retired account must not play") } catch {}
+        require(ownedUpdates.snapshot().last == .ended && !ownedUpdates.snapshot().contains(.failed),
+                "an account change ends the wait without a TorBox verdict")
+        print("PASS an account change ends the wait without a TorBox verdict")
 
         // An already-finished job plays at once and still calls ready.
         fixture.reset(.init(readyAt: 0, existing: true))

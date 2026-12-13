@@ -598,7 +598,7 @@ extension UsenetNodeClient {
         let pendingHadWait = await FixtureCloudResolver.shared.lastHadWait
         if case .failed(let message) = waitedPending {
             check(pendingHadWait == true && message == TorBoxUsenetWait.stillPreparingMessage
-                  && pendingUpdates.snapshot() == [.stillPreparing(nil)],
+                  && pendingUpdates.snapshot() == [.stillPreparing(nil), .ended],
                   "a wait that reaches its limit says TorBox carries on preparing")
         } else { check(false, "a wait that reaches its limit says TorBox carries on preparing") }
         await FixtureCloudResolver.shared.setError(nil)
@@ -632,10 +632,21 @@ extension UsenetNodeClient {
         let readyWait = TorBoxUsenetWait(onUpdate: { readyUpdates.append($0) })
         let waitedReady = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: stream, wait: readyWait)
         if case .ready(let ref) = waitedReady {
-            check(ref.usenetRoute == .torBoxCloud && readyUpdates.snapshot() == [.ready],
+            check(ref.usenetRoute == .torBoxCloud && readyUpdates.snapshot() == [.ready, .ended],
                   "a wait that ends ready plays and calls ready once")
         } else { check(false, "a wait that ends ready plays and calls ready once") }
         await FixtureCloudResolver.shared.setExistingJob(false)
+        // The viewer's own providers play it: TorBox is never asked, and the coordinator ends the wait so no row
+        // keeps showing it.
+        let nativeUpdates = FixtureWaitUpdates()
+        let nativeWait = TorBoxUsenetWait(onUpdate: { nativeUpdates.append($0) })
+        let nativePlayed = await CoordinatorFixture().resolveExplicitUsenetPlayback(
+            for: stream, episode: .init(season: 0, episode: 4), wait: nativeWait)
+        if case .ready(let ref) = nativePlayed {
+            ref.nativeUsenetLease?.close()
+            check(ref.usenetRoute != .torBoxCloud && nativeUpdates.snapshot() == [.ended],
+                  "a wait the viewer's own providers answer ends without TorBox")
+        } else { check(false, "a wait the viewer's own providers answer ends without TorBox") }
 
         let fallbackWarmGate = FixtureWarmGate()
         let fallbackCoordinator = CoordinatorFixture(warmGate: fallbackWarmGate)
