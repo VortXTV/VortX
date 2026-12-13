@@ -199,9 +199,10 @@ jobs:
     permissions:
       contents: write
     environment: engine-ci
-    # Pin the known-good arm64 lane explicitly. `macos-latest` is a moving alias, while macos-15
-    # tops out below the Xcode 26.6 / tvOS SDK 26.5 release floor enforced below.
-    runs-on: macos-26
+    # AetherEngine 7.82.0 needs Xcode 27, which only the arm64 xcode-27 image carries (macos-26 tops
+    # out at Xcode 26.6). The image default is Xcode 27.1 with the 27.0 tvOS and macOS SDKs, so the first
+    # step after checkout selects the one reviewed Xcode 27.2 (27B52) and its 27.2 SDKs or fails.
+    runs-on: xcode-27
     # Cold native SDK, simulator and four device-app builds took 168 to 203 minutes on Beta 15 and
     # 0.5.7. A new engine revision starts with no engine cache, and a re-run keeps this limit.
     timeout-minutes: 300
@@ -219,6 +220,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # First, before any step that runs swiftc or xcodebuild (the legacy archive recovery check below
+      # compiles Swift): the one reviewed Xcode, from this workflow revision's script, shared with Apple
+      # packaging and the source policies. Retain this historical step name: the hosted beta checkers
+      # (verify-ci-direct-beta.py, verify-ci-beta8-apple-hotfix.py) require it. It no longer picks the
+      # newest Xcode; it selects Xcode 27.2 (27B52) with the 27.2 SDKs by its real path or fails, so the
+      # disk cleanup below, which compares real paths, keeps it.
+      - name: Select the newest Xcode on the runner
+        run: bash scripts/select-release-xcode.sh
 
       # Retain this historical step name: coordinator resumes authenticate it in original runs.
       - name: Validate immutable Beta 1 source recovery
@@ -464,7 +474,8 @@ jobs:
             refs/tags/v0.5.8-beta.2-candidate.*:*|*:v0.5.8-beta.2-candidate.*)
               test "$GITHUB_EVENT_NAME" = workflow_dispatch && test "$GITHUB_REPOSITORY" = VortXTV/VortX &&
                 { test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.1 ||
-                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.2; } &&
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.2 ||
+                  test "$GITHUB_REF" = refs/tags/v0.5.8-beta.2-candidate.3; } &&
                 test -z "$RELEASE_TAG" && test "$BUILD_SOURCE_SHA" = "$GITHUB_SHA" || exit 1
               jq -e '.inputs == {
                 native_only:true, publish_release:false, publish_existing_055:false,
@@ -498,7 +509,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
         timeout-minutes: 10
         run: bash scripts/test-native-migration-phase-a.sh bootstrap
 
@@ -566,86 +578,33 @@ jobs:
           test -d vortx-core/crates     || { echo "::error::vortx-core engine crates/ missing after promote (vortx-core/crates)"; exit 1; }
           echo "engine fetched: vortx-core@$NATIVE_REVISION (promoted from monorepo subdir)"
 
-      - name: Select the newest Xcode on the runner
-        run: |
-          # Pick the newest Xcode whose toolchain ACTUALLY WORKS, then resolve it to its REAL path. A
-          # rotated runner image ships a newest-by-version entry (e.g. Xcode_26.3.0.app) that is a SYMLINK
-          # to a real bundle. `xcodebuild -version` works through the symlink at selection time, but the
-          # disk-free cleanup below then deletes the symlink's real TARGET (it only spared the symlink path
-          # by name), leaving Contents/Developer dangling, so the build dies with "missing DEVELOPER_DIR
-          # path" (the Beta-14 failure: same workflow passed on a runner with a real Xcode_26.6 and failed
-          # on one where 26.3.0 was a symlink). Fix: resolve the chosen app to its canonical directory and
-          # pin THAT, so DEVELOPER_DIR points at the real bundle and the cleanup compares real paths.
-          XCODE=""
-          for c in $(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -Vr); do
-            dev="$c/Contents/Developer"
-            xb="$dev/usr/bin/xcodebuild"
-            if [ -d "$dev" ] && [ -x "$xb" ] && DEVELOPER_DIR="$dev" "$xb" -version >/dev/null 2>&1; then
-              XCODE="$c"; break
-            fi
-            echo "Skipping $c (no working toolchain at $dev)"
-          done
-          if [ -z "$XCODE" ]; then XCODE="$(dirname "$(dirname "$(xcode-select -p)")")"; fi
-          # Canonicalize: if $XCODE is a symlink, follow it to the real .app so the cleanup can't orphan it.
-          XCODE_REAL="$(cd "$XCODE" && pwd -P)"
-          echo "Selected Xcode: $XCODE -> $XCODE_REAL ($("$XCODE_REAL/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -1))"
-          XCODE="$XCODE_REAL"
-          sudo xcode-select -s "$XCODE"
-          # Pin it for EVERY later step via DEVELOPER_DIR (xcodebuild honors it over the global
-          # xcode-select state), so a runner-image default flip or the disk-free cleanup can never
-          # drop the build onto /Library/Developer/CommandLineTools (the Beta-13 build-126 failure).
-          # SELECTED_XCODE guards the cleanup step so it can't delete the Xcode we just selected.
-          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
-          echo "SELECTED_XCODE=$XCODE" >> "$GITHUB_ENV"
-
       - name: Show toolchain
         id: toolchain
         run: |
           set -euo pipefail
-          # Release floor established by the known-launching Beta 3 lane. Image rotation may add or
-          # remove toolchains, so the runner label alone is not authority: reject any silent downgrade.
-          XCODE_FLOOR="26.6"
-          TVOS_SDK_FLOOR="26.5"
-
-          version_at_least() {
-            /usr/bin/awk -v actual="$1" -v floor="$2" 'BEGIN {
-              actual_count = split(actual, actual_parts, ".")
-              floor_count = split(floor, floor_parts, ".")
-              count = actual_count > floor_count ? actual_count : floor_count
-              for (i = 1; i <= count; i++) {
-                actual_part = i <= actual_count ? actual_parts[i] + 0 : 0
-                floor_part = i <= floor_count ? floor_parts[i] + 0 : 0
-                if (actual_part > floor_part) exit 0
-                if (actual_part < floor_part) exit 1
-              }
-              exit 0
-            }'
-          }
+          # The release toolchain is exact, not a floor: the Xcode, build and tvOS SDK that
+          # scripts/select-release-xcode.sh pins. Image rotation may add or remove toolchains, so the runner
+          # label alone is not authority: reject any other Xcode, older or newer.
+          XCODE_REQUIRED="27.2"
+          XCODE_BUILD_REQUIRED="27B52"
+          TVOS_SDK_REQUIRED="27.2"
 
           XCODE_INFO="$(xcodebuild -version)"
           XCODE_VERSION="$(printf '%s\n' "$XCODE_INFO" | /usr/bin/awk 'NR == 1 { print $2 }')"
+          XCODE_BUILD="$(printf '%s\n' "$XCODE_INFO" | /usr/bin/awk 'NR == 2 { print $3 }')"
           TVOS_SDK="$(xcrun --sdk appletvos --show-sdk-version)"
           printf '%s\n' "$XCODE_INFO"
           echo "tvOS SDK $TVOS_SDK"
 
-          VERSION_RE='^[0-9]+(\.[0-9]+)*$'
-          if ! [[ "$XCODE_VERSION" =~ $VERSION_RE ]]; then
-            echo "::error::could not parse selected Xcode version: '$XCODE_VERSION'"
+          if [ "$XCODE_INFO" != "Xcode $XCODE_REQUIRED"$'\n'"Build version $XCODE_BUILD_REQUIRED" ]; then
+            echo "::error::Xcode $XCODE_VERSION ($XCODE_BUILD) is not the reviewed Xcode $XCODE_REQUIRED ($XCODE_BUILD_REQUIRED)"
             exit 1
           fi
-          if ! [[ "$TVOS_SDK" =~ $VERSION_RE ]]; then
-            echo "::error::could not parse selected tvOS SDK version: '$TVOS_SDK'"
+          if [ "$TVOS_SDK" != "$TVOS_SDK_REQUIRED" ]; then
+            echo "::error::tvOS SDK $TVOS_SDK is not the reviewed tvOS SDK $TVOS_SDK_REQUIRED"
             exit 1
           fi
-          if ! version_at_least "$XCODE_VERSION" "$XCODE_FLOOR"; then
-            echo "::error::Xcode $XCODE_VERSION is below the release floor $XCODE_FLOOR"
-            exit 1
-          fi
-          if ! version_at_least "$TVOS_SDK" "$TVOS_SDK_FLOOR"; then
-            echo "::error::tvOS SDK $TVOS_SDK is below the release floor $TVOS_SDK_FLOOR"
-            exit 1
-          fi
-          echo "toolchain floor verified: Xcode $XCODE_VERSION >= $XCODE_FLOOR; tvOS SDK $TVOS_SDK >= $TVOS_SDK_FLOOR"
+          echo "toolchain verified: Xcode $XCODE_VERSION ($XCODE_BUILD); tvOS SDK $TVOS_SDK"
           echo "xcode_version=$(printf '%s\n' "$XCODE_INFO" | tr ' \n' '-')" >> "$GITHUB_OUTPUT"
           echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"
 
@@ -654,7 +613,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -671,7 +631,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -687,7 +648,8 @@ jobs:
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
-          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2'
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2' ||
+          github.ref == 'refs/tags/v0.5.8-beta.2-candidate.3'
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -1035,7 +997,10 @@ jobs:
       # PACKAGES_BY_REF map decides. A listed ref resolves and checks its exact pins, a branch test build or
       # an operational tag is reported and skipped, and any other release ref stops the build here instead
       # of building with packages nobody reviewed. Historical recovery cuts predate AetherEngine.
+      # Its `mode` output is the one source of truth for the later protected Aether steps (macOS signing
+      # proof, packaged linkage and evidence upload); none of them keeps its own list of refs.
       - name: Resolve pinned Apple Aether release packages
+        id: aether_release
         if: github.event_name == 'workflow_dispatch' && inputs.recovery_source_commit == ''
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -1044,7 +1009,10 @@ jobs:
           MODE="$(python3 -B -c "import runpy; print(runpy.run_path('scripts/verify-protected-apple-aether.py')['release_build_mode']())")"
           case "$MODE" in
             protected) ;;
-            unprotected) echo "Not a release build ($GITHUB_REF); protected Aether pins are not resolved"; exit 0 ;;
+            unprotected)
+              echo "Not a release build ($GITHUB_REF); protected Aether pins are not resolved"
+              echo "mode=unprotected" >> "$GITHUB_OUTPUT"
+              exit 0 ;;
             *) echo "::error::unexpected Aether release mode '$MODE'"; exit 1 ;;
           esac
           if [ "$GITHUB_REF" != refs/tags/v0.5.7 ]; then
@@ -1069,6 +1037,8 @@ jobs:
             printf 'AETHER_RELEASE_LOCK=%s\n' "$LOCK"
             printf 'AETHER_MACOS_SIGNING_PROOF=%s\n' "$MAC_SIGNING_PROOF"
           } >> "$GITHUB_ENV"
+          # Only after the exact pins resolved and verified.
+          echo "mode=protected" >> "$GITHUB_OUTPUT"
 
       - name: Capture exact native SDK and player inputs before app compilation
         env:
@@ -1178,6 +1148,9 @@ jobs:
         # AetherEngine adds two Swift packages and its FFmpeg to this cold simulator build; 20 minutes was
         # spent on package resolution plus compilation before the launch could run.
         timeout-minutes: 40
+        env:
+          # The exact tvOS SDK the toolchain step verified; the simulator runtime must equal it.
+          TVOS_SDK: ${{ steps.toolchain.outputs.tvos_sdk }}
         run: |
           set -euo pipefail
           BUNDLE_ID="com.stremiox.tv"
@@ -1219,13 +1192,20 @@ jobs:
             }'
           }
 
+          VERSION_RE='^[0-9]+(\.[0-9]+)*$'
+          if ! [[ "${TVOS_SDK:-}" =~ $VERSION_RE ]]; then
+            echo "::error::the toolchain step reported no tvOS SDK version"
+            exit 1
+          fi
+          # Boot the runtime that equals the verified SDK, not merely the newest one the image carries.
           SIM_ROW="$(
-            xcrun simctl list devices available -j | jq -r '
+            xcrun simctl list devices available -j | jq -r --arg sdk "$TVOS_SDK" '
               [
                 .devices
                 | to_entries[]
                 | select(.key | test("SimRuntime\\.tvOS-[0-9-]+$"))
                 | (.key | capture("tvOS-(?<version>[0-9-]+)$").version | gsub("-"; ".")) as $runtime
+                | select($runtime == $sdk)
                 | .value[]
                 | select(.isAvailable == true)
                 | { runtime: $runtime, udid: .udid, name: .name }
@@ -1236,11 +1216,10 @@ jobs:
             '
           )"
           if [ -z "$SIM_ROW" ]; then
-            echo "::error::no available tvOS simulator device is installed"
+            echo "::error::no tvOS $TVOS_SDK simulator runtime"
             exit 1
           fi
           IFS=$'\t' read -r SIM_UDID SIM_RUNTIME SIM_NAME <<< "$SIM_ROW"
-          VERSION_RE='^[0-9]+(\.[0-9]+)*$'
           if ! [[ "$SIM_RUNTIME" =~ $VERSION_RE ]] || ! version_at_least "$SIM_RUNTIME" "18.0"; then
             echo "::error::selected simulator runtime '$SIM_RUNTIME' is below the app floor 18.0 or malformed"
             exit 1
@@ -1459,27 +1438,37 @@ jobs:
 
       - name: Final-sign macOS before native app acceptance
         if: inputs.tvos_test_only != true
+        env:
+          # Set only by the resolve step, from the verifier's PACKAGES_BY_REF (release_build_mode).
+          AETHER_RELEASE_MODE: ${{ steps.aether_release.outputs.mode }}
+          # For the fail-closed recheck below, which asks release_build_mode itself.
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RECOVERY_SOURCE: ${{ inputs.recovery_source_commit }}
         run: |
           set -euo pipefail
           # Signing can change normalized Mach-O load commands as well as signature blobs.
           # The accepted receipt must describe this final app; no later step may re-sign it.
           MAC_APP="app/build/ci-mac/Build/Products/Release/VortX.app"
-          if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] &&
-             { [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.12-candidate.3 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.13-candidate.1 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.14-candidate.2 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.6-beta.15-candidate.6 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.7 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.1-candidate.1 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.1-candidate.2 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.1-candidate.3 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.2-candidate.1 ] ||
-               [ "${GITHUB_REF:-}" = refs/tags/v0.5.8-beta.2-candidate.2 ]; }; then
+          if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] && [ "${AETHER_RELEASE_MODE:-}" = protected ]; then
             python3 scripts/verify-protected-apple-aether.py --sign-macos --key macos \
               --packages "$AETHER_RELEASE_PACKAGES" --lock "$AETHER_RELEASE_LOCK" \
               --resolution-receipt "$AETHER_RELEASE_EVIDENCE/aether-resolved.json" \
               --app "$MAC_APP" --derived app/build/ci-mac --output "$AETHER_MACOS_SIGNING_PROOF"
           else
+            # Fail closed if the resolve step was skipped, or said unprotected, for a build the verifier
+            # protects: ask release_build_mode again, the entry point the resolve step uses. It also stops a
+            # release ref with no reviewed package map. A recovery cut skips the resolve step by design; its
+            # historical checkout predates AetherEngine.
+            if [ "${GITHUB_EVENT_NAME:-}" = workflow_dispatch ] && [ -z "${RECOVERY_SOURCE:-}" ]; then
+              MODE="$(python3 -B -c "import runpy; print(runpy.run_path('scripts/verify-protected-apple-aether.py')['release_build_mode']())")"
+              case "$MODE" in
+                unprotected) ;;
+                protected)
+                  echo "::error::protected Apple Aether release $GITHUB_REF reached macOS signing without the resolve step's protected mode"
+                  exit 1 ;;
+                *) echo "::error::unexpected Aether release mode '$MODE'"; exit 1 ;;
+              esac
+            fi
             codesign --force --deep --sign - "$MAC_APP"
             codesign --verify --deep --strict "$MAC_APP"
           fi
@@ -1509,14 +1498,7 @@ jobs:
           fi
 
       - name: Verify packaged Apple Aether linkage
-        if: github.event_name == 'workflow_dispatch' &&
-          (github.ref == 'refs/tags/v0.5.6-beta.12-candidate.3' ||
-           github.ref == 'refs/tags/v0.5.6-beta.13-candidate.1' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' ||
-           github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' ||
-           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
-           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
-           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
-           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2')
+        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected'
         run: |
           set -euo pipefail
           check_app() {
@@ -1538,22 +1520,8 @@ jobs:
         run: |
           set -euo pipefail
           EXPECTED_MINOS="18.0"
-          TVOS_SDK_FLOOR="26.5"
-
-          version_at_least() {
-            /usr/bin/awk -v actual="$1" -v floor="$2" 'BEGIN {
-              actual_count = split(actual, actual_parts, ".")
-              floor_count = split(floor, floor_parts, ".")
-              count = actual_count > floor_count ? actual_count : floor_count
-              for (i = 1; i <= count; i++) {
-                actual_part = i <= actual_count ? actual_parts[i] + 0 : 0
-                floor_part = i <= floor_count ? floor_parts[i] + 0 : 0
-                if (actual_part > floor_part) exit 0
-                if (actual_part < floor_part) exit 1
-              }
-              exit 0
-            }'
-          }
+          # Exactly the tvOS SDK of the reviewed Xcode 27.2 (27B52) that build-tvos selects.
+          TVOS_SDK_REQUIRED="27.2"
 
           assert_tvos_build_version() {
             label="$1"
@@ -1605,10 +1573,49 @@ jobs:
               echo "::error::$label SDK '$sdk' is malformed"
               return 1
             fi
-            if ! version_at_least "$sdk" "$TVOS_SDK_FLOOR"; then
-              echo "::error::$label SDK $sdk is below the release floor $TVOS_SDK_FLOOR"
+            if [ "$sdk" != "$TVOS_SDK_REQUIRED" ]; then
+              echo "::error::$label SDK $sdk is not the reviewed tvOS SDK $TVOS_SDK_REQUIRED"
               return 1
             fi
+          }
+
+          # AetherEngine #1253: before 7.82.0, a tvOS build with the 27.0 SDK (Xcode 27.0 and 27.1) left a
+          # strong MetalFX load, which stops the app at launch where MetalFX is missing. AetherEngine 7.82.0
+          # weak-links MetalFX itself (@_weakLinked at both import sites), whatever the SDK. This check stays
+          # as the guard for every Mach-O in a shipped tvOS bundle (app, extensions and embedded frameworks
+          # such as VortXAetherKit): each may load MetalFX only as LC_LOAD_WEAK_DYLIB.
+          assert_metalfx_weak_only() {
+            label="$1"
+            bundle="$2"
+            if [ ! -d "$bundle" ]; then
+              echo "::error::$label bundle is missing at $bundle"
+              return 1
+            fi
+            machos=0
+            weak=0
+            while IFS= read -r -d '' file; do
+              case "$(/usr/bin/file -b "$file")" in *Mach-O*) ;; *) continue ;; esac
+              machos=$((machos + 1))
+              if ! load_commands="$(otool -l "$file" 2>&1)"; then
+                echo "::error::$label ${file#"$bundle"/} is not a readable Mach-O: $load_commands"
+                return 1
+              fi
+              metalfx="$(printf '%s\n' "$load_commands" | /usr/bin/awk '
+                $1 == "cmd" { cmd = $2; next }
+                $1 == "name" && $2 ~ /\/MetalFX\.framework\// { print cmd }
+              ')"
+              [ -n "$metalfx" ] || continue
+              if grep -qvx 'LC_LOAD_WEAK_DYLIB' <<<"$metalfx"; then
+                echo "::error::$label ${file#"$bundle"/} loads MetalFX strongly ($(tr '\n' ' ' <<<"$metalfx"))"
+                return 1
+              fi
+              weak=$((weak + 1))
+            done < <(find "$bundle" -type f -print0)
+            if [ "$machos" -eq 0 ]; then
+              echo "::error::$label has no Mach-O files under $bundle"
+              return 1
+            fi
+            echo "$label MetalFX: $weak of $machos Mach-O files load it, all weakly"
           }
 
           assert_tvos_build_version \
@@ -1622,6 +1629,10 @@ jobs:
           assert_tvos_build_version \
             "VortXTopShelf" \
             "app/build/ci/Build/Products/Release-appletvos/VortXTV.app/PlugIns/VortXTopShelf.appex/VortXTopShelf"
+          assert_metalfx_weak_only "VortXTV" "app/build/ci/Build/Products/Release-appletvos/VortXTV.app"
+          if [ "$TVOS_TEST_ONLY" != "true" ]; then
+            assert_metalfx_weak_only "VortXTVLite" "app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite.app"
+          fi
           echo "tvOS artifact metadata verified for every built TV target"
 
       # Fail closed on unsafe symlinks in the SHIPPED bundles. These are the exact .app trees that
@@ -1779,14 +1790,7 @@ jobs:
           fi
 
       - name: Upload protected Apple Aether release evidence
-        if: github.event_name == 'workflow_dispatch' &&
-          (github.ref == 'refs/tags/v0.5.6-beta.12-candidate.3' ||
-           github.ref == 'refs/tags/v0.5.6-beta.13-candidate.1' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' ||
-           github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' ||
-           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
-           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
-           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
-           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.2')
+        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-Apple-Aether-release-evidence
