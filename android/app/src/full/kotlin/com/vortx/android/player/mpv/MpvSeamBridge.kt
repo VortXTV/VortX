@@ -44,8 +44,14 @@ internal class MpvSeamBridge(
         sink().forEach { it.eventTerminal(event) }
     }
 
+    override fun eventRedirect(parentID: Long, firstID: Long, count: Int) {
+        val event = MpvTerminalEvent(MpvTerminalReason.REDIRECT,
+            redirect = MpvTerminalEvent.Redirect(parentID, firstID, count))
+        sink().forEach { it.eventTerminal(event) }
+    }
+
     /// Every non-END_FILE lifecycle event. END_FILE never reaches [event] anymore: the patched
-    /// native loop routes it exclusively through [eventEndFile].
+    /// native loop routes it through [eventEndFile] or [eventRedirect].
     override fun event(eventId: Int) {
         sink().forEach { it.event(eventId) }
     }

@@ -25,12 +25,7 @@ import java.util.Locale
  * Media3 opens the captured final URL instead ([media3TransportTarget]).
  */
 internal object BingePrefetchConfig {
-    /**
-     * Android's own remote switch. Apple's `bingePrefetchHandoff` turns Apple TV on by a remote true, and Apple's
-     * controller keeps mpv's own end seek out of a kept-open file's position (`MPVKeptOpenPositionPolicy`). MpvPlayer
-     * does not yet: armed, a skip past what a truncated source can still serve reads as the duration at the end
-     * check. So Apple's remote true must never turn Android on. Port that rule before this key turns on.
-     */
+    /** Android needs its own device check, so turning on Apple TV must never enable Android. */
     const val REMOTE_CONFIG_KEY = "bingePrefetchHandoffAndroid"
     /** Off on Android until a device check ([RemoteConfigDefaults.FEATURE_BINGE_PREFETCH_HANDOFF]). */
     const val BAKED_DEFAULT = RemoteConfigDefaults.FEATURE_BINGE_PREFETCH_HANDOFF

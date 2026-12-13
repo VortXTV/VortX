@@ -314,6 +314,7 @@ class MpvPlayer private constructor(
     private val prefetchLock = Any()
     private val prefetchHandoff = MpvPrefetchHandoff<Long>(BingePrefetchConfig.CAP_BYTES)
     private val eofDedupe = MpvEofDedupe<Long>()
+    private val keptOpenPosition = MpvKeptOpenPositionPolicy()
     private var prefetchRecord: BingePrefetchArmRecord? = null
     private var prefetchVerdict: Pair<Long, MpvPrefetchReplaceOutcome>? = null
     private var prefetchCacheSampledAt = 0L
@@ -446,6 +447,33 @@ class MpvPlayer private constructor(
         DiagnosticsLog.log("binge", "prefetch cap shared for a seek out of cache")
     }
 
+    // Check ownership and publish in the same transaction as load/release. A replacement clears
+    // the clock before issuing loadfile, while callbacks from the previous file may still be queued.
+    private inline fun withPlaybackClock(event: () -> Unit): Boolean = synchronized(subtitleGenerationGate) {
+        if (!metadataLoadIdentity.acceptsClock(subtitleLoadGeneration.get()) { currentPlayingEntryID() }) return false
+        event()
+        true
+    }
+
+    private fun issueSeek(milliseconds: Long, relative: Boolean) {
+        withPlaybackClock {
+            synchronized(prefetchLock) {
+                if (mpv.seek(milliseconds, relative)) keptOpenPosition.commandAccepted()
+            }
+        }
+    }
+
+    private fun transportSettled(): Boolean =
+        mpv.getPropertyBoolean("seeking") == false && mpv.getPropertyBoolean(PROP_EOF_REACHED) == false
+
+    private fun deliversKeptOpenPosition(seconds: Double): Boolean = synchronized(prefetchLock) {
+        if (!keptOpenPosition.validPosition(seconds)) return false
+        if (prefetchHandoff.armed == null) return true
+        if (!prefetchHandoff.keepsOpen(subtitleLoadGeneration.get())) return false
+        keptOpenPosition.delivers(seconds, mpv.getPropertyDouble(PROP_DURATION), transportSettled(),
+            knownDurationMs = _state.value.durationMs)
+    }
+
     /** The armed file is kept open at its end, so mpv sends no END_FILE eof for it: a set eof-reached is its one end. */
     private fun synthesizeKeptOpenEof(eofReached: Boolean) {
         val owner = subtitleLoadGeneration.get()
@@ -459,9 +487,9 @@ class MpvPlayer private constructor(
 
     /** mpv started the appended entry itself (an error end, which keep-open does not hold): remove it, so nothing
      *  plays that the app did not load. The app's own error handling continues for the old file. */
-    private fun removeUnexpectedPrefetchAdvance(entryID: Long) {
+    private fun removeUnexpectedPrefetchAdvance(entryID: Long): Boolean {
         val removed = synchronized(prefetchLock) {
-            val id = prefetchHandoff.unexpectedAdvance(entryID) ?: return
+            val id = prefetchHandoff.unexpectedAdvance(entryID) ?: return false
             prefetchCommands.removePrefetchEntry(id)
             prefetchCommands.setPrefetchOption("keep-open", "no")
             prefetchCommands.setPrefetchOption("prefetch-playlist", "no")
@@ -469,6 +497,7 @@ class MpvPlayer private constructor(
             id
         }
         DiagnosticsLog.log("binge", "prefetch entry started by mpv; removed entry=$removed")
+        return true
     }
 
     /** FILE_LOADED of the advanced file: whether its open was the prefetch, on the handoff line and the log. */
@@ -495,7 +524,7 @@ class MpvPlayer private constructor(
             originalPlaybackOwner = original
             mpv.bindOriginalOwner(original.nativeLiveness) && original.isActive
         }
-    // Metadata only; all access is under subtitleGenerationGate, not the terminal/audio locks.
+    // Clock and metadata admission share the load transaction under subtitleGenerationGate.
     private val metadataLoadIdentity = MpvMetadataLoadIdentity()
     private var startupSampleBudget = StartupSampleBudget(0L)
     private var startupSample: Pair<MpvMetadataLoadIdentity.Read, MpvStartupSample>? = null
@@ -537,19 +566,23 @@ class MpvPlayer private constructor(
         override fun eventProperty(name: String, value: Double) {
             when (name) {
                 PROP_TIME_POS -> {
-                    // A position advancing past zero is proof the demuxer/decoder delivered real data.
-                    if (value > 0.0) {
-                        playbackStarted = true
-                        // RESUME WATCHDOG: if PLAYBACK_RESTART was missed, a real position advance is the
-                        // fallback signal that the pipeline is warm enough to apply the deferred resume seek.
-                        consumePendingResumeSeek()
+                    val accepted = withPlaybackClock {
+                        if (!deliversKeptOpenPosition(value)) return
+                        if (value > 0.0) {
+                            playbackStarted = true
+                            // RESUME WATCHDOG: an admitted position can substitute for a missed restart.
+                            consumePendingResumeSeek()
+                        }
+                        _state.update { it.copy(positionMs = (value * 1000).toLong()) }
                     }
-                    _state.update { it.copy(positionMs = (value * 1000).toLong().coerceAtLeast(0L)) }
+                    if (!accepted) return
                     sampleStartupPresentation() // Read fresh native facts; never trust this unowned event value.
                     observePrefetchCache()
                 }
-                PROP_DURATION -> if (value.isFinite()) {
-                    _state.update { it.copy(durationMs = it.observedDurationMs((value * 1000).toLong())) }
+                PROP_DURATION -> withPlaybackClock {
+                    if (value.isFinite()) {
+                        _state.update { it.copy(durationMs = it.observedDurationMs((value * 1000).toLong())) }
+                    }
                 }
                 // `demuxer-cache-time` is the ABSOLUTE timestamp (seconds) of the end of the forward cache,
                 // i.e. how far ahead of the playhead the demuxer has loaded. Feeds the scrubber's buffered
@@ -590,7 +623,12 @@ class MpvPlayer private constructor(
 
         override fun eventTerminal(event: MpvTerminalEvent) {
             synchronized(subtitleGenerationGate) {
-                metadataLoadIdentity.ended()
+                val redirect = event.redirect
+                if (event.reason == MpvTerminalReason.REDIRECT && redirect != null) {
+                    metadataLoadIdentity.redirected(redirect.parentID, redirect.firstID, redirect.count)
+                } else {
+                    metadataLoadIdentity.ended()
+                }
                 startupSample = null
                 sessionAudioPreset.loading()
                 audioPresetReconciledRead = null
@@ -619,9 +657,9 @@ class MpvPlayer private constructor(
         }
 
         override fun eventStartFile(entryID: Long) {
-            removeUnexpectedPrefetchAdvance(entryID)
+            val unexpectedPrefetch = removeUnexpectedPrefetchAdvance(entryID)
             synchronized(subtitleGenerationGate) {
-                metadataLoadIdentity.started(entryID)
+                metadataLoadIdentity.started(if (unexpectedPrefetch) -1L else entryID)
                 startupSample = null
                 sessionAudioPreset.loading()
                 audioPresetReconciledRead = null
@@ -640,15 +678,20 @@ class MpvPlayer private constructor(
                     terminalGate.onSourceStarted()
                     finalTransportStarted = true
                 }
+                MPVLib.Event.SEEK -> withPlaybackClock {
+                    synchronized(prefetchLock) { keptOpenPosition.observeSeek() }
+                }
                 MPVLib.Event.PLAYBACK_RESTART -> {
-                    // Playback (re)started: the first frame is rendering. Marks real playback for resume
-                    // handling and ends the "connecting" state ([load] set isBuffering=true).
-                    playbackStarted = true
-                    // The pipeline is now warm, so a stashed resume seek lands as an ordinary warm scrub
-                    // instead of the cold pre-first-frame seek that wedged video output. No-op after the
-                    // first apply (idempotent) and for a non-resume load. Mirrors Apple's first-frame apply.
-                    consumePendingResumeSeek()
-                    _state.update { it.copy(isBuffering = false) }
+                    val accepted = withPlaybackClock {
+                        synchronized(prefetchLock) {
+                            if (keptOpenPosition.awaitingRestart) keptOpenPosition.observeRestart(transportSettled())
+                        }
+                        // The pipeline is warm enough for the deferred resume seek.
+                        playbackStarted = true
+                        consumePendingResumeSeek()
+                        _state.update { it.copy(isBuffering = false) }
+                    }
+                    if (!accepted) return
                     // PLAYBACK_RESTART is reinitialization, not first pixels. It only requests a fresh sample.
                     sampleStartupPresentation()
                     scheduleAudioOutputHealthCheck()
@@ -682,6 +725,7 @@ class MpvPlayer private constructor(
                     }
                 }
                 MPVLib.Event.QUEUE_OVERFLOW -> synchronized(subtitleGenerationGate) {
+                    synchronized(prefetchLock) { keptOpenPosition.reset() }
                     metadataLoadIdentity.queueOverflow()
                     startupSample = null
                     sessionAudioPreset.loading()
@@ -774,7 +818,11 @@ class MpvPlayer private constructor(
             val generation = subtitleLoadGeneration.incrementAndGet()
             if (!subtitleRetirements.beginSource(generation)) return
             val original = subtitleSelections.beginSource(generation) ?: return
+            synchronized(prefetchLock) { keptOpenPosition.reset() }
             metadataLoadIdentity.begin(generation)
+            // Stash before callbacks can race the command return. Only this entry's first real
+            // position or restart will apply it, after the cold pipeline is ready to seek.
+            pendingResumeSeekMs = playable.startPositionMs.coerceAtLeast(0L)
             subtitleMounts = MpvSubtitleMounts(newMountLedger())
             timingGate.reset()
             referenceRetention.load(generation)
@@ -788,6 +836,7 @@ class MpvPlayer private constructor(
             lastLoadedUrl = playable.url
             _state.update {
                 (if (newFile) freshPlayerStateForLoad().copy(isPaused = it.isPaused) else it).copy(
+                    positionMs = 0L, durationMs = 0L,
                     metadata = com.vortx.android.player.PlaybackMetadata(),
                     sessionAudioPreset = sessionAudioPreset.state, startupEvidence = PlaybackStartupEvidence.AWAITING)
             }
@@ -908,8 +957,15 @@ class MpvPlayer private constructor(
                 loadTimingLedger.begin(loadGeneration, playable.url, playable.startPositionMs, openedUrl = target)
                 BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADFILE, playable.url)
             }
+            val previousEntryID = mpv.getPropertyString("playlist/0/id")?.toLongOrNull()
+            val previousKnown = previousEntryID != null || mpv.getPropertyInt("playlist-count") == 0
             val metadataEntryID = mpv.loadFileWithEntryID(target)
-            metadataLoadIdentity.commandReturned(loadGeneration, metadataEntryID)
+            // The replace leaves a single entry. If the command result was malformed, only a
+            // demonstrably different native entry can still authorise playback clock events.
+            val clockFallback = if (metadataEntryID == null && previousKnown && mpv.getPropertyInt("playlist-count") == 1) {
+                mpv.getPropertyString("playlist/0/id")?.toLongOrNull()?.takeIf { it != previousEntryID }
+            } else null
+            metadataLoadIdentity.commandReturned(loadGeneration, metadataEntryID, clockFallback)
             reconcileSessionAudioPresetLocked()
             loadTimingLedger.issued(metadataEntryID)
         }
@@ -936,21 +992,12 @@ class MpvPlayer private constructor(
         for (sub in MpvExternalSubtitleTransport.normalizedTracks(playable)) {
             mountExternalSubtitle(sub, loadGeneration, initialSubtitleSelection)
         }
-
-        // Resume position: DEFER the seek to the first rendered frame rather than issuing it here. A
-        // pre-first-frame absolute seek on a cold libmpv pipeline arms mpv's cache-emptying hold and
-        // wedges video output (a blank frame + a frozen timer); stashing it and applying it at
-        // PLAYBACK_RESTART (or the first observed position advance, the resume watchdog) lands it as an
-        // ordinary warm scrub, which is proven to render. Mirrors the Apple fix
-        // (app/Sources/PlayerScreen.swift:1845 stash -> :1654 first-frame apply). Cleared on every load
-        // so a switch/reload never inherits the previous file's resume.
-        pendingResumeSeekMs = if (playable.startPositionMs > 0L) playable.startPositionMs else 0L
     }
 
     /// Apply the deferred resume seek once the pipeline is warm (first frame rendered, or the first
     /// position advance as the watchdog). The pending value is cleared BEFORE the seek so the two trigger
-    /// signals (PLAYBACK_RESTART + the first `time-pos` advance) can never double-apply it; both run on the
-    /// single mpv event thread, so no lock is needed. A no-op for a non-resume load. Mirrors Apple
+    /// signals (PLAYBACK_RESTART + the first `time-pos` advance) can never double-apply it. Both run on the
+    /// mpv event thread under the load gate. A no-op for a non-resume load. Mirrors Apple
     /// consuming `pendingLibmpvResumeSeek` at the FIRST FRAME.
     private fun consumePendingResumeSeek() {
         val target = pendingResumeSeekMs
@@ -964,7 +1011,7 @@ class MpvPlayer private constructor(
         if (target <= RESUME_FLOOR_MS) return
         val durationMs = _state.value.durationMs
         if (durationMs > 0L && target >= durationMs - RESUME_TAIL_GUARD_MS) return
-        mpv.command(arrayOf("seek", (target / 1000.0).toString(), "absolute"))
+        issueSeek(target, relative = false)
     }
 
     /** WHY audit 05.3: mpv keeps filling its forward cache while paused. Mirror Apple's delayed 48 MiB
@@ -1033,14 +1080,14 @@ class MpvPlayer private constructor(
 
     override fun seekTo(positionMs: Long) {
         seekLeavesPrefetchCache(positionMs.coerceAtLeast(0L) / 1000.0)
-        mpv.command(arrayOf("seek", (positionMs.coerceAtLeast(0L) / 1000.0).toString(), "absolute"))
+        issueSeek(positionMs.coerceAtLeast(0L), relative = false)
     }
 
     override fun seekBy(deltaMs: Long) {
         seekLeavesPrefetchCache(_state.value.positionMs / 1000.0 + deltaMs / 1000.0)
         // mpv's own relative seek: exact against mpv's true position (the observed time-pos can lag up
         // to a second behind) and natively clamped to [0, duration], so no state math here.
-        mpv.command(arrayOf("seek", (deltaMs / 1000.0).toString(), "relative"))
+        issueSeek(deltaMs, relative = true)
     }
 
     override fun setPlaybackSpeed(speed: Float) { mpv.setPropertyString(PROP_SPEED, speed.toString()) }
@@ -2079,6 +2126,7 @@ class MpvPlayer private constructor(
         // The core goes, and every started prefetch with it.
         synchronized(prefetchLock) {
             prefetchHandoff.reset()
+            keptOpenPosition.reset()
             prefetchRecord = null
             prefetchVerdict = null
         }
