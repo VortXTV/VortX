@@ -1638,6 +1638,44 @@ input:focus-visible {
 .settings-title {
   margin: 0 0 var(--space-xs);
 }
+.settings-search {
+  display: grid;
+  gap: var(--space-sm);
+}
+.settings-search-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+.settings-search-tools .field {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+.settings-identity {
+  margin: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.settings-identity strong {
+  color: var(--text);
+}
+.settings-page [hidden] {
+  display: none;
+}
+.settings-page [data-settings-return] {
+  width: fit-content;
+}
+.settings-page [tabindex="-1"]:focus {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 4px;
+  border-radius: var(--radius-control);
+}
+.settings-scope {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent-bright);
+}
 .settings-section {
   display: flex;
   flex-direction: column;
