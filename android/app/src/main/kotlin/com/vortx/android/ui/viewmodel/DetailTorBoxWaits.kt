@@ -17,6 +17,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 
@@ -25,10 +26,18 @@ import kotlinx.coroutines.flow.flowOf
  * page is on screen, and only when the account has TorBox: automatic picks, the next episode and the player's own
  * source picker keep the short check. Leaving the page stops every wait it began and TorBox keeps the jobs, so
  * selecting the source again picks the download up. Mirrors the Apple `TorBoxUsenetWaitPage` wiring.
+ *
+ * One deliberate difference from Apple: an Android detail page has one play in flight at a time
+ * (`Playback.Resolving`), and every play path on the page gates on it, so the other source rows stay disabled while a
+ * wait runs. The viewer chooses Stop waiting, or Back, to pick another source; the wait's own row stays live
+ * throughout. Releasing that state mid wait would let a second play cancel or race the waiting one.
  */
 internal class DetailTorBoxWaits(private val board: TorBoxUsenetWaitBoard = TorBoxUsenetWaitBoard.shared) {
     private val page = TorBoxUsenetWaitPage()
     @Volatile private var shown = false
+
+    /** The releases whose tapped play is still starting: TalkBack holds their Ready until the play returns. */
+    val starting: StateFlow<Set<String>> get() = page.starting
 
     /** The detail page is on screen: a tapped NZB row may wait for TorBox. */
     fun show() {

@@ -2,6 +2,9 @@ package com.vortx.android.debrid
 
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /** What a waiting NZB row is doing, by the shared vectors' phase names. */
 enum class TorBoxWaitPhase(val id: String) {
@@ -39,6 +42,9 @@ data class TorBoxWaitRow(
 ) {
     val isWaiting: Boolean get() = TorBoxWaitAction.STOP_WAITING in actions
 }
+
+/** What a page watching its waits says as they change, and the stage it has now said for each release. */
+data class TorBoxWaitNews(val said: Map<String, TorBoxWaitPhase>, val phases: List<TorBoxWaitPhase>)
 
 /**
  * The words for a waiting NZB row. Every word comes from [words] by its copy id, the shared vectors' copy keys in
@@ -103,6 +109,33 @@ internal object TorBoxUsenetWaitPresentation {
         val next = phase(to)
         if (from != null && phase(from) == next) return null
         return words("announce.${next.id}")
+    }
+
+    /**
+     * What TalkBack says when a page watching [statuses] sees them change. [said] is the stage last said for each
+     * release, null when the page has just opened, which says nothing about rows already showing. [starting] are the
+     * releases whose tapped play is still starting: their Ready is held back, because that play nearly always starts
+     * by itself and clears the row, so the offer is said only when it outlives the play.
+     */
+    fun news(
+        said: Map<String, TorBoxWaitPhase>?,
+        statuses: Map<String, TorBoxUsenetWaitBoard.Status>,
+        starting: Set<String>,
+    ): TorBoxWaitNews {
+        val phases = mutableListOf<TorBoxWaitPhase>()
+        val next = buildMap {
+            for (key in statuses.keys.sorted()) {
+                val now = phase(statuses.getValue(key))
+                if (now == TorBoxWaitPhase.READY && key in starting) {
+                    // Held: keep the stage said before, so the offer is said once the play returns without playing.
+                    said?.get(key)?.let { put(key, it) }
+                    continue
+                }
+                put(key, now)
+                if (said != null && said[key] != now) phases += now
+            }
+        }
+        return TorBoxWaitNews(next, phases)
     }
 
     /**
@@ -224,6 +257,10 @@ internal class TorBoxUsenetWaitTicket private constructor(
 internal class TorBoxUsenetWaitPage {
     private val lock = Any()
     private val tickets = HashMap<String, TorBoxUsenetWaitTicket>()
+    private val startingKeys = MutableStateFlow<Set<String>>(emptySet())
+
+    /** The releases whose tapped play on this page is still resolving or starting, so their Ready is not said early. */
+    val starting: StateFlow<Set<String>> = startingKeys.asStateFlow()
 
     /** A tapped NZB play: begins its wait when the account has TorBox, else null and the play keeps the short check. */
     fun begin(
@@ -234,7 +271,10 @@ internal class TorBoxUsenetWaitPage {
         playIsWanted: () -> Boolean = { true },
     ): TorBoxUsenetWaitTicket? {
         val ticket = TorBoxUsenetWaitTicket.begin(key, owner, torBoxConfigured, board, playIsWanted) ?: return null
-        synchronized(lock) { tickets[ticket.key] = ticket }
+        synchronized(lock) {
+            tickets[ticket.key] = ticket
+            startingKeys.value = tickets.keys.toSet()
+        }
         return ticket
     }
 
@@ -243,15 +283,26 @@ internal class TorBoxUsenetWaitPage {
 
     fun keys(): Set<String> = synchronized(lock) { tickets.keys.toSet() }
 
-    /** The play's resolve returned: this page no longer needs to stop it. A final word stays on the row. */
+    /**
+     * The play returned, having started or not: this page no longer needs to stop it, and a Ready offer still on the
+     * row is said now. A final word stays on the row.
+     */
     fun finished(ticket: TorBoxUsenetWaitTicket?) {
         if (ticket == null) return
-        synchronized(lock) { if (ticket.isSame(tickets[ticket.key])) tickets.remove(ticket.key) }
+        synchronized(lock) {
+            if (ticket.isSame(tickets[ticket.key])) tickets.remove(ticket.key)
+            startingKeys.value = tickets.keys.toSet()
+        }
     }
 
     /** Back, or any other way off the page: stop every wait this page began. TorBox keeps the jobs. */
     fun leave() {
-        val leaving = synchronized(lock) { tickets.values.toList().also { tickets.clear() } }
+        val leaving = synchronized(lock) {
+            tickets.values.toList().also {
+                tickets.clear()
+                startingKeys.value = emptySet()
+            }
+        }
         leaving.forEach { it.leavePage() }
     }
 }

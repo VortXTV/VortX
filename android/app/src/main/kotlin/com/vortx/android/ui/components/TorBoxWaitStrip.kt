@@ -38,6 +38,7 @@ import com.vortx.android.R
 import com.vortx.android.debrid.TorBoxUsenetWaitBoard
 import com.vortx.android.debrid.TorBoxUsenetWaitPresentation
 import com.vortx.android.debrid.TorBoxWaitAction
+import com.vortx.android.debrid.TorBoxWaitPhase
 import com.vortx.android.debrid.TorBoxWaitRow
 import com.vortx.android.debrid.TorBoxWaitTone
 import com.vortx.android.model.StreamSource
@@ -128,22 +129,19 @@ internal fun rememberTorBoxWaitRows(
 
 /**
  * Says each new stage of a wait once (TalkBack), never each new percent or time, and nothing when the page opens on
- * a row that is already showing.
+ * a row that is already showing. Ready waits while the tapped play that waited is [starting]: that play nearly always
+ * starts by itself and clears the row, so the offer is said only when it outlives the play.
  */
 @Composable
-internal fun TorBoxWaitAnnouncer(statuses: Map<String, TorBoxUsenetWaitBoard.Status>) {
+internal fun TorBoxWaitAnnouncer(statuses: Map<String, TorBoxUsenetWaitBoard.Status>, starting: Set<String>) {
     val view = LocalView.current
     val words = rememberTorBoxWaitWords()
-    val previous = remember { arrayOfNulls<Map<String, TorBoxUsenetWaitBoard.Status>>(1) }
-    LaunchedEffect(statuses) {
-        val before = previous[0]
-        previous[0] = statuses
-        if (before == null) return@LaunchedEffect
-        val said = statuses.mapNotNull { (key, status) ->
-            TorBoxUsenetWaitPresentation.announcement(before[key], status, words)
-        }
+    val said = remember { arrayOfNulls<Map<String, TorBoxWaitPhase>>(1) }
+    LaunchedEffect(statuses, starting) {
+        val news = TorBoxUsenetWaitPresentation.news(said[0], statuses, starting)
+        said[0] = news.said
         @Suppress("DEPRECATION")
-        if (said.isNotEmpty()) view.announceForAccessibility(said.joinToString(" "))
+        if (news.phases.isNotEmpty()) view.announceForAccessibility(news.phases.joinToString(" ") { words("announce.${it.id}") })
     }
 }
 

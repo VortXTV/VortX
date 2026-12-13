@@ -243,7 +243,8 @@ fun DetailScreen(
         viewModel.showTorBoxWaits()
         onDispose { viewModel.leaveTorBoxWaits() }
     }
-    TorBoxWaitAnnouncer(torBoxStatuses)
+    val torBoxStarting by viewModel.torBoxWaitStarting.collectAsStateWithLifecycle()
+    TorBoxWaitAnnouncer(torBoxStatuses, torBoxStarting)
     val torBoxWaits = rememberTorBoxWaitRows(torBoxStatuses) { key, action ->
         if (action == TorBoxWaitAction.STOP_WAITING) viewModel.stopTorBoxWait(key) else viewModel.dismissTorBoxWait(key)
     }

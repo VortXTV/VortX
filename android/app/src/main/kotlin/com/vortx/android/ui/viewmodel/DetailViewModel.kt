@@ -2613,6 +2613,9 @@ class DetailViewModel(
     internal fun torBoxWaitStatuses() =
         torBoxWaits.statuses(DebridKeys.credentialRevision, ::torBoxWaitOwner)
 
+    /** The releases whose tapped play is still starting, so TalkBack says their Ready only if it outlives the play. */
+    internal val torBoxWaitStarting get() = torBoxWaits.starting
+
     /** A row's Stop waiting. */
     fun stopTorBoxWait(key: String) = torBoxWaits.stop(key, torBoxWaitOwner())
 

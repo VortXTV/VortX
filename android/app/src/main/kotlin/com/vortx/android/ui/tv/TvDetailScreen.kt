@@ -218,7 +218,8 @@ fun TvDetailScreen(
         viewModel.showTorBoxWaits()
         onDispose { viewModel.leaveTorBoxWaits() }
     }
-    TorBoxWaitAnnouncer(torBoxStatuses)
+    val torBoxStarting by viewModel.torBoxWaitStarting.collectAsStateWithLifecycle()
+    TorBoxWaitAnnouncer(torBoxStatuses, torBoxStarting)
 
     // A resolved source -> hand the Playable to the shell (which shows the player) and reset the ViewModel's
     // playback latch, mirroring the phone DetailScreen exactly.
