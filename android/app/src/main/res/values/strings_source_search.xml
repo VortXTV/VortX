@@ -3,7 +3,8 @@
     <!-- Source list search, phone and TV. The search is a list filter like the Cache, range and codec chips:
          Reset list filters clears it and a new title or episode opens with it empty. -->
     <string name="source_search_placeholder">Search sources</string>
-    <string name="source_search_description">Search sources. Type or say words such as 4K, DV, Atmos, an add-on or a release group. Every word must match.</string>
+    <!-- Shown only while the field is empty; the field's label names it for TalkBack. -->
+    <string name="source_search_hint">4K, DV, Atmos, an add-on or a release group</string>
     <string name="source_search_clear">Clear search</string>
     <string name="source_search_no_match">No sources match this search. Try fewer words or clear the search.</string>
     <!-- Remember filters: device-local, off by default. The search is never kept. -->

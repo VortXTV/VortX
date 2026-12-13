@@ -11,10 +11,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextOverflow
 import com.vortx.android.R
 import com.vortx.android.sources.SourceSearchQuery
 import com.vortx.android.ui.theme.VortXIcons
@@ -24,6 +23,10 @@ import com.vortx.android.ui.theme.VortXTheme
  * The source list's search field, phone and TV. Each change is a new [SourceSearchQuery] for the list filters;
  * nothing here plays, fetches, re-ranks or stores. On a TV the field opens the platform keyboard (its microphone
  * takes voice) and the list shows its own focusable Clear search chip, so [clearIcon] is off there.
+ *
+ * TalkBack reads an editable field's content description in place of the typed text, so the field has none: a
+ * visible label names it ("Search sources", the name the Apple field gives VoiceOver) and the example words are a
+ * placeholder, shown only while the field is empty.
  */
 @Composable
 internal fun SourceSearchField(
@@ -34,7 +37,6 @@ internal fun SourceSearchField(
 ) {
     val colors = VortXTheme.colors
     val focusManager = LocalFocusManager.current
-    val description = stringResource(R.string.source_search_description)
     OutlinedTextField(
         value = query.text,
         onValueChange = { onChange(SourceSearchQuery(it)) },
@@ -46,7 +48,8 @@ internal fun SourceSearchField(
                 }
             }
         } else null,
-        placeholder = { Text(stringResource(R.string.source_search_placeholder), style = VortXTheme.type.body) },
+        label = { Text(stringResource(R.string.source_search_placeholder), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        placeholder = { Text(stringResource(R.string.source_search_hint), style = VortXTheme.type.body, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         singleLine = true,
         textStyle = VortXTheme.type.body,
         keyboardOptions = KeyboardOptions(
@@ -60,6 +63,6 @@ internal fun SourceSearchField(
             unfocusedBorderColor = colors.hairline,
             cursorColor = colors.accent,
         ),
-        modifier = modifier.semantics { contentDescription = description },
+        modifier = modifier,
     )
 }
