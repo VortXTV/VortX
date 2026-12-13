@@ -1256,7 +1256,6 @@ function showError(host: HTMLElement, message: string): void {
 export function close(): void {
   if (nativePlaybackOwned()) releaseNative();
   playToken++; // invalidate any play() still awaiting its hls.js import
-  sessionStartSeconds = null;
   sessionFallbacks = [];
   sessionIndex = 0;
   sessionOptions = {};
