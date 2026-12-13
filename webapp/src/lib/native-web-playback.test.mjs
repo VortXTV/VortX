@@ -15,7 +15,8 @@ const mocks = {
     export const play=async(url,title,options)=>{f.token++;f.web.push({url,options});f.player.classList.remove("hidden");
       f.player.innerHTML="<div>Web playback</div>";};`,
   "../lib/profiles": `export const activeProfile=()=>f.profile;`,
-  "../lib/store": `export const captureProgressAdmission=()=>()=>true;
+  "../lib/store": `export const installedUrls=()=>[];
+    export const captureProgressAdmission=()=>()=>true;
     export const cwPosition=()=>f.resume; export const cwProgress=()=>0;export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
@@ -285,8 +286,12 @@ test("only an identified standalone movie may default to zero and a direct URL s
   for (const [route, type, id] of [["series", "series", "tt9"], ["movie", "series", "tt5"],
     ["series", "movie", "tt9"], ["movie", "movie", "other"]]) {
     f.metadata = { id, type, name: "Unresolved", videos: [] };
+    const count = f.requests.length;
     await open("#/detail/" + route + "/" + id);
-    await press();
+    if (route === "series") {
+      assert.equal(f.requests.length, count, "an empty series never requests movie sources");
+      assert.equal(f.detail.querySelector('[data-action="play-best"]'), null);
+    } else await press();
     assert.deepEqual(f.starts, []);
   }
   f.metadata = null;
