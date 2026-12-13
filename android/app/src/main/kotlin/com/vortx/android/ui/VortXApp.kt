@@ -134,6 +134,8 @@ import com.vortx.android.profile.ProfilePickerEntry
 import com.vortx.android.profile.profilePickerEntry
 import com.vortx.android.ui.profilepicker.PickerProfilesUnavailable
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
+import com.vortx.android.ui.components.LocalSavedPosters
+import com.vortx.android.ui.components.rememberSavedPosters
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
 import com.vortx.android.ui.profilepicker.ProfileSelectionSurface
 import com.vortx.android.ui.profilepicker.PickerFileRecoveryLanding
@@ -343,6 +345,7 @@ fun VortXApp(
     val deviceDensity = LocalDensity.current
 
     CompositionLocalProvider(
+        LocalSavedPosters provides rememberSavedPosters(repo, pickerRoster),
         LocalDensity provides Density(
             density = deviceDensity.density,
             fontScale = deviceDensity.fontScale * textScale.toFloat(),

@@ -828,6 +828,35 @@ internal class NativeCatalogRepository(
     private fun savedItems(read: VortxNativeRead): List<MetaItem> = library(read).getJSONArray("items").objects().filter {
         it.getString("kind") == "standard"
     }.map(::nativeSavedLibraryItem)
+    /** The materialized library contains live saves. The Library screen also appends viewing
+     * history, which must never imply a bookmark. Only the admitted mount may supply these keys. */
+    internal fun savedPosterUpdates(mount: Any, profileId: String): Flow<Set<Pair<String, String>>> {
+        val original = mount as? VortxNativeSession ?: return flowOf(emptySet())
+        return kotlinx.coroutines.flow.channelFlow<Set<Pair<String, String>>> {
+            sessionChanges.collectLatest {
+                if (runCatching { session() }.getOrNull() !== original) {
+                    send(emptySet())
+                    return@collectLatest
+                }
+                original.updates.collect { revision ->
+                    val keys = try {
+                        val live: Set<Pair<String, String>> = original.withCurrentRead { read ->
+                            if (read.owner.profileID != profileId || parental(read)) return@withCurrentRead emptySet()
+                            library(read).getJSONArray("items").objects().filter { it.getString("kind") == "standard" }
+                                .mapTo(hashSetOf()) { it.getString("type") to it.getString("id") }
+                        }
+                        if (session() === original && original.updates.value == revision) live else emptySet()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptySet()
+                    }
+                    send(keys)
+                }
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.IO)
+    }
+
     private fun cw(read: VortxNativeRead): List<MetaItem> {
         val saved = savedItems(read)
         return visibleLocal(playback(read).getJSONArray("continueWatching").objects().map { item ->

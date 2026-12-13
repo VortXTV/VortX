@@ -65,6 +65,7 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.StreamSource
 import com.vortx.android.metadata.PosterArtwork
 import com.vortx.android.ui.components.PosterArt
+import com.vortx.android.ui.components.SavedPosterBadge
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.PosterQuickActionMenu
 import com.vortx.android.ui.prefs.PosterStylePreferences
@@ -527,6 +528,7 @@ internal fun androidx.compose.foundation.layout.BoxScope.TvPosterArt(item: MetaI
         contentDescription = item.name,
         fallback = { PosterArt(item.poster, item.name, id = item.id, type = item.type.id) },
         preferredOverlay = {
+            SavedPosterBadge(item.type.id, item.id)
             if (item.id.startsWith("tt")) {
                 com.vortx.android.ui.components.CardRatingBadge(
                     id = item.id,

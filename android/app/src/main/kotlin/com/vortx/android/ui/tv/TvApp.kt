@@ -2,6 +2,7 @@ package com.vortx.android.ui.tv
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -73,6 +74,8 @@ import com.vortx.android.profile.ProfilePickerEntry
 import com.vortx.android.profile.profilePickerEntry
 import com.vortx.android.ui.profilepicker.PickerProfilesUnavailable
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
+import com.vortx.android.ui.components.LocalSavedPosters
+import com.vortx.android.ui.components.rememberSavedPosters
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
 import com.vortx.android.ui.profilepicker.ProfileSelectionSurface
 import com.vortx.android.ui.profilepicker.PickerFileRecoveryLanding
@@ -956,6 +959,7 @@ fun TvApp(
         // any default not passed explicitly). VortXTheme still supplies every VortX design token the content
         // reads (colors/type/spacing); the two themes coexist -- one owns tv-component defaults, the other
         // owns the brand tokens.
+        CompositionLocalProvider(LocalSavedPosters provides rememberSavedPosters(repo, pickerRoster)) {
         TvMaterialTheme(colorScheme = tvDarkColorScheme()) {
             // The launch update prompt (sideload channel): floated over the browse/detail shell but never the
             // player (this block only composes when nothing is playing -- the player branch returns above).
@@ -1259,6 +1263,7 @@ fun TvApp(
                     )
                 }
             }
+        }
         }
     }
 }

@@ -321,9 +321,23 @@ input:focus-visible {
 }
 
 .poster {
+  position: relative;
   display: block;
   border-radius: var(--radius-card);
   transition: transform var(--dur-state) var(--ease-spring);
+}
+.poster .poster-saved:not([hidden]) {
+  position: absolute;
+  inset-block-start: 0.45rem;
+  inset-inline-start: 0.45rem;
+  display: grid;
+  place-items: center;
+  width: 1.65rem;
+  height: 1.65rem;
+  border-radius: 50%;
+  color: white;
+  background: rgb(0 0 0 / 80%);
+  pointer-events: none;
 }
 .poster:hover {
   transform: translateY(-6px) scale(1.04);
