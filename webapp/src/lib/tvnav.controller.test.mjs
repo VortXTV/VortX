@@ -104,6 +104,38 @@ test("choose activates the focused item, but the first choose only seats focus",
   assert.deepEqual(clicks, ["p1"]);
 });
 
+test("choose never presses a poster hidden behind the title page: it seats focus on Play first", () => {
+  reset();
+  const clicks = [];
+  dom.document.body.addEventListener("click", (event) => clicks.push(event.target.id));
+  const detail = dom.document.getElementById("detail-host");
+  // An open episode starts with its Episodes button, so the first thing on the page is not the one to land on.
+  detail.innerHTML = `<button id="episodes" class="back" data-action="close-episode">Episodes</button>
+    <button id="loading" class="btn-primary is-disabled" disabled>Finding the best source</button>
+    <button id="play" class="btn-primary" data-action="play-best">Play</button>`;
+  dom.document.getElementById("p1").focus();
+  browser.controllerNavigate("select");
+  assert.deepEqual(clicks, ["p1"], "choosing the poster opens its title page");
+  detail.classList.add("active"); // the title page now covers Home, and focus is still on the poster behind it
+  assert.equal(browser.controllerNavigate("select"), true);
+  assert.deepEqual(clicks, ["p1"], "the hidden poster is not pressed again");
+  assert.equal(focused(), "play", "focus lands on Play in the title page");
+  browser.controllerNavigate("select");
+  assert.deepEqual(clicks, ["p1", "play"], "the next choose plays");
+});
+
+test("choose with focus lost to a page that was torn down seats focus and presses nothing", () => {
+  reset();
+  const clicks = [];
+  dom.document.body.addEventListener("click", (event) => clicks.push(event.target.id));
+  const gone = dom.document.getElementById("p2");
+  gone.focus();
+  gone.remove(); // the surface repainted under the focused control
+  assert.equal(browser.controllerNavigate("select"), true);
+  assert.deepEqual(clicks, []);
+  assert.equal(focused(), "p1");
+});
+
 test("in a text field left and right stay with the caret, up and down leave it", () => {
   reset();
   dom.document.getElementById("search").focus();
