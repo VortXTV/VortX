@@ -1796,13 +1796,14 @@ internal class NativeCatalogRepository(
             }
         }
         session.owned(read.owner) { requireCurrent() }
+        val sourceCurrent = { try { session.owned(read.owner) { requireCurrent(); true } } catch (_: Exception) { false } }
         val playable = try {
-            playbackResolver.resolve(source, episode,
-                isCurrent = { try { session.owned(read.owner) { requireCurrent(); true } } catch (_: Exception) { false } },
-                // A handed-off lease outlives its resolve Job and later source loads/prewarm.
-                // Its durable account/profile/binding authority is the exact captured native owner.
-                playbackIsCurrent = { try { sessionProvider() === session && session.accepts(read.owner) } catch (_: Exception) { false } },
-                permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
+            com.vortx.android.debrid.withProviderSource(sourceCurrent, read.owner.profileID) {
+                playbackResolver.resolve(source, episode, isCurrent = sourceCurrent,
+                    // A handed-off lease outlives its resolve Job and subsequent source loads.
+                    playbackIsCurrent = { try { sessionProvider() === session && session.accepts(read.owner) } catch (_: Exception) { false } },
+                    permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
+            }
         } catch (cancelled: CancellationException) {
             // Resolver retirement is a handled stale selection, not cancellation of its caller.
             // A genuinely cancelled caller or a still-current resolver cancellation stays terminal.
@@ -1812,6 +1813,7 @@ internal class NativeCatalogRepository(
         }
         try {
             currentCoroutineContext().ensureActive()
+            check(playable.providerIsCurrent()) { "Provider changed" }
             return session.owned(read.owner) {
                 requireCurrent()
                 if (binding == null) playable else {

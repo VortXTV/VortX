@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.model.LibraryFilters
 import com.vortx.android.model.LibraryResult
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.library.LibraryGenrePolicy
 import com.vortx.android.ui.library.LibrarySegment
@@ -73,7 +74,7 @@ fun TvLibraryScreen(
     entryFocusRequesters: Map<TvLibraryRoute, FocusRequester> = emptyMap(),
     onSmartCollections: (() -> Unit)? = null,
     onNetworkShares: (() -> Unit)? = null,
-    onDirectResume: (MetaItem) -> Unit = onItem,
+    onRandomPlay: (MetaItem, () -> Boolean) -> Unit = { item, _ -> onItem(item) },
     pickerActive: Boolean = true,
     onLocalResume: (MetaItem) -> Unit = onItem,
 ) {
@@ -97,7 +98,10 @@ fun TvLibraryScreen(
                 if (pickerIsActive) viewModel.randomPickForAction { item -> if (pickerIsActive) onItem(item) }
             },
             onPlay = {
-                if (pickerIsActive) viewModel.randomPickForAction { item -> if (pickerIsActive) onDirectResume(item) }
+                if (pickerIsActive) {
+                    val gesture = captureProviderGesture()
+                    viewModel.randomPickForAction { item -> if (pickerIsActive) onRandomPlay(item, gesture) }
+                }
             },
             modifier = Modifier.fillMaxWidth(),
             tv = true,

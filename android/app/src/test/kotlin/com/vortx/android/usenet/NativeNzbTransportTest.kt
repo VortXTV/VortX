@@ -43,6 +43,21 @@ class NativeNzbTransportTest {
     private val mirrors = listOf("https://one.invalid/nzb?token=SECRET", "https://two.invalid/nzb")
     private val servers = listOf("nntps://user:SECRET@one.invalid:563/4", "nntp://two.invalid:119/3")
 
+    @Test fun operationSnapshotToleratesTheOnlyMemberRetiringAfterTheSizeRead() {
+        // Reproduce the singleton fast path deterministically: a concurrent key set reported one,
+        // then the final completion removed it before the iterator was obtained.
+        val retiring = object : AbstractSet<Int>() {
+            private var live = true
+            override val size: Int get() = if (live) { live = false; 1 } else 0
+            override fun iterator() = emptyList<Int>().iterator()
+        }
+        assertTrue(NativeNzbTransport.operationSnapshot(retiring).isEmpty())
+        val live = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>().apply { addAll(listOf(1, 2)) }
+        val captured = NativeNzbTransport.operationSnapshot(live)
+        live.clear()
+        assertEquals(setOf(1, 2), captured.toSet())
+    }
+
     @Test fun `literal loopback only and mandatory cancellation selector capabilities`() {
         assertEquals("http://127.0.0.1:1234", NativeNzbTransport.localBase("http://127.0.0.1:1234/"))
         for (url in listOf("http://localhost:1234", "http://127.1:1234", "http://[::1]:1234", "https://127.0.0.1:1234",
