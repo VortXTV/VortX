@@ -69,6 +69,9 @@ internal class ProtectedNzbCommands(
     private var retired: Owner? = null
     private var stopped = false
 
+    internal val closed get() = stopped
+    internal val stopPending get() = pendingStop != null
+
     suspend fun start(
         serverHome: String,
         cacheSize: Long,
@@ -203,6 +206,7 @@ internal class ProtectedNzbCommands(
         body: ByteArray,
         requestedBytes: Long? = null,
         freeBytes: () -> Long? = { null },
+        disk: (() -> Pair<Long?, Long?>)? = null,
         isCurrent: () -> Boolean = { true },
     ): Reply? {
         if (body.size > MAX_BODY || !owner.slots.tryAcquire()) return null
@@ -221,8 +225,9 @@ internal class ProtectedNzbCommands(
                         var response = gate.withLock {
                             require(admitted() && payload.size <= MAX_BODY)
                             val control = command("submit", owner).field("route", route.wire)
-                            requestedBytes?.let { control.number("requestedBytes", it) }
-                            freeBytes()?.let { control.number("freeBytes", it) }
+                            val (requested, free) = disk?.invoke() ?: (requestedBytes to freeBytes())
+                            requested?.let { control.number("requestedBytes", it) }
+                            free?.let { control.number("freeBytes", it) }
                             require(admitted())
                             operation.started = nowMs()
                             currentCoroutineContext().ensureActive()
@@ -327,13 +332,14 @@ internal class ProtectedNzbCommands(
                 result.text("code") == "ticket_missing")
     } == true
 
-    suspend fun lookup(owner: Owner, route: Route, body: ByteArray): Reply? {
+    suspend fun lookup(owner: Owner, route: Route, body: ByteArray, isCurrent: () -> Boolean = { true }): Reply? {
         if (body.size > MAX_BODY) return null
         val input = body.copyOf()
         return try {
             owned(owner) {
                 val request = Obj(input)
                 require(request.keys.all { it == "servers" || it == "nzbUrls" || it == "postHashes" })
+                require(isCurrent())
                 val (status, result) = exchange(command("lookup", owner).field("route", route.wire), input).reply()
                 if (status == 200) {
                     require(result.keys == setOf("links", "posts"))
@@ -348,7 +354,8 @@ internal class ProtectedNzbCommands(
     }
 
     /** Acknowledges only this runtime's memory. It never acknowledges durable or legacy deletion. */
-    suspend fun forgetMemory(owner: Owner): Boolean = owned(owner) {
+    suspend fun forgetMemory(owner: Owner, isCurrent: () -> Boolean = { true }): Boolean = owned(owner) {
+        require(isCurrent())
         val ack = exchange(command("forgetMemory", owner))
         ack.keys == setOf("kind", "scope") && ack.text("kind") == "forgotten" && ack.text("scope") == "ownerMemory"
     } == true

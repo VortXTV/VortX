@@ -1076,6 +1076,10 @@ internal class VortxNativeSession private constructor(
             rawHostMerge?.fill(0); rawHostMerge = null; rawHostMergeActive = false
         }
     }
+    /** Only recheck an already admitted owner. Profile and registry invalidation advance revision. */
+    @Synchronized internal fun retainsPlaybackOwner(owner: VortxNativeOwner): Boolean =
+        !closed && !requiresRecovery() && owner.scope == scope && owner.revision == revision && isAccountCurrent()
+
     @Synchronized fun accepts(owner: VortxNativeOwner): Boolean = !closed && !requiresRecovery() && isAccountCurrent() && read().owner == owner
 
     private fun requireCompleteAccountExportRoute(genericReadAvailable: Boolean = false) {

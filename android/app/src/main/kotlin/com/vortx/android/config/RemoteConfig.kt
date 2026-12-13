@@ -69,7 +69,10 @@ object RemoteConfig {
     /** Unrelated config fields never retire an authenticated Source Index context. */
     private fun installSnapshot(next: Snapshot) {
         val changed = snapshot.isFeatureOn("sourceIndex", true) != next.isFeatureOn("sourceIndex", true)
+        val revokeLocal = snapshot.isFeatureOn("protectedUsenetControl", false) &&
+            !next.isFeatureOn("protectedUsenetControl", false)
         snapshot = next
+        if (revokeLocal) com.vortx.android.engine.VortxServer.protectedRuntime?.invalidate()
         // Fence after the visible fact: an authorization issued during the write cannot miss closure.
         if (changed) com.vortx.android.singularity.SourceIndexLifecycle.invalidateDeferred()
     }
