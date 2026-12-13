@@ -1,0 +1,187 @@
+import Foundation
+#if os(macOS)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
+/// How the Apple TV, iPhone, iPad and Mac players use the shared time label helpers. The words and numbers come
+/// from `PlayerTimeLabelCore` (app/SourcesShared/PlayerTimeLabel.swift), the twin of the web and Android helpers;
+/// this file decides when the players read the saved choices, redraw and hand over the playback rate.
+/// Pure decisions, run by scripts/test-player-time-chrome.sh.
+enum PlayerTimeChrome {
+    private typealias Core = PlayerTimeLabelCore
+
+    /// What the label beside the progress bar shows, as Settings and the player saved it on this device.
+    static func storedMode(_ defaults: UserDefaults = .standard) -> PlayerTimeLabelCore.Mode {
+        Core.parseTimeLabelMode(defaults.string(forKey: Core.Keys.timeLabelMode))
+    }
+
+    /// Whether the player controls show the time of day.
+    static func storedShowClock(_ defaults: UserDefaults = .standard) -> Bool {
+        Core.parseShowClock(defaults.object(forKey: Core.Keys.showClock) as? Bool)
+    }
+
+    /// The speed a press and hold plays at.
+    static func storedHoldSpeed(_ defaults: UserDefaults = .standard) -> Double {
+        Core.parseHoldSpeed(defaults.object(forKey: Core.Keys.holdSpeed) as? Double)
+    }
+
+    /// Selecting the label moves it on to the next mode and keeps that choice for next time.
+    @discardableResult
+    static func cycleMode(_ defaults: UserDefaults = .standard) -> PlayerTimeLabelCore.Mode {
+        let next = Core.nextTimeLabelMode(storedMode(defaults))
+        defaults.set(next.rawValue, forKey: Core.Keys.timeLabelMode)
+        return next
+    }
+
+    /// The readout redraws once a second only while it shows a time of day (Ends at or the clock), so Ends at
+    /// keeps moving while the picture is paused and Total or Time left cost nothing extra.
+    static func needsWallClockTick(mode: PlayerTimeLabelCore.Mode, showClock: Bool) -> Bool {
+        mode == .endsAt || showClock
+    }
+
+    /// The label at one moment, at the current playback rate. While the viewer scrubs, pass the preview
+    /// position so Time left and Ends at follow the knob. Nil for a live stream or an unknown duration.
+    static func label(mode: PlayerTimeLabelCore.Mode, position: Double, duration: Double, rate: Double,
+                      segments: [PlayerTimeLabelCore.Segment], nowMs: Int64,
+                      style: PlayerTimeLabelCore.ClockStyle,
+                      localTime: (Int64) -> PlayerTimeLabelCore.LocalClockTime) -> PlayerTimeLabelCore.LabelText? {
+        Core.timeLabel(Core.Input(mode: mode, positionSeconds: position, durationSeconds: duration, rate: rate,
+                                  nowMs: nowMs, segments: segments),
+                       style: style, localTime: localTime)
+    }
+
+    /// The same label in the device's own clock style and time zone.
+    static func deviceLabel(mode: PlayerTimeLabelCore.Mode, position: Double, duration: Double, rate: Double,
+                            segments: [PlayerTimeLabelCore.Segment], now: Date) -> PlayerTimeLabelCore.LabelText? {
+        label(mode: mode, position: position, duration: duration, rate: rate, segments: segments,
+              nowMs: epochMs(now), style: Core.clockStyle(), localTime: { Core.deviceLocalTime($0) })
+    }
+
+    /// The time of day for the clock in the player controls, in the device's own clock style.
+    static func deviceClock(now: Date) -> PlayerTimeLabelCore.SpokenText {
+        Core.clockLabel(nowMs: epochMs(now), style: Core.clockStyle(), localTime: { Core.deviceLocalTime($0) })
+    }
+
+    /// Whole epoch milliseconds, rounded down like the web's Date.now().
+    static func epochMs(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000).rounded(.down))
+    }
+}
+
+/// Press and hold the picture to play at the hold speed; letting go returns to the speed from before the hold.
+/// It never starts where it would surprise: a paused or live picture, while VoiceOver runs (a held finger is how
+/// VoiceOver passes a gesture through), with the controls locked, a menu open or a scrub under way, or when the
+/// viewer already plays at or above the hold speed, so a hold only ever speeds up.
+struct PlayerHoldSpeed: Equatable, Sendable {
+    struct Conditions: Equatable, Sendable {
+        /// The first frame is up, nothing failed and the picture is not paused.
+        var playing: Bool
+        var live: Bool
+        var voiceOverRunning: Bool
+        var locked: Bool
+        var menuOpen: Bool
+        var scrubbing: Bool
+    }
+
+    /// How long a press waits before it holds, the same 450 ms the web player uses.
+    static let pressSeconds = 0.45
+    /// How far a press may wander and still hold, in points.
+    static let allowedMovement = 10.0
+
+    /// The speed before the hold, put back on release.
+    let restoreRate: Double
+    /// The speed the hold plays at.
+    let holdRate: Double
+
+    static func begin(_ conditions: Conditions, currentRate: Double, storedSpeed: Double?) -> PlayerHoldSpeed? {
+        guard conditions.playing, !conditions.live, !conditions.voiceOverRunning, !conditions.locked,
+              !conditions.menuOpen, !conditions.scrubbing else { return nil }
+        let hold = PlayerTimeLabelCore.parseHoldSpeed(storedSpeed)
+        let current = currentRate.isFinite && currentRate > 0 ? currentRate : 1
+        guard hold > current + rateTolerance else { return nil }
+        return PlayerHoldSpeed(restoreRate: current, holdRate: hold)
+    }
+
+    /// The speed to set when the press ends, or nil to leave a speed the viewer picked during the hold alone.
+    func release(currentRate: Double) -> Double? {
+        abs(currentRate - holdRate) <= Self.rateTolerance ? restoreRate : nil
+    }
+
+    /// The pill shown, and announced, while the hold plays faster.
+    var pill: PlayerTimeLabelCore.SpokenText { PlayerTimeLabelCore.holdPill(holdRate) }
+
+    private static let rateTolerance = 0.001
+}
+
+/// Whether the Apple TV bar hides itself now. It stays while paused, so the paused picture keeps its time,
+/// clock and controls in view, and while VoiceOver runs, so a control never disappears while it is spoken.
+/// Back still hides it at any time.
+enum PlayerBarAutoHide {
+    static func hides(shown: Bool, optionsOpen: Bool, loadFailed: Bool, deadlinePassed: Bool,
+                      paused: Bool, voiceOverRunning: Bool) -> Bool {
+        shown && !optionsOpen && !loadFailed && deadlinePassed && !paused && !voiceOverRunning
+    }
+}
+
+/// The Apple TV bar's rows from top to bottom. Up and Down move between them. The time label beside the
+/// progress bar is its own stop between Close and the bar, so Left and Right on the bar keep seeking; Left from
+/// the label goes back to the bar beside it. Live has no bar and no label.
+enum PlayerTVBarRow: Equatable, Sendable {
+    case close, timeLabel, scrub, buttons
+
+    static let leftOfTimeLabel: PlayerTVBarRow = .scrub
+
+    static func vertical(from row: PlayerTVBarRow, direction: Int, live: Bool, labelShown: Bool) -> PlayerTVBarRow {
+        let order: [PlayerTVBarRow] = live ? [.close, .buttons]
+            : labelShown ? [.close, .timeLabel, .scrub, .buttons] : [.close, .scrub, .buttons]
+        guard let at = order.firstIndex(of: row) else {
+            // A stop this layout no longer has (the label on a live stream) moves to the nearest row the way it went.
+            return direction < 0 ? .close : (order.last ?? .buttons)
+        }
+        let next = at + (direction < 0 ? -1 : direction > 0 ? 1 : 0)
+        return order[max(0, min(order.count - 1, next))]
+    }
+}
+
+/// Scroll to seek on a Mac. Over the picture or the bar the wheel or a two finger scroll seeks by the skip step,
+/// up for forward as on the web player. Small trackpad movements add up to a step, turning round starts over,
+/// and one event moves at most one step so a fast fling never races away.
+struct PlayerWheelSeek: Equatable, Sendable {
+    /// Points of scrolling per step, the web player's 100 px.
+    static let distancePerStep = 100.0
+    /// A notched wheel reports lines; a line counts as 40 points, as the web reads a line based wheel.
+    static let pointsPerLine = 40.0
+
+    private(set) var pending = 0.0
+
+    /// AppKit's `scrollingDeltaY` (positive when the wheel turns up) and `hasPreciseScrollingDeltas`. Returns
+    /// 1 to step forward, -1 to step back and 0 to wait for more.
+    mutating func step(scrollingDeltaY: Double, precise: Bool) -> Int {
+        guard scrollingDeltaY.isFinite, scrollingDeltaY != 0 else { return 0 }
+        // The web's wheel delta points the other way: down is positive there.
+        let delta = -scrollingDeltaY * (precise ? 1 : Self.pointsPerLine)
+        let next = (pending < 0) == (delta < 0) ? pending + delta : delta
+        guard abs(next) >= Self.distancePerStep else {
+            pending = next
+            return 0
+        }
+        pending = 0
+        return next < 0 ? 1 : -1
+    }
+}
+
+/// Whether VoiceOver is speaking on this device right now.
+@MainActor
+enum PlayerAssistiveTechnology {
+    static var voiceOverRunning: Bool {
+        #if os(macOS)
+        NSWorkspace.shared.isVoiceOverEnabled
+        #elseif canImport(UIKit)
+        UIAccessibility.isVoiceOverRunning
+        #else
+        false
+        #endif
+    }
+}
