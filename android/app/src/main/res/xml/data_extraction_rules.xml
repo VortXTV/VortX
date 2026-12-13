@@ -55,6 +55,7 @@
         <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
         <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
         <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
+        <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="Downloads" />
@@ -96,5 +97,6 @@
         <exclude domain="sharedpref" path="vortx_prepared_episode_picks.xml" />
         <exclude domain="sharedpref" path="vortx_caption_looks.xml" />
         <exclude domain="sharedpref" path="vortx_track_priorities.xml" />
+        <exclude domain="sharedpref" path="vortx_torrent_order.xml" />
     </device-transfer>
 </data-extraction-rules>

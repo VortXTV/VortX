@@ -63,6 +63,7 @@ fun SourceRow(
     description: String? = null,
     /// What this device remembers about a usenet release ("Unavailable" or "Played fine"), null for none.
     release: String? = null,
+    route: String? = null,
 ) {
     val colors = VortXTheme.colors
     val art = LocalBadgeArt.current
@@ -72,7 +73,7 @@ fun SourceRow(
             .vortxGlassRow()
             .semantics {
                 contentDescription = sourceRowSpokenLabel(addon, title, spokenFacts)
-                stateDescription = sourceRowStateDescription(enabled, cached, pinned, release)
+                stateDescription = sourceRowStateDescription(enabled, cached, pinned, release) + route?.let { ", " + it }.orEmpty()
             }
             .then(
                 if (onLongClick != null) {
@@ -102,6 +103,7 @@ fun SourceRow(
                 else quality?.let { SourceBadge(art, "quality", it, spokenByRow = spokenFacts != null) }
                 Badge(addon)
                 if (isTorrent) Badge("Torrent")
+                route?.let { Badge(it) }
                 // DET-8: the instant-from-cache badge, cream on the accent tint so it reads as the decisive signal.
                 if (cached) {
                     if (art == null) Badge("⚡ Cached", style = BadgeStyle.Status)

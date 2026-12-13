@@ -164,7 +164,11 @@ internal class DebridCoordinator(
 
     /// A cache-check hit: which provider has the hash cached, plus the cached file list. Mirrors the Apple
     /// `cacheCheck` return `(service, files)`.
-    data class CacheHit(val service: DebridService, val files: List<DebridResolver.DebridFile>)
+    data class CacheHit(
+        val service: DebridService,
+        val files: List<DebridResolver.DebridFile>,
+        val confirmed: Set<DebridService> = setOf(service),
+    )
 
     /// The winning ([ref]) of a failover race PAIRED with the [candidate] it resolved from, so the caller can
     /// wire the engine / headers off the exact winning source. Mirrors the Apple `(ref, stream)`.
@@ -232,14 +236,8 @@ internal class DebridCoordinator(
             collected
         }
 
-        val out = LinkedHashMap<String, CacheHit>()
-        for (service in DebridService.entries) {
-            val map = maps[service] ?: continue
-            for ((hash, files) in map) {
-                if (files.isNotEmpty() && !out.containsKey(hash)) out[hash] = CacheHit(service, files)
-            }
-        }
-        return out.takeIf { keys.isCurrent(owner) }.orEmpty()
+        val hits = mergeTorrentCacheHits(hashes, maps)
+        return hits.takeIf { keys.isCurrent(owner) }.orEmpty()
     }
 
     /// Which of [nzbMd5s] the user's TorBox usenet account has cached (drives the usenet cache badge). The

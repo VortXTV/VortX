@@ -138,7 +138,8 @@ fun TvSourceList(
     playbackPending: Boolean = false,
     /** TorBox waits by release key; each shows under its source row. */
     torBoxWaits: TorBoxWaitRows = TorBoxWaitRows.NONE,
-) = CompositionLocalProvider(LocalTorBoxWaitRows provides torBoxWaits) {
+    torrentLabel: (StreamSource) -> String? = { null },
+) = CompositionLocalProvider(LocalTorBoxWaitRows provides torBoxWaits, LocalTorrentLabel provides torrentLabel) {
     when (val s = streamsState) {
         is UiState.Loading -> Text(
             text = "Finding sources…",
@@ -552,6 +553,7 @@ private fun TvSourceResultsList(
     }
 }
 
+private val LocalTorrentLabel = staticCompositionLocalOf<(StreamSource) -> String?> { { null } }
 /// The TorBox waits the rows below show, provided once by [TvSourceList].
 private val LocalTorBoxWaitRows = staticCompositionLocalOf { TorBoxWaitRows.NONE }
 
@@ -715,7 +717,7 @@ private fun TvBestSourceRow(source: StreamSource, enabled: Boolean, onPlay: () -
             Icon(imageVector = VortXIcons.playFill, contentDescription = null)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Watch Now",
+                    text = LocalTorrentLabel.current(source)?.let { "Watch Now · " + it } ?: "Watch Now",
                     style = VortXTheme.type.eyebrow,
                     maxLines = 1,
                 )
@@ -941,7 +943,9 @@ private fun TvSourceDepthRow(
     val spokenLabel = remember(source, facts) {
         sourceRowSpokenLabel(source.addon, sourceAuthoredText(source.title, source.description), StreamRanking.spokenRowFacts(facts))
     }
+    val route = LocalTorrentLabel.current(source)
     val spokenState = listOfNotNull(
+        route,
         "Instant".takeIf { cached },
         "Pinned".takeIf { pinned },
         release?.let(::sourceRowSpokenRelease),
@@ -1025,6 +1029,7 @@ private fun TvSourceDepthRow(
                         )
                     }
                 }
+                route?.let { Text(it, style = VortXTheme.type.label, maxLines = 1) }
                 // Ranker-derived badges: the remembered usenet release, the Cached "Instant" mark, a Pinned mark,
                 // the range and audio pills (or a plain junk word), then the quiet facts tail (class, codec, Direct,
                 // language codes). It wraps inside the row, so the couch pane never scrolls a badge strip inside a

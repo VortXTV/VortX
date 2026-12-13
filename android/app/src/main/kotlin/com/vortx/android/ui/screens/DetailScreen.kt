@@ -85,6 +85,7 @@ import coil3.compose.AsyncImage
 import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.TraktManualCheckInAction
 import com.vortx.android.ui.components.TraktRatingAction
+import com.vortx.android.ui.components.rememberTorrentLabels
 import com.vortx.android.VortXApplication
 import com.vortx.android.catalog.AddonSimilarClient
 import com.vortx.android.catalog.CollectionClient
@@ -238,6 +239,7 @@ fun DetailScreen(
     val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
     val cacheDisplayRevision by DebridKeys.credentialRevision.collectAsStateWithLifecycle()
+    val torrentLabel = rememberTorrentLabels(viewModel, cacheDisplayRevision)
     val watchlisted by viewModel.watchlisted.collectAsStateWithLifecycle()
     val randomEpisodePick by viewModel.randomEpisodePickState.collectAsStateWithLifecycle()
     // DET meta recovery: a non-`tt` catalog id nothing could resolve shows the terminal "Details
@@ -709,6 +711,9 @@ fun DetailScreen(
                             beginUnqueuedPlayback { viewModel.playTrailer() }
                         },
                     )
+                    viewModel.bestSource()?.let(torrentLabel)?.let { route ->
+                        Text(route, style = VortXTheme.type.label, modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge))
+                    }
                     if (m.data.type == MediaType.SERIES) {
                         RandomEpisodePickControls(
                             state = randomEpisodePick,
@@ -805,6 +810,7 @@ fun DetailScreen(
                             SourceBadgeList(tv = false, playbackPending = autoWatch || playback is Playback.Ready) {
                                 SourcesSection(
                                     state = streamsState,
+                                    torrentLabel = torrentLabel,
                                     releases = releaseMemory,
                                     quickFilterScope = viewModel to selectedEpisodeId,
                                     currentCacheRevision = maxOf(cacheDisplayRevision, DebridKeys.credentialRevision.value),
@@ -2294,6 +2300,7 @@ private val sourceSortOptions: List<Pair<String, String>> = listOf(
 @Composable
 private fun SourcesSection(
     state: UiState<List<StreamGroup>>,
+    torrentLabel: (StreamSource) -> String?,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
@@ -2583,6 +2590,7 @@ private fun SourcesSection(
                             val rowMenuIdentity = sourceRowMenuIdentity(group, source)
                             StreamRowWithPinMenu(
                                 source = source,
+                                route = torrentLabel(source),
                                 facts = facts,
                                 release = StreamRanking.releaseLabel(source, releases),
                                 pinned = pinned,
@@ -2678,6 +2686,7 @@ private fun SourceGroupHeader(addon: String, count: Int, collapsed: Boolean, onT
 @Composable
 private fun StreamRowWithPinMenu(
     source: StreamSource,
+    route: String?,
     facts: SourceRowFacts,
     // What this device remembers about the usenet release, read by the caller from the list state it renders.
     release: String?,
@@ -2700,6 +2709,7 @@ private fun StreamRowWithPinMenu(
     Box {
         SourceRow(
             addon = source.addon,
+            route = route,
             title = source.title,
             description = source.description,
             quality = facts.quality,

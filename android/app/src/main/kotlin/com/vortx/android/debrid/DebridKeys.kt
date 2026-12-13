@@ -607,6 +607,22 @@ class DebridKeys private constructor(
         owner: DebridOwnerToken,
     ): Boolean = key(service, owner).isNotEmpty()
 
+    /** Read all configured service names from a single current vault observation. Null is unknown,
+     *  distinct from a healthy account with no configured services. Never expose a key to the UI. */
+    internal fun torrentServices(owner: DebridOwnerToken): Pair<Long, List<DebridService>>? {
+        // A signed-out owner has no authenticated credential revision and cannot claim Play.
+        val account = owner.nativeAccount() ?: return null
+        if (!isCurrent(owner)) return null
+        if (!nativeMode) {
+            val revision = currentCredentialRevision()
+            val services = configuredServices(owner)
+            return (revision to services).takeIf { revision >= 0 && isCurrent(owner) && currentCredentialRevision() == revision }
+        }
+        val read = NativeProviderAccess.read(DebridService.entries.map { it.id }.toSet(), account) ?: return null
+        if (read.owner != account || read.revision < 0 || !isCurrent(owner)) return null
+        return read.revision to DebridService.entries.filter { !read.values[it.id].isNullOrEmpty() }
+    }
+
     internal fun configuredServices(owner: DebridOwnerToken): List<DebridService> {
         if (!isCurrent(owner)) return emptyList()
         adoptLegacyForFirstOwner(owner)

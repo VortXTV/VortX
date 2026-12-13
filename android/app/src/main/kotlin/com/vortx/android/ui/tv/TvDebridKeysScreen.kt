@@ -54,6 +54,7 @@ import androidx.tv.material3.LocalContentColor
 import androidx.tv.material3.Surface
 import com.vortx.android.R
 import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.ui.components.TorrentCacheOrderEditor
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.ui.screens.editorStatus
@@ -105,6 +106,7 @@ internal fun TvDebridKeysScreen(
                 )
             }
         }
+        item { TorrentCacheOrderEditor(keys, renderedOwner, tv = true) }
         DebridService.entries.forEach { service ->
             item(key = service.id) {
                 val initialState = remember(access, renderedIdentity, service) {

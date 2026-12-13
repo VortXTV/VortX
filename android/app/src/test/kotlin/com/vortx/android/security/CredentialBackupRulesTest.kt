@@ -60,6 +60,15 @@ class CredentialBackupRulesTest {
         assertFalse(settings in excludes(xml, parentTag = "device-transfer"))
     }
 
+    @Test
+    fun theViewerTorrentPriorityNeverTravelsInAnOsBackupOrTransfer() {
+        val file = com.vortx.android.debrid.TorrentCacheOrder.PREFS_FILE + ".xml"
+        val xml = readXml("data_extraction_rules.xml")
+        assertTrue(file in excludes(readXml("backup_rules.xml"), parentTag = "full-backup-content"))
+        assertTrue(file in excludes(xml, parentTag = "cloud-backup"))
+        assertTrue(file in excludes(xml, parentTag = "device-transfer"))
+    }
+
     private fun readXml(name: String): Element {
         val candidates = listOf(
             File("src/main/res/xml/$name"),
@@ -125,6 +134,7 @@ class CredentialBackupRulesTest {
             // The active viewer's local caption looks and accessibility priorities.
             "vortx_caption_looks.xml",
             "vortx_track_priorities.xml",
+            "vortx_torrent_order.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles
