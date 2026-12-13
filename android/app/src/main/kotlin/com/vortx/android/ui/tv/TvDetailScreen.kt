@@ -70,7 +70,10 @@ import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
 import com.vortx.android.ui.screens.launchDetailShare
 import com.vortx.android.ui.screens.resolvedDetailPlayback
+import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
+import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.TraktManualCheckInAction
+import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import com.vortx.android.ui.viewmodel.DetailViewModel
@@ -421,6 +424,14 @@ private fun TvDetailContent(
             movieCollection = CollectionClient.collection(detail.id, isSeries = false)
         }
     }
+    // Title language chips ("Also available in"), Apple TV's row: worked out before the person overlay can take
+    // the page so opening a cast member does not throw the row away.
+    val titleLanguageChips = rememberTitleLanguageChips(
+        titleId = detail.id,
+        isSeries = detail.type == MediaType.SERIES,
+        groups = (streamsState as? UiState.Success)?.data,
+        limit = TITLE_LANGUAGE_CHIPS_TV_LIMIT,
+    )
 
     val scrollState = rememberScrollState()
 
@@ -716,6 +727,14 @@ private fun TvDetailContent(
                     modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.xs),
                 )
             }
+
+            // Title language chips ("Also available in"), with the other title facts beneath the hero band. Display
+            // only: the row adds no D-pad stop, and TalkBack reads it as one line.
+            TitleLanguageChipRow(
+                chips = titleLanguageChips,
+                tv = true,
+                modifier = Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.sm),
+            )
 
             // A series gains a focusable season picker + episode rail beneath the hero. Choosing an episode
             // selects it (loading its sources up top) and scrolls back to the hero where Watch/Resume now
