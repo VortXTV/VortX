@@ -1,5 +1,6 @@
 import type Hls from "hls.js";
 import { icon } from "./icons";
+import { chapterAt, createKeySeek } from "./playerSeek";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
 import { getSettings, onSettingsChange, updateSettings } from "./settings";
@@ -95,6 +96,7 @@ export interface SkipSegment {
 export interface PlayerControlsCtx {
   title: string;
   skipStep: number;
+  canSeek?: () => boolean;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
   /** Show a Next Episode affordance (series with a following episode). */
@@ -116,6 +118,7 @@ export interface PlayerControlsCtx {
 }
 
 export interface PlayerController {
+  seekKey(event: KeyboardEvent, delta: number): boolean;
   /** Wire the Quality + Audio-track menus from an hls.js instance (call once it exists; null for direct). */
   setHls(hls: Hls | null): void;
   /** Rebuild the Subtitles menu from the video's current text tracks (call after tracks are added). */
@@ -184,7 +187,10 @@ function menuItems(rows: Array<{ label: string; value: string; active: boolean }
 export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: PlayerControlsCtx): PlayerController {
   let hls: Hls | null = null;
   let hideTimer = 0;
-  let scrubbing = false;
+  let scrubPointer: number | null = null;
+  let previewTime: number | null = null;
+  let previewSource: string | undefined;
+  let disposed = false;
   let openMenu: "settings" | "subs" | null = null;
   let sleepTimer = 0;
   let sleepMins = 0;
@@ -235,7 +241,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-bottom">
         <div class="pl-seek" id="pl-seek" role="slider" tabindex="0" aria-label="Seek" aria-keyshortcuts="ArrowLeft ArrowRight" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" title="Seek (Left/Right Arrow)">
           <div class="pl-seek-track"><div class="pl-seek-buffered" id="pl-buffered"></div><div class="pl-seek-played" id="pl-played"></div><div class="pl-seek-handle" id="pl-handle"></div></div>
-          <div class="pl-seek-tip" id="pl-tip" aria-hidden="true">0:00</div>
+          <div class="pl-seek-tip" id="pl-tip" aria-hidden="true" style="max-width:100%;overflow:hidden;text-overflow:ellipsis">0:00</div>
         </div>
         <div class="pl-bar">
           <button class="pl-icon" id="pl-play" aria-label="Play/pause" aria-keyshortcuts="Space K" title="Play/pause (Space/K)"></button>
@@ -260,6 +266,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>
       <div class="pl-timing-notice" id="pl-timing-notice" role="status" aria-live="polite" hidden></div>
       <div class="pl-rate-pill" id="pl-rate" aria-hidden="true" style="position:absolute;top:4.5rem;left:50%;transform:translateX(-50%);z-index:5;padding:0.4rem 0.9rem;border-radius:999px;background:rgba(20,18,16,0.92);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:0.9rem;font-variant-numeric:tabular-nums;pointer-events:none" hidden></div>
+      <div id="pl-seek-status" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap"></div>
       <div id="pl-rate-status" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap"></div>
       ${ctx.onSubtitleFile ? '<input class="pl-subfile" id="pl-subfile" type="file" hidden tabindex="-1" aria-hidden="true">' : ""}`;
   host.appendChild(stageRoot);
@@ -269,11 +276,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => host.querySelector<T>("#" + id);
   const stage = $("pl-stage")!;
+  // OK launches from a still-mounted button on TV. Start on a neutral surface so the next key
+  // reaches playback, while buttons and sliders keep their own keys when focused deliberately.
+  stage.tabIndex = -1;
+  stage.setAttribute("role", "group");
+  stage.setAttribute("aria-labelledby", "pl-title");
   const seek = $("pl-seek")!;
   const played = $("pl-played")!;
   const buffered = $("pl-buffered")!;
   const handle = $("pl-handle")!;
   const tip = $("pl-tip")!;
+  const seekStatus = $("pl-seek-status")!;
   const settingsMenu = $("pl-menu-settings")!;
   const subsMenu = $("pl-menu-subs")!;
   const earBar = $("pl-earbar")!;
@@ -320,45 +333,104 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   $("pl-rew")!.addEventListener("click", () => (video.currentTime = Math.max(0, video.currentTime - ctx.skipStep)));
   $("pl-ff")!.addEventListener("click", () => (video.currentTime = Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep)));
 
-  // ---- seek (played + buffered + drag + hover tip) ----
-  const pctFromEvent = (clientX: number) => {
-    const r = seek.getBoundingClientRect();
-    return Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+  // ---- seek (preview locally, commit only on release) ----
+  const canSeek = () => !disposed && stage.isConnected && video.isConnected !== false && !document.hidden && !openMenu &&
+    (previewTime === null || previewSource === video.src) &&
+    earBar.hidden && $("pl-still")?.hidden !== false && (ctx.canSeek?.() ?? true);
+  const pointerTime = (clientX: number) => {
+    const { width, left } = seek.getBoundingClientRect();
+    const fraction = (clientX - left) / width;
+    const d = video.duration;
+    return width > 0 && Number.isFinite(fraction) && Number.isFinite(d) && d > 0
+      ? Math.min(1, Math.max(0, fraction)) * d : null;
   };
   const renderProgress = () => {
     const d = video.duration;
-    if (!isFinite(d) || d <= 0) return;
-    played.style.width = `${(video.currentTime / d) * 100}%`;
-    handle.style.left = `${(video.currentTime / d) * 100}%`;
+    if (!isFinite(d) || d <= 0) {
+      played.style.width = handle.style.left = buffered.style.width = "0%";
+      seek.setAttribute("aria-valuemax", "0");
+      seek.setAttribute("aria-valuenow", "0");
+      seek.removeAttribute("aria-valuetext");
+      return;
+    }
+    const time = previewTime ?? video.currentTime;
+    played.style.width = `${(time / d) * 100}%`;
+    handle.style.left = played.style.width;
     let end = 0;
     for (let i = 0; i < video.buffered.length; i++) {
       if (video.buffered.start(i) <= video.currentTime) end = Math.max(end, video.buffered.end(i));
     }
     buffered.style.width = `${(end / d) * 100}%`;
     seek.setAttribute("aria-valuemax", String(Math.floor(d)));
-    seek.setAttribute("aria-valuenow", String(Math.floor(video.currentTime)));
-    seek.setAttribute("aria-valuetext", fmt(video.currentTime));
+    seek.setAttribute("aria-valuenow", String(Math.floor(time)));
+    seek.setAttribute("aria-valuetext", previewTime === null ? fmt(time) : `Preview ${tip.textContent}`);
   };
-  const seekTo = (clientX: number) => {
-    const d = video.duration;
-    if (isFinite(d) && d > 0) video.currentTime = pctFromEvent(clientX) * d;
+  const showTip = (time: number) => {
+    const segment = skipSegments.find(s => time >= s.start && time < s.end);
+    const label = chapterAt(video, time) || (segment ? skipLabel(segment.kind).replace(/^Skip /, "") : "");
+    const fraction = time / video.duration;
+    setText(tip, label ? `${fmt(time)} · ${label}` : fmt(time));
+    tip.style.left = `${fraction * 100}%`;
+    tip.style.transform = `translateX(-${fraction * 100}%)`;
   };
+  const preview = (time: number | null) => {
+    if (previewTime === null && time !== null) previewSource = video.src;
+    previewTime = time;
+    if (time !== null) {
+      window.clearTimeout(hideTimer);
+      showTip(time);
+    } else {
+      previewSource = undefined;
+      setText(tip, fmt(video.currentTime));
+      if (!disposed) show();
+    }
+    setText(seekStatus, time !== null && document.activeElement !== seek ? `Preview ${tip.textContent}` : "");
+    tip.style.opacity = time === null ? "" : "1";
+    renderProgress();
+  };
+  const keys = createKeySeek(video, () => scrubPointer === null && canSeek(), preview);
+  function cancelSeek(): boolean {
+    if (scrubPointer === null) return keys.cancel();
+    const pointer = scrubPointer;
+    scrubPointer = null;
+    if (seek.hasPointerCapture?.(pointer)) seek.releasePointerCapture(pointer);
+    preview(null);
+    return true;
+  }
   seek.addEventListener("pointerdown", (e) => {
-    scrubbing = true;
-    seek.setPointerCapture(e.pointerId);
-    seekTo(e.clientX);
+    if (e.button !== 0 || e.isPrimary === false || scrubPointer !== null || !canSeek()) return;
+    const time = pointerTime(e.clientX);
+    if (time === null) return;
+    keys.cancel();
+    try { seek.setPointerCapture(e.pointerId); } catch { return; }
+    scrubPointer = e.pointerId;
+    preview(time);
   });
   seek.addEventListener("pointermove", (e) => {
-    const d = video.duration;
-    if (isFinite(d) && d > 0) {
-      tip.textContent = fmt(pctFromEvent(e.clientX) * d);
-      tip.style.left = `${pctFromEvent(e.clientX) * 100}%`;
-    }
-    if (scrubbing) seekTo(e.clientX);
+    if (scrubPointer !== null && e.pointerId !== scrubPointer) return;
+    const time = pointerTime(e.clientX);
+    if (time === null || !canSeek()) { cancelSeek(); return; }
+    if (scrubPointer !== null) preview(time);
+    else if (previewTime === null) showTip(time);
   });
-  const endScrub = () => (scrubbing = false);
-  seek.addEventListener("pointerup", endScrub);
-  seek.addEventListener("pointercancel", endScrub);
+  seek.addEventListener("pointerup", (e) => {
+    if (e.pointerId !== scrubPointer) return;
+    const time = pointerTime(e.clientX);
+    scrubPointer = null;
+    if (time !== null && canSeek() && seek.hasPointerCapture?.(e.pointerId) !== false) video.currentTime = time;
+    preview(null);
+  });
+  const lost = (e: PointerEvent) => { if (e.pointerId === scrubPointer) cancelSeek(); };
+  seek.addEventListener("pointercancel", lost);
+  seek.addEventListener("lostpointercapture", lost);
+  const outsideSeek = (e: Event) => { if (!seek.contains(e.target as Node)) cancelSeek(); };
+  stage.addEventListener("click", outsideSeek, true);
+  document.addEventListener("focusin", outsideSeek);
+  window.addEventListener?.("blur", cancelSeek);
+  window.addEventListener?.("pagehide", cancelSeek);
+  document.addEventListener("visibilitychange", cancelSeek);
+  const cancelSeekEvents = ["emptied", "seeking", "ended", "loadstart", "durationchange"];
+  for (const event of cancelSeekEvents) video.addEventListener(event, cancelSeek);
 
   // ---- volume ----
   const volSlider = $<HTMLInputElement>("pl-vol")!;
@@ -491,7 +563,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       position: t,
       duration: video.duration,
       playbackActive: playbackActive(),
-      delaySeconds: getSettings().autoSkipDelaySeconds,
+      // Follow the actual segment on screen, but never auto-seek underneath the preview.
+      delaySeconds: previewTime === null ? getSettings().autoSkipDelaySeconds : 0,
     });
     keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
@@ -557,6 +630,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     pause: () => video.pause(),
     resume: () => void video.play().catch(() => undefined),
     show: (reason) => {
+      cancelSeek();
       const text = $("pl-still-text");
       if (text) setText(text, STILL_WATCHING_COPY[reason]);
       if (stillDialog) stillDialog.hidden = false;
@@ -743,6 +817,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // The innermost open surface closes first instead of the whole player: the ear bar, then a Timing view inside
   // the Subtitles menu, then a menu, then a running automatic skip countdown.
   const dismissSurface = (): boolean => {
+    if (cancelSeek()) return true;
     if (timing.escape()) return true;
     if (!openMenu) return cancelCountdown();
     closeMenus();
@@ -967,7 +1042,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const show = () => {
     stage.classList.remove("pl-hidden");
     window.clearTimeout(hideTimer);
-    if (!video.paused && !openMenu) hideTimer = window.setTimeout(() => stage.classList.add("pl-hidden"), HIDE_AFTER_MS);
+    if (!video.paused && !openMenu && previewTime === null) hideTimer = window.setTimeout(() => stage.classList.add("pl-hidden"), HIDE_AFTER_MS);
   };
   stage.addEventListener("pointermove", show);
   stage.addEventListener("pointerdown", show);
@@ -1084,6 +1159,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const { total, step } = wheelStep(seekWheel, e.deltaY * scale);
     seekWheel = total;
     if (step !== 0 && Number.isFinite(video.duration)) {
+      cancelSeek();
       video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + step * ctx.skipStep));
     }
     show();
@@ -1097,7 +1173,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   // ---- bind video events ----
   const onTime = () => {
-    if (!scrubbing) renderProgress();
+    if (previewTime !== null && !canSeek()) cancelSeek();
+    if (previewTime === null) renderProgress();
     renderTime();
     renderSkip();
   };
@@ -1135,8 +1212,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   renderClock();
   scheduleClockTick();
   show();
+  if (stage.isConnected && !host.contains(document.activeElement)) stage.focus({ preventScroll: true });
 
   return {
+    seekKey: keys.press,
     setHls(next: Hls | null) {
       hls = next;
       if (openMenu === "settings") buildSettingsMenu();
@@ -1177,6 +1256,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       renderTime(); // the credits time comes from the same segments
     },
     dispose() {
+      disposed = true;
+      cancelSeek();
+      keys.dispose();
+      stage.removeEventListener("click", outsideSeek, true);
+      for (const event of cancelSeekEvents) video.removeEventListener(event, cancelSeek);
+      document.removeEventListener("focusin", outsideSeek);
+      window.removeEventListener?.("blur", cancelSeek);
+      window.removeEventListener?.("pagehide", cancelSeek);
+      document.removeEventListener("visibilitychange", cancelSeek);
       window.clearTimeout(hideTimer);
       window.clearTimeout(sleepTimer);
       window.clearTimeout(tapTimer);

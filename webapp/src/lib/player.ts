@@ -193,6 +193,7 @@ function teardownMedia(host: HTMLElement | null): void {
 let sessionFallbacks: string[] = [];
 let sessionIndex = 0;
 let sessionTitle = "";
+let playerLauncher: HTMLElement | null = null;
 let sessionOptions: PlayOptions = {};
 let sessionProgressAdmission: () => boolean = () => true;
 // The play's start from a link (PlayOptions.startSeconds) until a source of this play loads, then null.
@@ -221,6 +222,12 @@ let sourceGen = 0;
 export async function play(url: string, title: string, opts: PlayOptions = {}): Promise<void> {
   const host = el(PLAYER_HOST_ID);
   if (!host) return;
+  // Keep the original launcher through fallback sources and automatic episode changes.
+  if (host.classList.contains("hidden")) {
+    const active = document.activeElement;
+    playerLauncher = active instanceof HTMLElement && active !== document.body && active.isConnected &&
+      !host.contains(active) ? active : null;
+  }
   // Start a new session: this invalidates any previous play() still awaiting its hls.js import, and tears
   // the old session down so switching source (or re-opening) never leaks the prior hls worker, listeners,
   // or a still-decoding <video>.
@@ -350,6 +357,7 @@ async function mountAndLoad(
   } : undefined;
   controller = mountControls(host, vid, {
     title,
+    canSeek: ownsPlay,
     skipStep: getSettings().skipStep,
     skipSegments: opts.skipSegments ?? [],
     hasNextEpisode: !!opts.onNextEpisode,
@@ -884,7 +892,7 @@ const KEYBOARD_SEEK_SECONDS = 10;
 function keyboardShortcutKey(e: KeyboardEvent): string {
   if (e.key === " ") return "Space";
   if (typeof e.key === "string" && e.key.length === 1) return e.key.toLowerCase();
-  return e.code;
+  return e.code || e.key;
 }
 
 /** A player menu or the subtitle ear bar is open: playback shortcuts wait until it closes. */
@@ -940,18 +948,15 @@ function wireKeyboard(
         break;
       case "j":
       case "KeyJ":
-        video.currentTime = Math.max(0, video.currentTime - KEYBOARD_SEEK_SECONDS);
-        break;
       case "l":
       case "KeyL":
-        video.currentTime = Math.min(video.duration || Infinity, video.currentTime + KEYBOARD_SEEK_SECONDS);
-        break;
       case "ArrowLeft":
-        video.currentTime = Math.max(0, video.currentTime - getSettings().skipStep);
+      case "ArrowRight": {
+        const step = shortcut.startsWith("Arrow") ? getSettings().skipStep : KEYBOARD_SEEK_SECONDS;
+        const back = shortcut === "ArrowLeft" || shortcut === "j" || shortcut === "KeyJ";
+        handled = controller?.seekKey(e, back ? -step : step) ?? false;
         break;
-      case "ArrowRight":
-        video.currentTime = Math.min(video.duration || Infinity, video.currentTime + getSettings().skipStep);
-        break;
+      }
       case "ArrowUp":
         changeVolume(video, 0.1);
         break;
@@ -1559,12 +1564,16 @@ function showError(host: HTMLElement, message: string): void {
  *  desktop native session, which shares this host, so route changes and Escape stop mpv too. */
 export function close(): void {
   if (nativePlaybackOwned()) releaseNative();
+  const host = el(PLAYER_HOST_ID);
+  const launcher = playerLauncher;
+  playerLauncher = null;
+  const restoreFocus = launcher?.isConnected && host?.contains(document.activeElement) &&
+    sessionProgressAdmission() && (sessionOptions.continuity?.current() ?? true);
   playToken++; // invalidate any play() still awaiting its hls.js import
   sourceGen++; // a retired video can still emit errors or finish a silent-audio probe
   sessionFallbacks = [];
   sessionIndex = 0;
   sessionOptions = {};
-  const host = el(PLAYER_HOST_ID);
   teardownMedia(host);
   endSessionMemory();
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
@@ -1572,6 +1581,9 @@ export function close(): void {
     host.innerHTML = "";
     host.classList.add("hidden");
     host.setAttribute("aria-hidden", "true");
+  }
+  if (restoreFocus && launcher.isConnected && !launcher.closest('[hidden], .hidden, [disabled], [inert], [aria-hidden="true"]')) {
+    launcher.focus({ preventScroll: true });
   }
 }
 

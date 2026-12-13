@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { createFakeDom, keydown } from "./fixtures/fakeDom.mjs";
+import { createKeySeek } from "./playerSeek.ts";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
-const state = globalThis.__playerSourceFence = { gate: deferred(), importStarted: false, instances: [], controls: [], popupOpen: false };
+const state = globalThis.__playerSourceFence = { createKeySeek, gate: deferred(), importStarted: false, instances: [], controls: [], popupOpen: false };
 const hlsMock = `
   const state = globalThis.__playerSourceFence;
   state.importStarted = true; await state.gate.promise;
@@ -29,7 +30,8 @@ const mocks = {
   "./nativePlayer": "export const releaseNative = () => {};",
   "./subtitleTimingStore": "export const timingKey = () => null; export const loadTiming = () => null; export const saveTiming = () => {};",
   "./playerControls": `export function mountControls(host, video, ctx) {
-    const control = { ctx, video, hls: undefined, disposed: false, setHls(value) { this.hls = value; }, dispose() { this.disposed = true; }, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {}, consumeAutoMuted() { return false; }, toast() {}, timingNotice() {}, notice() {}, setSkipSegments() {},
+    const keys = globalThis.__playerSourceFence.createKeySeek(video, ctx.canSeek, () => {});
+    const control = { ctx, video, seekKey: keys.press, hls: undefined, disposed: false, setHls(value) { this.hls = value; }, dispose() { keys.dispose(); this.disposed = true; }, refreshSubtitles() {}, setTimingStatus() {}, setAutoMuted() {}, consumeAutoMuted() { return false; }, toast() {}, timingNotice() {}, notice() {}, setSkipSegments() {},
       // Stands in for the live controls' own dismissSurface: the timing surface tests mount real controls.
       dismissSurface() { return globalThis.__playerSourceFence.dismissSurface?.() ?? false; } };
     globalThis.__playerSourceFence.controls.push(control); return control;
@@ -121,6 +123,18 @@ function pressKey(code, options = {}) {
   return event;
 }
 
+// The shortcut stays a preview until release and the end of the tap window.
+function releaseSeek(key) {
+  const original = window.setTimeout;
+  let settle;
+  try {
+    window.setTimeout = (fn, ms) => { assert.equal(ms, 200); settle = fn; return 0; };
+    document.dispatchEvent(document.body ? new FakeEvent("keyup", { key }) : Object.assign(new Event("keyup"), { key }));
+  } finally { window.setTimeout = original; }
+  assert.equal(typeof settle, "function");
+  settle();
+}
+
 test("C uses the exact preferred language, toggles a matching track off, and leaves unmatched tracks alone", async () => {
   state.preferredSubtitleLanguage = "fr-CA";
   await player.play("https://media.test/shortcuts.mp4", "Shortcuts");
@@ -192,12 +206,20 @@ test("common player shortcuts use current controls, guard focused controls, and 
 
   video.currentTime = 50;
   assert.equal(pressKey("KeyJ", { key: "j" }).defaultPrevented, true);
+  assert.equal(video.currentTime, 50);
+  releaseSeek("j");
   assert.equal(video.currentTime, 40);
   assert.equal(pressKey("KeyL", { key: "l" }).defaultPrevented, true);
+  assert.equal(video.currentTime, 40);
+  releaseSeek("l");
   assert.equal(video.currentTime, 50);
   assert.equal(pressKey("ArrowLeft").defaultPrevented, true);
+  assert.equal(video.currentTime, 50);
+  releaseSeek("ArrowLeft");
   assert.equal(video.currentTime, 40);
   assert.equal(pressKey("ArrowRight").defaultPrevented, true);
+  assert.equal(video.currentTime, 40);
+  releaseSeek("ArrowRight");
   assert.equal(video.currentTime, 50);
 
   video.volume = 0;
@@ -388,6 +410,7 @@ test("Escape inside the line picker or the ear bar closes only that surface and 
     press("Escape", dom.document.body);
     assert.equal(reached.global, 1, "with nothing open, Escape still reaches the global handler");
     press("j", dom.document.body);
+    releaseSeek("j");
     assert.equal(video.currentTime, 60, "and the shortcuts work again");
   });
 });
