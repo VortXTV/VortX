@@ -41,6 +41,10 @@ struct SettingsView: View {
     // Per-tab bar visibility (#117): the four hideable tabs, one key each (TabBarPrefs). Home,
     // Add-ons, and Settings have no toggle so the app can never lose its anchor or this screen.
     @AppStorage(TabBarPrefs.hideLive) private var hideLiveTab = false
+    // Ambient screen (AmbientIdle): this television only, off until turned on.
+    @AppStorage(AmbientIdle.enabledKey) private var ambientEnabled = AmbientIdle.enabledDefault
+    @AppStorage(AmbientIdle.delayKey) private var ambientDelayMinutes = AmbientIdle.delayDefaultMinutes
+    @AppStorage(AmbientIdle.genericArtKey) private var ambientGenericArt = AmbientIdle.genericArtDefault
     @AppStorage(TabBarPrefs.hideDiscover) private var hideDiscoverTab = false
     @AppStorage(TabBarPrefs.hideLibrary) private var hideLibraryTab = false
     @AppStorage(TabBarPrefs.hideSearch) private var hideSearchTab = false
@@ -1038,6 +1042,8 @@ struct SettingsView: View {
 
             topShelfSettings
 
+            ambientSettings
+
             choiceRow(String(localized: "Collections on Home"), [("1", "Show"), ("0", "Hide")],
                       selection: Binding(get: { catalogPrefs.showCollectionsHome ? "1" : "0" }, set: { catalogPrefs.showCollectionsHome = ($0 == "1") }))
             choiceRow(String(localized: "Collections on Discover"), [("1", "Show"), ("0", "Hide")],
@@ -1147,6 +1153,25 @@ struct SettingsView: View {
     /// `@AppStorage` writes through synchronously, so the publish reads the value just set.
     ///
     /// VortX Lite ships no Top Shelf extension, so it shows one line saying so instead of controls that do nothing.
+    /// Settings > Appearance > Ambient screen. All three choices stay on this Apple TV.
+    @ViewBuilder private var ambientSettings: some View {
+        choiceRow(String(localized: "Ambient screen"), [("1", String(localized: "On")), ("0", String(localized: "Off"))],
+                  selection: Binding(get: { ambientEnabled ? "1" : "0" }, set: { ambientEnabled = ($0 == "1") }))
+        Text("When VortX sits untouched, show your shows full screen, slowly drifting and dimming. Select on a show you are watching resumes it; any other button just closes it. After an hour the Apple TV screen saver or sleep takes over. Never during playback.")
+            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        if ambientEnabled {
+            choiceRow(String(localized: "Start ambient after"),
+                      AmbientIdle.delayChoices.map { (id: String($0), label: String(localized: "\($0) min")) },
+                      selection: Binding(get: { String(AmbientIdle.delayMinutes(stored: ambientDelayMinutes)) },
+                                         set: { ambientDelayMinutes = AmbientIdle.delayMinutes(stored: Int($0)) }))
+            choiceRow(String(localized: "Ambient artwork"),
+                      [("0", String(localized: "My shows")), ("1", String(localized: "Generic"))],
+                      selection: Binding(get: { ambientGenericArt ? "1" : "0" }, set: { ambientGenericArt = ($0 == "1") }))
+            Text("Generic shows only the time over a plain background, so nothing you watch appears on the screen. A Kids profile only ever shows its own shows.")
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+        }
+    }
+
     @ViewBuilder private var topShelfSettings: some View {
         if Self.shipsTopShelf {
             choiceRow(String(localized: "Continue Watching on the TV Home screen"), [("1", "Show"), ("0", "Hide")],

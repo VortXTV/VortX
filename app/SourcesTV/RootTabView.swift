@@ -172,6 +172,17 @@ final class PlayerPresenter: ObservableObject {
     }
 }
 
+/// Select on an ambient Continue Watching slide: one title page that plays the title the way Library Play does,
+/// at the episode and time the slide showed. Its intent is the one-shot permission to start playback.
+struct AmbientResumeRoute {
+    let id: UUID
+    let type: String
+    let contentID: String
+    let videoID: String?
+    let resumeSeconds: Double?
+    let intent: RandomPickPlayIntent
+}
+
 /// App root, three focus rules learned the hard way:
 ///  - The shell (and its UITabBarController) is mounted ONCE and never torn down. Conditionally
 ///    recreating the TabView (the 0.2.9 "root replacement" picker) made UIKit initialize the tab
@@ -198,6 +209,12 @@ struct RootView: View {
     @State private var shellDismissalReason: ShellDismissalReason = .user
     /// A parked link waiting for a Kids profile's own Continue Watching to load, and when the wait began.
     @State private var linkHold: LinkHold?
+    /// Ambient screen (Settings > Ambient screen, off by default): when it appears, and the title a select press
+    /// on it asked to resume, played once the ambient screen has gone.
+    @StateObject private var ambient = AmbientIdleMonitor()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var ambientResume: AmbientResumeRoute?
+    @State private var pendingAmbientResume: AmbientSlide?
 
     private struct LinkHold: Equatable {
         let target: DeepLinkDetailTarget
@@ -218,6 +235,7 @@ struct RootView: View {
         case deepLink(type: String, id: String, action: TopShelfPlan.LinkAction)
         case queueDetail(UUID)
         case queueEditor(UUID)
+        case ambientResume(UUID)
     }
 
     /// One shell-child cover owns all ordinary detail/editor presentations. Typed IDs remain stable while the
@@ -227,12 +245,15 @@ struct RootView: View {
         case deepLink(DeepLinkDetailTarget, TopShelfPlan.LinkAction)
         case queueDetail(PlaybackTitleQueue.Route)
         case queueEditor(UUID)
+        /// Select on an ambient Continue Watching slide: the title page, playing as Library Play does.
+        case ambientResume(AmbientResumeRoute)
 
         var id: ShellCoverID {
             switch self {
             case .deepLink(let target, let action): return .deepLink(type: target.type, id: target.id, action: action)
             case .queueDetail(let route): return .queueDetail(route.id)
             case .queueEditor(let id): return .queueEditor(id)
+            case .ambientResume(let route): return .ambientResume(route.id)
             }
         }
     }
@@ -241,6 +262,15 @@ struct RootView: View {
         ZStack {
             // Keep the brand canvas visible while the profile picker presents so Home cannot flash underneath.
             Theme.Palette.canvas.ignoresSafeArea()
+                // Every press and touch on the remote restarts the ambient countdown. The observer recognises
+                // nothing, so the focused control still gets every press.
+                .background(AmbientActivityProbe { ambient.noteActivity() })
+                // Its own child, because the shell child and the ZStack each already carry a cover.
+                .fullScreenCover(isPresented: ambientPresented, onDismiss: ambientDidDismiss) {
+                    if let since = ambient.shownSince {
+                        AmbientScreen(shownSince: since, calendar: ambient.calendar, onPress: handleAmbientPress)
+                    }
+                }
             RootTabView(launchReady: shellVisible)
                 // Keep profile/account boundary invalidation mounted while the player covers the shell.
                 .modifier(PlaybackTitleQueueBoundaryObserver())
@@ -282,6 +312,14 @@ struct RootView: View {
                         }
                     case .queueEditor:
                         PlaybackTitleQueueEditor()
+                    case .ambientResume(let route):
+                        NavigationStack {
+                            DetailView(type: route.type, id: route.contentID,
+                                       autoPlayOnAppear: true,
+                                       randomPlayIntent: route.intent,
+                                       initialResumeSeconds: route.resumeSeconds,
+                                       initialVideoID: route.videoID)
+                        }
                     }
                 }
             if let req = presenter.request {
@@ -331,7 +369,14 @@ struct RootView: View {
             ProfilePickerView(authentication: profileAuthentication, pickerPresentation: profiles.pickerPresentation())
         }
         .modifier(ProfilePickerRecoveryOffer(profiles: profiles, canPresent: presenter.request == nil && presentedShellCover == nil))
-        .onAppear { syncShellCover() }
+        .onAppear {
+            syncShellCover()
+            ambient.start()
+            updateAmbientBlock()
+        }
+        .onChange(of: shellVisible) { _, _ in updateAmbientBlock() }
+        .onChange(of: presentedShellCover?.id) { _, _ in updateAmbientBlock() }
+        .onChange(of: scenePhase) { _, _ in updateAmbientBlock() }
         .onChange(of: playbackQueue.change) { _, _ in syncShellCover() }
         .onChange(of: router.detailTarget) { _, _ in syncShellCover() }
         // A link held for a Kids profile is looked at again when Continue Watching changes. The publisher fires
@@ -440,7 +485,48 @@ struct RootView: View {
             playbackQueue.dismissRoute(route.id)
         case .queueEditor(let id):
             playbackQueue.dismissEditor(id)
+        case .ambientResume(let route):
+            guard ambientResume?.id == route.id else { return }
+            route.intent.revoke()
+            ambientResume = nil
         }
+    }
+
+    // MARK: Ambient screen
+
+    /// Ambient never appears during playback, over a profile picker or PIN, over another cover, or while the
+    /// app is not in the foreground.
+    private func updateAmbientBlock() {
+        let blocked = !shellVisible || presentedShellCover != nil || scenePhase != .active
+        ambient.setBlocked(blocked, playbackActive: presenter.request != nil)
+    }
+
+    private var ambientPresented: Binding<Bool> {
+        Binding(
+            get: { ambient.phase == .showing && ambient.shownSince != nil },
+            set: { presented in if !presented { ambient.dismissed() } }
+        )
+    }
+
+    /// Any press closes the ambient screen without doing anything else, except select on a Continue Watching
+    /// slide, which resumes that title once the ambient screen has gone.
+    private func handleAmbientPress(_ press: AmbientIdle.Press, _ slide: AmbientSlide) {
+        let outcome = AmbientIdle.pressOutcome(phase: ambient.phase, press: press, resumable: slide.resumable)
+        pendingAmbientResume = outcome == .resume ? slide : nil
+        ambient.dismissed()
+    }
+
+    private func ambientDidDismiss() {
+        guard let slide = pendingAmbientResume else { return }
+        pendingAmbientResume = nil
+        guard slide.resumable, shellVisible, presentedShellCover == nil, presenter.request == nil,
+              let access = RandomPickUIAccess.capture(profiles: profiles, core: core) else { return }
+        let routeID = UUID()
+        let intent = RandomPickPlayIntent(ticketID: routeID, access: access) { ambientResume?.id == routeID }
+        ambientResume = AmbientResumeRoute(id: routeID, type: slide.type, contentID: slide.id,
+                                           videoID: slide.videoID, resumeSeconds: slide.resumeSeconds,
+                                           intent: intent)
+        syncShellCover()
     }
 
     /// Synchronizes one shell-child presentation owner. Queue detail has priority over a parked deep link,
@@ -465,12 +551,28 @@ struct RootView: View {
                 guard shellVisible, playbackQueue.editorID == id else {
                     beginHostDismissal(); return
                 }
+            case .ambientResume(let route):
+                // The player covering the page keeps the route, so leaving playback returns to this title page
+                // as it would from any title page. A changed profile or account ends it.
+                guard ambientResume?.id == route.id,
+                      route.intent.routeIsCurrent(core: core, profiles: profiles) else {
+                    if ambientResume?.id == route.id { ambientResume = nil }
+                    beginHostDismissal(); return
+                }
+                guard shellVisible else { beginHostDismissal(); return }
             }
             return
         }
         guard shellVisible else { return }
         let next: ShellCover?
-        if let route = playbackQueue.route {
+        if let route = ambientResume {
+            guard route.intent.routeIsCurrent(core: core, profiles: profiles) else {
+                route.intent.revoke()
+                ambientResume = nil
+                return
+            }
+            next = .ambientResume(route)
+        } else if let route = playbackQueue.route {
             next = .queueDetail(route)
         } else if let editorID = playbackQueue.editorID {
             next = .queueEditor(editorID)
