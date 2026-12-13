@@ -66,11 +66,28 @@ enum TMDBClient {
     static func personTopTitles(id: Int, limit: Int = 20) async -> [MetaPreview] { [] }
 }
 
+#if NEXTCLOUD_TV_SHARE_VIEWS
+// Signature-only dependencies for the Nextcloud share screen's admission checks.
+enum CredentialScope: Sendable {
+    case account(UUID), signedOutDevice
+    var keychainOwnerID: String { "" }
+}
+struct CredentialScopeRegistry: Sendable {
+    static let shared = Self()
+    struct Capture: Sendable { let scope: CredentialScope }
+    func isMigrationEligible(_ capture: Capture) -> Bool { false }
+}
+#endif
+
 struct UserProfile { var isKids = false }
 
 final class ProfileStore: ObservableObject {
     static let shared = ProfileStore()
     @Published private(set) var activeID: UUID?
+    #if NEXTCLOUD_TV_SHARE_VIEWS
+    @Published private(set) var profiles: [UserProfile] = []
+    @Published var pickedThisLaunch = false
+    #endif
     var active: UserProfile? { nil }
 }
 
@@ -78,6 +95,13 @@ final class ProfileStore: ObservableObject {
 final class VortXSyncManager: ObservableObject {
     static let shared = VortXSyncManager()
     @Published private(set) var isSignedIn = false
+    #if NEXTCLOUD_TV_SHARE_VIEWS
+    struct Account { let id: String }
+    enum AccountRestoreState { case idle, restoring, ready, failed }
+    @Published private(set) var account: Account?
+    @Published private(set) var accountRestoreState: AccountRestoreState = .idle
+    var accountReconnectRequired: Bool { false }
+    #endif
     static let credentialScopeDidChangeNote = Notification.Name("vortx.credentialScopeDidChange")
 }
 
@@ -90,6 +114,19 @@ final class WatchedIndex: ObservableObject {
 
 final class CoreBridge: ObservableObject {
     static let shared = CoreBridge()
+    #if NEXTCLOUD_TV_SHARE_VIEWS
+    @MainActor @Published private(set) var nativePlaylistChangeRevision: UInt64 = 0
+    struct NativePlaybackReadCapability: Sendable {
+        struct Binding: Sendable {
+            let profileID: UUID
+            let credential: CredentialScopeRegistry.Capture
+        }
+        let binding: Binding
+        func owns(_ target: PlaybackMutationTarget?) -> Bool { false }
+        func isCurrent() -> Bool { false }
+    }
+    @MainActor func captureNativePlaybackReadCapability(_ target: PlaybackMutationTarget) -> NativePlaybackReadCapability? { nil }
+    #endif
     struct NativeWatchlistTarget {}
     struct NativeWatchlistActionAdmission {}
     @MainActor func nativeForYou() throws -> (profileID: UUID, interests: ForYouInterests?, collections: [SmartCollection]) {

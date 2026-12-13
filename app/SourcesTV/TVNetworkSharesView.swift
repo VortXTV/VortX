@@ -4,6 +4,9 @@ import SwiftUI
 /// browser that plays a video straight from the share (WebDAV or a web folder), no media server needed.
 struct TVNetworkSharesView: View {
     @ObservedObject private var store = NetworkShareStore.shared
+    @ObservedObject private var profiles = ProfileStore.shared
+    @State private var nextcloud: NextcloudTVViewer?
+    @State private var signInNeeded = false
     @State private var adding = false
     @State private var removing: NetworkShare?
 
@@ -16,6 +19,19 @@ struct TVNetworkSharesView: View {
                     .frame(maxWidth: 1100, alignment: .leading)
                 Button { adding = true } label: { Label("Add a share", systemImage: "plus") }
                     .buttonStyle(ChipButtonStyle(selected: false))
+                if profiles.active?.isKids == false && !profiles.needsPicker {
+                    Button {
+                        nextcloud = NextcloudTVViewer.capture()
+                        signInNeeded = nextcloud == nil
+                    } label: {
+                        Label("Browse Nextcloud with your phone", systemImage: "qrcode")
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: false))
+                    if signInNeeded {
+                        Text("Sign in to VortX and finish choosing a profile to connect.")
+                            .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                    }
+                }
                 if store.shares.isEmpty {
                     Text("No shares yet. On a Synology, QNAP or TrueNAS, turn on its WebDAV service and add that address here.")
                         .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
@@ -37,6 +53,7 @@ struct TVNetworkSharesView: View {
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
         .sheet(isPresented: $adding) { TVAddNetworkShareView() }
+        .sheet(item: $nextcloud) { NextcloudTVView(viewer: $0) }
         .confirmationDialog("Remove this share?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             titleVisibility: .visible) {
             Button("Remove", role: .destructive) { if let share = removing { store.remove(share) }; removing = nil }
