@@ -68,7 +68,9 @@ import Foundation
         precondition(tv.contains("resolutionBudget.admissionDeadline") && detail.contains("resolutionBudget.admissionDeadline"))
         precondition(detail.contains("SeriesSourceSticky.admits(choice)") && tv.contains("episodeSwitchIsCurrent("))
         precondition(tv.contains("guard !hasOwnedEpisodeResolutionDeadline else { return }"))
-        precondition(tv.contains("if let target = failedEpisodeResolutionTarget {\n            play(episode: target)"))
+        precondition(tv.contains("if let target = failedEpisodeResolutionTarget {\n            play(episode: target, origin: .retry)"))
+        precondition(ios.contains("if !goToEpisode(target, origin: .retry)"))
+        precondition(tv.contains("play(episode: episode, origin: .languageRecovery)"))
         precondition(tv.contains("failedEpisodeResolutionTarget = v") && tv.contains("episodeResolutionAdmitted = true\n        failedEpisodeResolutionTarget = nil"))
         let preparedStart = tv.range(of: "// The preload already fetched and ranked this episode across every add-on")!.lowerBound
         let beforePreparedLoad = tv[preparedStart...].components(separatedBy: "guard let issuedToken = loadIntoPlayer(")[0]

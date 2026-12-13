@@ -76,8 +76,8 @@ enum AppleNativeDownloadLeaseTests {
         if baseline.isEmpty { source += try read("app/SourcesShared/DownloadAccountBoundary.swift") + "\n" }
         source += try section(manager, "enum DownloadStartDisposition:", "/// The file-writing core")
         source += "\n@MainActor final class DebridCoordinator { static let shared = DebridCoordinator()\n"
-        source += "weak var lastLease: UsenetNodeClient.OperationLease?; var lastOperationID: String?\n"
-        source += "func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode? = nil, confirmedCachedHashes: Set<String>? = nil, confirmedUsenetURLs: Set<String>? = nil) async -> DebridPlaybackRef? { let lease = makeLease(); lastLease = lease; lastOperationID = lease.id; return DebridPlaybackRef(url: mediaURL, service: .torBox, infoHash: \"\", torrentId: nil, fileId: nil, fileIdx: nil, nativeUsenetLease: lease) }\n"
+        source += "weak var lastLease: UsenetNodeClient.OperationLease?; var lastOperationID: String?; var permitsSubmission = false\n"
+        source += "func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode? = nil, confirmedCachedHashes: Set<String>? = nil, confirmedUsenetURLs: Set<String>? = nil, providerEvidence: DebridProviderEvidence? = nil, permitsProviderCreate: Bool = false) async -> DebridPlaybackRef? { permitsSubmission = permitsProviderCreate; let lease = makeLease(); lastLease = lease; lastOperationID = lease.id; return DebridPlaybackRef(url: mediaURL, service: .torBox, infoHash: \"\", torrentId: nil, fileId: nil, fileIdx: nil, nativeUsenetLease: lease) }\n"
         source += try function(resolver, "func resolvedPlaybackURL(") + "\n}\n"
         source += "\n@MainActor final class DownloadManager {\n" + managerFields + "\n"
         if baseline.isEmpty {
@@ -117,7 +117,7 @@ enum AppleNativeDownloadLeaseTests {
         }
         source += "}\n"
         source += try function(manager, "final class DownloadDestinationMap:") + "\n"
-        source += "\n@MainActor final class MovieCaller { var meta: MovieMeta? = nil; let id = \"movie\"; let title = \"Synthetic\"; let seedBackdrop: String? = nil; var torrentPrime: Task<Void, Never>?\n"
+        source += "\n@MainActor final class MovieCaller { let debridCache = FixtureCache(); var meta: MovieMeta? = nil; let id = \"movie\"; let title = \"Synthetic\"; let seedBackdrop: String? = nil; var torrentPrime: Task<Void, Never>?\n"
         source += try function(movie, "private func downloadStream(_ stream: CoreStream, url: URL")
             .replacingOccurrences(of: "private func downloadStream", with: "func downloadStream")
         source += "\n}\n" + cases
@@ -172,6 +172,8 @@ struct CoreCWItem {
     let id: String; let type: String; let state: State; let resumeSeconds: Double
     let progress: Double; let isFinished: Bool; let isUpNext: Bool
 }
+struct DebridProviderEvidence {}
+struct FixtureCache { func providerEvidence(for stream: CoreStream) -> DebridProviderEvidence? { nil } }
 struct MovieMeta { let id: String; let name: String; let poster: String? }
 struct CoreStream {
     struct Hints { var filename: String? = nil }
@@ -410,6 +412,7 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
         await MovieCaller().downloadStream(CoreStream(), url: mediaURL)
         #else
         await MovieCaller().downloadStream(CoreStream(), url: mediaURL, owner: NativeDownloadOwner())
+        check("deliberate movie download keeps its provider permission", DebridCoordinator.shared.permitsSubmission)
         #endif
         await flush()
         check("actual movie handoff retains native operation beyond resolver", DebridCoordinator.shared.lastLease?.isClosed == false)

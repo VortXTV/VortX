@@ -50,3 +50,6 @@ xcrun swiftc -j 2 -parse-as-library -strict-concurrency=complete -warnings-as-er
   app/SourcesShared/DebridPublicURLPolicy.swift app/Tests/TorBoxUsenetRecoveryTests.swift \
   -o "$usenet_recovery_dir/recovery"
 "$usenet_recovery_dir/recovery" "${case_args[@]}"
+if [[ $usenet_resolver_source == app/SourcesShared/DebridResolver.swift && ${#case_args[@]} == 0 ]]; then
+  bash scripts/test-apple-debrid-play-authority.sh
+fi

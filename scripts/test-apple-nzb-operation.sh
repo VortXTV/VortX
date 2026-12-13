@@ -38,6 +38,14 @@ else
     printf '%s\n' 'import Foundation'
     sed -n '/^enum UsenetLocalResolver {/,/^\/\/ MARK: - Settings screen/p' app/SourcesShared/UsenetProvider.swift | sed '$d'
     sed -n '/^struct DebridPlaybackRef: /,/^}/p' app/SourcesShared/DebridResolver.swift
+    # Exercise the actual receipt code, backed only by the in-memory fixture.
+    printf '%s\n' 'import CryptoKit' '@MainActor final class DebridKeys { static let shared = DebridKeys(); var revision: UInt64 = 0 }' 'extension CredentialScopeRegistry.Capture { var namespace: String { generation.uuidString } }' 'enum DebridResolve {'
+    sed -n '/^    @TaskLocal static var submissionOwner:/p' app/SourcesShared/DebridResolver.swift
+    printf '%s\n' '}'
+    sed -n '/^enum Keychain {/,/^}/p' app/Tests/DebridPlayAuthorityTests.swift
+  printf '%s\n' 'extension FixtureStream { var infoHash: String? { nil }; var isTorrent: Bool { false } }'
+    sed -n '/^struct DebridProviderEvidence:/,/^}/p' app/SourcesShared/DebridResolver.swift
+    sed -n '/^enum DebridSubmissionReceipt {/,/^}/p' app/SourcesShared/DebridResolver.swift
     printf '%s\n' 'actor CoordinatorFixture {' \
       'static let resolveTimeout: Duration = .seconds(5)' \
       'static let shared = CoordinatorFixture()' \
@@ -52,6 +60,8 @@ else
       'var lastLocalUsenetFailure: [String: String] = [:]' 'var usenetCloudCreateWithheld: Set<String> = []' \
       'func isCurrent(_ capture: CredentialScopeRegistry.Capture, revision: UInt64) -> Bool { CredentialScopeRegistry.shared.isCurrent(capture) }' \
       'func runProvider<T: Sendable>(capture: CredentialScopeRegistry.Capture, revision: UInt64, operation: @Sendable () async throws -> T) async throws -> T { do { return try await operation() } catch { await failureGate?.wait(); throw error } }'
+    sed -n '/^    private func claimSubmission(/,/^    }/p' app/SourcesShared/DebridResolver.swift
+    sed -n '/^    private func continuingOwner(/,/^    }/p' app/SourcesShared/DebridResolver.swift
     if [[ -n $warm_baseline ]]; then
       # Original actor entry/signature, warm-before-capture order, and local-create block, not a
       # simulation of the new ownership policy. Other provider branches are inert fixture seams.
