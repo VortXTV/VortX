@@ -2662,8 +2662,9 @@ video::cue {
 .pl-skipseg-cancel:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
 .pl-skipseg-cancel[hidden] { display: none; }
 .pl-skipseg-cancel .ico { width: 1rem; height: 1rem; }
-/* A running countdown stays on screen with the rest of the chrome hidden, so a skip never comes unannounced. */
-.pl-stage.pl-hidden .pl-corner:has(.pl-skipseg-cancel:not([hidden])) { opacity: 1; pointer-events: auto; }
+/* A running countdown stays on screen with the rest of the chrome hidden, so a skip never comes unannounced. The
+   controls set .counting (not :has(), which the browsers in older TVs drop along with the whole rule). */
+.pl-stage.pl-hidden .pl-corner.counting { opacity: 1; pointer-events: auto; }
 .pl-next .ico { width: 1.2rem; height: 1.2rem; }
 
 /* "Still watching?": a dimming scrim with a centred warm-glass card, above every other player layer. */

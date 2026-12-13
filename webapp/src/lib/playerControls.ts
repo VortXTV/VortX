@@ -12,6 +12,7 @@ import {
   invalidatePendingAutoSkip,
   isAutoSkipSuppressed,
   skipButtonView,
+  type AutoSkipState,
 } from "./autoSkip";
 import { skipLabel } from "./skip";
 import { STILL_WATCHING_COPY, STILL_WATCHING_POLL_MS, createStillWatchingGuard } from "./stillWatching";
@@ -102,6 +103,9 @@ export interface PlayerControlsCtx {
   onNextEpisode?: () => void;
   /** Manually advance to the next fallback source (present only when a fallback exists). */
   onTryNextSource?: () => void;
+  /** The play session's automatic skip memory (player.ts), so a source fallback keeps the segments the viewer
+   *  cancelled or that were skipped. Absent: these controls keep their own. */
+  autoSkipMemory?: { get(): AutoSkipState; set(state: AutoSkipState): void };
   onSelectSubtitle: (track: TextTrack | null) => void;
   /** The subtitle timing for the Timing group: the machine, its status line and the app file it times. */
   timing?: () => TimingSnapshot | null;
@@ -126,8 +130,8 @@ export interface PlayerController {
    *  replaces the one showing and gets its own full time. */
   timingNotice(text: string): void;
   /** Close the innermost open player surface, as Escape does: the ear bar, else a Timing view inside the
-   *  Subtitles menu (back to its main list), else an open menu. False when none was open. For a key that is not
-   *  Escape, such as a TV remote's BACK. */
+   *  Subtitles menu (back to its main list), else an open menu, else a running automatic skip countdown (which
+   *  it cancels). False when none was open. For a key that is not Escape, such as a TV remote's BACK. */
   dismissSurface(): boolean;
   /** Update the Timing group's status line, and close a timing tool opened for a subtitle no longer showing. */
   setTimingStatus(text: string): void;
@@ -218,7 +222,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
       <div class="pl-corner">
         <button class="pl-skipseg" id="pl-skipseg" hidden aria-keyshortcuts="S" title="Skip segment (S)"></button>
-        <button class="pl-skipseg-cancel" id="pl-skipseg-cancel" hidden>${icon("close")}</button>
+        <button class="pl-skipseg-cancel" id="pl-skipseg-cancel" aria-keyshortcuts="Escape" hidden>${icon("close")}</button>
         ${ctx.hasNextEpisode ? `<button class="pl-next" id="pl-next" aria-label="Next episode" aria-keyshortcuts="N" title="Next episode (N)">${icon("fast-forward") || "⟳"}<span>Next Episode</span></button>` : ""}
       </div>
 
@@ -462,11 +466,19 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // ---- skip intro / outro ----
   // The button is shown only while playback is inside a known segment; clicking it jumps past the segment. With
   // automatic skip on (Settings > Playback), it counts down through real playback only and then skips by itself;
-  // the cancel button beside it stops that for this segment (autoSkip.ts, the apps' countdown policy).
+  // the cancel button beside it, Escape or the TV remote's Back stops that for this segment (autoSkip.ts, the apps'
+  // countdown policy). The memory lives with the play session, so a source fallback keeps it; a countdown that was
+  // running starts again on the new source.
   const skipBtn = $("pl-skipseg");
   const skipCancel = $("pl-skipseg-cancel");
+  const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let activeSeg: SkipSegment | null = null;
-  let autoSkip = autoSkipState(ctx.title);
+  let skipDisposed = false;
+  let autoSkip = invalidatePendingAutoSkip(ctx.autoSkipMemory?.get() ?? autoSkipState(ctx.title), null);
+  const keepAutoSkip = (next: AutoSkipState): void => {
+    autoSkip = next;
+    if (!skipDisposed) ctx.autoSkipMemory?.set(next);
+  };
   let shownSkip = "";
   const playbackActive = () => !video.paused && !video.seeking && !video.ended && video.readyState >= 3;
   const renderSkip = () => {
@@ -481,7 +493,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       playbackActive: playbackActive(),
       delaySeconds: getSettings().autoSkipDelaySeconds,
     });
-    autoSkip = step.state;
+    keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
       video.currentTime = step.decision.targetSeconds;
       activeSeg = null;
@@ -505,22 +517,33 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         skipCancel.title = cancelAutoSkipLabel(activeSeg);
       }
     }
+    // A running countdown keeps its corner on screen while the rest of the chrome hides, so a skip never comes
+    // unannounced. A class, not :has(), which the browsers in older TVs drop.
+    skipCorner?.classList.toggle("counting", view.cancel);
+  };
+  /** Cancel a running countdown for the segment playback is in. False when none is running. */
+  const cancelCountdown = (): boolean => {
+    if (!activeSeg || !skipCancel || skipCancel.hidden) return false;
+    const hadFocus = document.activeElement === skipCancel;
+    keepAutoSkip(cancelAutoSkip(autoSkip, activeSeg));
+    renderSkip();
+    if (hadFocus) $("pl-play")?.focus();
+    return true;
   };
   skipBtn?.addEventListener("click", () => {
     if (activeSeg) {
-      autoSkip = completeAutoSkip(autoSkip, activeSeg);
+      keepAutoSkip(completeAutoSkip(autoSkip, activeSeg));
       video.currentTime = activeSeg.end;
     }
     renderSkip();
   });
   skipCancel?.addEventListener("click", (e) => {
     e.stopPropagation();
-    if (activeSeg) autoSkip = cancelAutoSkip(autoSkip, activeSeg);
-    renderSkip();
+    cancelCountdown();
   });
   // A seek the viewer makes starts any countdown again from where playback lands.
   video.addEventListener("seeking", () => {
-    autoSkip = invalidatePendingAutoSkip(autoSkip, video.currentTime);
+    keepAutoSkip(invalidatePendingAutoSkip(autoSkip, video.currentTime));
   });
 
   // ---- still watching? ----
@@ -718,10 +741,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
 
   // The innermost open surface closes first instead of the whole player: the ear bar, then a Timing view inside
-  // the Subtitles menu, then a menu.
+  // the Subtitles menu, then a menu, then a running automatic skip countdown.
   const dismissSurface = (): boolean => {
     if (timing.escape()) return true;
-    if (!openMenu) return false;
+    if (!openMenu) return cancelCountdown();
     closeMenus();
     return true;
   };
@@ -1159,6 +1182,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       window.clearTimeout(tapTimer);
       window.clearTimeout(clockTimer);
       window.clearTimeout(stillPoll);
+      skipDisposed = true;
       host.removeEventListener("pointerdown", noteStillHere);
       document.removeEventListener("keydown", noteStillHere);
       endHold();

@@ -213,9 +213,8 @@ test("closing the player any other way (TV Back, a route or account change) ends
 });
 
 test("a title started by hand while the count runs starts a new run; only the binge advance carries it on", async () => {
-  await bingeRun(3);
-  end();
-  assert.equal(still.bingeStreak(), 3);
+  await bingeRun(4);
+  assert.equal(still.bingeStreak(), 3, "the fourth episode in a row is playing");
   await playEpisode("chosen", { next: () => {} }); // a play that no episode end asked for
   assert.equal(still.bingeStreak(), 0);
 });
@@ -337,7 +336,7 @@ test("Escape or the TV remote's Back cancels a running countdown before it close
   assert.equal(player.isPlayerOpen(), true, "the first Escape only cancels the countdown");
   assert.equal($("pl-skipseg-cancel").hidden, true);
   playFor(10, v);
-  assert.equal(v.currentTime, 51);
+  assert.equal(v.currentTime, 50, "and the intro plays on");
   press("Escape");
   assert.equal(player.isPlayerOpen(), false, "with nothing left to cancel, Escape leaves");
 
@@ -346,5 +345,5 @@ test("Escape or the TV remote's Back cancels a running countdown before it close
   assert.equal($("pl-skipseg-cancel").hidden, true);
   assert.equal(player.dismissPlayerSurface(), false, "and then has nothing left to close here");
   playFor(10, again);
-  assert.equal(again.currentTime, 51);
+  assert.equal(again.currentTime, 50);
 });

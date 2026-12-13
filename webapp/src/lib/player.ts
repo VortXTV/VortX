@@ -10,6 +10,8 @@ import { nativePlaybackOwned } from "./desktop";
 import { releaseNative } from "./nativePlayer";
 import { decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtitleTextToVtt, type Cue } from "./subtitleCues";
 import { keepingPreferredSubtitleLanguages } from "./subtitleLanguageFilter";
+import { resetBingeStreak } from "./stillWatching";
+import { autoSkipState, type AutoSkipState } from "./autoSkip";
 import {
   AUTO_TIMING_DEFAULT,
   SUBTITLE_KEY_PREFIXES,
@@ -177,6 +179,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   // or a still-decoding <video>.
   const myToken = ++playToken;
   teardownMedia(host);
+  beginSessionMemory();
   subAbort = new AbortController();
   subtitleTiming = newSubtitleTimingSession(myToken, opts.item);
   host.classList.remove("hidden");
@@ -256,6 +259,7 @@ async function mountAndLoad(
     hasNextEpisode: !!opts.onNextEpisode,
     onNextEpisode: opts.onNextEpisode,
     onTryNextSource: hasNext ? () => advanceSource(host, "manual") : undefined,
+    autoSkipMemory: sessionAutoSkipMemory,
     onSelectSubtitle: selectSubtitle,
     // A file picked or dropped on this source is read for the play session; it joins whichever source is
     // current when the read ends, and is dropped if the title ended meanwhile.
@@ -554,12 +558,45 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
   });
 }
 
-/** Roll on to the next episode, through the controls so "Still watching?" can ask first after a long run. */
+/** Roll on to the next episode, through the controls so "Still watching?" can ask first after a long run. The
+ *  play that follows is marked as this advance, so the count of episodes in a row carries on into it. */
 function advanceAfterEnded(): void {
   const next = sessionOptions.onNextEpisode;
   if (!next) return;
-  if (controller) controller.atEpisodeEnd(next);
-  else next();
+  const rollOn = (): void => {
+    bingeAdvancePending = true;
+    next();
+  };
+  if (controller) controller.atEpisodeEnd(rollOn);
+  else rollOn();
+}
+
+// What a play session keeps for its controls across source fallbacks. "Still watching?" counts episodes that
+// started by themselves: only the play the last episode rolled on to carries the count on, and any other start, or
+// leaving the player, begins a new run. Automatic skip remembers the segments the viewer cancelled or that were
+// skipped, so a replacement source never skips an intro the viewer chose to watch (the apps keep the same memory).
+let bingeAdvancePending = false;
+let sessionAutoSkip: AutoSkipState = autoSkipState();
+const sessionAutoSkipMemory = {
+  get: (): AutoSkipState => sessionAutoSkip,
+  set: (next: AutoSkipState): void => {
+    sessionAutoSkip = next;
+  },
+};
+
+/** A play session starts: no automatic skip memory yet, and a new run unless the last episode rolled on to this. */
+function beginSessionMemory(): void {
+  sessionAutoSkip = autoSkipState();
+  if (!bingeAdvancePending) resetBingeStreak();
+  bingeAdvancePending = false;
+}
+
+/** The viewer left the player (Back, Escape, the TV remote's Back, a route or account change): the next title starts
+ *  a new run, and this one's automatic skip memory goes. */
+function endSessionMemory(): void {
+  sessionAutoSkip = autoSkipState();
+  bingeAdvancePending = false;
+  resetBingeStreak();
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -1253,6 +1290,7 @@ export function close(): void {
   sessionOptions = {};
   const host = el(PLAYER_HOST_ID);
   teardownMedia(host);
+  endSessionMemory();
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
   if (host) {
     host.innerHTML = "";
