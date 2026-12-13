@@ -84,6 +84,12 @@ enum LiveTVPreferencesTests {
         check("a 3 is ready at once when no channel 30 or above exists",
               entry.type(3, now: start, channelCount: 25) == .ready(3))
         entry.clear()
+        check("with exactly 20 channels a 2 waits, because 20 is still a channel",
+              entry.type(2, now: start, channelCount: 20) == .waiting && entry.digits == "2")
+        check("and the 0 that makes 20 is ready at once", entry.type(0, now: start, channelCount: 20) == .ready(20))
+        entry.clear()
+        check("with exactly 20 channels a 3 is ready at once", entry.type(3, now: start, channelCount: 20) == .ready(3))
+        entry.clear()
         _ = entry.type(1, now: start, channelCount: 250)
         check("the buffer is due once the pause passes", !entry.isDue(now: start.addingTimeInterval(1.0))
                   && entry.isDue(now: start.addingTimeInterval(LiveChannelNumberEntry.timeout)))
@@ -99,10 +105,11 @@ enum LiveTVPreferencesTests {
         check("and the next digit reads past it", entry.type(5, now: start, channelCount: 25) == .ready(5))
         entry.clear()
         var long = LiveChannelNumberEntry()
-        for digit in [1, 0, 0, 0] { _ = long.type(digit, now: start, channelCount: 99_999) }
-        check("four digits are always ready", long.digits == "1000" && long.take() == 1000)
-        check("a fifth digit starts over rather than growing past four",
-              long.type(1, now: start, channelCount: 99_999) == .waiting && long.digits == "1")
+        var steps: [LiveChannelNumberEntry.Step] = []
+        for digit in [1, 0, 0, 0] { steps.append(long.type(digit, now: start, channelCount: 99_999)) }
+        check("four digits are always ready", steps.last == .ready(1000) && long.digits == "1000")
+        check("a fifth digit typed before the number is taken starts over rather than growing past four",
+              long.type(1, now: start, channelCount: 99_999) == .waiting && long.digits == "1" && long.number == 1)
     }
 
     static func reminders() {
@@ -179,6 +186,10 @@ enum LiveTVPreferencesTests {
         check("it is due near its start", prefs.dueReminders(now: now.addingTimeInterval(600 - LiveReminderPolicy.leadTime)) == [reminder])
         prefs.dismissReminder(reminder)
         check("dismissing a reminder removes it", prefs.reminders.isEmpty && !prefs.hasReminder(channelKey: "tv|1", start: reminder.start))
+        check("dismissing the last reminder removes its saved key", storage.values["vortx.live.reminders.A"] == nil)
+        prefs.toggleFavourite("tv|1")
+        check("taking out the last favourite removes its saved key",
+              prefs.favourites.isEmpty && storage.values["vortx.live.favorites.A"] == nil)
 
         storage.values["vortx.live.reminders.A"] = LiveReminderPolicy.encode([reminder])
         let reopened = LiveTVPreferences(storage: storage, profileID: "A", now: now.addingTimeInterval(5000))
