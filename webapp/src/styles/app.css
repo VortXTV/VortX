@@ -22,6 +22,8 @@
   --muted: #d4cfc1; /* lifted to clear WCAG AA (4.5:1) on the dark surfaces; was #bcb1a1 (~4.3) */
   --muted-2: #a89f94; /* lifted to clear AA for secondary text; was #8c8273 (~2.8, failed) */
   --danger: #e0533d;
+  /* Danger as text on the dark surfaces and their red-tinted badges: 4.5:1 or better on every surface. */
+  --danger-text: #ff9580;
 
   /* UI = SF Pro on Apple platforms; editorial serif = New York for the wordmark + hero. */
   --font: "SF Pro Display", "SF Pro Text", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -807,6 +809,7 @@ input:focus-visible {
   flex-direction: column;
   gap: 0.2rem;
   min-width: 0;
+  overflow-wrap: anywhere; /* a long release or file name wraps inside the row instead of widening it */
 }
 .stream-meta {
   display: flex;
@@ -824,7 +827,7 @@ input:focus-visible {
 }
 .badge-torrent {
   background: rgba(224, 83, 61, 0.18);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .stream-tags {
   font-size: 0.82rem;
@@ -886,6 +889,13 @@ input:focus-visible {
 }
 .stream-compact .stream-meta {
   gap: 0.35rem;
+}
+/* Phone widths follow the iPhone rows: a normal row shows its pills and the add-on's text with no facts line,
+   so the list stays short; a Compact row keeps the line. The row's spoken label still reads every fact. */
+@media (max-width: 760px) {
+  .stream:not(.stream-compact) .stream-facts {
+    display: none;
+  }
 }
 
 /* ---- Series ---- */
@@ -2062,7 +2072,7 @@ video::cue {
 /* Remembered usenet links (usenetReleaseMemory.ts): one this browser could not load, and one that played.
    Color only: the quality pill stays the one pill on a row with an edge. */
 .qtag-dead {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .qtag-played {
   color: var(--muted);
