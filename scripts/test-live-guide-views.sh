@@ -76,6 +76,48 @@ check(!previous.includes('NavigationLink'), 'the Previous chip is not a link bui
 check(previous.includes('Button { open(previous) }'), 'the Previous chip opens its channel through the one value route');
 check(tv.includes('.navigationDestination(item: $opened)'), 'the value route pushes the channel it was given');
 
+// These checks bind the tested guide rules to real player actions, without launching a stream.
+const phonePlayer = read('app/Sources/PlayerScreen.swift');
+const tvPlayer = read('app/SourcesTV/TVPlayerView.swift');
+check(phonePlayer.indexOf('private func liveChannelButton(') < phonePlayer.indexOf('private var touchHeader: PlayerTouchHeader'),
+      'the shared live channel button must be declared outside the touch-only header');
+for (const [name, player] of [['Apple TV', tvPlayer], ['iPhone, iPad and Mac', phonePlayer]]) {
+  const step = slice(player, 'private func openLiveChannel(', '\n    }');
+  check(step.includes('stillOwnsCurrentContext(core: core)') && step.includes('!ProfileStore.shared.needsPicker'),
+        name + ' rechecks playback ownership and profile access');
+  check(step.includes('leavePlayback()') && step.includes('navigation.open('),
+        name + ' uses real player teardown and the existing channel page');
+}
+check(phonePlayer.includes('previous: isLive ? liveChannelButton(') &&
+      phonePlayer.includes('next: isLive ? liveChannelButton(') &&
+      phonePlayer.includes('if isLive { liveChannelButton('), 'both touch and Mac transports expose channel controls');
+check(tvPlayer.includes('navigation.steps.previous') && tvPlayer.includes('navigation.steps.next') &&
+      read('app/SourcesTV/RootTabView.swift').includes('liveNavigation: req.liveNavigation'),
+      'TV settings expose the neighbours of the launched channel only');
+for (const file of ['app/SourcesiOS/iOSDetailView.swift', 'app/SourcesTV/DetailView.swift']) {
+  check(read(file).includes('liveChannelPage?.navigation('), file + ' passes the Live page route on explicit playback');
+}
+for (const file of ['app/SourcesiOS/iOSLiveView.swift', 'app/SourcesTV/LiveView.swift', 'app/SourcesTV/TVLiveGuideView.swift']) {
+  check(read(file).includes('LiveChannelPage('), file + ' keeps the selected station on its own navigation stack');
+}
+
+const grid = read('app/SourcesShared/LiveGuideGrid.swift');
+const controls = read('app/SourcesShared/LiveTVControls.swift');
+const navigation = slice(grid, 'struct LiveChannelNavigation {', '\n}\n');
+check(grid.includes('let registry = core.nativeRegistryBinding') && grid.includes('let owner = PlaybackMutationTarget.capture(core: core)') &&
+      navigation.includes('core.nativeRegistryBinding == registry') && navigation.includes('owner.stillOwnsCurrentContext(core: core)'),
+      'the native lineup, account and selected viewer must match the launch');
+check(/steps\.permits\([\s\S]*?isCurrent else \{ return false \}\s+leave\(\)\s+guard isCurrent else \{ return false \}\s+live\.recordOpened/.test(navigation),
+      'station selection checks the same live authority before and after player teardown');
+check(grid.includes('ForEach(shown, id: \\.key)') && grid.includes('.id(channel)') && grid.includes('model.schedules[channel]') &&
+      read('app/SourcesShared/LiveGuide.swift').includes('schedules: [LiveGuideChannel: Schedule]'),
+      'channels sharing an id have distinct rows and provider schedules');
+const preview = slice(grid, 'private func programmeDetails(', '\n    }');
+check(preview.includes('LiveGuidePolicy.nowAndNext') && !preview.includes('onOpen(') && !preview.includes('.request('),
+      'the preview uses the loaded station schedule without opening the stream');
+check(controls.includes('Button(action: onPreview)') && controls.includes('Text("Programme details")'),
+      'programme details are reachable by menu and accessibility action');
+
 if (failures.length) {
   for (const failure of failures) console.error('FAIL ' + failure);
   process.exit(1);

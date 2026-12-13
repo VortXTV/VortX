@@ -257,6 +257,8 @@ struct TVPlayerView: View {
     /// return to the episode actually watched while engine Continue Watching persistence catches up.
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
     var onPlaybackIdentityCommitted: (PlaybackMeta) -> Void = { _ in }
+    var liveNavigation: LiveChannelNavigation? = nil
+    var ownsLivePresentation: () -> Bool = { false }
     var downloadedPlayback: AppleDownloadedPlayback? = nil
     var onDownloadedAdvance: ((AppleDownloadedPlayback) -> Void)? = nil
     var onClose: () -> Void = {}           // dismiss the dedicated player window
@@ -4934,8 +4936,29 @@ struct TVPlayerView: View {
         withAnimation { showOptions = false }
     }
 
+    private func openLiveChannel(_ station: LiveGuideChannel) {
+        guard let navigation = liveNavigation, ownsLivePresentation(), !leftPlayback,
+              showOptions, panelKind == .playerSettings, acceptsPlayerCommand(withPanel: true),
+              !ProfileStore.shared.needsPicker, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              isCurrentLiveStream, !isTrailer, downloadedPlayback == nil, watchPartyModel == nil,
+              curMeta?.type == navigation.steps.current.type, curMeta?.videoId == navigation.steps.current.id,
+              curMeta?.libraryId == navigation.steps.current.id else { return }
+        if !navigation.open(station, leave: { showOptions = false; leavePlayback() }) {
+            showEngineNote("The channel list has changed. Open Live TV to choose a channel.")
+        }
+    }
+
     private func playerSettingsRows() -> [OptionRow] {
         var rows: [OptionRow] = []
+        if isCurrentLiveStream, let navigation = liveNavigation, navigation.isCurrent, watchPartyModel == nil {
+            rows.append(OptionRow(label: "Live TV · Choose source", isHeader: true))
+            if let previous = navigation.steps.previous {
+                rows.append(OptionRow(label: "Previous channel", detail: previous.name) { openLiveChannel(previous) })
+            }
+            if let next = navigation.steps.next {
+                rows.append(OptionRow(label: "Next channel", detail: next.name) { openLiveChannel(next) })
+            }
+        }
         if !isTrailer {
             rows.append(OptionRow(label: "Playback queue", detail: "\(PlaybackTitleQueue.shared.count)  ›") { openPanel(.queue) })
             // Ships dark: the account service's party routes are not live yet. RemoteConfig turns it on.

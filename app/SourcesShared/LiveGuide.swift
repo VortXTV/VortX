@@ -134,6 +134,49 @@ enum LiveGuidePolicy {
         return result
     }
 
+    static func nowAndNext(_ programmes: [LiveGuideProgramme], at instant: Date)
+        -> (current: LiveGuideProgramme?, next: LiveGuideProgramme?) {
+        (programmes.first { $0.isOn(at: instant) }, programmes.first { $0.start > instant })
+    }
+
+    /// Capture both neighbours once, in guide order. A changed provider or a reordered row
+    /// must never turn a press on the visible station into a request for a different one.
+    struct ChannelSteps: Equatable {
+        let current: LiveGuideChannel
+        let previous: LiveGuideChannel?
+        let next: LiveGuideChannel?
+
+        func permits(_ station: LiveGuideChannel, in channels: [LiveGuideChannel]) -> Bool {
+            guard let fresh = LiveGuidePolicy.channelSteps(in: channels, type: current.type, id: current.id),
+                  fresh.current == current else { return false }
+            return (station == previous && station == fresh.previous) || (station == next && station == fresh.next)
+        }
+    }
+
+    static func channelSteps(in channels: [LiveGuideChannel], type: String, id: String) -> ChannelSteps? {
+        // The live board may also include events, sports and mixed catalogues. Only
+        // explicitly linear stations can be the start or destination of a channel change.
+        func station(_ item: LiveGuideChannel) -> Bool {
+            switch item.type.lowercased() {
+            case "tv", "channel", "channels", "linear", "iptv", "live":
+                return !item.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                    !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            default: return false
+            }
+        }
+        // Detail and source selection can reuse metadata by ID alone. Suppress
+        // ambiguous neighbours after selection so we never skip over a station.
+        func unambiguous(_ item: LiveGuideChannel) -> LiveGuideChannel? {
+            channels.contains(where: { $0.id == item.id && $0.type != item.type }) ? nil : item
+        }
+        guard let index = channels.firstIndex(where: { $0.type == type && $0.id == id }),
+              station(channels[index]), unambiguous(channels[index]) != nil else { return nil }
+        let previous = channels[..<index].last(where: station).flatMap(unambiguous)
+        let next = channels[(index + 1)...].first(where: station).flatMap(unambiguous)
+        guard previous != nil || next != nil else { return nil }
+        return ChannelSteps(current: channels[index], previous: previous, next: next)
+    }
+
     private static func parseDate(_ raw: String) -> Date? {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -153,8 +196,8 @@ final class LiveGuideModel: ObservableObject {
         case unavailable
     }
 
-    @Published private(set) var schedules: [String: Schedule] = [:]
-    private var fetchedAt: [String: Date] = [:]
+    @Published private(set) var schedules: [LiveGuideChannel: Schedule] = [:]
+    private var fetchedAt: [LiveGuideChannel: Date] = [:]
     private var queue: [LiveGuideChannel] = []
     private var running = 0
     private static let maxConcurrent = 4
@@ -168,9 +211,9 @@ final class LiveGuideModel: ObservableObject {
 
     /// Asks for `channel`'s schedule; a fresh copy is reused and a request already queued is not repeated.
     func request(_ channel: LiveGuideChannel, now: Date = Date()) {
-        if let at = fetchedAt[channel.id], now.timeIntervalSince(at) < Self.freshFor, schedules[channel.id] != nil { return }
-        if schedules[channel.id] == .loading { return }
-        schedules[channel.id] = .loading
+        if let at = fetchedAt[channel], now.timeIntervalSince(at) < Self.freshFor, schedules[channel] != nil { return }
+        if schedules[channel] == .loading { return }
+        schedules[channel] = .loading
         queue.append(channel)
         pump()
     }
@@ -182,8 +225,8 @@ final class LiveGuideModel: ObservableObject {
             Task { [weak self] in
                 let schedule = await self?.fetch(channel) ?? .unavailable
                 guard let self else { return }
-                self.schedules[channel.id] = schedule
-                self.fetchedAt[channel.id] = Date()
+                self.schedules[channel] = schedule
+                self.fetchedAt[channel] = Date()
                 self.running -= 1
                 self.pump()
             }

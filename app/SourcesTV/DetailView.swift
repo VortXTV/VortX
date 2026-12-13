@@ -3366,6 +3366,7 @@ struct FullBleedBackdrop: View {
 private typealias SourceRow = SourceQuickFilterPolicy.Row
 
 struct CoreStreamList: View {
+    @Environment(\.liveChannelPage) private var liveChannelPage
     let title: String
     /// The mounting detail/episode view's existing owner; never replace pending intent authority with a singleton.
     @ObservedObject var profiles: ProfileStore
@@ -5105,7 +5106,10 @@ struct CoreStreamList: View {
                                             wasExplicitPick: explicit,
                                             startFromZero: fromStart,
                                             startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
-                                            playbackQueueToken: playbackQueueToken)
+                                            playbackQueueToken: playbackQueueToken,
+                                            liveNavigation: stream.isTorrent ? nil : meta.flatMap {
+                                                liveChannelPage?.navigation(type: $0.type, id: $0.libraryId)
+                                            })
     }
 
     private var launchPlayerLabel: String {

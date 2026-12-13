@@ -12,8 +12,8 @@ extension View {
     /// The channel's menu: add or remove the favourite, and for a programme that has not started, a reminder.
     /// A long press on Apple TV and iPhone, a right click on Mac, and the same choices as VoiceOver actions.
     func liveChannelMenu(key: String, name: String, programme: LiveGuideProgramme? = nil, now: Date = Date(),
-                         onWatch: (() -> Void)? = nil) -> some View {
-        modifier(LiveChannelMenu(key: key, name: name, programme: programme, now: now, onWatch: onWatch))
+                         onPreview: (() -> Void)? = nil, onWatch: (() -> Void)? = nil) -> some View {
+        modifier(LiveChannelMenu(key: key, name: name, programme: programme, now: now, onPreview: onPreview, onWatch: onWatch))
     }
 }
 
@@ -30,6 +30,7 @@ private struct LiveChannelMenu: ViewModifier {
     let name: String
     let programme: LiveGuideProgramme?
     let now: Date
+    let onPreview: (() -> Void)?
     let onWatch: (() -> Void)?
     @ObservedObject private var live = LiveTVPreferences.shared
 
@@ -47,6 +48,9 @@ private struct LiveChannelMenu: ViewModifier {
                 if let onWatch {
                     Button(action: onWatch) { Label("Watch now", systemImage: "play.fill") }
                 }
+                if let onPreview {
+                    Button(action: onPreview) { Label("Programme details", systemImage: "info.circle") }
+                }
                 if let programme {
                     Button { toggleReminder(programme) } label: {
                         reminded ? Label("Cancel reminder", systemImage: "bell.slash") : Label("Remind me", systemImage: "bell")
@@ -58,6 +62,9 @@ private struct LiveChannelMenu: ViewModifier {
                 }
             }
             .accessibilityActions {
+                if let onPreview {
+                    Button(action: onPreview) { Text("Programme details") }
+                }
                 if let programme {
                     Button { toggleReminder(programme) } label: { reminded ? Text("Cancel reminder") : Text("Remind me") }
                 }

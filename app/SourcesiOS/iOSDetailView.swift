@@ -324,6 +324,7 @@ private struct SeasonStripHeightPreferenceKey: PreferenceKey {
 /// SwiftUI API is gated with `#if os(tvOS)`; this compiles on iOS 16 and
 /// macOS.
 struct iOSDetailView: View {
+    @Environment(\.liveChannelPage) private var liveChannelPage
     let id: String
     let type: String
     let title: String
@@ -815,6 +816,7 @@ struct iOSDetailView: View {
         /// Frozen at the ordinary source-admission handoff, never re-read from a later Detail intent.
         var playbackQueueToken: PlaybackTitleQueue.Token? = nil
         var downloadedPlayback: AppleDownloadedPlayback? = nil
+        var liveNavigation: LiveChannelNavigation? = nil
 
         static func downloaded(_ playback: AppleDownloadedPlayback, resume: Double) -> Self {
             .init(url: playback.url, title: playback.record.displayTitle, headers: nil,
@@ -1300,6 +1302,8 @@ struct iOSDetailView: View {
                     // save to the LAUNCH episode across in-player binge advances (wrong-episode CW attribution).
                     onProgress: { pos, dur, target in core.reportProgress(timeSeconds: pos, durationSeconds: dur, target: target) },
                     onSeek: { pos, dur, target in core.reportProgress(timeSeconds: pos, durationSeconds: dur, target: target) },
+                    liveNavigation: launch.liveNavigation,
+                    ownsLivePresentation: { presentation?.id == item.id },
                     downloadedPlayback: launch.downloadedPlayback,
                     ownsDownloadedPresentation: { presentation?.id == item.id },
                     onDownloadedAdvance: { candidate, onFailure in
@@ -4460,7 +4464,8 @@ struct iOSDetailView: View {
                                             qualityText: StreamRanking.signature(stream),
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: stream.isTorrent, sourceStream: stream,
-                                            enginePreference: enginePreference ?? launchEnginePreference))
+                                            enginePreference: enginePreference ?? launchEnginePreference,
+                                            liveNavigation: stream.isTorrent ? nil : liveChannelPage?.navigation(type: type, id: m.id)))
     }
 
     // MARK: Series season selector + episode cards
