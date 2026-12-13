@@ -427,3 +427,73 @@ test("track menus explain the applied rule and choose the displayed track even w
     assert.equal(chosen, manual);
   } finally { ui.dispose(); }
 });
+
+test("playback settings show only reported source badges on demand, without adding focus targets", async () => {
+  const { STYLE } = await import("./sourceBadgeSettings.ts");
+  const before = getSettings()[STYLE];
+  let reads = 0;
+  let fact = {quality:"720p",pills:["DV","SECRET"],facts:["HEVC","SECRET","ZZ ZZ"],factsLine:"SECRET",showsCached:false};
+  updateSettings({[STYLE]:"tinted"});
+  const ui = mount({context:{sourcePresentation:()=>{ reads++; return fact; }}});
+  const open = () => ui.host.querySelector("#pl-settings-btn").click();
+  const menu = ui.host.querySelector("#pl-menu-settings");
+  try {
+    assert.equal(reads,0);
+    open();
+    assert.equal(reads,1);
+    assert.ok(menu.querySelector('[data-badge="quality.720p"]'));
+    assert.equal(menu.querySelector('[data-badge="range.dv"]').getAttribute("aria-label"),"Dolby Vision");
+    assert.match(menu.textContent,/Reported source/);
+    assert.doesNotMatch(menu.innerHTML,/SECRET|ZZ ZZ|cached\.cached/);
+    const buttons = menu.querySelectorAll("button").length;
+    open();
+    updateSettings({[STYLE]:"classic"});
+    open();
+    assert.equal(menu.querySelector(".source-badge"),null);
+    assert.match(menu.textContent,/720p.*DV.*HEVC/);
+    assert.doesNotMatch(menu.innerHTML,/SECRET|ZZ ZZ/);
+    open();
+    fact = {quality:"SECRET",pills:[],facts:[],factsLine:"SECRET",showsCached:false};
+    open();
+    assert.match(menu.textContent,/No source details reported/);
+    assert.doesNotMatch(menu.innerHTML,/SECRET|quality\.720p/);
+    open();
+    fact = null;
+    open();
+    assert.doesNotMatch(menu.innerHTML,/Reported source|No source details reported/);
+    assert.equal(menu.querySelectorAll("button").length,buttons);
+  } finally { ui.dispose(); updateSettings({[STYLE]:before}); }
+});
+
+for (const event of ["vortx:profile-changed","vortx:addons-changed"]) {
+  test(`an open playback menu drops revoked facts on ${event} without disturbing playback or focus`, () => {
+    const fact = { quality:"720p", pills:["DV"], facts:["HEVC"], factsLine:"HEVC", showsCached:false };
+    let allowed = true, reads = 0;
+    const ui = mount({context:{sourcePresentation:()=>{ reads++; return allowed ? fact : null; }}});
+    const menu = ui.host.querySelector("#pl-menu-settings");
+    const notify = () => window.dispatchEvent(new Event(event));
+    try {
+      notify();
+      assert.equal(reads,0,"the closed sheet does not parse optional details");
+      ui.host.querySelector("#pl-settings-btn").click();
+      const button = menu.querySelector('[data-action="player-speed"]');
+      button.focus();
+      notify();
+      assert.match(menu.textContent,/Reported source/,"still admitted");
+      allowed = false;
+      notify();
+      assert.doesNotMatch(menu.innerHTML,/Reported source|720p|HEVC/);
+      assert.equal(document.activeElement,button);
+      assert.ok(button.isConnected);
+      assert.equal(menu.hidden,false);
+      assert.equal(ui.video.paused,false);
+      assert.equal(ui.video.currentTime,600);
+      allowed = true;
+      ui.video.dispatchEvent(new Event("ratechange"));
+      assert.doesNotMatch(menu.innerHTML,/Reported source|720p|HEVC/,"an obsolete menu cannot regain its lease");
+    } finally { ui.dispose(); }
+    const final = reads;
+    notify();
+    assert.equal(reads,final);
+  });
+}

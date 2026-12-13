@@ -1,7 +1,8 @@
 import { escapeHtml } from "../lib/dom";
 import { accentById, type Settings } from "../lib/settings";
 import { STYLE, TINTS, readTints } from "../lib/sourceBadgeSettings";
-import { badgePainter, resolveBadge, sourceBadgeData as data } from "../lib/sourceBadges";
+import type { SourceRowFacts } from "../lib/streamRanking";
+import { badgePainter, resolveBadge, sourceBadgeSummary, sourceBadgeData as data } from "../lib/sourceBadges";
 import { colourNote } from "../lib/sourceBadgeColours";
 
 const copy = data.userVisibleText;
@@ -50,16 +51,15 @@ export function badgeColours(s: Settings): string {
     <button class="chip" data-action="badge-reset">${words.reset}</button></details>`;
 }
 
-export function badgeChoices(s: Settings): string {
+export function badgeChoices(s: Settings, preview?: SourceRowFacts): string {
   const words = copy.chooser;
+  const partial = { quality:"1080p", pills:[], facts:[], factsLine:"", showsCached:false };
+  const first = preview ?? { ...partial, quality:"4K", pills:["DV","ATMOS 5.1"], facts:["HEVC","18.4 GB"] };
   const previews = (["plain","tinted"] as const).map(style => {
-    const paint = badgePainter(s, style);
-    const first = [examples.quality, resolveBadge("cached", "showsCached")!, examples.range, examples.audio];
-    const second = [resolveBadge("quality", "1080p")!, resolveBadge("pill", "HDR10+")!, examples.codec, examples.size];
     const label = words[style];
     return `<div class="sb-choice"><div role="group" aria-label="${words.previewSpoken.replace("{style}", label)}">
-      <div class="sb-sample">${first.map(paint).join("")}</div>
-      <div class="sb-sample">${second.map(paint).join("")}</div></div>
+      <div class="sb-sample"><span class="small muted">${preview ? "From your source list" : "Example"}</span>${sourceBadgeSummary(s, first, style)}</div>
+      <div class="sb-sample"><span class="small muted">Example · Other details unknown</span>${sourceBadgeSummary(s, partial, style)}</div></div>
       <button class="btn-primary" data-choice="${style}">${label}</button></div>`;
   }).join("");
   return `<h2 id="sb-title">${words.title}</h2><p id="sb-body">${words.body}</p>
@@ -94,12 +94,12 @@ export function blockHeldActivation(event: KeyboardEvent): void {
 }
 
 // The modal lives outside Detail. An asynchronous ratings or trailer redraw must not discard the choice.
-export function openBadgeChooser(s: Settings, answer: (choice: string) => void): () => void {
+export function openBadgeChooser(s: Settings, answer: (choice: string) => void, preview?: SourceRowFacts): () => void {
   const dialog = document.createElement("dialog");
   dialog.id = "source-badge-chooser";
   dialog.setAttribute("aria-labelledby", "sb-title");
   dialog.setAttribute("aria-describedby", "sb-body");
-  dialog.innerHTML = badgeChoices(s);
+  dialog.innerHTML = badgeChoices(s, preview);
   const sizes = fitBadges(dialog);
   const page = location.href;
   const entry = { sourceBadges: true };

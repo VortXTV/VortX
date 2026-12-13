@@ -145,6 +145,8 @@ test("a held episode keeps focus on its sources and saves the first badge offer 
 
     await handleDetailClick(document.activeElement);
     assert.equal(lastPlay.url,"https://media.invalid/next");
+    assert.equal(options.sourcePresentation(url),null,"the previous episode cannot populate the new menu");
+    assert.equal(lastPlay.options.sourcePresentation(lastPlay.url)?.quality,"720p");
     assert.ok(!chooser(),"choosing a source must go straight to playback");
     assert.equal(getSettings()[SEEN],false);
     await toggle(); await toggle();
@@ -241,3 +243,95 @@ test("a held remote OK cannot choose Plain or play a source on the next key repe
     updateSettings({hideWords:""});
   }
 });
+
+test("the chooser uses this page's safe facts and a labelled partial example, never provider text", async () => {
+  const prior = groups;
+  const stream = { url:"https://private.invalid/token", name:"SECRET_NAME 720p HDR", description:"SECRET_DESC AV1" };
+  globalThis.groups = [{transportUrl:"synthetic",addonName:"SECRET_ADDON",streams:[stream]}];
+  updateSettings(BADGE_DEFAULTS);
+  try {
+    await open(); await toggle();
+    const samples = chooser().querySelectorAll(".sb-sample");
+    assert.equal(samples.length,4);
+    for (const i of [0,2]) {
+      assert.ok(samples[i].querySelector('[data-badge="quality.720p"]'));
+      assert.ok(samples[i].querySelector('[data-badge="codec.av1"]'));
+      assert.match(samples[i].textContent,/source list/i);
+      assert.match(samples[i+1].textContent,/example.*unknown/i);
+      assert.equal(samples[i+1].querySelectorAll(".source-badge").length,1);
+    }
+    assert.doesNotMatch(chooser().innerHTML,/SECRET|private\.invalid|cached\.cached|audio\.atmos/);
+  } finally { closeDetail(); globalThis.groups = prior; }
+});
+
+test("playback gets the chosen row once, rejects unadmitted URLs and retires it with the selection", async () => {
+  const prior = groups;
+  const stream = { url:"https://private.invalid/a", name:"SECRET_NAME 720p HDR AV1" };
+  globalThis.groups = [{transportUrl:"synthetic",addonName:"SECRET_ADDON",streams:[stream]}];
+  updateSettings({[SEEN]:true});
+  try {
+    await open(); await toggle();
+    const clicks = plays;
+    const pending = handleDetailClick(host.querySelector(".stream"));
+    assert.equal(plays,clicks+1,"no wait before play");
+    await pending;
+    const read = lastPlay.options.sourcePresentation;
+    assert.equal(typeof read,"function");
+    assert.equal(read("https://private.invalid/no"),null);
+    // Once the row has been drawn, reading the sheet must never look at provider text again.
+    Object.defineProperty(stream,"name",{get(){ throw new Error("parsed twice"); }});
+    const facts = read(stream.url);
+    assert.equal(facts.quality,"720p");
+    assert.deepEqual(facts.facts,["AV1"]);
+    assert.equal(facts.showsCached,false);
+    assert.doesNotMatch(JSON.stringify(facts),/SECRET|private\.invalid/);
+    assert.equal(read(stream.url),facts);
+    activeProfile().kids = true;
+    assert.equal(read(stream.url),null);
+    activeProfile().kids = false;
+    const profile = addProfile("Other","B");
+    try { assert.equal(read(stream.url),null); } finally { deleteProfile(profile.id); }
+    closeDetail();
+    assert.equal(read(stream.url),null);
+  } finally { activeProfile().kids = false; closeDetail(); globalThis.groups = prior; }
+});
+
+for (const event of ["vortx:profile-changed","vortx:addons-changed"]) {
+  test(`an open source chooser and the selected source retire immediately on ${event}`, async () => {
+    const key = "vortx.web.addons.v1", previous = store.get(key);
+    const addon = {transportUrl:"https://private.invalid/manifest.json"};
+    const grant = granted => {
+      if (event === "vortx:addons-changed") store.set(key,JSON.stringify(granted ? [addon.transportUrl] : []));
+      else activeProfile().kids = !granted;
+      window.dispatchEvent(new Event(event));
+    };
+    const show = async () => {
+      await openDetail(host,[addon],"movie","fixture");
+      await new Promise(resolve => setImmediate(resolve));
+      await toggle();
+    };
+    store.set(key,JSON.stringify([addon.transportUrl]));
+    try {
+      updateSettings(BADGE_DEFAULTS);
+      await show();
+      grant(true);
+      assert.ok(chooser(),"a sync with the same viewer and installation does not cancel a choice");
+      grant(false);
+      assert.ok(!chooser(),"the modal must disappear before another click");
+      assert.equal(getSettings()[SEEN],false);
+      grant(true);
+      assert.ok(!chooser());
+      updateSettings({[SEEN]:true});
+      await show();
+      await handleDetailClick(host.querySelector(".stream"));
+      const { url, options } = lastPlay;
+      assert.ok(options.sourcePresentation(url));
+      grant(false); grant(true);
+      assert.equal(options.sourcePresentation(url),null,"a revoked source cannot regain its previous viewer");
+    } finally {
+      closeDetail();
+      activeProfile().kids = false;
+      if (previous === undefined) store.delete(key); else store.set(key,previous);
+    }
+  });
+}

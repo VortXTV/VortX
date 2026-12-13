@@ -2954,6 +2954,7 @@ video::cue {
   margin-bottom: 0.8rem;
 }
 .sb-choice, .sb-sample { background: var(--surface); padding: 0.6rem; border-radius: var(--radius-card); }
+.sb-choice .sb-sample > .small:first-child { flex-basis: 100%; }
 .sb-choice { display: flex; flex-direction: column; }
 .sb-choice .btn-primary { margin-top: auto; width: 100%; }
 .sb-sample + .sb-sample { border-top: 1px solid var(--hairline); border-radius: 0; margin-bottom: 0.5rem; }

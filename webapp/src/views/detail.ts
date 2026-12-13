@@ -72,6 +72,7 @@ interface SourceListSnapshot {
   visible: RankedGroup[];
   rules: string;
   kept: Set<Stream> | null;
+  preview?: SourceRowFacts;
   hidden: number;
 }
 
@@ -87,6 +88,7 @@ interface DetailState {
   sourcePage: number;
   sourceSearch: SourceSearchQuery;
   renderedSources?: SourceListSnapshot;
+  presentations: WeakMap<Stream, { language: string; row: SourceRowFacts; summary: SourceRowFacts }>;
   sourcesCurrent?: () => boolean;
   // The source list's range and codec filters, the open choices, and whether the sources the Streams settings
   // hide are listed too. All three are for this title or episode only and never saved.
@@ -157,6 +159,7 @@ export async function openDetail(
     meta: null,
     groups: [],
     streamsLoading: false,
+    presentations: new WeakMap(),
     sourceListMode: null,
     sourceFilter: null,
     sourcePage: 0,
@@ -510,11 +513,21 @@ export function closeDetail(): void {
 function sourcesCurrent(owner: DetailState): boolean {
   if (state !== owner) return false;
   if (owner.sourcesCurrent?.()) return true;
+  dismissBadges?.();
+  dismissBadges = null;
   owner.sourcesCurrent = undefined;
   owner.renderedSources = undefined;
   owner.sourceSearch = EMPTY_SOURCE_SEARCH;
   hostEl?.querySelector(".stream-panel")?.remove();
   return false;
+}
+
+// A sync can preserve playback and defer the route redraw. Retire a lost source scope immediately,
+// including a chooser mounted outside the page. Re-adding the installation requires a fresh listing.
+if (typeof window !== "undefined") {
+  const checkSources = () => { if (state?.sourcesCurrent) sourcesCurrent(state); };
+  window.addEventListener?.("vortx:addons-changed", checkSources);
+  window.addEventListener?.("vortx:profile-changed", checkSources);
 }
 
 /** Handle a click inside the Detail surface. Returns true if it consumed the event. */
@@ -704,14 +717,14 @@ function offerBadges(host: HTMLElement): void {
   dismissBadges = openBadgeChooser(settings, choice => {
     dismissBadges = null;
     const now = activeProfile();
-    if (owner !== state || now.id !== profile.id || now.nativeBinding !== profile.nativeBinding ||
+    if (owner !== state || !owner?.sourcesCurrent?.() || now.id !== profile.id || now.nativeBinding !== profile.nativeBinding ||
         now.kids || now.restricted || getSettings()[SEEN]) return;
     updateSettings(chooseBadgeStyle(choice));
     render();
     const opener = host.querySelector<HTMLElement>('[data-action="toggle-sources"], [data-action="show-filtered"]');
     opener?.addEventListener("keydown", blockHeldActivation);
     opener?.focus({ preventScroll: true });
-  });
+  }, owner?.renderedSources?.preview);
 }
 
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
@@ -1078,9 +1091,15 @@ function sourceResults(snapshot: SourceListSnapshot): { count: string; html: str
   // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
   const kept = snapshot.kept;
   const paint = settings[STYLE] === "plain" || settings[STYLE] === "tinted" ? badgePainter(settings) : null;
-  const rows = page.rows
-    .map(({ group, stream, index: at }) => streamRow(group, stream, at, visible.indexOf(group), kept !== null && !kept.has(stream), settings.compactLabels, paint))
-    .join("");
+  const owner = state;
+  const language = rowViewerLanguage(settings.audioLang ?? "");
+  snapshot.preview = undefined;
+  const rows = page.rows.map(({ group, stream, index: at }) => {
+    const filtered = kept !== null && !kept.has(stream);
+    const facts = presentation(owner, stream, language);
+    if (!filtered) snapshot.preview ??= facts.summary;
+    return streamRow(group, stream, facts.row, at, visible.indexOf(group), filtered, settings.compactLabels, paint);
+  }).join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
   const empty = page.rows.length ? "" : state.sourceSearch.terms.length
     ? `<p class="muted small source-empty">No sources match. Clear search or change the list filters.</p>`
@@ -1115,13 +1134,28 @@ function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, r
   return parts.map((part) => part.replace(/\s+/g, " ").trim()).filter(Boolean).join(", ");
 }
 
+function torrentMovie(owner: DetailState | null) {
+  return owner?.type === "movie" && !owner.openEpisode && owner.meta?.id === owner.id && !owner.meta.videos?.length
+    ? owner.meta : undefined;
+}
+
+// Cache only within this Detail. Sorting, previews and the playing source share the same parse.
+// The list's historical Cached shortcut includes plain links, so never repeat it as a reported fact.
+function presentation(owner: DetailState, stream: Stream, language: string) {
+  const prior = owner.presentations.get(stream);
+  if (prior?.language === language) return prior;
+  const row = rowFacts(stream, language, { movie: torrentMovie(owner) });
+  const value = { language, row, summary: row.showsCached ? { ...row, showsCached: false } : row };
+  owner.presentations.set(stream, value);
+  return value;
+}
+
 /** One source row: quality, add-on, TORRENT and cached pills, the remembered usenet release, Filtered when the
  *  Streams settings would hide it, then range and audio (or a plain junk word), a quiet facts line, and the
  *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
-function streamRow(group: RankedGroup, stream: Stream, index: number, slot: number, hiddenByFilter = false, compact = false,
+function streamRow(group: RankedGroup, stream: Stream, facts: SourceRowFacts, index: number, slot: number, hiddenByFilter = false, compact = false,
   paint: ReturnType<typeof badgePainter> | null = null): string {
-  const facts = rowFacts(stream, rowViewerLanguage(getSettings().audioLang ?? ""));
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
   const torrentBadge = isTorrent(stream) ? `<span class="badge badge-torrent">TORRENT</span>` : "";
@@ -1408,8 +1442,7 @@ function closeTrailer(): void {
  *  selection need separate evidence of continuity (see bingePick). */
 async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: WatchedSource | null = null): Promise<void> {
   const owner = state;
-  const movie = owner?.type === "movie" && !owner.openEpisode && owner.meta?.id === owner.id && !owner.meta.videos?.length
-    ? owner.meta : undefined;
+  const movie = torrentMovie(owner);
   const torrent = desktop.isDesktop() && isTorrent(stream);
   const file = torrent ? desktop.torrentFile(stream, movie) : null;
   if (torrent && !file) {
@@ -1516,6 +1549,11 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
     fallbacks,
     sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
+    sourcePresentation: owner && !kids ? url => {
+      const selected = byUrl.get(url);
+      if (!selected || !sourcesCurrent(owner) || !current() || (getSettings().audioLang ?? "") !== audio) return null;
+      return presentation(owner, selected, rowViewerLanguage(audio)).summary;
+    } : undefined,
     continuity: owner ? {
       current, minimumHeight: minimum?.height ?? null, minimumFloor: minimum?.floor ?? null, automatic,
       language: anchor?.language,
