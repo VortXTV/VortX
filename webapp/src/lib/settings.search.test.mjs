@@ -168,6 +168,64 @@ test("saved source filters explain precedence, where they look and the active ma
   }
 });
 
+test("failed-source retry starts on, stays local to this profile and retires old settings controls", async () => {
+  const button = () => action("toggle-bad-source-auto-retry");
+  assert.ok(button());
+  const { badSourceAutoRetrySetting } = await import("./badSourceAutoRetry.ts");
+  const owner = profiles.activeProfileId();
+  const before = JSON.stringify(getSettings());
+  const playing = badSourceAutoRetrySetting(owner);
+  assert.equal(playing.permitsRetry(), true);
+  assert.equal(button().getAttribute("role"), "switch");
+  assert.equal(button().getAttribute("aria-checked"), "true");
+  assert.equal(scope('[data-action="toggle-bad-source-auto-retry"]'), "This profile on this browser");
+  apply("automatic retry");
+  assert.deepEqual(visible(), ["Playback"]);
+  button().focus();
+  button().click();
+  assert.equal(document.activeElement, button());
+  assert.equal(button().getAttribute("aria-checked"), "false");
+  assert.equal(playing.permitsRetry(), false, "a mounted player sees the change");
+  assert.equal(JSON.stringify(getSettings()), before, "this setting stays out of the synced preferences");
+  apply("");
+  const stale = button();
+  const second = profiles.addProfile("Second retry viewer", "moon").id;
+  profiles.setActiveProfile(owner);
+  handleSettingsClick(stale);
+  renderSettings(host);
+  assert.equal(button().getAttribute("aria-checked"), "false", "the original control expired on the switch");
+  profiles.setActiveProfile(second);
+  renderSettings(host);
+  assert.equal(button().getAttribute("aria-checked"), "true");
+  assert.equal(badSourceAutoRetrySetting(owner), null);
+  profiles.setActiveProfile(owner);
+  renderSettings(host);
+  button().click();
+  assert.equal(badSourceAutoRetrySetting(owner).permitsRetry(), true);
+  assert.equal(playing.permitsRetry(), false, "returning cannot revive an old player");
+  profiles.deleteProfile(second);
+});
+
+test("retry controls report failed writes and stay unavailable for unreadable or locked profiles", () => {
+  const button = () => action("toggle-bad-source-auto-retry");
+  const { getItem, setItem } = localStorage;
+  const retryKey = key => key.startsWith("vortx.web.bad-source-auto-retry.");
+  try {
+    localStorage.setItem = (key, value) => { if (retryKey(key)) throw Error("storage full"); setItem(key, value); };
+    button().click();
+    assert.equal(button().getAttribute("aria-checked"), "true");
+    assert.match(button().closest(".settings-row").textContent, /could not save/i);
+    localStorage.getItem = key => { if (retryKey(key)) throw Error("storage blocked"); return getItem(key); };
+    renderSettings(host);
+    assert.ok(button().disabled);
+  } finally {
+    Object.assign(localStorage, { getItem, setItem });
+  }
+  profiles.blockNativeProfiles("fixture");
+  renderSettings(host);
+  assert.ok(button().disabled);
+});
+
 test("uncertain or stale profile selection cannot reveal or edit the owner’s source checks", async () => {
   const { sourcePreferences, sourcePreferenceEditor } = await import("./sourcePreferences.ts");
   const owner = profiles.activeProfileId();
@@ -406,6 +464,9 @@ test("local source checks isolate accounts with a shared profile, retired contro
   };
   select("first");
   renderSettings(host);
+  const retry = () => action("toggle-bad-source-auto-retry");
+  retry().click();
+  assert.equal(retry().getAttribute("aria-checked"), "false");
   const guard = () => action("toggle-auto-quality");
   guard().click();
   assert.equal(guard().getAttribute("aria-checked"), "true");
@@ -415,6 +476,7 @@ test("local source checks isolate accounts with a shared profile, retired contro
   assert.equal(guard().getAttribute("aria-checked"), "true");
   select("other");
   renderSettings(host);
+  assert.equal(retry().getAttribute("aria-checked"), "true", "the second account has its own default");
   assert.equal(guard().getAttribute("aria-checked"), "false");
   const set = localStorage.setItem;
   try {
@@ -424,8 +486,10 @@ test("local source checks isolate accounts with a shared profile, retired contro
   } finally { localStorage.setItem = set; }
   select("first");
   renderSettings(host);
+  assert.equal(retry().getAttribute("aria-checked"), "false");
   assert.equal(guard().getAttribute("aria-checked"), "true");
   for (const [key, value] of values) {
+    if (key.startsWith("vortx.web.bad-source-auto-retry.")) assert.doesNotMatch(key + value, /first|other|fixture|PrivateViewer/);
     if (key.startsWith("vortx.source-checks.")) assert.doesNotMatch(key + value, /first|other|fixture|PrivateViewer/);
   }
 });
@@ -446,9 +510,15 @@ test("native source checks require the account scope and a unique permitted bind
     set([row]);
     const editor = sourcePreferenceEditor();
     assert.ok(editor);
+    const { badSourceAutoRetrySetting } = await import("./badSourceAutoRetry.ts");
+    const retry = badSourceAutoRetrySetting(row.id, row.binding);
+    assert.equal(retry.permitsRetry(), true);
+    assert.equal(badSourceAutoRetrySetting(row.id, "wrong"), null);
     for (const patch of [{ binding: "two" }, { pending: true }, { kids: true }, { locked: true }]) {
       set([{ ...row, ...patch }]);
       assert.equal(sourcePreferenceEditor(), null);
+      assert.equal(retry.permitsRetry(), false);
+      assert.equal(badSourceAutoRetrySetting(row.id, row.binding), null);
       editor.toggle("guardAutoQuality");
     }
     set([row, row]);
