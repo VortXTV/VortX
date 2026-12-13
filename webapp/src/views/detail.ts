@@ -1,4 +1,4 @@
-import { addonOrder } from "../lib/addonOrder";
+import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
 import { fetchMeta, fetchSimilar, fetchStreams, fetchSubtitles, type StreamGroup } from "../lib/addon";
 import { posterCard } from "./board";
@@ -85,6 +85,7 @@ interface SourceListSnapshot {
 }
 
 interface DetailState {
+  metadata: AbortController;
   type: string;
   id: string;
   meta: MetaItem | null;
@@ -114,7 +115,8 @@ interface DetailState {
   openEpisode: Video | null;
   liveEpisodes: WeakSet<Video>;
   incompleteEpisodes?: boolean;
-  episodeChoice?: { remaining: Addon[]; current: () => boolean; pending: Addon | null; link: DetailLink | null };
+  episodeChoice?: { remaining: Addon[]; current: () => boolean; pending: Addon | null; link: DetailLink | null;
+    grant: ReturnType<typeof captureMetadataScope> };
   ratings: Ratings | null; // MDBList IMDb/RT/TMDB, fetched async when an MDBList key is set
   similar: MetaItem[]; // "More Like This" - keyless Cinemeta genre catalog, fetched async
   trailerUrl: string | null; // resolved backend full-trailer mp4 url (trailer.vortx.tv), null until/if resolved
@@ -162,12 +164,16 @@ export async function openDetail(
   dismissBadges?.();
   dismissBadges = null;
   badgeSizes?.disconnect();
+  // A second navigation to this title can subscribe before the old page detaches.
+  const previous = state?.metadata;
+  if (previous) queueMicrotask(() => previous.abort());
   addons = installed;
   hostEl = host;
   streamReqToken++; // navigating to a new title invalidates any prior in-flight stream fetch
   if (link) armLinkFocus();
   else disarmLinkFocus();
   state = {
+    metadata: new AbortController(),
     type,
     id,
     meta: null,
@@ -217,9 +223,13 @@ export async function openDetail(
       transports.every((url, index) => installed[index].transportUrl === url && allowed.has(url));
   };
   let remaining: Addon[] = [];
-  const meta = await fetchMeta(addons, type, id, { current, remaining: list => { remaining = list; } });
+  const grant = captureMetadataScope();
+  const metadataCurrent = () => current() && (!grant || grant());
+  const meta = await fetchMeta(addons, type, id, {
+    current, owner: grant, signal: openedState.metadata.signal, remaining: list => { remaining = list; },
+  });
   if (state !== openedState || hostEl !== host || host.isConnected === false) return;
-  if (!meta || !current()) {
+  if (!meta || !metadataCurrent()) {
     host.innerHTML = `<div class="detail"><div class="detail-loading">Could not load this title.</div></div>`;
     return;
   }
@@ -231,7 +241,7 @@ export async function openDetail(
     const videos = listedEpisodes(state, meta, "original");
     state.meta = { ...meta, videos };
     if (!videos.length && !kids && remaining.length && !isSchedule(meta)) {
-      state.episodeChoice = { remaining, current, pending: null, link };
+      state.episodeChoice = { remaining, current: metadataCurrent, grant, pending: null, link };
     }
   }
   if (link) landLink(state, state.meta, link, series);
@@ -264,7 +274,9 @@ async function findEpisodes(button: HTMLElement): Promise<boolean> {
   if (!next) return true;
   choice.pending = next;
   render();
-  const peer = await fetchMeta([next], owner.type, owner.id, { current: choice.current });
+  const peer = await fetchMeta([next], owner.type, owner.id, {
+    current: choice.current, owner: choice.grant, signal: owner.metadata.signal,
+  });
   if (!choice.current() || choice.pending !== next) return true;
   choice.pending = null;
   const videos = peer && matchesSeries(owner.meta, peer) ? listedEpisodes(owner, peer, "alternate") : [];
@@ -532,6 +544,7 @@ async function refreshStreams(): Promise<boolean> {
 
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
+  state?.metadata.abort();
   dismissBadges?.();
   dismissBadges = null;
   badgeSizes?.disconnect();

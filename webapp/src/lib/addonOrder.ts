@@ -20,6 +20,39 @@ function enabled(): string[] {
   return installedUrls().map(url => url.trim().replace(/^stremio:\/\//i, "https://"));
 }
 
+// Every metadata subscriber shares this generation, even for different providers or titles.
+// A visible A → B → A switch must retire the first A before a delayed storage event arrives.
+let metadataGrant: { digest: string } | undefined;
+
+/** A read may outlive its page, but never its viewer or installation grant. A viewer without
+ *  a verified binding can still use the page's normal admission, without joining other reads. */
+export function captureMetadataScope() {
+  const { session, mode, revision } = sessionOwner();
+  const account = session?.account.id;
+  const profile = sourcePreferenceProfile(account);
+  const owns = session ? captureSessionOwnership(session) : () => mode === "guest" && canDisplaySavedPosters(revision);
+  if (!owns()) { metadataGrant = undefined; return () => false; }
+  if (!profile) { metadataGrant = undefined; return undefined; }
+  const captured = generation;
+  const urls = enabled();
+  const stamp = JSON.stringify(urls);
+  const digest = canonicalJSONHashSync(JSON.stringify([mode, revision, account, profile.id, profile.binding,
+    profile.owner, profile.nativeScope, captured, urls]), "metadata-grant-v1");
+  if (metadataGrant?.digest !== digest) metadataGrant = { digest };
+  const grant = metadataGrant;
+  return (transport?: string) => {
+    if (grant !== metadataGrant || (transport !== undefined && !urls.includes(transport))) return false;
+    try {
+      const active = sourcePreferenceProfile(account);
+      if (active?.id === profile.id && active.binding === profile.binding && active.owner === profile.owner &&
+          active.nativeScope === profile.nativeScope && JSON.stringify(enabled()) === stamp &&
+          owns() && sessionOwner().revision === revision && generation === captured) return grant === metadataGrant;
+    } catch { /* An unreadable grant also retires every subscriber. */ }
+    if (grant === metadataGrant) metadataGrant = undefined;
+    return false;
+  };
+}
+
 /** A saved preference can only rearrange supplied, enabled installations. Neither the list nor
  *  an installation's address is written to account settings, profiles or portable backups. */
 export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover" | "home") {

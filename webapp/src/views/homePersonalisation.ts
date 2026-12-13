@@ -1,5 +1,6 @@
 import type { Addon, MetaItem } from "../lib/types";
 import { fetchTopPicks, type CatalogRef, type TopPick } from "../lib/addon";
+import { captureMetadataScope } from "../lib/addonOrder";
 import { escapeHtml, httpUrl } from "../lib/dom";
 import { catalogKey, featuredPool, openHomeChoices, pickKey, type HomeChoices } from "../lib/homeChoices";
 import { libraryText } from "../lib/store";
@@ -25,6 +26,7 @@ export function personaliseBoard(
   poster: (item: MetaItem) => string, feature: (pool: MetaItem[]) => void, retire: () => void,
 ) {
   const viewer = openHomeChoices();
+  const metadata = new AbortController();
   const current = () => currentBoard() && viewer?.current();
   const section = document.getElementById("top-picks");
   const picks = document.getElementById("top-picks-body");
@@ -134,7 +136,7 @@ export function personaliseBoard(
         seed => {
           const active = current();
           return !!active && sources(active).get(seed.id)?.item.type === seed.type;
-        }, batch => { results = batch; paintPicks(); });
+        }, batch => { results = batch; paintPicks(); }, { owner: captureMetadataScope(), signal: metadata.signal });
     }
   }
 
@@ -175,6 +177,8 @@ export function personaliseBoard(
       paintFeatured();
     },
     dispose() {
+      // The router opens Detail in this same turn. Let it subscribe before detaching Home.
+      queueMicrotask(() => metadata.abort());
       off();
       window.removeEventListener("storage", storage);
       window.removeEventListener("vortx:profile-changed", retire);

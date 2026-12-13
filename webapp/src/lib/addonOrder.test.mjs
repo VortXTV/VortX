@@ -51,7 +51,7 @@ const session = token => JSON.stringify({account:{id:"account"},token,dataKey:bt
 const vault = await import("./vault.ts");
 vault.startSessionAuthority();
 const { renderAddons, wireAddons } = await import("../views/addons.ts");
-const { renderBoardShell, loadBoard } = await import("../views/board.ts");
+const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/board.ts");
 const { renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
 const { renderSearchShell, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
 const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
@@ -65,7 +65,7 @@ const A = make("Alpha"), B = make("Bravo","series"), C = make("Charlie","tv");
 const base = [A, B, C];
 const allow = list => saved.set(installed, JSON.stringify(list.map(a=>a.transportUrl)));
 const requests = [];
-let pending, missingMeta;
+let pending, missingMeta, missingEpisodes;
 const wait = (...ids) => { for (const id of ids) pending.set(id, Promise.withResolvers()); };
 async function finish(...ids) { for (const id of ids) { pending.get(id).resolve(); await tick(); } }
 globalThis.fetch = async url => {
@@ -75,6 +75,9 @@ globalThis.fetch = async url => {
   requests.push([id, pathname]);
   await pending.get(id)?.promise;
   if (pathname.includes("/meta/") && id === missingMeta) return Response.json({});
+  if (pathname.includes("/meta/series/") && id === missingEpisodes) {
+    return Response.json({meta:{id:"tt123",type:"series",name:"Series"}});
+  }
   if (pathname.includes("/meta/series/")) return Response.json({meta:{id:"tt123",type:"series",name:"Series",
     videos:[1,2].map(episode=>({id:"tt123:1:"+episode,season:1,episode,title:"Part "+episode}))}});
   if (pathname.includes("/meta/")) return Response.json({ meta:{id:"tt123", type:"movie", name:"Movie"} });
@@ -103,7 +106,7 @@ function arrange() {
   pick("search"); move(2);
 }
 beforeEach(() => {
-  quota=false; missingMeta=null; pending=new Map(); requests.length=0;
+  quota=false; missingMeta=null; missingEpisodes=null; pending=new Map(); requests.length=0;
   for (const [k] of local()) saved.delete(k);
   saved.set(rosterKey, JSON.stringify(roster)); saved.set(selected,"one");
   allow(base);
@@ -323,6 +326,49 @@ test("removing a provider in another tab immediately retires visible sources", a
   allow([B,C]);
   window.dispatchEvent(Object.assign(new Event("storage"),{key:installed}));
   assert.equal(find(".stream-panel"),null);
+});
+
+for (const revoked of [false,true]) {
+  test("Find episodes " + (revoked ? "rejects a retired installation" : "uses its original installation"), async () => {
+    missingEpisodes = "alpha";
+    await openDetail(host,base,"series","tt123",null);
+    const findEpisodes = find('[data-action="find-episodes"]');
+    assert.ok(findEpisodes);
+    if (revoked) window.dispatchEvent(new Event("vortx:addons-changed"));
+    await handleDetailClick(findEpisodes);
+    assert.deepEqual(requests.filter(([,path])=>path.includes("/meta/")).map(([name])=>name),
+      revoked ? ["alpha"] : ["alpha","bravo"]);
+    assert.equal(host.innerHTML.includes("Part 1"),!revoked);
+  });
+}
+
+test("reopening the same title before it arrives reuses one read and only the latest Detail requests streams", async () => {
+  wait("alpha");
+  const first = openDetail(host,base,"movie","tt123",null);
+  const next = openDetail(host,base,"movie","tt123",null);
+  await finish("alpha");
+  await Promise.all([first,next]);
+  assert.equal(requests.filter(([,path])=>path.includes("/meta/")).length,1);
+  assert.equal(requests.filter(([,path])=>path.includes("/stream/")).length,base.length);
+  assert.match(host.innerHTML,/Movie/);
+});
+
+test("opening a Home seed transfers the pending provider read to Detail without transferring recommendations", async () => {
+  assert.equal(store.toggleLibrary({id:"tt123",type:"movie",name:"Seed"}),true);
+  wait("alpha");
+  try {
+    const board = loadBoard(base,renderBoardShell(host,base));
+    await tick();
+    const metadata = () => requests.filter(([,path])=>path.includes("/meta/")).map(([name])=>name);
+    assert.deepEqual(metadata(),["alpha"]);
+    disposeFeatured();
+    const detail = openDetail(host,base,"movie","tt123",null);
+    await finish("alpha");
+    await Promise.all([board,detail]);
+    assert.deepEqual(metadata(),["alpha"]);
+    assert.match(host.innerHTML,/Movie/);
+    assert.equal(find("#top-picks"),null);
+  } finally { await finish("alpha");store.removeFromLibrary("tt123"); }
 });
 
 test("Home metadata skips a revoked installation and stops before a late fallback", async () => {

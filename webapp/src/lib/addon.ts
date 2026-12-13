@@ -40,15 +40,15 @@ function addonBaseDir(transportUrl: string): string {
 }
 
 /** A bounded fetch + JSON parse. Throws on non-2xx or timeout so callers can fall back per add-on. */
-async function fetchJson<T>(url: string): Promise<T> {
-  const controller = new AbortController();
+async function fetchJson<T>(url: string, controller = new AbortController(),
+  read: (response: Response) => Promise<T> = response => response.json()): Promise<T> {
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
     const res = await fetch(url, { signal: controller.signal, headers: { Accept: "application/json" } });
     if (!res.ok) {
       throw new Error(`Add-on request failed (${res.status}) for ${url}`);
     }
-    return (await res.json()) as T;
+    return await read(res);
   } finally {
     clearTimeout(timer);
   }
@@ -273,13 +273,14 @@ export async function fetchTopPicks(
   excludeIds: Set<string>,
   current: (seed: MetaItem) => boolean = () => true,
   publish?: (picks: TopPick[]) => void,
+  request?: MetadataRead,
 ): Promise<MetaItem[]> {
   const top = seeds.slice(0, 3);
   const lists: MetaItem[][] = top.map(() => []);
   let picks: TopPick[] = [];
   await Promise.all(top.map(async (seed, index) => {
     const owns = () => current(seed);
-    const meta = await fetchMeta(addons, seed.type, seed.id, { current: owns });
+    const meta = await fetchMeta(addons, seed.type, seed.id, { ...request, current: owns });
     if (!meta || !owns()) return;
     const matches = await fetchSimilar(meta);
     if (!owns()) return;
@@ -338,10 +339,66 @@ export async function fetchSearchPage(ref: CatalogRef, query: string, skip = 0):
 
 // ---- Meta --------------------------------------------------------------------------------------
 
+interface MetadataRead {
+  owner?: (transport: string) => boolean;
+  signal?: AbortSignal;
+}
 /** Only an open detail page may retain the remaining candidates for a later viewer action. */
-interface DetailRequest {
+interface DetailRequest extends MetadataRead {
   current(): boolean;
   remaining?(addons: Addon[]): void;
+}
+
+interface MetadataFlight {
+  owner?: (transport: string) => boolean;
+  controller: AbortController;
+  waiting: Set<(text: string | null) => void>;
+}
+const metadataFlights = new Map<string, MetadataFlight>();
+
+function startMetadata(key: string, url: string, owner: MetadataRead["owner"]): MetadataFlight {
+  const controller = new AbortController();
+  const flight: MetadataFlight = { controller, owner, waiting: new Set() };
+  if (owner) metadataFlights.set(key, flight);
+  const finish = (body: string | null) => {
+    if (metadataFlights.get(key) === flight) metadataFlights.delete(key);
+    for (const resolve of flight.waiting) resolve(body);
+    flight.waiting.clear();
+  };
+  // Retire waiters even when a transport ignores abort. Their grant decides whether to fall back.
+  controller.signal.addEventListener("abort", () => finish(null), { once: true });
+  void fetchJson(url, controller, response => response.text()).then(finish, () => finish(null));
+  return flight;
+}
+
+/** Only the pending response text is shared. Each consumer parses its own tree, validates the
+ *  title and walks its own remaining providers. No response, failure or address is persisted. */
+async function readMetadata(addon: Addon, url: string, type: string, id: string, request?: MetadataRead) {
+  if (!request) return fetchJson<MetaResponse>(url);
+  const { transportUrl, manifest } = addon;
+  const key = JSON.stringify([transportUrl, manifest.id, manifest.version, type, id, globalThis.navigator?.languages]);
+  const pending = request.owner && metadataFlights.get(key);
+  if (pending && !pending.owner?.(transportUrl)) pending.controller.abort();
+  const flight = pending && !pending.controller.signal.aborted ? pending : startMetadata(key, url, request.owner);
+  const { signal } = request;
+  const text = await new Promise<string | null>(resolve => {
+    function done(value: string | null) {
+      signal?.removeEventListener("abort", cancel);
+      resolve(value);
+    }
+    function cancel() {
+      flight.waiting.delete(done);
+      done(null);
+      if (!flight.waiting.size) {
+        if (metadataFlights.get(key) === flight) metadataFlights.delete(key);
+        flight.controller.abort();
+      }
+    }
+    flight.waiting.add(done);
+    if (signal?.aborted) cancel();
+    else signal?.addEventListener("abort", cancel, { once: true });
+  });
+  return text === null ? null : JSON.parse(text) as MetaResponse;
 }
 
 export function detailMeta(meta: MetaItem, type: string, id: string): MetaItem | null {
@@ -369,14 +426,17 @@ export async function fetchMeta(addons: Addon[], type: string, id: string, detai
     return true;
   });
   for (const [index, addon] of candidates.entries()) {
-    if (detail && !detail.current()) return null;
-    const base = addonBaseDir(addon.transportUrl);
+    const transport = addon.transportUrl;
+    const current = () => !detail || (!detail.signal?.aborted && detail.current() &&
+      addon.transportUrl === transport && (!detail.owner || detail.owner(transport)));
+    if (!current()) return null;
+    const base = addonBaseDir(transport);
     try {
       const url = `${base}/meta/${encodeURIComponent(type)}/${encodeId(id)}.json`;
-      const data = await fetchJson<MetaResponse>(url);
-      if (!data.meta) continue;
+      const data = await readMetadata(addon, url, type, id, detail);
+      if (!current()) return null;
+      if (!data?.meta) continue;
       if (!detail) return data.meta;
-      if (!detail.current()) return null;
       const meta = detailMeta(data.meta, type, id);
       if (meta && type === "series") detail.remaining?.(candidates.slice(index + 1));
       return meta;
