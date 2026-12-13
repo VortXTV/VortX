@@ -62,10 +62,19 @@ check(leaf.includes('@AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode)'), 'iOS
 check(leaf.includes('PlayerTimeChrome.needsWallClockTick(') && leaf.includes('TimelineView(.periodic(from: .now, by: 1))'),
   'iOS and Mac: the label redraws every second while it shows Ends at');
 check(/PlayerTimeChrome\.deviceLabel\([^)]*rate: readout\.rate/.test(leaf), 'iOS and Mac: the label follows the playback rate');
+// While the viewer scrubs, Time left and Ends at follow the knob, as on Apple TV (position: shown).
+check(leaf.includes('@Binding private var scrubbing: Bool') && leaf.includes('@Binding private var scrubTarget: Double'),
+  'iOS and Mac: the label observes the scrub itself, so a drag redraws only the label');
+check(/PlayerTimeChrome\.deviceLabel\([^)]*position: scrubbing \? scrubTarget : clock\.position/.test(leaf),
+  'iOS and Mac: the label counts from the knob while the viewer scrubs');
+check(/TVPlayerTimeLabel\([^)]*position: shown/.test(tvTimeline) && tvTimeline.includes('let shown = scrubbing ? scrubTarget : currentTime'),
+  'TV: the label counts from the knob while the viewer scrubs');
 check(/Button \{[^}]*PlayerTimeChrome\.cycleMode\(\)/.test(leaf), 'iOS and Mac: a tap or a click moves to the next mode');
 check(leaf.includes('.accessibilityHint(PlayerTimeChrome.text("LABEL_HINT"))'), 'iOS and Mac: VoiceOver says what the label does');
 const factory = section(phone, 'private var bottomTimeline:', 'private var bottomSkipEditor:');
 check(/PlayerTimeReadout\(duration: duration, rate: speed, segments:/.test(factory), 'iOS and Mac: the timeline gets the playback rate');
+check(/PlayerTimeReadout\([\s\S]*?scrubbing: \$scrubbing, scrubTarget: \$scrubTarget/.test(factory),
+  'iOS and Mac: the label gets the scrub state the knob uses');
 check(phone.includes('@AppStorage(PlayerTimeLabelCore.Keys.showClock)'), 'iOS and Mac: the player reads the clock setting');
 const controlsView = section(phone, '    private var controls: some View {', '    /// Cache selected-media labels');
 check(/if showPlayerClock \{\s*PlayerClockReadout\(\)/.test(controlsView), 'iOS and Mac: the clock sits under the top bar when Show clock is on');
