@@ -157,7 +157,7 @@ async function renderRoute(route: Route): Promise<void> {
     }
     case "addons": {
       const host = mainHost();
-      renderAddons(host, addons, () => void reloadAddonsAndRender());
+      renderAddons(host, addons, checked => void reloadAddonsAndRender(false, checked));
       wireAddons(host);
       return;
     }
@@ -195,9 +195,9 @@ async function renderRoute(route: Route): Promise<void> {
 }
 
 /** Reload the installed add-ons (after an install/remove) and re-render the current route. */
-async function reloadAddonsAndRender(preservePlayback = false): Promise<void> {
+async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon): Promise<void> {
   const generation = ++addonReloadGeneration;
-  const loaded = await loadInstalledAddons();
+  const loaded = await loadInstalledAddons(checked);
   if (generation !== addonReloadGeneration) return;
   addons = loaded;
   if (preservePlayback && isPlayerOpen()) return;

@@ -10,6 +10,7 @@ import type {
   StreamResponse,
 } from "./types";
 import { isNativeAddonManifest } from "./nativeSyncProjection";
+import { readCappedBytes } from "./subtitleCues";
 import { WEB_MAX_PER_LANGUAGE, WEB_MAX_TRACKS } from "./subtitleTimingContract";
 
 // The Stremio add-on protocol client. This is the web equivalent of the embedded stremio-core engine:
@@ -77,15 +78,78 @@ function normalizeAddonUrl(raw: string): string {
   return t;
 }
 
+// The same public collection as the native store. Browsing trusts only these display fields.
+const COMMUNITY_COLLECTION = "https://api.strem.io/addonscollection.json";
+export type CommunityListing = { id: string; name: string; description: string; address: string; transportUrl: string };
+export type CommunityReview = { id: string; signal: AbortSignal };
+
+/** Only plain public HTTPS manifest paths. Configured links still belong in the manual form. */
+function communityTransport(raw: unknown): URL | null {
+  if (typeof raw !== "string" || raw.length > 512 ||
+    !/^https:\/\/[a-z0-9.-]+\/(?:[a-z][a-z-]{0,15}\/){0,3}manifest\.json$/i.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    const host = url.hostname;
+    if (/\/(?:config|token|secret|private|personal|key|auth|user)/i.test(url.pathname)) return null;
+    if (host.length > 253 || !/\.[a-z]{2,63}$/.test(host) ||
+      /(?:^|\.)(?:localhost|local|internal|lan|home|arpa|onion|invalid)$/.test(host) ||
+      host.split(".").some(part => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part) || part.startsWith("xn--")) ||
+      host === globalThis.location?.hostname) return null;
+    return url;
+  } catch { return null; }
+}
+
+async function communityJson(url: string, maxBytes: number, signal: AbortSignal): Promise<unknown> {
+  const request = new AbortController();
+  const abort = () => request.abort();
+  if (signal.aborted) throw new Error("Cancelled");
+  signal.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      signal: request.signal, credentials: "omit", referrerPolicy: "no-referrer", redirect: "error",
+      cache: "no-store", mode: "cors", headers: { Accept: "application/json" },
+    });
+    if (!response.ok || response.redirected || !response.body?.getReader) throw new Error("Unavailable");
+    const bytes = await readCappedBytes(response, maxBytes);
+    if (!bytes || request.signal.aborted) throw new Error("Unavailable");
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+export async function communityListings(signal: AbortSignal): Promise<CommunityListing[]> {
+  const data = await communityJson(COMMUNITY_COLLECTION, 2 * 1024 * 1024, signal);
+  if (!Array.isArray(data)) return [];
+  const seen = new Set<string>();
+  const rows: CommunityListing[] = [];
+  const text = (value: unknown, limit: number) => typeof value === "string"
+    ? value.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ").trim().slice(0, limit) : "";
+  for (const item of data) {
+    const url = communityTransport(item?.transportUrl);
+    const { id, name, description } = item?.manifest ?? {};
+    if (!url || seen.has(url.href) || typeof id !== "string" || !id.trim() || id.length > 256 || !text(name, 80)) continue;
+    seen.add(url.href);
+    rows.push({ id, name: text(name, 80), description: text(description, 240), address: url.hostname + url.pathname, transportUrl: url.href });
+    if (rows.length === 500) break;
+  }
+  return rows;
+}
+
 /** Load an add-on's manifest from its transport URL, returning the installable Addon record. The returned
  *  transportUrl is the normalized (https) form, so callers persist exactly what was loaded. */
-export async function loadAddon(transportUrl: string): Promise<Addon> {
+export async function loadAddon(transportUrl: string, review?: CommunityReview): Promise<Addon> {
   const url = normalizeAddonUrl(transportUrl);
-  const manifest = await fetchJson<AddonManifest>(url);
+  if (review && communityTransport(transportUrl)?.href !== url) throw new Error("Unavailable");
+  const manifest = review
+    ? await communityJson(url, 512 * 1024, review.signal) as AddonManifest
+    : await fetchJson<AddonManifest>(url);
   // Validate every known shape consumed by catalog/resource UI before installation. Public
   // manifests may omit version; supply that default only to the native shape validator, while
   // retaining the original document and all unknown extensions unchanged for callers.
-  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest) || (review && manifest.id !== review.id)
     || !isNativeAddonManifest({ ...manifest, version: manifest.version === undefined ? "" : manifest.version })) {
     throw new Error("Not a valid add-on manifest.");
   }
