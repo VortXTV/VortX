@@ -42,6 +42,7 @@ import {
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
+import { markFocus, restoreFocus } from "../lib/focusKeep";
 import {
   HOLD_SPEED_CHOICES,
   TIME_LABEL_COPY,
@@ -808,8 +809,13 @@ function setBackupStatus(message: string): void {
   if (status) status.textContent = message;
 }
 
+/** Repaint the page and put focus back on the control the viewer was on, so a change made with a controller,
+ *  remote or keyboard does not send the next press back to the tab bar. */
 function rerender(): void {
-  if (host) renderSettings(host);
+  if (!host) return;
+  const mark = markFocus(host);
+  renderSettings(host);
+  restoreFocus(host, mark);
 }
 
 function clampScale(v: number): number {
