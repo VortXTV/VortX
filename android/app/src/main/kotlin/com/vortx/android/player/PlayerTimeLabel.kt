@@ -129,10 +129,21 @@ object PlayerTimeLabel {
         return if (h > 0) "$h:${twoDigits(m)}:${twoDigits(x)}" else "$m:${twoDigits(x)}"
     }
 
-    private fun unit(count: Long, word: String): String = "$count $word" + if (count == 1L) "" else "s"
+    // Android supplies its current resources. The pure overloads retain the shared English vectors.
+    internal class Words(val template: (String) -> String, val unit: (Long, String) -> String) {
+        fun fill(key: String, placeholder: String, value: String): String =
+            template(key).replace("{$placeholder}", value)
+    }
+
+    private val english = Words({ COPY.getValue(it) }) { count, word ->
+        "$count $word" + if (count == 1L) "" else "s"
+    }
 
     /** A duration a screen reader can say: hours and minutes, or minutes and seconds, or seconds. */
-    fun spokenDuration(seconds: Double?): String {
+    fun spokenDuration(seconds: Double?): String = spokenDuration(seconds, english)
+
+    private fun spokenDuration(seconds: Double?, words: Words): String {
+        val unit = words.unit
         val s = wholeSeconds(seconds)
         val h = s / 3600
         val m = (s / 60) % 60
@@ -190,13 +201,13 @@ object PlayerTimeLabel {
         return if (style.periodBefore) "$symbol $time" else "$time $symbol"
     }
 
-    private fun fill(key: String, placeholder: String, value: String): String =
-        (COPY[key] ?: "").replace("{$placeholder}", value)
-
     // ---- Labels ----
 
     /** The text beside the progress bar for a mode, or null when the duration is unknown (a live stream). */
-    fun timeLabel(input: Input, style: ClockStyle, localTime: (Long) -> LocalClockTime): LabelText? {
+    fun timeLabel(input: Input, style: ClockStyle, localTime: (Long) -> LocalClockTime): LabelText? =
+        timeLabel(input, style, localTime, english)
+
+    internal fun timeLabel(input: Input, style: ClockStyle, localTime: (Long) -> LocalClockTime, words: Words): LabelText? {
         val duration = knownDuration(input.durationSeconds) ?: return null
         fun clockAt(ms: Long): String {
             val local = localTime(displayMinute(ms))
@@ -205,7 +216,7 @@ object PlayerTimeLabel {
         return when (input.mode) {
             Mode.TOTAL -> LabelText(
                 text = formatMediaTime(duration),
-                accessibility = fill("TOTAL_A11Y", "d", spokenDuration(duration)),
+                accessibility = words.fill("TOTAL_A11Y", "d", spokenDuration(duration, words)),
                 credits = null,
                 creditsAccessibility = null,
             )
@@ -213,7 +224,7 @@ object PlayerTimeLabel {
                 val left = (remainingSeconds(input.positionSeconds, duration) ?: 0L).toDouble()
                 LabelText(
                     text = "-" + formatMediaTime(left),
-                    accessibility = fill("REMAINING_A11Y", "d", spokenDuration(left)),
+                    accessibility = words.fill("REMAINING_A11Y", "d", spokenDuration(left, words)),
                     credits = null,
                     creditsAccessibility = null,
                 )
@@ -224,20 +235,23 @@ object PlayerTimeLabel {
                     clockAt(creditsAtMs(input.nowMs, input.positionSeconds, duration, input.rate, start))
                 }
                 LabelText(
-                    text = fill("ENDS", "t", end),
-                    accessibility = fill("ENDS_A11Y", "t", end),
-                    credits = credits?.let { fill("CREDITS", "t", it) },
-                    creditsAccessibility = credits?.let { fill("CREDITS_A11Y", "t", it) },
+                    text = words.fill("ENDS", "t", end),
+                    accessibility = words.fill("ENDS_A11Y", "t", end),
+                    credits = credits?.let { words.fill("CREDITS", "t", it) },
+                    creditsAccessibility = credits?.let { words.fill("CREDITS_A11Y", "t", it) },
                 )
             }
         }
     }
 
     /** The current time of day for the clock in the player controls. */
-    fun clockLabel(nowMs: Long, style: ClockStyle, localTime: (Long) -> LocalClockTime): SpokenText {
+    fun clockLabel(nowMs: Long, style: ClockStyle, localTime: (Long) -> LocalClockTime): SpokenText =
+        clockLabel(nowMs, style, localTime, english)
+
+    internal fun clockLabel(nowMs: Long, style: ClockStyle, localTime: (Long) -> LocalClockTime, words: Words): SpokenText {
         val local = localTime(clockMinute(nowMs))
         val text = formatClock(local.hour, local.minute, style)
-        return SpokenText(text, fill("CLOCK_A11Y", "t", text))
+        return SpokenText(text, words.fill("CLOCK_A11Y", "t", text))
     }
 
     /** The speed without trailing zeros: 2 is "2", 1.5 is "1.5". */
@@ -247,9 +261,11 @@ object PlayerTimeLabel {
     }
 
     /** The pill shown while a hold plays faster. */
-    fun holdPill(speed: Double): SpokenText {
+    fun holdPill(speed: Double): SpokenText = holdPill(speed, english)
+
+    internal fun holdPill(speed: Double, words: Words): SpokenText {
         val s = speedText(speed)
-        return SpokenText(fill("HOLD_PILL", "s", s), fill("HOLD_PILL_A11Y", "s", s))
+        return SpokenText(words.fill("HOLD_PILL", "s", s), words.fill("HOLD_PILL_A11Y", "s", s))
     }
 
     // ---- Device ----
