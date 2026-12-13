@@ -1151,7 +1151,7 @@ struct TVPlayerView: View {
     @State private var loadedEpisodes: [CoreVideo] = []
     @State private var curIsTorrent = false             // current stream is a torrent (switches/auto-next update it)
     @State private var curIsLive = false                // current stream is live HLS/IPTV (switches/auto-next update it)
-    @State private var torrentStatus: String?           // live warm-up line ("Connecting to peers · 12 connected")
+    @State private var torrentStatus: TorrentWarmup.Status?
     @State private var torrentWarmupsUsed = 0           // bounded warm-up rounds before the error overlay
     @State private var playSpeed = 1.0                  // mpv playback speed (sticky for the session)
     private let playbackSpeeds: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
@@ -1314,8 +1314,9 @@ struct TVPlayerView: View {
                 VStack(spacing: Theme.Space.md) {
                     BigSpinner()
                     if let torrentStatus {
-                        Text(torrentStatus)
+                        Text(torrentStatus.line)
                             .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                            .multilineTextAlignment(.center).padding(.horizontal, Theme.Space.md)
                     } else if let pending = pendingAdvance {
                         // Publish-at-first-frame: the label/selector deliberately stay on the OUTGOING
                         // episode until the incoming file renders, so THIS line is what says an advance
@@ -8922,7 +8923,10 @@ struct TVPlayerView: View {
     /// burn out in seconds. Poll the engine's stats until a few MB are actually
     /// down, narrating peer count and speed, then hand mpv the URL again.
     private func warmUpTorrent() {
-        guard torrentWarmupsUsed < 2, let u = curURL, u.pathComponents.count >= 2 else {
+        let base = StremioServer.base
+        let isCustom = StremioServer.isCustom
+        guard torrentWarmupsUsed < 2, let playback = curURL,
+              let warmup = TorrentWarmup(playback: playback, base: base, isCustom: isCustom) else {
             reconnecting = false; torrentStatus = nil
             if hopToNextSource(reason: "torrent warm-up exhausted") { return }
             if loadErrorMsg.isEmpty { loadErrorMsg = "The torrent never started sending data. Try another source." }
@@ -8930,32 +8934,32 @@ struct TVPlayerView: View {
             return
         }
         torrentWarmupsUsed += 1
-        let hash = u.pathComponents[1]
+        let round = UUID()
+        let target = playbackMutationTarget
+        let episode = episodeSwitchGeneration
+        let source = sourceSwitchGeneration
+        let resume = resumeRetryGeneration
+        let token = coordinator.player?.activeLoadToken
         buffering = true
         withAnimation { reconnecting = true }
-        torrentStatus = "Starting torrent…"
-        plog.info("torrent warm-up round \(torrentWarmupsUsed) for \(hash, privacy: .public)")
-        DiagnosticsLog.log("player", "torrent warm-up round \(torrentWarmupsUsed) for \(hash)")
+        torrentStatus = .init(id: round, line: "Starting torrent…")
         loadTimeout?.cancel()
         autoRetryTask?.cancel()
         autoRetryTask = Task { @MainActor in
-            let deadline = Date().addingTimeInterval(90)
-            var warm = false
-            while Date() < deadline, !Task.isCancelled, !hasStartedPlaying {
-                if let stats = await Self.torrentStats(hash: hash) {
-                    DiagnosticsLog.log("torrent", "stats \(hash.prefix(8)): peers=\(stats.peers ?? -1) conn=\(stats.swarmConnections ?? -1) tries=\(stats.connectionTries ?? -1) searching=\(String(describing: stats.peerSearchRunning)) down=\(Int(stats.downloaded ?? -1)) speed=\(Int(stats.downloadSpeed ?? -1))")
-                    let peers = stats.swarmConnections ?? stats.peers ?? 0
-                    let speed = stats.downloadSpeed ?? 0
-                    var line = "Connecting to peers · \(peers) connected"
-                    if speed > 10_000 { line += String(format: " · %.1f MB/s", speed / 1_048_576) }
-                    torrentStatus = line
-                    if (stats.downloaded ?? 0) > 3_000_000 { warm = true; break }   // a few MB down = mpv can demux
-                }
-                try? await Task.sleep(for: .seconds(2))
+            defer { if torrentStatus?.id == round { torrentStatus = nil } }
+            let current = {
+                !Task.isCancelled && torrentStatus?.id == round && !hasStartedPlaying && !loadFailed
+                    && !leftPlayback && target == playbackMutationTarget && target.stillOwnsCurrentContext(core: core)
+                    && episode == episodeSwitchGeneration && source == sourceSwitchGeneration
+                    && resume == resumeRetryGeneration && token == coordinator.player?.activeLoadToken
+                    && curURL == playback && StremioServer.base == base && StremioServer.isCustom == isCustom
             }
-            guard !Task.isCancelled, !hasStartedPlaying else { torrentStatus = nil; return }
+            let outcome = await warmup.run(current: current) { line in
+                torrentStatus = .init(id: round, line: line)
+            }
+            guard current(), outcome != .retired else { return }
             torrentStatus = nil
-            if warm {
+            if outcome == .warm {
                 plog.info("torrent warm, handing back to mpv")
                 DiagnosticsLog.log("player", "torrent warm, reloading")
                 retryLoad(resetAutoRetries: true)
@@ -8965,23 +8969,6 @@ struct TVPlayerView: View {
                 presentTerminalLoadFailure()
             }
         }
-    }
-
-    private struct TorrentStats: Decodable {
-        let peers: Int?
-        let swarmConnections: Int?
-        let connectionTries: Int?
-        let peerSearchRunning: Bool?
-        let downloaded: Double?
-        let downloadSpeed: Double?
-    }
-
-    private static func torrentStats(hash: String) async -> TorrentStats? {
-        guard let url = URL(string: "\(StremioServer.base)/\(hash)/stats.json") else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 4
-        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return nil }
-        return try? JSONDecoder().decode(TorrentStats.self, from: data)
     }
 
     /// Re-resolve one fresh URL for the active native-debrid source. This is intentionally the sole owner of
