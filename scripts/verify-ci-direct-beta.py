@@ -230,6 +230,18 @@ BETA058_AETHER_PACKAGES = {
     "smbclient": {"version": "0.3.1", "revision": "e636c2b2458930770932a36d311ec9d478575b90",
                   "location": "https://github.com/kishikawakatsumi/SMBClient"},
 }
+# Beta 2 candidate.2 uses the four packages resolved by the reviewed Xcode 27.2 packaging run.
+# LibTrueHD was absent. A different trait resolution needs review before hosted evidence can be accepted.
+BETA058_2_AETHER_PACKAGES = {
+    "aetherengine": {"version": "7.82.0", "revision": "422784f7f1309129537f307decddb29acb093062",
+                     "location": "https://github.com/superuser404notfound/AetherEngine"},
+    "ffmpegbuild": {"version": "4.1.3", "revision": "ed3acf56523c8f8559994484ca5207faee103b0c",
+                    "location": "https://github.com/superuser404notfound/FFmpegBuild"},
+    "libdovi": {"version": "2.2.0", "revision": "caff700968700467c089a3f38c8b4180620518b5",
+                "location": "https://github.com/superuser404notfound/LibDovi"},
+    "smbclient": {"version": "0.3.1", "revision": "e636c2b2458930770932a36d311ec9d478575b90",
+                  "location": "https://github.com/kishikawakatsumi/SMBClient"},
+}
 BETA058_AETHER_TRAIT_GATED = {"libtruehd": "absent"}
 BETA12_AETHER_APPS = {"tvos-simulator": ("tvos", "simulator"), "ios-simulator": ("ios", "simulator"),
     "tvos": ("tvos", ""), "tvos-lite": ("tvos", ""), "ios": ("ios", ""), "macos": ("macos", "")}
@@ -444,10 +456,12 @@ def jni_tables(tag):
 def aether_resolutions(tag):
     """Every exact Aether resolution a protected tag admits: (packages, traitGatedPackages or None).
 
-    The earlier tags keep their frozen two-pin receipt with no traitGatedPackages record. Both 0.5.8 betas
-    bind the whole AetherEngine 7.53.0 graph and record LibTrueHD absent.
+    Earlier tags keep their frozen two-pin receipt. Each 0.5.8 beta binds its own four linked
+    packages and records LibTrueHD absent.
     """
-    if tag in NATIVE_058_TAGS:
+    if tag == NATIVE_058_BETA2_TAG:
+        return ((BETA058_2_AETHER_PACKAGES, BETA058_AETHER_TRAIT_GATED),)
+    if tag == NATIVE_058_BETA1_TAG:
         return ((BETA058_AETHER_PACKAGES, BETA058_AETHER_TRAIT_GATED),)
     return ((BETA12_AETHER_PACKAGES, None),)
 

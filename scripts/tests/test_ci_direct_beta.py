@@ -788,6 +788,8 @@ class NativeBeta058Contract(NativeBeta12Contract):
     tag = "v0.5.8-beta.1"
     dispatch_step = "Verify protected Beta 1 artifact-only dispatch"
     candidate = "v0.5.8-beta.1-candidate.3"
+    spare = None
+    aether_graph = MODULE.BETA058_AETHER_PACKAGES
     prior = {
         "v0.5.8-beta.1-candidate.1": "7b7d2a1211afb30351f049ed2e6190a47c284b1c",
         "v0.5.8-beta.1-candidate.2": "0a8fa15b1008bf7f3b5a3b658e54a7b09b40debe",
@@ -903,17 +905,35 @@ class NativeBeta058Contract(NativeBeta12Contract):
             start = text.index(f"      - name: {name}\n")
             end = text.find("\n      - ", start + 1)
             return text[start:end]
-        ref = "refs/tags/" + self.candidate
+        for candidate in (self.candidate, self.spare) if self.spare else (self.candidate,):
+            with self.subTest(candidate=candidate):
+                self.assert_protected_gates(step, root, candidate)
+
+    def assert_protected_gates(self, step, root, candidate):
+        ref = "refs/tags/" + candidate
         for name in ("Verify protected Apple legacy archive recovery", MODULE.BETA15_APPLE_UPDATE,
-                     MODULE.BETA15_APPLE_TRAILER, MODULE.BETA15_APPLE_SHORT_HISTORY, MODULE.BETA12_AETHER_VERIFY,
-                     MODULE.BETA12_AETHER_EVIDENCE, "Final-sign macOS before native app acceptance"):
+                     MODULE.BETA15_APPLE_TRAILER, MODULE.BETA15_APPLE_SHORT_HISTORY):
             with self.subTest(name=name):
                 self.assertEqual(step("release-tvos.yml", name).count(ref), 1)
+        # The protected Aether steps run for the candidate through the resolve step's mode, which the verifier's
+        # PACKAGES_BY_REF decides; none of them lists refs of its own.
+        script = root / "scripts/verify-protected-apple-aether.py"
+        spec = importlib.util.spec_from_file_location("protected_apple_aether_gates", script)
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        self.assertIn(ref, verifier.PACKAGES_BY_REF)
+        self.assertIn("\n        id: aether_release\n", step("release-tvos.yml", MODULE.BETA12_AETHER_RESOLVE))
+        for name in (MODULE.BETA12_AETHER_VERIFY, MODULE.BETA12_AETHER_EVIDENCE,
+                     "Final-sign macOS before native app acceptance"):
+            with self.subTest(name=name):
+                block = step("release-tvos.yml", name)
+                self.assertIn("steps.aether_release.outputs.mode", block)
+                self.assertNotIn("refs/tags/", block)
         dispatch = step("release-tvos.yml", self.dispatch_step)
         self.assertEqual(dispatch.count(f'test "$GITHUB_REF" = {ref}'), 1)
         self.assertIn(f"refs/tags/{self.tag}:*|*:{self.tag})", dispatch)
         binding = step("android-release.yml", "Bind the build to the requested release tag (fail closed)")
-        self.assertEqual(binding.count(f"{ref}:{self.candidate}"), 1)
+        self.assertEqual(binding.count(f"{ref}:{candidate}"), 1)
         self.assertEqual(step("android-release.yml", MODULE.BETA13_ANDROID_BACKUP_CAS).count(ref), 1)
         # The if-list plus the extended, JNI sync and TV exit suite conditions.
         self.assertEqual(step("android-release.yml", MODULE.BETA14_ANDROID_REGRESSIONS).count(ref), 4)
@@ -955,6 +975,13 @@ class NativeBeta058Contract(NativeBeta12Contract):
         current = "refs/tags/" + self.candidate
         self.assertTrue(admitted(apple, current, ""))
         self.assertTrue(admitted(android, current, self.candidate))
+        if self.spare:
+            spare_ref = "refs/tags/" + self.spare
+            self.assertTrue(admitted(apple, spare_ref, ""))
+            self.assertTrue(admitted(android, spare_ref, self.spare))
+            self.assertFalse(admitted(apple, spare_ref, self.spare))
+            self.assertFalse(admitted(android, spare_ref, self.candidate))
+            self.assertFalse(admitted(android, current, self.spare))
         for tail in ("-candidate.4", "-candidate.10", self.candidate.removeprefix(self.tag) + "x", ""):
             ref = "refs/tags/" + self.tag + tail
             with self.subTest(ref=ref):
@@ -1000,7 +1027,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                     self.assertRaisesRegex(ValueError, f"original Android evidence identity differs: {label}"):
                 MODULE.validate_android_evidence(changed, self.pointer, self.tag, self.source, self.version, self.build)
         # An Aether receipt cut at an earlier candidate does not satisfy the final tag either.
-        contents, natives = self.aether_contents(MODULE.BETA058_AETHER_PACKAGES, {"libtruehd": "absent"}, self.tag)
+        contents, natives = self.aether_contents(self.aether_graph, {"libtruehd": "absent"}, self.tag)
         stale = {**json.loads(contents["aether-resolved.json"]), "ref": "refs/tags/" + previous}
         with tempfile.TemporaryDirectory() as temporary:
             for key, raw in natives.items():
@@ -1139,17 +1166,14 @@ class NativeBeta058Contract(NativeBeta12Contract):
         verifier = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
         reviewed = verifier.PACKAGES_BY_REF["refs/tags/" + self.candidate]
-        self.assertIs(reviewed, verifier.AETHER_7_53_GRAPH)
+        self.assertIs(reviewed, verifier.AETHER_7_82 if self.tag == MODULE.NATIVE_058_BETA2_TAG else verifier.AETHER_7_53_GRAPH)
         for previous in self.prior:
             self.assertIs(verifier.PACKAGES_BY_REF["refs/tags/" + previous], verifier.AETHER_7_53_GRAPH)
         as_receipt = {key: {"version": version, "revision": revision, "location": url}
-                      for key, (_, url, version, revision) in reviewed.items() if revision is not None}
-        self.assertEqual(as_receipt, MODULE.BETA058_AETHER_PACKAGES)
-        # LibTrueHD is listed with no version or commit: reviewed absent, so the verifier records it absent.
-        absent = {key for key, (_, _, version, revision) in reviewed.items() if version is None and revision is None}
-        self.assertEqual(absent, set(verifier.TRAIT_GATED))
-        self.assertEqual(MODULE.aether_resolutions(self.tag),
-                         ((MODULE.BETA058_AETHER_PACKAGES, {key: "absent" for key in absent}),))
+                      for key, (_, url, version, revision) in reviewed.items() if key not in verifier.TRAIT_GATED}
+        self.assertEqual(as_receipt, self.aether_graph)
+        self.assertEqual(set(verifier.TRAIT_GATED), {"libtruehd"})
+        self.assertEqual(MODULE.aether_resolutions(self.tag), ((as_receipt, {"libtruehd": "absent"}),))
         env = {"BUILD_SOURCE_SHA": self.source, "GITHUB_SHA": self.source, "GITHUB_REF": "refs/tags/" + self.candidate,
                "GITHUB_RUN_ID": "5", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
                "GITHUB_REPOSITORY": "VortXTV/VortX"}
@@ -1197,8 +1221,8 @@ class NativeBeta058Contract(NativeBeta12Contract):
             return MODULE.protected_aether_gate(contents, self.pointer, tag, self.source, handoff)
 
     def test_aether_sidecar_binds_every_original_native_receipt(self):
-        # Both 0.5.8 betas use the whole 7.53.0 graph and require LibTrueHD absent.
-        graph, absent = MODULE.BETA058_AETHER_PACKAGES, {"libtruehd": "absent"}
+        # The hosted receipts bind the four linked packages and require LibTrueHD absent.
+        graph, absent = self.aether_graph, {"libtruehd": "absent"}
         proof = self.check_aether(graph, absent)
         self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
         contents, natives = self.aether_contents(graph, absent, self.tag)
@@ -1210,17 +1234,23 @@ class NativeBeta058Contract(NativeBeta12Contract):
             MODULE.protected_aether_gate({**contents, "aether-tvos-lite.json": MODULE.canonical(changed)},
                                          self.pointer, self.tag, self.source, Path(temporary))
 
-    def test_aether_admits_only_the_full_7_53_0_graph_receipt(self):
-        graph = MODULE.BETA058_AETHER_PACKAGES
+    def test_aether_admits_only_the_reviewed_graph_receipt(self):
+        graph = self.aether_graph
         absent = {"libtruehd": "absent"}
         proof = self.check_aether(graph, absent)
         self.assertEqual((proof["packages"], proof["traitGatedPackages"]), (graph, absent))
         self.assertEqual(set(proof["apps"]), set(MODULE.BETA12_AETHER_APPS))
         self.assertEqual(set(graph), {"aetherengine", "ffmpegbuild", "libdovi", "smbclient"})
         frozen = MODULE.BETA12_AETHER_PACKAGES
-        self.assertEqual({key: graph[key] for key in frozen}, frozen)
         location = "https://github.com/superuser404notfound/"
-        truehd = {"version": "3.1.0", "revision": "73bee84d7ac7b8619db570e36490b92761fe91a6", "location": location + "LibTrueHD"}
+        beta2 = self.tag == MODULE.NATIVE_058_BETA2_TAG
+        if beta2:
+            self.assertEqual({key: pin["version"] for key, pin in graph.items()},
+                             {"aetherengine": "7.82.0", "ffmpegbuild": "4.1.3", "libdovi": "2.2.0", "smbclient": "0.3.1"})
+            truehd = {"version": "3.2.1", "revision": "75d2090039f09a52ac7bcc81e78fb2dafb1371af", "location": location + "LibTrueHD"}
+        else:
+            self.assertEqual({key: graph[key] for key in frozen}, frozen)
+            truehd = {"version": "3.1.0", "revision": "73bee84d7ac7b8619db570e36490b92761fe91a6", "location": location + "LibTrueHD"}
 
         def changed(key, **fields):
             return {**graph, key: {**graph[key], **fields}}
@@ -1236,7 +1266,7 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 ("graph recorded pinned without a pin", graph, {"libtruehd": "pinned"}),
                 ("LibTrueHD pin recorded absent", {**graph, "libtruehd": truehd}, absent),
                 ("unknown trait state", graph, {"libtruehd": "skipped"}),
-                ("drifted FFmpegBuild patch", changed("ffmpegbuild", version="3.11.2", revision="d" * 40), absent),
+                ("drifted FFmpegBuild patch", changed("ffmpegbuild", version="4.1.4" if beta2 else "3.11.2", revision="d" * 40), absent),
                 ("next FFmpegBuild minor", changed("ffmpegbuild", version="3.12.0",
                                                    revision="4eba12172680a357542368e36afce1b42d4c47bf"), absent),
                 ("FFmpegBuild from another owner", changed("ffmpegbuild", location="https://github.com/someone-else/FFmpegBuild"),
@@ -1246,9 +1276,9 @@ class NativeBeta058Contract(NativeBeta12Contract):
                 ("missing FFmpegBuild", missing("ffmpegbuild"), absent),
                 ("missing SMBClient", missing("smbclient"), absent),
                 ("missing LibDovi", missing("libdovi"), absent),
-                ("next AetherEngine patch", changed("aetherengine", version="7.53.1",
+                ("next AetherEngine patch", changed("aetherengine", version="7.82.1" if beta2 else "7.53.1",
                                                     revision="0839aeee18dd0818c5c307a3c5ecba8ea3161b22"), absent),
-                ("next LibDovi minor", changed("libdovi", version="2.2.0",
+                ("next LibDovi minor", changed("libdovi", version="2.3.0" if beta2 else "2.2.0",
                                                revision="caff700968700467c089a3f38c8b4180620518b5"), absent),
                 ("an extra package", {**graph, "unrelated": graph["smbclient"]}, absent)):
             with self.subTest(label=label), self.assertRaisesRegex(ValueError, "resolution source or pins"):
@@ -1287,6 +1317,20 @@ class NativeBeta058Beta2Contract(NativeBeta058Contract):
     tag = "v0.5.8-beta.2"
     dispatch_step = "Verify protected Beta 2 artifact-only dispatch"
     candidate = "v0.5.8-beta.2-candidate.2"
+    spare = "v0.5.8-beta.2-candidate.3"
+
+    @property
+    def aether_graph(self):
+        return MODULE.BETA058_2_AETHER_PACKAGES
+
+    def test_beta_2_rejects_beta_1_pins_and_the_spare_as_final_evidence(self):
+        absent = {"libtruehd": "absent"}
+        with self.assertRaisesRegex(ValueError, "resolution source or pins"):
+            self.check_aether(MODULE.BETA058_AETHER_PACKAGES, absent)
+        with self.assertRaisesRegex(ValueError, "resolution source or pins"):
+            self.check_aether(self.aether_graph, absent, NativeBeta058Contract.tag)
+        self.assert_previous_build_rejected(self.spare, "5" * 40)
+
     prior = {**NativeBeta058Contract.prior,
              NativeBeta058Contract.candidate: NativeBeta058Contract.frozen_source,
              "v0.5.8-beta.2-candidate.1": "44375796520459fee7cdf55e4715fa81d0177f0a"}
