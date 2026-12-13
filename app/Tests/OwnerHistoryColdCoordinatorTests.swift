@@ -145,4 +145,185 @@ final class OwnerHistoryColdCoordinatorTests: XCTestCase {
         XCTAssertEqual(try cloud.required("future"), Data("-0".utf8))
         XCTAssertEqual(try Exact.Object(account.encoded()).required(OwnerHistoryAccountExport.archiveKey), carrier)
     }
+
+    private var path: String { "/libraries/p~1~0/records/movie:t~1~0/value" }
+    private var sourceID: String { String(repeating: "a", count: 64) }
+    private var descriptor: String { #""kind":"standard","id":"t/~","type":"movie","name":"Title""# }
+    private var bad: String { #", "genres":["Drama"],"vortxGenreFact":null"# }
+    private var good: String { #","genres":["Drama"],"vortxGenreFact":{"value":["Drama"],"observedAt":9}"# }
+
+    private func document(_ fields: String = "") -> String {
+        #"{"libraries":{"p/~":{"records":{"movie:t/~":{"value":{\#(descriptor)\#(fields)},"valueAt":8}}}},"watches":{"clock":-0.0,"wide":9007199254740993}}"#
+    }
+
+    private func checkRead(_ raw: String, _ typed: String, paths: [String]? = nil, declaration: Data? = nil,
+                           purpose: String = "session_merge_peer", peer: Bool = true,
+                           capabilities: String = "{}") throws -> Data {
+        var check = try Exact.Object(Data("{}".utf8))
+        check.set("purpose", try Exact.string(purpose))
+        check.set("candidateState", Data(#"{"nativeSync":\#(typed)}"#.utf8))
+        check.set("peer", Data(capabilities.utf8))
+        check.set("incomingNative", Data(typed.utf8))
+        if let paths { check.set("droppedGenreFacts", try JSONEncoder().encode(paths)) }
+        if let declaration { check.set("droppedGenreFacts", declaration) }
+        return try OwnerHistorySessionCoordinator.authenticatedPeerNative(check, original: Data(raw.utf8),
+            capabilities: peer ? Data("{}".utf8) : nil)
+    }
+
+    func testGenreDropColdConservationRetainsUnknownRawBytesAndInstallsTypedRead() throws {
+        var raw = try Exact.Object(Data(document(bad).utf8))
+        let unknown = Data(#"{ "wide" : 18446744073709551615, "n": -0.0 }"#.utf8)
+        raw.set("futureNative", unknown)
+        let original = String(decoding: try raw.encoded(), as: UTF8.self)
+        for purpose in ["session_open_input", "session_open_normalized"] {
+            let checked = try checkRead(original, document(), paths: [path], purpose: purpose, peer: false)
+            let state = Data(#"{"roster":{"profiles":{}},"libraries":{},"nativeSync":\#(document())}"#.utf8)
+            let snapshot = try Exact.Snapshot.conservingColdNativeState(originalNative: checked, normalizedState: state,
+                witnessID: "fixture", fence: Data("{}".utf8))
+            let retained = try Exact.Object(snapshot.nativeSyncBytes)
+            XCTAssertEqual(retained["futureNative"], unknown)
+            XCTAssertEqual(retained["libraries"], try Exact.Object(Data(document().utf8))["libraries"])
+            XCTAssertThrowsError(try checkRead(original, document(), purpose: purpose, peer: false))
+            XCTAssertThrowsError(try checkRead(original, document().replacingOccurrences(of: "-0.0", with: "0.0"),
+                paths: [path], purpose: purpose, peer: false))
+        }
+        XCTAssertThrowsError(try checkRead(original, document(), paths: [path]))
+    }
+
+    func testGenreDropPeerKeepsOldPinStrictAndAuthenticatesCapabilities() throws {
+        for fields in ["", good, #","genres":["Drama"]"#] {
+            let text = document(fields)
+            XCTAssertEqual(try checkRead(text, text), Data(text.utf8))
+            XCTAssertEqual(try checkRead(text, text, paths: []), Data(text.utf8))
+            XCTAssertThrowsError(try checkRead(text, text, paths: [path]))
+        }
+        for fields in [bad, #","vortxGenreFact":"bad""#, #","genres":[[[[["Drama"]]]]]"#,
+                       #","genres":["Drama"],"vortxGenreFact":{"observedAt":18446744073709551615,"value":["Drama"]}"#] {
+            let raw = document(fields)
+            XCTAssertThrowsError(try checkRead(raw, document()))
+            XCTAssertThrowsError(try checkRead(raw, document(), paths: []))
+            let result = try checkRead(raw, document(), paths: [path])
+            XCTAssertEqual(try Exact.canonical(result), try Exact.canonical(Data(document().utf8)))
+        }
+        XCTAssertThrowsError(try checkRead(document(bad), document(), paths: [path], capabilities: #"{"schema":7}"#))
+        for purpose in ["session_merge", "session_import", "session_source_transition", "session_open_input"] {
+            XCTAssertThrowsError(try checkRead(document(bad), document(), paths: [path], purpose: purpose))
+        }
+        XCTAssertThrowsError(try checkRead(document(bad), document(), paths: [path], peer: false))
+    }
+
+    func testGenreDropCannotMaskTheUnionOrReuseTheDeclaration() throws {
+        let verified = Data(document(good).utf8)
+        var check = try Exact.Object(Data(#"{"purpose":"session_merge"}"#.utf8))
+        check.set("candidateState", verified)
+        try OwnerHistorySessionCoordinator.requireSameUnion(check, verified: verified)
+        check.set("candidateState", Data(document().utf8))
+        XCTAssertThrowsError(try OwnerHistorySessionCoordinator.requireSameUnion(check, verified: verified))
+        check.set("candidateState", verified)
+        check.set("droppedGenreFacts", try JSONEncoder().encode([path]))
+        XCTAssertThrowsError(try OwnerHistorySessionCoordinator.requireSameUnion(check, verified: verified))
+        check.remove("droppedGenreFacts")
+        check.set("purpose", try Exact.string("session_merge_peer"))
+        XCTAssertThrowsError(try OwnerHistorySessionCoordinator.requireSameUnion(check, verified: verified))
+    }
+
+    func testGenreDropPeerOnlyAllowsExactSidecarReduction() throws {
+        let future = good.replacingOccurrences(of: #""observedAt":9"#, with: #""observedAt":9,"source":"catalog""#)
+        let result = try checkRead(document(future), document(good), paths: [path])
+        XCTAssertEqual(try Exact.canonical(result), try Exact.canonical(Data(document(good).utf8)))
+        for fields in [good.replacingOccurrences(of: "9", with: "8"),
+                       good.replacingOccurrences(of: "Drama", with: "Other"),
+                       good.replacingOccurrences(of: "9", with: "9.0"),
+                       #","genres":["Drama"]"#, #","vortxGenreFact":null"#, future] {
+            XCTAssertThrowsError(try checkRead(document(future), document(fields), paths: [path]))
+        }
+        for clock in ["0", "9007199254740991", "-1", "9.0"] {
+            XCTAssertThrowsError(try checkRead(document(future.replacingOccurrences(of: ":9", with: ":" + clock)),
+                document(good.replacingOccurrences(of: ":9", with: ":" + clock)), paths: [path]))
+        }
+        for payload in ["null", "[[[[[]]]]]", String(repeating: "x", count: 8192).debugDescription] {
+            XCTAssertThrowsError(try checkRead(document(future.replacingOccurrences(of: #"["Drama"]"#, with: payload)),
+                document(good.replacingOccurrences(of: #"["Drama"]"#, with: payload)), paths: [path]))
+        }
+        XCTAssertThrowsError(try checkRead(document(bad), document(#","genres":["Drama"]"#), paths: [path]))
+        XCTAssertThrowsError(try checkRead(document(), document(good), paths: [path]))
+    }
+
+    func testGenreDropPeerRejectsUnlistedStateAndDescriptorChanges() throws {
+        for (from, to) in [("Title", "Other"), ("-0.0", "0.0"), ("9007199254740993", "9007199254740992"),
+                           (#""valueAt":8"#, #""valueAt":9"#), (#""name":"Title""#, #""name":"Title","new":true"#)] {
+            XCTAssertThrowsError(try checkRead(document(bad), document().replacingOccurrences(of: from, with: to),
+                paths: [path]))
+        }
+        for (from, to) in [("standard", "native_magnet"), (#""id":"t/~""#, #""id":"other""#),
+                           (#""name":"Title""#, #""name":42"#)] {
+            XCTAssertThrowsError(try checkRead(document(bad).replacingOccurrences(of: from, with: to),
+                document().replacingOccurrences(of: from, with: to), paths: [path]))
+        }
+        XCTAssertThrowsError(try checkRead(document(bad + #","future":true"#), document(), paths: [path]))
+        XCTAssertThrowsError(try checkRead(document(bad + #","genres":["Drama"]"#), document(), paths: [path]))
+        let other = #"{"invented":{"kind":"standard","id":"t","name":"Title","type":"movie""#
+        XCTAssertThrowsError(try checkRead(other + bad + "}}", other + "}}", paths: ["/invented"]))
+    }
+
+    func testGenreDropPeerMatchesExactlyTheMutableAndImmutableLibraryPaths() throws {
+        let slot = "own:" + sourceID
+        let paths = [
+            "/accountSlots/p/slots/shared/library/records/movie:t~1~0/value",
+            "/accountSlots/p/slots/" + slot + "/sourceBaseline/library/items/0",
+            "/legacyImport/baseline/libraries/p/items/0", "/legacyImport/baseline/libraries/p/items/1",
+            "/ownerHistory/sources/sources/" + sourceID + "/library/items/0"
+        ]
+        func carrier(_ fields: String) -> String {
+            let value = "{" + descriptor + fields + "}"
+            return """
+            {"accountSlots":{"p":{"slots":{
+                "shared":{"library":{"records":{"movie:t/~":{"value":\(value)}}}},
+                "\(slot)":{"sourceBaseline":{"library":{"items":[\(value)]}}}
+            }}},
+            "legacyImport":{"baseline":{"libraries":{"p":{"items":[\(value),\(value)]}}}},
+            "ownerHistory":{"sources":{"sources":{"\(sourceID)":{"library":{"items":[\(value)]}}}}}}
+            """
+        }
+        let result = try checkRead(carrier(bad), carrier(""), paths: paths)
+        XCTAssertEqual(try Exact.canonical(result), try Exact.canonical(Data(carrier("").utf8)))
+        for index in paths.indices {
+            var missing = paths
+            missing.remove(at: index)
+            XCTAssertThrowsError(try checkRead(carrier(bad), carrier(""), paths: missing))
+        }
+        for invalid in ["-1", "01", "+1", "-", "2147483648", "2", ""] {
+            var malformed = paths
+            malformed[3] = "/legacyImport/baseline/libraries/p/items/" + invalid
+            XCTAssertThrowsError(try checkRead(carrier(bad), carrier(""), paths: malformed))
+        }
+        let future = good.replacingOccurrences(of: #""observedAt":9"#, with: #""observedAt":9,"future":1"#)
+        XCTAssertThrowsError(try checkRead(carrier(future), carrier(good), paths: paths))
+        let wrong = paths.map { $0.replacingOccurrences(of: sourceID, with: "invalid") }
+        XCTAssertThrowsError(try checkRead(carrier(bad).replacingOccurrences(of: sourceID, with: "invalid"),
+            carrier("").replacingOccurrences(of: sourceID, with: "invalid"), paths: wrong))
+    }
+
+    func testGenreDropPeerRejectsMalformedAmbiguousAndExcessiveDeclarations() throws {
+        for pointer in ["", "/", String(path.dropFirst()), path + "/genres", path + "/",
+                        path.replacingOccurrences(of: "~0", with: "~2"),
+                        path.replacingOccurrences(of: "~0", with: "~"),
+                        path.replacingOccurrences(of: "~1", with: "/")] {
+            XCTAssertThrowsError(try checkRead(document(bad), document(), paths: [pointer]))
+        }
+        for declaration in ["null", "{}", "[false]", "[{}]", #"["bad",42]"#] {
+            XCTAssertThrowsError(try checkRead(document(), document(), declaration: Data(declaration.utf8)))
+        }
+        XCTAssertThrowsError(try checkRead(document(bad), document(), paths: [path, path]))
+        let alias = path.replacingOccurrences(of: "p~1~0", with: "e\u{301}")
+        XCTAssertThrowsError(try checkRead(document(bad).replacingOccurrences(of: "p/~", with: "\u{e9}"),
+            document().replacingOccurrences(of: "p/~", with: "\u{e9}"), paths: [alias]))
+        let large = String(repeating: "x", count: 4096)
+        XCTAssertThrowsError(try checkRead(document(bad).replacingOccurrences(of: "p/~", with: large),
+            document().replacingOccurrences(of: "p/~", with: large),
+            paths: [path.replacingOccurrences(of: "p~1~0", with: large)]))
+        XCTAssertThrowsError(try checkRead(document(), document(), paths: (0...4096).map { path + String($0) }))
+        XCTAssertThrowsError(try checkRead(document(), document(),
+            declaration: Data(("[" + String(repeating: " ", count: 1_048_575) + "]").utf8)))
+    }
 }

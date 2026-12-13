@@ -298,8 +298,8 @@ final class OwnerHistorySessionCoordinator {
         var retirementAttempted = false
         do {
             let fence = try capture(runtime, target: target, verifier: verifier)
-            guard let full = verifier.normalized else { throw VortxNativeError.invalidSnapshot }
-            let snapshot = try Exact.Snapshot.conservingColdNativeState(originalNative: nativeDocument, normalizedState: full,
+            guard let (full, conserved) = verifier.coldPeerRead else { throw VortxNativeError.invalidSnapshot }
+            let snapshot = try Exact.Snapshot.conservingColdNativeState(originalNative: conserved, normalizedState: full,
                 witnessID: Exact.Object(fence).text("sourceSetWitnessId"), fence: fence)
             try requireOwnerLibraryPresentation(snapshot, scope: scope)
             let localBytes = try local.encoded()
@@ -807,8 +807,10 @@ final class OwnerHistorySessionCoordinator {
         let candidate = try Candidate(owner: self, capture: capture, transaction: transaction,
             local: next, peer: .init(document: nativeDocument, capabilities: peerCapabilities))
         let result = try Exact.Object(candidate.native.request(Self.request("merge", fence: candidate.fence,
-            extra: ["document": nativeDocument, "peer": peerCapabilities]), verify: candidate.verifier.callback))
-        guard try result.text("kind") == "source_candidate" else { throw VortxNativeError.invalidResponse }
+            extra: ["document": nativeDocument, "peer": peerCapabilities]), verify: candidate.verifier.mergeCallback))
+        guard try result.text("kind") == "source_candidate", candidate.verifier.fullVersion == 2 else {
+            throw VortxNativeError.invalidResponse
+        }
         try candidate.verifier.advance(result, from: candidate.fence, requiresFull: true)
         candidate.fence = try Self.capture(candidate.native, target: candidate.verifier.boundTarget, verifier: candidate.verifier)
         let response = try Exact.Object(candidate.native.request(Self.request("checkpoint", fence: candidate.fence),
@@ -1016,7 +1018,7 @@ final class OwnerHistorySessionCoordinator {
             let fence = capture.fence
             let verify: OwnerHistorySessionRuntime.Verify = { bytes in
                 let wrapper = try Exact.Object(bytes), check = try Exact.Object(wrapper.required("check"))
-                guard try wrapper.text("kind") == "lease",
+                guard try wrapper.text("kind") == "lease", check["droppedGenreFacts"] == nil,
                       try check.text("contract") == "vortx.owner-history-session-lease/1",
                       try check.text("purpose") == "resolve",
                       try check.required("preparedAgainst") == Data("null".utf8),
@@ -1196,6 +1198,7 @@ final class OwnerHistorySessionCoordinator {
         private var current: Data?
         private var parent: Data?
         private var full: Data?
+        private var conservedOpening: Data?
         private var fullCount = 0
         private var supportsKeyedCheckpoints = false
         init(scope: VortxAccountScope, target: Target, authority: any VortxMutationAuthority,
@@ -1207,8 +1210,15 @@ final class OwnerHistorySessionCoordinator {
             if case .fixed(let fence, let parent) = mode { current = fence; self.parent = parent }
             if case .fork(let parent) = mode { self.parent = parent }
         }
-        var callback: OwnerHistorySessionRuntime.Verify { { [self] in try verify($0) } }
+        var callback: OwnerHistorySessionRuntime.Verify { { [self] in try verify($0, merging: false) } }
+        var mergeCallback: OwnerHistorySessionRuntime.Verify { { [self] in try verify($0, merging: true) } }
         var normalized: Data? { lock.withLock { full } }
+        var coldPeerRead: (Data, Data)? {
+            lock.withLock {
+                guard fullCount == 2, let full, let conservedOpening else { return nil }
+                return (full, conservedOpening)
+            }
+        }
         var fullVersion: Int { lock.withLock { fullCount } }
         var keyedCheckpoints: Bool { lock.withLock { supportsKeyedCheckpoints } }
         func negotiateCheckpointFormats(_ bytes: Data?) throws {
@@ -1221,36 +1231,47 @@ final class OwnerHistorySessionCoordinator {
         }
         var boundFence: Data? { lock.withLock { current } }
         var boundTarget: Target { lock.withLock { target } }
-        private func verify(_ bytes: Data) throws {
+        private func verify(_ bytes: Data, merging: Bool) throws {
             try authority.withActive {}
             let wrapper = try Exact.Object(bytes), check = try Exact.Object(wrapper.required("check"))
             switch try wrapper.text("kind") {
             case "full":
                 let purpose = try check.text("purpose")
                 let opening = lock.withLock { if case .opening = mode { return true }; return false }
-                guard try check.text("contract") == "vortx.owner-history-complete-archive/1",
-                      (opening && ["session_open_input", "session_open_normalized"].contains(purpose))
-                        || (!opening && ["session_import", "session_source_transition"].contains(purpose))
-                        || (!opening && peer != nil && ["session_merge_peer", "session_merge"].contains(purpose))
-                        else { throw VortxNativeError.invalidSnapshot }
-                if purpose == "session_merge_peer" {
-                    guard let peer,
-                          try OwnerHistorySessionCoordinator.equal(check.required("peer"), peer.capabilities),
-                          try OwnerHistorySessionCoordinator.equal(check.required("incomingNative"), peer.document) else {
-                        // Any incoming raw field the pinned native serializer would strip is
-                        // incompatible, not permission to silently normalize a new peer format.
-                        throw VortxNativeError.invalidSnapshot
+                let version = fullVersion
+                guard try check.text("contract") == "vortx.owner-history-complete-archive/1" else {
+                    throw VortxNativeError.invalidSnapshot
+                }
+                var conserved: Data?
+                if opening {
+                    guard version < 2, purpose == (version == 0 ? "session_open_input" : "session_open_normalized")
+                    else { throw VortxNativeError.invalidSnapshot }
+                    if let openingNative {
+                        conserved = try OwnerHistorySessionCoordinator.authenticatedPeerNative(check, original: openingNative)
+                    } else if let drops = check["droppedGenreFacts"] {
+                        // An installed checkpoint cannot be silently repaired on reopen.
+                        guard try Exact.array(drops).isEmpty else { throw VortxNativeError.invalidSnapshot }
                     }
+                } else if merging {
+                    guard let peer, version < 2 else { throw VortxNativeError.invalidSnapshot }
+                    if version == 0 {
+                        _ = try OwnerHistorySessionCoordinator.authenticatedPeerNative(check, original: peer.document,
+                            capabilities: peer.capabilities)
+                    } else {
+                        guard let normalized else { throw VortxNativeError.invalidSnapshot }
+                        try OwnerHistorySessionCoordinator.requireSameUnion(check, verified: normalized)
+                    }
+                } else {
+                    guard check["droppedGenreFacts"] == nil, peer == nil || version >= 2,
+                          ["session_import", "session_source_transition"].contains(purpose)
+                    else { throw VortxNativeError.invalidSnapshot }
                 }
                 let candidate = try check.required("candidateState")
-                if let openingNative {
-                    let native = try Exact.Object(candidate).required("nativeSync")
-                    try Exact.Snapshot.requireColdNativeConservation(original: openingNative, candidate: native)
-                }
                 try validation.validate(snapshot: candidate, journal: journal, scope: scope, authority: authority)
-                lock.withLock { full = candidate; fullCount += 1 }
+                lock.withLock { full = candidate; conservedOpening = conserved; fullCount += 1 }
             case "lease":
-                guard try check.text("contract") == "vortx.owner-history-session-lease/1",
+                guard check["droppedGenreFacts"] == nil,
+                      try check.text("contract") == "vortx.owner-history-session-lease/1",
                       try check.text("purpose") != "checkpoint_accepted" else { throw VortxNativeError.superseded }
                 let fence = try check.required("fence"), fields = try Exact.Object(fence)
                 let target = lock.withLock { self.target }
@@ -1350,11 +1371,177 @@ final class OwnerHistorySessionCoordinator {
             // the lexical post-readback phase above. No caller can construct a durable flag.
             return { bytes in
                 let wrapper = try Exact.Object(bytes), check = try Exact.Object(wrapper.required("check"))
-                guard try wrapper.text("kind") == "lease",
+                guard try wrapper.text("kind") == "lease", check["droppedGenreFacts"] == nil,
                       try check.text("contract") == "vortx.owner-history-session-lease/1",
                       try check.text("purpose") == "checkpoint_accepted",
                       try OwnerHistorySessionCoordinator.equal(check.required("fence"), fence),
                       try OwnerHistorySessionCoordinator.equal(check.required("preparedAgainst"), parent) else { throw VortxNativeError.superseded }
+            }
+        }
+    }
+}
+
+extension OwnerHistorySessionCoordinator {
+    /// Only an authenticated first mount or the exact incoming peer can declare a drop.
+    /// The final union, local snapshots and proofs never use this comparison.
+    static func authenticatedPeerNative(_ check: Exact.Object, original: Data, capabilities: Data? = nil) throws -> Data {
+        let purpose = try check.text("purpose")
+        let typed: Data
+        if let capabilities {
+            guard purpose == "session_merge_peer", try equal(check.required("peer"), capabilities) else {
+                throw VortxNativeError.invalidSnapshot
+            }
+            typed = try check.required("incomingNative")
+        } else {
+            guard purpose == "session_open_input" || purpose == "session_open_normalized" else {
+                throw VortxNativeError.invalidSnapshot
+            }
+            typed = try Exact.Object(check.required("candidateState")).required("nativeSync")
+        }
+        var conserved = original
+        if let declarations = check["droppedGenreFacts"] {
+            guard declarations.count <= 1_048_576 else { throw Exact.Failure.excessive }
+            let paths = try JSONDecoder().decode([String].self, from: declarations)
+            guard paths.count <= 4096, Set(paths).count == paths.count else { throw Exact.Failure.malformed }
+            if !paths.isEmpty {
+                conserved = try GenreDrop.conserving(original, typed, paths.map { try GenreDrop($0) }, depth: 0)
+            }
+        }
+        if capabilities == nil {
+            try Exact.Snapshot.requireColdNativeConservation(original: conserved, candidate: typed)
+        } else if try !equal(conserved, typed) { throw VortxNativeError.invalidSnapshot }
+        return conserved
+    }
+
+    static func requireSameUnion(_ check: Exact.Object, verified: Data) throws {
+        let candidate = try check.required("candidateState")
+        guard try check.text("purpose") == "session_merge", check["droppedGenreFacts"] == nil,
+              try candidate == verified || equal(candidate, verified) else { throw VortxNativeError.invalidSnapshot }
+    }
+
+    private struct GenreDrop {
+        let parts: [String]
+        let record: String? // nil only for immutable carrier arrays
+
+        init(_ pointer: String) throws {
+            guard pointer.utf8.count <= 4096, pointer.utf8.first == 47 else { throw Exact.Failure.malformed }
+            let keys = try pointer.utf8.dropFirst().split(separator: 47, maxSplits: 8,
+                omittingEmptySubsequences: false).map { token -> String in
+                let raw = String(decoding: token, as: UTF8.self)
+                let key = raw.replacingOccurrences(of: "~1", with: "/").replacingOccurrences(of: "~0", with: "~")
+                let encoded = key.replacingOccurrences(of: "~", with: "~0").replacingOccurrences(of: "/", with: "~1")
+                guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      Exact.sameText(raw, encoded) else { throw Exact.Failure.malformed }
+                return key
+            }
+            func digest(_ value: String) -> Bool {
+                value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            }
+            parts = keys
+            if keys.count == 5, keys[0] == "libraries", keys[2] == "records", keys[4] == "value" {
+                record = keys[3]
+            } else if keys.count == 8, keys[0] == "accountSlots", keys[2] == "slots" {
+                let own = keys[3].hasPrefix("own:") && digest(String(keys[3].dropFirst(4)))
+                if own || keys[3] == "shared", keys[4] == "library", keys[5] == "records", keys[7] == "value" {
+                    record = keys[6]
+                } else if own, keys[4] == "sourceBaseline", keys[5] == "library", keys[6] == "items" {
+                    record = nil
+                } else { throw Exact.Failure.malformed }
+            } else if keys.count == 6, keys[0] == "legacyImport", keys[1] == "baseline",
+                      keys[2] == "libraries", keys[4] == "items" {
+                record = nil
+            } else if keys.count == 7, keys[0] == "ownerHistory", keys[1] == "sources",
+                      keys[2] == "sources", digest(keys[3]), keys[4] == "library", keys[5] == "items" {
+                record = nil
+            } else { throw Exact.Failure.malformed }
+        }
+
+        /// Group siblings before descending so a large library is never reparsed for every pointer.
+        /// Copy only verified leaves into the comparison base. All other raw values stay exact,
+        /// including unknown top-level bytes which cold conservation retains on first install.
+        static func conserving(_ raw: Data, _ typed: Data, _ paths: [Self], depth: Int) throws -> Data {
+            guard let first = paths.first else { throw Exact.Failure.missing }
+            if depth == first.parts.count {
+                guard paths.count == 1 else { throw Exact.Failure.malformed }
+                try first.verifyItem(raw, typed)
+                return typed
+            }
+            if first.record == nil, depth == first.parts.count - 1 {
+                var values = try Exact.array(raw)
+                let after = try Exact.array(typed)
+                guard values.count == after.count else { throw Exact.Failure.contradictory }
+                for path in paths {
+                    let key = path.parts[depth]
+                    guard let index = Int(key), index >= 0, index <= Int32.max, String(index) == key,
+                          values.indices.contains(index) else { throw Exact.Failure.malformed }
+                    try path.verifyItem(values[index], after[index])
+                    values[index] = after[index]
+                }
+                var result = Data([91])
+                for (index, value) in values.enumerated() {
+                    if index > 0 { result.append(44) }
+                    result.append(value)
+                    guard result.count < Exact.maximumBytes else { throw Exact.Failure.excessive }
+                }
+                result.append(93)
+                return result
+            }
+            var before = try Exact.Object(raw)
+            let after = try Exact.Object(typed)
+            for (key, group) in Dictionary(grouping: paths, by: { $0.parts[depth] }) {
+                // Dictionary equality alone admits distinct canonically equivalent UTF-8 keys.
+                guard group.allSatisfy({ Exact.sameText($0.parts[depth], key) }),
+                      let old = before.fields.index(forKey: key), Exact.sameText(before.fields[old].key, key),
+                      let new = after.fields.index(forKey: key), Exact.sameText(after.fields[new].key, key)
+                else { throw Exact.Failure.contradictory }
+                let value = try conserving(before.fields[old].value, after.fields[new].value, group, depth: depth + 1)
+                before.set(key, value)
+            }
+            return try before.encoded()
+        }
+
+        private func verifyItem(_ raw: Data, _ typed: Data) throws {
+            var before = try Exact.Object(raw), after = try Exact.Object(typed)
+            let id = try before.text("id"), type = try before.text("type")
+            _ = try before.text("name")
+            guard try before.text("kind") == "standard", try after.text("kind") == "standard",
+                  !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  before["genres"] != nil || before["vortxGenreFact"] != nil else {
+                throw Exact.Failure.malformed
+            }
+            if let record, !Exact.sameText(record, type + ":" + id) { throw Exact.Failure.contradictory }
+            if let payload = after["genres"] {
+                // Only extra fields on an otherwise unchanged, valid mutable sidecar can
+                // disappear without its genres. Even explicit null invalidates the pair.
+                guard record != nil, payload != Data("null".utf8), payload.count <= 8192,
+                      try Self.bounded(payload, levels: 4),
+                      try OwnerHistorySessionCoordinator.equal(before.required("genres"), payload)
+                else { throw Exact.Failure.contradictory }
+                let old = try Exact.Object(before.required("vortxGenreFact"))
+                let new = try Exact.Object(after.required("vortxGenreFact"))
+                let stamp = try new.required("observedAt")
+                guard Set(new.fields.keys) == ["observedAt", "value"], old.fields.count > 2,
+                      let clock = UInt64(String(decoding: stamp, as: UTF8.self)), clock > 0,
+                      clock <= 9_007_199_254_740_990, old["observedAt"] == stamp,
+                      try OwnerHistorySessionCoordinator.equal(old.required("value"), payload),
+                      try OwnerHistorySessionCoordinator.equal(new.required("value"), payload)
+                else { throw Exact.Failure.contradictory }
+            } else if after["vortxGenreFact"] != nil { throw Exact.Failure.contradictory }
+            for key in ["genres", "vortxGenreFact"] { before.remove(key); after.remove(key) }
+            guard try OwnerHistorySessionCoordinator.equal(before.encoded(), after.encoded()) else {
+                throw Exact.Failure.contradictory
+            }
+        }
+
+        private static func bounded(_ payload: Data, levels: Int) throws -> Bool {
+            switch payload.first {
+            case 123:
+                guard levels > 0 else { return false }
+                return try Exact.Object(payload).fields.values.allSatisfy { try bounded($0, levels: levels - 1) }
+            case 91:
+                guard levels > 0 else { return false }
+                return try Exact.array(payload).allSatisfy { try bounded($0, levels: levels - 1) }
+            default: return true
             }
         }
     }

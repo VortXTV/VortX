@@ -16,7 +16,14 @@ import Darwin
             "testStoredOwnerSelectorSurvivesChildOwnSelection",
             "testWarmOwnerFallbackAndOpaqueMismatch",
             "testFullAccountUnknownNumbersStayRaw",
-            "testPendingLegacyCarrierRemainsLocalWithoutSchemaPromotion"
+            "testPendingLegacyCarrierRemainsLocalWithoutSchemaPromotion",
+            "testGenreDropColdConservationRetainsUnknownRawBytesAndInstallsTypedRead",
+            "testGenreDropPeerKeepsOldPinStrictAndAuthenticatesCapabilities",
+            "testGenreDropCannotMaskTheUnionOrReuseTheDeclaration",
+            "testGenreDropPeerOnlyAllowsExactSidecarReduction",
+            "testGenreDropPeerRejectsUnlistedStateAndDescriptorChanges",
+            "testGenreDropPeerMatchesExactlyTheMutableAndImmutableLibraryPaths",
+            "testGenreDropPeerRejectsMalformedAmbiguousAndExcessiveDeclarations"
         ]
         let suite = XCTestSuite(forTestCaseClass: OwnerHistoryColdCoordinatorTests.self)
         guard suite.testCaseCount == names.count,
@@ -28,6 +35,6 @@ import Darwin
               run.skipCount == 0, run.totalFailureCount == 0 else {
             print("FAIL cold coordinator XCTest execution or assertion"); exit(1)
         }
-        print("PASS actual cold coordinator admission XCTest cases: 10")
+        print("PASS actual cold coordinator admission XCTest cases: 17")
     }
 }
