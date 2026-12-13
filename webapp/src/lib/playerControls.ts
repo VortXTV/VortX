@@ -1,22 +1,26 @@
 import type Hls from "hls.js";
 import { icon } from "./icons";
 import { escapeHtml } from "./dom";
-import { getSettings, updateSettings } from "./settings";
+import { setLabel, setText } from "./domText";
+import { getSettings, onSettingsChange, updateSettings } from "./settings";
 import { skipLabel } from "./skip";
 import { createTimingSurfaces, type TimingAction, type TimingSnapshot } from "./playerTiming";
 import { NOTICE_SECONDS, TIMING_COPY } from "./subtitleTimingContract";
+import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, nextTimeLabelMode, timeLabel } from "./playerTimeLabel";
 
 // A full custom control chrome for the web player's <video>, replacing the bare native controls. Built in
 // the app's vanilla-DOM idiom (no player library, so ~0 extra bundle and it matches the design tokens):
 //   - scrubber with played + buffered fills, drag-to-seek, and a hover time tooltip
-//   - play/pause + skip back/forward, current/total time
+//   - play/pause + skip back/forward, the current time and a time label that cycles Total, Time left and Ends at
+//     (with the credits time when it is known), and an optional clock (playerTimeLabel.ts)
 //   - volume (mute + slider), remembered across sessions
 //   - a settings menu: Quality (from hls.js levels), Speed, Audio track (from hls.js audio tracks)
 //   - an in-player Subtitles menu (the loaded <track>s, styled by the app's subtitle settings), with the
 //     subtitle Timing group, its frame rate list and line picker, and the "Time it by ear" bar (playerTiming.ts),
 //     and "Add subtitle file" (a hidden file picker, plus a file dropped on the player)
 //   - Picture in Picture, Cast (Remote Playback API), Fullscreen
-//   - a buffering spinner, click-to-toggle, double-click fullscreen, and auto-hide on inactivity
+//   - a buffering spinner, click-to-toggle, double-click fullscreen, and auto-hide on inactivity (any key shows it)
+//   - press and hold on the picture to play at the hold speed, the wheel to seek and Shift and the wheel for volume
 // player.ts owns the media (HLS attach, subtitles, resume/progress); this owns the UI. The two talk via the
 // returned controller: setHls() wires the quality/audio menus once hls.js is up; refreshSubtitles() rebuilds
 // the CC menu as <track>s arrive.
@@ -49,6 +53,23 @@ const SUB_SIZES: Array<{ label: string; scale: number }> = [
   { label: "Huge", scale: 1.6 },
 ];
 const HIDE_AFTER_MS = 3000;
+/** How long the picture is held before it plays at the hold speed, and how far the pointer may wander first. */
+const HOLD_DELAY_MS = 450;
+const HOLD_SLOP_PX = 10;
+/** Wheel distance (in pixels) for one seek step or one volume step, and the size of a volume step. */
+const WHEEL_STEP_PX = 100;
+const WHEEL_VOLUME_STEP = 0.05;
+/** The Ends at time and the clock move with the wall clock, so they are redrawn this often while shown. */
+const CLOCK_TICK_MS = 1000;
+
+/** Hides the bar of the player that is showing; false when it was already hidden or no player is showing. */
+let hideActiveControls: (() => boolean) | null = null;
+
+/** For a TV remote's BACK: hide the visible control bar instead of leaving the player. False when the bar was
+ *  already hidden (or no player is showing), so BACK can go on to close the player. */
+export function hidePlayerControls(): boolean {
+  return hideActiveControls?.() ?? false;
+}
 /** How long a subtitle timing notice stays on screen (design 5.10). */
 const TIMING_NOTICE_MS = NOTICE_SECONDS * 1000;
 
@@ -193,8 +214,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
             <button class="pl-icon" id="pl-mute" aria-label="Mute" aria-keyshortcuts="M" title="Mute/unmute (M)"></button>
             <input class="pl-vol-slider" id="pl-vol" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume" aria-keyshortcuts="ArrowUp ArrowDown" title="Volume (Up/Down Arrow)" />
           </div>
-          <div class="pl-time"><span id="pl-cur">0:00</span> <span class="pl-time-sep">/</span> <span id="pl-dur">0:00</span></div>
+          <div class="pl-time"><span id="pl-cur">0:00</span> <span class="pl-time-sep">/</span> <button type="button" class="pl-time-label" id="pl-dur" style="background:none;border:0;margin:0;padding:0;color:inherit;font:inherit;cursor:pointer">0:00</button><span class="pl-time-credits" id="pl-credits" style="margin-left:0.75em;opacity:0.75" hidden></span></div>
           <div class="pl-spacer"></div>
+          <span class="pl-clock" id="pl-clock" role="timer" aria-live="off" style="font-variant-numeric:tabular-nums;font-size:0.85rem;padding:0 0.5rem;white-space:nowrap" hidden></span>
           <button class="pl-icon" id="pl-subs-btn" aria-label="Subtitles" aria-haspopup="true" aria-keyshortcuts="C T" title="Subtitles (C toggles preferred track; T opens menu)">${icon("subtitles") || "CC"}</button>
           <button class="pl-icon" id="pl-snap" aria-label="Save frame">${icon("camera") || "▣"}</button>
           <button class="pl-icon" id="pl-settings-btn" aria-label="Playback settings" aria-haspopup="true" aria-keyshortcuts="I" title="Playback settings (I; Escape closes menus)">${icon("settings") || "⚙"}</button>
@@ -208,6 +230,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       <div class="pl-menu" id="pl-menu-subs" role="menu" hidden></div>
       <div class="pl-earbar" id="pl-earbar" role="group" aria-labelledby="pl-earbar-prompt" hidden></div>
       <div class="pl-timing-notice" id="pl-timing-notice" role="status" aria-live="polite" hidden></div>
+      <div class="pl-rate-pill" id="pl-rate" aria-hidden="true" style="position:absolute;top:4.5rem;left:50%;transform:translateX(-50%);z-index:5;padding:0.4rem 0.9rem;border-radius:999px;background:rgba(20,18,16,0.92);border:1px solid rgba(255,255,255,0.14);color:#fff;font-size:0.9rem;font-variant-numeric:tabular-nums;pointer-events:none" hidden></div>
+      <div id="pl-rate-status" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;margin:-1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap"></div>
       ${ctx.onSubtitleFile ? '<input class="pl-subfile" id="pl-subfile" type="file" hidden tabindex="-1" aria-hidden="true">' : ""}`;
   host.appendChild(stageRoot);
   // Set the (untrusted, add-on-supplied) title as plain text so it can never be reinterpreted as HTML.
@@ -330,11 +354,69 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     video.muted = video.volume === 0;
   });
 
-  // ---- time ----
+  // ---- time label + clock ----
+  // The label beside the current time shows the total, the time left or the time it ends (at the playback speed,
+  // and still moving while paused), as the viewer chose; pressing it moves to the next one and remembers it. A
+  // live stream keeps the plain label.
+  const clockStyle = clockStyleFor();
+  const timeLabelEl = $("pl-dur")!;
+  // The label button is reset inline (the template is plain markup); the global button:focus-visible ring still
+  // shows on it, which an inline `all: unset` would remove. The hint says what pressing it does.
+  timeLabelEl.setAttribute("title", TIME_LABEL_COPY.LABEL_HINT);
+  const creditsEl = $("pl-credits")!;
+  const clockEl = $("pl-clock")!;
   const renderTime = () => {
     $("pl-cur")!.textContent = fmt(video.currentTime);
-    $("pl-dur")!.textContent = fmt(video.duration);
+    const label = timeLabel(
+      {
+        mode: getSettings().timeLabelMode,
+        positionSeconds: video.currentTime,
+        durationSeconds: video.duration,
+        rate: video.playbackRate,
+        nowMs: Date.now(),
+        segments: skipSegments,
+      },
+      clockStyle,
+      deviceLocalTime,
+    );
+    // Written only on a change: this runs several times a second, and a screen reader may read a focused
+    // control again whenever its name is rewritten.
+    setText(timeLabelEl, label?.text ?? fmt(video.duration));
+    setLabel(timeLabelEl, label?.accessibility ?? null);
+    creditsEl.hidden = !label?.credits;
+    setText(creditsEl, label?.credits ?? "");
+    setLabel(creditsEl, label?.creditsAccessibility ?? null);
   };
+  const renderClock = () => {
+    const on = getSettings().showClock;
+    clockEl.hidden = !on;
+    if (!on) return;
+    const clock = clockLabel(Date.now(), clockStyle, deviceLocalTime);
+    setText(clockEl, clock.text);
+    setLabel(clockEl, clock.accessibility);
+  };
+  // Ends at and the clock follow the wall clock, so while either shows they are redrawn every second (playback's
+  // own time updates stop while paused).
+  let clockTimer = 0;
+  const scheduleClockTick = () => {
+    window.clearTimeout(clockTimer);
+    clockTimer = 0;
+    const s = getSettings();
+    if (s.timeLabelMode !== "endsAt" && !s.showClock) return;
+    clockTimer = window.setTimeout(() => {
+      renderTime();
+      renderClock();
+      scheduleClockTick();
+    }, CLOCK_TICK_MS);
+  };
+  timeLabelEl.addEventListener("click", () => {
+    updateSettings({ timeLabelMode: nextTimeLabelMode(getSettings().timeLabelMode) });
+  });
+  const offSettings = onSettingsChange(() => {
+    renderTime();
+    renderClock();
+    scheduleClockTick();
+  });
 
   // ---- fullscreen / pip / cast ----
   $("pl-fs")!.addEventListener("click", () => {
@@ -534,6 +616,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
     if (e.defaultPrevented || e.isComposing) return;
+    // Any key the remote layer has not already handled shows the bar and restarts the wait before it hides.
+    show();
     const typingTarget = e.target instanceof HTMLElement &&
       (e.target.isContentEditable || (typeof e.target.matches === "function" && e.target.matches("textarea, select, input:not([type=range]), [role=textbox]")));
     if (e.key !== "Escape") {
@@ -704,6 +788,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   stage.addEventListener("click", (e) => {
     if (e.target !== stage) return; // only the bare backdrop, not a control
+    if (suppressClick) {
+      // The click that ends a press and hold is not a tap.
+      suppressClick = false;
+      return;
+    }
     if (openMenu || timing.earOpen()) {
       // The first backdrop click dismisses an open menu or the ear bar.
       timing.closeEar();
@@ -744,6 +833,123 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stage.addEventListener("pointermove", show);
   stage.addEventListener("pointerdown", show);
   stage.addEventListener("focusin", show);
+  const hideNow = (): boolean => {
+    if (stage.classList.contains("pl-hidden")) return false;
+    window.clearTimeout(hideTimer);
+    stage.classList.add("pl-hidden");
+    return true;
+  };
+  hideActiveControls = hideNow;
+
+  // ---- press and hold for speed ----
+  // Holding the main button (or a finger) on the bare picture plays at the hold speed with a pill saying so;
+  // letting go gives back the speed from before. Not on a live stream, while paused, or with a menu open, and a
+  // pointer that moves away before the hold starts is left to the other gestures.
+  // The pill is for the eye; a screen reader hears the hold through a status that is always rendered (a live
+  // region announces a change to its text, not a region that appears with its text already in it).
+  const ratePill = $("pl-rate")!;
+  const rateStatus = $("pl-rate-status")!;
+  let holdTimer = 0;
+  let holdFrom: { x: number; y: number } | null = null;
+  let heldRate: number | null = null;
+  let suppressClick = false;
+  const cancelHoldTimer = () => {
+    window.clearTimeout(holdTimer);
+    holdTimer = 0;
+    holdFrom = null;
+  };
+  // Lets go of a hold however it ends: the release, a cancelled or lost pointer, another window or a hidden page.
+  // The click that ends the same press is then not a tap (the next press clears that).
+  const endHold = () => {
+    cancelHoldTimer();
+    if (heldRate === null) return;
+    window.removeEventListener("blur", endHold);
+    document.removeEventListener("visibilitychange", endHold);
+    video.playbackRate = heldRate;
+    heldRate = null;
+    ratePill.hidden = true;
+    rateStatus.textContent = ""; // so the next hold is a change again and is announced
+    suppressClick = true;
+  };
+  const onHoldDown = (e: PointerEvent) => {
+    suppressClick = false;
+    if (e.target !== stage || e.button !== 0 || e.isPrimary === false) return;
+    if (!Number.isFinite(video.duration) || video.paused || openMenu || timing.earOpen()) return;
+    cancelHoldTimer();
+    holdFrom = { x: e.clientX, y: e.clientY };
+    const pointerId = e.pointerId;
+    holdTimer = window.setTimeout(() => {
+      holdTimer = 0;
+      holdFrom = null;
+      // The hold keeps its pointer, so the release comes back to the picture wherever it happens.
+      try {
+        stage.setPointerCapture(pointerId);
+      } catch {
+        return; // the pointer has already gone, so there is no hold to start
+      }
+      window.addEventListener("blur", endHold);
+      document.addEventListener("visibilitychange", endHold);
+      heldRate = video.playbackRate || 1;
+      const speed = getSettings().holdSpeed;
+      video.playbackRate = speed;
+      const pill = holdPill(speed);
+      ratePill.textContent = pill.text;
+      ratePill.hidden = false;
+      rateStatus.textContent = pill.accessibility;
+    }, HOLD_DELAY_MS);
+  };
+  const onHoldMove = (e: PointerEvent) => {
+    if (holdFrom && Math.hypot(e.clientX - holdFrom.x, e.clientY - holdFrom.y) > HOLD_SLOP_PX) cancelHoldTimer();
+  };
+  stage.addEventListener("pointerdown", onHoldDown);
+  stage.addEventListener("pointermove", onHoldMove);
+  stage.addEventListener("pointerup", endHold);
+  stage.addEventListener("pointercancel", endHold);
+  stage.addEventListener("lostpointercapture", endHold);
+
+  // ---- wheel ----
+  // Over the picture or the bar, the wheel seeks by the skip step (up is forward), and Shift and the wheel change
+  // the volume (some wheels turn sideways with Shift held). Small trackpad movements add up to a step; a step
+  // takes at most one per event so a fast fling does not race away. Ctrl or Cmd and the wheel stay the browser's
+  // zoom, and an open menu or the ear bar scrolls itself.
+  let seekWheel = 0;
+  let volumeWheel = 0;
+  const wheelStep = (total: number, delta: number): { total: number; step: number } => {
+    const next = Math.sign(total) === Math.sign(delta) ? total + delta : delta;
+    return Math.abs(next) >= WHEEL_STEP_PX ? { total: 0, step: next < 0 ? 1 : -1 } : { total: next, step: 0 };
+  };
+  const onWheel = (e: WheelEvent) => {
+    if (e.ctrlKey || e.metaKey) return;
+    const target = e.target as Node | null;
+    if (target && (settingsMenu.contains(target) || subsMenu.contains(target) || earBar.contains(target))) return;
+    const scale = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 800 : 1;
+    if (e.shiftKey) {
+      const delta = (e.deltaY !== 0 ? e.deltaY : e.deltaX) * scale;
+      if (delta === 0) return;
+      e.preventDefault();
+      const { total, step } = wheelStep(volumeWheel, delta);
+      volumeWheel = total;
+      if (step !== 0) {
+        const volume = Math.round(Math.min(1, Math.max(0, video.volume + step * WHEEL_VOLUME_STEP)) * 100) / 100;
+        video.volume = volume;
+        // As the volume keys do: turning it up brings the sound back, reaching 0 mutes, and turning a muted
+        // video down leaves it muted.
+        if (step > 0 && video.muted) video.muted = false;
+        if (volume === 0) video.muted = true;
+      }
+      show();
+      return;
+    }
+    if (e.deltaY === 0) return;
+    e.preventDefault();
+    const { total, step } = wheelStep(seekWheel, e.deltaY * scale);
+    seekWheel = total;
+    if (step !== 0 && Number.isFinite(video.duration)) {
+      video.currentTime = Math.min(video.duration, Math.max(0, video.currentTime + step * ctx.skipStep));
+    }
+    show();
+  };
+  stage.addEventListener("wheel", onWheel, { passive: false });
 
   // ---- buffering spinner ----
   const spinner = $("pl-spinner")!;
@@ -775,7 +981,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     // A manual unmute (or the media becoming audible again) retires the tap-to-unmute pill.
     if (!video.muted) hideUnmute();
   });
-  video.addEventListener("ratechange", () => openMenu === "settings" && buildSettingsMenu());
+  video.addEventListener("ratechange", () => {
+    renderTime();
+    if (openMenu === "settings") buildSettingsMenu();
+  });
   video.addEventListener("waiting", onWaiting);
   video.addEventListener("playing", onPlaying);
   video.addEventListener("canplay", onPlaying);
@@ -784,6 +993,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   renderPlay();
   renderVolume();
   renderTime();
+  renderClock();
+  scheduleClockTick();
   show();
 
   return {
@@ -821,11 +1032,17 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     setSkipSegments(segments: SkipSegment[]) {
       skipSegments = segments;
       renderSkip(); // re-evaluate against the current time so a Skip button can appear right away
+      renderTime(); // the credits time comes from the same segments
     },
     dispose() {
       window.clearTimeout(hideTimer);
       window.clearTimeout(sleepTimer);
       window.clearTimeout(tapTimer);
+      window.clearTimeout(clockTimer);
+      endHold();
+      offSettings();
+      if (hideActiveControls === hideNow) hideActiveControls = null;
+      stage.removeEventListener("wheel", onWheel);
       hideTimingNotice();
       document.removeEventListener("keydown", onDocKeydown, true);
       subtitleFileInput?.removeEventListener("change", onSubtitleFilePicked);

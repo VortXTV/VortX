@@ -10,10 +10,24 @@ import {
   type NativeProgress,
 } from "./desktop";
 import type { Stream } from "./types";
+import { setLabel, setText } from "./domText";
+import { getSettings, onSettingsChange, updateSettings } from "./settings";
+import {
+  TIME_LABEL_COPY,
+  clockLabel,
+  clockStyleFor,
+  deviceLocalTime,
+  formatMediaTime,
+  nextTimeLabelMode,
+  timeLabel,
+  type ClockStyle,
+} from "./playerTimeLabel";
 
 // The desktop shell's native player chrome. mpv draws the video; this overlay (the same #player host the
 // in-page player uses) carries Back, pause/resume, seek and a status line, and records Continue Watching
-// progress from the shell's position reports with the same rules as the in-page player.
+// progress from the shell's position reports with the same rules as the in-page player. Like the in-page player
+// it shows the position with a time label that cycles Total, Time left and Ends at, an optional clock, and hides
+// after a few seconds of playback until a key or the pointer moves.
 
 interface NativeItem {
   id: string;
@@ -32,6 +46,14 @@ const SEEK_STEP_SECONDS = 10;
 const STATUS_POLL_MS = 2000;
 /** Passing this fraction counts as finished, matching the in-page player's Continue Watching rule. */
 const FINISHED_FRACTION = 0.95;
+const HIDE_AFTER_MS = 3000;
+/** The Ends at time and the clock move with the wall clock, so they are redrawn this often while shown. */
+const CLOCK_TICK_MS = 1000;
+/** The overlay parts that hide during playback. The status line never hides: it carries errors. */
+const CHROME_SELECTOR = ".player-close, .player-title, .native-transport";
+// Inline because the player styles are shared with other work tonight; the label button keeps the chip look of
+// the other transport buttons.
+const TIME_TEXT_STYLE = "align-self:center;padding:0 0.5rem;font-variant-numeric:tabular-nums;white-space:nowrap";
 
 let session = 0;
 let paused = false;
@@ -39,6 +61,15 @@ let unlisten: (() => void) | null = null;
 let statusTimer: ReturnType<typeof setInterval> | null = null;
 let keyHandler: ((event: KeyboardEvent) => void) | null = null;
 let wiredHost: HTMLElement | null = null;
+/** The shell's last position report, in seconds (it reports no speed, so Ends at assumes normal speed). */
+let position: { seconds: number; duration: number } | null = null;
+let clockStyle: ClockStyle | null = null;
+let clockTimer: ReturnType<typeof setInterval> | null = null;
+let hideTimer: ReturnType<typeof setTimeout> | null = null;
+/** True once playback has started, so the overlay may hide itself. */
+let autoHide = false;
+let offSettings: (() => void) | null = null;
+let revealHandler: (() => void) | null = null;
 
 function render(host: HTMLElement, title: string, hasNextEpisode: boolean): void {
   host.innerHTML = `
@@ -49,6 +80,9 @@ function render(host: HTMLElement, title: string, hasNextEpisode: boolean): void
       <button data-native-action="pause" aria-label="Pause" aria-keyshortcuts="Space K" title="Play/pause (Space/K)">Pause</button>
       <button data-native-action="fwd10" aria-label="Forward ${SEEK_STEP_SECONDS} seconds" aria-keyshortcuts="ArrowRight L" title="Forward ${SEEK_STEP_SECONDS} seconds (Right Arrow/L)">+${SEEK_STEP_SECONDS}s</button>
       ${hasNextEpisode ? `<button data-native-action="next" aria-label="Next episode" aria-keyshortcuts="N" title="Next episode (N)">Next episode</button>` : ""}
+      <span style="${TIME_TEXT_STYLE}"><span data-native-position>0:00</span> /</span>
+      <button type="button" data-native-action="time-label" title="${escapeHtml(TIME_LABEL_COPY.LABEL_HINT)}">0:00</button>
+      <span data-native-clock role="timer" aria-live="off" style="${TIME_TEXT_STYLE}" hidden></span>
     </div>
     <p class="player-error" data-native-status></p>`;
 }
@@ -56,6 +90,71 @@ function render(host: HTMLElement, title: string, hasNextEpisode: boolean): void
 function setStatus(host: HTMLElement, text: string): void {
   const node = host.querySelector<HTMLElement>("[data-native-status]");
   if (node) node.textContent = text;
+}
+
+function renderTime(host: HTMLElement): void {
+  const positionNode = host.querySelector<HTMLElement>("[data-native-position]");
+  const labelNode = host.querySelector<HTMLElement>('[data-native-action="time-label"]');
+  if (positionNode) setText(positionNode, formatMediaTime(position?.seconds ?? 0));
+  if (!labelNode) return;
+  const label = timeLabel(
+    {
+      mode: getSettings().timeLabelMode,
+      positionSeconds: position?.seconds,
+      durationSeconds: position?.duration,
+      rate: 1,
+      nowMs: Date.now(),
+    },
+    clockStyle ?? clockStyleFor(),
+    deviceLocalTime,
+  );
+  // Written only on a change, so a screen reader does not read the focused label out again on every report.
+  setText(labelNode, label?.text ?? "0:00");
+  setLabel(labelNode, label?.accessibility ?? null);
+}
+
+function renderClock(host: HTMLElement): void {
+  const node = host.querySelector<HTMLElement>("[data-native-clock]");
+  if (!node) return;
+  const on = getSettings().showClock;
+  node.hidden = !on;
+  if (!on) return;
+  const clock = clockLabel(Date.now(), clockStyle ?? clockStyleFor(), deviceLocalTime);
+  // Redrawn every second, but written only when the minute changes.
+  setText(node, clock.text);
+  setLabel(node, clock.accessibility);
+}
+
+/** While Ends at or the clock shows, redraw them every second (the shell stops reporting while paused). */
+function scheduleClock(host: HTMLElement): void {
+  if (clockTimer !== null) clearInterval(clockTimer);
+  clockTimer = null;
+  const s = getSettings();
+  if (s.timeLabelMode !== "endsAt" && !s.showClock) return;
+  clockTimer = setInterval(() => {
+    renderTime(host);
+    renderClock(host);
+  }, CLOCK_TICK_MS);
+}
+
+function setChromeHidden(host: HTMLElement, hidden: boolean): void {
+  host.querySelectorAll<HTMLElement>(CHROME_SELECTOR).forEach((node) => {
+    node.style.opacity = hidden ? "0" : "";
+    node.style.pointerEvents = hidden ? "none" : "";
+  });
+}
+
+/** Show the overlay and, while playing with nothing to report, start the wait before it hides again. */
+function revealChrome(host: HTMLElement): void {
+  setChromeHidden(host, false);
+  if (hideTimer !== null) clearTimeout(hideTimer);
+  hideTimer = null;
+  const status = host.querySelector<HTMLElement>("[data-native-status]")?.textContent ?? "";
+  if (!autoHide || paused || status) return;
+  hideTimer = setTimeout(() => {
+    hideTimer = null;
+    setChromeHidden(host, true);
+  }, HIDE_AFTER_MS);
 }
 
 function removeKeyHandler(): void {
@@ -69,8 +168,25 @@ function teardown(): void {
   if (statusTimer !== null) clearInterval(statusTimer);
   statusTimer = null;
   removeKeyHandler();
-  if (wiredHost) wiredHost.onclick = null;
+  if (clockTimer !== null) clearInterval(clockTimer);
+  clockTimer = null;
+  if (hideTimer !== null) clearTimeout(hideTimer);
+  hideTimer = null;
+  offSettings?.();
+  offSettings = null;
+  if (wiredHost) {
+    wiredHost.onclick = null;
+    if (revealHandler) {
+      wiredHost.removeEventListener("pointermove", revealHandler);
+      wiredHost.removeEventListener("pointerdown", revealHandler);
+    }
+    // An overlay left on screen (a failed start, a stopped session) must show its Back button.
+    setChromeHidden(wiredHost, false);
+  }
+  revealHandler = null;
   wiredHost = null;
+  autoHide = false;
+  position = null;
   paused = false;
 }
 
@@ -102,6 +218,7 @@ async function togglePause(host: HTMLElement): Promise<void> {
     button.textContent = paused ? "Play" : "Pause";
     button.setAttribute("aria-label", `${paused ? "Play" : "Pause"} (Space/K)`);
   }
+  revealChrome(host); // paused, the overlay stays; playing again, the wait before it hides starts again
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -120,6 +237,16 @@ function keyboardShortcutKey(event: KeyboardEvent): string {
   return event.code;
 }
 
+/** A session that stopped on screen keeps one working control: Back, which closes the player. */
+function wireBackOnly(host: HTMLElement): void {
+  wiredHost = host;
+  host.onclick = (event) => {
+    const action = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]")?.dataset
+      .nativeAction;
+    if (action === "close") void closeNative();
+  };
+}
+
 function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => void): void {
   wiredHost = host;
   host.onclick = (event) => {
@@ -131,10 +258,25 @@ function wireControls(host: HTMLElement, mine: number, onNextEpisode?: () => voi
     else if (action === "back10") void seekNative(-SEEK_STEP_SECONDS);
     else if (action === "fwd10") void seekNative(SEEK_STEP_SECONDS);
     else if (action === "next") onNextEpisode?.();
+    else if (action === "time-label") updateSettings({ timeLabelMode: nextTimeLabelMode(getSettings().timeLabelMode) });
   };
+  const reveal = () => {
+    if (mine === session) revealChrome(host);
+  };
+  revealHandler = reveal;
+  host.addEventListener("pointermove", reveal);
+  host.addEventListener("pointerdown", reveal);
+  offSettings = onSettingsChange(() => {
+    if (mine !== session) return;
+    renderTime(host);
+    renderClock(host);
+    scheduleClock(host);
+  });
   keyHandler = (event: KeyboardEvent) => {
-    if (mine !== session || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey ||
-        event.metaKey || event.shiftKey) return;
+    if (mine !== session || event.defaultPrevented || event.isComposing) return;
+    // Any key shows the overlay and restarts the wait before it hides.
+    revealChrome(host);
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const shortcut = keyboardShortcutKey(event);
     const isEscape = shortcut === "Escape";
     if (isTypingTarget(event.target)) {
@@ -192,6 +334,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
   wireControls(host, mine, options.onNextEpisode);
+  clockStyle = clockStyleFor();
+  renderTime(host);
+  renderClock(host);
+  scheduleClock(host);
 
   const item = options.item;
   const admitted = captureProgressAdmission();
@@ -211,11 +357,15 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     return;
   }
   setStatus(host, "");
+  autoHide = true;
+  revealChrome(host);
 
   let last: NativeProgress | null = null;
   const stopListening = await onNativeProgress((progress) => {
     if (mine !== session || progress.durationMs <= 0) return;
     last = progress;
+    position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
+    renderTime(host);
     if (item) recordProgress(item, progress.positionMs / 1000, progress.durationMs / 1000, admitted);
   });
   if (mine !== session) {
@@ -233,7 +383,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
           !!progress && progress.durationMs > 0 && progress.positionMs / progress.durationMs >= FINISHED_FRACTION;
         if (status.state === "failed") {
           setStatus(host, "Playback stopped unexpectedly.");
-          teardown();
+          teardown(); // also shows the overlay again
+          wireBackOnly(host); // so Back is in reach and still closes the player
           return;
         }
         if (item && finished && progress) {

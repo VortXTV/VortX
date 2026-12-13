@@ -6,6 +6,15 @@
 // surfaces, so writing overrides onto documentElement re-themes everything for free).
 
 import { AUTO_TIMING_DEFAULT } from "./subtitleTimingContract";
+import {
+  DEFAULT_HOLD_SPEED,
+  DEFAULT_SHOW_CLOCK,
+  DEFAULT_TIME_LABEL_MODE,
+  parseHoldSpeed,
+  parseShowClock,
+  parseTimeLabelMode,
+  type TimeLabelMode,
+} from "./playerTimeLabel";
 
 // VOCABULARY (HARD): the six enums below are SYNCED values, not private web state. They are written into
 // doc.profileEdits...playback.{forced,safetyMode,subFont,subColor,subBackground,subSizeScale} and read back
@@ -68,6 +77,11 @@ export interface Settings {
   subtitleEdge: SubtitleEdge; // outline / drop-shadow / box / none (the app's "Background" subtitle row)
   // Audio & Subtitles. Device-local: never in the account sync lists (the native apps sync their own key).
   subtitleAutoTiming: boolean; // "Automatic subtitle timing"; the web player cannot check timing itself yet
+  // Player controls (playerTimeLabel.ts). Device-local: never in the account sync lists, because the account's
+  // playback parser rejects keys it does not know. The apps keep the same values under vortx.player.*.
+  timeLabelMode: TimeLabelMode; // the time beside the progress bar: total, time left or the time it ends
+  showClock: boolean; // the time of day in the player controls
+  holdSpeed: number; // the speed a press and hold on the picture plays at (1.5 | 2 | 2.5 | 3)
 }
 
 /** The accent palette, ported 1:1 from ThemeManager.accents (the app's source of truth). base/bright are
@@ -149,6 +163,9 @@ const DEFAULTS: Settings = {
   subtitleColor: "white",
   subtitleEdge: "outline",
   subtitleAutoTiming: AUTO_TIMING_DEFAULT,
+  timeLabelMode: DEFAULT_TIME_LABEL_MODE,
+  showClock: DEFAULT_SHOW_CLOCK,
+  holdSpeed: DEFAULT_HOLD_SPEED,
 };
 
 // SubtitleStyle.sizeScaleRange (0.60...1.80). The webapp's floor used to be 0.7, so the web slider could
@@ -211,6 +228,9 @@ export function canonicalizeSettings(s: Settings): Settings {
     subtitleEdge: canonSubEdge(s.subtitleEdge) ?? DEFAULTS.subtitleEdge,
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
+    timeLabelMode: parseTimeLabelMode(s.timeLabelMode),
+    showClock: parseShowClock(s.showClock),
+    holdSpeed: parseHoldSpeed(s.holdSpeed),
   };
 }
 

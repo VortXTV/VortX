@@ -40,6 +40,14 @@ import {
   type SourceType,
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
+import {
+  HOLD_SPEED_CHOICES,
+  TIME_LABEL_COPY,
+  holdPill,
+  parseHoldSpeed,
+  parseTimeLabelMode,
+  type TimeLabelMode,
+} from "../lib/playerTimeLabel";
 
 // The Settings screen: the web twin of the Apple Settings Form, built section-for-section to match the
 // app (Account, Metadata, Playback, Notifications, Streams, Usenet, Appearance, Audio & Subtitles, Subtitle
@@ -107,7 +115,7 @@ export function renderSettings(target: HTMLElement): void {
       ${profilesSection()}
       ${accountSection()}
       ${metadataSection(s.mdblistKey, s.tmdbKey)}
-      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers)}
+      ${playbackSection(s.directLinksOnly, s.skipStep, s.preferredQuality, s.autoplayTrailers, s)}
       ${notificationsSection(s.episodeAlerts)}
       ${streamsSection(s)}
       ${usenetReleasesSection()}
@@ -230,6 +238,7 @@ function playbackSection(
   skipStep: number,
   preferredQuality: number,
   autoplay: boolean,
+  player: Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed">,
 ): string {
   const quality = segmented(
     [
@@ -251,8 +260,34 @@ function playbackSection(
     row("Direct links only", toggle("toggle-direct", directLinksOnly), "Hide torrent and magnet sources; only direct and debrid links play") +
     row("Preferred quality", quality, "Auto-play the best source at or under this resolution") +
     row("Skip step", skip, "How far the player skip controls jump") +
-    row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero");
+    row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero") +
+    playerTimeRows(player);
   return group("Playback", body);
+}
+
+/** The player controls rows: the time label beside the progress bar, the clock and the hold speed. These stay on
+ *  this device (the apps keep the same values under vortx.player.*). */
+function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed">): string {
+  const modes: { value: TimeLabelMode; label: string }[] = [
+    { value: "total", label: TIME_LABEL_COPY.MODE_TOTAL },
+    { value: "remaining", label: TIME_LABEL_COPY.MODE_REMAINING },
+    { value: "endsAt", label: TIME_LABEL_COPY.MODE_ENDS_AT },
+  ];
+  const mode = segmented(
+    modes.map((m) => ({ value: m.value, label: m.label, on: player.timeLabelMode === m.value })),
+    "set-time-label",
+    "mode",
+  );
+  const speed = segmented(
+    HOLD_SPEED_CHOICES.map((choice) => ({ value: String(choice), label: holdPill(choice).text, on: player.holdSpeed === choice })),
+    "set-hold-speed",
+    "speed",
+  );
+  return (
+    row(TIME_LABEL_COPY.SETTING_TIME_LABEL, mode, TIME_LABEL_COPY.SETTING_TIME_LABEL_DESCRIPTION) +
+    row(TIME_LABEL_COPY.SETTING_CLOCK, toggle("toggle-player-clock", player.showClock), TIME_LABEL_COPY.SETTING_CLOCK_DESCRIPTION) +
+    row(TIME_LABEL_COPY.SETTING_HOLD_SPEED, speed, TIME_LABEL_COPY.SETTING_HOLD_SPEED_DESCRIPTION)
+  );
 }
 
 function notificationsSection(episodeAlerts: boolean): string {
@@ -562,6 +597,12 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ directLinksOnly: !getSettings().directLinksOnly });
     case "toggle-autoplay":
       return commit({ autoplayTrailers: !getSettings().autoplayTrailers });
+    case "set-time-label":
+      return commit({ timeLabelMode: parseTimeLabelMode(d.mode) });
+    case "toggle-player-clock":
+      return commit({ showClock: !getSettings().showClock });
+    case "set-hold-speed":
+      return commit({ holdSpeed: parseHoldSpeed(Number(d.speed)) });
     case "toggle-sub-timing":
       return commit({ subtitleAutoTiming: !getSettings().subtitleAutoTiming });
     case "toggle-alerts":
