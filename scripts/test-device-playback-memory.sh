@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Device-local playback memory (last stream, prepared next-episode pick, saved subtitle hand timings, per-series
-# subtitle on and off choices, Live TV favourites, recent channels and reminders, pending external player
-# handoffs): the one purge against the real stores, then
+# subtitle on and off choices, remembered source list chips, Live TV favourites, recent channels and reminders,
+# pending external player handoffs): the one purge against the real stores, then
 # the account and profile boundaries that call it. No app build, network, player or saved app data: the stores
 # run on this test process's own defaults, which are removed again when the script ends, along with the build
 # directory when this run created it empty.
@@ -27,6 +27,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -parse-as-library -strict-concurrency=c
   app/SourcesShared/SubtitleTimingContract.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/SourcesShared/SeriesSubtitleMemory.swift \
+  app/SourcesShared/SourceQuickFilterMemoryKeys.swift \
   app/SourcesShared/LiveGuide.swift \
   app/SourcesShared/LiveTVPreferences.swift \
   app/Tests/DevicePlaybackMemoryTests.swift -o "$memory_dir/device-playback-memory-tests"
@@ -175,6 +176,7 @@ for (const [file, declaration] of [
   ['app/SourcesShared/PreparedEpisodePickStore.swift', 'static let keyPrefix'],
   ['app/SourcesShared/SubtitleTimingContract.swift', 'static let MEMORY_KEY_PREFIX'],
   ['app/SourcesShared/SeriesSubtitleMemory.swift', 'static let keyPrefix'],
+  ['app/SourcesShared/SourceQuickFilterMemoryKeys.swift', 'static let savedPrefix'],
 ]) {
   const prefix = literal(file, declaration);
   check(prefix !== '' && localPrefixes.includes(`"${prefix}"`), `settings sync keeps ${prefix} on the device`);

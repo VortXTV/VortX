@@ -8,7 +8,8 @@ const paths = {
   memory: 'app/SourcesShared/SourceQuickFilterMemory.swift', search: 'app/SourcesShared/SourceSearch.swift',
   sort: 'app/SourcesShared/SourceSortPolicy.swift', tvSearch: 'app/SourcesTV/TVSourceSearchControls.swift',
   tvSettings: 'app/SourcesTV/SettingsView.swift', iosSettings: 'app/SourcesiOS/iOSSettingsView.swift',
-  backup: 'app/SourcesShared/SettingsBackup.swift'
+  backup: 'app/SourcesShared/SettingsBackup.swift', memoryKeys: 'app/SourcesShared/SourceQuickFilterMemoryKeys.swift',
+  playbackMemory: 'app/SourcesShared/DevicePlaybackMemory.swift'
 };
 const sources = Object.fromEntries(Object.entries(paths).map(([key, path]) => [key, fs.readFileSync(root + '/' + path, 'utf8')]));
 function need(ok, message) { if (!ok) throw Error(message); }
@@ -54,14 +55,24 @@ function contract(s) {
   has(display, ['let restoring = reset ? SourceQuickFilterMemory.restored(profile: profileID) : .init()',
     'quickFilterSession.install(index, resetSelection: reset, restoring: restoring,'], 'remembered chips restore on a scope reset only');
   need(!/SourceQuickFilterMemory/.test(projection), 'a cache refresh never reads or writes remembered chips');
-  has(s.memory, ['static let enabledKey = "vortx.streams.rememberQuickFilters"', 'static let savedKey = "vortx.streams.savedQuickFilters"',
-    'guard isEnabled(defaults: defaults), let saved', 'guard isEnabled(defaults: defaults) else { return }',
-    'let pills = selection.pills', 'defaults.removeObject(forKey: savedKey)'], 'remembered chips are opt-in, per profile and chips only');
-  need(!/\.search\b/.test(s.memory), 'the search text is never stored');
+  has(s.memoryKeys, ['static let enabled = "vortx.streams.rememberQuickFilters"', 'static let savedPrefix = "vortx.streams.savedQuickFilters."'],
+    'the Remember filters keys');
+  need(!/SourceQuickFilterPolicy|SourceSearch|CoreStream/.test(s.memoryKeys), 'the account boundary can name the keys without the source list types');
+  has(s.memory, ['static let enabledKey = SourceQuickFilterMemoryKeys.enabled', 'static let keyPrefix = SourceQuickFilterMemoryKeys.savedPrefix',
+    'static func storageKey(_ profile: UUID?) -> String { keyPrefix + (profile?.uuidString ?? "default") }',
+    'guard isEnabled(defaults: defaults), let saved = load(storageKey(profile), defaults)', 'guard isEnabled(defaults: defaults) else { return }',
+    'let pills = selection.pills', 'defaults.removeObject(forKey: key)', 'defaults.set(text, forKey: key)',
+    'where key.hasPrefix(keyPrefix)', 'try? JSONDecoder().decode(Saved.self, from: data)'], 'remembered chips are opt-in, one saved value per profile and chips only');
+  need(!/\.search\b|\[String: Saved\]/.test(s.memory), 'the search text is never stored, and no profile shares another profile\'s saved value');
+  // Every account has the same owner profile id: the account boundary and a profile deletion forget the chips.
+  has(between(s.playbackMemory, 'static let profileKeyPrefixes = [', '    ]'), ['SourceQuickFilterMemoryKeys.savedPrefix'],
+    'the account boundary forgets the remembered chips');
   need(!/StreamRanking|UserDefaults|SourcePreferences|SourceQuickFilterMemory/.test(s.search), 'the matcher is pure');
   need(!/StreamRanking|UserDefaults|SourcePreferences/.test(s.sort), 'the sort policy is pure');
   const backupLocal = between(s.backup, 'static let deviceLocalKeys: Set<String> = [', '    ]');
-  has(backupLocal, ['"vortx.streams.rememberQuickFilters"', '"vortx.streams.savedQuickFilters"'], 'both keys stay on the device');
+  has(backupLocal, ['"vortx.streams.rememberQuickFilters"'], 'the setting stays on the device');
+  has(between(s.backup, 'static let deviceLocalKeyPrefixes: [String] = [', '    ]'), ['"vortx.streams.savedQuickFilters."'],
+    'the chips stay on the device');
   for (const settings of [s.tvSettings, s.iosSettings]) {
     has(settings, ['@AppStorage(SourceQuickFilterMemory.enabledKey)', 'SourceQuickFilterMemory.forgetAll()', 'Remember filters'],
       'Remember filters row on every Apple settings screen');
@@ -187,7 +198,10 @@ const mutations = [
   ['search', 'enum SourceSearch {', 'enum SourceSearch { static let ranking = StreamRanking.self'],
   ['tv', 'if sourceSort == .best {', 'if true {'],
   ['tvSearch', 'next.search = SourceSearch.Query(text)', 'next.search = .empty'],
-  ['backup', '"vortx.streams.savedQuickFilters",', ''],
+  ['backup', '"vortx.streams.savedQuickFilters.",', ''],
+  ['playbackMemory', 'SourceQuickFilterMemoryKeys.savedPrefix,', ''],
+  ['memory', 'static func storageKey(_ profile: UUID?) -> String { keyPrefix + (profile?.uuidString ?? "default") }',
+    'static func storageKey(_ profile: UUID?) -> String { keyPrefix }'],
   ['tvSettings', 'SourceQuickFilterMemory.forgetAll()', '']
 ];
 for (const [key, from, to] of mutations) {

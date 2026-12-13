@@ -11,6 +11,7 @@ facet_inputs=(
   "$facet_root/app/SourcesShared/SourceQuickFilterPolicy.swift"
   "$facet_root/app/SourcesShared/SourceSearch.swift"
   "$facet_root/app/SourcesShared/SourceQuickFilterMemory.swift"
+  "$facet_root/app/SourcesShared/SourceQuickFilterMemoryKeys.swift"
   "$facet_root/app/SourcesShared/SourceQuickFilterControls.swift"
   "$facet_root/app/SourcesShared/SourceListModel.swift"
   "$facet_root/app/SourcesShared/CoreModels.swift"

@@ -2,7 +2,8 @@ import Foundation
 
 /// Playback material that only this device remembers: the stream each title last played, the prepared
 /// next-episode pick, the subtitle timings a viewer set by hand, the subtitle on and off choice per series, the
-/// Live TV favourites, recent channels and reminders, and the pending external player handoffs. An entry can
+/// source list chips Remember filters keeps, the Live TV favourites, recent channels and reminders, and the
+/// pending external player handoffs. An entry can
 /// carry a resolved address, the request headers its add-on requires and debrid identifiers, all obtained with
 /// one account's own keys; the Live TV memory names the channels and programmes one account's viewers chose.
 ///
@@ -28,7 +29,7 @@ enum DevicePlaybackMemory {
     /// One saved value per profile: `<prefix><profile id>`, plus any suffixed copy kept under the same key.
     static let profileKeyPrefixes = [
         LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
-        SeriesSubtitleMemory.keyPrefix,
+        SeriesSubtitleMemory.keyPrefix, SourceQuickFilterMemoryKeys.savedPrefix,
     ] + LiveTVPreferences.profileKeyPrefixes
     /// Device-wide values of the same class: the pending external player handoffs, and the usenet releases
     /// this device remembers as missing everywhere or played.

@@ -23,6 +23,7 @@ export SWIFT_MODULE_CACHE_PATH="$dir/mc"
   app/SourcesShared/SourceSortPolicy.swift \
   app/SourcesShared/SourceQuickFilterPolicy.swift \
   app/SourcesShared/SourceQuickFilterMemory.swift \
+  app/SourcesShared/SourceQuickFilterMemoryKeys.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/Tests/SourceSearchTests.swift \
   -o "$dir/source-search"
