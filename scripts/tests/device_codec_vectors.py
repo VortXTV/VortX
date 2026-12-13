@@ -340,6 +340,9 @@ PAYLOADS = [
                             subtitle(language="en")]),
     ("one add-on", [{"type": "addon", "url": "http://192.168.1.20:7000/manifest.json"}]),
     ("one subtitle file", [subtitle()]),
+    # The most a TV's indexer list holds, one name at the 100 byte limit (50 two byte letters).
+    ("eight indexers, one name at the limit",
+     [dict(INDEXER, name="Indexer %d" % i) for i in range(7)] + [dict(INDEXER, name="\u00e9" * 50)]),
 ]
 
 
@@ -376,6 +379,8 @@ INVALID_PAYLOADS = [
     bad([dict(subtitle(), data=o.b64url(SRT) + "=")], "padded file data"),
     bad([provider(name="Server %d" % i) for i in range(17)], "seventeen usenet servers"),
     bad([{"type": "addon", "url": "https://addon.example/%d/manifest.json" % i} for i in range(31)], "thirty one add-ons"),
+    bad([dict(INDEXER, name="Indexer %d" % i) for i in range(9)], "nine indexers"),
+    bad([dict(INDEXER, name="\u00e9" * 50 + "a")], "an indexer name of 101 bytes"),
     ("a newer payload", enc({"items": [ADDON], "v": 2})),
     ("whitespace", b'{"items": [{"type":"addon","url":"https://addon.example/manifest.json"}],"v":1}'),
     ("items not a list", enc({"items": ADDON, "v": 1})),
