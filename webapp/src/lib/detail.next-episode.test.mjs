@@ -227,7 +227,7 @@ test("the next episode keeps the add-on and release being watched, ahead of a hi
   await openDetail(host, [], "series", series.id);
   await action("open-episode", { videoId: "tt7:1:1" }); await flush();
   await action("toggle-sources");
-  await action("play-stream", { base: "a", index: "0" });
+  await handleDetailClick(host.querySelector('[data-action="play-stream"][data-base="a"][data-index="0"]'));
   firstFrame(f, 0, 1920, 1080);
   f.played[0].options.onNextEpisode(); await flush();
   assert.equal(f.played[1].url, "https://media.invalid/tt7:1:2/A%201080p%20WEB-DL");
@@ -242,10 +242,11 @@ test("a shared first URL follows the add-on the viewer picked when their next UR
       addon("a", row(id, "A 1080p WEB-DL", { ...shared, behaviorHints: { bingeGroup: "a|web" } })),
     ];
   });
-  await openDetail(newHost(), [], "series", series.id);
+  const host = newHost();
+  await openDetail(host, [], "series", series.id);
   await action("open-episode", { videoId: "tt7:1:1" }); await flush();
   await action("toggle-sources");
-  await action("play-stream", { base: "a", index: "0" });
+  await handleDetailClick(host.querySelector('[data-action="play-stream"][data-base="a"][data-index="0"]'));
   assert.equal(f.played[0].url, "https://media.invalid/shared");
   firstFrame(f, 0, 1920, 1080);
   f.played[0].options.onNextEpisode(); await flush();
@@ -301,7 +302,7 @@ test("with nothing as good as the source watched, the next episode does not star
     mock.timers.reset();
   }
   // The viewer's own pick is theirs to make, and it becomes what the next episode follows.
-  await action("play-stream", { base: "a", index: "0" });
+  await handleDetailClick(host.querySelector('[data-action="play-stream"][data-base="a"][data-index="0"]'));
   assert.equal(f.played.length, 2);
   assert.doesNotMatch(host.innerHTML, /did not start on its own/);
   assert.equal(statusRegion()?.textContent ?? "", "", "the note is not left to be found later");
@@ -456,10 +457,11 @@ test("same-episode fallback filters before URL dedup and requires proof of the e
     addon("b", file("other-install"), file("same-file", { name: "2160p English cached" })),
   ];
   const f = fixture(() => groups);
-  await openDetail(newHost(), [], "series", series.id);
+  const host = newHost();
+  await openDetail(host, [], "series", series.id);
   await action("open-episode", { videoId: "tt7:1:1" });
   await action("toggle-sources");
-  await action("play-stream", { base: "a", index: "0" });
+  await handleDetailClick(host.querySelector('[data-action="play-stream"][data-base="a"][data-index="0"]'));
   const { options } = f.played[0];
   assert.deepEqual(options.fallbacks, [selected.url, mirror.url]);
   assert.equal(options.sourceFacts.get(mirror.url).resolution, 1080);

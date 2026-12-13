@@ -91,7 +91,11 @@ test("the chooser defers for Kids, playback and other overlays, then Escape keep
   await open(); await toggle();
   assert.equal(chooser(),null);
   activeProfile().kids = false;
+  await toggle();
+  assert.equal(host.querySelector(".stream-panel"), null, "the previous Kids list is retired");
+  assert.equal(chooser(),null);
   document.pictureInPictureElement = {};
+  await open(); await toggle();
   await toggle(); await toggle();
   assert.equal(chooser(),null);
   document.pictureInPictureElement = null;

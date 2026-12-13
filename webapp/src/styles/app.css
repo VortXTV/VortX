@@ -850,6 +850,24 @@ input:focus-visible {
 }
 /* The source list's order and list filters (sourceListControls.ts): Best / Size / Seeders beside the Range and
    Codec chips, wrapping under each other on a narrow screen. The open choices reuse .source-filter. */
+.source-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+.source-search .source-query {
+  flex: 1 1 16rem;
+  min-width: 0;
+  min-height: 44px;
+  font-size: 1rem;
+}
+.source-search [hidden] {
+  display: none;
+}
+.source-search .source-count {
+  font-variant-numeric: tabular-nums;
+}
 .source-tools {
   display: flex;
   flex-wrap: wrap;

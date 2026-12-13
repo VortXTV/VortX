@@ -4,9 +4,9 @@
 //
 // The shared vectors in test/fixtures/source-search-v1.json pin this behaviour, and Apple SourceSearch.swift and
 // Android SourceSearch.kt read the same file, so a search reads the same everywhere. Keep the three in step:
-// normalise, phrases, terms, aliases and the searched words. The source list UI that uses it comes later.
+// normalise, phrases, terms, aliases and the searched words.
 import type { Stream } from "./types";
-import { flavorTags, qualityLabel } from "./streamRanking";
+import { flavorTags, qualityLabel, type RankedGroup } from "./streamRanking";
 
 export const SOURCE_SEARCH_QUERY_LIMIT = 256;
 export const SOURCE_SEARCH_TEXT_LIMIT = 16_384;
@@ -124,5 +124,24 @@ export function matchesSourceSearch(query: SourceSearchQuery, document: SourceSe
     return alternatives
       ? alternatives.some((alternative) => document.words.includes(` ${alternative} `))
       : document.words.includes(` ${term}`);
+  });
+}
+
+// Ranked groups may be rebuilt on a sort or a facet change. Their fetched streams are immutable.
+// Check the add-on too, since two installations can report the same stream under different names.
+const documents = new WeakMap<Stream, { addon: string; document: SourceSearchDocument }>();
+
+export function searchSourceGroups(groups: RankedGroup[], query: SourceSearchQuery): RankedGroup[] {
+  if (!isSourceSearchActive(query)) return groups;
+  return groups.map((group) => {
+    const streams = group.streams.filter((stream) => {
+      let row = documents.get(stream);
+      if (!row || row.addon !== group.addon) {
+        row = { addon: group.addon, document: sourceSearchDocument(group.addon, stream) };
+        documents.set(stream, row);
+      }
+      return matchesSourceSearch(query, row.document);
+    });
+    return streams.length === group.streams.length ? group : { ...group, streams };
   });
 }

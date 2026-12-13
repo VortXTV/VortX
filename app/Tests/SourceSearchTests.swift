@@ -107,6 +107,13 @@ private func checkSorts(_ fixture: SearchFixture, _ rows: [SearchFixture.Row], _
 /// clears it, and a restored selection never carries it.
 private func checkSelection(_ rows: [SearchFixture.Row], _ failures: inout Failures) {
     let dv = SourceSearch.Query("dv")
+    let pills = Selection(confirmedCacheOnly: true, range: .dv, codec: .hevc)
+    let typed = pills.searching("dolby vision 4k")
+    failures.check("field", "preserves pills", typed.pills, pills)
+    failures.check("field", "all typed terms", typed.search.terms, ["dolbyvision", "4k"])
+    failures.check("field", "clear keeps pills", typed.searching(""), pills)
+    failures.check("field", "bounded value", typed.searching(String(repeating: "a", count: 500)).search.text.count,
+                   SourceSearch.queryLimit)
     failures.check("selection", "search active", Selection(search: dv).isActive, true)
     failures.check("selection", "blank inactive", Selection(search: .init("  ")).isActive, false)
     failures.check("selection", "default inactive", Selection().isActive, false)
