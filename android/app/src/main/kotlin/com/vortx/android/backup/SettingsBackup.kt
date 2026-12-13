@@ -224,12 +224,17 @@ object SettingsBackup {
      * `SettingsBackup.swift:108-121`. Returns null for Apple's `notABackup` / `corruptPayload` cases, which
      * are expected inputs (the blob arrives over the network), not programming errors.
      */
-    fun decodeDomain(data: ByteArray): Map<String, Any>? = decodeDomain(data, emptySet())
+    fun decodeDomain(data: ByteArray): Map<String, Any>? =
+        readDomain(data, localFile = false)?.filterKeys(::isSyncable)
 
-    private fun decodeDomain(data: ByteArray, badgeKeys: Set<String>): Map<String, Any>? {
+    /** Only a local file preview needs the original keys, including unsupported and protected fields. */
+    internal fun localFileSource(data: ByteArray): Map<String, Any>? = readDomain(data, localFile = true)
+
+    private fun readDomain(data: ByteArray, localFile: Boolean): Map<String, Any>? {
         val env = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return null
         if (!hasString(env, "format") || env.getString("format") != FORMAT_TAG) return null
         if (!hasJsonInt(env, "schema")) return null
+        if (localFile && env.getLong("schema") != SCHEMA.toLong()) return null
         if (!hasString(env, "app")) return null
         if (!hasString(env, "bundleID")) return null
         if (!hasAppleIso8601Date(env, "createdAt")) return null
@@ -242,7 +247,7 @@ object SettingsBackup {
         val out = LinkedHashMap<String, Any>()
         for ((k, v) in decoded) {
             val key = k as? String ?: continue
-            if (v != null && (isSyncable(key) || key in badgeKeys && badgeFileKey.matches(key))) out[key] = v
+            if (v != null) out[key] = v
         }
         return out
     }
@@ -621,12 +626,17 @@ object SettingsBackup {
      * backup keep their current values (Apple `restore`'s never-wipe contract).
      */
     fun restoreValues(bytes: ByteArray, badgeKeys: Set<String> = emptySet()): Map<String, BackupValue>? {
-        val domain = decodeDomain(bytes, badgeKeys) ?: return null
+        val source = readDomain(bytes, localFile = false) ?: return null
+        return restoreFields(source, badgeKeys)
+    }
+
+    internal fun restoreFields(domain: Map<String, Any>, badgeKeys: Set<String>): Map<String, BackupValue> {
         val types = runCatching { JSONObject(domain[BACKUP_TYPES_KEY] as? String ?: "{}") }
             .getOrDefault(JSONObject())
         val out = LinkedHashMap<String, BackupValue>()
         for ((key, value) in domain) {
             if (key == BACKUP_TYPES_KEY) continue
+            if (!isSyncable(key) && !(key in badgeKeys && badgeFileKey.matches(key))) continue
             val decoded = if (SYNCABLE_SETTING_TYPES[key] == SettingType.JSON_STRING_ARRAY) {
                 // Accept Apple arrays and pre-adapter Android backups, never partial malformed arrays.
                 val strings = if (value is String) jsonStrings(value) else strictStrings(value)
