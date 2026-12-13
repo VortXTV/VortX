@@ -428,6 +428,46 @@ test("track menus explain the applied rule and choose the displayed track even w
   } finally { ui.dispose(); }
 });
 
+test("the subtitle picker follows the focused match as files arrive and offers removal only for local additions", () => {
+  const own = { kind: "subtitles", label: "My <img> file", language: "", mode: "showing" };
+  const zip = { kind: "subtitles", label: "Episode", language: "fr", mode: "disabled" };
+  const tracks = [own], removed = [];
+  const matches = new Map([
+    [own, { origin: "Your file", local: true, endSeconds: 125 }],
+    [zip, { origin: "Add-on 2 · ZIP", forced: true, endSeconds: 70 }],
+  ]);
+  const ui = mount({ context: {
+    subtitleMenu: () => ({ tracks: tracks.slice(), reason: "Your choice", matches }),
+    onRemoveSubtitle(track) { removed.push(track); tracks.splice(tracks.indexOf(track), 1); return true; },
+  } });
+  try {
+    ui.video.textTracks = tracks;
+    ui.video.duration = 100;
+    ui.host.querySelector("#pl-subs-btn").click();
+    const menu = ui.host.querySelector("#pl-menu-subs");
+    const remove = () => menu.querySelector('[data-action="player-subtitle-remove"]');
+    const first = remove();
+    first.focus();
+    tracks.unshift(zip);
+    ui.controller.refreshSubtitles();
+    assert.equal(document.activeElement, remove());
+    assert.equal(remove().dataset.value, "1");
+    assert.equal(menu.querySelectorAll('[data-action="player-subtitle-remove"]').length, 1);
+    assert.match(menu.textContent, /Add-on 2 · ZIP · FR · Forced/);
+    assert.match(menu.textContent, /Your file · Language unknown/);
+    assert.match(menu.textContent, /2:05.*past video end/);
+    assert.equal(menu.querySelector("img"), null);
+    first.click();
+    assert.deepEqual(removed, []);
+    remove().click();
+    assert.deepEqual(removed, [own]);
+    assert.equal(remove(), null);
+    assert.equal(menu.hidden, false);
+    assert.equal(document.activeElement, menu.querySelector('[data-action="player-subtitle"][data-value="-1"]'));
+    assert.match(menu.textContent, /Episode/);
+  } finally { ui.dispose(); }
+});
+
 test("playback settings show only reported source badges on demand, without adding focus targets", async () => {
   const { STYLE } = await import("./sourceBadgeSettings.ts");
   const before = getSettings()[STYLE];

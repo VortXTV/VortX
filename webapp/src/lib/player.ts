@@ -37,7 +37,7 @@ import {
   type TimingState,
 } from "./subtitleTiming";
 import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
-import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput } from "./subtitleFile";
+import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput, type SubtitleFileResult } from "./subtitleFile";
 import { END_HOLD_SECONDS, LOAD_GRACE_SECONDS, STALL_POLL_MS, decodedFloor, hopTargetIndex, observeStall, playingFloor, repeatedStalls, startStallClock, type HopFacts } from "./sourceStall";
 import { nearCredits, preparationDue } from "./nextEpisodeTiming";
 import { browserOnline } from "./usenetReleaseMemory";
@@ -394,6 +394,7 @@ async function mountAndLoad(
   vid.addEventListener("loadedmetadata", audio.select);
   nativeAudio(vid)?.addEventListener?.("addtrack", audio.select);
   let manualSubtitle: TextTrack | null | undefined;
+  const originalEnds = new WeakMap<TextTrack, number>();
   let subtitleReason = "Subtitles off";
   let unlistedSubtitles = 0;
   let explainedTrack: TextTrack | null = null;
@@ -407,6 +408,7 @@ async function mountAndLoad(
   };
   const selectSubtitle = (selected: TextTrack | null) => {
     if (!ownsPlay() || (selected && !selectableSubtitleTracks(vid).includes(selected))) return;
+    subtitleSelection++;
     keepSource();
     manualSubtitle = explainedTrack = selected;
     subtitleReason = selected ? "Your choice" : "Subtitles off";
@@ -449,6 +451,28 @@ async function mountAndLoad(
     speedMemory: sessionSpeed,
     live: opts.live || isLiveType(opts.item?.type),
     onSelectSubtitle: selectSubtitle,
+    onRemoveSubtitle: track => {
+      if (!ownsPlay() || !selectableSubtitleTracks(vid).includes(track)) return false;
+      const session = liveSubtitleTiming();
+      const elements = ownTrackElements.get(vid) ?? [];
+      const element = elements.find(e => e.track === track);
+      const sub = sourceAppSubtitles.find(s => s.track === track);
+      if (!session || !element || !sub || !session.ownFiles.some(file => file.key === sub.key)) return false;
+      for (const removed of session.pendingReads) removed.add(sub.key);
+      subtitleTiming = { ...session, ownFiles: session.ownFiles.filter(file => file.key !== sub.key) };
+      if (manualSubtitle === track || track.mode === "showing" ||
+          (session.choice?.kind === "app" && session.choice.key === sub.key)) {
+        selectSubtitle(selectableSubtitleTracks(vid).find(t => t !== track && t.mode === "showing") ?? null);
+      }
+      sourceAppSubtitles = sourceAppSubtitles.filter(s => s !== sub);
+      ownTrackElements.set(vid, elements.filter(e => e !== element));
+      const url = element.src;
+      element.remove();
+      subtitleBlobs = subtitleBlobs.filter(blob => blob !== url);
+      URL.revokeObjectURL(url);
+      controller?.refreshSubtitles();
+      return true;
+    },
     audioMenu: audio.menu,
     subtitleMenu: () => {
       if (!ownsPlay()) return { tracks: [], reason: "" };
@@ -464,16 +488,24 @@ async function mountAndLoad(
         reason = "Choose a subtitle file below";
       }
       if (unlistedSubtitles) reason += `. ${unlistedSubtitles} more not shown`;
-      return { tracks, reason };
+      const matches = new Map(tracks.map(track => {
+        const sub = sourceAppSubtitles.find(item => item.track === track);
+        const local = !!sub?.key.startsWith(SUBTITLE_KEY_PREFIXES.file);
+        const origin = !sub ? "Embedded" : local ? "Your file" :
+          (sub.sourceNumber ? "Add-on " + sub.sourceNumber : "Add-on") + (sub.archive ? " · ZIP" : "");
+        return [track, { origin, local, language: subtitleLanguage(track.language), forced: forcedCaption(track),
+          endSeconds: originalEnds.get(track) }] as const;
+      }));
+      return { tracks, reason, matches };
     },
     // A file picked or dropped on this source is read for the play session; it joins whichever source is
     // current when the read ends, and is dropped if the title ended meanwhile.
     onSubtitleFile: (file) => {
-      if (ownsPlay()) { keepSource(); void addOwnSubtitleFile(file); }
+      if (ownsPlay()) { keepSource(); return addOwnSubtitleFile(file); }
     },
-    // The Timing group reads and changes the play session's timing only while this source is current.
-    timing: () => (isCurrentSource() ? subtitleTimingSnapshot() : null),
-    onTimingAction: (action) => isCurrentSource() && subtitleTimingAction(action),
+    // A menu can outlive its viewer even when the source has not changed.
+    timing: () => (ownsPlay() ? subtitleTimingSnapshot() : null),
+    onTimingAction: (action) => ownsPlay() && subtitleTimingAction(action),
   });
 
   if (opts.item) {
@@ -527,14 +559,15 @@ async function mountAndLoad(
   };
   let restoredAttached = false;
   const onAttached = (sub: AppSubtitle, element: HTMLTrackElement) => {
+    originalEnds.set(sub.track, sub.cues.reduce((last, cue) => Math.max(last, cue.endMs), 0) / 1000);
     sourceAppSubtitles = [...sourceAppSubtitles, sub];
     // Cues load after the track is attached (and only once it is not disabled): time them as they arrive.
     element.addEventListener("load", () => {
-      if (!isCurrentSource()) return;
+      if (!ownsPlay() || !sourceAppSubtitles.includes(sub)) return;
       rewriteAppSubtitles();
       if (sub.track.mode === "showing") controller?.refreshSubtitles();
     });
-    if (restoreChoice?.kind !== "app" || restoreChoice.key !== sub.key ||
+    if (restoreChoice?.kind !== "app" || restoreChoice.key !== sub.key || restoreChoice.index !== sub.index ||
         (!restoreChoice.manual && needsMemberChoice.has(sub.track))) return;
     restoredAttached = true;
     if (manualSubtitle === undefined) {
@@ -555,10 +588,11 @@ async function mountAndLoad(
   const ownFiles = liveSubtitleTiming()?.ownFiles ?? [];
   for (const own of ownFiles) attachOwnFile(own);
   if (ownFiles.length) refreshSubtitles();
-  sourceOwnFileSink = (own) => {
+  sourceOwnFileSink = (own, show) => {
     if (!ownsPlay()) return;
     const sub = sourceAppSubtitles.find((attached) => attached.key === own.key) ?? attachOwnFile(own);
-    selectSubtitle(sub.track);
+    if (show) selectSubtitle(sub.track);
+    else controller?.refreshSubtitles();
   };
   let filesSettled = !opts.subtitles;
   const applyPolicy = (settled: boolean) => {
@@ -1476,6 +1510,7 @@ interface AttachedSubtitle {
  *  tools), and the TextTrack the browser made from it. Timing rewrites this track's cues in place. */
 export interface AppSubtitle {
   readonly key: string;
+  readonly sourceNumber?: number;
   readonly lang: string;
   readonly label: string;
   readonly cues: readonly Cue[];
@@ -1587,7 +1622,8 @@ function attachSubtitleTrack(
 }
 
 function appSubtitle(sub: SubtitleTrack, file: LoadedSubtitleFile, element: HTMLTrackElement, index: number): AppSubtitle {
-  return Object.freeze({ index, archive: !!file.member, key: file.key, lang: sub.lang, label: element.label, cues: file.cues, track: element.track });
+  return Object.freeze({ index, sourceNumber: sub.sourceNumber, archive: !!file.member, key: file.key, lang: sub.lang,
+    label: element.label, cues: file.cues, track: element.track });
 }
 
 function subtitleBlob(vtt: string): string {
@@ -1684,14 +1720,23 @@ const OWN_FILES_PER_TITLE_MAX = 8;
 /** Each source's own-file track elements, in the order added: add-on tracks are attached before them. */
 const ownTrackElements = new WeakMap<HTMLVideoElement, readonly HTMLTrackElement[]>();
 /** The current source's way to attach (once) and show an own file; set per source, cleared in teardownMedia. */
-let sourceOwnFileSink: ((own: OwnSubtitleFile) => void) | null = null;
+let sourceOwnFileSink: ((own: OwnSubtitleFile, show: boolean) => void) | null = null;
+// Reads can finish out of order or on a fallback. A later viewer choice, including Off, wins.
+let subtitleSelection = 0;
 
 /** Read a picked or dropped file for the current play session, then attach it to the current source and show
  *  it. A refused file adds nothing and says why; the same file again shows its track; a read that ends after
  *  the title ended is dropped without a word. */
 async function addOwnSubtitleFile(file: SubtitleFileInput): Promise<void> {
   const token = playToken;
-  const result = await readSubtitleFile(file);
+  const pending = liveSubtitleTiming()?.pendingReads;
+  if (!pending) return;
+  const selection = ++subtitleSelection;
+  const removed = new Set<string>();
+  pending.add(removed);
+  let result: SubtitleFileResult;
+  try { result = await readSubtitleFile(file); }
+  finally { pending.delete(removed); }
   const session = liveSubtitleTiming();
   if (token !== playToken || !session || !sessionProgressAdmission() ||
     (sessionOptions.continuity && !sessionOptions.continuity.current())) return;
@@ -1699,13 +1744,14 @@ async function addOwnSubtitleFile(file: SubtitleFileInput): Promise<void> {
     controller?.timingNotice(result.reason === "tooBig" ? TIMING_COPY.N_FILE_TOO_BIG : TIMING_COPY.N_FILE_UNREADABLE);
     return;
   }
+  if (removed.has(result.sub.key)) return;
   const own = session.ownFiles.find((kept) => kept.key === result.sub.key);
   if (!own && session.ownFiles.length >= OWN_FILES_PER_TITLE_MAX) {
     controller?.timingNotice(TIMING_COPY.N_SUB_LIMIT);
     return;
   }
   if (!own) subtitleTiming = { ...session, ownFiles: [...session.ownFiles, result.sub] };
-  sourceOwnFileSink?.(own ?? result.sub);
+  sourceOwnFileSink?.(own ?? result.sub, selection === subtitleSelection);
   controller?.timingNotice(TIMING_COPY.N_FILE_ADDED);
 }
 
@@ -1775,6 +1821,8 @@ interface SubtitleTimingSession {
   readonly mount: { readonly key: string; readonly ratioId: FrameRatioId | null } | null;
   /** The viewer's own files for this title, in the order added; attached to every source. */
   readonly ownFiles: readonly OwnSubtitleFile[];
+  /** Each in-flight file read remembers only keys removed during that read, until it knows its own key. */
+  readonly pendingReads: Set<Set<string>>;
 }
 
 /** The timing changes a viewer makes from the Timing menu (defined with the menu, in playerTiming.ts). */
@@ -1802,6 +1850,7 @@ function newSubtitleTimingSession(token: number, item: CWItem | undefined): Subt
     delaySeconds: 0,
     mount: null,
     ownFiles: [],
+    pendingReads: new Set(),
   };
 }
 
@@ -1827,7 +1876,8 @@ function syncSubtitleTiming(video: HTMLVideoElement, origin: "viewer" | "policy"
   const showing = selectableSubtitleTracks(video).find((track) => track.mode === "showing") ?? null;
   const app = showing ? sourceAppSubtitles.find((sub) => sub.track === showing) ?? null : null;
   if (app) {
-    const manual = origin === "viewer" || (session.choice?.kind === "app" && session.choice.key === app.key && session.choice.manual);
+    const manual = origin === "viewer" || (session.choice?.kind === "app" && session.choice.key === app.key &&
+      session.choice.index === app.index && session.choice.manual);
     subtitleTiming = { ...session, choice: { kind: "app", key: app.key, index: app.index, manual, archive: app.archive } };
     if (session.machine.subtitle?.key === app.key) {
       rewriteAppSubtitles();

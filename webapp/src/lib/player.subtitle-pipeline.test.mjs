@@ -224,6 +224,20 @@ test("a fetched file over 8 MiB is refused before it is read in full or parsed",
   assert.equal(streamed.counter.cancelled, true, "the rest of an oversized body is cancelled");
 });
 
+test("a failed listing leaves the other provider's matches with a trusted origin number", async () => {
+  const sources = ["missing", "available"].map(id => ({ transportUrl: "https://" + id + ".test/manifest.json",
+    manifest: { id, name: "Do not display", version: "1", resources: ["subtitles"], types: ["movie"] } }));
+  const start = fetched.length;
+  routes.set("https://missing.test/subtitles/movie/tt2.json", () => new Response("", { status: 503 }));
+  routes.set("https://available.test/subtitles/movie/tt2.json", () => Response.json({ subtitles: [
+    { id: "good", lang: "fr", url: "https://subs.test/good.srt", sourceNumber: 1, label: "spoofed" },
+  ] }));
+  assert.deepEqual(await addon.fetchSubtitles(sources, "movie", "tt2"), [
+    { id: "good", lang: "fr", url: "https://subs.test/good.srt", label: "FR", sourceNumber: 2 },
+  ]);
+  assert.equal(fetched.length - start, 2, "only the two existing listing requests");
+});
+
 test("the add-on listing keeps three files per language and twelve in total, labelled by language and number", async () => {
   const subtitles = [
     ...["1", "2", "3", "4", "5"].map((n) => ({ id: `en${n}`, url: `https://subs.test/en${n}.srt`, lang: "en" })),

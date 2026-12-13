@@ -235,6 +235,34 @@ test("a viewer file is never rewritten on disk, and a profile switch cancels loc
   assert.equal(ui.repair(), null);
 });
 
+test("removing a repaired viewer file restores its text and keeps both add-on matches playable", async t => {
+  const ui = await fixture(t);
+  const source = vtt(["םלוע םולש"]);
+  const file = new File([source], "picked.vtt");
+  const input = ui.find("#pl-subfile");
+  input.files = [file];
+  input.dispatchEvent(new FakeEvent("change"));
+  const own = await ui.own.promise;
+  // Mirror the browser's live TextTrackList when its track element leaves the video.
+  const detach = own.remove.bind(own);
+  own.remove = () => { detach(); ui.video.textTracks.splice(ui.video.textTracks.indexOf(own.track), 1); };
+  const cues = await ui.load(own);
+  ui.open();
+  ui.repair().click();
+  assert.deepEqual(textOf(cues), ["שלום עולם"]);
+  const remove = ui.find('[data-action="player-subtitle-remove"]');
+  assert.equal(remove.dataset.value, "2");
+  remove.click();
+  assert.deepEqual(textOf(cues), ["םלוע םולש"]);
+  assert.equal(await file.text(), source);
+  assert.equal(ui.find('[data-action="player-subtitle-remove"]'), null);
+  assert.equal(ui.find('[data-action="player-subtitle"][data-value="-1"]').getAttribute("aria-checked"), "true");
+  assert.deepEqual(ui.video.textTracks.slice(), [ui.first.track, ui.second.track]);
+  ui.choose(1);
+  assert.equal(ui.second.track.mode, "showing");
+  assert.equal(ui.video.currentTime, 1.5);
+});
+
 test("a device refusing undo retains the original for another attempt", async t => {
   const ui = await fixture(t);
   const cues = await ui.load(ui.first);

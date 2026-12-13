@@ -495,6 +495,8 @@ export interface SubtitleTrack {
   id: string;
   url: string;
   lang: string;
+  /** One-based position in this title's eligible add-ons, assigned locally for multi-source listings. */
+  sourceNumber?: number;
   /** Menu label: the language, numbered when the listing keeps several files of it ("FR 1", "FR 2"). */
   label?: string;
 }
@@ -502,7 +504,7 @@ export interface SubtitleTrack {
 /** Keep up to WEB_MAX_PER_LANGUAGE files per language and WEB_MAX_TRACKS in total, in the order given, as
  *  fresh objects carrying only the known fields. Each is labelled by its language and, when several files
  *  of that language are kept, its number in the list ("EN", or "FR 1", "FR 2"). */
-export function keepSubtitleTracks(tracks: SubtitleTrack[]): SubtitleTrack[] {
+export function keepSubtitleTracks(tracks: SubtitleTrack[], sourceNumber?: (track: SubtitleTrack) => number): SubtitleTrack[] {
   const perLanguage = new Map<string, number>();
   const kept: Array<{ track: SubtitleTrack; key: string; number: number }> = [];
   for (const track of tracks) {
@@ -517,6 +519,7 @@ export function keepSubtitleTracks(tracks: SubtitleTrack[]): SubtitleTrack[] {
     const language = track.lang.toUpperCase();
     return {
       id: typeof track.id === "string" ? track.id : track.url,
+      ...(sourceNumber ? { sourceNumber: sourceNumber(track) } : {}),
       url: track.url,
       lang: track.lang,
       label: (perLanguage.get(key) ?? 0) > 1 ? `${language} ${number}` : language,
@@ -544,5 +547,7 @@ export async function fetchSubtitles(addons: Addon[], type: string, id: string):
       }
     }),
   );
-  return keepSubtitleTracks(groups.flat());
+  // Identify only retained matches, without carrying provider URLs, names or self-reported origins.
+  return keepSubtitleTracks(groups.flat(), groups.length > 1
+    ? track => groups.findIndex(group => group.includes(track)) + 1 : undefined);
 }
