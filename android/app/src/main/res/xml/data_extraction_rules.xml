@@ -45,6 +45,9 @@
         <!-- This device's Live TV favourites, recent channels and reminders: what the owner signed in here chose,
              kept per profile. A copy elsewhere would show them to whoever signs in there. -->
         <exclude domain="sharedpref" path="vortx_live.xml" />
+        <!-- The tracks this device's players verified inside the files the owner signed in here played. Forgotten
+             when another owner signs in here; a copy elsewhere is not what that device played. -->
+        <exclude domain="sharedpref" path="vortx_verified_track_facts.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="Downloads" />
@@ -76,5 +79,8 @@
         <!-- This device's Live TV favourites, recent channels and reminders: what the owner signed in here chose,
              kept per profile. A copy elsewhere would show them to whoever signs in there. -->
         <exclude domain="sharedpref" path="vortx_live.xml" />
+        <!-- The tracks this device's players verified inside the files the owner signed in here played. Forgotten
+             when another owner signs in here; a copy elsewhere is not what that device played. -->
+        <exclude domain="sharedpref" path="vortx_verified_track_facts.xml" />
     </device-transfer>
 </data-extraction-rules>
