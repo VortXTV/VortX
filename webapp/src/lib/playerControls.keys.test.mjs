@@ -38,10 +38,10 @@ globalThis.localStorage = {
 /** Timers run only when a test says so. */
 let timers = new Map();
 let nextTimer = 1;
-globalThis.window = {
+globalThis.window = Object.assign(new EventTarget(), {
   setTimeout(fn, ms) { const id = nextTimer++; timers.set(id, { fn, ms }); return id; },
   clearTimeout(id) { timers.delete(id); },
-};
+});
 const pending = (ms) => [...timers.entries()].filter(([, t]) => ms === undefined || t.ms === ms);
 const fire = (ms) => {
   const due = pending(ms);
@@ -265,6 +265,52 @@ test("press and hold plays at the hold speed with a pill, and letting go restore
   live.pointer("pointerdown");
   assert.equal(pending(450).length, 0, "not on a live stream");
   live.dispose();
+});
+
+test("a hold whose release never reaches the picture still ends: a lost pointer, another window or a hidden page", () => {
+  reset();
+  const ui = mount();
+  const captured = [];
+  ui.stage.setPointerCapture = (id) => captured.push(id);
+  ui.video.playbackRate = 1.25;
+
+  ui.pointer("pointerdown", { pointerId: 7 });
+  assert.deepEqual(captured, [], "a press that is not yet a hold leaves the pointer alone");
+  fire(450);
+  assert.deepEqual(captured, [7], "the hold keeps its pointer, so a release off the picture still comes back to it");
+  ui.pointer("pointerleave", { pointerId: 7 });
+  assert.equal(ui.video.playbackRate, 2, "leaving the picture is not a release");
+  ui.stage.dispatchEvent(new FakeEvent("lostpointercapture", { pointerId: 7 }));
+  assert.equal(ui.video.playbackRate, 1.25, "losing the pointer lets go");
+  assert.equal(ui.pill().hidden, true);
+  ui.pointer("pointerup", { pointerId: 7 });
+  ui.stage.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+  assert.equal(ui.video.paused, false, "the release that follows is still the end of a hold, not a tap");
+
+  ui.pointer("pointerdown");
+  fire(450);
+  assert.equal(ui.video.playbackRate, 2);
+  window.dispatchEvent(new Event("blur"));
+  assert.equal(ui.video.playbackRate, 1.25, "switching to another window lets go");
+  assert.equal(ui.pill().hidden, true);
+
+  ui.pointer("pointerdown");
+  fire(450);
+  dom.document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.equal(ui.video.playbackRate, 1.25, "hiding the page lets go");
+  assert.equal(ui.pill().hidden, true);
+
+  window.dispatchEvent(new Event("blur"));
+  dom.document.dispatchEvent(new FakeEvent("visibilitychange"));
+  ui.video.playbackRate = 1.5;
+  window.dispatchEvent(new Event("blur"));
+  assert.equal(ui.video.playbackRate, 1.5, "with no hold going, leaving the window changes nothing");
+
+  ui.pointer("pointerdown");
+  ui.pointer("pointerup");
+  ui.stage.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+  assert.equal(ui.video.paused, true, "a plain click after all that still pauses");
+  ui.dispose();
 });
 
 test("a hold that is still going when the player closes gives the speed back", () => {
