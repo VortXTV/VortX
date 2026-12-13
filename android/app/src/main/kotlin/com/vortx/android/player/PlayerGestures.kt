@@ -567,17 +567,25 @@ internal fun BoxScope.PlayerTouchSurface(
     HoldSpeedPill(held, emberAccent)
 }
 
-/// Press and hold: after the hold delay with the finger (or the primary mouse button) still down inside the
-/// dead zone, [onHoldStart] plays faster; letting go calls [onHoldEnd] with released = true. Once a hold has
-/// started it takes every change of that press in the Initial pass, before the tap and drag layers' Main pass,
-/// so the release is not also a tap and the finger cannot turn into a seek. A gesture cancelled from outside
-/// (the [key] changed, the surface left) calls [onHoldEnd] with released = false.
+/// Press and hold to play faster through [detectPlayerHoldToSpeed]. A gesture cancelled because the [key] changed
+/// or the surface left calls [onHoldEnd] with released = false.
 internal fun Modifier.playerHoldToSpeed(
     key: Any?,
     holdSpeedFor: () -> Double?,
     onHoldStart: (Double) -> Unit,
     onHoldEnd: (released: Boolean) -> Unit,
-): Modifier = pointerInput(key) {
+): Modifier = pointerInput(key) { detectPlayerHoldToSpeed(holdSpeedFor, onHoldStart, onHoldEnd) }
+
+/// Press and hold: after the hold delay with the finger (or the primary mouse button) still down inside the
+/// dead zone, [onHoldStart] plays faster; letting go calls [onHoldEnd] with released = true. Once a hold has
+/// started it takes every change of that press in the Initial pass, before the tap and drag layers' Main pass,
+/// so the release is not also a tap and the finger cannot turn into a seek. A gesture cancelled from outside
+/// calls [onHoldEnd] with released = false.
+internal suspend fun PointerInputScope.detectPlayerHoldToSpeed(
+    holdSpeedFor: () -> Double?,
+    onHoldStart: (Double) -> Unit,
+    onHoldEnd: (released: Boolean) -> Unit,
+) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false)
         if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
