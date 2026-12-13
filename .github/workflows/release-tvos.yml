@@ -1545,10 +1545,11 @@ jobs:
             fi
           }
 
-          # AetherEngine #1253: Xcode 27.0 and 27.1 leave a strong MetalFX load in tvOS builds, which stops
-          # the app at launch where MetalFX is missing; Xcode 27.2 links it weakly. Every Mach-O in a shipped
-          # tvOS bundle (app, extensions and embedded frameworks such as VortXAetherKit) may load MetalFX
-          # only as LC_LOAD_WEAK_DYLIB.
+          # AetherEngine #1253: before 7.82.0, a tvOS build with the 27.0 SDK (Xcode 27.0 and 27.1) left a
+          # strong MetalFX load, which stops the app at launch where MetalFX is missing. AetherEngine 7.82.0
+          # weak-links MetalFX itself (@_weakLinked at both import sites), whatever the SDK. This check stays
+          # as the guard for every Mach-O in a shipped tvOS bundle (app, extensions and embedded frameworks
+          # such as VortXAetherKit): each may load MetalFX only as LC_LOAD_WEAK_DYLIB.
           assert_metalfx_weak_only() {
             label="$1"
             bundle="$2"

@@ -6,10 +6,12 @@
 # before any step that calls swiftc or xcodebuild, so no step ever falls back to the runner image default (Xcode
 # 27.1 on the xcode-27 image, whose tvOS and macOS SDKs are 27.0).
 #
-# The pin is exact on purpose. Xcode 27.2 build 27B52 ships the 27.2 SDKs that AetherEngine 7.82.0 is built
-# against: its tvOS SDK leaves MetalFX weakly linked (AetherEngine #1253) and AetherEngine 7.53.0 does not
-# compile with it (AetherEngine #942). If the image replaces this build, releases stop here until a reviewed
-# bump changes these constants and the contract test in scripts/test-release-orchestration-contracts.sh.
+# The pin is exact on purpose: a release builds only with a reviewed toolchain. Xcode 27.2 build 27B52 ships
+# the 27.2 SDKs that AetherEngine 7.82.0 is built against, and AetherEngine 7.53.0 does not compile with them
+# (AetherEngine #942). The weak MetalFX load no longer depends on the SDK: AetherEngine 7.82.0 weak-links
+# MetalFX itself (AetherEngine #1253), and release-tvos.yml still checks every shipped tvOS Mach-O for it.
+# If the image replaces this build, releases stop here until a reviewed bump changes these constants and the
+# contract test in scripts/test-release-orchestration-contracts.sh.
 set -euo pipefail
 
 readonly XCODE_APP=/Applications/Xcode_27.2.app
