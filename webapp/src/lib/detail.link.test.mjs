@@ -315,14 +315,49 @@ test("the viewer's own key press, tap or controller choice while sources load ke
   }
 });
 
+/** Move focus to `node` from `from` (null: from nothing) as a browser does, with its focusin event. */
+function focusFrom(node, from) {
+  node.focus();
+  node.dispatchEvent(new FakeEvent("focusin", { bubbles: true, relatedTarget: from }));
+}
+
+test("a game controller's move while sources load keeps the viewer's place", async () => {
+  for (const tv of [false, true]) {
+    const arrive = deferred();
+    fixture({ streams: () => arrive.promise });
+    const host = overlay("#/watch/movie/tt5?t=90&play=1", { tv });
+    try {
+      await openDetail(host, [], "movie", "tt5"); await flush();
+      // The first press finds nothing focused and only seats focus; the next moves it. The Gamepad API sends no
+      // key or pointer event, so the focus change is all the page sees.
+      const share = host.querySelector('[data-action="share"]');
+      const library = host.querySelector('[data-action="toggle-library"]');
+      focusFrom(share, null);
+      focusFrom(library, share);
+      arrive.resolve(sourcesFor("tt5")); await flush();
+      // On the TV the redraw puts the remote back on the same control, a new button for the same action.
+      assert.equal(dom.document.activeElement.dataset.action, "toggle-library", `${tv ? "TV" : "browser"}: focus stays where the viewer moved it`);
+      assert.match(playButton(host).textContent, /Play from 1:30/, "the time is still offered");
+    } finally {
+      cleanUp(host);
+    }
+  }
+});
+
 test("on a TV the remote lands on Play once it can play, even after the remote layer seated focus elsewhere", async () => {
   const arrive = deferred();
   const f = fixture({ streams: () => arrive.promise });
   const host = overlay("#/watch/series/tt9?s=2&e=3&play=1", { tv: true });
   try {
     await openDetail(host, [], "series", "tt9"); await flush();
-    // The remote layer seats focus on the first control it finds (here Episodes) without a key press.
-    host.querySelector('[data-action="close-episode"]').focus();
+    // The remote layer seats focus on the first control it finds (here Episodes) without a key press: from nothing,
+    // or from the wordmark it held while the app first painted.
+    const brand = dom.document.createElement("a");
+    brand.setAttribute("class", "brand");
+    dom.document.body.appendChild(brand);
+    focusFrom(brand, null);
+    focusFrom(host.querySelector('[data-action="close-episode"]'), brand);
+    brand.remove();
     arrive.resolve(sourcesFor("tt9:2:3")); await flush();
     assert.equal(dom.document.activeElement, playButton(host));
     assert.match(playButton(host).textContent, /Watch/, "no time, so the usual words");
