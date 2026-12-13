@@ -162,17 +162,29 @@ function preferredFocus(roots: HTMLElement[]): HTMLElement | null {
   if (!detailActive) {
     const entry = pick(".featured .btn-primary") ?? pick("a.poster");
     if (entry) return entry;
+  } else {
+    // The title page opens on Play (or the episode to play), not on whatever comes first, such as Episodes.
+    const play = pick(".btn-primary:not([disabled])");
+    if (play) return play;
   }
   const activeTab = document.querySelector<HTMLElement>(".tab.active");
   if (activeTab && roots.some((root) => root.contains(activeTab)) && isDisplayed(activeTab)) return activeTab;
   return focusablesIn(roots)[0] ?? null;
 }
 
+/** The focused element when it is on the surface the viewer sees (inside the current scope and displayed), else
+ *  null: nothing focused, a node torn out by a repaint, or a poster left behind under the title page. */
+function seatedIn(roots: HTMLElement[]): HTMLElement | null {
+  const ae = document.activeElement;
+  if (!(ae instanceof HTMLElement) || ae === document.body) return null;
+  return roots.some((r) => r.contains(ae)) && isDisplayed(ae) ? ae : null;
+}
+
 /** Ensure a sane focus target exists inside the current scope (so the first D-pad press lands somewhere).
  *  Returns the currently focused element when it is still valid. */
 function ensureSeated(roots: HTMLElement[]): HTMLElement | null {
-  const ae = document.activeElement as HTMLElement | null;
-  if (ae && ae !== document.body && roots.some((r) => r.contains(ae)) && isDisplayed(ae)) return ae;
+  const seated = seatedIn(roots);
+  if (seated) return seated;
   const target = preferredFocus(roots);
   if (target) focusEl(target);
   return target;
@@ -294,29 +306,21 @@ const CONTROLLER_DIRECTIONS: Readonly<Record<string, Dir>> = { moveUp: "up", mov
 /** A game controller's choose, back and move presses (controllerInput.ts). Unlike the remote keys above this
  *  works in the browser build too, so it never waits for the TV layer; only Back from Home leaves the app, and
  *  only on a TV. Over the player only Back is used for now: the player's own controller actions come with the
- *  player wiring. The first choose with nothing focused only seats focus, so a stray press never opens a title.
+ *  player wiring. A press that finds focus off the surface the viewer sees (nothing focused yet, a repainted page, or
+ *  a poster left behind when its title page opened over it) only seats focus, so it never presses something hidden.
  *  Returns whether the press was used. */
 export function controllerNavigate(action: string): boolean {
   if (action === "back") return back(active);
   if (isPlayerOpen()) return false;
   const roots = scopeRoots();
   if (!roots.length) return false;
-  if (action === "select") {
-    const current = document.activeElement;
-    if (current instanceof HTMLElement && current !== document.body && current.isConnected) {
-      current.click();
-      return true;
-    }
-    return !!ensureSeated(roots);
-  }
   const dir = CONTROLLER_DIRECTIONS[action];
-  if (!dir) return false;
+  if (action !== "select" && !dir) return false;
   if ((dir === "left" || dir === "right") && isTextInput(document.activeElement)) return false; // caret movement
-  // In a browser tab nothing is focused at first: that press shows where focus starts instead of moving past it.
-  const current = document.activeElement as HTMLElement | null;
-  const seated = !!current && current !== document.body && roots.some((root) => root.contains(current)) && isDisplayed(current);
-  if (!seated) return !!ensureSeated(roots);
-  move(dir);
+  const current = seatedIn(roots);
+  if (!current) return !!ensureSeated(roots);
+  if (action === "select") current.click();
+  else move(dir);
   return true;
 }
 
