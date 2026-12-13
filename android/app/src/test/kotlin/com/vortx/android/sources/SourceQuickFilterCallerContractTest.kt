@@ -213,9 +213,9 @@ class SourceQuickFilterCallerContractTest {
         assertFalse(memory.contains(".search"))
         val backup = read(main + "backup/SettingsBackup.kt")
         val deviceLocal = between(backup, "val DEVICE_LOCAL_KEYS: Set<String> = setOf(", "    )")
-        listOf("\"vortx.streams.rememberQuickFilters\"", "\"vortx.streams.savedQuickFilters\"").forEach {
-            assertTrue(deviceLocal.contains(it))
-        }
+        assertTrue(deviceLocal.contains("\"vortx.streams.rememberQuickFilters\""))
+        val deviceLocalPrefixes = between(backup, "private val DEVICE_LOCAL_KEY_PREFIXES = listOf(", "    )")
+        assertTrue(deviceLocalPrefixes.contains("\"vortx.streams.savedQuickFilters.\""))
         val phone = between(read(main + "ui/screens/DetailScreen.kt"), "private fun SourcesSection(", "/// The render window for the DET-2")
         val tv = between(read(main + "ui/tv/TvSourceList.kt"), "private fun TvSourceListContent(", "/// Rendering-only leaf:")
         listOf(phone, tv).forEach { caller ->

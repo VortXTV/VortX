@@ -7,7 +7,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -92,11 +91,11 @@ class SourceSearchTest {
     @Test
     fun `remember filters is off by default and never stores the search`() {
         val store = MemoryStore()
-        val memory = SourceQuickFilterMemory(store) { "owner" }
+        val memory = memory(store)
         val chips = SourceQuickFilters(SourceCacheFacet.CONFIRMED, SourceRangeFacet.HDR10_PLUS, SourceCodecFacet.AV1, SourceSearchQuery("kestrel"))
         assertFalse(memory.enabled)
         memory.remember(chips)
-        assertNull(store.saved)
+        assertTrue(store.values.isEmpty())
         assertEquals(SourceQuickFilters(), memory.restored())
 
         memory.setEnabled(true)
@@ -104,22 +103,25 @@ class SourceSearchTest {
         memory.remember(chips)
         assertEquals(chips.pills, memory.restored())
         assertFalse(memory.restored().search.isActive)
-        assertFalse(store.saved.orEmpty().contains("kestrel"))
+        assertFalse(store.values.values.any { it.contains("kestrel") })
     }
 
     @Test
     fun `remembered chips belong to one profile and reset forgets them`() {
         val store = MemoryStore(enabled = true)
         var profile = "owner"
-        val memory = SourceQuickFilterMemory(store) { profile }
+        val memory = memory(store) { profile }
         memory.remember(SourceQuickFilters(codec = SourceCodecFacet.HEVC))
         profile = "kids"
         assertEquals(SourceQuickFilters(), memory.restored())
         memory.remember(SourceQuickFilters(cache = SourceCacheFacet.UNKNOWN))
+        assertEquals("one saved value per profile", setOf(SourceQuickFilterMemory.storageKey("owner"),
+            SourceQuickFilterMemory.storageKey("kids")), store.values.keys)
         profile = "owner"
         assertEquals(SourceQuickFilters(codec = SourceCodecFacet.HEVC), memory.restored())
         memory.remember(SourceQuickFilters())
         assertEquals(SourceQuickFilters(), memory.restored())
+        assertFalse(SourceQuickFilterMemory.storageKey("owner") in store.values)
         profile = "kids"
         assertEquals(SourceQuickFilters(cache = SourceCacheFacet.UNKNOWN), memory.restored())
     }
@@ -127,23 +129,29 @@ class SourceSearchTest {
     @Test
     fun `turning the setting off forgets every profile`() {
         val store = MemoryStore(enabled = true)
-        val memory = SourceQuickFilterMemory(store) { "owner" }
+        var profile = "owner"
+        val memory = memory(store) { profile }
         memory.remember(SourceQuickFilters(range = SourceRangeFacet.DOLBY_VISION))
+        profile = "kids"
+        memory.remember(SourceQuickFilters(codec = SourceCodecFacet.AV1))
+        store.values["vortx.streams.savedQuickFiltersOther"] = "kept"
         memory.setEnabled(false)
         assertFalse(store.enabled)
-        assertNull(store.saved)
+        assertEquals(mapOf("vortx.streams.savedQuickFiltersOther" to "kept"), store.values.toMap())
         memory.setEnabled(true)
         assertEquals(SourceQuickFilters(), memory.restored())
     }
 
     @Test
     fun `unreadable or unknown saved values restore nothing rather than a guess`() {
-        val store = MemoryStore(enabled = true, saved = "{not json")
-        val memory = SourceQuickFilterMemory(store) { "owner" }
+        val store = MemoryStore(enabled = true)
+        val key = SourceQuickFilterMemory.storageKey("owner")
+        val memory = memory(store)
+        store.values[key] = "{not json"
         assertEquals(SourceQuickFilters(), memory.restored())
-        store.saved = """{"owner":{"cache":"SOMETIMES","range":"HDR11","codec":"AV1"}}"""
+        store.values[key] = """{"cache":"SOMETIMES","range":"HDR11","codec":"AV1","owner":"${ownerTag()}"}"""
         assertEquals(SourceQuickFilters(codec = SourceCodecFacet.AV1), memory.restored())
-        store.saved = """{"owner":"HEVC"}"""
+        store.values[key] = "\"HEVC\""
         assertEquals(SourceQuickFilters(), memory.restored())
         // A bad entry never blocks remembering a good one.
         memory.remember(SourceQuickFilters(range = SourceRangeFacet.SDR))
@@ -151,18 +159,44 @@ class SourceSearchTest {
     }
 
     @Test
-    fun `both keys stay on this device`() {
-        assertEquals("vortx.streams.rememberQuickFilters", SourceQuickFilterMemory.ENABLED_KEY)
-        assertEquals("vortx.streams.savedQuickFilters", SourceQuickFilterMemory.SAVED_KEY)
-        val backup = listOf(File("src/main"), File("app/src/main"), File("android/app/src/main"))
-            .map { File(it, "kotlin/com/vortx/android/backup/SettingsBackup.kt") }.first(File::isFile).readText()
-        val deviceLocal = backup.substringAfter("val DEVICE_LOCAL_KEYS").substringBefore("\n    )")
-        assertTrue(deviceLocal.contains("\"vortx.streams.rememberQuickFilters\""))
-        assertTrue(deviceLocal.contains("\"vortx.streams.savedQuickFilters\""))
+    fun `a malformed entry costs only its own profile`() {
+        val store = MemoryStore(enabled = true)
+        var profile = "kids"
+        val memory = memory(store) { profile }
+        memory.remember(SourceQuickFilters(codec = SourceCodecFacet.HEVC))
+        store.values[SourceQuickFilterMemory.storageKey("owner")] = """{"cache":["CONFIRMED"],"range":7}"""
+        profile = "guest"
+        memory.remember(SourceQuickFilters(range = SourceRangeFacet.HDR10))
+        profile = "owner"
+        assertEquals(SourceQuickFilters(), memory.restored())
+        profile = "kids"
+        assertEquals(SourceQuickFilters(codec = SourceCodecFacet.HEVC), memory.restored())
+        profile = "guest"
+        assertEquals(SourceQuickFilters(range = SourceRangeFacet.HDR10), memory.restored())
     }
 
-    private class MemoryStore(override var enabled: Boolean = false, override var saved: String? = null) :
-        SourceQuickFilterMemory.Store
+    @Test
+    fun `both keys stay on this device`() {
+        assertEquals("vortx.streams.rememberQuickFilters", SourceQuickFilterMemory.ENABLED_KEY)
+        assertEquals("vortx.streams.savedQuickFilters.", SourceQuickFilterMemory.KEY_PREFIX)
+        assertEquals("vortx.streams.savedQuickFilters.owner", SourceQuickFilterMemory.storageKey("owner"))
+        assertFalse(com.vortx.android.backup.SettingsBackup.isSyncable(SourceQuickFilterMemory.ENABLED_KEY))
+        assertFalse(com.vortx.android.backup.SettingsBackup.isSyncable(SourceQuickFilterMemory.storageKey("owner")))
+        assertFalse(com.vortx.android.backup.SettingsBackup.isSyncable(SourceQuickFilterMemory.storageKey("8f1c6a2e-profile")))
+    }
+
+    /** A confirmed device owner: the memory reads and writes nothing without one (SourceQuickFilterMemoryAccountOwnerTest). */
+    private fun memory(store: MemoryStore, profile: () -> String = { "owner" }) =
+        SourceQuickFilterMemory(store, activeProfileId = profile, owner = { "account-a" })
+
+    private fun ownerTag() = SourceQuickFilterMemory.ownerTag("account-a")
+
+    private class MemoryStore(override var enabled: Boolean = false) : SourceQuickFilterMemory.Store {
+        val values = linkedMapOf<String, String>()
+        override fun read(key: String): String? = values[key]
+        override fun write(key: String, value: String?) { if (value == null) values.remove(key) else values[key] = value }
+        override fun keys(): Set<String> = values.keys.toSet()
+    }
 
     /** Maps each row per `conventions.rowMapping` (the source row facts stream mapping); android rows only. */
     private fun androidRows(fixture: JSONObject): List<Row> {
