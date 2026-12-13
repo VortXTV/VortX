@@ -35,7 +35,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -3532,32 +3531,10 @@ fun PlayerScreen(
         // locked and auto-hidden again. Drawn LAST so it sits above the tap layer and is the one
         // thing a finger can actually hit.
         if (controlsLocked && unlockHintVisible && !pip.isInPip) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 24.dp)
-                    .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = emberAccent)
-                    .clickable {
-                        controlsLocked = false
-                        unlockHintVisible = false
-                        showControls()
-                    }
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Lock,
-                    contentDescription = "Unlock player controls",
-                    tint = Color.White,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "Tap to unlock",
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                )
+            UnlockHintPill(emberAccent) {
+                controlsLocked = false
+                unlockHintVisible = false
+                showControls()
             }
         }
 
