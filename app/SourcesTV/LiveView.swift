@@ -22,7 +22,7 @@ struct LiveView: View {
     @EnvironmentObject private var vortxSync: VortXSyncManager   // VortX-primary front door: a VortX sign-in unlocks the tabs even with no Stremio account connected
     @StateObject private var focusOwner = FocusedItemOwner()   // owned, not observed: focus re-renders only the hero
     @ObservedObject private var live = LiveTVPreferences.shared
-    @State private var opened: LiveGuideChannel?   // a reminder's Watch opens its channel
+    @State private var opened: LiveGuideChannel?   // the Previous chip and a reminder's Watch open their channel
     private var focusModel: FocusedItemModel { focusOwner.model }
 
     var body: some View {
@@ -79,11 +79,10 @@ struct LiveView: View {
                 Label("TV guide", systemImage: "calendar")
             }
             .buttonStyle(ChipButtonStyle(selected: false))
+            // A button that pushes the channel by value: the recents change as it opens, and a link built from the
+            // previous channel would follow them to the other one.
             if let key = live.previousKey, let previous = channelsByKey[key] {
-                NavigationLink {
-                    DetailView(type: previous.type, id: previous.id)
-                        .onAppear { LiveTVPreferences.shared.recordOpened(key) }
-                } label: {
+                Button { open(previous) } label: {
                     Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
                 }
                 .buttonStyle(ChipButtonStyle(selected: false))
