@@ -154,6 +154,18 @@ test("row pills and facts skip a leaked add-on template, while ranking and the f
   assert.equal(ranking.isWebReady(leaked), false);
 });
 
+test("a title word after the add-on's quality line is not an advertised language", () => {
+  // Web only: the shared fixture has no case of this shape, so the Apple and Android rows are unchanged by it.
+  const row = (name, title) => ranking.rowFacts({ url: "https://media.invalid/a.mp4", name, title }, "en");
+  assert.equal(row("Torrentio\n1080p", "The.French.Dispatch.2021.1080p.WEBRip.x264").factsLine, "WEB · H.264");
+  assert.equal(row("Torrentio\n1080p", "The.French.Dispatch.2021.1080p.FRENCH.WEBRip.x264").factsLine, "WEB · H.264 · FR",
+    "a language tag after the year still shows");
+  assert.equal(row("Torrentio\n1080p German", "Saltwater.Meridian.2021.1080p.WEBRip.x264").factsLine, "WEB · H.264 · DE",
+    "and so does one in the name after its quality");
+  assert.equal(row("Torrentio", "The.French.Dispatch.2021.1080p.WEBRip.x264").factsLine, "WEB · H.264",
+    "a name with no quality reads as before");
+});
+
 test("a change to the shared fixture alone still runs this runner, on pull requests and on main", () => {
   // This runner is part of npm test in the source contracts workflow; the workflow runs only for listed paths.
   const workflow = readFileSync(new URL("../../../.github/workflows/source-contracts.yml", import.meta.url), "utf8");

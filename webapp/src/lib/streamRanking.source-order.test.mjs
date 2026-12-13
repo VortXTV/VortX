@@ -138,6 +138,20 @@ test("my audio language only drops a release that clearly has one other language
   assert.deepEqual(kept(list, { preferredAudioOnly: false }), list.map((s) => s.title));
 });
 
+test("my audio language reads the release's own tags, not title words after the add-on's quality line", () => {
+  // The common add-on shape: the name carries only the quality ("Torrentio\n1080p"), the title the release name.
+  const named = (name, title) => ({ url: `https://media.invalid/${encodeURIComponent(name + title)}.mp4`, name, title });
+  const list = [
+    named("Torrentio\n1080p", "The.French.Dispatch.2021.1080p.WEBRip.x264"),
+    named("Torrentio\n720p", "The.Italian.Job.2003.720p.BluRay.x264"),
+    named("Torrentio\n1080p", "Saltwater.Meridian.2021.1080p.ITALIAN.WEBRip.x264"),
+    named("Torrentio\n1080p Italian", "Saltwater.Meridian.2021.1080p.WEBRip.x264"),
+    named("Torrentio\n1080p", "Inception"),
+  ];
+  assert.deepEqual(kept(list, { preferredAudioOnly: true, audioLang: "en" }), [list[0].title, list[1].title, list[4].title],
+    "a title word is no claim, while a language tag after the year, or in the name after its quality, still is");
+});
+
 test("Prefer words lift a source within its type and never hide anything", () => {
   const plain = { url: "https://media.invalid/a.mp4", name: "[RD+]", title: "Film 1080p WEB-DL" };
   // IMAX, not Atmos: Watch already prefers audio a browser can play, which would hide the lift.
