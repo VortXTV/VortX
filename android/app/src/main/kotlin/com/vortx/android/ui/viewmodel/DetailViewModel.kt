@@ -30,6 +30,9 @@ import com.vortx.android.downloads.DownloadDiscovery
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.downloads.RecoveryOffer
+import com.vortx.android.downloads.PeerDownload
+import com.vortx.android.engine.PeerDownloadOffer
+import com.vortx.android.engine.peerAdmission
 import com.vortx.android.downloads.ServerDownloadOffer
 import com.vortx.android.downloads.ServerDownloads
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
@@ -804,6 +807,27 @@ class DetailViewModel(
     private var preparingDownload: Any? = null
     val downloadNotice: StateFlow<String?> = _downloadNotice.asStateFlow()
 
+    internal class PeerDownloadPrompt(
+        val offer: PeerDownloadOffer,
+        val row: DownloadRecord,
+        val owner: com.vortx.android.player.PlaybackOwnerToken,
+        val current: () -> Boolean,
+    )
+    private val _peerDownload = MutableStateFlow<PeerDownloadPrompt?>(null)
+    internal val peerDownload = _peerDownload.asStateFlow()
+    private var peerRequest = Any()
+
+    internal fun dismissPeerDownload() {
+        peerRequest = Any()
+        _peerDownload.value = null
+    }
+
+    internal fun confirmPeerDownload(prompt: PeerDownloadPrompt) {
+        if (!_peerDownload.compareAndSet(prompt, null) || !prompt.current()) return
+        val file = prompt.offer.confirm(prompt.owner, prompt.current) ?: return
+        _downloadNotice.value = DownloadManager.startPeer(prompt.row, file, prompt.current)
+    }
+
     internal class ServerDownloadPrompt(
         val offer: ServerDownloadOffer,
         val partial: Long,
@@ -930,6 +954,7 @@ class DetailViewModel(
 
     internal fun dismissServerDownload() {
         dismissRecovery()
+        dismissPeerDownload()
         preparingOriginal?.cancel()
         preparingOriginal = null
         _serverDownload.value = null
@@ -2946,12 +2971,10 @@ class DetailViewModel(
     /// currently-selected episode -- the sources list is already scoped to it -- so the episode's own id/season/
     /// number ride the record; for a movie the meta id is both the content and video id.
     ///
-    /// Fail-soft, honestly: a raw torrent with no debrid key cannot be resolved to a direct URL on Android
-    /// (torrent-to-disk needs the streaming server, not yet wired), so [repo.resolve] throws and its message is
-    /// shown on [_downloadNotice] rather than silently doing nothing. An HLS / non-media source is caught inside
-    /// [DownloadManager.download] (it returns a FAILED record whose error text the notice surfaces).
+    /// An indexed peer fallback requires a separate confirmation before starting the embedded server.
     fun download(source: StreamSource) {
         dismissServerDownload()
+        val peerChoice = peerRequest
         if (ServerDownloads.requiresConsent(source)) {
             offerServerDownload(source)
             return
@@ -3019,7 +3042,25 @@ class DetailViewModel(
                         refreshOfflineSeasonBoundary(detail.id, boundaryOwner)
                     }
                 },
-                onFailure = { if (current()) _downloadNotice.value = it.message ?: "Couldn't start this download." },
+                onFailure = { failure ->
+                    if (failure is PeerDownloadOffer) {
+                        val shown = android.os.SystemClock.elapsedRealtime()
+                        fun admitted() = peerAdmission {
+                            peerChoice === peerRequest && current() && isRouteAdmissionCurrent() &&
+                            (_meta.value as? UiState.Success)?.data === detail &&
+                            android.os.SystemClock.elapsedRealtime() - shown in 0L until 60_000L &&
+                            visiblePlayerGroups().any { source in it.streams } && failure.current()
+                        }
+                        if (!admitted()) return@fold
+                        val unique = java.util.UUID.randomUUID().toString()
+                        val row = DownloadRecord(id = unique, contentId = id, videoId = episode?.id ?: id,
+                            type = if (type == MediaType.SERIES) "series" else "movie", name = detail.name,
+                            season = episode?.season, episode = episode?.episode, poster = detail.poster,
+                            sourceName = "Peer download", qualityText = StreamRanking.qualityLabel(source),
+                            isTorrent = true, remoteURL = PeerDownload.MARKER, localFilename = "$unique.mp4")
+                        _peerDownload.value = PeerDownloadPrompt(failure, row, boundaryOwner, ::admitted)
+                    } else if (current()) _downloadNotice.value = failure.message ?: "Couldn't start this download."
+                },
             )
         }
     }

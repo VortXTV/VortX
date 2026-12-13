@@ -10,6 +10,7 @@ internal class DownloadActivity private constructor(
     private val id: String,
     private val generation: String,
     private val viewer: PlaybackOwnerToken,
+    val peer: PeerDownload?,
 ) {
     @Volatile private var opened = false
     @Volatile private var waitingSince = -1L
@@ -21,7 +22,8 @@ internal class DownloadActivity private constructor(
     fun retire() { active.remove(id to generation, this) }
 
     fun current(row: DownloadRecord) = row.id == id && row.state == DownloadState.DOWNLOADING &&
-        row.transferGeneration == generation && viewer.isActive && active[id to generation] === this
+        row.transferGeneration == generation && viewer.isActive && active[id to generation] === this &&
+            if (peer != null) peer.matches(row) else row.remoteURL != PeerDownload.MARKER
 
     fun status(now: Long): String {
         val last = lastWrite
@@ -39,9 +41,9 @@ internal class DownloadActivity private constructor(
     companion object {
         private const val STALLED_MS = 15_000L
         private val active = ConcurrentHashMap<Pair<String, String>, DownloadActivity>()
-        fun begin(id: String, generation: String, owner: PlaybackOwnerToken?): DownloadActivity? {
-            if (owner?.isActive != true || generation.isBlank()) return null
-            return DownloadActivity(id, generation, owner).also { active[id to generation] = it }
+        fun begin(id: String, generation: String, owner: PlaybackOwnerToken?, peer: PeerDownload? = null): DownloadActivity? {
+            if (owner?.isActive != true || generation.isBlank() || peer?.accepts(owner) == false) return null
+            return DownloadActivity(id, generation, owner, peer).also { active[id to generation] = it }
         }
 
         fun find(row: DownloadRecord): DownloadActivity? = row.transferGeneration?.let { generation ->

@@ -99,9 +99,45 @@ internal fun activeDownloadLine(record: DownloadRecord): String {
     if (attempt == null) return "Waiting for transfer · $progress"
     fun current() = DownloadStore.record(record.id)?.let(attempt::current) == true
     if (!current()) return "Waiting for an update"
-    // An offline row retains its original source type, never the foreground playback grant.
-    // File progress remains measurable even when the torrent itself cannot be observed.
-    val peers = if (record.isTorrent && record.debridOwnerIdentity == null && record.debridOwnerGeneration == null)
-        "Peer stats unavailable" else null
-    return listOfNotNull(attempt.status(maxOf(now, SystemClock.elapsedRealtime())), progress, peers).joinToString(" · ")
+    val time = maxOf(now, SystemClock.elapsedRealtime())
+    val peer = attempt.peer
+    if (peer == null) {
+        val unavailable = if (record.isTorrent && record.debridOwnerIdentity == null && record.debridOwnerGeneration == null)
+            "Peer stats unavailable" else null
+        return listOfNotNull(attempt.status(time), progress, unavailable).joinToString(" · ")
+    }
+    return key(attempt) {
+        val visible by rememberUpdatedState(::current)
+        var latest by remember { mutableStateOf<TransferSample?>(null) }
+        LaunchedEffect(peer) {
+            while (visible()) {
+                val requestedAt = SystemClock.elapsedRealtime()
+                val facts = peer.sample { visible() }
+                latest = facts?.takeIf { visible() }?.let { TransferSample(it, requestedAt) }
+                delay(1500L)
+            }
+        }
+        if (!visible()) "Waiting for an update" else
+            peerDownloadLine(attempt.status(time), progress, latest?.fresh(time))
+    }
+}
+
+/** File activity comes only from local writes. The sampler describes the whole torrent. */
+internal fun peerDownloadLine(file: String, progress: String, facts: TorrentTransferFacts?): String {
+    val summary = when {
+        facts == null -> "Peer stats unavailable"
+        facts.peers == 0L && facts.connecting == 0L -> "0 peers"
+        else -> listOfNotNull(
+            facts.peers?.let { if (it == 1L) "1 peer" else "$it peers" } ?: "Peer count unknown",
+            facts.connecting?.takeIf { it > 0 }?.let { "$it connecting" },
+        ).joinToString(" · ")
+    }
+    val status = if (file == "Waiting for file data" || file == "Connecting") {
+        when {
+            facts?.connecting?.let { it > 0 } == true -> "Connecting to peers"
+            facts?.peers == 0L && facts.connecting == 0L -> "Waiting for peers"
+            else -> file
+        }
+    } else file
+    return "$status · $summary · $progress"
 }

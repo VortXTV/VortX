@@ -224,12 +224,14 @@ class DownloadQueuePolicyTest {
         val downloadBody = source.substring(downloadStart, downloadEnd).replace(Regex("\\s+"), " ")
         val lifecycleLock = downloadBody.indexOf("): DownloadRecord = synchronized(lock) {")
         val consentGuard = downloadBody.indexOf(
-            "if (ServerDownloads.requiresConsent(stream) || ServerDownloads.reserved(resolvedUrl, requestHeaders)) {",
+            "if (resolvedUrl == PeerDownload.MARKER || ServerDownloads.requiresConsent(stream) || " +
+                "ServerDownloads.reserved(resolvedUrl, requestHeaders)) {",
         )
         val refusal = downloadBody.indexOf("return@synchronized DownloadRecord(")
         val duplicateLookup = downloadBody.indexOf(
             "DownloadStore.records.value.firstOrNull { !ServerDownloads.scoped(it) && " +
-                "it.videoId == videoId && it.state != DownloadState.FAILED }",
+                "it.videoId == videoId && it.state != DownloadState.FAILED && " +
+                "!(it.remoteURL == PeerDownload.MARKER && it.state == DownloadState.PAUSED) }",
         )
         val publication = downloadBody.indexOf("DownloadStore.upsert(record)")
 

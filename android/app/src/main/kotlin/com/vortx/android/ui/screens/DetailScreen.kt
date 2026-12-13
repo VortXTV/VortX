@@ -244,6 +244,7 @@ fun DetailScreen(
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val mutationError by viewModel.mutationError.collectAsStateWithLifecycle()
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
+    com.vortx.android.ui.components.PeerDownloadConfirmation(viewModel)
     val serverDownload by viewModel.serverDownload.collectAsStateWithLifecycle()
     val recovery by viewModel.recovery.collectAsStateWithLifecycle()
     recovery?.let { prompt ->

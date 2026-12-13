@@ -1,0 +1,274 @@
+package com.vortx.android.downloads
+
+import com.vortx.android.engine.PeerDownloadFile
+import com.vortx.android.engine.PeerDownloadOffer
+import com.vortx.android.engine.PeerDownloadSelection
+import com.vortx.android.engine.TorrentTransferFacts
+import com.vortx.android.model.DownloadRecord
+import com.vortx.android.model.DownloadState
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
+import com.vortx.android.player.PlaybackOwnerToken
+import com.vortx.android.ui.components.peerDownloadLine
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class PeerDownloadTest {
+    @get:Rule val cache = TemporaryFolder()
+    private val owner = PlaybackOwnerToken()
+    private val hash = "a".repeat(40)
+    private val base = "http://127.0.0.1:41236"
+    private val source = StreamSource("row", "addon", "fixture", isTorrent = true, infoHash = hash,
+        fileIdx = 0, sourceInstallation = SourceInstallation(), nativePlaybackToken = "installed").withDeclaredIndex(0)
+    private val row = DownloadRecord(id = "peer", name = "video", contentId = "series", videoId = "series:0:2",
+        type = "series", season = 0, episode = 2, state = DownloadState.DOWNLOADING, transferGeneration = "g",
+        localFilename = "peer.mp4", isTorrent = true, remoteURL = PeerDownload.MARKER)
+
+    @Test fun onlyAnExplicitInstalledIndexCanAuthorizeThisFile() {
+        fun allowed(s: StreamSource) = PeerDownloadSelection.declared(s, source)
+        assertTrue(allowed(source))
+        for (other in listOf(source.copy(fileIdx = null), source.copy(fileIdx = 1), source.copy(fileIdx = -1),
+            source.copy(sourceInstallation = SourceInstallation()), source.copy(nativePlaybackToken = "replacement"),
+            source.copy(infoHash = "b".repeat(40)), source.copy(ytId = "clip"), source.copy(externalUrl = "hand-off"),
+            source.copy(fileMustInclude = "pattern"), source.copy(usenetServers = listOf("private")),
+            source.copy(url = "https://example.invalid/direct"), source.copy(nzbUrl = "other"))) assertFalse(allowed(other))
+        for (raw in listOf(null, "0", 0.0, 1L, true)) {
+            assertFalse(PeerDownloadSelection.declared(source, source.copy().withDeclaredIndex(raw)))
+        }
+        assertTrue(PeerDownloadSelection.declared(source, source.copy().withDeclaredIndex(0L)))
+        assertFalse(PeerDownloadSelection.noProvider(null, 1L))
+        assertFalse(PeerDownloadSelection.noProvider(1L to listOf("configured"), 1L))
+        assertFalse(PeerDownloadSelection.noProvider(1L to emptyList<String>(), 2L))
+        assertFalse(PeerDownloadSelection.noProvider(-1L to emptyList<String>(), -1L))
+        assertTrue(PeerDownloadSelection.noProvider(1L to emptyList<String>(), 1L))
+    }
+
+    @Test fun discoveryReturnsAColdSingleUseQuestionOnlyToTheOriginalViewer() = runBlocking {
+        var selected = true
+        var verified = 0
+        val prompt = PeerDownloadOffer(owner, hash, 0, PeerDownloadSelection { selected }, { true }) {
+            verified++
+            true
+        }
+        val groups = listOf(StreamGroup("addon", listOf(source)))
+        val answer = DownloadDiscovery.resolve(source, { groups }, { true }) { Result.failure(prompt) }
+        assertSame(prompt, answer?.exceptionOrNull())
+        assertNull(prompt.confirm(PlaybackOwnerToken()) { true })
+        val file = checkNotNull(prompt.confirm(owner) { true })
+        assertNull(prompt.confirm(owner) { true })
+        assertEquals(0, verified)
+        assertEquals(hash, file.hash)
+        assertEquals(0, file.index)
+        selected = false
+        assertFalse(prompt.current())
+        val stale = PeerDownloadOffer(owner, hash, 0, PeerDownloadSelection { selected }, { true }) { true }
+        assertNull(stale.confirm(owner) { true })
+        selected = true
+        assertNull(stale.confirm(owner) { true })
+        assertTrue(file.mayStart())
+        owner.retire()
+        assertFalse(file.live())
+    }
+
+    @Test fun losingTheMountedAccountFailsClosedButDoesNotSwallowCancellation() {
+        val gone = { error("retired") }
+        val prompt = PeerDownloadOffer(owner, hash, 0, PeerDownloadSelection { true }, gone) { true }
+        assertFalse(prompt.current())
+        assertNull(prompt.confirm(owner) { true })
+        val file = PeerDownloadFile(owner, hash, 0, gone) { true }
+        assertFalse(file.live())
+        assertNull(PeerDownload.bind(row, file) { 0L })
+        try {
+            PeerDownloadFile(owner, hash, 0, { throw CancellationException() }) { true }.live()
+            fail("cancel")
+        } catch (_: CancellationException) { }
+    }
+
+    private var now = 0L
+    private fun bind(permitted: () -> Boolean = { true }): PeerDownload {
+        val file = PeerDownloadFile(owner, hash, 0, { true }, permitted)
+        val bound = checkNotNull(PeerDownload.bind(row, file) { now })
+        assertNull(PeerDownload.bind(row.copy(transferGeneration = "other"), file) { now })
+        return bound
+    }
+
+    @Test fun rowStorageCannotRecreateATransferOrRetainItsAddress() {
+        val encoded = DownloadStore.recordToJson(row)
+        for (value in listOf(hash, base, "peers", "stats.json")) assertFalse(encoded.toString().contains(value))
+        val restored = checkNotNull(DownloadStore.recordFromJson(encoded))
+        assertTrue(PeerDownload.requiresReselection(restored))
+        assertFalse(PeerDownload.requiresReselection(restored.copy(state = DownloadState.COMPLETED)))
+        assertFalse(PeerDownload.requiresReselection(restored.copy(remoteURL = "https://example.invalid/direct")))
+        val expired = PeerDownload.interrupted(restored)
+        assertEquals(DownloadState.FAILED, expired.state)
+        assertNull(expired.transferGeneration)
+        assertEquals(PeerDownload.RESELECT, expired.errorText)
+        assertFalse(DownloadManager.supportsRowRetry(expired))
+        assertFalse(DownloadManager.supportsRowRetry(restored.copy(state = DownloadState.PAUSED)))
+        assertTrue(DownloadManager.supportsRowRetry(expired.copy(remoteURL = "https://example.invalid/direct")))
+        assertNull(DownloadActivity.find(restored))
+    }
+
+    @Test fun exactWorkerAttemptIncludesViewerFileAndGeneration() = runBlocking {
+        val peer = bind()
+        for (bad in listOf(row.copy(episode = 3), row.copy(transferGeneration = "other"), row.copy(id = "other"),
+            row.copy(localFilename = "else.mp4"), row.copy(headers = mapOf("x" to "v")),
+            row.copy(videoId = "series:1:2"), row.copy(state = DownloadState.PAUSED))) {
+            assertFalse(peer.claim(bad, owner))
+        }
+        assertFalse(peer.claim(row, PlaybackOwnerToken()))
+        assertTrue(peer.claim(row, owner))
+        assertFalse(peer.claim(row, owner))
+        assertNull(DownloadActivity.begin(row.id, "g", PlaybackOwnerToken(), peer))
+        val attempt = checkNotNull(DownloadActivity.begin(row.id, "g", owner, peer))
+        try {
+            assertSame(attempt, DownloadActivity.find(row.copy(bytesDone = 16)))
+            assertNull(DownloadActivity.find(row.copy(transferGeneration = "other")))
+            assertNull(peer.sample { true })
+            peer.retire()
+            assertNull(DownloadActivity.find(row))
+            assertFalse(peer.live())
+        } finally { attempt.retire() }
+        val expired = bind()
+        now = 60_000
+        assertFalse(expired.claim(row, owner))
+    }
+
+    private inner class Runtime : PeerDownloadRuntime {
+        val starts = mutableListOf<File>()
+        var stops = 0
+        var afterStart: () -> Unit = {}
+        var origin: String? = base
+        override fun start(home: File): Long {
+            assertTrue(home.isDirectory)
+            assertEquals(cache.root, home.parentFile)
+            starts.add(home)
+            File(home, "piece").writeText("fixture")
+            afterStart()
+            return 9L
+        }
+        override fun origin(handle: Long): String? = origin
+        override fun stop(handle: Long) { assertEquals(9L, handle); stops++ }
+    }
+
+    private fun client(guard: Interceptor? = null, body: String = "media", type: String = "video/mp4",
+                       code: Int = 200, request: (String) -> Unit) =
+        OkHttpClient.Builder().followRedirects(false)
+            .dns(object : okhttp3.Dns { override fun lookup(hostname: String) = error("No network") })
+            .apply { if (guard != null) addInterceptor(guard) }
+            .addInterceptor { chain ->
+                val media = chain.request()
+                assertEquals("GET", media.method)
+                assertEquals(setOf("Accept-Encoding"), media.headers.names())
+                request(media.url.toString())
+                Response.Builder().request(media).code(code).protocol(Protocol.HTTP_1_1).message("synthetic")
+                    .body(body.toResponseBody(type.toMediaType())).build()
+            }.build()
+
+    @Test fun singleSelectedGetWithReadOnlyLiveCompactAndLegacySamplesAndOwnedShutdown() = runBlocking {
+        val peer = bind()
+        assertTrue(peer.claim(row, owner))
+        val native = Runtime()
+        val calls = mutableListOf<String>()
+        val stats = "$base/$hash/stats.json?view=transfer"
+        val compact = client(body = """{"infoHash":"$hash","transferVersion":1,"peers":0,"connecting":0}""") { calls.add(it) }
+        val legacy = client(body = """{"infoHash":"$hash","peerSearchRunning":true,"peers":2,"swarmConnections":6}""") { calls.add(it) }
+        assertNull(peer.sample(compact) { true })
+        peer.transfer(cache.root, { true }, native, { guard -> client(guard) { calls.add(it) } }) { response ->
+            assertEquals("media", response.body.string())
+            assertNull(peer.sample(compact) { false })
+            assertEquals(0L, peer.sample(compact) { true }?.peers)
+            assertEquals(4L, peer.sample(legacy) { true }?.connecting)
+            assertEquals(0, native.stops)
+            now = 90_000
+            assertTrue(peer.live())
+        }
+        assertNull(peer.sample(compact) { true })
+        assertEquals(listOf("$base/$hash/0", stats, stats), calls)
+        assertEquals(1, native.stops)
+        assertFalse(native.starts.single().exists())
+        assertTrue(runCatching { peer.transfer(cache.root, { true }, native) {} }.isFailure)
+        assertEquals(1, native.starts.size)
+    }
+
+    @Test fun ownershipLossAndMalformedMediaAlwaysStopOnlyTheirOwnColdHandle() = runBlocking {
+        val playback = cache.newFolder("vortx-server")
+        for (case in listOf("access", "origin", "redirect", "subtitle", "reader", "cancel", "retire", "account")) {
+            var granted = true
+            val peer = bind { granted }
+            assertTrue(peer.claim(row, owner))
+            val native = Runtime()
+            if (case == "access") native.afterStart = { granted = false }
+            if (case == "origin") native.origin = "http://localhost:4444"
+            var consumed = false
+            val outcome = runCatching {
+                peer.transfer(cache.root, { true }, native, { guard ->
+                    client(guard, type = if (case == "subtitle") "text/vtt" else "video/mp4",
+                        code = if (case == "redirect") 302 else 200) { if (case == "retire") peer.retire() }
+                }) {
+                    consumed = true
+                    if (case == "cancel") throw CancellationException()
+                    if (case == "account") {
+                        val late = client(body = """{"infoHash":"$hash","transferVersion":1,"peers":99}""") { owner.retire() }
+                        assertNull(peer.sample(late) { true })
+                        assertFalse(peer.live())
+                    }
+                    error("stopped")
+                }
+            }
+            assertTrue(case, outcome.isFailure)
+            assertEquals(case, case in listOf("reader", "cancel", "account"), consumed)
+            if (case == "cancel") assertTrue(outcome.exceptionOrNull() is CancellationException)
+            assertEquals(1, native.stops)
+            assertFalse(native.starts.single().exists())
+            assertTrue(playback.exists())
+        }
+    }
+
+    @Test fun observedCountsNeverInventASelectedFileWrite() {
+        fun line(sample: TorrentTransferFacts?) = peerDownloadLine("Waiting for file data", "0 B of 2 MB", sample)
+        assertEquals("Waiting for file data · Peer stats unavailable · 0 B of 2 MB", line(null))
+        assertEquals("Waiting for peers · 0 peers · 0 B of 2 MB", line(TorrentTransferFacts(0, 0, 0, null)))
+        assertTrue(line(TorrentTransferFacts(null, 2, null, null)).contains("Peer count unknown · 2 connecting"))
+        val bytes = TorrentTransferFacts(1, 0, 1200, 300.0)
+        assertEquals("Waiting for file data · 1 peer · 0 B of 2 MB", line(bytes))
+        assertFalse(line(bytes).contains("Receiving"))
+        assertTrue(peerDownloadLine("Receiving", "13%", bytes).startsWith("Receiving"))
+    }
+
+    @Test fun phoneTvAndWorkerUseTheSameChoiceWithoutAPlaybackGrant() {
+        fun read(path: String) = File("src/main/kotlin/com/vortx/android/$path.kt").readText()
+        for (path in listOf("ui/screens/DetailScreen", "ui/tv/TvDetailScreen")) {
+            assertTrue(path, read(path).contains("PeerDownloadConfirmation(viewModel)"))
+        }
+        val prompt = read("ui/components/PeerDownloadConfirmation")
+        assertTrue(prompt.contains("your IP address") && prompt.contains("confirmPeerDownload(prompt)"))
+        val detail = read("ui/viewmodel/DetailViewModel")
+        assertTrue(detail.contains("_peerDownload.compareAndSet(prompt, null)") && detail.contains("DownloadManager.startPeer("))
+        val repository = read("engine/NativeCatalogRepository")
+        assertTrue(repository.contains("peerAdmission { !parental(read) }") && repository.contains("withContext(selection)"))
+        val resolver = read("engine/NativePlaybackResolver").substringAfter("[PeerDownloadSelection]?.let")
+            .substringBefore("claimProviderPlay()")
+        assertTrue(resolver.contains("profiles.active?.isKids == false") && resolver.contains("keys.torrentServices(account)"))
+        assertFalse(resolver.contains("awaitStartIfNeeded") || resolver.contains("transferObservation("))
+        val worker = read("downloads/DownloadWorker")
+        assertTrue(worker.contains("DownloadManager.claimPeer(") && worker.contains("permit.transfer("))
+        val manager = read("downloads/DownloadManager")
+        assertTrue(manager.contains("peerTransfers.remove(generation)?.retire()"))
+        assertTrue(manager.substringAfter("fun download(").substringBefore("?.let { existing ->")
+            .contains("it.remoteURL == PeerDownload.MARKER && it.state == DownloadState.PAUSED"))
+        assertTrue(read("ui/components/TransferStatus").contains("peer.sample { visible() }"))
+    }
+}
