@@ -872,7 +872,7 @@ class AndroidRealtimeSyncTest {
         } finally { model.viewModelScope.cancel(); f.close() }
     }
 
-    @Test fun `sync now still reports the retry notice when the held upload fails`() = test {
+    @Test fun `sync now reports the retry notice when the held upload and its one retry both fail`() = test {
         val f = Fixture(testScheduler)
         val model = VortXAccountViewModel(f.manager)
         try {
@@ -881,14 +881,158 @@ class AndroidRealtimeSyncTest {
             requireNotNull(f.putGate).complete(Unit); runCurrent()
             assertFalse(model.syncing.value)
             assertEquals(syncRetryNotice, model.syncNotice.value)
+            // Like Apple's Sync now, it sends those edits once more itself, and only once.
             // The change stays saved on this device and queued for the worker's next try.
-            assertTrue(f.dirty()); assertEquals(1, f.puts)
+            assertTrue(f.dirty()); assertEquals(2, f.puts)
 
             // Like Apple's Settings, an upload that later lands with nothing left pending retires the note.
             f.putFails = false
             advanceTimeBy(70_000); runCurrent()
-            assertFalse(f.dirty()); assertEquals(2, f.puts)
+            assertFalse(f.dirty()); assertEquals(3, f.puts)
             assertNull(model.syncNotice.value)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now retries a failed held upload once itself and reports synced when the retry lands`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowBehindHeldUpload(f, model)
+            // The held upload fails; the next attempt, Sync now's own, gets through.
+            f.putFails = true
+            f.beforePut = { if (f.puts == 2) f.putFails = false }
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertFalse(model.syncing.value)
+            assertEquals("Synced.", model.syncNotice.value)
+            assertFalse(f.dirty())
+            assertTrue(f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("local-library"))
+            // The failed held upload, Sync now's one retry of those edits, then its own merge upload.
+            assertEquals(3, f.puts)
+            // The retry acknowledged the edits for their worker, so it never sends them again.
+            advanceTimeBy(70_000); runCurrent()
+            assertEquals(3, f.puts)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `sync now stops waiting for its own slow upload of queued edits at the limit and reports waiting`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            // The edit's worker only sleeps, so Sync now sends the edit itself, and that PUT is slow.
+            f.edit("local-library"); runCurrent()
+            f.putGate = CompletableDeferred()
+            val tappedAt = testScheduler.currentTime
+            model.syncNow(); runCurrent()
+            assertEquals(1, f.puts); assertTrue(model.syncing.value)
+
+            advanceTimeBy(tappedAt + 19_999 - testScheduler.currentTime); runCurrent()
+            assertTrue(model.syncing.value); assertNull(model.syncNotice.value)
+            advanceTimeBy(2); runCurrent()
+            assertFalse(model.syncing.value)
+            assertEquals(syncWaitingNotice, model.syncNotice.value)
+            assertTrue(f.dirty()); assertEquals(1, f.puts)
+
+            // The slow upload was never cancelled: it lands as the edit's worker, which retires the note
+            // and leaves that worker nothing to send again.
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertFalse(f.dirty())
+            assertTrue(f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("local-library"))
+            assertNull(model.syncNotice.value)
+            advanceTimeBy(70_000); runCurrent()
+            assertEquals(1, f.puts)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    /**
+     * Taps Sync now with nothing queued, so it pulls and then uploads the merge itself, and holds that PUT past
+     * the limit. Sync now then reports waiting and keeps this device's data recorded as pending.
+     */
+    private fun TestScope.syncNowPastItsSlowMergeUpload(f: Fixture, model: VortXAccountViewModel) {
+        f.putGate = CompletableDeferred()
+        val tappedAt = testScheduler.currentTime
+        model.syncNow(); runCurrent()
+        // One pull, then the upload reads the latest file once more before it writes.
+        assertEquals(2, f.gets); assertEquals(1, f.puts); assertTrue(model.syncing.value)
+        assertFalse(f.dirty())
+
+        advanceTimeBy(tappedAt + 19_999 - testScheduler.currentTime); runCurrent()
+        assertTrue(model.syncing.value); assertNull(model.syncNotice.value)
+        advanceTimeBy(2); runCurrent()
+        assertFalse(model.syncing.value)
+        assertEquals(syncWaitingNotice, model.syncNotice.value)
+        // Saved on this device as still to upload, so a failed upload, a later try or the next launch sends it.
+        assertTrue(f.dirty()); assertEquals(1, f.puts)
+    }
+
+    @Test fun `sync now stops waiting for its own slow merge upload at the limit and keeps it queued`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowPastItsSlowMergeUpload(f, model)
+
+            // The slow upload keeps going and lands. Nothing was edited since it started, so it also covers the
+            // data queued at the limit: the marker clears, the note retires, and the worker sends nothing again.
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertEquals(1, f.puts); assertFalse(f.dirty())
+            assertNull(model.syncNotice.value)
+            advanceTimeBy(70_000); runCurrent()
+            assertEquals(1, f.puts); assertFalse(f.dirty())
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `a slow sync now merge upload that outlasts the worker's wait is still sent once`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowPastItsSlowMergeUpload(f, model)
+            // The worker queued at the limit wakes while the slow upload is still sending and waits behind it.
+            advanceTimeBy(10_000); runCurrent()
+            assertEquals(1, f.puts); assertTrue(f.dirty())
+
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertEquals(1, f.puts); assertFalse(f.dirty())
+            assertNull(model.syncNotice.value)
+            advanceTimeBy(70_000); runCurrent()
+            assertEquals(1, f.puts)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `an edit after the sync now limit is sent after its slow merge upload lands`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowPastItsSlowMergeUpload(f, model)
+            f.edit("after-limit"); runCurrent()
+
+            // The slow upload lands without that edit, so the worker still sends it, once.
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertEquals(1, f.puts); assertTrue(f.dirty())
+            advanceTimeBy(2_501); runCurrent()
+            assertEquals(2, f.puts); assertFalse(f.dirty())
+            assertTrue(f.cloud.getJSONObject("nativeSync").getJSONObject("facts").getBoolean("after-limit"))
+            assertNull(model.syncNotice.value)
+            advanceTimeBy(70_000); runCurrent()
+            assertEquals(2, f.puts)
+        } finally { model.viewModelScope.cancel(); f.close() }
+    }
+
+    @Test fun `a failed slow sync now merge upload is sent again by its worker`() = test {
+        val f = Fixture(testScheduler)
+        val model = VortXAccountViewModel(f.manager)
+        try {
+            syncNowPastItsSlowMergeUpload(f, model)
+
+            f.putFails = true
+            requireNotNull(f.putGate).complete(Unit); runCurrent()
+            assertEquals(1, f.puts); assertTrue(f.dirty())
+            assertEquals(syncWaitingNotice, model.syncNotice.value)
+
+            f.putFails = false
+            advanceTimeBy(2_501); runCurrent()
+            assertEquals(2, f.puts); assertFalse(f.dirty())
+            assertNull(model.syncNotice.value)
+            advanceTimeBy(70_000); runCurrent()
+            assertEquals(2, f.puts)
         } finally { model.viewModelScope.cancel(); f.close() }
     }
 

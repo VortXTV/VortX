@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import CommonCrypto
+import os
 
 /// Client crypto for the VortX end-to-end-encrypted account, byte-for-byte matching the Cloudflare
 /// Worker contract (cloudflare/src/index.ts header) and the website (vortx-site/src/lib/vault.ts),
@@ -118,4 +119,27 @@ enum VortXSyncCrypto {
         pbkdf2(recoveryKey, salt: Data(recoveryCode.utf8), iterations: 1).base64EncodedString()
     }
 
+}
+
+/// Points of Interest intervals for the account-file sync steps that run on the main actor around a sync merge
+/// (open, parse, convert, exact parse, seal), so a device profile shows which step holds the main thread. Only the
+/// sync's own call sites mark them: the shared helpers they call (`VortXSyncCrypto.openDocument`, the strict and
+/// exact JSON parsers) also serve restore, repair and owner history work, some of it off the main actor. Every
+/// interval gets its own ID, so intervals that overlap on two threads still pair correctly. It sits beside the
+/// document codec because everything that compiles those call sites compiles this file whole.
+enum VortxSyncSignpost {
+    private static let signposter = OSSignposter(subsystem: "com.stremiox.app", category: .pointsOfInterest)
+
+    static func interval<Result>(_ name: StaticString, _ body: () throws -> Result) rethrows -> Result {
+        try signposter.withIntervalSignpost(name, id: signposter.makeSignpostID(), around: body)
+    }
+
+    /// One engine carrier of the decoded account file (`nativeSync` or `nativeHostPreferences`) as the engine's
+    /// value type, marked as the SyncConvert interval. Nil when the file has no such carrier.
+    static func carrier<Value: Decodable>(_ value: Any?, as type: Value.Type) throws -> Value? {
+        guard let value else { return nil }
+        return try interval("SyncConvert") { () throws -> Value in
+            try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: value))
+        }
+    }
 }

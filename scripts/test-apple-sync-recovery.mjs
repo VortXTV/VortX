@@ -18,7 +18,14 @@ function method(source, marker) {
 const manualMarkers = [
   'func pushThisDeviceForSyncNow(', 'private func activeSyncOperation(',
   'private func awaitSyncCompletion(_ operationID: UUID, upTo ',
+  'nonisolated private static func value<Value: Sendable>(of task: Task<Value, Never>, upTo ',
 ];
+// One-line declarations Sync now's own bounded upload uses.
+const manualDeclarations = ['private struct ManualUploadResult:', '@MainActor private final class ManualUploadCoverage {'].map(marker => {
+  const declaration = manager.split('\n').find(line => line.startsWith(`    ${marker}`));
+  assert(declaration, marker);
+  return declaration;
+});
 const slotMarkers = [
   'private func finishSyncUp(', 'private func finishSyncDown(', 'private func finishSyncWaiters(',
   'private func awaitSyncCompletion(_ operationID: UUID) async {',
@@ -27,7 +34,7 @@ const methods = [
   ...slotMarkers, 'private func recoverInitialBackupWinner(',
   'func reconcileAfterSignIn(', '@discardableResult func useAccountData(',
   'private func syncConflictPull(', '@discardableResult func mergeBoth(', ...manualMarkers,
-].map(marker => method(manager, marker));
+].map(marker => method(manager, marker)).concat(manualDeclarations);
 for (const marker of ['enum ConflictResolutionOutcome:', 'enum SignInReconcile:', 'enum AccountDataProbe:']) {
   const declaration = manager.split('\n').find(line => line.startsWith(`    ${marker}`));
   assert(declaration, marker);
@@ -40,7 +47,7 @@ assert.equal(worker.split('FixtureSleep.sleep(nanoseconds:').length, 2, 'the wor
 const workerMethods = [
   ...slotMarkers, ...manualMarkers,
   'func nativeMutationDidCommit(credentialCapture capture: CredentialScopeRegistry.Capture, progressOnly: Bool = false) {',
-].map(marker => method(manager, marker)).concat(worker);
+].map(marker => method(manager, marker)).concat(manualDeclarations, worker);
 const pushQueue = method(policy, 'struct PushQueue: Equatable {');
 const receiveStart = manager.indexOf('        guard activeSyncDown?.capture != capture, activeSyncUp?.capture != capture else {');
 const receiveEnd = manager.indexOf('        // PENDING-EDIT GUARD.', receiveStart);
