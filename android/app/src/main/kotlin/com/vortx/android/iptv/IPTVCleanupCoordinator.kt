@@ -1,6 +1,6 @@
 package com.vortx.android.iptv
 
-import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.AddonViewer
 import com.vortx.android.model.InstalledAddon
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -8,15 +8,19 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 internal data class IPTVCleanupActions(
+    val ownerDigest: String,
+    val isCurrent: () -> Boolean,
     val installedAddons: suspend () -> Result<List<InstalledAddon>>,
     val removeAddon: suspend (InstalledAddon) -> Result<Unit>,
     val revoke: suspend (String) -> Boolean,
 )
 
-internal fun iptvCleanupActions(repo: CatalogRepository): IPTVCleanupActions =
+internal fun iptvCleanupActions(viewer: AddonViewer): IPTVCleanupActions =
     IPTVCleanupActions(
-        installedAddons = repo::installedAddons,
-        removeAddon = repo::removeAddon,
+        ownerDigest = requireNotNull(viewer.mainOwnerDigest),
+        isCurrent = { viewer.canEdit && viewer.isCurrent() },
+        installedAddons = viewer.repo::installedAddons,
+        removeAddon = viewer.repo::removeAddon,
         revoke = IPTVConverterClient::revoke,
     )
 
@@ -85,6 +89,7 @@ internal class IPTVAddCoordinator(
             slug = registration.slug,
             transportUrl = registration.manifestUrl,
             origin = IPTVCleanupOrigin.ADD_ROLLBACK,
+            ownerDigest = cleanupActions.ownerDigest,
         )
         if (!store.beginCleanup(pending)) {
             val revoked = attemptRevoke(cleanupActions, registration.slug)
@@ -102,6 +107,9 @@ internal class IPTVAddCoordinator(
             )
         }
 
+        // Registration may have finished during a profile switch. Preserve its original-owner
+        // rollback, without attempting an install or revocation under the replacement viewer.
+        if (!cleanupActions.isCurrent()) return heldForOwner()
         val install = try {
             installAddon(registration.manifestUrl)
         } catch (error: CancellationException) {
@@ -109,6 +117,7 @@ internal class IPTVAddCoordinator(
         } catch (error: Exception) {
             Result.failure(error)
         }
+        if (!cleanupActions.isCurrent()) return heldForOwner()
         if (install.isFailure) {
             val cleaned = IPTVCleanupCoordinator(store, cleanupActions).resume(registration.slug)
             return IPTVAddOutcome.Failed(
@@ -121,8 +130,9 @@ internal class IPTVAddCoordinator(
             )
         }
 
-        val saved = store.add(playlist, credentials)
-        val committed = saved && store.markCleanupCommitted(registration.slug)
+        val committed = store.whilePending(pending) {
+            store.add(playlist, credentials) && store.markCleanupCommitted(registration.slug)
+        }
         if (!committed) {
             val cleaned = IPTVCleanupCoordinator(store, cleanupActions).resume(registration.slug)
             return IPTVAddOutcome.Failed(
@@ -135,8 +145,13 @@ internal class IPTVAddCoordinator(
             )
         }
 
-        return IPTVAddOutcome.Added(cleanupJournalPending = !store.finishCleanup(registration.slug))
+        val saved = pending.copy(disposition = IPTVCleanupDisposition.COMMITTED)
+        return IPTVAddOutcome.Added(cleanupJournalPending = !store.whilePending(saved) { store.finishCleanup(registration.slug) })
     }
+
+    private fun heldForOwner() = IPTVAddOutcome.Failed(
+        "Playlist cleanup is pending for the original account.", IPTVCleanupFailureState.JOURNALED,
+    )
 }
 
 /**
@@ -167,17 +182,20 @@ internal class IPTVCleanupCoordinator(
             CurrentCleanup.Absent -> return true
             CurrentCleanup.Unavailable -> return false
         }
+        fun admitted() = actions.isCurrent() && cleanup.ownerDigest == actions.ownerDigest &&
+            (current(slug) as? CurrentCleanup.Found)?.cleanup == cleanup
+        if (!admitted()) return false
         if (cleanup.disposition == IPTVCleanupDisposition.COMMITTED) {
-            return store.finishCleanup(slug)
+            return store.whilePending(cleanup) { store.finishCleanup(slug) }
         }
 
         if (!cleanup.localRemoved) {
-            if (!store.remove(slug)) return false
-            if (!store.markCleanupLocalRemoved(slug)) return false
-            cleanup = (current(slug) as? CurrentCleanup.Found)?.cleanup ?: return false
+            if (!store.whilePending(cleanup) { store.remove(slug) && store.markCleanupLocalRemoved(slug) }) return false
+            cleanup = cleanup.copy(localRemoved = true)
         }
 
         if (!cleanup.addonRemoved) {
+            if (!admitted()) return false
             val addons = try {
                 actions.installedAddons().getOrElse { return false }
             } catch (error: CancellationException) {
@@ -185,7 +203,10 @@ internal class IPTVCleanupCoordinator(
             } catch (_: Exception) {
                 return false
             }
-            val installed = addons.firstOrNull { it.transportUrl == cleanup.transportUrl }
+            if (!admitted()) return false
+            val matches = addons.filter { it.transportUrl == cleanup.transportUrl }
+            if (matches.size > 1) return false
+            val installed = matches.singleOrNull()
             if (installed != null) {
                 val removed = try {
                     actions.removeAddon(installed)
@@ -194,18 +215,19 @@ internal class IPTVCleanupCoordinator(
                 } catch (_: Exception) {
                     return false
                 }
-                if (removed.isFailure) return false
+                if (removed.isFailure || !admitted()) return false
             }
-            if (!store.markCleanupAddonRemoved(slug)) return false
-            cleanup = (current(slug) as? CurrentCleanup.Found)?.cleanup ?: return false
+            if (!store.whilePending(cleanup) { store.markCleanupAddonRemoved(slug) }) return false
+            cleanup = cleanup.copy(addonRemoved = true)
         }
 
         if (!cleanup.workerRevoked) {
-            if (!attemptRevoke(actions, slug)) return false
-            if (!store.markCleanupWorkerRevoked(slug)) return false
+            if (!admitted() || !attemptRevoke(actions, slug) || !admitted()) return false
+            if (!store.whilePending(cleanup) { store.markCleanupWorkerRevoked(slug) }) return false
+            cleanup = cleanup.copy(workerRevoked = true)
         }
 
-        return store.finishCleanup(slug)
+        return admitted() && store.whilePending(cleanup) { store.finishCleanup(slug) }
     }
 
     private fun current(slug: String): CurrentCleanup =
@@ -227,7 +249,7 @@ internal class IPTVCleanupCoordinator(
 
 private suspend fun attemptRevoke(actions: IPTVCleanupActions, slug: String): Boolean =
     try {
-        actions.revoke(slug)
+        actions.isCurrent() && actions.revoke(slug)
     } catch (error: CancellationException) {
         throw error
     } catch (_: Exception) {

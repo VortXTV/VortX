@@ -504,7 +504,7 @@ fun VortXApp(
         // Nested under Add-ons: the community store browser and the Install-by-QR pairing sheet. Checked
         // BEFORE the showAddons overlay so they render on top, and cleared on Back to reveal Add-ons.
         var showAddonStore by rememberSaveable { mutableStateOf(false) }
-        var showAddonPairing by rememberSaveable { mutableStateOf(false) }
+        var addonPairingViewer by remember(repo) { mutableStateOf<Any?>(null) }
         var showIntegrations by remember { mutableStateOf(false) }
         var showMediaServers by remember { mutableStateOf(false) }
         var showDownloads by remember { mutableStateOf(false) }
@@ -720,7 +720,7 @@ fun VortXApp(
             showVortxAccount = false
             showAddons = false
             showAddonStore = false
-            showAddonPairing = false
+            addonPairingViewer = null
             showIntegrations = false
             showMediaServers = false
             showDownloads = false
@@ -1649,12 +1649,13 @@ fun VortXApp(
             return@VortXTheme
         }
 
-        if (showAddonPairing) {
+        val pairingViewer = addonPairingViewer
+        if (pairingViewer != null) {
             // Nested under Add-ons > Install by QR: the keyboardless pairing sheet (show a QR, a phone
             // pastes manifest URLs, this device installs each).
-            BackHandler { showAddonPairing = false }
+            BackHandler { addonPairingViewer = null }
             val pairingVm: AddonPairingViewModel = viewModel(factory = StremioXViewModelFactory(repo = repo))
-            AddonPairingScreen(viewModel = pairingVm, onBack = { showAddonPairing = false })
+            AddonPairingScreen(viewModel = pairingVm, viewerToken = pairingViewer, onBack = { addonPairingViewer = null })
             return@VortXTheme
         }
 
@@ -1665,7 +1666,7 @@ fun VortXApp(
                 viewModel = addonsVm,
                 onBack = { showAddons = false },
                 onDiscover = { showAddonStore = true },
-                onInstallByQr = { showAddonPairing = true },
+                onInstallByQr = { addonPairingViewer = it },
                 onOpenAccount = if (syncManager != null) ({ showVortxAccount = true }) else null,
             )
             return@VortXTheme
@@ -2475,7 +2476,7 @@ fun VortXApp(
                     // never reapplies the status inset, including under persistent wide navigation.
                     modifier = content.consumeWindowInsets(padding),
                     onDiscover = { showAddonStore = true },
-                    onInstallByQr = { showAddonPairing = true },
+                    onInstallByQr = { addonPairingViewer = it },
                     onOpenAccount = if (syncManager != null) ({ showVortxAccount = true }) else null,
                 )
                 Tab.SETTINGS -> SettingsScreen(

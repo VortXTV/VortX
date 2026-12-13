@@ -481,6 +481,7 @@ private fun TvAddonsDestination(
     modifier: Modifier = Modifier,
 ) {
     var route by remember { mutableStateOf(TvAddonsRoute.ROOT) }
+    var pairingViewer by remember(repo) { mutableStateOf<Any?>(null) }
     LaunchedEffect(reselectSignal) { route = TvAddonsRoute.ROOT }
     when (route) {
         TvAddonsRoute.STORE -> {
@@ -491,7 +492,8 @@ private fun TvAddonsDestination(
         TvAddonsRoute.PAIRING -> {
             BackHandler { route = TvAddonsRoute.ROOT }
             val pairingVm: AddonPairingViewModel = viewModel(factory = StremioXViewModelFactory(repo = repo))
-            TvAddonPairingScreen(viewModel = pairingVm, onBack = { route = TvAddonsRoute.ROOT }, modifier = modifier)
+            TvAddonPairingScreen(viewModel = pairingVm, viewerToken = pairingViewer,
+                onBack = { route = TvAddonsRoute.ROOT }, modifier = modifier)
         }
         TvAddonsRoute.ACCOUNT -> {
             BackHandler { route = TvAddonsRoute.ROOT }
@@ -503,7 +505,7 @@ private fun TvAddonsDestination(
                 viewModel = addonsVm,
                 onBack = onExit,
                 onDiscover = { route = TvAddonsRoute.STORE },
-                onInstallByQr = { route = TvAddonsRoute.PAIRING },
+                onInstallByQr = { pairingViewer = it; route = TvAddonsRoute.PAIRING },
                 onOpenAccount = if (syncManager != null) ({ route = TvAddonsRoute.ACCOUNT }) else null,
                 modifier = modifier,
             )

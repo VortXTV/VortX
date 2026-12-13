@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.filter
@@ -683,6 +684,57 @@ class VortxNativeSessionTest {
         current!!.close(); current = null; changes.value++
         current = open(); changes.value++
         try { assertEquals(2, values.await().size); assertEquals(2, contexts.await().size) } finally { current!!.close() }
+    }
+
+    @Test fun `shared add-on viewer can read and sort locally but cannot change Main or follow a profile switch`() = runBlocking {
+        open().use { session ->
+            val repository = NativeCatalogRepository { session }
+            val main = requireNotNull(repository.addonViewers().first())
+            assertTrue(main.canEdit)
+            assertEquals(session.scope.digest, main.mainOwnerDigest)
+            val url = "https://example.invalid/manifest.json"
+            val addon = com.vortx.android.model.InstalledAddon(url, "Example", rawDescriptorJson = "{}")
+            val host = session.read().state.getJSONObject("hostProfilePreferences")
+            host.put("owner", JSONObject().put("addonPreferences", JSONObject()))
+            host.put("guest", JSONObject().put("addonPreferences", JSONObject()))
+            session.dispatch(emptyList(), session.read().owner, host)
+            repository.switchProfile("guest").getOrThrow()
+            val guest = requireNotNull(repository.addonViewers().first())
+            assertFalse(guest.canEdit)
+            assertNull(guest.mainOwnerDigest)
+            assertFalse(main.isCurrent())
+            assertTrue(guest.repo.installedAddons().isSuccess)
+            assertTrue(guest.repo.installAddon(url).isFailure)
+            assertTrue(guest.repo.removeAddon(addon).isFailure)
+            assertTrue(guest.repo.changeAddonUrl(addon, url).isFailure)
+            guest.repo.applyAddonOrder(listOf(url)).getOrThrow()
+            assertEquals(listOf(url), NativeAddonPreferences.order(session.read()))
+            assertFalse(session.read().state.has("fixtureReorder"))
+            repository.switchProfile("owner").getOrThrow()
+            assertFalse(guest.isCurrent())
+            assertTrue(guest.repo.installedAddons().isFailure)
+            assertTrue(guest.repo.applyAddonOrder(listOf(url)).isFailure)
+            assertTrue(main.repo.applyAddonOrder(listOf(url)).isFailure)
+            assertFalse(session.read().state.has("fixtureReorder"))
+            val fresh = requireNotNull(repository.addonViewers().first())
+            fresh.repo.applyAddonOrder(listOf(url)).getOrThrow()
+            assertEquals("owner", session.read().state.getJSONObject("fixtureReorder").getString("profileId"))
+        }
+    }
+
+    @Test fun `addon viewer cannot migrate to another mount with the same account and profile ids`() = runBlocking {
+        open().use { first ->
+            open().use { second ->
+                var active = first
+                val repo = NativeCatalogRepository { active }
+                val original = requireNotNull(repo.addonViewers().first())
+                active = second
+                assertFalse(original.isCurrent())
+                assertTrue(original.repo.applyAddonOrder(emptyList()).isFailure)
+                assertFalse(first.read().state.has("fixtureReorder"))
+                assertFalse(second.read().state.has("fixtureReorder"))
+            }
+        }
     }
 
     @Test fun `addon reorder updates owner override and shared child order never mutates account`() = runBlocking {

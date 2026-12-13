@@ -23,6 +23,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.R
+import com.vortx.android.data.AddonViewer
+import com.vortx.android.data.addonViewers
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,6 +64,14 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Modifier = Modifier) {
+    val viewer = remember(repo) { repo.addonViewers() }.collectAsStateWithLifecycle(initialValue = null).value
+    key(viewer) { PlaylistSettings(viewer, onBack, modifier) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlaylistSettings(viewer: AddonViewer?, onBack: () -> Unit, modifier: Modifier) {
+    val canEdit = viewer?.mainOwnerDigest != null && viewer.canEdit && viewer.isCurrent()
     val appContext = LocalContext.current.applicationContext
 
     val scope = rememberCoroutineScope()
@@ -87,18 +101,16 @@ fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var removingSlug by remember { mutableStateOf<String?>(null) }
 
-    fun cleanupActions() = iptvCleanupActions(repo)
+    fun cleanupActions() = iptvCleanupActions(requireNotNull(viewer))
 
     fun cleanupCoordinator() = IPTVCleanupCoordinator(IPTVPlaylists.cleanupStore(), cleanupActions())
 
-    LaunchedEffect(repo) {
+    LaunchedEffect(viewer) {
         IPTVPlaylists.init(appContext)
-        val cleaned = cleanupCoordinator().resumeAll()
+        // A retained route can be rebound to a different viewer. Opening it is never a retry.
         refresh()
         if (cleanupJournalUnavailable) {
             errorMessage = "Playlist cleanup data could not be read. Nothing was changed."
-        } else if (!cleaned) {
-            errorMessage = "A previous playlist cleanup still needs attention. Retry it below."
         }
     }
 
@@ -114,6 +126,7 @@ fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
     }
 
     fun submit() {
+        if (!canEdit || viewer == null || !viewer.isCurrent()) return
         errorMessage = null
         isWorking = true
         val chosen = kind
@@ -121,6 +134,7 @@ fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
         val trimmedEpg = xmltvUrl.trim().ifEmpty { null }
         scope.launch {
             try {
+                if (!viewer.isCurrent()) return@launch
                 val result: Result<IPTVRegistration>
                 val credentials: IPTVCredentials
                 when (chosen) {
@@ -155,7 +169,7 @@ fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                 when (
                     val outcome = IPTVAddCoordinator(
                         store = IPTVPlaylists.cleanupStore(),
-                        installAddon = repo::installAddon,
+                        installAddon = viewer.repo::installAddon,
                         cleanupActions = cleanupActions(),
                     ).complete(
                         registration = registration,
@@ -195,14 +209,24 @@ fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
     }
 
     fun remove(playlist: IPTVPlaylist) {
+        if (!canEdit || viewer == null || !viewer.isCurrent()) return
         removingSlug = playlist.id
         scope.launch {
             try {
+                if (!viewer.isCurrent()) return@launch
                 errorMessage = null
+                val installed = viewer.repo.installedAddons().getOrNull()
+                    ?.singleOrNull { it.transportUrl == playlist.transportUrl }
+                if (!viewer.isCurrent()) return@launch
+                if (installed == null || installed.isProtected) {
+                    errorMessage = "This playlist could not be matched to an installed add-on on Main. Nothing changed."
+                    return@launch
+                }
                 val pending = IPTVPendingCleanup(
                     slug = playlist.id,
                     transportUrl = playlist.transportUrl,
                     origin = IPTVCleanupOrigin.REMOVE,
+                    ownerDigest = viewer.mainOwnerDigest,
                 )
                 if (!IPTVPlaylists.beginCleanup(pending)) {
                     errorMessage = "Could not safely stage this removal. It is still installed. Try again."
@@ -223,9 +247,11 @@ fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
     }
 
     fun retryCleanup(cleanup: IPTVPendingCleanup) {
+        if (!canEdit || viewer == null || cleanup.ownerDigest != viewer.mainOwnerDigest || !viewer.isCurrent()) return
         removingSlug = cleanup.slug
         scope.launch {
             try {
+                if (!viewer.isCurrent()) return@launch
                 errorMessage = null
                 if (!cleanupCoordinator().resume(cleanup.slug)) {
                     errorMessage = "Could not finish playlist cleanup. Try again."
@@ -259,6 +285,11 @@ fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
+            if (!canEdit) {
+                Text(if (viewer == null) "Open Add-ons to check your account." else stringResource(R.string.iptv_main_profile))
+                if (viewer != null && playlists.isNotEmpty()) InstalledSection(playlists, null, false, null)
+                return@Column
+            }
             Text(
                 "Add an M3U playlist or an Xtream Codes login and its channels appear in your catalogs. Your " +
                     "details stay on this device and go only to VortX's converter over an encrypted connection. " +
@@ -275,9 +306,13 @@ fun IPTVSettingsScreen(repo: CatalogRepository, onBack: () -> Unit, modifier: Mo
                 )
             }
 
-            if (pendingCleanups.isNotEmpty()) {
+            val ownedCleanups = pendingCleanups.filter { it.ownerDigest != null && it.ownerDigest == viewer?.mainOwnerDigest }
+            if (pendingCleanups.any { it.ownerDigest == null }) {
+                Text(stringResource(R.string.iptv_cleanup_unverified), style = VortXTheme.type.body)
+            }
+            if (ownedCleanups.isNotEmpty()) {
                 PendingCleanupSection(
-                    cleanups = pendingCleanups,
+                    cleanups = ownedCleanups,
                     removingSlug = removingSlug,
                     onRetry = ::retryCleanup,
                 )
@@ -321,7 +356,7 @@ private fun InstalledSection(
     playlists: List<IPTVPlaylist>,
     removingSlug: String?,
     isWorking: Boolean,
-    onRemove: (IPTVPlaylist) -> Unit,
+    onRemove: ((IPTVPlaylist) -> Unit)?,
 ) {
     val colors = VortXTheme.colors
     SurfaceCard(modifier = Modifier.fillMaxWidth()) {
@@ -342,7 +377,7 @@ private fun InstalledSection(
                     }
                     if (removingSlug == playlist.id) {
                         CircularProgressIndicator(modifier = Modifier.size(20.dp), color = colors.accent)
-                    } else {
+                    } else if (onRemove != null) {
                         IconButton(onClick = { onRemove(playlist) }, enabled = !isWorking) {
                             Icon(VortXIcons.delete, contentDescription = "Remove ${playlist.name}", tint = colors.accent)
                         }

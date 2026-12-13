@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -45,9 +46,7 @@ import com.vortx.android.ui.viewmodel.AddonPairingViewModel
 /// hardened install path and shows its progress. Shared by phone + TV entry points.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AddonPairingScreen(viewModel: AddonPairingViewModel, onBack: () -> Unit, modifier: Modifier = Modifier) {
-    val state by viewModel.state.collectAsStateWithLifecycle()
-
+fun AddonPairingScreen(viewModel: AddonPairingViewModel, viewerToken: Any, onBack: () -> Unit, modifier: Modifier = Modifier) {
     Column(modifier = modifier.fillMaxSize()) {
         TopAppBar(
             title = { Text("Install by QR", style = VortXTheme.type.screenTitle) },
@@ -55,8 +54,24 @@ fun AddonPairingScreen(viewModel: AddonPairingViewModel, onBack: () -> Unit, mod
                 IconButton(onClick = onBack) { Icon(VortXIcons.back, contentDescription = "Back") }
             },
         )
-        AddonPairingContent(state = state, onRetry = viewModel::start, modifier = Modifier.fillMaxSize())
+        AddonPairingSession(viewModel, viewerToken, Modifier.fillMaxSize())
     }
+}
+
+/** Only a visible, explicitly requested pairing for the original viewer may own a relay session. */
+@Composable
+internal fun AddonPairingSession(viewModel: AddonPairingViewModel, viewerToken: Any?, modifier: Modifier) {
+    val viewer = viewModel.viewer.collectAsStateWithLifecycle().value
+    if (viewer?.canEdit != true || viewerToken == null || viewer.token !== viewerToken || !viewer.isCurrent()) {
+        Text("Return to Add-ons to start pairing from a profile that manages its own add-ons.")
+        return
+    }
+    DisposableEffect(viewModel, viewer) {
+        viewModel.start(viewer)
+        onDispose { viewModel.stop(viewer) }
+    }
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    AddonPairingContent(state = state, onRetry = { viewModel.start(viewer) }, modifier = modifier)
 }
 
 /// The pairing body, without app-bar chrome, so a TV host can drop it into its own focus scaffold.

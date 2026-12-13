@@ -3,6 +3,8 @@ package com.vortx.android.ui.viewmodel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.data.AddonViewer
+import com.vortx.android.data.addonViewers
 import com.vortx.android.data.CommunityAddonStore
 import com.vortx.android.engine.AddonHealthStore
 import com.vortx.android.model.StoreAddon
@@ -48,6 +50,7 @@ class AddonStoreViewModel(
     /// Transport URLs whose install is in flight (the row shows "Installing…").
     private val _installing = MutableStateFlow<Set<String>>(emptySet())
     val installing: StateFlow<Set<String>> = _installing.asStateFlow()
+    internal val viewer = repo.addonViewers().stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val health = healthStore.status
 
@@ -60,7 +63,15 @@ class AddonStoreViewModel(
     init {
         load()
         viewModelScope.launch {
-            repo.ctxUpdates().collect { refreshInstalled() }
+            viewer.collect {
+                _installing.value = emptySet()
+                _installed.value = emptySet()
+                _query.value = ""
+                if (it != null) refreshInstalled(it)
+            }
+        }
+        viewModelScope.launch {
+            repo.ctxUpdates().collect { viewer.value?.let { refreshInstalled(it) } }
         }
         // Probe the visible (filtered) rows as the query settles. The health store rate-limits non-forced
         // bulk refreshes, so this cannot burst; the probe set is capped so a 200-entry catalog never floods.
@@ -86,13 +97,15 @@ class AddonStoreViewModel(
 
     /// Install a store add-on through the engine (Apple `AddonStoreView.installStore`). The installed set
     /// re-reads from ctx after the engine confirms, flipping this row to Installed.
-    fun install(addon: StoreAddon) {
-        if (addon.transportUrl in _installing.value) return
+    internal fun install(addon: StoreAddon, expected: AddonViewer) {
+        if (!expected.canEdit || viewer.value !== expected || !expected.isCurrent() ||
+            addon.transportUrl in _installing.value || isInstalled(addon)) return
         _installing.value = _installing.value + addon.transportUrl
         viewModelScope.launch {
-            repo.installAddon(addon.transportUrl)
-            refreshInstalled()
-            _installing.value = _installing.value - addon.transportUrl
+            if (viewer.value !== expected || !expected.isCurrent()) return@launch
+            expected.repo.installAddon(addon.transportUrl)
+            refreshInstalled(expected)
+            if (viewer.value === expected) _installing.value = _installing.value - addon.transportUrl
         }
     }
 
@@ -107,9 +120,12 @@ class AddonStoreViewModel(
             if (trimmed.lowercase().endsWith("manifest.json")) trimmed else trimmed.trimEnd('/') + "/manifest.json"
         }
 
-    private suspend fun refreshInstalled() {
+    private suspend fun refreshInstalled(expected: AddonViewer) {
+        if (viewer.value !== expected || !expected.isCurrent()) return
         val addons = repo.installedAddons().getOrNull().orEmpty()
-        _installed.value = addons.map { normalize(it.transportUrl) }.toSet()
+        if (viewer.value === expected && expected.isCurrent()) {
+            _installed.value = addons.map { normalize(it.transportUrl) }.toSet()
+        }
     }
 
     private fun filter(state: StoreState, query: String): List<StoreAddon> {
