@@ -115,6 +115,17 @@ class MpvPrefetchHandoffWiringTest {
                 "                    fileStarted = finalTransportStarted)"))
     }
 
+    @Test fun `the kept-open end reaches the player's end-of-file guard through the same terminal gate as END_FILE eof`() {
+        val synth = player.substringAfter("private fun synthesizeKeptOpenEof(eofReached: Boolean) {").substringBefore("\n    }\n")
+        assertEquals("the synthesized end publishes once, through the terminal gate", 1,
+            Regex("terminalGate\\.onTerminal\\(").findAll(synth).count())
+        listOf("hasEnded", "_state", "onEnded", "positionMs").forEach {
+            assertFalse("the synthesized end never writes $it around the gate", synth.contains(it))
+        }
+        val terminal = player.substringAfter("override fun eventTerminal(event: MpvTerminalEvent) {").substringBefore("\n    }\n")
+        assertTrue("mpv's own END_FILE goes through the same gate", terminal.contains("val applied = terminalGate.onTerminal(event)"))
+    }
+
     @Test fun `mpv starting the appended entry by itself is removed, release forgets the handoff`() {
         val start = player.substringAfter("override fun eventStartFile(entryID: Long) {").substringBefore("\n        }\n")
         assertTrue(start.contains("removeUnexpectedPrefetchAdvance(entryID)"))
