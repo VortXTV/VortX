@@ -90,8 +90,22 @@ enum Issue240PlaybackFailureTests {
               rejectedCommand.contains("presentTerminalLoadFailure()")
                 && !rejectedCommand.contains("failedEpisodeResolutionID = nil"))
         let retry = section(player, from: "private func retryPlaybackByUser()", to: "private func viewerToggle()")
+        func retriesFailedEpisodeFirst(_ body: String) -> Bool {
+            let beforeReload = section(body, from: "private func retryPlaybackByUser()", to: "retryLoad()")
+            let branch = section(beforeReload, from: "if let target = failedEpisodeResolutionID {",
+                                 to: "localNNTPStallRecovery = .init()")
+            let denied = section(branch, from: "if !goToEpisode(target, origin: .retry) {", to: "}")
+            return denied.contains("presentTerminalLoadFailure()")
+                && branch.contains("}\n            return\n        }")
+                && !beforeReload.contains("failedEpisodeResolutionID = nil")
+        }
         check("manual retry resolves the failed episode before reloading any old URL",
-              retry.contains("if let target = failedEpisodeResolutionID") && retry.contains("goToEpisode(target)"))
+              retriesFailedEpisodeFirst(retry))
+        check("the retry guard rejects a lost target, automatic origin, fallthrough or premature reload",
+              !retriesFailedEpisodeFirst(retry.replacingOccurrences(of: "goToEpisode(target,", with: "goToEpisode(other,"))
+                && !retriesFailedEpisodeFirst(retry.replacingOccurrences(of: "origin: .retry", with: "origin: .automatic"))
+                && !retriesFailedEpisodeFirst(retry.replacingOccurrences(of: "return", with: ""))
+                && !retriesFailedEpisodeFirst(retry.replacingOccurrences(of: "if let target =", with: "retryLoad()\n        if let target =")))
         let deadline = section(player, from: "private func armEpisodeResolutionDeadline(", to: "private func admitEpisodeResolutionIfCurrent(")
         check("resolver timeout preserves its exact target", deadline.contains("failedEpisodeResolutionID = owner.videoID"))
         let replacement = section(player, from: "private func resetRuntimeForIssuedSourceSwitch(",
