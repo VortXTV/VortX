@@ -15,8 +15,15 @@ struct TVSourceRowBadgeLine: View {
     let release: String?
     let compact: Bool
 
+    @Environment(\.sourceBadgePalette) private var palette
+
     var body: some View {
-        if compact {
+        if let palette {
+            SourceBadgeLines(row: SourceBadgeRow(quality: facts.quality, addon: addon, torrent: isTorrent,
+                cached: facts.showsCached, pills: facts.pills, facts: facts.facts,
+                device: compact ? "appleTvCompact" : "appleTv", release: release, languageCodes: facts.languageCodes),
+                palette: palette, pinned: pinned, lastPlayed: lastPlayed)
+        } else if compact {
             HStack(spacing: 8) { pills(withFacts: false) }
         } else {
             // Pills and facts share one line when they fit; otherwise the facts take their own line under

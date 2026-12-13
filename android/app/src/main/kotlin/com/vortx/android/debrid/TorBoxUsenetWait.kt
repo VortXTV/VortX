@@ -229,6 +229,9 @@ internal class TorBoxUsenetWaitBoard {
 
     fun isWaiting(key: String, owner: String): Boolean = status(key, owner) is Status.Waiting
 
+    /** True while [token]'s wait is the one kept for [key], so an older play never touches a newer wait. */
+    fun holds(key: String, token: TorBoxUsenetWaitToken): Boolean = state.value[key]?.token === token
+
     /**
      * Starts waiting for one release on [owner]'s behalf and returns the wait to hand to the resolver. A wait already
      * running for the same release is replaced: one wait per release on this device. One account uses a device at a

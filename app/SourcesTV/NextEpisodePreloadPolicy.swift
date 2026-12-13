@@ -179,6 +179,19 @@ struct NextEpisodePreloadPolicy: Equatable {
         return true
     }
 
+    /// The ready value outlived the prepared-value limit (thirty minutes, `PreparedEpisodeAttemptPolicy`): the
+    /// viewer paused, or the box slept. It is never consumed. Exactly one replacement attempt is reopened, the
+    /// credits attempt, so a long pause re-prepares once, close to when the value is used, and never per tick.
+    @discardableResult
+    mutating func preparedValueExpired(for requestedTarget: Target) -> Bool {
+        guard target == requestedTarget, ready, activeAttempt == nil else { return false }
+        ready = false
+        regularAttempts = Self.maxRegularAttempts
+        nearCreditsAttempted = false
+        nextRetryAt = nil
+        return true
+    }
+
     func accepts(_ attempt: Attempt) -> Bool {
         target == attempt.target && activeAttempt == attempt
     }

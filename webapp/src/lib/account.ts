@@ -6,6 +6,7 @@
 //   - an account-scoped journal of explicit edits, ACKed only after serialized successful writes.
 // vault.ts owns session persistence and encrypted transport. Journals carry no session/key/socket URL.
 
+import { BADGE_DEFAULTS, BADGE_KEYS } from "./sourceBadgeSettings";
 import { clearSession, validateSession, migrateSession, sessionOwner, startSessionAuthority, onSessionAuthority, captureSessionOwnership, completeAuthAttempt, fetchSync, connectSyncSocket, mutateSyncDoc, SyncUpgradeRequiredError, SyncSessionExpiredError, type Session, type AuthAttempt, type AuthResult } from "./vault";
 import {
   mergeInstalledAddons,
@@ -31,6 +32,7 @@ import {
 } from "./store";
 import {
   mergeSyncedProfiles,
+  bindBadgeAccount,
   profiles as localProfiles,
   activeProfileId,
   isOwnerProfile,
@@ -201,7 +203,7 @@ function rosterFromDoc(vortx: Record<string, unknown>, doc: Record<string, unkno
     .map((p, i) => {
       const st = p.settings && typeof p.settings === "object" ? (p.settings as Record<string, unknown>) : {};
       const avatar = typeof st.avatar === "string" && st.avatar.trim() ? st.avatar.trim() : undefined;
-      return { id: String(p.id), name: String(p.name ?? `Profile ${i + 1}`), main: !!p.main || i === 0, avatar };
+      return { id: String(p.id), name: String(p.name ?? `Profile ${i + 1}`), main: !!p.main || i === 0, avatar, kids: st.isKids === true };
     });
   const mains = roster.filter((p) => p.main);
   if (mains.length > 1) {
@@ -221,8 +223,10 @@ function rosterFromDoc(vortx: Record<string, unknown>, doc: Record<string, unkno
       if (tombIds.has(id)) continue;
       if (e.deleted) { byId.delete(id); continue; }
       const base = byId.get(id);
-      if (base) byId.set(id, { ...base, name: typeof e.name === "string" && e.name ? e.name : base.name });
-      else byId.set(id, { id, name: String(e.name ?? "Profile"), main: false });
+      const settings = e.settings as Record<string, unknown> | undefined;
+      const kids = typeof settings?.isKids === "boolean" ? settings.isKids : base?.kids;
+      if (base) byId.set(id, { ...base, kids, name: typeof e.name === "string" && e.name ? e.name : base.name });
+      else byId.set(id, { id, name: String(e.name ?? "Profile"), main: false, kids });
     }
     roster = [...byId.values()];
   }
@@ -241,6 +245,7 @@ export function applySyncDoc(doc: Record<string, unknown> | null | undefined): b
 function applySyncDocument(doc: Record<string, unknown> | null | undefined): ProjectionOutcome {
   if (!doc || typeof doc !== "object") return "unavailable";
   discardTransferredIntents(settingsSyncState);
+  settingsSyncState.legacyBadgeProfile = false;
   if (Object.prototype.hasOwnProperty.call(doc, "nativeSync")) {
     try {
       const session = settingsSyncState.session;
@@ -262,6 +267,7 @@ function applySyncDocument(doc: Record<string, unknown> | null | undefined): Pro
   setNativeAccountProjection(null);
   setNativeProfiles("", null);
   withSuppressedUp(() => applySyncDocLocally(doc));
+  settingsSyncState.legacyBadgeProfile = mainProfileId(doc) !== null;
   return "applied";
 }
 
@@ -272,6 +278,19 @@ function nativeSettingsPatch(profile: NativeSyncProjection["profiles"][number]):
 function applyNativeProjection(view: NativeSyncProjection, doc: Record<string, unknown>): void {
   const changed = JSON.stringify(appliedNativeProjection) !== JSON.stringify(view);
   appliedNativeProjection = view;
+  // A legacy look edit cannot migrate into a native profile with a different binding.
+  // Keep its local profile snapshot and retire only the unsupported outbound fields.
+  let retiredBadges = false;
+  for (const key of BADGE_KEYS) {
+    if (!settingsSyncState.pendingKeys.delete(key)) continue;
+    settingsSyncState.nativeSettingKeys.delete(key);
+    delete settingsSyncState.nativeSettingBindings[key];
+    retiredBadges = true;
+  }
+  if (retiredBadges) {
+    if (!settingsSyncState.pendingKeys.size) settingsSyncState.pendingSettings = null;
+    persistIntents(settingsSyncState);
+  }
   setNativeAccountProjection(view, () => ({
     addons: Object.values(settingsSyncState.addonIntents).filter((intent) =>
       intent.profileId === view.ownerProfileId && view.profiles.find((profile) => profile.main)?.binding === intent.binding),
@@ -742,6 +761,7 @@ const NATIVE_HOST_SETTING_DEFAULTS: Partial<Settings> = { autoplayTrailers: true
 // them on an identity change prevents account A from remaining live while account B is still hydrating.
 // Settings absent here are device-local and intentionally survive the transition.
 const ACCOUNT_SCOPED_SETTING_DEFAULTS: Partial<Settings> = {
+  ...BADGE_DEFAULTS,
   accentID: "vortx",
   background: "warm",
   textScale: 1,
@@ -775,6 +795,7 @@ const ACCOUNT_READ_SETTING_DEFAULTS: Partial<Settings> = {
 };
 
 interface SettingsSyncState {
+  legacyBadgeProfile: boolean;
   session: Session | null;
   requiresStoredSession: boolean;
   ownsStoredSession: () => boolean;
@@ -1147,10 +1168,11 @@ function copySettings(settings: Settings): Settings {
   return { ...settings, sourceOrder: [...settings.sourceOrder] };
 }
 
-// profiles.ts deliberately owns only these six fields per profile. Every other Settings field is shared
+// profiles.ts owns these fields per profile. Every other Settings field is shared
 // account state even while an overlay is active.
 const PROFILE_SCOPED_SETTING_KEYS: readonly (keyof Settings)[] = [
   "accentID",
+  ...BADGE_KEYS,
   "background",
   "textScale",
   "audioLang",
@@ -1181,13 +1203,14 @@ function initialOwnerSettings(): Settings {
 function createSettingsSyncState(session: Session | null, ownerSnapshot?: Settings): SettingsSyncState {
   const requiresStoredSession = !!session && hasSessionDescriptor();
   const state: SettingsSyncState = {
+    legacyBadgeProfile: false,
     session,
     requiresStoredSession,
     ownsStoredSession: session ? captureStoredSession(session, requiresStoredSession) : () => true,
     suppressUpDepth: 0,
     pushTimer: undefined,
-    pendingKeys: new Set(),
-    nativeSettingKeys: new Set(),
+    pendingKeys: new Set<keyof Settings>(),
+    nativeSettingKeys: new Set<keyof Settings>(),
     nativeSettingBindings: {},
     retainedNativeSettings: {},
     pendingSettings: null,
@@ -1206,6 +1229,13 @@ settingsSyncState = createSettingsSyncState(null);
 
 function bindSettingsSyncState(session: Session | null): void {
   if (sameAccountScope(settingsSyncState.session, session)) {
+    // A missing session descriptor on reload can leave an account roster on disk.
+    // Clear only its badge choices. A genuinely local profile has no account digest.
+    if (!session && localProfiles()[0]?.badgeAccount) {
+      const badges = bindBadgeAccount(undefined);
+      withSuppressedUp(() => updateSettings(badges.active));
+      mergeOwnerSettings(badges.owner);
+    }
     if (!sameSession(settingsSyncState.session, session)) settingsSyncState.writeReconnectRequired = false;
     settingsSyncState.requiresStoredSession ||= !!session && hasSessionDescriptor();
     settingsSyncState.session = session;
@@ -1218,18 +1248,21 @@ function bindSettingsSyncState(session: Session | null): void {
   setNativeAccountProjection(null);
   setNativeProfiles("", null);
   releaseJournals(settingsSyncState);
+  const badges = bindBadgeAccount(session?.account.id);
   let resetSnapshot: Settings | undefined;
   withSuppressedUp(() => {
     resetSnapshot = updateSettings({
       ...ACCOUNT_SCOPED_SETTING_DEFAULTS,
       ...ACCOUNT_READ_SETTING_DEFAULTS,
+      ...badges.active,
       ...nativeHostReset,
       sourceOrder: [...(ACCOUNT_SCOPED_SETTING_DEFAULTS.sourceOrder ?? [])],
     });
   });
-  settingsSyncState = createSettingsSyncState(session, resetSnapshot);
+  settingsSyncState = createSettingsSyncState(session, { ...resetSnapshot!, ...badges.owner });
   if (session) {
-    withSuppressedUp(() => updateSettings(settingsSyncState.ownerSettingsSnapshot));
+    const active = isOwnerProfile(activeProfileId()) ? {} : badges.active;
+    withSuppressedUp(() => updateSettings({ ...settingsSyncState.ownerSettingsSnapshot, ...active }));
     scheduleIntentPush(settingsSyncState, 350);
   }
 }
@@ -1998,10 +2031,13 @@ onSettingsChange((next) => {
     : mergeOwnerSettings(sharedSettingsPatch(next));
   const changedKeys = changedSettingKeys(previousOwner, ownerNext);
   if (!changedKeys.length) {
-    return; // the overlay changed only one of its six profile-scoped fields
+    return; // the overlay changed only its profile-scoped fields
   }
   rememberOwnerSettings(ownerNext);
-  const syncableKeys = syncableSettingsKeys(changedKeys).filter((key) => !appliedNativeProjection || !PROFILE_SCOPED_SETTING_KEYS.includes(key));
+  const syncableKeys = syncableSettingsKeys(changedKeys).filter((key) => {
+    if (BADGE_KEYS.some(badge => badge === key)) return state.legacyBadgeProfile;
+    return !appliedNativeProjection || !PROFILE_SCOPED_SETTING_KEYS.includes(key);
+  });
   if (!syncableKeys.length) return;
   const session = currentSession();
   if (!session || state !== settingsSyncState || !sameSession(state.session, session)) return;

@@ -1,0 +1,134 @@
+{
+  "schemaVersion": 1,
+  "note": "Title language chips on Android. Codes are what the chips show, in order. Labels are checked separately. Apple's rules plus four Android rules: three letter codes fold into two letter ones where a two letter code exists (and keep their own code where none does), community counts fold regional codes into their base language, a language this device played is never dropped, and a claim both witnesses rule out is not brought back by the weak community mention that failed to save it.",
+  "cases": [
+    {
+      "name": "community weight leads, then the language name",
+      "claimedAudio": ["en", "fr"], "claimedSub": [],
+      "availability": {"audioLangs": {"ko": 30, "en": 12}, "subLangs": {"en": 40, "fr": 5, "es": 1}, "seenCount": 42},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["EN", "KO", "FR", "ES"]
+    },
+    {
+      "name": "eng and en are one language, pt-BR counts for pt",
+      "claimedAudio": ["en"], "claimedSub": [],
+      "availability": {"audioLangs": {"eng": 2, "pt-BR": 3}, "subLangs": {"pt": 1}, "seenCount": 6},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["PT", "EN"]
+    },
+    {
+      "name": "a name claim TMDB and the community both contradict is dropped",
+      "claimedAudio": ["en", "ko"], "claimedSub": [],
+      "availability": {"audioLangs": {"ko": 9}, "subLangs": {}, "seenCount": 9},
+      "tmdbSpoken": ["ko"], "minSeen": 1, "limit": 8,
+      "expected": ["KO"]
+    },
+    {
+      "name": "no TMDB answer never drops a claim",
+      "claimedAudio": ["en", "ko"], "claimedSub": [],
+      "availability": {"audioLangs": {"ko": 9}, "subLangs": {}, "seenCount": 9},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["KO", "EN"]
+    },
+    {
+      "name": "no community answer never drops a claim",
+      "claimedAudio": ["ko", "en"], "claimedSub": [],
+      "availability": null,
+      "tmdbSpoken": ["ko"], "minSeen": 1, "limit": 8,
+      "expected": ["EN", "KO"]
+    },
+    {
+      "name": "community corroboration keeps a claim TMDB does not list",
+      "claimedAudio": ["en", "ko"], "claimedSub": [],
+      "availability": {"audioLangs": {"ko": 9, "en": 2}, "subLangs": {}, "seenCount": 11},
+      "tmdbSpoken": ["ko"], "minSeen": 1, "limit": 8,
+      "expected": ["KO", "EN"]
+    },
+    {
+      "name": "corroboration below the floor does not save a contradicted claim",
+      "claimedAudio": ["en", "ko"], "claimedSub": [],
+      "availability": {"audioLangs": {"ko": 9, "en": 2}, "subLangs": {}, "seenCount": 11},
+      "tmdbSpoken": ["ko"], "minSeen": 3, "limit": 8,
+      "expected": ["KO"]
+    },
+    {
+      "name": "subtitle claims are never dropped",
+      "claimedAudio": [], "claimedSub": ["en"],
+      "availability": {"audioLangs": {"ko": 9}, "subLangs": {}, "seenCount": 9},
+      "tmdbSpoken": ["ko"], "minSeen": 1, "limit": 8,
+      "expected": ["KO", "EN"]
+    },
+    {
+      "name": "a dropped audio claim still shows when the subtitles claim it",
+      "claimedAudio": ["en", "ko"], "claimedSub": ["en"],
+      "availability": {"audioLangs": {"ko": 9}, "subLangs": {}, "seenCount": 9},
+      "tmdbSpoken": ["ko"], "minSeen": 1, "limit": 8,
+      "expected": ["KO", "EN"]
+    },
+    {
+      "name": "a language this device played is never dropped",
+      "claimedAudio": [], "claimedSub": [],
+      "verifiedAudio": ["eng"], "verifiedSub": [],
+      "availability": {"audioLangs": {"ko": 9}, "subLangs": {}, "seenCount": 9},
+      "tmdbSpoken": ["ko"], "minSeen": 1, "limit": 8,
+      "expected": ["KO", "EN"]
+    },
+    {
+      "name": "a played file's subtitles still show when its audio claim is dropped",
+      "claimedAudio": ["en"], "claimedSub": [],
+      "verifiedAudio": ["ja"], "verifiedSub": ["en"],
+      "availability": {"audioLangs": {"ja": 3}, "subLangs": {}, "seenCount": 3},
+      "tmdbSpoken": ["ja"], "minSeen": 1, "limit": 8,
+      "expected": ["JA", "EN"]
+    },
+    {
+      "name": "undetermined and mixed codes say nothing",
+      "claimedAudio": ["und"], "claimedSub": [""],
+      "availability": {"audioLangs": {"unknown": 5, "mul": 2, "en": 1}, "subLangs": {"zxx": 4}, "seenCount": 12},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["EN"]
+    },
+    {
+      "name": "the limit keeps the strongest",
+      "claimedAudio": [], "claimedSub": [],
+      "availability": {"audioLangs": {"en": 5, "fr": 4, "de": 3, "es": 2, "it": 1}, "subLangs": {}, "seenCount": 15},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 3,
+      "expected": ["EN", "FR", "DE"]
+    },
+    {
+      "name": "three letter codes the shared table lacks keep their own language",
+      "claimedAudio": [], "claimedSub": [],
+      "availability": {"audioLangs": {"tat": 3, "yue": 2, "cmn": 1}, "subLangs": {}, "seenCount": 6},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["TT", "YUE", "CMN"]
+    },
+    {
+      "name": "a three letter code and its two letter code are one language",
+      "claimedAudio": ["ta"], "claimedSub": [],
+      "availability": {"audioLangs": {"tam": 2, "jav": 1}, "subLangs": {"fre": 1, "fr": 1}, "seenCount": 5},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["FR", "TA", "JV"]
+    },
+    {
+      "name": "a Tatar count never props up a Tamil claim",
+      "claimedAudio": ["ta"], "claimedSub": [],
+      "availability": {"audioLangs": {"tat": 9}, "subLangs": {}, "seenCount": 9},
+      "tmdbSpoken": ["tt"], "minSeen": 1, "limit": 8,
+      "expected": ["TT"]
+    },
+    {
+      "name": "the old and new codes for Hebrew are one language",
+      "claimedAudio": [], "claimedSub": ["iw"],
+      "availability": {"audioLangs": {"heb": 2}, "subLangs": {"he": 1}, "seenCount": 3},
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": ["HE"]
+    },
+    {
+      "name": "nothing known, nothing shown",
+      "claimedAudio": [], "claimedSub": [],
+      "availability": null,
+      "tmdbSpoken": null, "minSeen": 1, "limit": 8,
+      "expected": []
+    }
+  ]
+}

@@ -17,6 +17,8 @@ registerHooks({ resolve(specifier, context, next) {
 const ranking = await import("./streamRanking.ts");
 const fixture = JSON.parse(readFileSync(new URL("../../../test/fixtures/source-row-facts-v1.json", import.meta.url), "utf8"));
 const viewer = fixture.conventions.viewerAudioLanguages[0];
+/** The viewer's languages for one case, in the viewer's order: its own list when given, else the conventions'. */
+const viewerOf = (c) => c.viewerAudioLanguages ?? fixture.conventions.viewerAudioLanguages;
 const webCases = fixture.cases.filter((c) => c.platforms.includes("web"));
 const byId = (id) => fixture.cases.find((c) => c.id === id);
 
@@ -24,7 +26,7 @@ const byId = (id) => fixture.cases.find((c) => c.id === id);
 function mismatches(read, want) {
   const bad = [];
   for (const c of webCases) {
-    const got = read(c.stream);
+    const got = read(c.stream, c);
     const expected = want(c.expect);
     if (!isDeepStrictEqual(got, expected)) bad.push(`${c.id}: got ${JSON.stringify(got)} want ${JSON.stringify(expected)}`);
   }
@@ -39,7 +41,7 @@ function expectEveryCase(field, read, want) {
 test("the shared fixture is the version this runner reads", () => {
   assert.equal(fixture.schemaVersion, 1);
   assert.equal(fixture.conventions.factsSeparator, " · ");
-  assert.equal(webCases.length, 53);
+  assert.equal(webCases.length, 67);
   assert.ok(!webCases.some((c) => c.stream.vortxProvider), "the web has no media server rows");
 });
 
@@ -57,17 +59,17 @@ test("flavour tags read DVHDR, BL+RPU, HDR10P, DTS-HD MA, DD5.1 and AVC, and a s
 });
 
 test("the row pills are the quality, then up to two ranges, then the audio or a plain junk word", () => {
-  expectEveryCase("quality pill", (s) => ranking.rowFacts(s, viewer).quality, (e) => e.qualityPill);
-  expectEveryCase("trailing pills", (s) => ranking.rowFacts(s, viewer).pills, (e) => e.trailingPills);
+  expectEveryCase("quality pill", (s, c) => ranking.rowFacts(s, viewerOf(c)).quality, (e) => e.qualityPill);
+  expectEveryCase("trailing pills", (s, c) => ranking.rowFacts(s, viewerOf(c)).pills, (e) => e.trailingPills);
 });
 
 test("the facts line holds class, codec, size, seeders on torrents and the advertised languages, viewer first", () => {
-  expectEveryCase("facts", (s) => ranking.rowFacts(s, viewer).facts, (e) => e.facts);
-  expectEveryCase("factsLine", (s) => ranking.rowFacts(s, viewer).factsLine, (e) => e.factsLine);
+  expectEveryCase("facts", (s, c) => ranking.rowFacts(s, viewerOf(c)).facts, (e) => e.facts);
+  expectEveryCase("factsLine", (s, c) => ranking.rowFacts(s, viewerOf(c)).factsLine, (e) => e.factsLine);
 });
 
 test("the row shows CACHED only from the add-on's cache markers or a plain link", () => {
-  expectEveryCase("showsCached", (s) => ranking.rowFacts(s, viewer).showsCached, (e) => e.showsCached);
+  expectEveryCase("showsCached", (s, c) => ranking.rowFacts(s, viewerOf(c)).showsCached, (e) => e.showsCached);
 });
 
 test("display seeders read seeds without a colon only before peers or leechers, capped at a million", () => {

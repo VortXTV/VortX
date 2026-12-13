@@ -802,6 +802,40 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(hostJournal(s).length, 0); assert.equal(server.puts.length, 3);
   });
 
+  await t.test("a verified legacy profile accepts all three badge fields beside its accent", async () => {
+    await clean();
+    const s = makeSession(), server = await serverFor(s, legacyDoc("ocean"));
+    await admit(vault, s, account);
+    stop = account.startAccountSync();
+    await until(() => account.accountSyncStatus().appliedVersion === 20, "legacy profile loaded");
+    const chosen = { "vortx.streams.badgeStyle": "tinted", "vortx.streams.badgeStyleChooserSeen": true,
+      "vortx.streams.badgeTints": '{"range":"#456789"}' };
+    settings.updateSettings(chosen);
+    await advance(900);
+    const saved = (await server.read()).profileEdits.roster[0].settings;
+    assert.deepEqual(saved, { ...legacyDoc("ocean").vortx.profiles[0].settings, ...chosen });
+    assert.equal(journalsFor(s).length, 0);
+  });
+
+  await t.test("badge choices never enter native events, including before the first profile projection", async () => {
+    await clean();
+    const s = makeSession(), doc = playbackDoc(s), server = await serverFor(s, doc);
+    await admit(vault, s, account);
+    const chosen = { "vortx.streams.badgeStyle": "plain", "vortx.streams.badgeStyleChooserSeen": true };
+    settings.updateSettings(chosen);
+    assert.equal(journalsFor(s).length, 0, "an unbound badge choice cannot poison the native sync journal");
+    stop = account.startAccountSync();
+    await until(() => account.accountSyncStatus().appliedVersion === 20, "native profile loaded");
+    profiles.setActiveProfile(doc.nativeSync.ownerProfileId);
+    settings.updateSettings({ ...chosen, "vortx.streams.badgeTints": '{"audio":"#223344"}' });
+    await advance(900);
+    assert.equal(server.puts.length, 0);
+    assert.equal(journalsFor(s).length, 0);
+    settings.updateSettings({ accentID: "royal" });
+    await advance(900);
+    assert.deepEqual((await server.read()).profileEditEvents.events[0].roster[0].settings, { accent: "royal" });
+  });
+
   await t.test("six-field native look event remains pending after publication and retires only exact paired native receipt", async () => {
     await clean(); const s = makeSession(), doc = playbackDoc(s), server = await startNative(s, doc), owner = doc.nativeSync.ownerProfileId;
     settings.updateSettings({ accentID: "royal", background: "oled", textScale: 1.15, audioLang: "fr", subtitleLang: "es", subtitlesMode: "off" });

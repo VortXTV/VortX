@@ -1,6 +1,7 @@
 import type { Addon, MetaItem } from "./types";
 import { CINEMETA_URL, loadAddon } from "./addon";
-import { activeScope, activeProfileId } from "./profiles";
+import * as profileStore from "./profiles";
+import { BADGE_KEYS } from "./sourceBadgeSettings";
 import { nativeAddonIdentity, type NativeSyncProjection } from "./nativeSyncProjection";
 import {
   canonicalPlaybackIdentity,
@@ -22,7 +23,7 @@ export function setNativeAccountProjection(view: NativeSyncProjection | null, pe
 }
 export function blockNativeAccountProjection(scope: string): void { nativeBlockedScope = scope; }
 function nativeProfile() {
-  return nativeProjection?.profiles.find((profile) => profile.id === activeProfileId()) ?? null;
+  return nativeProjection?.profiles.find((profile) => profile.id === profileStore.activeProfileId()) ?? null;
 }
 function nativeKey(base: string): string {
   const profile = nativeProfile();
@@ -69,7 +70,7 @@ export function setAccountWatchlist(item: MetaItem, added: boolean): boolean {
 function scopedKey(base: string): string {
   if (nativeBlockedScope) return `${base}.blocked.${encodeURIComponent(nativeBlockedScope)}`;
   if (nativeProjection) return nativeKey(base);
-  const scope = activeScope();
+  const scope = profileStore.activeScope();
   return scope ? `${base}.${scope}` : base;
 }
 
@@ -950,6 +951,8 @@ export function exportBackup(): string {
       app: "vortx-web",
       version: 1,
       redactedKeys,
+      badgeProfiles: settings && typeof settings === "object" && BADGE_KEYS.some(key => key in settings)
+        ? profileStore.backupBadgeLooks() : undefined,
       note: "Keep this file private: add-on URLs can contain your debrid keys. Metadata API keys are redacted; re-add them after restoring.",
       data,
     },
@@ -991,12 +994,20 @@ export function importBackup(json: string): boolean {
   const touched: { key: string; previous: string | null; next: string }[] = [];
   try {
     if (json.length > 5_000_000) return false; // 5 MB sanity cap
-    const parsed = JSON.parse(json) as { data?: Record<string, unknown> };
+    const parsed = JSON.parse(json) as { data?: Record<string, unknown>; badgeProfiles?: unknown };
     const data = parsed?.data;
     if (!data || typeof data !== "object" || Array.isArray(data)) return false;
     const keys = BACKUP_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(data, key));
     if (!keys.length || keys.some((key) => !validBackupValue(key, data[key]))) return false;
-    const changes = keys.map((key) => ({ key, previous: localStorage.getItem(key), next: JSON.stringify(data[key]) }));
+    const settings = data["vortx.web.settings.v1"];
+    const writes: Record<string, string> = {};
+    if (settings && typeof settings === "object") {
+      const plan = profileStore.planBadgeRestore(parsed.badgeProfiles);
+      Object.assign(settings, plan.active);
+      Object.assign(writes, plan.writes);
+    }
+    for (const key of keys) writes[key] = JSON.stringify(data[key]);
+    const changes = Object.entries(writes).map(([key, next]) => ({ key, previous: localStorage.getItem(key), next }));
     for (const change of changes) {
       touched.push(change);
       localStorage.setItem(change.key, change.next);

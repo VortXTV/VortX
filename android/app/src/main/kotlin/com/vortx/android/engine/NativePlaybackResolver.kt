@@ -4,6 +4,7 @@ import android.content.Context
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.debrid.TorBoxUsenetWaitElement
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
@@ -108,11 +109,14 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
             direct != null -> direct
             source.isUsenet -> {
                 val target = source.usenetResolveTarget(episode)
+                // The viewer's TorBox wait, handed down by the detail page; only a tapped source ever reads it.
+                val tappedWait = if (permitsUsenetFallbackCreate) currentCoroutineContext()[TorBoxUsenetWaitElement]?.wait else null
                 val result = try {
                     coordinator.resolvePlaybackRef(DebridCoordinator.DebridCandidate(nzbUrl = target.nzbUrl,
                         nzbUrls = target.nzbUrls, usenetServers = target.servers,
                         usenetKnownHash = target.knownHash, fileMustInclude = target.fileMustInclude, fileIdx = target.fileIdx), target.episode,
-                        playbackIsCurrent = isCurrent, playbackLifetimeIsCurrent = playbackIsCurrent,
+                        playbackIsCurrent = isCurrent, usenetWait = tappedWait,
+                        playbackLifetimeIsCurrent = playbackIsCurrent,
                         permitsUsenetFallbackCreate = permitsUsenetFallbackCreate)
                 } catch (cancel: CancellationException) { throw cancel }
                 catch (error: Exception) { throw usenetPlaybackFailure(error) }

@@ -704,6 +704,13 @@ class HomeViewModel internal constructor(
         }
     }
 
+    /** A collected row list may still belong to the previous viewer during an account or profile change. */
+    internal fun ownsAmbientRows(rows: List<Catalog>, profileId: String): Boolean {
+        val owner = renderedOwner ?: return false
+        return (_state.value as? UiState.Success)?.data === rows && continueWatchingOwnerIsKnown(owner, profileId) &&
+            owner == repo.continueWatchingOwner()
+    }
+
     internal fun localContinueWatchingResume(item: MetaItem, renderedDownloadId: String? = null): MetaItem? {
         val ownerToken = com.vortx.android.player.PlaybackOwnerEpoch.capture() ?: return null
         val original = currentContinueWatchingPermit()

@@ -1,0 +1,704 @@
+{
+  "version": 1,
+  "about": "Shared MDBList user list vectors for Apple, Android and web. Shapes follow the public MDBList API reference at api.mdblist.com/docs (OpenAPI schema at /schema/?format=json), read on 2026-12-13: GET /lists/user returns an array of lists (id, name, slug, items, likes); GET /lists/{listid}/items returns movies and shows arrays with cursor paging (pagination.next_cursor, pagination.has_more and the X-Has-More header); successful responses carry X-RateLimit-Limit, X-RateLimit-Remaining and X-RateLimit-Reset; errors are {error} with 401 for a missing or invalid key and 429 for the daily or five minute limit. Every value here is synthetic.",
+  "host": "api.mdblist.com",
+  "shownListsKey": "vortx.mdblist.shownLists",
+  "maxShownLists": 10,
+  "itemCap": 150,
+  "maxPages": 10,
+  "rowIDPrefix": "imported:mdblist:list:",
+  "myLists": {
+    "status": 200,
+    "headers": {
+      "X-RateLimit-Limit": "1000",
+      "X-RateLimit-Remaining": "873",
+      "X-RateLimit-Reset": "1765670400"
+    },
+    "body": [
+      {
+        "id": 101,
+        "name": "Weekend films",
+        "slug": "weekend-films",
+        "items": 42,
+        "likes": 3,
+        "ranked": 0,
+        "private": false,
+        "mediatype": "movie",
+        "user_name": "sample-viewer"
+      },
+      {
+        "id": 102,
+        "name": "  Comfort shows  ",
+        "slug": "comfort-shows",
+        "items": 2345,
+        "likes": 0,
+        "private": true
+      },
+      {
+        "id": 103,
+        "name": "",
+        "slug": "nameless",
+        "items": 4
+      },
+      {
+        "name": "No id",
+        "slug": "no-id",
+        "items": 1
+      },
+      {
+        "id": "104",
+        "name": "Numeric string id",
+        "slug": "string-id",
+        "items": "7"
+      },
+      {
+        "id": 105,
+        "name": "Empty list",
+        "slug": "empty-list",
+        "items": 0
+      },
+      {
+        "id": -5,
+        "name": "Negative id",
+        "slug": "negative",
+        "items": 1
+      },
+      "not a list"
+    ],
+    "expected": [
+      {
+        "id": 101,
+        "name": "Weekend films",
+        "slug": "weekend-films",
+        "itemCount": 42,
+        "isPrivate": false,
+        "owner": "sample-viewer"
+      },
+      {
+        "id": 102,
+        "name": "Comfort shows",
+        "slug": "comfort-shows",
+        "itemCount": 2345,
+        "isPrivate": true,
+        "owner": null
+      },
+      {
+        "id": 104,
+        "name": "Numeric string id",
+        "slug": "string-id",
+        "itemCount": 7,
+        "isPrivate": true,
+        "owner": null
+      },
+      {
+        "id": 105,
+        "name": "Empty list",
+        "slug": "empty-list",
+        "itemCount": 0,
+        "isPrivate": true,
+        "owner": null
+      }
+    ],
+    "expectedQuota": {
+      "limit": 1000,
+      "remaining": 873,
+      "resetEpochSeconds": 1765670400
+    },
+    "expectedRequest": {
+      "path": "/lists/user",
+      "query": {
+        "apikey": "KEY"
+      }
+    }
+  },
+  "items": {
+    "listID": 101,
+    "cap": 150,
+    "pages": [
+      {
+        "status": 200,
+        "headers": {
+          "X-RateLimit-Limit": "1000",
+          "X-RateLimit-Remaining": "872",
+          "X-RateLimit-Reset": "1765670400",
+          "X-Has-More": "true"
+        },
+        "body": {
+          "movies": [
+            {
+              "id": 917496,
+              "rank": 1,
+              "adult": 0,
+              "title": "Synthetic Film One",
+              "imdb_id": "tt2049403",
+              "tvdb_id": null,
+              "ids": {
+                "mdblist": "m917496",
+                "imdb": "tt2049403",
+                "tmdb": 917496,
+                "tvdb": null
+              },
+              "language": "en",
+              "mediatype": "movie",
+              "release_year": 2024
+            },
+            {
+              "id": 5001,
+              "rank": 3,
+              "adult": 1,
+              "title": "Adult entry",
+              "imdb_id": "tt0000001",
+              "mediatype": "movie",
+              "release_year": 2001
+            },
+            {
+              "id": 5002,
+              "rank": 4,
+              "adult": 0,
+              "title": "Only a TMDB id",
+              "imdb_id": null,
+              "ids": {
+                "tmdb": 5002
+              },
+              "mediatype": "movie",
+              "release_year": 1999
+            }
+          ],
+          "shows": [
+            {
+              "id": 258902,
+              "rank": 2,
+              "adult": 0,
+              "title": "Synthetic Show",
+              "imdb_id": "tt20782190",
+              "tvdb_id": 421968,
+              "mediatype": "show",
+              "release_year": 2024
+            }
+          ],
+          "seasons": [
+            {
+              "id": 1,
+              "rank": 5,
+              "title": "A season",
+              "mediatype": "season"
+            }
+          ],
+          "pagination": {
+            "has_more": true,
+            "next_cursor": "cursor-2"
+          }
+        }
+      },
+      {
+        "status": 200,
+        "headers": {
+          "X-RateLimit-Limit": "1000",
+          "X-RateLimit-Remaining": "871",
+          "X-RateLimit-Reset": "1765670400",
+          "X-Has-More": "false"
+        },
+        "body": {
+          "movies": [
+            {
+              "id": 6001,
+              "rank": 6,
+              "adult": 0,
+              "title": "Bad imdb",
+              "imdb_id": "nm123",
+              "ids": {
+                "imdb": "tt7654321"
+              },
+              "mediatype": "movie",
+              "release_year": 2010
+            },
+            {
+              "rank": 7,
+              "adult": false,
+              "title": "",
+              "imdb_id": "",
+              "mediatype": "movie"
+            }
+          ],
+          "shows": [],
+          "pagination": {
+            "has_more": false
+          }
+        }
+      }
+    ],
+    "expectedRequests": [
+      {
+        "path": "/lists/101/items",
+        "query": {
+          "apikey": "KEY",
+          "limit": "150"
+        }
+      },
+      {
+        "path": "/lists/101/items",
+        "query": {
+          "apikey": "KEY",
+          "limit": "150",
+          "cursor": "cursor-2"
+        }
+      }
+    ],
+    "expectedEntries": [
+      {
+        "imdb": "tt2049403",
+        "tmdb": 917496,
+        "type": "movie",
+        "title": "Synthetic Film One",
+        "year": 2024
+      },
+      {
+        "imdb": "tt20782190",
+        "tmdb": 258902,
+        "type": "series",
+        "title": "Synthetic Show",
+        "year": 2024
+      },
+      {
+        "imdb": null,
+        "tmdb": 5002,
+        "type": "movie",
+        "title": "Only a TMDB id",
+        "year": 1999
+      },
+      {
+        "imdb": "tt7654321",
+        "tmdb": 6001,
+        "type": "movie",
+        "title": "Bad imdb",
+        "year": 2010
+      }
+    ],
+    "expectedQuota": {
+      "limit": 1000,
+      "remaining": 871,
+      "resetEpochSeconds": 1765670400
+    },
+    "capCase": {
+      "cap": 2,
+      "expectedCount": 2,
+      "expectedRequestCount": 1
+    },
+    "unifiedArrayPage": {
+      "status": 200,
+      "headers": {
+        "X-Has-More": "false"
+      },
+      "body": [
+        {
+          "id": 7001,
+          "rank": 2,
+          "title": "Second",
+          "imdb_id": "tt7000002",
+          "mediatype": "show",
+          "release_year": 2019
+        },
+        {
+          "id": 7000,
+          "rank": 1,
+          "title": "First",
+          "imdb_id": "tt7000001",
+          "mediatype": "movie",
+          "release_year": 2018
+        }
+      ],
+      "expectedImdbOrder": [
+        "tt7000001",
+        "tt7000002"
+      ]
+    }
+  },
+  "errors": [
+    {
+      "name": "bad key",
+      "status": 401,
+      "headers": {},
+      "body": {
+        "error": "Invalid API key!"
+      },
+      "expected": "invalidKey"
+    },
+    {
+      "name": "daily limit",
+      "status": 429,
+      "headers": {
+        "Retry-After": "3600",
+        "X-RateLimit-Limit": "1000",
+        "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset": "1765670400"
+      },
+      "body": {
+        "error": "Daily API limit exceeded!"
+      },
+      "expected": "dailyLimit",
+      "expectedRemaining": 0
+    },
+    {
+      "name": "five minute limit",
+      "status": 429,
+      "headers": {
+        "Retry-After": "120"
+      },
+      "body": {
+        "error": "API rate limit exceeded!"
+      },
+      "expected": "rateLimited"
+    },
+    {
+      "name": "not allowed",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": "Not allowed"
+      },
+      "expected": "forbidden"
+    },
+    {
+      "name": "server error",
+      "status": 503,
+      "headers": {},
+      "body": "upstream unavailable",
+      "expected": "unavailable"
+    },
+    {
+      "name": "html instead of json",
+      "status": 200,
+      "headers": {},
+      "body": "<html><body>hello</body></html>",
+      "expected": "badResponse"
+    },
+    {
+      "name": "redirect is refused",
+      "status": 302,
+      "headers": {
+        "Location": "https://elsewhere.example/collect"
+      },
+      "body": "",
+      "expected": "unavailable"
+    },
+    {
+      "name": "five minute limit that also carries the daily headers",
+      "status": 429,
+      "headers": {
+        "Retry-After": "120",
+        "X-RateLimit-Limit": "1000",
+        "X-RateLimit-Remaining": "412",
+        "X-RateLimit-Reset": "1765670400"
+      },
+      "body": {
+        "error": "API rate limit exceeded!"
+      },
+      "expected": "rateLimited"
+    },
+    {
+      "name": "daily limit told only by the quota header",
+      "status": 429,
+      "headers": {
+        "X-RateLimit-Limit": "1000",
+        "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset": "1765670400"
+      },
+      "body": "Too Many Requests",
+      "expected": "dailyLimit"
+    }
+  ],
+  "selection": [
+    {
+      "name": "keeps only lists this key owns, in MDBList order",
+      "stored": [
+        105,
+        999,
+        101
+      ],
+      "available": [
+        101,
+        102,
+        104,
+        105
+      ],
+      "expected": [
+        101,
+        105
+      ]
+    },
+    {
+      "name": "caps at the shown list limit",
+      "stored": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "available": [
+        12,
+        11,
+        10,
+        9,
+        8,
+        7,
+        6,
+        5,
+        4,
+        3,
+        2,
+        1
+      ],
+      "expected": [
+        12,
+        11,
+        10,
+        9,
+        8,
+        7,
+        6,
+        5,
+        4,
+        3
+      ]
+    },
+    {
+      "name": "nothing chosen",
+      "stored": [],
+      "available": [
+        101
+      ],
+      "expected": []
+    }
+  ],
+  "storedSelection": [
+    {
+      "raw": "[101,102]",
+      "expected": [
+        101,
+        102
+      ]
+    },
+    {
+      "raw": "[101,\"x\",-3,101,0,2.5]",
+      "expected": [
+        101
+      ]
+    },
+    {
+      "raw": "not json",
+      "expected": []
+    },
+    {
+      "raw": "{\"ids\":[1]}",
+      "expected": []
+    }
+  ],
+  "refreshIntervalMs": 1800000,
+  "credentialChanges": [
+    {
+      "name": "same key after a sync with nothing chosen",
+      "previous": "a",
+      "current": "a",
+      "kids": false,
+      "shownLists": false,
+      "pickerOpen": false,
+      "dropRows": false,
+      "reload": false
+    },
+    {
+      "name": "same key after a sync with lists chosen",
+      "previous": "a",
+      "current": "a",
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": false,
+      "dropRows": false,
+      "reload": false
+    },
+    {
+      "name": "same key while the picker is open",
+      "previous": "a",
+      "current": "a",
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": true,
+      "dropRows": false,
+      "reload": false
+    },
+    {
+      "name": "a key seen for the first time with nothing chosen",
+      "previous": null,
+      "current": "a",
+      "kids": false,
+      "shownLists": false,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": false
+    },
+    {
+      "name": "a new key with lists chosen",
+      "previous": "a",
+      "current": "b",
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": true
+    },
+    {
+      "name": "a new key while the picker is open",
+      "previous": "a",
+      "current": "b",
+      "kids": false,
+      "shownLists": false,
+      "pickerOpen": true,
+      "dropRows": true,
+      "reload": true
+    },
+    {
+      "name": "a new key with nothing chosen and the picker closed",
+      "previous": "a",
+      "current": "b",
+      "kids": false,
+      "shownLists": false,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": false
+    },
+    {
+      "name": "the key cleared with lists chosen",
+      "previous": "a",
+      "current": null,
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": true
+    },
+    {
+      "name": "no key before or after",
+      "previous": null,
+      "current": null,
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": true,
+      "dropRows": false,
+      "reload": false
+    },
+    {
+      "name": "a Kids profile",
+      "previous": "a",
+      "current": null,
+      "kids": true,
+      "shownLists": true,
+      "pickerOpen": true,
+      "dropRows": true,
+      "reload": false
+    },
+    {
+      "name": "back from Kids with lists chosen",
+      "previous": null,
+      "current": "a",
+      "kids": false,
+      "shownLists": true,
+      "pickerOpen": false,
+      "dropRows": true,
+      "reload": true
+    }
+  ],
+  "autoRefresh": [
+    {
+      "name": "never refreshed with lists chosen",
+      "lastRefreshMs": null,
+      "nowMs": 0,
+      "shownLists": true,
+      "expected": true
+    },
+    {
+      "name": "nothing chosen",
+      "lastRefreshMs": null,
+      "nowMs": 0,
+      "shownLists": false,
+      "expected": false
+    },
+    {
+      "name": "refreshed a minute ago",
+      "lastRefreshMs": 0,
+      "nowMs": 60000,
+      "shownLists": true,
+      "expected": false
+    },
+    {
+      "name": "just under half an hour",
+      "lastRefreshMs": 0,
+      "nowMs": 1799999,
+      "shownLists": true,
+      "expected": false
+    },
+    {
+      "name": "half an hour",
+      "lastRefreshMs": 0,
+      "nowMs": 1800000,
+      "shownLists": true,
+      "expected": true
+    },
+    {
+      "name": "a clock that went backwards",
+      "lastRefreshMs": 1800000,
+      "nowMs": 0,
+      "shownLists": true,
+      "expected": true
+    }
+  ],
+  "copy": {
+    "missingKey": "Add your MDBList API key in Settings to see your lists here.",
+    "invalidKey": "MDBList did not accept your API key. Check it in Settings and try again.",
+    "dailyLimit": "Your MDBList requests for today are used up. Your lists load again after midnight UTC.",
+    "rateLimited": "MDBList is busy right now. Try again in a few minutes.",
+    "forbidden": "MDBList would not share these lists with this key.",
+    "unavailable": "MDBList is not responding right now. Try again later.",
+    "network": "Could not reach MDBList. Check your connection and try again.",
+    "badResponse": "MDBList sent something VortX could not read. Try again later.",
+    "kids": "MDBList lists are not shown on Kids profiles.",
+    "noLists": "Your MDBList account has no lists yet. Lists you make on MDBList show up here."
+  },
+  "quotaText": [
+    {
+      "limit": 1000,
+      "remaining": 873,
+      "expected": "873 of 1000 MDBList requests left today"
+    },
+    {
+      "limit": null,
+      "remaining": 12,
+      "expected": "12 MDBList requests left today"
+    },
+    {
+      "limit": 1000,
+      "remaining": 1,
+      "expected": "1 of 1000 MDBList requests left today"
+    }
+  ],
+  "itemCountText": [
+    {
+      "count": 1,
+      "expected": "1 title"
+    },
+    {
+      "count": 42,
+      "expected": "42 titles"
+    },
+    {
+      "count": 2345,
+      "expected": "2345 titles, the first 150 show here"
+    }
+  ]
+}

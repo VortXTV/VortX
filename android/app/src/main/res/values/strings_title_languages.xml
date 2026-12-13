@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Title language chips on the phone and TV detail pages: the audio and subtitle languages this title's
+         sources, the files played on this device and the community say it comes in. Display only. -->
+    <string name="title_languages_heading">Also available in</string>
+    <!-- The whole row as TalkBack reads it, once: the heading and every language, for example
+         "Also available in: English, Korean, French". -->
+    <string name="title_languages_spoken">Also available in: %1$s</string>
+    <!-- Phone detail page: the other dubs of the trailer, under the Trailer button. Tapping one replays the
+         trailer in that language. -->
+    <string name="trailer_languages_heading">Trailer also in</string>
+</resources>

@@ -4,6 +4,7 @@ import android.content.Context
 import com.vortx.android.BuildConfig
 import com.vortx.android.integrations.TraktAuth
 import com.vortx.android.metadata.MetadataProviderKeys
+import com.vortx.android.model.MetaItem
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -276,4 +277,23 @@ internal object TraktListImportClient {
         if (!has(key) || isNull(key)) return null
         return optString(key).takeIf { it.isNotBlank() }
     }
+}
+
+/**
+ * Turns one of the viewer's own MDBList lists (read with their saved key by [MdbListUserLists]) into Home row
+ * items through the same resolver a pasted list uses, so a key-only row and a pasted row paint identically.
+ * Mirrors Apple `MDBListMyListsModel.rawEntry` plus `ListImport.resolve`.
+ */
+internal object MdbListUserListFetcher {
+    fun rawEntry(entry: MdbListItemEntry): RawListEntry = RawListEntry(
+        imdbId = entry.imdbId,
+        tmdbId = entry.tmdbId,
+        tmdbType = if (entry.isSeries) "tv" else "movie",
+        title = entry.title,
+        year = entry.year,
+        typeHint = if (entry.isSeries) "series" else "movie",
+    )
+
+    suspend fun resolve(context: Context, entries: List<MdbListItemEntry>): List<MetaItem> =
+        ListImport.resolve(context, entries.take(ListImport.MAX_ITEMS).map(::rawEntry))
 }

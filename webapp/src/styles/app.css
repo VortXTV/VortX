@@ -22,6 +22,8 @@
   --muted: #d4cfc1; /* lifted to clear WCAG AA (4.5:1) on the dark surfaces; was #bcb1a1 (~4.3) */
   --muted-2: #a89f94; /* lifted to clear AA for secondary text; was #8c8273 (~2.8, failed) */
   --danger: #e0533d;
+  /* Danger as text on the dark surfaces and their red-tinted badges: 4.5:1 or better on every surface. */
+  --danger-text: #ff9580;
 
   /* UI = SF Pro on Apple platforms; editorial serif = New York for the wordmark + hero. */
   --font: "SF Pro Display", "SF Pro Text", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -807,6 +809,7 @@ input:focus-visible {
   flex-direction: column;
   gap: 0.2rem;
   min-width: 0;
+  overflow-wrap: anywhere; /* a long release or file name wraps inside the row instead of widening it */
 }
 .stream-meta {
   display: flex;
@@ -824,7 +827,7 @@ input:focus-visible {
 }
 .badge-torrent {
   background: rgba(224, 83, 61, 0.18);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .stream-tags {
   font-size: 0.82rem;
@@ -886,6 +889,13 @@ input:focus-visible {
 }
 .stream-compact .stream-meta {
   gap: 0.35rem;
+}
+/* Phone widths follow the iPhone rows: a normal row shows its pills and the add-on's text with no facts line,
+   so the list stays short; a Compact row keeps the line. The row's spoken label still reads every fact. */
+@media (max-width: 760px) {
+  .stream:not(.stream-compact) .stream-facts {
+    display: none;
+  }
 }
 
 /* ---- Series ---- */
@@ -2062,7 +2072,7 @@ video::cue {
 /* Remembered usenet links (usenetReleaseMemory.ts): one this browser could not load, and one that played.
    Color only: the quality pill stays the one pill on a row with an edge. */
 .qtag-dead {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .qtag-played {
   color: var(--muted);
@@ -2641,7 +2651,83 @@ video::cue {
 .pl-skipseg:hover, .pl-next:hover { background: var(--accent, #f59e0b); color: var(--on-accent, #0f0d0a); border-color: transparent; }
 .pl-skipseg:active, .pl-next:active { transform: scale(0.96); }
 .pl-skipseg[hidden], .pl-next[hidden] { display: none; }
+/* The cancel beside a running automatic skip countdown: a round companion to the Skip pill, same glass. */
+.pl-skipseg-cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border: 1px solid rgba(255,255,255,0.28);
+  border-radius: 999px;
+  background: rgba(20, 18, 16, 0.82);
+  color: #fff;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  transition: background var(--duration-fast, 150ms) ease, transform var(--duration-fast, 150ms) ease;
+}
+.pl-skipseg-cancel:hover { background: rgba(255,255,255,0.18); }
+.pl-skipseg-cancel:active { transform: scale(0.94); }
+.pl-skipseg-cancel:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
+.pl-skipseg-cancel[hidden] { display: none; }
+.pl-skipseg-cancel .ico { width: 1rem; height: 1rem; }
+/* A running countdown stays on screen with the rest of the chrome hidden, so a skip never comes unannounced. The
+   controls set .counting (not :has(), which the browsers in older TVs drop along with the whole rule). */
+.pl-stage.pl-hidden .pl-corner.counting { opacity: 1; pointer-events: auto; }
 .pl-next .ico { width: 1.2rem; height: 1.2rem; }
+
+/* "Still watching?": a dimming scrim with a centred warm-glass card, above every other player layer. */
+.pl-still {
+  position: absolute;
+  inset: 0;
+  z-index: 7;
+  display: grid;
+  place-items: center;
+  padding: 2rem;
+  background: rgba(0, 0, 0, 0.55);
+  animation: pl-still-in var(--duration-normal, 300ms) ease;
+}
+.pl-still[hidden] { display: none; }
+.pl-still-card {
+  width: min(420px, 100%);
+  padding: 1.5rem;
+  border: 1px solid rgba(255,255,255,0.16);
+  border-radius: 22px;
+  background: rgba(20, 18, 16, 0.86);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  color: #fff;
+  text-align: center;
+}
+.pl-still-title { margin: 0; font-size: 1.35rem; font-weight: 700; }
+.pl-still-text { margin: 0.4rem 0 0; color: rgba(255,255,255,0.72); font-size: 0.92rem; }
+.pl-still-actions { display: flex; gap: 0.75rem; margin-top: 1.1rem; }
+.pl-still-stop, .pl-still-go {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.75rem 1rem;
+  border: 0;
+  border-radius: 999px;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform var(--duration-fast, 150ms) ease, filter var(--duration-fast, 150ms) ease;
+}
+.pl-still-stop { background: rgba(255,255,255,0.18); color: #fff; }
+.pl-still-go { background: var(--accent, #f59e0b); color: var(--on-accent, #0f0d0a); }
+.pl-still-stop:hover, .pl-still-go:hover { filter: brightness(1.12); }
+.pl-still-stop:active, .pl-still-go:active { transform: scale(0.97); }
+.pl-still-stop:focus-visible, .pl-still-go:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+.pl-still-go .ico { width: 1rem; height: 1rem; }
+@keyframes pl-still-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .pl-still { animation: none; }
+  .pl-still-stop, .pl-still-go, .pl-skipseg-cancel { transition: none; }
+}
 
 /* Full-stage "Tap for sound" scrim (autoplay forced a muted start -> restore sound). Covers the whole player
    so the affordance is impossible to miss; a tap anywhere restores sound (also auto-restored on the first
@@ -2717,4 +2803,108 @@ video::cue {
   background: rgba(0, 0, 0, 0.55);
   color: var(--text);
   backdrop-filter: blur(8px);
+}
+
+/* Source badges scale from a 22 px plate and 11.5 px type at the standard 17.5 px root. */
+.sb-row { flex: 1; }
+.sb-facts, .sb-style, .sb-sample {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+.source-badge, .sb-full, .sb-short, .sb-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36em;
+}
+.source-badge {
+  flex: none;
+  position: relative;
+  box-sizing: border-box;
+  height: 1.257143rem;
+  padding-inline: 0.62em;
+  border-radius: 0.251429rem;
+  font: 500 0.657143rem/1 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: normal;
+  white-space: nowrap;
+  color: var(--sb-ink);
+  background: var(--sb-bg);
+  box-shadow: inset 0 0 0 1px var(--sb-edge);
+  pointer-events: none;
+}
+.stream:hover .sb-cached { background: var(--sb-hover); color: var(--sb-hover-ink); }
+.sb-group { align-items: baseline; gap: 0; }
+.sb-run { position: relative; }
+.sb-numberBox {
+  background: var(--sb-ink);
+  color: var(--sb-bg);
+  padding: 0.16em 0.26em 0.14em;
+  border-radius: 0.2em;
+}
+.sb-channels {
+  padding-inline-start: 0.42em;
+  border-inline-start: 1px solid;
+  line-height: 1.05;
+}
+.sb-warning { padding-inline-start: 1.05em; overflow: hidden; }
+.sb-warning::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0.48em;
+  background: repeating-linear-gradient(135deg, var(--sb-edge) 0 0.2em, transparent 0.2em 0.44em);
+}
+.sb-short { display: none; }
+.sb-condensed .sb-full { position: absolute; visibility: hidden; width: max-content; }
+.sb-condensed .sb-short { display: inline-flex; }
+
+/* The native dialog traps focus and its sample rows never animate. */
+#source-badge-chooser {
+  width: min(54rem, 94vw);
+  max-height: 90vh;
+  overflow: auto;
+  padding: clamp(0.9rem, 3vw, 1.8rem);
+  margin: auto;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  color: var(--text);
+  background: var(--bg);
+}
+#source-badge-chooser::backdrop { background: rgba(0, 0, 0, 0.74); }
+#source-badge-chooser h2 { font-size: 1.4rem; }
+#source-badge-chooser p { margin-block: 0.5rem 1rem; color: var(--muted); }
+.sb-previews {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
+  gap: 0.8rem;
+  margin-bottom: 0.8rem;
+}
+.sb-choice, .sb-sample { background: var(--surface); padding: 0.6rem; border-radius: var(--radius-card); }
+.sb-choice { display: flex; flex-direction: column; }
+.sb-choice .btn-primary { margin-top: auto; width: 100%; }
+.sb-sample + .sb-sample { border-top: 1px solid var(--hairline); border-radius: 0; margin-bottom: 0.5rem; }
+.sb-options { padding-block: var(--space-md); border-block: 1px solid var(--hairline); }
+.sb-options summary { cursor: pointer; }
+.sb-options p { margin-top: 0.55rem; }
+.sb-colours { min-inline-size: 0; margin-block: 1rem; padding: 0; border: 0; }
+.sb-colours legend { margin-bottom: 0.4rem; font-weight: 600; }
+.sb-colours label { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; }
+.sb-colours input { width: 2.4rem; height: 1.8rem; cursor: pointer; }
+.sb-swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(2rem, 1fr));
+  gap: 0.36rem;
+  margin-top: 0.6rem;
+}
+.sb-swatch {
+  height: max(30px, 1.9rem);
+  border-radius: 0.35rem;
+  background: var(--sw);
+}
+.sb-swatch[aria-pressed="true"]::after { content: "✓"; color: #0e0c0a; font-weight: 900; }
+#source-badge-chooser button:focus-visible, .sb-options :focus-visible, .sb-style :focus-visible {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 3px;
 }

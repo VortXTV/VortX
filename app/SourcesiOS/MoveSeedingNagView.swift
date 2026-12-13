@@ -132,7 +132,7 @@ struct MoveSeedingNagView: View {
         // still survives the move by file for someone who never wants an account.
         Button {
             do {
-                backupDocument = BackupDocument(data: try SettingsBackup.makeBackup())
+                backupDocument = try BackupDocument.settings()
                 showBackupExporter = true
             } catch {
                 exportError = error.localizedDescription
