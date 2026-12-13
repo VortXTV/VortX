@@ -81,6 +81,8 @@ import com.vortx.android.sources.SourceSearchQuery
 import com.vortx.android.sources.sortedSources
 import com.vortx.android.sources.sourceSearchFacts
 import com.vortx.android.ui.components.SourceQuickFilterControls
+import com.vortx.android.ui.components.SourceMenuTarget
+import com.vortx.android.ui.components.rememberLibrarySourceFilter
 import com.vortx.android.ui.components.SourceSearchField
 import androidx.compose.ui.res.stringResource
 import com.vortx.android.model.StreamGroup
@@ -138,6 +140,8 @@ fun TvSourceList(
     playbackPending: Boolean = false,
     /** TorBox waits by release key; each shows under its source row. */
     torBoxWaits: TorBoxWaitRows = TorBoxWaitRows.NONE,
+    libraryModel: DetailViewModel? = null,
+    onLibraryCheck: () -> Boolean = { false },
     torrentLabel: (StreamSource) -> String? = { null },
 ) = CompositionLocalProvider(LocalTorBoxWaitRows provides torBoxWaits, LocalTorrentLabel provides torrentLabel) {
     when (val s = streamsState) {
@@ -152,6 +156,8 @@ fun TvSourceList(
         is UiState.Success -> SourceBadgeList(tv = true, playbackPending = playbackPending) {
             TvSourceListContent(
                 groups = s.data,
+                libraryModel = libraryModel,
+                onLibraryCheck = onLibraryCheck,
                 releases = releases,
                 quickFilterScope = quickFilterScope,
                 currentCacheRevision = currentCacheRevision,
@@ -179,6 +185,8 @@ fun TvSourceList(
 @Composable
 private fun TvSourceListContent(
     groups: List<StreamGroup>,
+    libraryModel: DetailViewModel?,
+    onLibraryCheck: () -> Boolean,
     releases: UsenetReleaseMemory.Snapshot,
     quickFilterScope: Any,
     currentCacheRevision: Long,
@@ -205,9 +213,11 @@ private fun TvSourceListContent(
     val quickFilterMemory = remember(appContext) { SourceQuickFilterMemory(appContext) }
     var quickFilters by remember(quickFilterScope) { mutableStateOf(quickFilterMemory.restored()) }
     val facetIndex = remember(groups) { SourceQuickFilterIndex(groups, ::sourceSearchFacts) }
-    val facetGroups = remember(facetIndex, quickFilters, currentCacheRevision) {
+    val listed = remember(facetIndex, quickFilters, currentCacheRevision) {
         facetIndex.matchingGroups(quickFilters, currentCacheRevision)
     }
+    val library = rememberLibrarySourceFilter(libraryModel, listed, currentCacheRevision, resolving)
+    val facetGroups = library?.filter?.displayed(listed) ?: listed
     val facetCount = facetGroups.sumOf { it.streams.size }
     // Sorting, quality, audio, pinning, download and playback keep their existing shared owners.
     var jumpGroupKey by remember { mutableStateOf<String?>(null) }
@@ -216,7 +226,9 @@ private fun TvSourceListContent(
     var jumpLease by remember { mutableStateOf<TvSourceJumpLease?>(null) }
     var collapsed by remember { mutableStateOf(emptySet<String>()) }
     var renderLimit by remember { mutableStateOf(TV_SOURCE_WINDOW_INITIAL) }
-    var pinMenuFor by remember { mutableStateOf<String?>(null) }
+    var pinMenuFor by remember(quickFilterScope, listed, library, library?.filter?.isFiltering) {
+        mutableStateOf<SourceMenuTarget<String>?>(null)
+    }
     var qualityOpen by remember { mutableStateOf(false) }
     var qualityTier by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
@@ -334,6 +346,7 @@ private fun TvSourceListContent(
                 "cache Unknown means not confirmed. Quality, Audio and Watch Now stay unchanged.",
             style = VortXTheme.type.label.copy(color = colors.textSecondary),
         )
+        library?.let { it.filter.Control(it.check, tv = true, onManual = onLibraryCheck) }
         if (facetCount == 0) Text(
             text = if (quickFilters.search.isActive) stringResource(R.string.source_search_no_match)
             else "No sources match these list filters. Choose All or Reset list filters.",
@@ -422,13 +435,13 @@ private fun TvSourceResultsList(
     downloadNotice: String?,
     pin: DetailViewModel.PinUi,
     entryNoun: String,
-    pinMenuFor: String?,
+    pinMenuFor: SourceMenuTarget<String>?,
     groupFocus: Map<String, FocusRequester>,
     hasMore: Boolean,
     remainingRows: Int,
     compactRows: Boolean,
     onToggle: (TvSourceItem.Header) -> Unit,
-    onPinMenuChange: (String?) -> Unit,
+    onPinMenuChange: (SourceMenuTarget<String>?) -> Unit,
     onShowMore: () -> Unit,
     onFocused: () -> Unit,
     onPlay: (StreamSource) -> Unit,
@@ -521,8 +534,8 @@ private fun TvSourceResultsList(
                             pin = pin,
                             entryNoun = entryNoun,
                             compact = compactRows,
-                            menuOpen = pinMenuFor == menuKey,
-                            onOpenMenu = { onPinMenuChange(menuKey) },
+                            menuOpen = pinMenuFor?.matches(menuKey, entry.source) == true,
+                            onOpenMenu = { onPinMenuChange(SourceMenuTarget(menuKey, entry.source)) },
                             onDismissMenu = { onPinMenuChange(null) },
                             onPlay = { pressed(menuKey, it); onPlay(it) },
                             onPlayWithEngine = { source, engine -> pressed(menuKey, source); onPlayWithEngine(source, engine) },
