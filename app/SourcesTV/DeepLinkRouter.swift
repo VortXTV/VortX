@@ -2,9 +2,9 @@ import SwiftUI
 
 /// Routes an inbound `vortx://` link into the running shell.
 ///
-/// Today the only source of these links is the Top Shelf extension handing back a tap, but the
-/// scheme is the app's front door in general, so the plumbing is kept generic: `StremioTVApp`'s
-/// `onOpenURL` parses the URL and parks the destination here, and `RootView` presents it.
+/// Links come from the Top Shelf extension and from anywhere a VortX link is shared (`VortXLink`: a title,
+/// optionally an episode and a time). `StremioTVApp`'s `onOpenURL` hands the URL here, the destination is parked,
+/// and `RootView` presents it.
 ///
 /// A pending destination is held rather than acted on, because a link can arrive at ANY moment,
 /// including during a cold launch triggered BY the link, before the shell has mounted or a profile
@@ -25,6 +25,17 @@ final class DeepLinkRouter: ObservableObject {
     func handle(_ url: URL, applyInfuseImmediately: Bool) {
         // Infuse reporting where the viewer stopped (its x-success callback).
         if InfuseReturnCoordinator.handle(url, applyImmediately: applyInfuseImmediately) { return }
+        // A shared VortX link: the title page, with the episode and time it names. Even a play link only opens the
+        // page with Play ready; the profile, PIN and Kids rules run before it shows, and nothing starts by itself.
+        if let link = VortXLink.parse(url, scheme: TopShelfSnapshot.urlScheme) {
+            DiagnosticsLog.log("deeplink", "open detail type=\(link.type) episode=\(link.episode != nil) "
+                + "time=\(link.startSeconds != nil) play=\(link.intent == .play)")
+            detailTarget = DeepLinkDetailTarget(id: link.id, type: link.type, action: .open, parkedAt: Date(),
+                                                episode: link.episode, startSeconds: link.startSeconds,
+                                                intent: link.intent)
+            return
+        }
+        // The Top Shelf's own trailer link, and any open link the shared reader refuses but the shelf reader takes.
         guard let link = TopShelfSnapshot.parse(url) else {
             DiagnosticsLog.log("deeplink", "ignored (not ours): \(url.scheme ?? "-")://\(url.host ?? "-")")
             return
@@ -62,4 +73,10 @@ struct DeepLinkDetailTarget: Identifiable, Hashable {
     let type: String
     let action: TopShelfPlan.LinkAction
     let parkedAt: Date
+    /// The episode a shared link names, found on the title page by its numbers.
+    var episode: VortXLink.Episode? = nil
+    /// Seconds into the title or the episode, the start the page's Play offers.
+    var startSeconds: Int? = nil
+    /// A play link opens the page with Play ready, exactly as an open link does: playback waits for a press.
+    var intent: VortXLink.Intent = .open
 }

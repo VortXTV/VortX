@@ -14,8 +14,11 @@ enum DetailEpisodeTargetPolicy {
         return videoID
     }
 
+    /// `initialIsExact` is for an episode a VortX link names: the page opens on it even when it is already
+    /// watched, rather than moving on to the next one as an up-next Continue Watching row does.
     static func preferred(orderedIDs: [String], initialVideoID: String?, initialResumeSeconds: Double?,
-                          newerPlaybackID: String?, localWatched: Set<String>, watched: Set<String>) -> Target? {
+                          newerPlaybackID: String?, localWatched: Set<String>, watched: Set<String>,
+                          initialIsExact: Bool = false) -> Target? {
         if let newerPlaybackID, let index = orderedIDs.firstIndex(of: newerPlaybackID) {
             if !localWatched.contains(newerPlaybackID) {
                 return Target(videoID: newerPlaybackID, isResume: true)
@@ -26,7 +29,7 @@ enum DetailEpisodeTargetPolicy {
         guard let initialVideoID, let index = orderedIDs.firstIndex(of: initialVideoID) else { return nil }
         let seconds = initialResumeSeconds ?? 0
         let isResume = seconds.isFinite && seconds > 0
-        if !isResume, watched.contains(initialVideoID) {
+        if !isResume, !initialIsExact, watched.contains(initialVideoID) {
             // Up next: the CW row names an episode already finished, so the next unwatched one is the target.
             let next = orderedIDs.dropFirst(index + 1).first { !watched.contains($0) }
             return Target(videoID: next ?? initialVideoID, isResume: false)

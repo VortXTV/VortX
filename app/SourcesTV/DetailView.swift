@@ -42,6 +42,9 @@ struct DetailView: View {
     var initialTraktSessionID: TraktSessionID? = nil
     var initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil
     var initialTraktNextEpisodeOffer: TraktNextEpisodeOffer? = nil
+    /// The episode a VortX link names by its numbers. Once the title's own videos load it becomes this page's exact
+    /// starting episode (never moved on to the next unwatched one), with the link's time as its start.
+    var linkEpisode: VortXLink.Episode? = nil
     @State private var resumeHintOpenedAt = Date()
     var client: AddonClient = AddonClient()   // kept for call-site compatibility (Search)
     /// Set only for a title page opened by a Top Shelf link decided as a trailer. It answers true once for that
@@ -160,7 +163,14 @@ struct DetailView: View {
         guard initialContinueWatchingIntent?.isCurrent() != false else { return nil }
         guard newerPlaybackVideoID == nil else { return nil }
         guard initialTraktSessionID == nil || TraktAuth.storedSessionID == initialTraktSessionID else { return nil }
-        return initialVideoID
+        return initialVideoID ?? linkEpisodeVideoID
+    }
+
+    /// The linked episode's video in this title, found by season and episode number once the videos have loaded.
+    private var linkEpisodeVideoID: String? {
+        guard let linkEpisode, let videos = fencedMeta?.videos else { return nil }
+        let rows = videos.map { VortXLink.EpisodeRow(id: $0.id, season: $0.season, episode: $0.episode) }
+        return VortXLink.videoID(for: linkEpisode, in: rows)
     }
 
     @ObservedObject private var detailDownloads = DownloadStore.shared
@@ -2113,7 +2123,8 @@ struct DetailView: View {
         if let preferred = DetailEpisodeTargetPolicy.preferred(
             orderedIDs: ordered.map(\.id), initialVideoID: validInitialVideoID,
             initialResumeSeconds: validInitialResumeSeconds, newerPlaybackID: newerPlaybackVideoID,
-            localWatched: localWatched, watched: watched),
+            localWatched: localWatched, watched: watched,
+            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil),
            let video = ordered.first(where: { $0.id == preferred.videoID }) {
             return (video, preferred.isResume)
         }

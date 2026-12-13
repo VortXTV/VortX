@@ -335,6 +335,9 @@ struct iOSDetailView: View {
     var initialTraktSessionID: TraktSessionID? = nil
     var initialContinueWatchingIntent: HomeContinueWatchingSelection.Intent? = nil
     var initialTraktNextEpisodeOffer: TraktNextEpisodeOffer? = nil
+    /// The episode a VortX link names by its numbers. Once the title's own videos load it becomes this page's exact
+    /// starting episode (never moved on to the next unwatched one), with the link's time as its start.
+    var linkEpisode: VortXLink.Episode? = nil
     @State private var resumeHintOpenedAt = Date()
 
     // BEGIN RANDOM PICK EPISODE STATE
@@ -393,7 +396,14 @@ struct iOSDetailView: View {
         guard initialContinueWatchingIntent?.isCurrent() != false else { return nil }
         guard newerPlaybackVideoID == nil else { return nil }
         guard initialTraktSessionID == nil || TraktAuth.storedSessionID == initialTraktSessionID else { return nil }
-        return initialVideoID
+        return initialVideoID ?? linkEpisodeVideoID
+    }
+
+    /// The linked episode's video in this title, found by season and episode number once the videos have loaded.
+    private var linkEpisodeVideoID: String? {
+        guard let linkEpisode, let videos = meta?.videos else { return nil }
+        let rows = videos.map { VortXLink.EpisodeRow(id: $0.id, season: $0.season, episode: $0.episode) }
+        return VortXLink.videoID(for: linkEpisode, in: rows)
     }
 
     private var newerPlaybackVideoID: String? {
@@ -2519,7 +2529,8 @@ struct iOSDetailView: View {
         if let preferred = DetailEpisodeTargetPolicy.preferred(
             orderedIDs: sorted.map(\.id), initialVideoID: validInitialVideoID,
             initialResumeSeconds: validInitialResumeSeconds, newerPlaybackID: newerPlaybackVideoID,
-            localWatched: localWatchedSet, watched: watchedSet),
+            localWatched: localWatchedSet, watched: watchedSet,
+            initialIsExact: initialVideoID == nil && linkEpisodeVideoID != nil),
            let video = sorted.first(where: { $0.id == preferred.videoID }) {
             return (video, preferred.isResume)
         }

@@ -261,10 +261,13 @@ struct RootView: View {
                 .fullScreenCover(item: shellCoverBinding, onDismiss: acknowledgeShellCover) { cover in
                     switch cover {
                     case .deepLink(let target, let action):
-                        // A link never plays a title by itself: the page opens as any title page does, and only
-                        // a link presented as a trailer hands it the one claim that lets it run its trailer.
+                        // A link never plays a title by itself: the page opens as any title page does, on the
+                        // episode and time a shared link names with Watch focused, and only a link presented as a
+                        // trailer hands it the one claim that lets it run its trailer.
                         NavigationStack {
                             DetailView(type: target.type, id: target.id,
+                                       initialResumeSeconds: target.startSeconds.map(Double.init),
+                                       linkEpisode: target.episode,
                                        shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action))
                         }
                     case .queueDetail(let route):
