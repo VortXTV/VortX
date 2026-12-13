@@ -170,3 +170,29 @@ export function sourceBadgeRow(facts: SourceRowFacts, torrent: boolean, paint: R
     speech: speech.join(", "),
   };
 }
+
+// Compact surfaces have no provider-owned slots. Ignore the free-form label fallback, factsLine,
+// unmatched tokens and inferred cache state. Each glyph carries the same spoken name as the list.
+export function sourceBadgeSummary(s: Settings, facts: SourceRowFacts, style: BadgeStyle = s[STYLE]): string {
+  const values: { value: Badge; text: string }[] = [];
+  if (facts.quality && match(lookup.quality, facts.quality)) {
+    values.push({ value: resolveBadge("quality", facts.quality)!, text: facts.quality });
+  }
+  for (const pill of facts.pills) {
+    const value = resolveBadge("pill", pill);
+    if (value) values.push({ value, text: pill });
+  }
+  for (const fact of facts.facts) {
+    const value = resolveBadge("fact", fact);
+    if (!value) continue;
+    if (value.badge === "languages" && !fact.split(" ").every(code => match(data.languageNames, code.toLowerCase()))) continue;
+    if (value.badge === "size" && !(Number(value.fields.number) > 0 && value.fields.number.length <= 10)) continue;
+    if (value.badge === "seeders" && !(Number(value.fields.count.replaceAll(",", "")) > 0)) continue;
+    values.push({ value, text: fact });
+  }
+  if (!values.length) return '<span class="muted small">No source details reported</span>';
+  if (style === "classic") return values.map(({ value, text }) =>
+    `<span class="qtag" role="img" aria-label="${escapeHtml(value.spoken)}">${escapeHtml(text)}</span>`).join("");
+  const paint = badgePainter(s, style);
+  return values.map(({ value }) => paint(value)).join("");
+}

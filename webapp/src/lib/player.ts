@@ -4,6 +4,7 @@ import { el } from "./dom";
 import { cwPosition, recordProgress, captureProgressAdmission } from "./store";
 import { getSettings, type SubtitlesMode } from "./settings";
 import type { SubtitleTrack } from "./addon";
+import type { SourceRowFacts } from "./streamRanking";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
@@ -79,6 +80,8 @@ export interface PlayOptions {
    *  that stops loading hands over, once per play, to a later source at or above the picture playing that is
    *  not P2P (see sourceStall). Without it a stall never moves the play. */
   sourceFacts?: ReadonlyMap<string, HopFacts>;
+  /** Optional display facts for the current source, requested only by the settings sheet. */
+  sourcePresentation?: (url: string) => SourceRowFacts | null;
   /** Detail supplies a pre-filtered chain and the owner of this one selection. */
   continuity?: {
     minimumHeight: number | null;
@@ -365,6 +368,7 @@ async function mountAndLoad(
   controller = mountControls(host, vid, {
     title,
     canSeek: ownsPlay,
+    sourcePresentation: () => ownsPlay() ? opts.sourcePresentation?.(url) ?? null : null,
     skipStep: getSettings().skipStep,
     skipSegments: opts.skipSegments ?? [],
     hasNextEpisode: !!opts.onNextEpisode,

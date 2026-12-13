@@ -43,7 +43,7 @@ registerHooks({ resolve(specifier, context, next) {
   // contract they import) resolve to their .ts source, as do the real controls the timing surface tests mount, the
   // real settings those controls read (which take the automatic timing default from the contract), and the TV
   // remote layer with its own imports, including the router and the link parser it reads.
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|playerControls|playerTiming|router|settings|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|captionRenderer|profiles|store|nativeProfileEvents|addon)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(player|playerControls|playerTiming|router|settings|sourceBadges|sourceBadgeColours|themeFile|subtitleCues|subtitleFile|subtitleTiming|tvnav|captionStyle|captionRenderer|profiles|store|nativeProfileEvents|addon)\.ts$/.test(context.parentURL ?? "")) return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   return next(specifier, context);
 } });
 class Video extends EventTarget {
@@ -843,4 +843,23 @@ test("an admitted 1080p retry keeps manual track choices by identity without byp
   } finally {
     player.close(); delete state.languageOverrides; delete window.setInterval; delete window.clearInterval;
   }
+});
+
+test("only the current player generation can request its own source facts, including after fallback", async () => {
+  const urls = ["https://media.test/start.mp4","https://media.test/next.mp4"];
+  const reads = [];
+  const rows = [{quality:"720p"},{quality:"1080p"}];
+  await player.play(urls[0],"Film",{fallbacks:urls,sourcePresentation:url=>{ reads.push(url); return rows[urls.indexOf(url)]; }});
+  try {
+    assert.deepEqual(reads,[]);
+    const first = state.controls.at(-1).ctx;
+    assert.equal(first.sourcePresentation(),rows[0]);
+    first.onTryNextSource();
+    const second = state.controls.at(-1).ctx;
+    assert.equal(first.sourcePresentation(),null);
+    assert.equal(second.sourcePresentation(),rows[1]);
+    player.close();
+    assert.equal(second.sourcePresentation(),null);
+    assert.deepEqual(reads,urls);
+  } finally { player.close(); }
 });

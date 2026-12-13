@@ -1,5 +1,7 @@
 import type Hls from "hls.js";
 import { icon } from "./icons";
+import { sourceBadgeSummary } from "./sourceBadges";
+import type { SourceRowFacts } from "./streamRanking";
 import { chapterAt, createKeySeek } from "./playerSeek";
 import { escapeHtml } from "./dom";
 import { setLabel, setText } from "./domText";
@@ -99,6 +101,7 @@ export interface PlayerControlsCtx {
   title: string;
   skipStep: number;
   canSeek?: () => boolean;
+  sourcePresentation?: () => SourceRowFacts | null;
   /** Intro / outro segments for a Skip button (empty when none are known). */
   skipSegments?: SkipSegment[];
   /** Show a Next Episode affordance (series with a following episode). */
@@ -703,9 +706,24 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let audioChoices: (() => void)[] = [];
   let subtitleChoices: TextTrack[] = [];
   const explanation = (reason?: string) => reason ? `<div class="pl-menu-empty">${escapeHtml(reason)}</div>` : "";
+  // Remove only this read-only section. Rebuilding the menu would detach the focused TV control.
+  let sourceRetired = false;
+  const checkSource = () => {
+    const section = settingsMenu.querySelector(".pl-source-details");
+    if (!section || ctx.sourcePresentation?.()) return;
+    sourceRetired = true;
+    section.remove();
+  };
+  window.addEventListener?.("vortx:addons-changed", checkSource);
+  window.addEventListener?.("vortx:profile-changed", checkSource);
   const buildSettingsMenu = () => {
     const focused = focusedItem(settingsMenu);
     const sections: string[] = [];
+    const source = !sourceRetired && ctx.sourcePresentation?.();
+    if (source) {
+      sections.push(`<div class="pl-source-details"><div class="pl-menu-h">Reported source</div>
+        <div class="sb-sample">${sourceBadgeSummary(getSettings(), source)}</div></div>`);
+    }
     // Quality (hls levels). -1 == Auto. levels[].height gives the resolution.
     const levels = (hls?.levels ?? []) as Array<{ height?: number; bitrate?: number }>;
     if (levels.length > 1) {
@@ -1302,6 +1320,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       endHold();
       offSettings();
       renderer.dispose();
+      window.removeEventListener?.("vortx:addons-changed", checkSource);
+      window.removeEventListener?.("vortx:profile-changed", checkSource);
       if (hideActiveControls === hideNow) hideActiveControls = null;
       stage.removeEventListener("wheel", onWheel);
       hideTimingNotice();

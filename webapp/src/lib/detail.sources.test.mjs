@@ -589,3 +589,60 @@ test("the Quality picker offers and plays the preferred release for a flavour", 
     assert.equal(f.played.at(-1).url, "https://media.invalid/a/1", "the variant plays the release it names");
   });
 });
+
+test("a source row announces a supported uncached swarm count only with unambiguous positive evidence", async () => {
+  globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
+  const desktop = await import("./desktop.ts");
+  assert.equal(await desktop.primeTorrentServer(), true);
+  delete globalThis.__TAURI__;
+  await withSettings({},async () => {
+    const descriptions = ["Seeders: 1","👤 1402","Uncached Seeds 9 Peers 3","Seeders: 0","Seeders: -1","Seeders: 2.5",
+      "👤 1,402","Seeders: 2e5","Seeders: 1000001","👤 3 Seeds: 4","Cached Seeders: 5","⚡ Uncached Seeders: 6",
+      "Seeders: 7","Seeders: 8","Seeders: 9","unknown","Seeders: 11","NZB Usenet Seeders: 12",
+      "RealDebrid Seeders: 13","Seeders: 14/12","{cached} Seeders: 15"];
+    const streams = descriptions.map((description,i) => ({ description, name:"Film 720p", infoHash:i.toString(16).padStart(40,"0") }));
+    streams[12].infoHash = "invalid";
+    streams[13].url = "https://media.invalid/direct";
+    streams[14].externalUrl = "https://media.invalid/external";
+    streams[16].fileIdx = -1;
+    fixture(movie,async () => [{ transportUrl:"p", addonName:"Fixture", streams }]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    const rows = rowsOf(host.innerHTML);
+    assert.equal(rows.length,streams.length);
+    for (const [i,label] of ["1 seeder","1,402 seeders","9 seeders"].entries()) {
+      const row = rows.find(row => row.includes('data-index="'+i+'"'));
+      assert.ok(row.includes('class="stream-facts">'+label+'<'));
+      assert.ok(row.match(/aria-label="([^"]*)"/)[1].includes(label));
+    }
+    for(let i=3;i<streams.length;i++) {
+      const row = rows.find(row => row.includes('data-index="'+i+'"'));
+      assert.doesNotMatch(row,/\d+ seeders?\b/,descriptions[i]);
+    }
+  });
+});
+
+test("seeder evidence cannot span source fields, split numbers or ranges", async () => {
+  globalThis.__TAURI__ = { core: { invoke: async () => "http://127.0.0.1:11470" } };
+  const desktop = await import("./desktop.ts");
+  assert.equal(await desktop.primeTorrentServer(), true);
+  delete globalThis.__TAURI__;
+  await withSettings({},async () => {
+    const rows = [
+      {name:"Seeders:",title:"2025 Film 720p"}, {title:"👤",description:"47"},
+      {title:"Seeds 24",behaviorHints:{ filename:"Peers 32" }},
+      ...["Seeders: 1\u202f402","Seeders: 3 - 5","Seeders: 3 to 5","👤 3 / 5","Seeders: 1 200",
+        "Seeds 1 402 Peers 9","Seeders: 1 – 3","Seeders: 3.5", "Seeders: 2 – 5 Peers 7"].map(description => ({description})),
+      {name:"Seeders: 3",title:"👤 5"}
+    ];
+    const streams = rows.map((fields,i) => ({...fields,infoHash:i.toString(16).padStart(40,"0")}));
+    fixture(movie,async () => [{transportUrl:"p",addonName:"Fixture",streams}]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    const displayed = rowsOf(host.innerHTML);
+    assert.equal(displayed.length,streams.length);
+    assert.deepEqual(displayed.filter(row => /\d+ seeders?\b/.test(row)).map(row => row.match(/data-index="(\d+)"/)[1]),[]);
+  });
+});
