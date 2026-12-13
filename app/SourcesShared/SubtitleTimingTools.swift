@@ -188,6 +188,82 @@ struct SubtitleLineTool: Hashable, Sendable {
     }
 }
 
+// MARK: - Line search
+
+/// What the line picker lists: the lines in order, by their index in the file, and the one in focus.
+struct SubtitleLineListing: Hashable, Sendable {
+    let lines: [Int]
+    let focus: Int?
+}
+
+/// The line picker's search (design S3): a line is listed when its words hold the words typed, whatever their
+/// case, accents, apostrophes and punctuation. Every app follows the same rules (the shared lineSearchKey and
+/// lineSearch vectors), so one search lists the same lines everywhere.
+enum SubtitleLineSearch {
+    /// Dropped before anything else, so "don't", "don\u{2019}t" and "dont" are the same word.
+    private static let apostrophes: Set<Unicode.Scalar> = ["\u{27}", "\u{2018}", "\u{2019}", "\u{2BC}", "\u{60}", "\u{B4}",
+                                                           "\u{FF07}"]
+
+    /// The text a search compares: no apostrophes, lower case, compatibility decomposed with every combining
+    /// mark removed, final sigma as sigma, and each run of anything that is neither a letter nor a number as one
+    /// space, trimmed.
+    static func key(_ text: String) -> String {
+        var kept = String.UnicodeScalarView()
+        kept.append(contentsOf: text.unicodeScalars.lazy.filter { !apostrophes.contains($0) })
+        let decomposed = String(kept).lowercased().decomposedStringWithCompatibilityMapping
+        var key = String.UnicodeScalarView()
+        var gap = false
+        for scalar in decomposed.unicodeScalars {
+            switch scalar.properties.generalCategory {
+            case .nonspacingMark, .spacingMark, .enclosingMark:
+                continue
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+                 .decimalNumber, .letterNumber, .otherNumber:
+                if gap, !key.isEmpty { key.append(" ") }
+                gap = false
+                key.append(scalar == "\u{3C2}" ? "\u{3C3}" : scalar)
+            default:
+                gap = true
+            }
+        }
+        return String(key)
+    }
+
+    /// Whether `query` searches at all: one with no letter or number lists every line.
+    static func searches(_ query: String) -> Bool {
+        !key(query).isEmpty
+    }
+
+    /// The listed lines whose key holds the key of `query`, in order, and the line to focus: `selected` while it
+    /// is listed, else the listed line nearest to it (the earlier on a tie), else the first. Every line, and
+    /// `selected` as it is, for a query that does not search.
+    static func filter(_ lines: [(index: Int, text: String)], query: String, selected: Int?) -> SubtitleLineListing {
+        let wanted = Array(key(query).unicodeScalars)
+        guard !wanted.isEmpty else { return SubtitleLineListing(lines: lines.map(\.index), focus: selected) }
+        let matches = lines.filter { holds(Array(key($0.text).unicodeScalars), wanted) }.map(\.index)
+        return SubtitleLineListing(lines: matches, focus: nearest(in: matches, to: selected))
+    }
+
+    private static func nearest(in lines: [Int], to selected: Int?) -> Int? {
+        guard let selected else { return lines.first }
+        var best: Int?
+        for index in lines {
+            let gap = (index - selected).magnitude
+            if best.map({ gap < ($0 - selected).magnitude }) ?? true { best = index }
+        }
+        return best
+    }
+
+    /// `part` inside `text`, scalar by scalar: a search never depends on how letters group into characters.
+    private static func holds(_ text: [Unicode.Scalar], _ part: [Unicode.Scalar]) -> Bool {
+        guard part.count <= text.count else { return false }
+        for start in 0...(text.count - part.count) where text[start..<(start + part.count)].elementsEqual(part) {
+            return true
+        }
+        return false
+    }
+}
+
 /// The lines the picker lists: the file on screen, and the hand value the player applies on top of it.
 struct SubtitleLineList: Hashable, Sendable {
     let subtitleKey: String
@@ -196,7 +272,9 @@ struct SubtitleLineList: Hashable, Sendable {
 }
 
 /// The line picker: the line tool plus the list it shows once anchored. The window of `LINE_WINDOW_S` each
-/// side of the pause shows first, with the nearest line focused; the rest comes into view by scrolling.
+/// side of the pause shows first, with the nearest line focused; the rest comes into view by scrolling. A
+/// search lists only the shown lines that match it; the line the viewer was on is kept, so clearing the search
+/// goes back to it.
 struct SubtitleLinePicker: Hashable, Sendable {
     /// Lines added at an edge of the shown range when the viewer scrolls to it.
     static let revealStep = 40
@@ -205,9 +283,31 @@ struct SubtitleLinePicker: Hashable, Sendable {
     private(set) var list: SubtitleLineList?
     private(set) var shown: Range<Int> = 0..<0
     private(set) var focus: Int?
+    /// The search a remote typed. Touch and pointer surfaces keep their own and ask `listing(query:)`.
+    private(set) var query: String
+    /// The viewer's own line: the nearest at the pause, then wherever the remote moved. While a search hides
+    /// it, the focus is on the match nearest to it.
+    private var chosen: Int?
 
-    init(tool: SubtitleLineTool) {
+    init(tool: SubtitleLineTool, query: String = "") {
         self.tool = tool
+        self.query = query
+    }
+
+    /// The shown lines `query` lists, and the one to focus: the viewer's own line while it is listed.
+    func listing(query: String) -> SubtitleLineListing {
+        guard let list else { return SubtitleLineListing(lines: [], focus: nil) }
+        let lines = shown.map { (index: $0, text: list.cues[$0].text) }
+        return SubtitleLineSearch.filter(lines, query: query, selected: chosen)
+    }
+
+    /// What the picker lists for its own search.
+    var listing: SubtitleLineListing { listing(query: query) }
+
+    /// A remote's search: the focus goes to the listed line nearest the viewer's own.
+    mutating func search(_ text: String) {
+        query = text
+        focus = listing.focus
     }
 
     var waitsForPause: Bool { tool.waitsForPause }
@@ -232,12 +332,23 @@ struct SubtitleLinePicker: Hashable, Sendable {
         place()
     }
 
-    /// Moves the focus by `step` lines within the list, showing the line it lands on.
+    /// Moves the focus by `step` lines within the list, showing the line it lands on; during a search, by
+    /// `step` listed lines, never onto a line the search hides.
     mutating func moveFocus(_ step: Int) {
         guard let current = focus, let count = list?.cues.count, count > 0 else { return }
+        if SubtitleLineSearch.searches(query) {
+            let lines = listing.lines
+            guard let at = lines.firstIndex(of: current) else { return }
+            let (sum, overflow) = at.addingReportingOverflow(step)
+            let next = lines[overflow ? (step < 0 ? 0 : lines.count - 1) : min(max(sum, 0), lines.count - 1)]
+            focus = next
+            chosen = next
+            return
+        }
         let (sum, overflow) = current.addingReportingOverflow(step)
         let next = overflow ? (step < 0 ? 0 : count - 1) : min(max(sum, 0), count - 1)
         focus = next
+        chosen = next
         shown = min(shown.lowerBound, next)..<max(shown.upperBound, next + 1)
     }
 
@@ -259,18 +370,21 @@ struct SubtitleLinePicker: Hashable, Sendable {
     }
 
     /// The window around the anchor with the nearest line focused; with no line near the pause, the nearest
-    /// line alone. Nothing while waiting for a pause or for the list.
+    /// line alone. Nothing while waiting for a pause or for the list. A search stays, and focuses its match
+    /// nearest that line.
     private mutating func place() {
         guard let anchor = tool.anchor, let list,
               let nearest = SubtitleLineIndex.nearest(list.cues, aroundShownMs: anchor.pausedAtMs,
                                                       handSeconds: list.handSeconds) else {
             shown = 0..<0
             focus = nil
+            chosen = nil
             return
         }
         let window = SubtitleLineIndex.window(list.cues, aroundShownMs: anchor.pausedAtMs, handSeconds: list.handSeconds)
         shown = min(window.isEmpty ? nearest : window.lowerBound, nearest)..<max(window.upperBound, nearest + 1)
-        focus = nearest
+        chosen = nearest
+        focus = listing.focus
     }
 }
 

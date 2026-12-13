@@ -64,27 +64,79 @@ enum ViewerSubtitleFile {
     }
 
     /// Reads a picked or dropped file once, within the bound. Only a regular local file is read: a web address
-    /// is never fetched. A security-scoped URL is released as soon as the bytes are read.
+    /// or a folder is unreadable, and nothing past one byte over the bound is read.
     static func read(contentsOf url: URL) -> Result<Data, Failure> {
-        guard url.isFileURL else { return .failure(.unreadable) }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-              let handle = try? FileHandle(forReadingFrom: url) else { return .failure(.unreadable) }
-        defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: maxBytes + 1) else { return .failure(.unreadable) }
+        guard let data = boundedBytes(url) else { return .failure(.unreadable) }
         return data.count > maxBytes ? .failure(.tooBig) : .success(data)
     }
 
-    /// Reads and converts a picked or dropped file off the main thread.
+    /// Reads and converts a picked or dropped file off the main thread. The app's own copy of a dropped file is
+    /// removed once read; a picked file is never touched.
     static func open(_ url: URL, permitsUse: @escaping @Sendable () -> Bool) async -> Result<Loaded, Failure> {
         let work = Task.detached(priority: .userInitiated) { () -> Result<Loaded, Failure> in
-            switch read(contentsOf: url) {
+            let bytes = read(contentsOf: url)
+            if isDropCopy(url) { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+            return switch bytes {
             case .success(let data): load(data, fileName: url.lastPathComponent, permitsUse: permitsUse)
             case .failure(let failure): .failure(failure)
             }
         }
         return await work.value
+    }
+
+    // MARK: - A dropped file (iPhone and iPad)
+
+    /// Where the app keeps its copy of a dropped file: in its own temporary folder, one drop at a time.
+    static var dropFolder: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("viewer-subtitle-drops", isDirectory: true)
+    }
+
+    /// The file name endings a drop takes: the subtitle formats `load` reads.
+    static let dropExtensions: Set<String> = ["srt", "vtt", "ass", "ssa"]
+
+    /// Whether a drop takes the item named `name`: a subtitle file, by its name. A drop on iPhone and iPad arrives
+    /// as data whatever was dragged, so a link, a picture or selected text comes the same way as a file; none of
+    /// them is named like a subtitle file. A name that is only an ending, such as ".srt", is no file name.
+    static func takesDrop(named name: String) -> Bool {
+        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return false }
+        return dropExtensions.contains(name[name.index(after: dot)...].lowercased())
+    }
+
+    /// Keeps a copy of a subtitle file dropped from another app, whose own copy lasts only as long as the drop: at
+    /// most one byte past the bound (so `open` still refuses a file that is too big), under the file's own name,
+    /// in a folder that holds only the latest drop. Nil, with nothing copied or cleared, for anything but a
+    /// readable local subtitle file (`takesDrop(named:)`); nothing is fetched.
+    static func keepDropped(_ url: URL) -> URL? {
+        guard takesDrop(named: url.lastPathComponent), let data = boundedBytes(url) else { return nil }
+        let manager = FileManager.default
+        try? manager.removeItem(at: dropFolder)
+        let copy = dropFolder.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            .appendingPathComponent(url.lastPathComponent)
+        do {
+            try manager.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: copy, options: .atomic)
+        } catch {
+            return nil
+        }
+        return copy
+    }
+
+    /// A copy `keepDropped` made: a file in a folder of its own inside `dropFolder`.
+    private static func isDropCopy(_ url: URL) -> Bool {
+        url.isFileURL && url.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path
+            == dropFolder.standardizedFileURL.path
+    }
+
+    /// A regular local file's bytes, at most one past the bound; nil for anything else. A security-scoped URL is
+    /// released as soon as the bytes are read.
+    private static func boundedBytes(_ url: URL) -> Data? {
+        guard url.isFileURL else { return nil }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        return try? handle.read(upToCount: maxBytes + 1)
     }
 
     // MARK: - Sniffing and decoding

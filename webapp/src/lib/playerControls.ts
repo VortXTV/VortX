@@ -498,9 +498,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
   });
 
-  // Arrows inside the open surface: Up and Down through a menu's items (past either end of the line picker's
-  // list, more lines; a pointer or touch viewer gets them by scrolling the list), Left and Right across the ear
-  // bar. Enter is the focused button's own activation.
+  // Arrows inside the open surface: Up and Down through a menu's items (past the end of the line picker's list,
+  // more lines; past its first line, its search box; a pointer or touch viewer gets more lines by scrolling the
+  // list), Left and Right across the ear bar. Enter is the focused button's own activation.
   const navigateSurface = (e: KeyboardEvent): boolean => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
     if (timing.earOpen()) {

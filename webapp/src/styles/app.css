@@ -2432,6 +2432,27 @@ video::cue {
 .pl-menu-item.pl-line { justify-content: flex-start; align-items: baseline; gap: 0.65rem; max-width: 22rem; }
 .pl-line-time { flex: none; min-width: 3.2rem; font-size: 0.76rem; font-variant-numeric: tabular-nums; opacity: 0.55; }
 .pl-line-text { white-space: pre-line; overflow-wrap: anywhere; }
+/* The marked line: the viewer's own, or the match nearest to it under a search. */
+.pl-menu-item.pl-line.is-best { background: rgba(255,255,255,0.06); box-shadow: inset 3px 0 0 var(--accent-bright, #f59e0b); }
+.pl-line-search {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  max-width: 21.2rem;
+  margin: 0.1rem 0.4rem 0.35rem;
+  padding: 0 0.25rem 0 0.65rem;
+  border: 1px solid rgba(255,255,255,0.14);
+  border-radius: 8px;
+  background: rgba(255,255,255,0.08);
+}
+.pl-line-search:focus-within { border-color: var(--accent-bright, #f59e0b); }
+.pl-line-search-input { flex: 1; min-width: 0; padding: 0.45rem 0; border: none; outline: none; background: transparent; color: #fff; font: inherit; font-size: 0.9rem; }
+.pl-line-search-input::placeholder { color: rgba(255,255,255,0.55); }
+.pl-line-search-input::-webkit-search-cancel-button { display: none; }
+.pl-line-search-clear { flex: none; width: 1.9rem; height: 1.9rem; border: none; border-radius: 50%; background: transparent; color: rgba(255,255,255,0.75); font-size: 1.1rem; line-height: 1; cursor: pointer; }
+.pl-line-search-clear:hover { background: rgba(255,255,255,0.12); color: #fff; }
+.pl-line-search-clear:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: -2px; }
+.pl-line-search-status:empty { padding: 0; }
 
 /* "Time it by ear": its own bar at the top of the picture, no scrim, clear of the subtitle area, and kept
    visible while the rest of the chrome auto-hides. */

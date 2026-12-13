@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The search box of "Match a line I heard" (design S3). The words come from the shared subtitle timing
+         contract, scripts/tests/fixtures/subtitle-timing-contract.json, and are checked against it. -->
+    <string name="subtitle_timing_t_line_search">Search lines</string>
+    <string name="subtitle_timing_t_line_search_clear">Clear search</string>
+    <string name="subtitle_timing_t_line_no_match">No lines match your search</string>
+</resources>
