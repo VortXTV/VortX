@@ -1,0 +1,13 @@
+<resources>
+    <string name="tv_series_watch">Mark series watched</string>
+    <string name="tv_series_review">Mark %1$d aired episodes watched across all seasons? Specials, unfinished episodes, previous watches and episodes without a confirmed air date stay unchanged.</string>
+    <string name="tv_series_confirm">Mark episodes watched</string>
+    <string name="tv_series_changed">Marked %1$d episodes watched. Undo is available until you close this message.</string>
+    <string name="tv_series_undo">Undo</string>
+    <string name="tv_series_busy">Checking episodes…</string>
+    <string name="tv_series_empty">No unwatched, aired episodes to mark. Specials and unfinished episodes stay unchanged.</string>
+    <string name="tv_series_failed">Could not confirm this change. Open the series again to check your progress.</string>
+    <string name="tv_pin_prompt_setting">Open my PIN prompt on launch</string>
+    <string name="tv_pin_prompt_detail">Start at my PIN keypad if I was last active. Play Next titles and artwork on the TV home screen use a separate setting.</string>
+    <string name="tv_pin_prompt_title">Enter PIN</string>
+</resources>

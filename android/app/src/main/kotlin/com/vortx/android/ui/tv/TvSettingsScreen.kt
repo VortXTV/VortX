@@ -42,6 +42,12 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.runtime.rememberCoroutineScope
+import com.vortx.android.VortXApplication
+import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -534,12 +540,13 @@ fun TvSettingsScreen(
                 TvSettingsSearchField(query = settingsQuery, onQueryChange = { settingsQuery = it })
             }
 
-            if (show("who's watching", "profile", "switch profile", "kids", "add profile", "edit profile", "delete profile") ||
+            if (show("who's watching", "profile", "switch profile", "pin", "kids", "add profile", "edit profile", "delete profile") ||
                 (onOpenProfilePickerTools != null && show("profile picker tools", "backup restore", "verify"))) {
                 item {
                     TvSettingsSection("Who's watching") {
                         TvSettingsNavigationRow(label = "Profiles", detail = "Switch, add, edit or delete profiles. Locked profiles require their PIN.",
                             focusRequester = profilesFocus, onClick = { route = TvSettingsRoute.PROFILES })
+                        TvPinPromptSetting()
                         onOpenProfilePickerTools?.let {
                             TvSettingsNavigationRow(label = "Profile picker tools", detail = "Check a retained backup restore.",
                                 onClick = it)
@@ -1259,6 +1266,36 @@ private fun TvOptionRow(label: String, detail: String?, selected: Boolean, onCli
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvPinPromptSetting() {
+    val app = LocalContext.current.applicationContext as? VortXApplication ?: return
+    val store = ProfileStore.sharedOrNull() ?: return
+    val roster = store.pickerRoster.collectAsStateWithLifecycle().value ?: return
+    val active = roster.profiles.singleOrNull { it.id == roster.activeID } ?: return
+    if (!active.hasPin || roster.needsSelection || store.needsPicker) return
+    val stored = androidx.compose.runtime.key(roster) { rememberTvPinPrompt(app, roster) } ?: return
+    val expected = TvPinPrompt.digest(roster.account.id, active.id)
+    var enabled by remember(roster) { mutableStateOf(stored == expected) }
+    var busy by remember(roster) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val manager = app.syncManager
+    fun current() = app.isPickerRosterCurrent(manager, roster) && !store.needsPicker &&
+        store.profiles === roster.profiles && store.active === active
+    TvToggleRow(label = stringResource(R.string.tv_pin_prompt_setting),
+        detail = stringResource(R.string.tv_pin_prompt_detail), checked = enabled) {
+        if (!busy && current()) {
+            val next = !enabled
+            busy = true
+            scope.launch {
+                try {
+                    val saved = withContext(Dispatchers.IO) { TvPinPrompt.set(app, roster, next, ::current) }
+                    if (saved && current()) enabled = next
+                } finally { busy = false }
             }
         }
     }

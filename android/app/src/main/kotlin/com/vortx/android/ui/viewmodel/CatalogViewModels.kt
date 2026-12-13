@@ -9,6 +9,8 @@ import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.CatalogPreferencesStore
 import com.vortx.android.data.ContinueWatchingDismissal
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.ui.tv.TvLibraryFocus
+import com.vortx.android.engine.NativeCatalogRepository
 import com.vortx.android.data.ContinueWatchingSnapshot
 import com.vortx.android.data.HomeUpdate
 import com.vortx.android.home.BecauseYouWatchedModel
@@ -1237,6 +1239,38 @@ class LibraryViewModel(private val repo: CatalogRepository) : ViewModel() {
     private var genreProfileID: String? = null
     private val _genreScope = MutableStateFlow<Pair<String?, ContinueWatchingOwner?>>(null to null)
     internal val genreScope = _genreScope.asStateFlow()
+    internal var tvReturnFocus: TvLibraryFocus? = null
+        private set
+
+    internal fun rememberTvCard(focus: TvLibraryFocus, item: MetaItem, open: (() -> Unit)?, mark: Boolean?,
+                                onRefresh: (TvLibraryFocus) -> Unit) {
+        val library = (_state.value as? UiState.Success)?.data ?: return
+        val live = focus.rebind(item, library.owner, library.items) ?: return
+        if (!focus.current() || repo.continueWatchingOwner() != focus.owner) return
+        tvReturnFocus = focus
+        if (open != null) {
+            open()
+            return
+        }
+        val native = repo as? NativeCatalogRepository ?: return
+        val request = currentRequestJson
+        viewModelScope.launch {
+            if (mark == null) native.removeLibraryCard(live.id, focus.owner, live.type, focus::current)
+            else native.markLibraryCard(live, mark, focus.owner, focus::current)
+            if (tvReturnFocus !== focus || currentRequestJson != request || !focus.current()) return@launch
+            val result = repo.library(request)
+            if (tvReturnFocus === focus && currentRequestJson == request &&
+                result.getOrNull()?.owner == focus.owner && focus.current()) {
+                publishLibrary(result)
+                onRefresh(focus)
+            }
+        }
+    }
+
+    internal fun finishTvFocus(focus: TvLibraryFocus) {
+        if (tvReturnFocus === focus) tvReturnFocus = null
+    }
+
     private val randomPicker = RandomLibraryPickModel(
         scope = viewModelScope,
         captureOwner = repo::continueWatchingOwner,

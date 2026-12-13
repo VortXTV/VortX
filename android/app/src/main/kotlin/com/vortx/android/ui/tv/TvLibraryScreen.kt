@@ -18,6 +18,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import com.vortx.android.ui.search.searchResultItemKey
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,9 +86,13 @@ fun TvLibraryScreen(
     val landingState by landingViewModel.state.collectAsStateWithLifecycle()
     val randomPick by viewModel.randomPickState.collectAsStateWithLifecycle()
     val genreScope by viewModel.genreScope.collectAsStateWithLifecycle()
-    var genreChoice by remember(viewModel, genreScope) { mutableStateOf(LibraryGenrePolicy.Choice.All) }
-    var segment by remember(viewModel, genreScope) { mutableStateOf(LibrarySegment.ALL) }
-    var smartSelected by remember(viewModel, genreScope) { mutableStateOf(emptySet<LibrarySmartFilter>()) }
+    val returning = remember(viewModel, genreScope) {
+        viewModel.tvReturnFocus?.takeIf { it.owner == genreScope.second && it.current() }
+    }
+    var restore by remember(viewModel, genreScope) { mutableStateOf(returning) }
+    var genreChoice by remember(viewModel, genreScope) { mutableStateOf(returning?.genre ?: LibraryGenrePolicy.Choice.All) }
+    var segment by remember(viewModel, genreScope) { mutableStateOf(returning?.segment ?: LibrarySegment.ALL) }
+    var smartSelected by remember(viewModel, genreScope) { mutableStateOf(returning?.filters.orEmpty()) }
     val pickerIsActive by rememberUpdatedState(pickerActive)
     DisposableEffect(viewModel, pickerActive) {
         if (!pickerActive) viewModel.clearRandomPick()
@@ -127,8 +135,15 @@ fun TvLibraryScreen(
                 onToggleSmart = { smartSelected = LibrarySmartFilter.toggle(smartSelected, it) },
                 onItem = onItem,
                 onSelectSort = viewModel::load,
-                onRemove = viewModel::remove,
-                onMarkWatched = viewModel::markWatched,
+                active = pickerActive,
+                restore = restore,
+                onRestore = { focus ->
+                    viewModel.finishTvFocus(focus)
+                    if (restore === focus) restore = null
+                },
+                onRemember = { focus, item, open, mark ->
+                    if (pickerIsActive) viewModel.rememberTvCard(focus, item, open, mark) { restore = it }
+                },
                 landingState = landingState,
                 onRetryLanding = landingViewModel::retry,
                 onLocalResume = { owner, item ->
@@ -159,8 +174,10 @@ private fun TvLibraryContent(
     onToggleSmart: (LibrarySmartFilter) -> Unit,
     onItem: (MetaItem) -> Unit,
     onSelectSort: (String) -> Unit,
-    onRemove: (String) -> Unit,
-    onMarkWatched: (MetaItem, Boolean) -> Unit,
+    active: Boolean,
+    restore: TvLibraryFocus?,
+    onRestore: (TvLibraryFocus) -> Unit,
+    onRemember: (TvLibraryFocus, MetaItem, (() -> Unit)?, Boolean?) -> Unit,
     landingState: UiState<LibraryLandingResult>,
     onRetryLanding: () -> Unit,
     onLocalResume: (com.vortx.android.data.ContinueWatchingOwner, MetaItem) -> Unit,
@@ -194,9 +211,35 @@ private fun TvLibraryContent(
     val enriched = rememberEnrichedHeroItem(heroItem)
     val heroHeight = (LocalConfiguration.current.screenHeightDp * 0.44f).dp.coerceIn(240.dp, 400.dp)
 
+    val gridState = rememberLazyGridState()
+    val keys = remember(shown) { shown.map(::searchResultItemKey).distinct() }
+    val target = remember(restore, keys, result.owner) { restore?.target(result.owner, keys) }
+    val requester = remember(restore, target) { FocusRequester() }
+    fun rememberTvCard(item: MetaItem, open: (() -> Unit)? = null, mark: Boolean? = null) {
+        val owner = result.owner ?: return
+        val key = searchResultItemKey(item)
+        val y = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == key }?.offset?.y ?: 0
+        onRemember(TvLibraryFocus(owner, keys, key, y, genreChoice, segment, smartSelected), item, open, mark)
+    }
+    LaunchedEffect(restore, keys, active, landingState, filterScope) {
+        if (!active || restore == null) return@LaunchedEffect
+        if (target != null && restore.current()) {
+            withFrameNanos { }
+            // Header spans vary with the resume rail. Use the measured grid rather than a fixed row count.
+            val index = gridState.layoutInfo.totalItemsCount - keys.size + keys.indexOf(target)
+            if (index >= 0 && restore.current()) gridState.scrollToItem(index, -restore.offset)
+            withFrameNanos { }
+            if (restore.current() && gridState.layoutInfo.visibleItemsInfo.any { it.key == target }) {
+                runCatching { requester.requestFocus() }
+            }
+        }
+        onRestore(restore)
+    }
+
     // One vertical owner lets the landing entries, resume rail, living hero and saved grid remain reachable
     // on shorter TV viewports. The saved-title hero and controls are retained as full-width grid sections.
     TvBrowseGrid(
+        gridState = gridState,
         items = shown,
         emptyHint = stringResource(com.vortx.android.R.string.library_no_matches),
         modifier = Modifier.fillMaxSize(),
@@ -250,10 +293,11 @@ private fun TvLibraryContent(
     ) { item ->
         TvLibraryPosterCard(
             item = item,
-            onClick = { onItem(item) },
+            focusRequester = requester.takeIf { searchResultItemKey(item) == target },
+            onClick = { rememberTvCard(item, open = { onItem(item) }) },
             onFocused = { focusedItem = item },
-            onRemove = { onRemove(item.id) },
-            onMarkWatched = { isWatched -> onMarkWatched(item, isWatched) },
+            onRemove = { rememberTvCard(item) },
+            onMarkWatched = { isWatched -> rememberTvCard(item, mark = isWatched) },
         )
     }
 }

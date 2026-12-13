@@ -1503,12 +1503,12 @@ internal class NativeCatalogRepository(
     }
 
     private suspend fun dispatchLibraryMirror(session: VortxNativeSession, owner: VortxNativeOwner,
-        command: JSONObject, added: Boolean, type: MediaType, id: String) {
+        command: JSONObject, added: Boolean, type: MediaType, id: String, current: () -> Boolean = { true }) {
         val caller = currentCoroutineContext()
         synchronized(session) {
             val origin = runCatching { captureLibraryMirrorOrigin(session, owner) }.getOrNull()
             caller.ensureActive()
-            session.dispatch(listOf(command), owner)
+            session.dispatch(listOf(command), owner, beforeCommit = { check(current()) })
             // The next mutation must not enroll ahead of this checkpoint. Recheck the
             // original owner and mount before handing off the work, while still serialized.
             if (origin != null) {
@@ -1526,19 +1526,25 @@ internal class NativeCatalogRepository(
         }
         caller.ensureActive()
     }
-    override suspend fun removeFromLibrary(id: String) = attempt {
+    override suspend fun removeFromLibrary(id: String) = removeLibraryCard(id, null, null) { true }
+    internal suspend fun removeLibraryCard(id: String, expected: ContinueWatchingOwner?, type: MediaType?,
+                                           current: () -> Boolean) = attempt {
         DiagnosticsLog.log("library", "action=remove_saved surface=library")
         val session = session(); val read = session.read(); val saved = savedItems(read).filter { it.id == id }
+        check(current() && (expected == null || owner(read.owner) == expected))
         if (saved.isEmpty()) {
             // Watched-only Library title (twin of Apple): record the removal under its watch type. It was never
             // saved, so no watchlist was written for it and none is edited.
             val kind = checkNotNull(NativePreviouslyWatched.type(playback(read), id)) { "Unknown native library title" }
-            session.dispatch(listOf(action("remove_library_item").put("profileId", read.owner.profileID).put("key", "$kind:$id")), read.owner)
+            check(type == null || type.id == kind)
+            session.dispatch(listOf(action("remove_library_item").put("profileId", read.owner.profileID).put("key", "$kind:$id")),
+                read.owner, beforeCommit = { check(current()) })
         } else {
             val item = saved.single()
+            check(type == null || item.type == type)
             dispatchLibraryMirror(session, read.owner,
                 action("remove_library_item").put("profileId", read.owner.profileID).put("key", "${item.type.id}:$id"),
-                false, item.type, id)
+                false, item.type, id, current)
         }
         Unit
     }
@@ -1566,11 +1572,15 @@ internal class NativeCatalogRepository(
         requireWatchIdentity(read, target.type, target.id)
         session.dispatch(listOf(action("remove_from_continue_watching").put("metaId", target.id)), read.owner); Unit
     }
-    override suspend fun setCatalogWatched(item: MetaItem, isWatched: Boolean) = attempt {
+    override suspend fun setCatalogWatched(item: MetaItem, isWatched: Boolean) = markLibraryCard(item, isWatched, null) { true }
+    internal suspend fun markLibraryCard(item: MetaItem, isWatched: Boolean, expected: ContinueWatchingOwner?,
+                                         current: () -> Boolean) = attempt {
         val session = session(); val read = session.read(); requireWatchIdentity(read, item.type, item.id)
+        check(current() && (expected == null || owner(read.owner) == expected))
         if (item.type == MediaType.SERIES) {
-            mutateWatchInventory(session, read, item.type, item.id, isWatched) { it.videos.map(Episode::id) }
-        } else dispatchWatched(session, read, MetaDetail(item.id, item.type, item.name, poster = item.poster), null, isWatched)
+            mutateWatchInventory(session, read, item.type, item.id, isWatched, guard = { check(current()) }) { it.videos.map(Episode::id) }
+        } else dispatchWatched(session, read, MetaDetail(item.id, item.type, item.name, poster = item.poster), null, isWatched,
+            guard = { check(current()) })
         Unit
     }
     override suspend fun setWatched(type: MediaType, id: String, isWatched: Boolean): Result<MetaDetail> = attempt {
@@ -1597,8 +1607,32 @@ internal class NativeCatalogRepository(
         }
     }
 
+    internal suspend fun inspectTvSeries(detail: MetaDetail, mount: Any, profile: String, current: () -> Boolean) = attempt {
+        val session = session()
+        check(session === mount && current())
+        val read = session.read()
+        check(read.owner.profileID == profile)
+        requireWatchIdentity(read, detail.type, detail.id)
+        TvSeriesPlan.preview(read.owner, detail, playback(read), java.time.Instant.now())
+    }
+
+    internal suspend fun applyTvSeries(plan: TvSeriesPlan, current: () -> Boolean) = attempt {
+        val session = session()
+        val read = session.read()
+        check(current() && plan.owner == read.owner && plan.ids.isNotEmpty())
+        requireWatchIdentity(read, MediaType.SERIES, plan.title)
+        val job = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+        var inverse: TvSeriesPlan? = null
+        val fresh = mutateWatchInventory(session, read, MediaType.SERIES, plan.title, plan.mark,
+            tvPlan = plan, guard = { check(job?.isActive == true && current()) },
+            onVerified = { inverse = it }) { plan.ids }
+        fresh to checkNotNull(inverse)
+    }
+
     private suspend fun mutateWatchInventory(session: VortxNativeSession, read: VortxNativeRead, type: MediaType, id: String,
-                                            watched: Boolean, select: (MetaDetail) -> List<String>?): MetaDetail {
+                                            watched: Boolean, tvPlan: TvSeriesPlan? = null,
+                                            guard: () -> Unit = {}, onVerified: (TvSeriesPlan) -> Unit = {},
+                                            select: (MetaDetail) -> List<String>?): MetaDetail {
         // An isolated consumer never cancels/replaces the screen's visible meta or stream load.
         val slot = "watch-mutation"; val addons = registry(read)
         val page = session.load(slot, read.owner, listOf(VortxResourceRequest(VortxResourceRequest.Resource.META, type.id, id) to addons)).single()
@@ -1624,11 +1658,14 @@ internal class NativeCatalogRepository(
         val detail = requireNotNull(EngineState.parseMetaDetail(VortxResourceProjection.metaDetails(approved, null, null, addons), appliedAddonOrder = emptyList()))
         val videos = select(detail)
         return session.publish(slot, read.owner, listOf(page)) {
-            dispatchWatched(session, read, detail, videos, watched)
+            guard()
+            tvPlan?.requireCurrent(read.owner, detail, playback(read))
+            dispatchWatched(session, read, detail, videos, watched, tvPlan, guard, onVerified)
             decorate(detail, session.read())
         }
     }
-    private fun dispatchWatched(session: VortxNativeSession, read: VortxNativeRead, detail: MetaDetail, videos: List<String>?, watched: Boolean) {
+    private fun dispatchWatched(session: VortxNativeSession, read: VortxNativeRead, detail: MetaDetail, videos: List<String>?, watched: Boolean,
+                                tvPlan: TvSeriesPlan? = null, guard: () -> Unit = {}, onVerified: (TvSeriesPlan) -> Unit = {}) {
         require(videos == null || videos.isNotEmpty())
         val actions = (videos?.map { it as String? } ?: listOf(null)).map { video ->
             action(if (watched) "mark_watched" else "reset_watched").put("metaId", detail.id).put("videoId", video)
@@ -1642,7 +1679,8 @@ internal class NativeCatalogRepository(
                 val marked = proof.getJSONObject("watchedVideoIdsByTitle").optJSONArray(detail.id)?.strings().orEmpty().toSet()
                 check(videos.all { (it in marked) == watched }) { "Native episode batch receipt mismatch" }
             }
-        })
+            tvPlan?.verifyCandidate(proof)?.let(onVerified)
+        }, beforeCommit = guard)
     }
 
     private fun installedAddonRows(read: VortxNativeRead, descriptors: List<JSONObject> = addonDescriptors(read)): List<InstalledAddon> {

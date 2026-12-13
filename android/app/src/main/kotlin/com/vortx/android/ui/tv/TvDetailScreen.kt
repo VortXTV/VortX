@@ -366,6 +366,9 @@ private fun TvDetailContent(
     val playFocus = remember { FocusRequester() }
     val secondaryFocus = remember { FocusRequester() }
     val sourcesFocus = remember { FocusRequester() }
+    val seriesAction = if (detail.type == MediaType.SERIES && !detail.hasEpisodeChoices && detail.videos.isNotEmpty()) {
+        TvSeriesWatchAction(viewModel, detail, onManualAction)
+    } else null
     val initialFocus = remember(detail.id) { TvDetailInitialFocus(preferWatch = focusWatchWhenReady) }
     val hasSources = !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
     val watchEnabled = hasSources && playback !is Playback.Resolving
@@ -642,6 +645,10 @@ private fun TvDetailContent(
                             onClick = viewModel::toggleLibrary,
                             modifier = saveModifier,
                         )
+                    }
+                    if (seriesAction != null) item {
+                        TvFilterChip(label = androidx.compose.ui.res.stringResource(com.vortx.android.R.string.tv_series_watch),
+                            selected = false, onClick = seriesAction)
                     }
                     item {
                         TvDetailPlayerChoiceChip(
