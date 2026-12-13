@@ -186,6 +186,33 @@ object TraktAuth {
         })
     }
 
+    /** A one-shot user action cannot inherit another account or even a refreshed credential.
+     *  A successful rotation requires another explicit press under the new owner. */
+    internal suspend fun personalAction(
+        account: SessionOwnerSnapshot.Account,
+        epoch: Long,
+        request: TraktPersonal.Request,
+        current: () -> Boolean,
+    ): TraktPersonal.Result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        if (!current() || !isConfigured) return@withContext TraktPersonal.Unavailable
+        val snapshot = tokenMutations.snapshotForOwner(account) {
+            if (currentSessionEpoch() == epoch) currentStoredToken() else null
+        } ?: return@withContext TraktPersonal.Unavailable
+        val stored = snapshot.value ?: return@withContext TraktPersonal.Unavailable
+        if (!current()) return@withContext TraktPersonal.Unavailable
+        if (stored.token.isExpired) {
+            validToken(snapshot)
+            return@withContext TraktPersonal.Unavailable
+        }
+        val credential = ProviderMirrorCredential(stored.token.accessToken, snapshot.operation) {
+            currentSessionEpoch() == epoch && currentStoredToken()?.lineage == stored.lineage && !stored.token.isExpired
+        }
+        com.vortx.android.security.AccountFileProviderWriters.withEffectfulWriter<TraktPersonal.Result>(TraktPersonal.Unavailable) {
+            val result = ProviderMirrorTransport.personalTrakt(request, credential, current)
+            if (current() && snapshot.operation.isCurrent() && credential.matches()) result else TraktPersonal.Unavailable
+        }
+    }
+
     // MARK: - Step 1: request a device code
 
     /// Begin the device flow. Returns the codes and polling schedule to drive the UI and step 2. Throws

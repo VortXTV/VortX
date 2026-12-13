@@ -76,6 +76,7 @@ import com.vortx.android.ui.screens.resolvedDetailPlayback
 import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_TV_LIMIT
 import com.vortx.android.ui.components.TitleLanguageChipRow
 import com.vortx.android.ui.components.TraktManualCheckInAction
+import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.TorBoxWaitAnnouncer
 import com.vortx.android.ui.components.rememberTorBoxWaitRows
@@ -637,6 +638,9 @@ private fun TvDetailContent(
                             resolving = playback is Playback.Resolving,
                             tv = true,
                         )
+                    }
+                    item {
+                        TraktRatingAction(detail = detail, resolving = playback is Playback.Resolving, tv = true)
                     }
                     item {
                         TvFilterChip(

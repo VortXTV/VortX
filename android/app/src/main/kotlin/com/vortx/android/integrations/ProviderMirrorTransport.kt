@@ -218,6 +218,51 @@ internal object ProviderMirrorTransport {
         } finally { permit.close() }
     }
 
+    /** Only personal Trakt operations use this route. Never follow a redirect or retry a rating.
+     *  Recheck the explicit action on OkHttp's lane immediately before the first I/O. */
+    suspend fun personalTrakt(
+        request: TraktPersonal.Request,
+        credential: ProviderMirrorCredential,
+        current: () -> Boolean,
+    ): TraktPersonal.Result {
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        if (!current()) return TraktPersonal.Unavailable
+        val bytes = request.body?.toByteArray()
+        lateinit var call: Call
+        val ticket = ProviderCallTicket { call.cancel() }
+        val operation = credential.operation
+        try {
+            val gate = FirstIo {
+                try {
+                    operation.claimOutbound(ticket) {
+                        credential.matches() && current() && caller[Job]?.isActive != false && ticket.claim()
+                    }
+                } catch (_: Exception) { false }
+            }
+            val builder = Request.Builder().url(TraktAuth.API_BASE + request.path).tag(FirstIo::class.java, gate)
+            TraktSyncSupport.headers(credential.bearer).forEach { (name, value) -> builder.header(name, value) }
+            if (bytes != null) builder.post(JsonBody(bytes))
+            val wire = builder.build()
+            call = client.newCall(wire)
+            if (!operation.attachOutbound(ticket)) return TraktPersonal.Unavailable
+            return awaitDrained<TraktPersonal.Result>(call, TraktPersonal.Unavailable) { response ->
+                if (!current() || !response.isSuccessful || response.priorResponse != null ||
+                    response.cacheResponse != null || response.networkResponse == null ||
+                    response.request.url != wire.url || response.request.method != wire.method ||
+                    response.request.body !== wire.body || (wire.body as? JsonBody)?.wasSubmitted() == false
+                ) return@awaitDrained TraktPersonal.Unavailable
+                val data = response.peekBody(TraktPersonal.MAX_BYTES + 1L).bytes()
+                if (data.size > TraktPersonal.MAX_BYTES) return@awaitDrained TraktPersonal.Unavailable
+                request.read(response.code, com.vortx.android.engine.OHJson.utf8(data))
+            }
+        } finally {
+            operation.closeOutbound(ticket)
+            ticket.close()
+            bytes?.fill(0)
+        }
+    }
+
     /** Use the fixed watchlist wire and verify one correlated response against the exact submitted bytes. */
     suspend fun postDurable(
         owner: VortXSyncManager.ProviderRetryOwner,

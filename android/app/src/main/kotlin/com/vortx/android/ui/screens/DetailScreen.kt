@@ -84,6 +84,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
 import com.vortx.android.ui.components.FallbackArtwork
 import com.vortx.android.ui.components.TraktManualCheckInAction
+import com.vortx.android.ui.components.TraktRatingAction
 import com.vortx.android.VortXApplication
 import com.vortx.android.catalog.AddonSimilarClient
 import com.vortx.android.catalog.CollectionClient
@@ -1509,6 +1510,7 @@ private fun ActionsCluster(
                 resolving = resolving,
                 tv = false,
             )
+            TraktRatingAction(detail = m, resolving = resolving, tv = false)
             // Movie-level watched toggle (a series marks watched per-episode/season via the
             // SeasonSelector's chips instead, since there's no single "the" episode here).
             if (m.videos.isEmpty() && !m.hasEpisodeChoices) {
