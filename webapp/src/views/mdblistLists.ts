@@ -13,7 +13,8 @@ import { posterCard } from "./board";
 // rails they choose. The web twin of the apps' My MDBList lists. Read only: a toggle keeps a list id in this
 // browser (per profile) and paints a rail; nothing here can change a list on MDBList. No request at all without a
 // key, one request for the lists when the Library opens (at most every half hour), and one paged read per shown
-// list. Kids and locked profiles never see the section and never send a request.
+// list. A Library re-render while that load runs reuses it and paints the new section when it lands. Kids and
+// locked profiles never see the section and never send a request.
 
 const REFRESH_MS = 30 * 60 * 1000;
 const STOPS_ALL: ReadonlySet<MdblistFailure> = new Set(["dailyLimit", "rateLimited", "invalidKey"]);
@@ -30,7 +31,10 @@ interface Snapshot {
 /** Memory only, never stored: keyed by profile scope and key, so another profile or key never sees these rows. */
 let cache: { identity: string; snapshot: Snapshot } | null = null;
 let generation = 0;
-let loading = false;
+/** The identity whose lists are loading now, if any. */
+let inflight: string | null = null;
+/** The section the Library shows now: a load paints here when it lands, whichever render started it. */
+let mounted: HTMLElement | null = null;
 
 /** The placeholder the Library renders; empty on a Kids or locked profile so nothing is ever fetched there. */
 export function mdblistSectionHtml(): string {
@@ -51,23 +55,42 @@ export function mountMdblistLists(host: HTMLElement): void {
   // Optional call: a host without DOM queries (a bare test double) simply gets no section.
   const section = host.querySelector?.<HTMLElement>("#mdblist-lists") ?? null;
   const storageKey = profileLocalKey(MDBLIST_SHOWN_LISTS_KEY);
+  mounted = section && storageKey !== null ? section : null;
+  // A Kids or locked profile: stop a load still running for the profile before it, so no further request goes out.
+  if (storageKey === null && inflight !== null) abandonLoad();
   if (!section || storageKey === null) return;
   const key = getSettings().mdblistKey.trim();
+  const identity = key ? `${storageKey}\n${key}` : null;
+  // Another profile or key: a load still running for the old one must never paint here.
+  if (inflight !== null && inflight !== identity) abandonLoad();
   if (!key) {
     cache = null;
     paint(section, storageKey, null, mdblistFailureMessage("missingKey") ?? "");
     return;
   }
-  const identity = `${storageKey}\n${key}`;
   if (cache?.identity !== identity) cache = null;
-  if (cache && Date.now() - cache.snapshot.at < REFRESH_MS) paint(section, storageKey, cache.snapshot);
-  else void load(section, storageKey, key, identity);
+  if (inflight === identity) paint(section, storageKey, cache?.snapshot ?? null, "Loading your lists");
+  else if (cache && Date.now() - cache.snapshot.at < REFRESH_MS) paint(section, storageKey, cache.snapshot);
+  else void load(storageKey, key, `${storageKey}\n${key}`);
 }
 
-async function load(section: HTMLElement, storageKey: string, key: string, identity: string): Promise<void> {
+function abandonLoad(): void {
+  generation += 1;
+  inflight = null;
+}
+
+/** Paints the section on screen now, if it still belongs to the identity that asked. */
+function paintMounted(identity: string, storageKey: string, snapshot: Snapshot | null, status = ""): void {
+  const key = getSettings().mdblistKey.trim();
+  if (mounted?.isConnected && profileLocalKey(MDBLIST_SHOWN_LISTS_KEY) === storageKey && `${storageKey}\n${key}` === identity) {
+    paint(mounted, storageKey, snapshot, status);
+  }
+}
+
+async function load(storageKey: string, key: string, identity: string): Promise<void> {
   const ticket = ++generation;
-  loading = true;
-  paint(section, storageKey, cache?.snapshot ?? null, "Loading your lists");
+  inflight = identity;
+  paintMounted(identity, storageKey, cache?.snapshot ?? null, "Loading your lists");
   const mine = await fetchMyLists(key);
   if (ticket !== generation) return;
   const snapshot: Snapshot = { at: Date.now(), lists: [], quota: null, failure: null, rows: new Map(), rowFailure: null };
@@ -84,9 +107,9 @@ async function load(section: HTMLElement, storageKey: string, key: string, ident
       if (stop) break;
     }
   }
-  loading = false;
+  inflight = null;
   cache = { identity, snapshot };
-  if (section.isConnected) paint(section, storageKey, snapshot);
+  paintMounted(identity, storageKey, snapshot);
 }
 
 /** Reads one list into the snapshot. True when the failure means no more requests should go out now. */
@@ -145,6 +168,7 @@ function paint(section: HTMLElement, storageKey: string, snapshot: Snapshot | nu
       `</section>`;
   }).join("");
   const canRefresh = Boolean(snapshot) && getSettings().mdblistKey.trim() !== "";
+  const loading = inflight !== null;
   section.innerHTML =
     `<h2 class="rail-title" id="mdblist-lists-title">Your MDBList lists</h2>` +
     `<p>Pick lists to show here. VortX reads them with the API key you saved for ratings and never changes them.</p>` +
@@ -161,6 +185,9 @@ function paint(section: HTMLElement, storageKey: string, snapshot: Snapshot | nu
   });
   section.querySelector<HTMLButtonElement>("[data-mdblist-refresh]")?.addEventListener("click", () => {
     const key = getSettings().mdblistKey.trim();
-    if (key) void load(section, storageKey, key, `${storageKey}\n${key}`);
+    if (key && profileLocalKey(MDBLIST_SHOWN_LISTS_KEY) === storageKey) {
+      mounted = section;
+      void load(storageKey, key, `${storageKey}\n${key}`);
+    }
   });
 }
