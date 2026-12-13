@@ -55,7 +55,8 @@ enum StubError: Error { case unavailable }
 enum VortXSyncManager { static var appliedAddonOrder: [String] = [] }
 enum AddonTombstones { static func normalize(_ value: String) -> String { value } }
 enum ProfileStore {
-    static func activeDisabledAddons() -> Set<String> { [] }
+    static var disabled = Set<String>()
+    static func activeDisabledAddons() -> Set<String> { disabled }
     static func activeAddonOrder(accountOrder: [String]) -> [String] { accountOrder }
 }
 
@@ -136,7 +137,7 @@ private func usesAtomicReturnedPlaylistEntryID(_ controllerSource: String) -> Bo
 private func usesAllSeasonDirectResume(_ rootSource: String) -> Bool {
     let episodeList = slice(
         rootSource, from: "let season = entry.season ?? 1",
-        to: "let groups = core.streamGroups(forStreamId: entry.videoId)"
+        to: "groups = core.streamGroups(forStreamId: entry.videoId)"
     )
     return episodeList.contains(".orderedBySeasonEpisode")
         && episodeList.contains("if !allSeriesVideos.isEmpty")
@@ -251,10 +252,10 @@ private func streamGroup(id: String, state: String) -> [String: Any] {
     return group
 }
 
-private func metaDetails(entries: [[String: Any]],
+private func metaDetails(entries: [[String: Any]], selectedID: String = "show",
                          streamIDs: [(String, String)] = []) -> CoreMetaDetails {
     let selectedPath: [String: Any] = [
-        "resource": "meta", "type": "series", "id": "show",
+        "resource": "meta", "type": "series", "id": selectedID,
     ]
     let json: [String: Any] = [
         "selected": ["metaPath": selectedPath],
@@ -450,9 +451,134 @@ private struct EpisodeTransactionHarness {
     }
 }
 
+private func supplementalEpisodeTests() {
+    func entry(_ base: String, _ changes: [String: Any] = [:]) -> [String: Any] {
+        var result = metaEntry(base: base, state: "Ready")
+        var item: [String: Any] = ["id": "show", "type": "series", "name": "Show", "releaseInfo": "2024",
+            "videos": [["id": base, "season": 1, "episode": 1]]]
+        item.merge(changes) { _, new in new }
+        result["content"] = ["type": "Ready", "content": item]
+        return result
+    }
+    func choices(_ entries: [[String: Any]], id: String = "show", admitted: Bool = true) -> [String] {
+        let details = metaDetails(entries: entries)
+        return details.supplementalEpisodes(for: id, admitted: admitted).map(\.id)
+    }
+    let shell = entry("preferred", ["videos": [], "name": "Localised", "releaseInfo": "2024–"])
+    let donor = entry("second")
+    let other = entry("third")
+    let details = metaDetails(entries: [shell, donor])
+    expect(choices([shell, donor]) == ["second"], "late exact series offers manual episode choices")
+    expect(details.meta?.name == "Localised" && details.meta?.videos?.isEmpty == true
+           && details.appleCWTerminalFullMeta(for: "show")?.videos?.isEmpty == true
+           && details.appleCWNavigationMeta(for: "show", streamID: "second") == nil
+           && details.allStreamGroups.isEmpty && details.watchedIds.isEmpty,
+           "manual choices do not replace presentation, history, stream or continuation authority")
+    expect(choices([shell, donor], admitted: false).isEmpty && choices([shell, donor], id: "other").isEmpty,
+           "no choices when profile or detail ownership fails")
+    expect(choices([donor, other]).isEmpty && choices([shell, entry("preferred")]).isEmpty,
+           "keep populated preferred episodes and reject same-provider duplicates")
+    let streamSelection = CoreMetaSelection(metaPath: details.selected!.metaPath,
+        streamPath: CoreResourcePath(resource: "stream", type: "series", id: "second"))
+    let selected = CoreMetaDetails(selected: streamSelection, metaItems: details.metaItems,
+        streams: [], metaStreams: nil, libraryItem: nil, watchedVideoIds: nil)
+    expect(selected.supplementalEpisodes(for: "show", streamID: "other", admitted: true).isEmpty
+           && selected.supplementalEpisodes(for: "show", admitted: true).isEmpty
+           && selected.supplementalEpisodes(for: "show", streamID: "second", admitted: true).count == 1,
+           "a selected episode must match the current request exactly")
+    expect(choices([entry("preferred", ["videos": [], "behaviorHints": ["hasScheduledVideos": true]]),
+                    donor]).isEmpty, "a scheduled title cannot borrow episodes")
+    let ordered = entry("second", ["videos": [["id": "later", "season": 2, "episode": 1],
+                                              ["id": "early", "season": 1, "episode": 3]]])
+    expect(choices([shell, ordered, other]) == ["early", "later"],
+           "one complete donor list is displayed in season order")
+    var pending = metaEntry(base: "second", state: "Loading")
+    pending["retainedWhileLoading"] = donor["content"]
+    var pendingShell = metaEntry(base: "preferred", state: "Loading")
+    pendingShell["retainedWhileLoading"] = shell["content"]
+    expect(choices([shell, pending]).isEmpty && choices([pendingShell, donor]).isEmpty
+           && choices([shell, metaEntry(base: "second", state: "Err")]).isEmpty,
+           "retained/loading and failed responses prove neither shell nor episodes")
+    var wrongRequest = donor
+    wrongRequest["request"] = ["base": "second", "path": ["resource": "stream", "type": "series", "id": "show"]]
+    let ep: [String: Any] = ["id": "one", "season": 1, "episode": 1]
+    let invalid = [wrongRequest, entry("second", ["type": "live"]), entry("second", ["id": "other"]),
+                   entry("second", ["releaseInfo": "2023"]), entry("second", ["releaseInfo": "20240"]),
+                   entry("second", ["videos": [["id": "bad", "season": -1, "episode": 1]]]),
+                   entry("second", ["videos": [["id": "bad", "season": 1, "episode": 0]]]),
+                   entry("second", ["behaviorHints": ["hasScheduledVideos": true]]),
+                   entry("second", ["videos": [ep, ["id": "two", "season": 1, "episode": 1]]]),
+                   entry("second", ["videos": [ep, ["id": "one", "season": 1, "episode": 2]]]),
+                   entry("second", ["videos": [["id": "missing", "season": 1]]]),
+                   entry("second", ["videos": [["id": "show", "season": 1, "episode": 1]]]),
+                   entry("second", ["videos": [["id": "  ", "season": 1, "episode": 1]]])]
+    for (index, rejected) in invalid.enumerated() {
+        expect(choices([shell, rejected]).isEmpty && choices([shell, rejected, other]) == ["third"],
+               "reject unsafe episode list \(index) and continue to next enabled response")
+    }
+    let untrusted = entry("second", ["videos": [["id": "one", "season": 1, "episode": 1,
+        "title": "sentinel", "overview": "sentinel", "thumbnail": "https://donor.invalid/sentinel",
+        "released": "1998-01-01"]]])
+    let projected = metaDetails(entries: [shell, untrusted]).supplementalEpisodes(for: "show", admitted: true)
+    expect(projected == [CoreVideo(id: "one", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 1)],
+           "a manual choice keeps only the ID and coordinates, never secondary art or text")
+    let noYear = metaEntry(base: "preferred", state: "Ready", videoIDs: [])
+    expect(choices([noYear, donor]) == ["second"] && choices([noYear, entry("bad", ["releaseInfo": "2024/2025"])]).isEmpty
+           && choices([shell, entry("bad", ["releaseInfo": "2024–2020"])]).isEmpty,
+           "allow missing year but reject ambiguous and reversed ranges")
+    let title = "tt1234567"
+    func named(_ base: String, _ videoID: String?, hint: String? = nil) -> [String: Any] {
+        var fields: [String: Any] = ["id": title, "videos": []]
+        if let videoID { fields["videos"] = [["id": videoID, "season": 1, "episode": 1]] }
+        if let hint { fields["behaviorHints"] = ["defaultVideoId": hint] }
+        var item = entry(base, fields)
+        item["request"] = ["base": base, "path": ["resource": "meta", "type": "series", "id": title]]
+        return item
+    }
+    let main = named("preferred", nil)
+    let good = named("good", "\(title):1:1", hint: "\(title):2:3")
+    for bad in [named("bad", "tt7654321:2:9"), named("bad", "\(title):1:9"),
+                named("bad", "\(title):1:1", hint: "tt7654321"), named("bad", "\(title):1:1:1")] {
+        let result = metaDetails(entries: [main, bad, good], selectedID: title)
+        expect(result.supplementalEpisodes(for: title, admitted: true).map(\.id) == ["\(title):1:1"]
+               && metaDetails(entries: [main, bad], selectedID: title).supplementalEpisodes(for: title, admitted: true).isEmpty,
+               "reject contradictory episode identities and continue to a consistent provider")
+    }
+    expect(metaDetails(entries: [named("preferred", nil, hint: "tt7654321:1:1"), good], selectedID: title)
+        .supplementalEpisodes(for: title, admitted: true).isEmpty, "a conflicting preferred title hint denies every donor")
+    VortXSyncManager.appliedAddonOrder = ["preferred", "third", "second"]
+    defer { VortXSyncManager.appliedAddonOrder = []; ProfileStore.disabled = [] }
+    expect(choices([donor, shell, other]) == ["third"], "choose one list in applied profile order")
+    ProfileStore.disabled = ["third"]
+    expect(choices([donor, shell, other]) == ["second"], "skip disabled episode provider")
+    ProfileStore.disabled.insert("second")
+    expect(choices([donor, shell, other]).isEmpty, "disabled episode providers cannot fill a shell")
+    let tv = source("SourcesTV/DetailView.swift")
+    let phone = source("SourcesiOS/iOSDetailView.swift")
+    let manual = source("SourcesShared/VortXControls.swift")
+    expect(containsInOrder(tv, ["DownloadedTitleChoices(", "livePage(meta)", "seriesPage(meta, videos: videos)",
+                                "else if effectiveType == \"series\"", "seriesPage(meta, videos: [])", "moviePage(meta)",
+                                "if videos.isEmpty", "SupplementalEpisodeChoices("]),
+           "TV preserves downloads and routes an empty series away from film sources")
+    expect(containsInOrder(phone, ["private func episodeList(", "if let videos = meta?.videos, !videos.isEmpty",
+                                   "SupplementalEpisodeChoices("]),
+           "phone, tablet and Mac offer manual choices only after primary episode route")
+    expect(manual.contains("profiles.active?.isKids == false")
+           && manual.contains("stillOwnsCurrentContext(core: core)")
+           && manual.contains("core.currentMetaLoadTarget") && manual.contains("choices(owner).contains(video)")
+           && manual.contains("chosen.disabled == ProfileStore.activeDisabledAddons()")
+           && manual.contains("chosen.order == ProfileStore.activeAddonOrder(")
+           && manual.contains("episodes: [chosen.video]") && manual.contains("seasonEpisodes: [chosen.video]")
+           && manual.contains("CoreEpisodeStreams(") && manual.contains("iOSEpisodeStreams(")
+           && manual.components(separatedBy: "suppressPreferenceAutoPlay: true").count == 3
+           && !manual.contains("autoPlayOnAppear: true") && !manual.contains("core.load"),
+           "manual choice rechecks owner and cannot trigger implicit source requests or autoplay")
+}
+
 @main
 private struct EpisodePlaybackIdentityTests {
     static func main() async {
+        supplementalEpisodeTests()
         // Same anime title, two metadata arrivals: the first must not pin a blank hero/inventory.
         func metadata(_ changes: [String: Any] = [:]) -> CoreMetaItem {
             var value: [String: Any] = ["id": "kitsu:460", "type": "series", "name": "Anime",

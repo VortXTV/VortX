@@ -627,6 +627,7 @@ struct iOSDetailView: View {
     private var preparing: Bool { preparation.isActive }
     @State private var autoPlayConsumed = false
     @State private var autoPlayEpisode: CoreVideo?
+    @State private var supplementalChoice: SupplementalEpisodeChoices.Selection?
     /// Owns the explicit Cinema Quick Watch source-resolution task. It is cancelled when this route leaves
     /// the screen or its account/profile scope changes; an already accepted `presentation` is never cancelled
     /// merely because the detail view is covered by the player.
@@ -986,6 +987,7 @@ struct iOSDetailView: View {
                 }
                 .overlay(alignment: .top) { pinnedSeasonStrip(proxy: proxy) }
                 #if !os(tvOS)
+                .supplementalEpisodeDestination($supplementalChoice, requestedID: metaRequestID, core: core, profiles: profiles)
                 // Shell quick-view playback uses the ordinary episode destination. Register it on
                 // the stable scroll container, not a conditionally present hidden NavigationLink.
                 .navigationDestination(isPresented: Binding(
@@ -4650,6 +4652,13 @@ struct iOSDetailView: View {
             }
             .onDisappear { manualWatchedAction.cancel() }
             .onValueChange(of: episodeRailScope) { _ in manualWatchedAction.cancel() }
+        } else if let meta, effectiveType == "series", !LiveTypes.contains(type) {
+            SupplementalEpisodeChoices(meta: meta, core: core) { choice in
+                autoPlayConsumed = true
+                randomPickPlayIntent?.revoke()
+                supplementalChoice = choice
+            }
+            .padding(.horizontal, Theme.Space.md)
         }
     }
 

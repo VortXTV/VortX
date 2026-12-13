@@ -84,3 +84,90 @@ struct VortXSlider: View {
     }
 }
 #endif
+
+/// A secondary description can offer individual choices, never a series playlist. Numbers avoid
+/// leaking spoilers and don't require another metadata, image or source fetch to render.
+struct SupplementalEpisodeChoices: View {
+    struct Selection {
+        let owner: PlaybackMutationTarget
+        let meta: CoreMetaItem
+        let video: CoreVideo
+        let disabled = ProfileStore.activeDisabledAddons()
+        let order = ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder)
+    }
+
+    let meta: CoreMetaItem
+    let core: CoreBridge
+    let select: (Selection) -> Void
+    @EnvironmentObject private var profiles: ProfileStore
+
+    static func permitted(_ owner: PlaybackMutationTarget, profiles: ProfileStore, core: CoreBridge) -> Bool {
+        !profiles.needsPicker && profiles.active?.isKids == false
+            && profiles.pickerPresentation().pinChallenge == nil
+            && owner.stillOwnsCurrentContext(core: core)
+    }
+
+    private func choices(_ owner: PlaybackMutationTarget) -> [CoreVideo] {
+        guard let request = core.currentMetaLoadTarget, request.metaID == meta.id,
+              let details = core.metaDetails, details.meta == meta else { return [] }
+        return details.supplementalEpisodes(for: meta.id, streamID: request.streamID,
+            admitted: Self.permitted(owner, profiles: profiles, core: core))
+    }
+
+    var body: some View {
+        let owner = PlaybackMutationTarget.capture(core: core)
+        let videos = choices(owner)
+        if videos.isEmpty {
+            Text("No episodes available yet.")
+                .foregroundStyle(Theme.Palette.textSecondary)
+        } else {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                Text("Episodes from another add-on").font(.headline)
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: Theme.Space.sm) {
+                        ForEach(videos) { video in
+                            if let season = video.season, let episode = video.episode {
+                                Button {
+                                    guard choices(owner).contains(video) else { return }
+                                    select(Selection(owner: owner, meta: meta, video: video))
+                                } label: {
+                                    Text("S\(season)E\(episode)")
+                                }
+                                .buttonStyle(ChipButtonStyle())
+                                .accessibilityLabel("Season \(season), episode \(episode)")
+                                .accessibilityHint("Show sources")
+                            }
+                        }
+                    }
+                    .padding(.vertical, Theme.Space.sm)
+                }
+            }
+        }
+    }
+}
+
+extension View {
+    /// Keep navigation on the stable detail container. Loading the selected episode's sources
+    /// can temporarily replace both ready descriptions with loading rows.
+    func supplementalEpisodeDestination(_ selection: Binding<SupplementalEpisodeChoices.Selection?>,
+                                        requestedID: String, core: CoreBridge, profiles: ProfileStore) -> some View {
+        navigationDestination(isPresented: Binding(
+            get: { selection.wrappedValue != nil },
+            set: { if !$0 { selection.wrappedValue = nil } }
+        )) {
+            if let chosen = selection.wrappedValue, chosen.meta.id == requestedID,
+               SupplementalEpisodeChoices.permitted(chosen.owner, profiles: profiles, core: core),
+               chosen.disabled == ProfileStore.activeDisabledAddons(),
+               chosen.order == ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder),
+               let season = chosen.video.season {
+                #if os(tvOS)
+                CoreEpisodeStreams(meta: chosen.meta, video: chosen.video, season: season,
+                                   episodes: [chosen.video], suppressPreferenceAutoPlay: true)
+                #else
+                iOSEpisodeStreams(meta: chosen.meta, video: chosen.video, season: season,
+                                  seasonEpisodes: [chosen.video], suppressPreferenceAutoPlay: true)
+                #endif
+            }
+        }
+    }
+}
