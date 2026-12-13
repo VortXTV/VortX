@@ -99,6 +99,24 @@ class NativeRawHostPreferencesTest {
             NativeRawHostPreferences.document(accepted), JSONObject()))
         val rawExport = export.raw("nativeHostPreferences")!!
         assertArrayEquals(rawRegister(), OHJson.Obj(rawExport).obj("profiles").obj(scope.ownerProfileID).obj("fields").raw(field))
+
+        // Account ingestion reads decimals through BigDecimal, while org.json can keep
+        // a signed zero. An unrelated profile edit must preserve the entire array slice.
+        val imported = event("""{"collections":[{"id":"c","future":{"n":1.0,"z":-0.0}}]}""")
+        val signed = local(imported)
+        val observed = NativeProfileOverlayWitness.parseAccountDocument(signed)
+        val edited = NativeHostPreferences.recordProfileFields(scope, observed, scope.ownerProfileID,
+            JSONObject().put("avatar", "moon"))
+        val retained = NativeRawHostPreferences.reconcile(scope, signed, edited)
+        assertArrayEquals(imported, register(retained))
+        assertEquals("moon", OHJson.Obj(profileEvent(retained, "avatar")).text("value"))
+        edited.getJSONObject("document").getJSONObject("profiles").getJSONObject(scope.ownerProfileID)
+            .getJSONObject("fields").getJSONObject(field).getJSONObject("value").getJSONArray("collections")
+            .getJSONObject(0).getJSONObject("future").put("z", 2)
+        assertThrows(IllegalArgumentException::class.java) {
+            NativeRawHostPreferences.reconcile(scope, signed, edited)
+        }
+        assertArrayEquals(imported, register(signed))
     }
 
     @Test fun `cold raw capture and checkpoint replacement never use a serialized observation`() {
