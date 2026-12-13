@@ -43,6 +43,15 @@ export function isPlayable(stream: Stream): boolean {
   return isTorrent(stream) && torrentsAvailable();
 }
 
+/** Ranking only reorders playable rows. Counting them needs no scores or release lookups. */
+export function countPlayableStreams(groups: readonly StreamGroup[]): number {
+  let count = 0;
+  for (const group of groups) {
+    for (const stream of group.streams) if (isPlayable(stream)) count++;
+  }
+  return count;
+}
+
 /** Whether at least one source exists but none are playable (torrents only) - drives the empty-state
  *  copy that explains the web client needs direct/debrid links. */
 export function hasOnlyUnplayable(groups: StreamGroup[]): boolean {
