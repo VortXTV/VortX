@@ -382,3 +382,108 @@ test("pressing the switch turns automatic subtitle timing off and on again", () 
     assert.deepEqual(commits, [{ subtitleAutoTiming: !current }]);
   }
 });
+
+// MARK: - Source list settings: seven device-local fields under the Apple and Android key names.
+//
+// keywordsAreRegex, preferKeywords, minResolution, hideUnknownResolution, preferredAudioOnly, defaultSourceSort
+// and compactLabels use the apps' names, start off, and stay on this device: the account's playback parser
+// rejects keys it does not know, so none of them is a playback intent field, a host setting or a sync list
+// entry, and read-down never sets one. They ride in the local backup with the rest of the settings blob.
+
+const SOURCE_LIST_DEFAULTS = {
+  keywordsAreRegex: false, preferKeywords: "", minResolution: 0, hideUnknownResolution: false,
+  preferredAudioOnly: false, defaultSourceSort: "best", compactLabels: false,
+};
+const SOURCE_LIST_SET = {
+  keywordsAreRegex: true, preferKeywords: "remux, imax", minResolution: 1080, hideUnknownResolution: true,
+  preferredAudioOnly: true, defaultSourceSort: "seeders", compactLabels: true,
+};
+const SOURCE_LIST_FIELDS = Object.keys(SOURCE_LIST_DEFAULTS);
+
+test("the source list settings start off, under the apps' key names", () => {
+  const settings = getSettings();
+  for (const [field, value] of Object.entries(SOURCE_LIST_DEFAULTS)) assert.equal(settings[field], value, field);
+});
+
+test("the canonical form keeps real values and reads anything else as the default", () => {
+  const base = getSettings();
+  assert.deepEqual(Object.fromEntries(SOURCE_LIST_FIELDS.map((f) => [f, canonicalizeSettings({ ...base, ...SOURCE_LIST_SET })[f]])),
+    SOURCE_LIST_SET);
+  for (const minResolution of [0, 720, 1080, 2160]) {
+    assert.equal(canonicalizeSettings({ ...base, minResolution }).minResolution, minResolution);
+  }
+  for (const sort of ["best", "size", "seeders"]) {
+    assert.equal(canonicalizeSettings({ ...base, defaultSourceSort: sort }).defaultSourceSort, sort);
+  }
+  const junk = { keywordsAreRegex: "true", preferKeywords: 7, minResolution: 1440, hideUnknownResolution: 1,
+    preferredAudioOnly: null, defaultSourceSort: "Size", compactLabels: "yes" };
+  assert.deepEqual(Object.fromEntries(SOURCE_LIST_FIELDS.map((f) => [f, canonicalizeSettings({ ...base, ...junk })[f]])),
+    SOURCE_LIST_DEFAULTS);
+  for (const minResolution of [480, -1, 4000, "1080", NaN]) {
+    assert.equal(canonicalizeSettings({ ...base, minResolution }).minResolution, 0, String(minResolution));
+  }
+  const older = Object.fromEntries(Object.entries(base).filter(([key]) => !SOURCE_LIST_FIELDS.includes(key)));
+  assert.deepEqual(Object.fromEntries(SOURCE_LIST_FIELDS.map((f) => [f, canonicalizeSettings(older)[f]])), SOURCE_LIST_DEFAULTS,
+    "a settings blob from before the fields");
+});
+
+test("saved source list settings survive a reload, and junk reads as the default", async () => {
+  try {
+    store.set(SETTINGS_KEY, JSON.stringify(SOURCE_LIST_SET));
+    const saved = (await import("./settings.ts?source-list=saved")).getSettings();
+    for (const [field, value] of Object.entries(SOURCE_LIST_SET)) assert.equal(saved[field], value, field);
+    store.set(SETTINGS_KEY, JSON.stringify({ minResolution: 999, defaultSourceSort: "random", compactLabels: "on" }));
+    const healed = (await import("./settings.ts?source-list=junk")).getSettings();
+    assert.equal(healed.minResolution, 0);
+    assert.equal(healed.defaultSourceSort, "best");
+    assert.equal(healed.compactLabels, false);
+  } finally {
+    store.delete(SETTINGS_KEY);
+  }
+});
+
+test("the source list settings never reach the account", () => {
+  const set = { ...getSettings(), ...SOURCE_LIST_SET };
+  for (const field of SOURCE_LIST_FIELDS) {
+    assert.throws(() => validatePlaybackPatch({ [field]: SOURCE_LIST_SET[field] }), `${field} is not a playback intent field`);
+    assert.throws(() => validatePlaybackPatch({ subtitleLang: "en", [field]: SOURCE_LIST_SET[field] }));
+    assert.equal(hostSettingField(field), null);
+  }
+  const written = JSON.stringify(mergeWebappSettingsIntoProfile({}, set));
+  for (const field of SOURCE_LIST_FIELDS) assert.equal(written.includes(`"${field}"`), false, `${field} is never written up`);
+  assert.deepEqual(mergeWebappSettingsPatchIntoProfile({}, set, SOURCE_LIST_FIELDS), { playback: {} });
+  const patch = settingsPatchFromDoc(docWithPlayback({ ...SOURCE_LIST_SET, preferKeywords: "from-account" }));
+  for (const field of SOURCE_LIST_FIELDS) assert.equal(field in patch, false, `read-down never sets ${field}`);
+
+  const account = readFileSync(new URL("./account.ts", import.meta.url), "utf8");
+  const listed = (start) => account.slice(account.indexOf(start), account.indexOf("];", account.indexOf(start)) + 2);
+  const scoped = account.slice(account.indexOf("const ACCOUNT_SCOPED_SETTING_DEFAULTS"),
+    account.indexOf("};", account.indexOf("const ACCOUNT_SCOPED_SETTING_DEFAULTS")));
+  for (const block of [scoped, listed("const PLAYBACK_SETTING_KEYS"), listed("const PROFILE_SCOPED_SETTING_KEYS")]) {
+    assert.ok(block.length > 40, "the sync lists were found");
+    for (const field of SOURCE_LIST_FIELDS) assert.equal(block.includes(field), false, `${field} is in no account sync list`);
+  }
+});
+
+test("the local backup carries the source list settings and restores them", async () => {
+  const previous = { document: globalThis.document, window: globalThis.window, matchMedia: globalThis.matchMedia };
+  globalThis.document ??= { documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } };
+  globalThis.window ??= new EventTarget();
+  globalThis.matchMedia ??= () => ({ matches: false });
+  try {
+    const { exportBackup, importBackup } = await import("./store.ts");
+    store.set(SETTINGS_KEY, JSON.stringify({ ...SOURCE_LIST_SET, mdblistKey: "secret" }));
+    const backup = JSON.parse(exportBackup());
+    for (const [field, value] of Object.entries(SOURCE_LIST_SET)) assert.deepEqual(backup.data[SETTINGS_KEY][field], value, field);
+    store.delete(SETTINGS_KEY);
+    assert.equal(importBackup(JSON.stringify(backup)), true);
+    const restored = JSON.parse(store.get(SETTINGS_KEY));
+    for (const [field, value] of Object.entries(SOURCE_LIST_SET)) assert.deepEqual(restored[field], value, field);
+  } finally {
+    store.delete(SETTINGS_KEY);
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+});
