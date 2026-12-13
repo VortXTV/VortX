@@ -1,6 +1,6 @@
 // Standalone strict-concurrency contract for the one purge of device-local playback memory: the stream each
-// title last played, the prepared next-episode pick, the per-series subtitle on and off choices and the pending
-// external player handoffs. Compiles the real stores with minimal dependency stubs. Run through
+// title last played, the prepared next-episode pick, the per-series subtitle on and off choices, the Live TV
+// favourites, recent channels and reminders, and the pending external player handoffs. Compiles the real stores with minimal dependency stubs. Run through
 // scripts/test-device-playback-memory.sh.
 //
 // The owner profile id is the same fixed value in every account, so a per-profile key alone does not keep
@@ -32,6 +32,9 @@ enum DiagnosticsLog {
 enum VXProbeRedaction {
     static func identityToken(_ raw: String) -> String { "tok" }
 }
+
+/// The guide's schedule request signs through the edge (the Live TV memory compiles beside it, unused here).
+enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
 
 /// The active profile the per-series subtitle memory reads and writes under (the real store lives in a file
 /// not compiled into this test).
@@ -105,6 +108,43 @@ private enum Fixture {
 
     static func lastStreamKey(_ profile: UUID) -> String { LastStreamStore.keyPrefix + profile.uuidString }
 
+    /// The Live TV memory's key families, `<base>.<profile id>`: favourite channels, recent channels, reminders.
+    static let livePrefixes = [LiveTVPreferences.favouritesKey, LiveTVPreferences.recentsKey,
+                               LiveTVPreferences.remindersKey].map { $0 + "." }
+    /// A reminder for a programme a day ahead, on whole seconds as the store saves it.
+    static let liveReminder: LiveReminder = {
+        let start = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 + 86_400).rounded())
+        return LiveReminder(channelKey: "tv|news", channelName: "News", title: "Headlines",
+                            start: start, end: start.addingTimeInterval(3_600))
+    }()
+
+    /// Marks a favourite, opens two channels and sets a reminder for `profile` through the real store, the way
+    /// the Live screens do. Safe to repeat: what is already there is left as it is.
+    static func useLiveTV(profile: UUID) {
+        let live = LiveTVPreferences.shared
+        live.bind(profileID: profile.uuidString)
+        if !live.isFavourite("tv|news") { live.toggleFavourite("tv|news") }
+        live.recordOpened("tv|sport")
+        live.recordOpened("tv|news")
+        if !live.hasReminder(channelKey: liveReminder.channelKey, start: liveReminder.start) {
+            live.toggleReminder(liveReminder)
+        }
+    }
+
+    /// The owner profile's Live TV memory as the store reads it back, in memory.
+    static var liveIntact: Bool {
+        let live = LiveTVPreferences.shared
+        return live.profileID == owner.uuidString && live.favourites == ["tv|news"]
+            && live.recents == ["tv|news", "tv|sport"] && live.reminders == [liveReminder]
+    }
+
+    /// No Live TV memory left: no saved key for any profile, and nothing in the store's in-memory view.
+    static var liveEmpty: Bool {
+        let live = LiveTVPreferences.shared
+        return savedKeys(ofClass: livePrefixes).isEmpty
+            && live.favourites.isEmpty && live.recents.isEmpty && live.reminders.isEmpty
+    }
+
     /// The per-series subtitle memory's own key form, with no profile id: the family a purge must cover.
     static let subtitleMemoryPrefix = SeriesSubtitleMemory.storageKey("")
     static let subtitledSeries = "tt0001"
@@ -173,6 +213,9 @@ private enum Fixture {
         UsenetReleaseMemory.shared.recordDead(nzbURLs: [releaseLink], postHash: nil)
         chooseSubtitle(on: true, profile: second)
         chooseSubtitle(on: false, profile: owner)
+        // The owner profile last, so the Live TV store holds the owner's memory as a Live screen does.
+        useLiveTV(profile: second)
+        useLiveTV(profile: owner)
         for (key, value) in unrelated { defaults.set(value, forKey: key) }
         // Read once so the per-profile memo of the last stream store is populated, as it is in a running app.
         for profile in [owner, second] { _ = LastStreamStore.entry(for: "tt0001", profileID: profile) }
@@ -197,6 +240,7 @@ private enum Fixture {
             && (!releases || UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == nil)
             && LastStreamStore.entry(for: "tt0001", profileID: owner) == nil
             && subtitleChoice(owner) == nil && subtitleChoice(second) == nil
+            && liveEmpty
     }
 
     /// True when the owner profile still reads everything `populate()` wrote.
@@ -206,12 +250,13 @@ private enum Fixture {
             && defaults.data(forKey: InfuseReturnPolicy.storeKey) == handoffs
             && UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == .dead
             && subtitleChoice(owner)?.enabled == false && subtitleChoice(owner)?.language == "ja"
+            && liveIntact
     }
 
     static var stamp: String? { defaults.string(forKey: DevicePlaybackMemory.ownerKey) }
 
     static func removeEverything() {
-        let prefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, subtitleMemoryPrefix]
+        let prefixes = [LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, subtitleMemoryPrefix] + livePrefixes
         for key in savedKeys(ofClass: prefixes) { defaults.removeObject(forKey: key) }
         defaults.removeObject(forKey: InfuseReturnPolicy.storeKey)
         UsenetReleaseMemory.shared.forgetAll()
@@ -222,6 +267,8 @@ private enum Fixture {
         // what an earlier one left in memory.
         ProfileStore.shared.activeID = nil
         _ = SeriesSubtitleMemory.choice(for: subtitledSeries)
+        // And the Live TV store at a profile with nothing saved, for the same reason.
+        LiveTVPreferences.shared.bind(profileID: UUID().uuidString)
     }
 }
 
@@ -246,12 +293,12 @@ struct DevicePlaybackMemoryTests {
         let classPrefixes = [
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix,
-        ]
+        ] + Fixture.livePrefixes
         Fixture.removeEverything()
 
         // The class this purge covers is exactly the stores' own keys.
         expect(DevicePlaybackMemory.profileKeyPrefixes == classPrefixes,
-               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings and the per-series subtitle choices")
+               "the per-profile families are the last stream, the prepared pick, the saved subtitle timings, the per-series subtitle choices and the Live TV favourites, recent channels and reminders")
         expect(DevicePlaybackMemory.deviceKeys == [InfuseReturnPolicy.storeKey, UsenetReleaseMemory.storeKey],
                "the device-wide family is the pending external player handoffs and the remembered usenet releases")
 
@@ -262,8 +309,10 @@ struct DevicePlaybackMemoryTests {
                 && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults) != nil
                 && defaults.data(forKey: Fixture.lastStreamKey(Fixture.corrupt) + ".undecodable") != nil
                 && defaults.data(forKey: InfuseReturnPolicy.storeKey) != nil
-                && Fixture.subtitleChoice(owner)?.enabled == false && Fixture.subtitleChoice(second)?.enabled == true,
-               "the fixture holds a last stream, a prepared pick, a kept-aside blob, a handoff and per-series subtitle choices")
+                && Fixture.subtitleChoice(owner)?.enabled == false && Fixture.subtitleChoice(second)?.enabled == true
+                && Fixture.liveIntact
+                && defaults.data(forKey: LiveTVPreferences.favouritesKey + "." + second.uuidString) != nil,
+               "the fixture holds a last stream, a prepared pick, a kept-aside blob, a handoff, per-series subtitle choices and Live TV memory")
         final class EngineForgets: @unchecked Sendable {
             let lock = NSLock()
             var count = 0
@@ -307,7 +356,11 @@ struct DevicePlaybackMemoryTests {
                    "the account purge forgets the prepared pick of \(name)")
             expect(Fixture.subtitleChoice(profile) == nil,
                    "the account purge forgets the per-series subtitle choice of \(name), saved and in memory")
+            expect(Fixture.savedKeys(ofClass: Fixture.livePrefixes).allSatisfy { !$0.hasSuffix(profile.uuidString) },
+                   "the account purge forgets the Live TV favourites, recent channels and reminders of \(name)")
         }
+        expect(Fixture.liveEmpty,
+               "the next account's owner profile sees no favourite, recent channel, previous channel or reminder, saved or in memory")
         expect(Fixture.savedKeys(ofClass: classPrefixes).isEmpty,
                "no saved value of the class is left for any profile, kept-aside copies included")
         expect(defaults.object(forKey: InfuseReturnPolicy.storeKey) == nil,
@@ -335,6 +388,11 @@ struct DevicePlaybackMemoryTests {
             .flatMap { try? JSONDecoder().decode([String: SeriesSubtitleChoice].self, from: $0) }
         expect(subtitlesRewritten.map { Set($0.keys) } == ["tt0003"],
                "a subtitle choice after the purge starts from an empty memory, not from the in-memory view")
+        LiveTVPreferences.shared.recordOpened("tv|after")
+        let recentsRewritten = defaults.data(forKey: LiveTVPreferences.recentsKey + "." + owner.uuidString)
+            .flatMap { try? JSONDecoder().decode([String].self, from: $0) }
+        expect(recentsRewritten == ["tv|after"] && LiveTVPreferences.shared.previousKey == nil,
+               "a channel opened after the purge starts the recent channels afresh, with no previous channel")
 
         // 3. The per-profile purge of a deleted profile.
         Fixture.removeEverything()
@@ -344,7 +402,10 @@ struct DevicePlaybackMemoryTests {
                 && PreparedEpisodePickStore.pick(for: "tt0001", profileID: second, defaults: defaults) == nil
                 && Fixture.subtitleChoice(second) == nil
                 && Fixture.savedKeys(ofClass: classPrefixes).allSatisfy { !$0.contains(second.uuidString) },
-               "a deleted profile's last streams, prepared pick and per-series subtitle choices are forgotten")
+               "a deleted profile's last streams, prepared pick, per-series subtitle choices and Live TV memory are forgotten")
+        expect(Fixture.liveIntact
+                && Fixture.livePrefixes.allSatisfy { defaults.data(forKey: $0 + owner.uuidString) != nil },
+               "deleting one profile keeps every other profile's Live TV memory")
         expect(LastStreamStore.entry(for: "tt0001", profileID: owner) == Fixture.entry("first")
                 && LastStreamStore.entry(for: "tt0002", profileID: owner) == Fixture.entry("second")
                 && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults)

@@ -155,6 +155,10 @@ enum SettingsBackup {
         // Per-profile saved subtitle hand timings (SubtitleTimingMemory, SubtitleTimingContract.MEMORY_KEY_PREFIX).
         // Device-local by design (subtitle timing design 5.9): a delay tuned for one file on this device.
         "vortx.subtitleTiming.v3.",
+        // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.
+        // Device-local until they have a synced per-profile record; the account boundary forgets them with the
+        // rest of this device's playback memory.
+        "vortx.live.",
         // Region-keyed collection artwork and provider data plus freshness stamps are derived caches.
         // Their open-ended region suffixes are device-local; the collection cadence and provider-selection
         // preferences have separate keys and remain portable.

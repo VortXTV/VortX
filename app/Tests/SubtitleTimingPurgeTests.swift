@@ -22,6 +22,10 @@ enum VXProbeRedaction {
     static func identityToken(_ raw: String) -> String { "tok" }
 }
 
+/// The guide's schedule request signs through the edge (the Live TV memory, another family of the same purge,
+/// compiles beside it, unused here).
+enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
+
 struct PlaybackMeta: Hashable {
     let libraryId: String
     let videoId: String

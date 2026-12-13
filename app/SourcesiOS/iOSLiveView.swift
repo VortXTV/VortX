@@ -7,11 +7,16 @@ import SwiftUI
 /// a Live branch (backdrop + name + source list + LIVE badge, no VOD chrome) and plays through the
 /// player's live-tuned path. The TV guide (`iOSLiveGuideView`) shows the same channels against time.
 ///
+/// Above the add-on rows sit the profile's own: Favourites (in the order they were added) and Recent channels
+/// (the last ten opened), with a chip that flips back to the previous channel. A reminder that falls due shows
+/// as a banner at the top. Touch and hold a channel (right click on a Mac) to add or remove the favourite.
+///
 /// Empty state: when no installed add-on exposes a live catalog there are no live rows, so the screen
 /// nudges the user to the Add-ons tab rather than showing a blank surface.
 struct iOSLiveView: View {
     @EnvironmentObject private var core: CoreBridge
     @EnvironmentObject private var theme: ThemeManager   // observe textScale so Theme.Typography repaints live
+    @ObservedObject private var live = LiveTVPreferences.shared
     @State private var path: [FeaturedHeroItem] = []
 
     var body: some View {
@@ -22,14 +27,18 @@ struct iOSLiveView: View {
                     emptyState
                 } else {
                     LazyVStack(alignment: .leading, spacing: Theme.Space.lg) {
-                        // The schedule view: every channel down the side, programmes across time.
-                        NavigationLink {
-                            iOSLiveGuideView(channels: LiveGuideChannel.channels(from: core.liveBoardRows), onOpen: openChannel)
-                        } label: {
-                            Label("TV guide", systemImage: "calendar")
+                        LiveReminderBanner(canWatch: { channelsByKey[$0] != nil }, onWatch: watch)
+                            .padding(.horizontal, Theme.Space.md)
+                        chips
+                        let byKey = channelsByKey
+                        let favourites = live.favourites.compactMap { byKey[$0] }
+                        if !favourites.isEmpty {
+                            ChannelRail(title: String(localized: "Favourites"), items: favourites, onTap: handleTap)
                         }
-                        .buttonStyle(ChipButtonStyle(selected: false))
-                        .padding(.horizontal, Theme.Space.md)
+                        let recents = live.recents.compactMap { byKey[$0] }
+                        if !recents.isEmpty {
+                            ChannelRail(title: String(localized: "Recent channels"), items: recents, onTap: handleTap)
+                        }
                         ForEach(core.liveBoardRows) { row in
                             if !row.items.isEmpty {
                                 ChannelRail(title: row.title, items: row.items, onTap: handleTap)
@@ -64,12 +73,53 @@ struct iOSLiveView: View {
         // shell bumps TabScrollKeys.live like every tab, but nothing here observed it, so a pushed live
         // detail (whose nav bar is hidden) left the tab with no way back short of relaunching the app.
         .popToRootOnBump(TabScrollKeys.live, path: $path)
+        .liveTVProfileBinding()
+    }
+
+    /// The schedule view (every channel down the side, programmes across time) and the previous channel.
+    private var chips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: Theme.Space.sm) {
+                NavigationLink {
+                    iOSLiveGuideView(channels: LiveGuideChannel.channels(from: core.liveBoardRows), onOpen: openChannel)
+                } label: {
+                    Label("TV guide", systemImage: "calendar")
+                }
+                .buttonStyle(ChipButtonStyle(selected: false))
+                if let key = live.previousKey, let previous = channelsByKey[key] {
+                    Button { handleTap(previous) } label: {
+                        Label { Text("Previous: \(previous.name)") } icon: { Image(systemName: "arrow.uturn.backward") }
+                    }
+                    .buttonStyle(ChipButtonStyle(selected: false))
+                    .accessibilityLabel(Text("Previous channel, \(previous.name)"))
+                }
+            }
+            .padding(.horizontal, Theme.Space.md)
+        }
+    }
+
+    /// Every live channel by its key, first listing wins (the guide's rule).
+    private var channelsByKey: [String: CoreMeta] {
+        var result: [String: CoreMeta] = [:]
+        for item in core.liveBoardRows.lazy.flatMap(\.items) {
+            let key = LiveChannelKey.make(type: item.type, id: item.id)
+            if result[key] == nil { result[key] = item }
+        }
+        return result
     }
 
     /// Open the channel's detail page (which engages the Live branch via its `type`). Unlike the
-    /// poster surfaces there is no featured hero to pin to, so a tap always pushes detail.
+    /// poster surfaces there is no featured hero to pin to, so a tap always pushes detail. The channel
+    /// joins the profile's recent channels.
     private func handleTap(_ meta: CoreMeta) {
+        live.recordOpened(LiveChannelKey.make(type: meta.type, id: meta.id))
         path.append(FeaturedHeroItem.from(meta: meta))
+    }
+
+    private func watch(_ reminder: LiveReminder) {
+        let channels = channelsByKey
+        guard let meta = live.watchReminder(reminder, resolve: { channels[$0] }) else { return }
+        handleTap(meta)
     }
 
     /// A guide programme opens its channel's live page, found in the same live rows the guide was built from.
@@ -105,6 +155,7 @@ private struct ChannelRail: View {
                     ForEach(items) { item in
                         Button { onTap(item) } label: { ChannelTile(meta: item) }
                             .buttonStyle(.plain)
+                            .liveChannelMenu(key: LiveChannelKey.make(type: item.type, id: item.id), name: item.name)
                     }
                 }
                 .padding(.horizontal, Theme.Space.md)

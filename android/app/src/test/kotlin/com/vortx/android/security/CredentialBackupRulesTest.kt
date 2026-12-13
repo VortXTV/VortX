@@ -112,6 +112,8 @@ class CredentialBackupRulesTest {
         /** Device-local playback memory kept in a file of its own. */
         val expectedDeviceLocalMemoryFiles = setOf(
             "vortx_usenet_release_memory.xml",
+            // The Live TV favourites, recent channels and reminders: what this device's owner chose here.
+            "vortx_live.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles

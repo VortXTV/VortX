@@ -1,5 +1,6 @@
 package com.vortx.android.ui.tv
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
@@ -7,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,7 +35,14 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -42,10 +51,23 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import coil3.compose.AsyncImage
+import com.vortx.android.R
+import com.vortx.android.iptv.LiveGuidePolicy
+import com.vortx.android.iptv.LiveTVPreferences
 import com.vortx.android.iptv.LiveViewModel
+import com.vortx.android.iptv.key
 import com.vortx.android.model.Catalog
 import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.UiState
+import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LiveNumberOverlay
+import com.vortx.android.ui.components.LiveReminderBanner
+import com.vortx.android.ui.components.liveChannelActions
+import com.vortx.android.ui.components.liveChannelItems
+import com.vortx.android.ui.components.liveKey
+import com.vortx.android.ui.components.rememberDueReminder
+import com.vortx.android.ui.components.rememberLiveNumberInput
+import com.vortx.android.ui.components.rememberLiveTVPreferences
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -56,7 +78,10 @@ import kotlinx.coroutines.delay
 /// board (via [LiveViewModel], which keeps only the live-TV / channel / events catalogs), channel art is a
 /// logo on a neutral surface card, and selecting a channel opens the shared [TvDetailScreen] whose live
 /// branch plays through the existing player. The TV guide ([TvLiveGuideScreen]) shows the same channels
-/// against time. Empty state nudges to the Add-ons screen rather than a blank surface.
+/// against time. Above the add-on rows sit the profile's own Favourites and Recent channels with a Previous
+/// chip; a reminder that falls due shows as a banner at the top of the rows. Hold Select on a channel to add or
+/// remove the favourite; the remote's number keys jump to a channel by its guide number. Empty state nudges to
+/// the Add-ons screen rather than a blank surface.
 @Composable
 fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier: Modifier = Modifier) {
     val state by viewModel.state.collectAsStateWithLifecycle()
@@ -71,27 +96,63 @@ fun TvLiveScreen(viewModel: LiveViewModel, onItem: (MetaItem) -> Unit, modifier:
                     modifier,
                 )
             } else {
+                val live = rememberLiveTVPreferences()
+                val byKey = remember(s.data) { liveChannelItems(s.data) }
+                // Every way of opening a channel (tile, guide, number, previous, reminder) files it in the recents.
+                val open: (MetaItem) -> Unit = { item ->
+                    live.recordOpened(item.liveKey)
+                    onItem(item)
+                }
                 var showGuide by remember { mutableStateOf(false) }
+                // Channel numbers are positions in the guide's list, so the wall and the guide agree.
+                val channels = remember(s.data) { LiveGuidePolicy.channels(s.data) }
                 if (showGuide) {
-                    val channels = remember(s.data) { com.vortx.android.iptv.LiveGuidePolicy.channels(s.data) }
                     TvLiveGuideScreen(
                         channels = channels,
-                        onOpen = { channel ->
-                            s.data.asSequence().flatMap { it.items.asSequence() }
-                                .firstOrNull { it.id == channel.id && it.type.id == channel.type }?.let(onItem)
-                        },
+                        onOpen = { channel -> byKey[channel.key]?.let(open) },
                         onBack = { showGuide = false },
                     )
                 } else {
-                    TvLiveContent(s.data, onItem, modifier, onGuide = { showGuide = true })
+                    val numberInput = rememberLiveNumberInput(channels) { channel -> byKey[channel.key]?.let(open) }
+                    BackHandler(enabled = numberInput.isShowing) { numberInput.cancel() }
+                    Box(
+                        modifier = modifier
+                            .fillMaxSize()
+                            .onPreviewKeyEvent { event -> event.type == KeyEventType.KeyDown && numberInput.onKey(event.nativeKeyEvent.keyCode) },
+                    ) {
+                        TvLiveContent(s.data, byKey, live, open, Modifier, onGuide = { showGuide = true })
+                        LiveNumberOverlay(numberInput, Modifier.align(Alignment.TopEnd).padding(TvDimens.edge))
+                    }
                 }
             }
     }
 }
 
+/** One titled row on the wall: the profile's Favourites or Recent channels, or an add-on's catalog. */
+private data class TvLiveRail(val id: String, val title: String, val items: List<MetaItem>)
+
 @Composable
-private fun TvLiveContent(rows: List<Catalog>, onItem: (MetaItem) -> Unit, modifier: Modifier, onGuide: () -> Unit) {
+private fun TvLiveContent(
+    rows: List<Catalog>,
+    byKey: Map<String, MetaItem>,
+    live: LiveTVPreferences,
+    onItem: (MetaItem) -> Unit,
+    modifier: Modifier,
+    onGuide: () -> Unit,
+) {
     val colors = VortXTheme.colors
+    val state by live.state.collectAsStateWithLifecycle()
+    val due = rememberDueReminder(live)
+    val previous = state.previousKey?.let { byKey[it] }
+    val favouritesTitle = stringResource(R.string.live_favourites)
+    val recentsTitle = stringResource(R.string.live_recent_channels)
+    val rails = remember(rows, byKey, state.favourites, state.recents, favouritesTitle, recentsTitle) {
+        buildList {
+            state.favourites.mapNotNull { byKey[it] }.takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-favourites", favouritesTitle, it)) }
+            state.recents.mapNotNull { byKey[it] }.takeIf { it.isNotEmpty() }?.let { add(TvLiveRail("live-recents", recentsTitle, it)) }
+            rows.forEach { add(TvLiveRail(it.id, it.title, it.items)) }
+        }
+    }
     var heroItem by remember(rows.firstOrNull()?.id) {
         mutableStateOf(rows.firstOrNull()?.items?.firstOrNull())
     }
@@ -106,14 +167,39 @@ private fun TvLiveContent(rows: List<Catalog>, onItem: (MetaItem) -> Unit, modif
             contentPadding = PaddingValues(top = TvDimens.rowGap, bottom = TvDimens.edge),
             verticalArrangement = Arrangement.spacedBy(TvDimens.rowGap),
         ) {
-            // The schedule view: every channel down the side, programmes across time.
-            item(key = "tv-guide") {
-                TvFilterChip("TV guide", selected = false, onClick = onGuide,
-                    modifier = Modifier.padding(horizontal = TvDimens.edge))
+            if (due != null) {
+                val (reminder, now) = due
+                item(key = "live-reminder") {
+                    val available = byKey.containsKey(reminder.channelKey)
+                    LiveReminderBanner(reminder, now, Modifier.padding(horizontal = TvDimens.edge).fillMaxWidth(), available = available) {
+                        if (available) {
+                            TvFilterChip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
+                                live.watchReminder(reminder) { byKey[it] }?.let(onItem)
+                            })
+                        }
+                        TvFilterChip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
+                    }
+                }
             }
-            itemsIndexed(rows, key = { _, c -> c.id }) { index, catalog ->
+            // The schedule view (every channel down the side, programmes across time) and the previous channel.
+            item(key = "live-chips") {
+                Row(
+                    modifier = Modifier.padding(horizontal = TvDimens.edge),
+                    horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                ) {
+                    TvFilterChip("TV guide", selected = false, onClick = onGuide)
+                    if (previous != null) {
+                        val description = stringResource(R.string.live_previous_description, previous.name)
+                        TvFilterChip(stringResource(R.string.live_previous, previous.name), selected = false, leadingIcon = VortXIcons.back,
+                            onClick = { onItem(previous) }, modifier = Modifier.semantics { contentDescription = description })
+                    }
+                }
+            }
+            itemsIndexed(rails, key = { _, rail -> rail.id }) { index, rail ->
                 TvChannelRow(
-                    catalog = catalog,
+                    rail = rail,
+                    state = state,
+                    live = live,
                     onItem = onItem,
                     onFocused = { item ->
                         hasReceivedFocus = true
@@ -181,14 +267,16 @@ private fun TvLiveHero(item: MetaItem?, modifier: Modifier) {
 /// up/down between rows; the focused channel drives the hero via [onFocused].
 @Composable
 private fun TvChannelRow(
-    catalog: Catalog,
+    rail: TvLiveRail,
+    state: LiveTVPreferences.State,
+    live: LiveTVPreferences,
     onItem: (MetaItem) -> Unit,
     onFocused: (MetaItem) -> Unit,
     firstCardFocus: FocusRequester?,
 ) {
     Column(modifier = Modifier.focusGroup()) {
         Text(
-            text = catalog.title,
+            text = rail.title,
             style = VortXTheme.type.sectionTitle,
             modifier = Modifier.padding(start = TvDimens.edge, bottom = VortXTheme.spacing.sm),
         )
@@ -196,9 +284,11 @@ private fun TvChannelRow(
             contentPadding = PaddingValues(horizontal = TvDimens.edge),
             horizontalArrangement = Arrangement.spacedBy(TvDimens.cardGap),
         ) {
-            itemsIndexed(catalog.items, key = { _, it -> "${it.type.name}|${it.id}" }) { i, item ->
+            itemsIndexed(rail.items, key = { _, it -> "${it.type.name}|${it.id}" }) { i, item ->
                 TvChannelCard(
                     item = item,
+                    state = state,
+                    live = live,
                     onClick = { onItem(item) },
                     onFocused = { onFocused(item) },
                     focusRequester = if (i == 0) firstCardFocus else null,
@@ -210,11 +300,14 @@ private fun TvChannelRow(
 
 /// A D-pad-focusable square (1:1) channel tile: the channel's logo (preferred) or poster, fit on a neutral
 /// surface card. Built on androidx.tv's `Surface` so focus scales it up, lights the accent-bright ring, and
-/// fires [onClick] on the D-pad center key. Mirrors Apple tvOS `LiveView.ChannelTile`.
+/// fires [onClick] on the D-pad center key. Mirrors Apple tvOS `LiveView.ChannelTile`. Holding Select opens the
+/// channel's menu (favourite); TalkBack offers the same as an action. A star marks a favourite.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun TvChannelCard(
     item: MetaItem,
+    state: LiveTVPreferences.State,
+    live: LiveTVPreferences,
     onClick: () -> Unit,
     onFocused: () -> Unit,
     focusRequester: FocusRequester?,
@@ -222,12 +315,18 @@ private fun TvChannelCard(
     val colors = VortXTheme.colors
     val artUrl = item.logo?.takeUnless { it.isBlank() } ?: item.poster?.takeUnless { it.isBlank() }
     var focused by remember { mutableStateOf(false) }
+    var menuOpen by remember { mutableStateOf(false) }
+    val key = item.liveKey
+    val actions = liveChannelActions(key, item.name, state, live)
     Column(modifier = Modifier.width(TvDimens.posterWidth)) {
+        LiveChannelMenu(menuOpen, { menuOpen = false }, key, item.name, state, live)
         Surface(
             onClick = onClick,
+            onLongClick = { menuOpen = true },
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
+                .semantics { customActions = actions }
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
@@ -261,6 +360,14 @@ private fun TvChannelCard(
                         contentDescription = item.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize().padding(VortXTheme.spacing.md),
+                    )
+                }
+                if (key in state.favourites) {
+                    Icon(
+                        imageVector = VortXIcons.starFill,
+                        contentDescription = stringResource(R.string.live_favourite),
+                        tint = colors.accentBright,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp).size(24.dp),
                     )
                 }
             }

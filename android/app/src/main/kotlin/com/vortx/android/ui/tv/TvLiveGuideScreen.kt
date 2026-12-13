@@ -23,6 +23,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,6 +35,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -42,19 +51,32 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import coil3.compose.AsyncImage
+import com.vortx.android.R
+import com.vortx.android.iptv.LiveChannelNumbers
 import com.vortx.android.iptv.LiveGuideChannel
 import com.vortx.android.iptv.LiveGuideLoader
 import com.vortx.android.iptv.LiveGuidePolicy
 import com.vortx.android.iptv.LiveGuideProgramme
 import com.vortx.android.iptv.LiveGuideSegment
 import com.vortx.android.iptv.LiveGuideWindow
+import com.vortx.android.iptv.LiveReminderPolicy
+import com.vortx.android.iptv.LiveTVPreferences
+import com.vortx.android.iptv.key
+import com.vortx.android.ui.components.LiveChannelMenu
+import com.vortx.android.ui.components.LiveNumberOverlay
+import com.vortx.android.ui.components.LiveReminderBanner
+import com.vortx.android.ui.components.liveChannelActions
+import com.vortx.android.ui.components.rememberDueReminder
+import com.vortx.android.ui.components.rememberLiveNumberInput
+import com.vortx.android.ui.components.rememberLiveTVPreferences
+import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.delay
 
-private val CHANNEL_WIDTH = 260.dp
+private val CHANNEL_WIDTH = 300.dp
 private val ROW_HEIGHT = 96.dp
 private const val HOURS = 3
 private const val PAGE_HALF_HOURS = 3
@@ -62,11 +84,15 @@ private const val PAGE_HALF_HOURS = 3
 /**
  * Live > TV guide on Android TV (Apple `TVLiveGuideView`): every live channel down the side, a paged three-hour
  * window of programmes across, a line at the current time. Rows load their channel's schedule when they scroll
- * into view. Choosing any programme opens the channel.
+ * into view. Choosing any programme opens the channel; holding Select on one sets a reminder or changes the
+ * favourite. Channels carry their number (list position for now) and the remote's number keys jump straight to
+ * one; Back clears a number being typed. The Favourites chip narrows the guide, and the previous channel is one
+ * press away.
  */
 @Composable
 internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGuideChannel) -> Unit, onBack: () -> Unit) {
-    BackHandler { onBack() }
+    val numberInput = rememberLiveNumberInput(channels, onOpen)
+    BackHandler { if (numberInput.isShowing) numberInput.cancel() else onBack() }
     val scope = rememberCoroutineScope()
     val loader = remember { LiveGuideLoader(scope) }
     val schedules by loader.schedules.collectAsStateWithLifecycle()
@@ -74,8 +100,21 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
     val timeFormat = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
+    val live = rememberLiveTVPreferences()
+    val state by live.state.collectAsStateWithLifecycle()
+    val due = rememberDueReminder(live)
+    var favouritesOnly by remember { mutableStateOf(false) }
+    val numbers = remember(channels) { LiveChannelNumbers.numbers(channels) }
+    val shown = if (favouritesOnly) channels.filter { it.key in state.favourites } else channels
+    val previous = state.previousKey?.let { key -> channels.firstOrNull { it.key == key } }
 
-    Column(modifier = Modifier.fillMaxSize().background(VortXTheme.colors.canvas)) {
+    Box(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(VortXTheme.colors.canvas)
+            .onPreviewKeyEvent { event -> event.type == KeyEventType.KeyDown && numberInput.onKey(event.nativeKeyEvent.keyCode) },
+    ) {
         TvLibraryRouteHeader("TV guide", onBack = onBack)
         Row(
             modifier = Modifier.padding(horizontal = TvDimens.edge),
@@ -87,6 +126,35 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
             TvFilterChip("Now", selected = now in window, onClick = { window = LiveGuidePolicy.window(System.currentTimeMillis(), HOURS) })
             TvFilterChip("Later", selected = false, onClick = { window = LiveGuidePolicy.shifted(window, PAGE_HALF_HOURS) },
                 leadingIcon = Icons.AutoMirrored.Filled.KeyboardArrowRight)
+            if (state.favourites.isNotEmpty() || favouritesOnly) {
+                TvFilterChip(stringResource(R.string.live_favourites), selected = favouritesOnly, leadingIcon = VortXIcons.starFill,
+                    onClick = { favouritesOnly = !favouritesOnly })
+            }
+            if (previous != null) {
+                val description = stringResource(R.string.live_previous_description, previous.name)
+                TvFilterChip(stringResource(R.string.live_previous, previous.name), selected = false, leadingIcon = VortXIcons.back,
+                    onClick = { onOpen(previous) }, modifier = Modifier.semantics { contentDescription = description })
+            }
+            Text(stringResource(R.string.live_number_hint), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
+                maxLines = 1)
+        }
+        due?.let { (reminder, at) ->
+            val available = channels.any { it.key == reminder.channelKey }
+            LiveReminderBanner(reminder, at, Modifier.padding(horizontal = TvDimens.edge, vertical = VortXTheme.spacing.xs).fillMaxWidth(),
+                available = available) {
+                if (available) {
+                    TvFilterChip(stringResource(R.string.live_watch), selected = true, leadingIcon = VortXIcons.playFill, onClick = {
+                        live.watchReminder(reminder) { key -> channels.firstOrNull { it.key == key } }?.let(onOpen)
+                    })
+                }
+                TvFilterChip(stringResource(R.string.live_dismiss), selected = !available, onClick = { live.dismissReminder(reminder) })
+            }
+        }
+        if (channels.isNotEmpty() && shown.isEmpty()) {
+            Text(stringResource(R.string.live_no_favourites),
+                style = VortXTheme.type.body.copy(color = VortXTheme.colors.textSecondary),
+                modifier = Modifier.padding(TvDimens.edge))
+            return@Column
         }
         if (channels.isEmpty()) {
             Text("No live channels yet. Add an IPTV playlist or a live TV add-on and its channels appear here.",
@@ -110,9 +178,10 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
                         contentPadding = PaddingValues(bottom = TvDimens.edge),
                         verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
                     ) {
-                        items(channels, key = { "${it.type}|${it.id}" }) { channel ->
+                        items(shown, key = { "${it.type}|${it.id}" }) { channel ->
                             LaunchedEffect(channel.id) { loader.request(channel) }
-                            TvGuideRow(channel, schedules[channel.id], window, dpPerMinute, trackWidth, now, timeFormat) { onOpen(channel) }
+                            TvGuideRow(channel, numbers[channel.key], state, live, schedules[channel.id], window, dpPerMinute, trackWidth,
+                                now, timeFormat) { onOpen(channel) }
                         }
                     }
                     if (now in window) {
@@ -123,11 +192,16 @@ internal fun TvLiveGuideScreen(channels: List<LiveGuideChannel>, onOpen: (LiveGu
             }
         }
     }
+    LiveNumberOverlay(numberInput, Modifier.align(Alignment.TopEnd).padding(TvDimens.edge))
+    }
 }
 
 @Composable
 private fun TvGuideRow(
     channel: LiveGuideChannel,
+    number: Int?,
+    state: LiveTVPreferences.State,
+    live: LiveTVPreferences,
     schedule: LiveGuideLoader.Schedule?,
     window: LiveGuideWindow,
     dpPerMinute: Float,
@@ -137,34 +211,50 @@ private fun TvGuideRow(
     onOpen: () -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
+        val favourite = channel.key in state.favourites
+        val favouriteLabel = stringResource(R.string.live_favourite)
+        val numberLabel = number?.let { stringResource(R.string.live_channel_number_description, it) }
         Row(
-            modifier = Modifier.width(CHANNEL_WIDTH).padding(end = VortXTheme.spacing.xs),
+            modifier = Modifier
+                .width(CHANNEL_WIDTH)
+                .padding(end = VortXTheme.spacing.xs)
+                .semantics(mergeDescendants = true) {
+                    contentDescription = listOfNotNull(numberLabel, channel.name, favouriteLabel.takeIf { favourite }).joinToString(", ")
+                },
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs),
         ) {
+            if (number != null) {
+                Text(number.toString(), style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary), maxLines = 1,
+                    modifier = Modifier.width(40.dp))
+            }
             AsyncImage(model = channel.logo, contentDescription = null, modifier = Modifier.size(48.dp))
-            Text(channel.name, style = VortXTheme.type.label, maxLines = 2)
+            Text(channel.name, style = VortXTheme.type.label, maxLines = 2, modifier = Modifier.weight(1f, fill = false))
+            if (favourite) Icon(VortXIcons.starFill, contentDescription = null, tint = VortXTheme.colors.accentBright, modifier = Modifier.size(20.dp))
+        }
+        val cell: @Composable (String, String?, Dp, Boolean, LiveGuideProgramme?) -> Unit = { title, detail, width, onAir, programme ->
+            TvGuideCell(channel, title, detail, width, onAir, programme, state, live, now, onOpen)
         }
         Box(modifier = Modifier.width(trackWidth).height(ROW_HEIGHT), contentAlignment = Alignment.CenterStart) {
             when (schedule) {
                 is LiveGuideLoader.Schedule.Loaded -> {
                     val segments = LiveGuidePolicy.segments(LiveGuidePolicy.cells(schedule.programmes, window, dpPerMinute))
                     if (segments.isEmpty()) {
-                        TvGuideCell("Nothing scheduled in this window · Watch live", null, trackWidth, onAir = false, onClick = onOpen)
+                        cell("Nothing scheduled in this window · Watch live", null, trackWidth, false, null)
                     } else Row {
                         segments.forEach { segment ->
                             when (segment) {
                                 is LiveGuideSegment.Gap -> Spacer(Modifier.width(segment.width.dp))
-                                is LiveGuideSegment.Cell -> TvGuideCell(
+                                is LiveGuideSegment.Cell -> cell(
                                     segment.cell.programme.title, range(segment.cell.programme, timeFormat),
-                                    segment.cell.width.dp, onAir = segment.cell.programme.isOn(now), onClick = onOpen,
+                                    segment.cell.width.dp, segment.cell.programme.isOn(now), segment.cell.programme,
                                 )
                             }
                         }
                     }
                 }
                 LiveGuideLoader.Schedule.Unavailable ->
-                    TvGuideCell("No guide for this channel · Watch live", null, trackWidth, onAir = false, onClick = onOpen)
+                    cell("No guide for this channel · Watch live", null, trackWidth, false, null)
                 LiveGuideLoader.Schedule.Loading, null ->
                     Text("Loading guide…", style = VortXTheme.type.label.copy(color = VortXTheme.colors.textTertiary),
                         modifier = Modifier.padding(horizontal = VortXTheme.spacing.sm))
@@ -173,13 +263,40 @@ private fun TvGuideRow(
     }
 }
 
+/// One programme (or the whole row when there is no schedule). Select opens the channel; holding Select, or a
+/// TalkBack action, sets a reminder for a programme that has not started or changes the favourite. A bell marks
+/// a reminded programme.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun TvGuideCell(title: String, detail: String?, width: Dp, onAir: Boolean, onClick: () -> Unit) {
+private fun TvGuideCell(
+    channel: LiveGuideChannel,
+    title: String,
+    detail: String?,
+    width: Dp,
+    onAir: Boolean,
+    programme: LiveGuideProgramme?,
+    state: LiveTVPreferences.State,
+    live: LiveTVPreferences,
+    now: Long,
+    onClick: () -> Unit,
+) {
     val colors = VortXTheme.colors
+    var menuOpen by remember { mutableStateOf(false) }
+    val reminded = programme != null && LiveReminderPolicy.id(channel.key, programme.startMs) in state.reminderIds
+    val actions = liveChannelActions(channel.key, channel.name, state, live, programme, now)
+    val reminderSet = stringResource(R.string.live_reminder_set)
+    LiveChannelMenu(menuOpen, { menuOpen = false }, channel.key, channel.name, state, live, programme, now, onWatch = onClick)
     Surface(
         onClick = onClick,
-        modifier = Modifier.width(width).height(ROW_HEIGHT).padding(horizontal = 2.dp, vertical = 3.dp),
+        onLongClick = { menuOpen = true },
+        modifier = Modifier
+            .width(width)
+            .height(ROW_HEIGHT)
+            .padding(horizontal = 2.dp, vertical = 3.dp)
+            .semantics {
+                customActions = actions
+                if (reminded) contentDescription = listOfNotNull(title, detail, reminderSet).joinToString(", ")
+            },
         shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.control),
         colors = ClickableSurfaceDefaults.colors(
             containerColor = if (onAir) colors.accent.copy(alpha = 0.24f) else colors.surface1,
@@ -193,7 +310,10 @@ private fun TvGuideCell(title: String, detail: String?, width: Dp, onAir: Boolea
         ),
     ) {
         Column(modifier = Modifier.padding(horizontal = VortXTheme.spacing.xs, vertical = 4.dp), verticalArrangement = Arrangement.Center) {
-            Text(title, style = VortXTheme.type.label, maxLines = 1)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (reminded) Icon(Icons.Filled.Notifications, contentDescription = null, tint = colors.accentBright, modifier = Modifier.size(16.dp))
+                Text(title, style = VortXTheme.type.label, maxLines = 1)
+            }
             detail?.let { Text(it, style = VortXTheme.type.label.copy(color = colors.textSecondary), maxLines = 1) }
         }
     }
