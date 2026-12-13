@@ -1,0 +1,387 @@
+{
+  "schemaVersion": 1,
+  "about": "Verified track facts: what a player found inside one exact file after it opened it. Read by the Apple runner (scripts/test-verified-track-facts.sh, app/Tests/VerifiedTrackFactsTests.swift) and the Android unit test (VerifiedTrackFactsTest.kt), so both platforms key, normalise, merge, save and evict facts the same way. Language inputs are limited to tags both platforms' canonical forms agree on.",
+  "storeKey": "vortx.verifiedTrackFacts.v1",
+  "capacity": 300,
+  "limits": { "audioTracks": 12, "subtitleLanguages": 24 },
+  "fileKeys": [
+    { "id": "torrent with a file index", "torrent": { "infoHash": "0123456789ABCDEF0123456789ABCDEF01234567", "fileIndex": 3 }, "key": "bt:0123456789abcdef0123456789abcdef01234567:3" },
+    { "id": "torrent hash with spaces around it", "torrent": { "infoHash": "  fedcba9876543210fedcba9876543210fedcba98\n", "fileIndex": 0 }, "key": "bt:fedcba9876543210fedcba9876543210fedcba98:0" },
+    { "id": "base32 torrent hash", "torrent": { "infoHash": "aeruKZ4JVPG66AJDIVTYTK6N54ASGRLH", "fileIndex": 12 }, "key": "bt:0123456789abcdef0123456789abcdef01234567:12" },
+    { "id": "torrent without a file index names no exact file", "torrent": { "infoHash": "0123456789abcdef0123456789abcdef01234567", "fileIndex": null }, "key": null },
+    { "id": "negative file index", "torrent": { "infoHash": "0123456789abcdef0123456789abcdef01234567", "fileIndex": -1 }, "key": null },
+    { "id": "short torrent hash", "torrent": { "infoHash": "0123456789abcdef", "fileIndex": 1 }, "key": null },
+    { "id": "torrent hash that is not hex", "torrent": { "infoHash": "zz23456789abcdef0123456789abcdef01234567", "fileIndex": 1 }, "key": null },
+    { "id": "base32 hash with a letter outside the alphabet", "torrent": { "infoHash": "AERUKZ4JVPG66AJDIVTYTK6N54ASGRL1", "fileIndex": 1 }, "key": null },
+    { "id": "NZB md5", "nzb": { "hash": "D41D8CD98F00B204E9800998ECF8427E" }, "key": "nzb:d41d8cd98f00b204e9800998ecf8427e" },
+    { "id": "NZB post hash", "nzb": { "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }, "key": "nzb:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+    { "id": "blank NZB hash", "nzb": { "hash": "   " }, "key": null },
+    { "id": "NZB link is never a key", "nzb": { "hash": "https://indexer.example/api?t=get&id=1&apikey=KEY" }, "key": null },
+    { "id": "NZB hash too short", "nzb": { "hash": "d41d8cd98f00" }, "key": null }
+  ],
+  "languages": [
+    { "raw": "eng", "canonical": "en" },
+    { "raw": "en", "canonical": "en" },
+    { "raw": "en-US", "canonical": "en" },
+    { "raw": "pt_BR", "canonical": "pt" },
+    { "raw": " ES ", "canonical": "es" },
+    { "raw": "fre", "canonical": "fr" },
+    { "raw": "ger", "canonical": "de" },
+    { "raw": "jpn", "canonical": "ja" },
+    { "raw": "rum", "canonical": "ro" },
+    { "raw": "slo", "canonical": "sk" },
+    { "raw": "und", "canonical": null },
+    { "raw": "unknown", "canonical": null },
+    { "raw": "mul", "canonical": null },
+    { "raw": "zxx", "canonical": null },
+    { "raw": "", "canonical": null },
+    { "raw": "   ", "canonical": null },
+    { "raw": null, "canonical": null }
+  ],
+  "channelLayouts": [
+    { "layout": "5.1(side)", "channels": 6 },
+    { "layout": "5.1", "channels": 6 },
+    { "layout": "7.1", "channels": 8 },
+    { "layout": "7.1(wide)", "channels": 8 },
+    { "layout": "2.0", "channels": 2 },
+    { "layout": "Stereo", "channels": 2 },
+    { "layout": "mono", "channels": 1 },
+    { "layout": "6ch", "channels": 6 },
+    { "layout": "8 channels", "channels": 8 },
+    { "layout": "5.1.4", "channels": 10 },
+    { "layout": "", "channels": null },
+    { "layout": "surround", "channels": null },
+    { "layout": "99.1", "channels": null }
+  ],
+  "immersive": [
+    { "descriptors": ["eac3", "Dolby Digital Plus + Dolby Atmos"], "immersive": "atmos" },
+    { "descriptors": ["truehd", "Dolby TrueHD + Dolby Atmos"], "immersive": "atmos" },
+    { "descriptors": ["audio/eac3-joc"], "immersive": "atmos" },
+    { "descriptors": ["ec+3"], "immersive": "atmos" },
+    { "descriptors": ["E-AC-3 JOC"], "immersive": "atmos" },
+    { "descriptors": ["dts", "DTS-HD MA + DTS:X"], "immersive": "dtsx" },
+    { "descriptors": ["dts", "DTS-HD MA + DTS:X IMAX"], "immersive": "dtsx" },
+    { "descriptors": ["audio/vnd.dts.uhd;profile=p2"], "immersive": "dtsx" },
+    { "descriptors": ["DTS-X"], "immersive": "dtsx" },
+    { "descriptors": ["dts", "DTS-HD MA"], "immersive": null },
+    { "descriptors": ["eac3", "Dolby Digital Plus"], "immersive": null },
+    { "descriptors": ["aac", "LC"], "immersive": null },
+    { "descriptors": [], "immersive": null }
+  ],
+  "dolbyVision": [
+    { "codec": "dvhe.08.06", "profile": 8 },
+    { "codec": "dvh1.05.06", "profile": 5 },
+    { "codec": "DVHE.07.06", "profile": 7 },
+    { "codec": "dav1.10.09", "profile": 10 },
+    { "codec": "dvh1.20.09", "profile": 20 },
+    { "codec": "hvc1.2.4.L153.B0", "profile": null },
+    { "codec": "dvhe", "profile": null },
+    { "codec": "dvhe.xx.06", "profile": null },
+    { "codec": "dvhe.00.06", "profile": null },
+    { "codec": "", "profile": null }
+  ],
+  "readings": [
+    {
+      "id": "a full reading",
+      "reading": {
+        "audio": [
+          { "language": "eng", "channels": 6, "immersive": "atmos" },
+          { "language": "jpn", "channels": 2, "immersive": null },
+          { "language": "und", "channels": 2, "immersive": null }
+        ],
+        "subtitles": ["eng", "fre", "en-GB", "und", "", null],
+        "dolbyVisionProfile": 8
+      },
+      "expect": {
+        "recorded": true,
+        "audio": [
+          { "language": "en", "channels": 6, "immersive": "atmos" },
+          { "language": "ja", "channels": 2, "immersive": null },
+          { "language": null, "channels": 2, "immersive": null }
+        ],
+        "subtitleLanguages": ["en", "fr"],
+        "audioLanguages": ["en", "ja"],
+        "maxChannels": 6,
+        "hasAtmos": true,
+        "hasDTSX": false,
+        "dolbyVisionProfile": 8
+      }
+    },
+    {
+      "id": "a reading with nothing usable is not recorded",
+      "reading": {
+        "audio": [{ "language": "und", "channels": null, "immersive": null }],
+        "subtitles": ["und", ""],
+        "dolbyVisionProfile": null
+      },
+      "expect": { "recorded": false }
+    },
+    {
+      "id": "values out of range are dropped, the rest is kept",
+      "reading": {
+        "audio": [
+          { "language": "spa", "channels": 0, "immersive": null },
+          { "language": "ita", "channels": 99, "immersive": "dtsx" }
+        ],
+        "subtitles": [],
+        "dolbyVisionProfile": 0
+      },
+      "expect": {
+        "recorded": true,
+        "audio": [
+          { "language": "es", "channels": null, "immersive": null },
+          { "language": "it", "channels": null, "immersive": "dtsx" }
+        ],
+        "subtitleLanguages": [],
+        "audioLanguages": ["es", "it"],
+        "maxChannels": null,
+        "hasAtmos": false,
+        "hasDTSX": true,
+        "dolbyVisionProfile": null
+      }
+    },
+    {
+      "id": "repeated and less specific tracks fold into the fullest one, in place",
+      "reading": {
+        "audio": [
+          { "language": "eng", "channels": null, "immersive": null },
+          { "language": "eng", "channels": 6, "immersive": null },
+          { "language": "eng", "channels": 6, "immersive": "atmos" },
+          { "language": "eng", "channels": 2, "immersive": null },
+          { "language": "en", "channels": 6, "immersive": null }
+        ],
+        "subtitles": ["eng", "en"],
+        "dolbyVisionProfile": null
+      },
+      "expect": {
+        "recorded": true,
+        "audio": [
+          { "language": "en", "channels": 6, "immersive": "atmos" },
+          { "language": "en", "channels": 2, "immersive": null }
+        ],
+        "subtitleLanguages": ["en"],
+        "audioLanguages": ["en"],
+        "maxChannels": 6,
+        "hasAtmos": true,
+        "hasDTSX": false,
+        "dolbyVisionProfile": null
+      }
+    },
+    {
+      "id": "DTS:X in German",
+      "reading": {
+        "audio": [
+          { "language": "ger", "channels": 8, "immersive": "dtsx" },
+          { "language": "ger", "channels": 6, "immersive": null }
+        ],
+        "subtitles": ["ger", "ger"],
+        "dolbyVisionProfile": null
+      },
+      "expect": {
+        "recorded": true,
+        "audio": [
+          { "language": "de", "channels": 8, "immersive": "dtsx" },
+          { "language": "de", "channels": 6, "immersive": null }
+        ],
+        "subtitleLanguages": ["de"],
+        "audioLanguages": ["de"],
+        "maxChannels": 8,
+        "hasAtmos": false,
+        "hasDTSX": true,
+        "dolbyVisionProfile": null
+      }
+    },
+    {
+      "id": "a Dolby Vision profile alone is a fact",
+      "reading": { "audio": [], "subtitles": [], "dolbyVisionProfile": 5 },
+      "expect": {
+        "recorded": true,
+        "audio": [],
+        "subtitleLanguages": [],
+        "audioLanguages": [],
+        "maxChannels": null,
+        "hasAtmos": false,
+        "hasDTSX": false,
+        "dolbyVisionProfile": 5
+      }
+    },
+    {
+      "id": "long track lists are capped, first listed first kept",
+      "reading": {
+        "audio": [
+          { "language": "en", "channels": 2, "immersive": null },
+          { "language": "fr", "channels": 2, "immersive": null },
+          { "language": "de", "channels": 2, "immersive": null },
+          { "language": "es", "channels": 2, "immersive": null },
+          { "language": "it", "channels": 2, "immersive": null },
+          { "language": "pt", "channels": 2, "immersive": null },
+          { "language": "ru", "channels": 2, "immersive": null },
+          { "language": "ja", "channels": 2, "immersive": null },
+          { "language": "ko", "channels": 2, "immersive": null },
+          { "language": "zh", "channels": 2, "immersive": null },
+          { "language": "ar", "channels": 2, "immersive": null },
+          { "language": "hi", "channels": 2, "immersive": null },
+          { "language": "nl", "channels": 2, "immersive": null },
+          { "language": "sv", "channels": 2, "immersive": null }
+        ],
+        "subtitles": ["en", "fr", "de", "es", "it", "pt", "ru", "ja", "ko", "zh", "ar", "hi", "nl", "sv", "no", "da", "fi", "pl", "tr", "th", "vi", "id", "he", "el", "cs", "ro"],
+        "dolbyVisionProfile": null
+      },
+      "expect": {
+        "recorded": true,
+        "audio": [
+          { "language": "en", "channels": 2, "immersive": null },
+          { "language": "fr", "channels": 2, "immersive": null },
+          { "language": "de", "channels": 2, "immersive": null },
+          { "language": "es", "channels": 2, "immersive": null },
+          { "language": "it", "channels": 2, "immersive": null },
+          { "language": "pt", "channels": 2, "immersive": null },
+          { "language": "ru", "channels": 2, "immersive": null },
+          { "language": "ja", "channels": 2, "immersive": null },
+          { "language": "ko", "channels": 2, "immersive": null },
+          { "language": "zh", "channels": 2, "immersive": null },
+          { "language": "ar", "channels": 2, "immersive": null },
+          { "language": "hi", "channels": 2, "immersive": null }
+        ],
+        "subtitleLanguages": ["en", "fr", "de", "es", "it", "pt", "ru", "ja", "ko", "zh", "ar", "hi", "nl", "sv", "no", "da", "fi", "pl", "tr", "th", "vi", "id", "he", "el"],
+        "audioLanguages": ["en", "fr", "de", "es", "it", "pt", "ru", "ja", "ko", "zh", "ar", "hi"],
+        "maxChannels": 2,
+        "hasAtmos": false,
+        "hasDTSX": false,
+        "dolbyVisionProfile": null
+      }
+    }
+  ],
+  "merges": [
+    {
+      "id": "a later reading that sees less keeps what the earlier one saw",
+      "first": {
+        "at": 1000,
+        "reading": {
+          "audio": [
+            { "language": "eng", "channels": 6, "immersive": "atmos" },
+            { "language": "jpn", "channels": 2, "immersive": null }
+          ],
+          "subtitles": ["eng", "fre", "spa"],
+          "dolbyVisionProfile": 7
+        }
+      },
+      "then": {
+        "at": 2000,
+        "reading": {
+          "audio": [{ "language": "eng", "channels": 6, "immersive": null }],
+          "subtitles": ["eng"],
+          "dolbyVisionProfile": null
+        }
+      },
+      "expect": {
+        "audio": [
+          { "language": "en", "channels": 6, "immersive": "atmos" },
+          { "language": "ja", "channels": 2, "immersive": null }
+        ],
+        "subtitleLanguages": ["en", "fr", "es"],
+        "dolbyVisionProfile": 7,
+        "verifiedAt": 2000
+      }
+    },
+    {
+      "id": "a later reading adds what the earlier one missed, after what it saw",
+      "first": {
+        "at": 1000,
+        "reading": {
+          "audio": [{ "language": "eng", "channels": null, "immersive": null }],
+          "subtitles": ["eng"],
+          "dolbyVisionProfile": null
+        }
+      },
+      "then": {
+        "at": 1500,
+        "reading": {
+          "audio": [
+            { "language": "eng", "channels": 6, "immersive": "atmos" },
+            { "language": "fre", "channels": 6, "immersive": null }
+          ],
+          "subtitles": ["fre", "eng"],
+          "dolbyVisionProfile": 8
+        }
+      },
+      "expect": {
+        "audio": [
+          { "language": "en", "channels": 6, "immersive": "atmos" },
+          { "language": "fr", "channels": 6, "immersive": null }
+        ],
+        "subtitleLanguages": ["en", "fr"],
+        "dolbyVisionProfile": 8,
+        "verifiedAt": 1500
+      }
+    },
+    {
+      "id": "the newer Dolby Vision profile wins",
+      "first": {
+        "at": 10,
+        "reading": { "audio": [{ "language": "eng", "channels": 2, "immersive": null }], "subtitles": [], "dolbyVisionProfile": 7 }
+      },
+      "then": {
+        "at": 20,
+        "reading": { "audio": [], "subtitles": [], "dolbyVisionProfile": 8 }
+      },
+      "expect": {
+        "audio": [{ "language": "en", "channels": 2, "immersive": null }],
+        "subtitleLanguages": [],
+        "dolbyVisionProfile": 8,
+        "verifiedAt": 20
+      }
+    }
+  ],
+  "eviction": {
+    "id": "the least recently played file goes first, and a reading with nothing usable changes nothing",
+    "capacity": 3,
+    "reading": { "audio": [{ "language": "eng", "channels": 2, "immersive": null }], "subtitles": [], "dolbyVisionProfile": null },
+    "empty": { "audio": [], "subtitles": ["und"], "dolbyVisionProfile": null },
+    "steps": [
+      { "key": "bt:0123456789abcdef0123456789abcdef01234567:1", "at": 100 },
+      { "key": "bt:0123456789abcdef0123456789abcdef01234567:2", "at": 200 },
+      { "key": "nzb:d41d8cd98f00b204e9800998ecf8427e", "at": 300 },
+      { "key": "bt:0123456789abcdef0123456789abcdef01234567:1", "at": 400 },
+      { "key": "bt:fedcba9876543210fedcba9876543210fedcba98:0", "at": 500 },
+      { "key": "bt:0123456789abcdef0123456789abcdef01234567:2", "at": 600, "empty": true }
+    ],
+    "kept": [
+      "bt:0123456789abcdef0123456789abcdef01234567:1",
+      "bt:fedcba9876543210fedcba9876543210fedcba98:0",
+      "nzb:d41d8cd98f00b204e9800998ecf8427e"
+    ]
+  },
+  "saved": {
+    "about": "One saved entry as both platforms write it: short field names, missing values left out. An entry that cannot be read is dropped alone; a track value this build does not know is left out of that track.",
+    "entries": [
+      {
+        "id": "a saved entry",
+        "json": { "a": [{ "l": "en", "c": 6, "i": "atmos" }, { "l": "ja", "c": 2 }, { "c": 2 }], "s": ["en", "fr"], "dv": 8, "t": 1765600000.5 },
+        "expect": {
+          "audio": [
+            { "language": "en", "channels": 6, "immersive": "atmos" },
+            { "language": "ja", "channels": 2, "immersive": null },
+            { "language": null, "channels": 2, "immersive": null }
+          ],
+          "subtitleLanguages": ["en", "fr"],
+          "dolbyVisionProfile": 8,
+          "verifiedAt": 1765600000.5
+        }
+      },
+      {
+        "id": "an immersive format this build does not know",
+        "json": { "a": [{ "l": "en", "c": 12, "i": "auro3d" }], "s": [], "t": 5 },
+        "expect": {
+          "audio": [{ "language": "en", "channels": 12, "immersive": null }],
+          "subtitleLanguages": [],
+          "dolbyVisionProfile": null,
+          "verifiedAt": 5
+        }
+      },
+      { "id": "an entry with no time", "json": { "a": [{ "l": "en", "c": 2 }], "s": [] }, "expect": null },
+      { "id": "an entry whose tracks are not a list", "json": { "a": "en", "s": [], "t": 5 }, "expect": null },
+      { "id": "an entry with nothing usable", "json": { "a": [], "s": [], "t": 5 }, "expect": null }
+    ]
+  }
+}
