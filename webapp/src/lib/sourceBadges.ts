@@ -1,0 +1,172 @@
+// Only the drawing data from test/fixtures/source-badges-v1.json ships with the client.
+// The fixture tests compare these definitions and replay the row, speech and colour vectors.
+import data from "./sourceBadgeCatalogue.json" with { type: "json" };
+import { escapeHtml } from "./dom";
+import { accentById, type Settings } from "./settings";
+import { STYLE, TINTS, readTints, type BadgeStyle } from "./sourceBadgeSettings";
+import { palette, cachedPlate, type Plate } from "./sourceBadgeColours";
+import type { SourceRowFacts } from "./streamRanking";
+
+export { data as sourceBadgeData };
+type Kind = "quality" | "pill" | "fact" | "cached";
+type Part = { run: string; text: string } | { shape: string } | { group: Part[] };
+type Definition = typeof data.badges[number];
+type Fields = Record<string, string>;
+interface Badge {
+  badge: string; category: string; label: string; spoken: string; shortLabel: string | null;
+  fields: Fields;
+}
+type Item = { badge: string; from: string } | { keep: string } | { capsule: "addon" | "torrent" };
+const definitions = new Map(data.badges.map(item => [item.id, item]));
+const lookup = data.lookup;
+
+export function parsePath(d: string): [string, ...number[]][] | null {
+  const tokens = d.split(" "), segments: [string, ...number[]][] = [];
+  if (tokens[0] !== "M") return null;
+  for (let i = 0; i < tokens.length; ) {
+    const command = tokens[i++];
+    const count = data.arity[command as keyof typeof data.arity];
+    if (!Number.isInteger(count) || i + count > tokens.length) return null;
+    const args = tokens.slice(i, i + count);
+    if (!args.every(n => /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(n) && Number.isFinite(Number(n)))) return null;
+    segments.push([command, ...args.map(Number)]);
+    i += count;
+  }
+  return segments;
+}
+
+const shapes = new Map(Object.entries(data.shapes).map(([id, shape]) => {
+  const [width, height] = data.layout.shapeSizes[shape.size as keyof typeof data.layout.shapeSizes];
+  const paths = shape.paths.map(path => {
+    const segments = parsePath(path.d);
+    if (!segments) throw new Error("Invalid source badge path");
+    const paint = "strokeWidth" in path
+      ? `fill="none" stroke="currentColor" stroke-width="${path.strokeWidth}" stroke-linecap="${path.lineCap}" stroke-linejoin="${path.lineJoin}" stroke-miterlimit="${path.miterLimit}"`
+      : 'fill="currentColor"';
+    return `<path d="${segments.flat().join(" ")}" ${paint}></path>`;
+  }).join("");
+  return [id, `<svg aria-hidden="true" focusable="false" width="${width}em" height="${height}em" viewBox="0 0 ${shape.viewBox.join(" ")}">${paths}</svg>`];
+}));
+
+function match(table: Fields, key: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined;
+}
+function substitute(text: string, fields: Fields): string {
+  return text.replace(/\{(\w+)\}/g, (_, name) => fields[name] ?? "");
+}
+
+function resolved(def: Definition, fields: Fields): Badge {
+  const suffix = fields.channels ? " " + fields.channels : "";
+  return {
+    badge: def.id, category: def.category, fields, label: substitute(def.label, fields) + suffix,
+    shortLabel: def.shortLabel ? def.shortLabel + suffix : null, spoken: substitute(def.spoken, fields) + suffix,
+  };
+}
+
+const patterns = Object.fromEntries(Object.entries(lookup.factPatterns).map(([id, pattern]) => [id, new RegExp("^" + pattern + "$")]));
+export function resolveBadge(kind: Kind, from: string): Badge | null {
+  let id: string | undefined;
+  const fields: Fields = {};
+  if (kind === "quality") {
+    id = match(lookup.quality, from) ?? lookup.qualityFallback;
+    fields.label = from;
+  } else if (kind === "cached") {
+    id = from === "showsCached on Android TV" ? "cached.instant" : "cached.cached";
+  } else if (kind === "pill") {
+    const channels = lookup.pillChannels.find(c => from.endsWith(" " + c));
+    id = match(lookup.pills, channels ? from.slice(0, -channels.length - 1) : from);
+    if (channels) {
+      if (!id || !definitions.get(id)?.channels) return null;
+      fields.channels = channels;
+    }
+  } else {
+    id = match(lookup.facts, from);
+    const size = from.match(patterns.size), seeders = from.match(patterns.seeders);
+    if (size) {
+      id = "size";
+      fields.number = size[1];
+      fields.unit = size[2];
+      fields.unitWord = size[2] === "GB" ? "gigabytes" : "megabytes";
+    } else if (seeders) {
+      id = "seeders";
+      fields.count = seeders[1];
+      fields.word = seeders[2];
+    } else if (!id && patterns.languages.test(from)) {
+      id = "languages";
+      fields.codes = from;
+      const names = from.split(" ").map(code => match(data.languageNames, code.toLowerCase()) ?? code);
+      fields.names = names.length > 1 ? names.slice(0, -1).join(", ") + " and " + names[names.length - 1] : names[0];
+    }
+  }
+  const def = id ? definitions.get(id) : null;
+  return def ? resolved(def, fields) : null;
+}
+
+export function classifyRow(facts: SourceRowFacts, torrent: boolean): { badges: Item[]; facts: Item[] } {
+  const item = (kind: Kind, from: string): Item => {
+    const value = resolveBadge(kind, from);
+    return value ? { badge: value.badge, from } : { keep: from };
+  };
+  const badges: Item[] = [];
+  if (facts.quality) badges.push(item("quality", facts.quality));
+  badges.push({capsule: "addon"});
+  if (torrent) badges.push({capsule: "torrent"});
+  if (facts.showsCached) badges.push(item("cached", "showsCached"));
+  badges.push(...facts.pills.map(pill => item("pill", pill)));
+  return { badges, facts: facts.facts.map(fact => item("fact", fact)) };
+}
+
+function renderPart(part: Part, fields: Fields): string {
+  if ("shape" in part) return shapes.get(part.shape) ?? "";
+  if ("group" in part) return `<span class="sb-group">${part.group.map(p => renderPart(p, fields)).join("")}</span>`;
+  const s = data.runStyles[part.run as keyof typeof data.runStyles];
+  const style = `font-size:${s.size}em;font-weight:${s.weight};font-style:${s.italic ? "italic" : "normal"};` +
+    `letter-spacing:${s.tracking / s.size}em;margin-inline:${s.leading / s.size}em ${s.trailing / s.size}em;top:${-s.rise / s.size}em`;
+  return `<span class="sb-run sb-${part.run}" style="${style}">${escapeHtml(substitute(part.text, fields))}</span>`;
+}
+
+export function badgeMarkup(value: Badge, plate: Plate, hover?: Plate): string {
+  const def = definitions.get(value.badge)!;
+  const glyph = (parts: Part[]) => parts.map(part => renderPart(part, value.fields)).join("") +
+    (value.fields.channels && def.channels ? renderPart(def.channels.part, value.fields) : "");
+  const content = def.shortGlyph
+    ? `<span class="sb-full">${glyph(def.glyph.parts)}</span><span class="sb-short">${glyph(def.shortGlyph.parts)}</span>`
+    : glyph(def.glyph.parts);
+  const style = `--sb-bg:${plate.plate};--sb-ink:${plate.ink};--sb-edge:${plate.edge}` +
+    (hover ? `;--sb-hover:${hover.plate};--sb-hover-ink:${hover.ink}` : "");
+  return `<span class="source-badge sb-${def.category}" data-badge="${def.id}" role="img" aria-label="${escapeHtml(value.spoken)}" style="${style}">${content}</span>`;
+}
+
+export function badgePainter(s: Settings, style: BadgeStyle = s[STYLE]) {
+  const accent = accentById(s.accentID).base;
+  const surfaces = s.background === "oled" ? data.surfaces.webOled : data.surfaces.warm;
+  const colours = palette(style, accent, readTints(s[TINTS]), "dark", surfaces.webRest);
+  const hover = cachedPlate(accent, surfaces.webHover);
+  return (value: Badge) => badgeMarkup(value, colours[value.category], value.category === "cached" ? hover : undefined);
+}
+
+export function sourceBadgeRow(facts: SourceRowFacts, torrent: boolean, paint: ReturnType<typeof badgePainter>,
+  addon: string, torrentCapsule: string, release: string) {
+  const row = classifyRow(facts, torrent);
+  const speech: string[] = [];
+  function draw(item: Item, fact: boolean): string {
+    if ("capsule" in item) return item.capsule === "addon" ? addon : torrentCapsule;
+    if ("keep" in item) {
+      speech.push(item.keep);
+      return fact ? `<span>${escapeHtml(item.keep)}</span>` : `<span class="qtag">${escapeHtml(item.keep)}</span>`;
+    }
+    const kind = fact ? "fact" : item.badge.startsWith("quality.") ? "quality" : item.badge === "cached.cached" ? "cached" : "pill";
+    const value = resolveBadge(kind, item.from)!;
+    if (kind === "fact" || kind === "pill") speech.push(value.spoken);
+    return paint(value);
+  }
+  const badges = row.badges.map(item => draw(item, false));
+  badges.splice(badges.length - facts.pills.length, 0, release);
+  const tail = row.facts.map(item => draw(item, true)).join("");
+  return {
+    meta: badges.join(""),
+    factsLine: tail ? `<span class="stream-facts sb-facts">${tail}</span>` : "",
+    quality: facts.quality ? resolveBadge("quality", facts.quality)!.spoken : "",
+    speech: speech.join(", "),
+  };
+}

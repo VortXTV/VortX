@@ -30,11 +30,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import com.vortx.android.R
 import com.vortx.android.backup.SettingsBackup
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.localSettingsBackupInput
 import com.vortx.android.profile.withLocalSettingsRestoreAdmission
 import com.vortx.android.sync.NativeSettingsFence
+import com.vortx.android.ui.badges.rememberBadgeSession
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
 import kotlinx.coroutines.CancellationException
@@ -76,7 +78,9 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     var status by remember { mutableStateOf<String?>(null) }
     // The serialized bytes waiting for the picker to hand back a destination. Encoded BEFORE the picker
     // opens, so the "nothing to back up" case is caught first and the write cannot fail on a late read.
-    var pending by remember { mutableStateOf<ByteArray?>(null) }
+    val badges = rememberBadgeSession()
+    var pending by remember(badges.keys) { mutableStateOf<ByteArray?>(null) }
+    var importKeys by remember(badges.keys) { mutableStateOf(emptySet<String>()) }
     var busy by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -91,6 +95,7 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                 withContext(Dispatchers.IO) {
                     // "wt" (truncate) so re-exporting over an older, longer file leaves no trailing bytes past
                     // the new JSON (which would make a later import fail to parse).
+                    check(badges.keys == null || badges.isCurrent()) { context.getString(R.string.badge_backup_changed) }
                     context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(payload) }
                         ?: error("Could not open that location for writing.")
                 }
@@ -102,6 +107,8 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
+        val badgeKeys = if (badges.isCurrent()) importKeys else emptySet()
+        importKeys = emptySet()
         if (uri == null) return@rememberLauncherForActivityResult // cancelled, see above
         busy = true
         scope.launch {
@@ -110,23 +117,25 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                         ?: error("Could not open that file for reading.")
                 }
-                val values = SettingsBackup.restoreValues(bytes)
+                val values = SettingsBackup.restoreValues(bytes, badgeKeys)
                     ?: error("That file is not a VortX settings backup.")
                 // Check source keys, not only typed writable values: malformed profile values must
                 // not be silently omitted while other settings are imported and reported successful.
                 val sourceKeys = SettingsBackup.decodeDomain(bytes)?.keys ?: error("That file is not a VortX settings backup.")
-                withContext(Dispatchers.IO) {
+                val restored = withContext(Dispatchers.IO) {
                     withLocalSettingsRestoreAdmission(true, sourceKeys) {
                         ensureActive()
                         NativeSettingsFence.tryFlatSettingsMutation {
                             ensureActive()
-                            applyRestore(prefs, values)
+                            val admitted = if (badges.isCurrent()) values else values - badgeKeys
+                            applyRestore(prefs, admitted)
+                            admitted.isNotEmpty()
                         } ?: error("Account Restore is using local settings. Try this import again after it finishes.")
                     }
                 }
                 // Reload uses only the mounted native projection.
                 ProfileStore.sharedOrNull()?.reloadFromDefaults()
-                if (values.isEmpty()) {
+                if (!restored) {
                     "That backup held no restorable settings."
                 } else {
                     "Settings restored from your backup. Existing settings not in the file were left as they were."
@@ -172,7 +181,8 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                         scope.launch {
                             val bytes = withContext(Dispatchers.IO) {
                                 SettingsBackup.makeBackup(localSettingsBackupInput(
-                                    true, prefs.all), bundleId = appContext.packageName)
+                                    true, prefs.all), bundleId = appContext.packageName,
+                                    badgeKeys = badges.backupKeys.takeIf { badges.isCurrent() }.orEmpty())
                             }
                             if (bytes == null) {
                                 status = "Nothing to back up yet. Change a setting first."
@@ -194,7 +204,10 @@ fun BackupRestoreScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
                     // "*/*", not "application/json": many file providers do not tag a user-saved .json as
                     // application/json, so restricting the picker to that type hides the very file we wrote.
                     // restoreValues() validates the content, which is the real gate.
-                    onClick = { importLauncher.launch(arrayOf("*/*")) },
+                    onClick = {
+                        importKeys = badges.backupKeys
+                        importLauncher.launch(arrayOf("*/*"))
+                    },
                 )
             }
 

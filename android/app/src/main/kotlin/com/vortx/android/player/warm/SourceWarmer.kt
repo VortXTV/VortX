@@ -75,6 +75,15 @@ object SourceWarmer {
         "real-debrid", "rdeb", "alldebrid", "premiumize", "torbox", "debrid-link", "debrid",
     )
 
+    /**
+     * Whether any part of [url] (host or path, as an add-on's resolve link names its service in the path) names a
+     * debrid service. The prepared next episode is never warmed again when it does.
+     */
+    internal fun mentionsDebrid(url: String): Boolean {
+        val lowered = url.lowercase()
+        return DEBRID_HOST_FRAGMENTS.any { lowered.contains(it) }
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val generation = AtomicLong(0)
     private val warmedAt = ConcurrentHashMap<String, Long>()

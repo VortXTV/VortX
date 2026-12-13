@@ -15,13 +15,13 @@ import java.io.File
  * runners also read, so every platform reads a release name into the same pills, facts and labels.
  */
 class SourceRowFactsFixtureTest {
-    private val prefs = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
+    private val prefs = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = viewerLanguages(fixture()))
 
     @Test
     fun `parser readings match the shared fixture`() {
         val failures = mutableListOf<String>()
         val cases = androidCases()
-        for ((id, source, expect) in cases) {
+        for ((id, source, expect, viewerPrefs) in cases) {
             val detail = StreamRanking.sourceDetail(source)
             compare(failures, id, "qualityLabel", StreamRanking.qualityLabel(source), expect.getString("qualityLabel"))
             compare(failures, id, "flavorTags", StreamRanking.flavorTags(source), strings(expect.getJSONArray("flavorTags")))
@@ -29,7 +29,7 @@ class SourceRowFactsFixtureTest {
             compare(failures, id, "sourceDetail.tags", detail.first, wantDetail.getString("tags"))
             compare(failures, id, "sourceDetail.size", detail.second, wantDetail.stringOrNull("size"))
             compare(failures, id, "watchLabel", StreamRanking.watchLabel(source), expect.getString("watchLabel"))
-            compare(failures, id, "cacheReason", cacheReason(StreamRanking.pickReason(source, prefs)), expect.stringOrNull("cacheReason"))
+            compare(failures, id, "cacheReason", cacheReason(StreamRanking.pickReason(source, viewerPrefs)), expect.stringOrNull("cacheReason"))
             compare(failures, id, "rankingSeeders", StreamRanking.seedersForSort(source), expect.intOrNull("rankingSeeders") ?: -1)
         }
         report(failures, cases.size)
@@ -39,8 +39,8 @@ class SourceRowFactsFixtureTest {
     fun `row facts match the shared fixture`() {
         val failures = mutableListOf<String>()
         val cases = androidCases()
-        for ((id, source, expect) in cases) {
-            val facts = StreamRanking.rowFacts(source, prefs)
+        for ((id, source, expect, viewerPrefs) in cases) {
+            val facts = StreamRanking.rowFacts(source, viewerPrefs)
             val wantFacts = strings(expect.getJSONArray("facts"))
             compare(failures, id, "quality", facts.quality, expect.stringOrNull("qualityPill"))
             compare(failures, id, "pills", facts.pills, strings(expect.getJSONArray("trailingPills")))
@@ -106,7 +106,16 @@ class SourceRowFactsFixtureTest {
         assertEquals("1080p, AAC 5.1, WEB, HEVC, Direct, 2.6 gigabytes", spoken("sample-15-home-server-direct"))
     }
 
-    private data class FixtureCase(val id: String, val source: StreamSource, val expect: JSONObject)
+    private data class FixtureCase(
+        val id: String,
+        val source: StreamSource,
+        val expect: JSONObject,
+        /** The viewer's languages for this case: its own list when given, else the conventions' list. */
+        val prefs: SourcePrefsSnapshot,
+    )
+
+    private fun viewerLanguages(json: JSONObject): List<String> =
+        strings(json.getJSONObject("conventions").getJSONArray("viewerAudioLanguages"))
 
     /** Maps each case per `conventions.streamMapping.android`; the case id keys the ranker's text cache. */
     private fun androidCases(): List<FixtureCase> {
@@ -134,7 +143,8 @@ class SourceRowFactsFixtureTest {
                     isTorrent = url == null && infoHash != null && nzbUrl == null,
                     isMediaServer = vortxProvider != null,
                 )
-                FixtureCase(case.getString("id"), source, case.getJSONObject("expect"))
+                val viewer = case.optJSONArray("viewerAudioLanguages")?.let(::strings) ?: viewerLanguages(fixture)
+                FixtureCase(case.getString("id"), source, case.getJSONObject("expect"), prefs.copy(audioLanguages = viewer))
             }
     }
 

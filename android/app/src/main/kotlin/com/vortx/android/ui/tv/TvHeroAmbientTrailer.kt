@@ -73,6 +73,8 @@ internal fun heroTrailerYouTubeId(item: MetaItem): String? = item.trailerYouTube
 /// request fires (mirrors Apple `HomeHeroTrailerModel.focusChanged`).
 @Composable
 internal fun rememberHeroTrailerPlayable(item: MetaItem?, enabled: Boolean): Playable? {
+    // Leaving composition cancels resolution and releases the player. Dismissal starts a fresh dwell.
+    if (LocalTvAmbientShowing.current) return null
     val context = LocalContext.current
     var playable by remember { mutableStateOf<Playable?>(null) }
     // Re-key on the trailer id too: the hero item's id does not change when post-focus enrichment fills its

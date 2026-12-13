@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What a source row shows and says while a viewer waits for an uncached NZB on TorBox. Word for word the copy in
+     scripts/tests/fixtures/torbox-wait-row-vectors.json, which the Apple apps replay too; {n} is a number. -->
+<resources>
+    <string name="torbox_wait_headline_starting">Getting this NZB ready</string>
+    <string name="torbox_wait_headline_preparing">Preparing in TorBox</string>
+    <string name="torbox_wait_headline_ready">Ready to play</string>
+    <string name="torbox_wait_headline_still_preparing">Still preparing in TorBox</string>
+    <string name="torbox_wait_headline_stopped">Stopped waiting</string>
+    <string name="torbox_wait_headline_failed">TorBox could not prepare this NZB</string>
+    <string name="torbox_wait_stage_queued">Queued</string>
+    <string name="torbox_wait_stage_downloading">Downloading</string>
+    <string name="torbox_wait_stage_finishing">Checking and unpacking</string>
+    <string name="torbox_wait_percent_visual" formatted="false">{n}%</string>
+    <string name="torbox_wait_percent_spoken">{n} percent</string>
+    <string name="torbox_wait_eta_less_than_minute">less than a minute left</string>
+    <string name="torbox_wait_eta_minutes_one">about {n} minute left</string>
+    <string name="torbox_wait_eta_minutes_other">about {n} minutes left</string>
+    <string name="torbox_wait_eta_an_hour">about an hour left</string>
+    <string name="torbox_wait_eta_hours">about {n} hours left</string>
+    <string name="torbox_wait_detail_ready">TorBox has finished preparing this NZB.</string>
+    <string name="torbox_wait_detail_still_preparing">It carries on in your account, so select this source again later to play it.</string>
+    <string name="torbox_wait_detail_stopped">TorBox keeps any download it started, so selecting this source again picks it up.</string>
+    <string name="torbox_wait_detail_failed">Try another source.</string>
+    <string name="torbox_wait_announce_starting">Getting this NZB ready.</string>
+    <string name="torbox_wait_announce_queued">TorBox has queued this NZB.</string>
+    <string name="torbox_wait_announce_downloading">TorBox is downloading this NZB.</string>
+    <string name="torbox_wait_announce_finishing">TorBox is checking and unpacking this NZB.</string>
+    <string name="torbox_wait_announce_ready">Ready to play. Choose Play now on this source.</string>
+    <string name="torbox_wait_announce_still_preparing">TorBox is still preparing this NZB. It carries on in your account.</string>
+    <string name="torbox_wait_announce_stopped">Stopped waiting.</string>
+    <string name="torbox_wait_announce_failed">TorBox could not prepare this NZB.</string>
+    <string name="torbox_wait_action_stop_waiting">Stop waiting</string>
+    <string name="torbox_wait_action_play_now">Play now</string>
+    <string name="torbox_wait_action_dismiss">Dismiss</string>
+    <string name="torbox_wait_hint_stop_waiting">Stops waiting here. TorBox carries on in your account.</string>
+    <string name="torbox_wait_hint_play_now">Plays this source.</string>
+    <string name="torbox_wait_hint_dismiss">Hides this note.</string>
+</resources>

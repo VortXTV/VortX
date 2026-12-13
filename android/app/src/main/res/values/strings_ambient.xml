@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Ambient screen (Android TV): Settings > Appearance rows and the screen itself. -->
+<resources>
+    <string name="ambient_setting_title">Ambient screen</string>
+    <string name="ambient_setting_detail">When VortX sits untouched, show your shows full screen, slowly drifting and dimming. Select on a show you are watching resumes it; any other button just closes it. After an hour the TV screen saver or sleep takes over. Never during playback.</string>
+    <string name="ambient_delay_title">Start ambient after</string>
+    <string name="ambient_delay_choice">%1$d minutes</string>
+    <string name="ambient_generic_title">Generic ambient artwork</string>
+    <string name="ambient_generic_detail">Show only the time over a plain background, so nothing you watch appears on the screen. A Kids profile only ever shows its own shows.</string>
+    <string name="ambient_kind_continue">Continue watching</string>
+    <string name="ambient_kind_today">New episode today</string>
+    <string name="ambient_kind_watchlist">On your watchlist</string>
+    <string name="ambient_kind_for_you">Picked for you</string>
+    <string name="ambient_resume_hint">Press select to resume</string>
+    <string name="ambient_label_continue">Ambient screen. %1$s, continue watching. Press select to resume. Any other button closes the ambient screen.</string>
+    <string name="ambient_label_other">Ambient screen. %1$s, %2$s. Press any button to close the ambient screen.</string>
+    <string name="ambient_label_generic">Ambient screen. Press any button to close it.</string>
+</resources>

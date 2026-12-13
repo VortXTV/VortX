@@ -1,4 +1,6 @@
 import { actionOf, escapeHtml } from "../lib/dom";
+import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
+import { badgeStyleControls, badgeColours } from "./sourceBadgeControls";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
 import { exportBackup, importBackup } from "../lib/store";
@@ -31,6 +33,9 @@ import {
   canonSubFont,
   canonSubColor,
   canonSubEdge,
+  canonSubBrightness,
+  canonTrailerLanguage,
+  SUB_BRIGHTNESS_IDS,
   canonMinResolution,
   canonSourceSort,
   type Settings,
@@ -39,9 +44,12 @@ import {
   type SubtitleFont,
   type SubtitleColor,
   type SubtitleEdge,
+  type SubtitleBrightness,
   type SourceType,
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
+import { AUTO_SKIP_CHOICES, parseAutoSkipDelay } from "../lib/autoSkip";
+import { STILL_WATCHING_EPISODE_CHOICES, parseStillWatchingEpisodes } from "../lib/stillWatching";
 import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
 import { connectedControllerFamily } from "../lib/controllerInput";
 import { markFocus, restoreFocus } from "../lib/focusKeep";
@@ -125,6 +133,7 @@ let releasesNotice = "";
 
 export function renderSettings(target: HTMLElement): void {
   host = target;
+  const expanded = target.querySelector<HTMLDetailsElement>(".sb-options")?.open;
   const s = getSettings();
   target.innerHTML = `
     <div class="settings-page">
@@ -137,12 +146,13 @@ export function renderSettings(target: HTMLElement): void {
       ${streamsSection(s)}
       ${usenetReleasesSection()}
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
-      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming)}
-      ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge)}
+      ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming, s.subOnlyPreferred)}
+      ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge, s.subBrightness)}
       ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${backupSection()}
       ${aboutSection()}
     </div>`;
+  if (expanded) target.querySelector(".sb-options")?.setAttribute("open", "");
   wireSettings(target);
 }
 
@@ -251,12 +261,16 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
   );
 }
 
+/** The Playback fields the screen shows beyond the first four arguments. */
+type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "trailerLanguage" | "autoSkipDelaySeconds"
+  | "stillWatchingPrompt" | "stillWatchingAfterEpisodes">;
+
 function playbackSection(
   directLinksOnly: boolean,
   skipStep: number,
   preferredQuality: number,
   autoplay: boolean,
-  player: Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed">,
+  player: PlaybackRowFields,
 ): string {
   const quality = segmented(
     [
@@ -278,7 +292,10 @@ function playbackSection(
     row("Direct links only", toggle("toggle-direct", directLinksOnly), "Hide torrent and magnet sources; only direct and debrid links play") +
     row("Preferred quality", quality, "Auto-play the best source at or under this resolution") +
     row("Skip step", skip, "How far the player skip controls jump") +
+    autoSkipRow(player.autoSkipDelaySeconds) +
+    stillWatchingRows(player.stillWatchingPrompt, player.stillWatchingAfterEpisodes) +
     row("Autoplay trailers", toggle("toggle-autoplay", autoplay), "Play a muted preview on the featured hero") +
+    trailerLanguageRow(player.trailerLanguage) +
     playerTimeRows(player);
   return group("Playback", body);
 }
@@ -306,6 +323,46 @@ function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "
     row(TIME_LABEL_COPY.SETTING_CLOCK, toggle("toggle-player-clock", player.showClock), TIME_LABEL_COPY.SETTING_CLOCK_DESCRIPTION) +
     row(TIME_LABEL_COPY.SETTING_HOLD_SPEED, speed, TIME_LABEL_COPY.SETTING_HOLD_SPEED_DESCRIPTION)
   );
+}
+
+/** The apps' automatic skip row: Off, or the seconds of real playback before a known intro, recap, preview or
+ *  credits segment is skipped. */
+function autoSkipRow(delay: number | undefined): string {
+  const name = "Auto-skip intro, recap & credits";
+  const choices = segmented(
+    AUTO_SKIP_CHOICES.map((n) => ({ value: String(n), label: n === 0 ? "Off" : `${n}s`, on: delay === n })),
+    "set-auto-skip",
+    "delay",
+    name,
+  );
+  return row(name, choices,
+    "Waits for this much playback in a known segment, then skips it. Pausing and buffering do not count down. Off keeps the Skip button.");
+}
+
+/** The apps' "Still watching prompt" switch, and while it is on, how many episodes in a row before it asks. */
+function stillWatchingRows(on: boolean, afterEpisodes: number): string {
+  const prompt = row("Still watching prompt", toggle("toggle-still-watching", on, false, "Still watching prompt"),
+    "Pauses and asks if you are still watching after a long idle stretch or many auto-played episodes. Turn off to keep playing.");
+  if (!on) return prompt;
+  const countName = "Ask after this many episodes";
+  const counts = segmented(
+    STILL_WATCHING_EPISODE_CHOICES.map((n) => ({ value: String(n), label: String(n), on: afterEpisodes === n })),
+    "set-still-watching-after",
+    "episodes",
+    countName,
+  );
+  return prompt + row(countName, counts,
+    "Counts episodes that started by themselves, one after another. Any press, click or key starts the count again.");
+}
+
+/** The apps' Trailer language row. Automatic (empty) follows the audio language, then the browser's language. */
+function trailerLanguageRow(code: string | undefined): string {
+  const options = LANGS.map((l) => {
+    const label = l.code === "" ? "Automatic" : l.name;
+    return `<option value="${escapeHtml(l.code)}"${l.code === (code ?? "") ? " selected" : ""}>${escapeHtml(label)}</option>`;
+  }).join("");
+  const select = `<select class="settings-select" id="trailer-lang" data-select="trailer-lang" aria-label="Trailer language">${options}</select>`;
+  return row("Trailer language", select, "Automatic follows your audio language, then your browser's language.");
 }
 
 function notificationsSection(episodeAlerts: boolean): string {
@@ -443,13 +500,21 @@ function appearanceSection(accentID: string, background: string, textScale: numb
   );
   const body =
     row("Accent", `<div class="swatches">${swatches}</div>`) +
+    row("Badge style", badgeStyleControls(getSettings()), "How the details on each source look. Classic is today's look.") +
+    badgeColours(getSettings()) +
     row("Background", bg) +
     row("App text size", stepper("text-size", Math.round(textScale * 100), textScale <= TEXT_MIN + 0.001, textScale >= TEXT_MAX - 0.001, "text")) +
     row("Performance", perf, "Reduced trims animations for low-power devices");
   return group("Appearance", body, "Accent, background, text size, and performance apply across the whole app instantly.");
 }
 
-function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: SubtitlesMode, autoTiming: boolean): string {
+function audioSubtitlesSection(
+  audioLang: string,
+  subtitleLang: string,
+  mode: SubtitlesMode,
+  autoTiming: boolean,
+  onlyPreferred: boolean,
+): string {
   // Order and ids follow TrackPreferences.ForcedPolicy (off / forced / always). "Always" is what the webapp
   // used to call "on".
   const subMode = segmented([
@@ -461,13 +526,22 @@ function audioSubtitlesSection(audioLang: string, subtitleLang: string, mode: Su
     row("Audio language", langSelect("audio-lang", audioLang, "Original")) +
     row("Subtitle language", langSelect("subtitle-lang", subtitleLang, "None")) +
     row("Subtitles", subMode) +
+    row("Only show subtitles in my languages",
+      toggle("toggle-sub-only-preferred", onlyPreferred, false, "Only show subtitles in my languages"),
+      "Hides subtitles in other languages from the player's list. Subtitles that name no language always stay.") +
     // Stored on this device only. The web player cannot check timing itself yet, so the extra line says
     // where the hand timing is instead (design S1 and S5).
     row(TIMING_COPY.S_NAME, toggle("toggle-sub-timing", autoTiming), TIMING_COPY.S_DESCRIPTION, TIMING_COPY.S_WEB_EXTRA);
   return group("Audio & Subtitles", body, "Preferred languages are requested when a source offers multiple tracks.");
 }
 
-function subtitleStyleSection(scale: number, font: SubtitleFont, color: SubtitleColor, edge: SubtitleEdge): string {
+function subtitleStyleSection(
+  scale: number,
+  font: SubtitleFont,
+  color: SubtitleColor,
+  edge: SubtitleEdge,
+  brightness: SubtitleBrightness,
+): string {
   const fontSeg = segmented(
     [
       { value: "modern", label: "Modern", on: font === "modern" },
@@ -498,11 +572,19 @@ function subtitleStyleSection(scale: number, font: SubtitleFont, color: Subtitle
     "set-sub-size",
     "size",
   );
+  // The apps' brightness levels. It dims whichever colour is chosen, so the hue stays the same.
+  const brightnessSeg = segmented(
+    SUB_BRIGHTNESS_IDS.map((id) => ({ value: id, label: `${id}%`, on: brightness === id })),
+    "set-sub-brightness",
+    "brightness",
+    "Brightness",
+  );
   const body =
     row("Font", fontSeg) +
     row("Size", sizeSeg) +
     row("Fine size", stepper("sub-size", Math.round(scale * 100), scale <= SUB_MIN + 0.001, scale >= SUB_MAX - 0.001, "subtitle")) +
     row("Color", `<div class="swatches">${colorSwatches}</div>`) +
+    row("Brightness", brightnessSeg, "Dims the subtitle colour, which is easier on the eyes over a bright HDR picture.") +
     row("Background", edgeSeg);
   return group("Subtitle Style", body, "Styles the player's subtitle track.");
 }
@@ -540,14 +622,17 @@ function aboutSection(): string {
 
 // ---- Controls -----------------------------------------------------------------------------------
 
-function segmented(opts: { value: string; label: string; on: boolean }[], action: string, dataKey: string): string {
+/** A row of choices with one on. Each button tells a screen reader whether it is the one that is on, and `label`
+ *  (the row's own name) names the group, so a choice is heard as "5s, Auto-skip intro, recap & credits". */
+function segmented(opts: { value: string; label: string; on: boolean }[], action: string, dataKey: string, label?: string): string {
   const items = opts
     .map(
       (o) =>
-        `<button class="seg${o.on ? " selected" : ""}" data-action="${escapeHtml(action)}" data-${dataKey}="${escapeHtml(o.value)}">${escapeHtml(o.label)}</button>`,
+        `<button class="seg${o.on ? " selected" : ""}" aria-pressed="${o.on ? "true" : "false"}" data-action="${escapeHtml(action)}" data-${dataKey}="${escapeHtml(o.value)}">${escapeHtml(o.label)}</button>`,
     )
     .join("");
-  return `<div class="segmented" role="group">${items}</div>`;
+  const name = label ? ` aria-label="${escapeHtml(label)}"` : "";
+  return `<div class="segmented" role="group"${name}>${items}</div>`;
 }
 
 /** A switch. A locked one (`locked`) shows its state but cannot be pressed; its row says why. `label` gives it its
@@ -615,6 +700,12 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
   if (!hit) return false;
   const d = hit.node.dataset;
   switch (hit.action) {
+    case "badge-style":
+      return commit(chooseBadgeStyle(d.style ?? ""));
+    case "badge-tint":
+      return changeTint(d.category, d.tint);
+    case "badge-reset":
+      return commit({ [TINTS]: "{}" });
     case "set-accent":
       return commit({ accentID: d.accent ?? "vortx" });
     case "set-bg":
@@ -629,6 +720,12 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ preferredQuality: Number(d.q) || 0 });
     case "set-skip":
       return commit({ skipStep: Number(d.skip) || 10 });
+    case "toggle-still-watching":
+      return commit({ stillWatchingPrompt: !getSettings().stillWatchingPrompt });
+    case "set-still-watching-after":
+      return commit({ stillWatchingAfterEpisodes: parseStillWatchingEpisodes(Number(d.episodes)) });
+    case "set-auto-skip":
+      return commit({ autoSkipDelaySeconds: parseAutoSkipDelay(Number(d.delay)) });
     case "set-preset": {
       const preset = QUALITY_PRESETS[d.preset as keyof typeof QUALITY_PRESETS];
       return preset ? commit(preset) : false;
@@ -673,6 +770,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ showClock: !getSettings().showClock });
     case "set-hold-speed":
       return commit({ holdSpeed: parseHoldSpeed(Number(d.speed)) });
+    case "toggle-sub-only-preferred":
+      return commit({ subOnlyPreferred: !getSettings().subOnlyPreferred });
     case "toggle-sub-timing":
       return commit({ subtitleAutoTiming: !getSettings().subtitleAutoTiming });
     case "toggle-controller":
@@ -685,6 +784,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ subtitleFont: canonSubFont(d.font) ?? "modern" });
     case "set-sub-color":
       return commit({ subtitleColor: canonSubColor(d.color) ?? "white" });
+    case "set-sub-brightness":
+      return commit({ subBrightness: canonSubBrightness(d.brightness) });
     case "set-sub-edge":
       return commit({ subtitleEdge: canonSubEdge(d.edge) ?? "outline" });
     case "set-sub-size":
@@ -758,6 +859,14 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
   }
 }
 
+function changeTint(category?: string, colour?: string): boolean {
+  if (!category) return false;
+  const tints = readTints(getSettings()[TINTS]);
+  if (colour) tints[category] = colour;
+  else delete tints[category];
+  return commit({ [TINTS]: JSON.stringify(tints) });
+}
+
 /** Persist a settings patch, re-render the screen, and report the click as consumed. */
 function commit(patch: Partial<Settings>): boolean {
   updateSettings(patch);
@@ -807,10 +916,13 @@ function downloadBackup(): void {
 
 /** Attach change listeners for the native <select> controls (languages) + the text inputs (keys/filters). */
 function wireSettings(target: HTMLElement): void {
+  target.querySelectorAll<HTMLInputElement>("input[data-colour]").forEach(input =>
+    input.addEventListener("change", () => changeTint(input.dataset.colour, input.value)));
   target.querySelectorAll<HTMLSelectElement>("select[data-select]").forEach((sel) => {
     sel.addEventListener("change", () => {
       if (sel.dataset.select === "audio-lang") updateSettings({ audioLang: sel.value });
       else if (sel.dataset.select === "subtitle-lang") updateSettings({ subtitleLang: sel.value });
+      else if (sel.dataset.select === "trailer-lang") updateSettings({ trailerLanguage: canonTrailerLanguage(sel.value) });
     });
   });
 

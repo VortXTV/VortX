@@ -68,5 +68,6 @@ NODE
 
 nice -n 15 xcrun swiftc -Onone -j 1 -num-threads 1 -swift-version 6 -target "$(uname -m)-apple-macosx14.0" -parse-as-library \
   "$premium_test_dir/premium-controls.swift" \
+  app/SourcesShared/PlayerTimeLabel.swift app/Sources/Player/PlayerTimeChrome.swift \
   -o "$premium_test_dir/premium-controls"
 nice -n 15 "$premium_test_dir/premium-controls" "$premium_test_dir"

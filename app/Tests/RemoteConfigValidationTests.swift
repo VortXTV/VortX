@@ -84,6 +84,9 @@ let escapeHatches: [(key: String, bakedDefault: Bool, site: String)] = [
     ("dvRemuxSubtitles",          true,  "VortXMKVRemuxStream.swift:518"),
     ("plainRemux",                true,  "PlayerEngineRouter.swift:326"),
     ("avPlayerDefault",           true,  "PlayerEngineRouter.swift:346"),
+    // The ambient screen (AmbientScreen.swift, rules in AmbientIdleController.swift). Baked ON; false stops it
+    // on every Apple TV without shipping a build, whatever the viewer chose in Settings.
+    ("ambientScreen",             true,  "AmbientScreen.swift"),
     // Found by an exhaustive read-vs-decoded key diff, not in the original report: the same defect on the
     // two paths that CONTRIBUTE user data upstream, where a working kill switch matters most.
     ("subtitleUpload",            true,  "SubtitlePoolClient.swift:426"),
@@ -247,6 +250,7 @@ struct RemoteConfigValidationTests {
         // one of the fields again, this goes red.
         let allOff = #"""
         {"features":{"tvosSpdif":false,"dvWindowConsumptionAnchor":false,"dvRemuxMultiAudio":false,
+        "ambientScreen":false,
         "dvRemuxSubtitles":false,"plainRemux":false,"avPlayerDefault":false,"subtitleUpload":false,
         "languageIndexContribute":false,
         "bingeFinalTransport":false,"bingePrefetchHandoff":false}}
@@ -261,6 +265,7 @@ struct RemoteConfigValidationTests {
         // merely being filled with one constant.
         let allOn = #"""
         {"features":{"tvosSpdif":true,"dvWindowConsumptionAnchor":true,"dvRemuxMultiAudio":true,
+        "ambientScreen":true,
         "dvRemuxSubtitles":true,"plainRemux":true,"avPlayerDefault":true,"subtitleUpload":true,
         "languageIndexContribute":true,
         "bingeFinalTransport":true,"bingePrefetchHandoff":true}}

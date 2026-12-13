@@ -86,6 +86,7 @@ import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.deeplink.VortXDeepLink
 import com.vortx.android.deeplink.VortXDeepLinkEvent
+import com.vortx.android.deeplink.admit
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.WatchedDownloadReclaimRequest
 import com.vortx.android.engine.StreamRanking
@@ -246,6 +247,8 @@ private data class DirectResumeTarget(
     val generation: Long,
     val local: DownloadedContinueWatchingRequest?,
     val localChecked: Boolean = false,
+    /** An Up next card's next episode, prepared on this device: Detail starts this exact source. */
+    val upNext: com.vortx.android.ui.viewmodel.PreparedEpisodePick? = null,
 )
 
 internal fun detailViewModelKey(
@@ -300,6 +303,13 @@ fun VortXApp(
         syncManager?.sessionUiState?.collectAsStateWithLifecycle()
             ?: remember { mutableStateOf<VortXSyncManager.SessionUiState?>(null) }
     )
+    // The next episodes this device prepared for Up next go when the account signs out.
+    val preparedPickPurge = remember(appContext) {
+        com.vortx.android.ui.viewmodel.PreparedEpisodePickSignOutPurge {
+            com.vortx.android.ui.viewmodel.PreparedEpisodePickStore(appContext).forgetAll()
+        }
+    }
+    LaunchedEffect(vortxSessionUi) { preparedPickPurge.observe(vortxSessionUi) }
     val profileStore = ProfileStore.sharedOrNull()
     val app = appContext as? VortXApplication
     val nativePickerHost = app != null && repo !is PreviewCatalogRepository
@@ -392,6 +402,8 @@ fun VortXApp(
             }
         }
         var pendingDirectResumeTarget by remember { mutableStateOf<DirectResumeTarget?>(null) }
+        // The title page visit a VortX link opened, so that page takes the link's time. Any other route forgets it.
+        var linkRoute by remember { mutableStateOf<com.vortx.android.deeplink.VortXLinkRoute?>(null) }
         // A picker Play is not a Continue Watching resume. Its complete, session-only witness remains
         // live after consumption so the resolver's immutable admission callback can still reject it.
         var pendingRandomTitlePlayRequest by remember { mutableStateOf<RandomTitlePlayRequest?>(null) }
@@ -411,6 +423,7 @@ fun VortXApp(
             // Every ordinary Detail route revokes any previous one-shot direct-resume request. Direct
             // Continue Watching callers install their exact target immediately after opening it.
             pendingDirectResumeTarget = null
+            linkRoute = null
             pendingRandomTitlePlayRequest = null
             pendingQueueToken = null
             pendingQueueAccepted = false
@@ -435,9 +448,13 @@ fun VortXApp(
             if (!openDetail(item)) return@resume
             detailGeneration += 1
             val local = DownloadedContinueWatchingRequest.capture(item, detailGeneration)
-            // Up Next and sparse episode cards stay in Detail; their prior source is not a resume target.
-            if (local == null && item.continueWatchingAdmission?.downloadedResumeOwner != null) return@resume
-            pendingDirectResumeTarget = DirectResumeTarget(item.type, item.id, detailGeneration, local)
+            // An Up next card starts the next episode only when this device prepared its source (as on iPhone).
+            val upNext = if (local == null) {
+                com.vortx.android.ui.viewmodel.PreparedUpNextStart.pickFor(appContext, item)
+            } else null
+            // Other Up Next and sparse episode cards stay in Detail; their prior source is not a resume target.
+            if (local == null && upNext == null && item.continueWatchingAdmission?.downloadedResumeOwner != null) return@resume
+            pendingDirectResumeTarget = DirectResumeTarget(item.type, item.id, detailGeneration, local, upNext = upNext)
         }
         // Session-only route chosen on Detail. It rides source retries and episode advances inside the same
         // player, but every non-detail launch below explicitly resets it to Automatic. No preference store is
@@ -533,6 +550,8 @@ fun VortXApp(
         var discoverReselect by remember { mutableStateOf(0) }
         var handledDeepLinkSequence by remember { mutableStateOf(Long.MIN_VALUE) }
         val latestDeepLinkEvent by rememberUpdatedState(deepLinkEvent)
+        // A link waits here for a Kids profile's own Continue Watching; the wait outlives the effect restarting.
+        val linkGate = remember { com.vortx.android.deeplink.VortXLinkGate() }
         val onItem: (MetaItem) -> Unit = {
             detailGeneration += 1
             openDetail(it)
@@ -666,9 +685,20 @@ fun VortXApp(
 
         LaunchedEffect(deepLinkEvent, pickerRoster, fileRecoveryPausedNow) {
             val event = deepLinkEvent ?: return@LaunchedEffect
-            if (event.sequence <= handledDeepLinkSequence || latestDeepLinkEvent != event || fileRecoveryPausedNow()) return@LaunchedEffect
-            if (nativePickerHost && (pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true ||
-                    pickerRoster.needsSelection)) return@LaunchedEffect
+            // The picker and any PIN come first, under the account roster that is current now.
+            fun linkMustWait() = event.sequence <= handledDeepLinkSequence || latestDeepLinkEvent != event || fileRecoveryPausedNow() ||
+                (nativePickerHost && (pickerRoster == null || app?.isPickerRosterCurrent(syncManager, pickerRoster) != true ||
+                    pickerRoster.needsSelection))
+            if (linkMustWait()) return@LaunchedEffect
+            // Then the Kids rule: a Kids profile opens only titles in its own Continue Watching.
+            val admission = linkGate.admit(event, profileStore, repo)
+            if (linkMustWait()) return@LaunchedEffect
+            if (admission == com.vortx.android.deeplink.VortXDeepLinks.Admission.DROP) {
+                handledDeepLinkSequence = event.sequence
+                onDeepLinkHandled(event)
+                return@LaunchedEffect
+            }
+            // The page opens on the link's episode with Play ready; nothing starts until the viewer presses Play.
             if (!openDetail(event.target.toMetaItem())) return@LaunchedEffect
             handledDeepLinkSequence = event.sequence
             playing = null
@@ -711,6 +741,7 @@ fun VortXApp(
             showTabBar = false
             showPlayLink = false
             detailGeneration += 1
+            linkRoute = com.vortx.android.deeplink.VortXLinkRoute(event.target, detailGeneration)
             onDeepLinkHandled(event)
         }
         LaunchedEffect(activeProfile, fileRecoveryPausedNow) {
@@ -1288,16 +1319,27 @@ fun VortXApp(
                         )
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
+                        // The warm the ready value got when it became ready: the only one it may get again.
+                        val retained = vm.preparedNextRetained(next.id)
                         // The next episode's prefetch arm: the prepared value, read without claiming it, once it
                         // stays settled for the rest of this file. A queue that would take this end never arms.
                         val prefetch = BingePrefetchConfig.holdMs(pos, dur, RemoteConfig::isFeatureOn)
-                            ?.takeIf { visibleQueueState?.entries.isNullOrEmpty() }
+                            ?.takeIf { visibleQueueState?.entries.isNullOrEmpty() &&
+                                preloadPolicy.isTransportSettled(target, retained) }
                             ?.let { vm.preparedNextForPrefetch(next.id, it) }
                         val attempt = preloadPolicy.evaluate(target, pos, dur, now,
-                            attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs()) ?: return@onWarmNext prefetch
+                            attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
+                            retained = retained,
+                        ) ?: return@onWarmNext prefetch
                         preloadTaskOwner.launch(
                             target = target,
-                            prepare = { vm.warmNextEpisode(next.id) },
+                            prepare = {
+                                if (attempt.kind == NextEpisodePreloadPolicy.AttemptKind.REWARM) {
+                                    vm.rewarmPreparedNextEpisode(next.id)
+                                } else {
+                                    vm.warmNextEpisode(next.id)
+                                }
+                            },
                             onComplete = { ok ->
                                 preloadPolicy.complete(attempt, ok, android.os.SystemClock.elapsedRealtime())
                             },
@@ -1944,6 +1986,12 @@ fun VortXApp(
                         appContext = appContext,
                     ),
                 )
+                // The page a VortX link opened takes the link's time, once. Play stays the viewer's tap.
+                val pageLink = linkRoute?.takeIf { it.isFor(current.type, current.id, detailGeneration) }
+                LaunchedEffect(detailVm, pageLink) {
+                    val link = pageLink ?: return@LaunchedEffect
+                    detailVm.offerLinkStart(link.link)
+                }
                 LaunchedEffect(detailVm, pendingDirectResumeTarget) {
                     val target = pendingDirectResumeTarget
                     if (target?.type == current.type && target.id == current.id &&
@@ -1952,7 +2000,9 @@ fun VortXApp(
                         if (localStillCurrent && !fileRecoveryPausedNow() && profileStore?.needsPicker == false &&
                             current.continueWatchingAdmission?.isCurrent() != false) {
                             // One attempt only. Cross-device history can lack a remembered source.
-                            detailVm.playLastStream(current.preferredEpisode.takeIf { target.local != null })
+                            val upNext = target.upNext
+                            if (upNext != null) detailVm.playPreparedUpNext(upNext)
+                            else detailVm.playLastStream(current.preferredEpisode.takeIf { target.local != null })
                         }
                         pendingDirectResumeTarget = null
                     }

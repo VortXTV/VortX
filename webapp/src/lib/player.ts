@@ -9,6 +9,9 @@ import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
 import { releaseNative } from "./nativePlayer";
 import { decodeSubtitleBytes, parseSubtitle, readCappedBytes, retimeCues, subtitleTextToVtt, type Cue } from "./subtitleCues";
+import { keepingPreferredSubtitleLanguages } from "./subtitleLanguageFilter";
+import { resetBingeStreak } from "./stillWatching";
+import { autoSkipState, type AutoSkipState } from "./autoSkip";
 import {
   AUTO_TIMING_DEFAULT,
   SUBTITLE_KEY_PREFIXES,
@@ -29,6 +32,9 @@ import {
 } from "./subtitleTiming";
 import { loadTiming, saveTiming, timingKey } from "./subtitleTimingStore";
 import { readSubtitleFile, type OwnSubtitleFile, type SubtitleFileInput } from "./subtitleFile";
+import { STALL_POLL_MS, hopTargetIndex, observeStall, playingFloor, startStallClock, type HopFacts } from "./sourceStall";
+import { nearCredits, preparationDue } from "./nextEpisodeTiming";
+import { browserOnline } from "./usenetReleaseMemory";
 
 /** The slim title context the player needs to record Continue Watching progress. */
 interface CWItem {
@@ -41,8 +47,10 @@ interface CWItem {
 }
 
 /** How one source in the chain turned out: it started playing, or the element failed before it ever did
- *  (`code` is the MediaError code). Reported once per source, and only while that source is current. */
-export type SourceOutcome = { kind: "played" } | { kind: "failed"; code: number };
+ *  (`code` is the MediaError code). Reported once per source, and only while that source is current. A file
+ *  source's first frame carries its decoded picture size; an adaptive (HLS) stream's does not, since its first
+ *  rung says nothing about the picture it can reach. */
+export type SourceOutcome = { kind: "played"; width?: number; height?: number } | { kind: "failed"; code: number };
 
 /** Everything the player needs beyond the media url, so the Detail surface can drive full-app playback:
  *  Continue Watching, subtitles, an ordered source-fallback chain (auto-advance on a decode/silent-audio
@@ -61,7 +69,21 @@ export interface PlayOptions {
   onNextEpisode?: () => void;
   /** Told how each source in the chain turned out (see SourceOutcome), e.g. to remember a dead link. */
   onSourceOutcome?: (url: string, outcome: SourceOutcome) => void;
+  /** Where to start, in seconds, in place of the saved place: a VortX link's time. Needs `item`. Used once, by the
+   *  first source of this play that loads; a source that fails before loading passes it on to the next one. */
+  startSeconds?: number;
+  /** Find the next episode's sources and pick ahead of time (never opening a link). Asked once at forty percent
+   *  of the play and once more near the credits (see nextEpisodeTiming); a fallback source is the same play. */
+  onPrepareNextEpisode?: () => void;
+  /** What is known about each url of `fallbacks` (its label and whether it is a P2P torrent). With it, a source
+   *  that stops loading hands over, once per play, to a later source at or above the picture playing that is
+   *  not P2P (see sourceStall). Without it a stall never moves the play. */
+  sourceFacts?: ReadonlyMap<string, HopFacts>;
 }
+
+/** Seconds before the end inside which a start or a saved place is not used, so playback never opens on the
+ *  last moments of a title. */
+const START_END_MARGIN_SECONDS = 10;
 
 // The web player sink. The detail page resolves a direct/debrid HTTP(S) url and hands it here. Unlike
 // the desktop player (libmpv via Tauri) the web client plays in a plain HTML5 <video> element:
@@ -141,6 +163,10 @@ function teardownMedia(host: HTMLElement | null): void {
     hls.destroy();
     hls = null;
   }
+  if (stallWatch !== null) {
+    window.clearInterval(stallWatch);
+    stallWatch = null;
+  }
   // Removing a <video> from the DOM does not pause it in Chrome; stop and unload it explicitly so it does
   // not keep decoding (and firing timeupdate -> recordProgress) in the background after teardown.
   const prev = host?.querySelector<HTMLVideoElement>("video");
@@ -158,6 +184,15 @@ let sessionIndex = 0;
 let sessionTitle = "";
 let sessionOptions: PlayOptions = {};
 let sessionProgressAdmission: () => boolean = () => true;
+// The play's start from a link (PlayOptions.startSeconds) until a source of this play loads, then null.
+let sessionStartSeconds: number | null = null;
+// The floor retained after this play's one stall hop. Null until a hop succeeds.
+let sessionStallFloor: number | null = null;
+// Whether this play has asked for the next episode to be prepared: at forty percent, and near the credits.
+let sessionPrepareAsked = false;
+let sessionCreditsAsked = false;
+// The current source's stall watch (an interval id), cleared with its media.
+let stallWatch: number | null = null;
 // Per-source generation, bumped every time we mount a new source (play + each advanceSource). Error/silent
 // handlers capture the generation of the source they were wired to and refuse to advance once it is stale,
 // so a late fatal error queued against an already-superseded source can't chain-advance past the good source
@@ -176,6 +211,7 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   // or a still-decoding <video>.
   const myToken = ++playToken;
   teardownMedia(host);
+  beginSessionMemory(opts.item);
   subAbort = new AbortController();
   subtitleTiming = newSubtitleTimingSession(myToken, opts.item);
   host.classList.remove("hidden");
@@ -188,9 +224,14 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   sessionTitle = title;
   sessionOptions = opts;
   sessionProgressAdmission = captureProgressAdmission();
+  const start = opts.startSeconds;
+  sessionStartSeconds = start !== undefined && Number.isFinite(start) && start > 0 ? start : null;
   sessionFallbacks = opts.fallbacks && opts.fallbacks.length ? opts.fallbacks.slice() : [url];
   const startAt = sessionFallbacks.indexOf(url);
   sessionIndex = startAt >= 0 ? startAt : 0;
+  sessionStallFloor = null;
+  sessionPrepareAsked = false;
+  sessionCreditsAsked = false;
 
   await mountAndLoad(host, video(host), url, title, opts, myToken);
 }
@@ -255,6 +296,7 @@ async function mountAndLoad(
     hasNextEpisode: !!opts.onNextEpisode,
     onNextEpisode: opts.onNextEpisode,
     onTryNextSource: hasNext ? () => advanceSource(host, "manual") : undefined,
+    autoSkipMemory: sessionAutoSkipMemory,
     onSelectSubtitle: selectSubtitle,
     // A file picked or dropped on this source is read for the play session; it joins whichever source is
     // current when the read ends, and is dropped if the title ended meanwhile.
@@ -266,10 +308,16 @@ async function mountAndLoad(
     onTimingAction: (action) => isCurrentSource() && subtitleTimingAction(action),
   });
 
-  if (opts.item) wireProgress(vid, opts.item);
+  if (opts.item) {
+    const admitted = sessionProgressAdmission;
+    // A replaced video may still deliver an ended event to this session's new controls.
+    wireProgress(vid, opts.item, () => isCurrentSource() && admitted());
+  }
   wireKeyboard(host, vid, selectSubtitle, isCurrentSource);
   wireMobileAudio(vid);
   wireAudioFailure(host, vid, myGen);
+  wireNextEpisodePreparation(vid, opts, isCurrentSource);
+  wireStallHop(host, vid, opts, isCurrentSource);
   // Surface a clear message when the element fails to load or decode (an expired debrid link, a 404, an
   // unsupported codec). Prefer auto-advancing to the next source; only show the terminal message when the
   // chain is exhausted. The hls.js path has its own fatal-error handler.
@@ -285,7 +333,7 @@ async function mountAndLoad(
       // An observer must never break playback.
     }
   };
-  vid.addEventListener("playing", () => reportOutcome({ kind: "played" }), { once: true });
+  vid.addEventListener("playing", () => reportOutcome(playedOutcome(vid, url)), { once: true });
   vid.addEventListener("error", () => {
     if (myGen !== sourceGen) return; // a newer source already replaced this one; ignore the stale error
     reportOutcome({ kind: "failed", code: vid.error?.code ?? 0 });
@@ -337,7 +385,7 @@ async function mountAndLoad(
     void opts.subtitles
       .then(async (subs) => {
         if (!isCurrentSource()) return;
-        await addSubtitleTracks(vid, subs, isCurrentSource, policyApplies, refreshSubtitles, onAttached);
+        await addSubtitleTracks(vid, listedSubtitles(subs), isCurrentSource, policyApplies, refreshSubtitles, onAttached);
       })
       .catch(() => undefined);
   }
@@ -490,14 +538,28 @@ function showAudioUndecodable(): void {
 /** Advance to the next source in the fallback chain, rebuilding media on a fresh <video> in place. Returns
  *  false (and does nothing) when the chain is exhausted, so the caller can show its terminal error. `reason`
  *  drives an honest toast so the user understands WHY the source changed. */
-function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"): boolean {
+function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual" | "stall"): boolean {
   if (sessionIndex >= sessionFallbacks.length - 1) return false;
+  const old = host.querySelector<HTMLVideoElement>("video");
+  if (reason === "stall" || (reason !== "manual" && sessionStallFloor !== null)) {
+    // A failed hop target must not send a later automatic retry to a source the hop rejected. Keep
+    // those sources in order for the viewer's Try Next Source button.
+    const facts = sessionOptions.sourceFacts;
+    if (!facts || !old) return false;
+    const label = facts.get(sessionFallbacks[sessionIndex])?.resolution ?? null;
+    const picture = playingFloor(label, old.videoWidth, old.videoHeight);
+    const floor = sessionStallFloor === null ? picture : Math.max(sessionStallFloor, picture ?? 0);
+    const target = hopTargetIndex(sessionFallbacks, sessionIndex, floor, (url) => facts.get(url));
+    if (target < 0) return false;
+    sessionStallFloor = floor;
+    const [chosen] = sessionFallbacks.splice(target, 1);
+    sessionFallbacks.splice(sessionIndex + 1, 0, chosen);
+  }
   sessionIndex += 1;
   const nextUrl = sessionFallbacks[sessionIndex];
   const myToken = playToken; // same session; we're not bumping the token, just swapping the source
 
   // Preserve the resume position across the swap so the new source picks up where the old one failed.
-  const old = host.querySelector<HTMLVideoElement>("video");
   const resumeAt = old && isFinite(old.currentTime) ? old.currentTime : 0;
 
   // Tear down just the media (chrome/hls/subs/listeners), keep the overlay open, then rebuild on a new video.
@@ -518,25 +580,134 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
     if (reason === "silent")
       controller?.toast("This source's audio can't be decoded in the browser. Switched to another source.");
     else if (reason === "decode") controller?.toast("That source failed to play. Switched to another source.");
-    else controller?.toast("Switched to another source.");
+    else if (reason === "stall") {
+      controller?.toast(STALL_HOP_MESSAGE);
+      if (myToken === playToken) announce(host, STALL_HOP_MESSAGE);
+    } else controller?.toast("Switched to another source.");
   });
+  return true;
+}
+
+/** What a source's first frame reports: a file source's decoded picture size when it has one. */
+function playedOutcome(vid: HTMLVideoElement, url: string): SourceOutcome {
+  const width = vid.videoWidth;
+  const height = vid.videoHeight;
+  if (isHls(url) || !(width > 0) || !(height > 0)) return { kind: "played" };
+  return { kind: "played", width, height };
+}
+
+/** Ask for the next episode to be prepared at forty percent of this play, and once more near the credits (a
+ *  play that starts in the credits asks once). Each ask is the Detail surface's to act on or skip; one that
+ *  throws never stops playback. */
+function wireNextEpisodePreparation(vid: HTMLVideoElement, opts: PlayOptions, isCurrentSource: () => boolean): void {
+  const prepare = opts.onPrepareNextEpisode;
+  if (!prepare) return;
+  vid.addEventListener("timeupdate", () => {
+    if (!isCurrentSource() || sessionCreditsAsked) return;
+    const position = vid.currentTime;
+    const duration = vid.duration;
+    if (nearCredits(position, duration)) {
+      sessionCreditsAsked = true;
+      sessionPrepareAsked = true;
+    } else if (!sessionPrepareAsked && preparationDue(position, duration)) {
+      sessionPrepareAsked = true;
+    } else return;
+    try {
+      prepare();
+    } catch {
+      // An observer must never break playback.
+    }
+  });
+}
+
+const STALL_HOP_MESSAGE = "That source stopped loading. Switched to another source.";
+
+/** Watch this source for a stall (see sourceStall). Once its load's grace is over and it has sat buffering with
+ *  no progress for the stall time, it hands over, once per play, to the first later source of the chain that is
+ *  at or above the picture playing and not P2P: that source moves up to be next, so the ones passed over stay
+ *  in the chain behind it, and playback picks up at the same place. With no such source, while the browser is
+ *  offline, or in the source's last seconds, it keeps waiting. */
+function wireStallHop(host: HTMLElement, vid: HTMLVideoElement, opts: PlayOptions, isCurrentSource: () => boolean): void {
+  if (!opts.sourceFacts || sessionStallFloor !== null) return;
+  let clock = startStallClock(Date.now());
+  vid.addEventListener("seeking", () => {
+    clock = startStallClock(Date.now());
+  });
+  const watch = window.setInterval(() => {
+    if (!isCurrentSource() || sessionStallFloor !== null) {
+      window.clearInterval(watch);
+      return;
+    }
+    const step = observeStall(clock, {
+      now: Date.now(),
+      currentTime: vid.currentTime,
+      duration: vid.duration,
+      paused: vid.paused,
+      ended: vid.ended,
+      readyState: vid.readyState,
+      online: browserOnline(),
+    });
+    clock = step.clock;
+    if (step.due) advanceSource(host, "stall");
+  }, STALL_POLL_MS);
+  stallWatch = watch;
+}
+
+/** Tell a screen reader `message` through a polite status region in the player (gone with the next source). The
+ *  text lands a beat after the region, so it is read as a change. */
+function announce(host: HTMLElement, message: string): void {
+  const region = document.createElement("div");
+  region.setAttribute("role", "status");
+  region.setAttribute("aria-live", "polite");
+  Object.assign(region.style, {
+    position: "absolute",
+    width: "1px",
+    height: "1px",
+    overflow: "hidden",
+    clipPath: "inset(50%)",
+    whiteSpace: "nowrap",
+  });
+  host.appendChild(region);
+  window.setTimeout(() => {
+    region.textContent = message;
+  }, ANNOUNCE_DELAY_MS);
+}
+
+/** How long after a status region is added its text is set. */
+const ANNOUNCE_DELAY_MS = 100;
+
+/** Start `video` at this play's link time, once, when its source has loaded; true when it did. The time is spent
+ *  either way, so a later fallback keeps the place playback reached. A time too near the end is not used, and the
+ *  saved place applies as usual. */
+function startAtLinkTime(video: HTMLVideoElement, token: number): boolean {
+  const start = sessionStartSeconds;
+  if (start === null || token !== playToken) return false;
+  sessionStartSeconds = null;
+  if (isFinite(video.duration) && start >= video.duration - START_END_MARGIN_SECONDS) return false;
+  video.currentTime = start;
   return true;
 }
 
 /** Record Continue Watching progress for `item` while it plays, and resume from the saved position.
  *  Throttled to once every 5s; passing 95% drops it from Continue Watching (treated as finished). */
 function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionProgressAdmission): void {
+  const token = playToken;
+  const generation = sourceGen;
+  const isCurrentSource = () => token === playToken && generation === sourceGen;
   video.addEventListener(
     "loadedmetadata",
     () => {
-      if (!admitted()) return;
+      if (!isCurrentSource() || startAtLinkTime(video, token)) return;
+      // A fallback may already have resumed at this play's actual position, ahead of any saved place.
+      if (video.currentTime > 1 || !admitted()) return;
       const pos = cwPosition(item.resumeId ?? item.id);
-      if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - 10)) video.currentTime = pos;
+      if (pos > 5 && (!isFinite(video.duration) || pos < video.duration - START_END_MARGIN_SECONDS)) video.currentTime = pos;
     },
     { once: true },
   );
   let last = 0;
   video.addEventListener("timeupdate", () => {
+    if (!isCurrentSource()) return;
     const now = Date.now();
     if (now - last < 5000) return;
     last = now;
@@ -546,11 +717,56 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted = sessionP
   // "finished" threshold and drops out of Continue Watching. The 5s-throttled timeupdate above can
   // miss the last seconds, which would otherwise leave a fully-watched title stuck in the rail.
   video.addEventListener("ended", () => {
-    if (!admitted()) return;
+    if (!isCurrentSource() || !admitted()) return;
     recordProgress(item, video.duration, video.duration, admitted);
     // Auto-play the next episode of a series (the app's binge behavior), if the Detail surface supplied one.
-    sessionOptions.onNextEpisode?.();
+    advanceAfterEnded();
   });
+}
+
+/** Roll on to the next episode, through the controls so "Still watching?" can ask first after a long run. The
+ *  play that follows is marked as this advance, so the count of episodes in a row carries on into it. */
+function advanceAfterEnded(): void {
+  const next = sessionOptions.onNextEpisode;
+  if (!next) return;
+  const rollOn = (): void => {
+    bingeAdvancePending = true;
+    next();
+  };
+  if (controller) controller.atEpisodeEnd(rollOn);
+  else rollOn();
+}
+
+// What a play session keeps for its controls across source fallbacks. "Still watching?" counts episodes that
+// started by themselves: only the play the last episode rolled on to carries the count on, and any other start, or
+// leaving the player, begins a new run. Automatic skip remembers the segments the viewer cancelled or that were
+// skipped, so a replacement source never skips an intro the viewer chose to watch (the apps keep the same memory).
+let bingeAdvancePending = false;
+let sessionAutoSkip: AutoSkipState = autoSkipState();
+const sessionAutoSkipMemory = {
+  get: (): AutoSkipState => sessionAutoSkip,
+  set: (next: AutoSkipState): void => {
+    sessionAutoSkip = next;
+  },
+};
+
+/** A play session starts: no automatic skip memory yet, and a new run unless the last episode rolled on to this. */
+function beginSessionMemory(item: CWItem | undefined): void {
+  sessionAutoSkip = autoSkipState();
+  // An automatic request can fail before it opens the next episode. A different title
+  // or a replay of the old episode must not inherit the unfinished request.
+  const previous = sessionOptions.item;
+  if (!bingeAdvancePending || !item || item.id !== previous?.id || item.type !== previous.type ||
+      item.resumeId === previous.resumeId) resetBingeStreak();
+  bingeAdvancePending = false;
+}
+
+/** The viewer left the player (Back, Escape, the TV remote's Back, a route or account change): the next title starts
+ *  a new run, and this one's automatic skip memory goes. */
+function endSessionMemory(): void {
+  sessionAutoSkip = autoSkipState();
+  bingeAdvancePending = false;
+  resetBingeStreak();
 }
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -769,6 +985,13 @@ function applySubtitlePreference(
     ? preferredSubtitleTrack(available, preferredLanguage) ?? (allowFallback ? available[0] : undefined)
     : undefined;
   for (const track of available) track.mode = track === selected ? "showing" : "disabled";
+}
+
+/** The add-on subtitle files the player lists. With "Only show subtitles in my languages" on, only the files in
+ *  the subtitle language stay, plus any file that names no language. The viewer's own files never pass here. */
+function listedSubtitles(subs: SubtitleTrack[]): SubtitleTrack[] {
+  const settings = getSettings();
+  return keepingPreferredSubtitleLanguages(subs, settings.subtitleLang, settings.subOnlyPreferred, (sub) => sub.lang);
 }
 
 interface AttachedSubtitle {
@@ -1205,6 +1428,7 @@ function loadedTimes(cue: TextTrackCue): Cue | null {
 
 export const __playerTestHooks = {
   addSubtitleTracks,
+  listedSubtitles,
   applySubtitlePreference,
   wireProgress,
   applyAppSubtitleTiming,
@@ -1236,6 +1460,7 @@ export function close(): void {
   sessionOptions = {};
   const host = el(PLAYER_HOST_ID);
   teardownMedia(host);
+  endSessionMemory();
   if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
   if (host) {
     host.innerHTML = "";

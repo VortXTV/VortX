@@ -183,6 +183,9 @@ object TrackSelector {
         return base.take(2)
     }
 
+    /** The table's 2-letter form of a 3-letter [code] (fre -> fr, pob -> pt), or null when the table has no entry. */
+    internal fun twoLetterFromTable(code: String): String? = alpha3to2[code]
+
     /** Subtitle sentinel: no track selected (subtitles off). */
     const val SUBTITLE_OFF = -1
 

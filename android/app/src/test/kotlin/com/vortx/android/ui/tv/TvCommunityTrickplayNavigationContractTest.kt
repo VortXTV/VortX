@@ -12,7 +12,10 @@ class TvCommunityTrickplayNavigationContractTest {
         val source = projectFile("src/main/kotlin/com/vortx/android/ui/tv/TvSettingsScreen.kt")
 
         assertTrue(source.contains("if (route == TvSettingsRoute.PLAYBACK)"))
-        assertTrue(source.contains("PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier)"))
+        // The TV root carries its own time label and clock rows, so the shared screen opens without them.
+        assertTrue(source.contains(
+            "PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, showPlayerTime = false)",
+        ))
         assertFalse(source.contains("var communityScrub"))
         assertFalse(source.contains("CommunityTrickplay.setEnabled"))
     }
