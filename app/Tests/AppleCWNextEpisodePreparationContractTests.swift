@@ -46,7 +46,8 @@ enum AppleCWNextEpisodePreparationContractTests {
         expect(persist.contains("supplyingAddon:") && persist.contains("watchedClass: choice.watchedClass?.rawValue")
             && persist.contains("stickyResolution: choice.resolution"),
                "the pick records the watched supplier, class and resolution floor for the keep-source check")
-        expect(persist.contains("preparedForKids:"), "the pick records the Kids setting it was ranked under")
+        expect(persist.contains("preparedForKids: kidsAtRank") && persist.contains("kidsAtRank == ProfileStore.activeIsKids()"),
+               "the pick records the Kids setting it was ranked under, unchanged across the ranking")
         expect(persist.contains("!leftPlayback") && persist.contains("playbackMutationTarget.stillOwnsCurrentContext(core: core)"),
                "only the player that still owns its profile writes a pick")
         expect(tv.contains("persistPreparedPick(") && tv.contains("kidsAtRank"),
@@ -89,7 +90,12 @@ enum AppleCWNextEpisodePreparationContractTests {
                "the shared decision runs with the keep-source and Kids checks")
         let start = body(of: "private func startPreparedUpNext(", in: home)
         expect(start.contains("openDetails(item)"), "a pick that no longer fits at the press opens the detail page")
-        expect(start.contains("PreparedEpisodePickPolicy.ProfileLock("), "the press captures the profile, PIN and Kids state")
+        expect(start.contains("let lock = currentProfileLock()")
+            && body(of: "private func currentProfileLock()", in: home).contains(
+                "PreparedEpisodePickPolicy.ProfileLock(profileID: profile.id, pin: profile.pin, isKids: profile.isKids)"),
+               "the press captures the profile, PIN and Kids state")
+        expect(start.contains("preparedUpNextEntry(item, profileID: pid) == rendered"),
+               "the pick is decided again at the press, not only when the card rendered")
         let started = body(of: "private func startRemembered(", in: home)
         expect(occurrences(of: "upNextStartIsCurrent(", in: started) >= 4,
                "the profile, PIN and Kids state are checked again after every wait")
@@ -101,7 +107,8 @@ enum AppleCWNextEpisodePreparationContractTests {
 
         // iPhone, iPad and Mac record the same facts.
         let phonePersist = body(of: "private func persistPreparedPick(", in: phone)
-        expect(phonePersist.contains("preparedForKids: ProfileStore.activeIsKids()")
+        expect(phonePersist.contains("preparedForKids: kidsAtRank")
+            && phonePersist.contains("kidsAtRank == ProfileStore.activeIsKids()")
             && phonePersist.contains("PreparedEpisodePickPolicy.isPersistable("),
                "the iPhone, iPad and Mac pick records its Kids setting and skips lease-owned links")
     }
