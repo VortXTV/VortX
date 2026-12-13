@@ -5,6 +5,7 @@
 // (the :root gold theme in app.css is just the default; every control reads var(--accent*) / var(--bg) /
 // surfaces, so writing overrides onto documentElement re-themes everything for free).
 
+import { BADGE_DEFAULTS, badgeSettings, type BadgeSettings } from "./sourceBadgeSettings";
 import { AUTO_TIMING_DEFAULT } from "./subtitleTimingContract";
 import {
   DEFAULT_HOLD_SPEED,
@@ -40,7 +41,7 @@ export type SourceSort = "best" | "size" | "seeders";
 /** The lowest quality a source may state (0 = off), the apps' Off / 720p / 1080p / 4K choices. */
 export type MinResolution = 0 | 720 | 1080 | 2160;
 
-export interface Settings {
+export interface Settings extends BadgeSettings {
   accentID: string;
   background: Background;
   textScale: number; // 0.80 - 1.40, matching ThemeManager.textScale
@@ -150,6 +151,7 @@ export const TEXT_STEP = 0.05;
 const KEY = "vortx.web.settings.v1";
 
 const DEFAULTS: Settings = {
+  ...BADGE_DEFAULTS,
   accentID: "vortx",
   background: "warm",
   textScale: 1,
@@ -253,6 +255,7 @@ export const canonSubScale = (n: number): number => Math.min(SUB_MAX, Math.max(S
 export function canonicalizeSettings(s: Settings): Settings {
   return {
     ...s,
+    ...badgeSettings(s),
     // Old local exports may contain an unreadable preference. Keep the rest available, and keep
     // unknown array slots because a newer build can understand them.
     sourceOrder: Array.isArray(s.sourceOrder) ? s.sourceOrder : [...DEFAULTS.sourceOrder],
@@ -297,6 +300,7 @@ export function getSettings(): Settings {
 /** Patch + persist + apply + notify. Returns the new settings. */
 export function updateSettings(patch: Partial<Settings>): Settings {
   const next = { ...getSettings(), ...patch };
+  Object.assign(next, badgeSettings(next));
   cache = next;
   try {
     localStorage.setItem(KEY, JSON.stringify(next));

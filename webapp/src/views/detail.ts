@@ -44,6 +44,10 @@ import { playNative, releaseNative } from "../lib/nativePlayer";
 import { cwPosition, cwProgress, cwResumeId, inLibrary, toggleLibrary, hasNativeAccountProjection,
   canEditAccountWatchlist, inAccountWatchlist, setAccountWatchlist } from "../lib/store";
 import { getSettings, updateSettings } from "../lib/settings";
+import { activeProfile } from "../lib/profiles";
+import { SEEN, STYLE, chooseBadgeStyle, shouldChooseBadges } from "../lib/sourceBadgeSettings";
+import { badgePainter, sourceBadgeRow } from "../lib/sourceBadges";
+import { blockHeldActivation, fitBadges, openBadgeChooser } from "./sourceBadgeControls";
 import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 
@@ -89,9 +93,14 @@ let hostEl: HTMLElement | null = null;
 // it, a slower earlier fetch (e.g. episode A) can resolve after a newer one (episode B) and clobber the
 // open episode's streams - so "Watch" would play the wrong episode's source. Latest request wins.
 let streamReqToken = 0;
+let dismissBadges: (() => void) | null = null;
+let badgeSizes: ResizeObserver | undefined;
 
 /** Open the Detail surface for a title. Loads meta first (so the page paints), then streams. */
 export async function openDetail(host: HTMLElement, installed: Addon[], type: string, id: string): Promise<void> {
+  dismissBadges?.();
+  dismissBadges = null;
+  badgeSizes?.disconnect();
   addons = installed;
   hostEl = host;
   streamReqToken++; // navigating to a new title invalidates any prior in-flight stream fetch
@@ -278,6 +287,9 @@ async function refreshStreams(): Promise<boolean> {
 
 /** Tear down the Detail surface (called by the router when leaving the route). */
 export function closeDetail(): void {
+  dismissBadges?.();
+  dismissBadges = null;
+  badgeSizes?.disconnect();
   trailerAbort?.abort();
   trailerAbort = null;
   state = null;
@@ -428,6 +440,37 @@ function render(): void {
   if (isSeries(state.type, state.meta)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
   if (tv) restoreControlFocus(hostEl, before, wishes);
+  badgeSizes?.disconnect();
+  if (state.showAllSources) {
+    badgeSizes = fitBadges(hostEl);
+    offerBadges(hostEl);
+  }
+}
+
+function offerBadges(host: HTMLElement): void {
+  if (dismissBadges || typeof HTMLDialogElement === "undefined" || !host.isConnected || document.hidden) return;
+  const settings = getSettings(), profile = activeProfile();
+  if (!shouldChooseBadges({
+    trigger: "sourceListRowsShown",
+    rowCount: host.querySelectorAll(".streams .stream").length,
+    chooserSeen: settings[SEEN],
+    kidsProfile: !!profile.kids,
+    pinPromptVisible: !!profile.restricted || !!document.querySelector(".pin-prompt"),
+    profilePickerVisible: !!document.querySelector(".profile-picker, dialog[open], [aria-modal=true]"),
+    playbackActive: isPlayerOpen() || nativePlaybackOwned() || !!document.pictureInPictureElement || !!host.querySelector(".trailer-overlay"),
+  })) return;
+  const owner = state;
+  dismissBadges = openBadgeChooser(settings, choice => {
+    dismissBadges = null;
+    const now = activeProfile();
+    if (owner !== state || now.id !== profile.id || now.nativeBinding !== profile.nativeBinding ||
+        now.kids || now.restricted || getSettings()[SEEN]) return;
+    updateSettings(chooseBadgeStyle(choice));
+    render();
+    const opener = host.querySelector<HTMLElement>('[data-action="toggle-sources"]');
+    opener?.addEventListener("keydown", blockHeldActivation);
+    opener?.focus({ preventScroll: true });
+  });
 }
 
 function renderMovie(host: HTMLElement, meta: MetaItem): void {
@@ -679,8 +722,9 @@ function sourceList(snapshot: ReleaseSnapshot): string {
   const page = paginateSourceRows(sortedSourceRows(sourceRows(visible), sort), state.sourcePage);
   // While hidden sources are shown, each one says so; the rest of the list is what the filters keep.
   const kept = state.showFiltered ? new Set(filteredGroups().flatMap((g) => g.streams)) : null;
+  const paint = settings[STYLE] === "plain" || settings[STYLE] === "tinted" ? badgePainter(settings) : null;
   const rows = page.rows
-    .map(({ group, stream, index: at }) => streamRow(group, stream, at, kept !== null && !kept.has(stream), settings.compactLabels))
+    .map(({ group, stream, index: at }) => streamRow(group, stream, at, kept !== null && !kept.has(stream), settings.compactLabels, paint))
     .join("");
   const narrowed = quickFiltersActive(state.quickFilters) || state.sourceFilter !== null;
   const empty = !page.rows.length && narrowed
@@ -696,15 +740,16 @@ function sourceList(snapshot: ReleaseSnapshot): string {
 }
 
 /** The row's screen reader label: what the row shows, in reading order, with formats spelled out. */
-function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, release: string | null, hiddenByFilter: boolean): string {
+function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, release: string | null, hiddenByFilter: boolean,
+  drawn?: ReturnType<typeof sourceBadgeRow>): string {
   const parts = [
-    facts.quality ?? "",
+    drawn?.quality ?? facts.quality ?? "",
     addon,
     isTorrent(stream) ? "Torrent" : "",
     facts.showsCached ? "Cached" : "",
     release ?? "",
     hiddenByFilter ? "Hidden by your filters" : "",
-    spokenRowFacts(facts),
+    drawn?.speech ?? spokenRowFacts(facts),
     stream.name || stream.title || "",
     stream.description ?? "",
   ];
@@ -715,7 +760,8 @@ function spokenStreamRow(addon: string, stream: Stream, facts: SourceRowFacts, r
  *  Streams settings would hide it, then range and audio (or a plain junk word), a quiet facts line, and the
  *  add-on's own name and description unchanged. A compact row drops the name and description when the pills or
  *  facts line already say something; its spoken label stays complete. */
-function streamRow(group: RankedGroup, stream: Stream, index: number, hiddenByFilter = false, compact = false): string {
+function streamRow(group: RankedGroup, stream: Stream, index: number, hiddenByFilter = false, compact = false,
+  paint: ReturnType<typeof badgePainter> | null = null): string {
   const facts = rowFacts(stream, rowViewerLanguage(getSettings().audioLang ?? ""));
   const quality = facts.quality ? `<span class="qtag qtag-res">${escapeHtml(facts.quality)}</span>` : "";
   const badge = `<span class="badge">${escapeHtml(group.addon.toUpperCase())}</span>`;
@@ -733,13 +779,14 @@ function streamRow(group: RankedGroup, stream: Stream, index: number, hiddenByFi
   const label = stream.name || stream.title;
   const name = label && !brief ? `<div class="stream-name">${escapeHtml(label)}</div>` : "";
   const desc = stream.description && !brief ? `<div class="stream-desc">${escapeHtml(stream.description)}</div>` : "";
-  const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText, hiddenByFilter));
+  const drawn = paint ? sourceBadgeRow(facts, isTorrent(stream), paint, badge, torrentBadge, release + filtered) : undefined;
+  const spoken = escapeHtml(spokenStreamRow(group.addon, stream, facts, releaseText, hiddenByFilter, drawn));
   return `
     <button class="stream${compact ? " stream-compact" : ""}" data-action="play-stream" data-base="${escapeHtml(group.base)}" data-index="${index}" aria-label="${spoken}">
       <span class="stream-icon">${icon("play")}</span>
-      <span class="stream-text">
-        <span class="stream-meta">${quality}${badge}${torrentBadge}${cached}${release}${filtered}${pills}</span>
-        ${factsLine}${name}${desc}
+      <span class="stream-text${drawn ? " sb-row" : ""}">
+        <span class="stream-meta">${drawn?.meta ?? quality + badge + torrentBadge + cached + release + filtered + pills}</span>
+        ${drawn?.factsLine ?? factsLine}${name}${desc}
       </span>
     </button>`;
 }

@@ -74,6 +74,8 @@ function isTextInput(node: EventTarget | null): boolean {
  *  shell: brand, main content, and the tabbar. */
 function scopeRoots(): HTMLElement[] {
   if (isPlayerOpen()) return [];
+  const chooser = el("source-badge-chooser");
+  if (chooser) return [chooser];
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) return [detail];
   const roots: HTMLElement[] = [];
@@ -221,6 +223,8 @@ function back(canExit = true): boolean {
     if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
     return true;
   }
+  const keep = el("source-badge-chooser")?.querySelector<HTMLElement>('[data-choice="keep"]');
+  if (keep) { keep.click(); return true; }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
     navigate({ name: "home" });
@@ -294,6 +298,9 @@ function onKeydown(e: KeyboardEvent): void {
       if (editing) return; // native submit / on-screen keyboard
       e.preventDefault();
       e.stopPropagation();
+      // A held OK can outlive a redraw. Never let opening the chooser also pick
+      // a style, or let picking a style activate the returned Sources control.
+      if (e.repeat && (el("source-badge-chooser") || (document.activeElement as HTMLElement | null)?.dataset?.action === "toggle-sources")) return;
       (document.activeElement as HTMLElement | null)?.click();
       return;
     default:
