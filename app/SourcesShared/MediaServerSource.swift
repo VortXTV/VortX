@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import Combine
 
 /// A per-detail-view `@StateObject` that resolves the current title against the user's connected media servers
 /// (Plex / Jellyfin / Emby) and publishes the direct-play hits as extra source GROUPS (one per server) to merge
@@ -17,7 +19,11 @@ final class MediaServerSource: ObservableObject {
     @Published private(set) var groups: [CoreStreamSourceGroup] = [] { didSet { epoch &+= 1 } }
     private(set) var epoch = 0
     /// Sealed page identity for the currently published direct-play groups.
-    private(set) var publishedTarget: SourceIndexIdentity.MediaServerTarget?
+    private var owner: MediaServerOwner?
+    private var targetForOwner: SourceIndexIdentity.MediaServerTarget?
+    var publishedTarget: SourceIndexIdentity.MediaServerTarget? {
+        owner != nil && owner == MediaServerOwner.current ? targetForOwner : nil
+    }
     @Published private(set) var settlementEpoch = 0
     private var settlementContentID: String?
     private var settlementActive = false
@@ -30,10 +36,24 @@ final class MediaServerSource: ObservableObject {
     /// Session cache keyed by "id|season|episode|title|year"; a hit re-publishes with no network.
     private var cache: [String: [CoreStreamSourceGroup]] = [:]
     private var task: Task<Void, Never>?
+    private var expiry: AnyCancellable?
+
+    init() {
+        // A 401 withdraws only this server, including cached direct links.
+        // Other servers can finish the same round without another fetch.
+        expiry = MediaServerOwner.credentialRejected.sink { [weak self] id in
+            guard let self, let owner = self.owner, owner == MediaServerOwner.current else { return }
+            let key = "mediaserver:\(id.uuidString)"
+            self.cache = self.cache.mapValues { $0.filter { $0.id != key } }
+            if self.groups.contains(where: { $0.id == key }) {
+                self.groups.removeAll { $0.id == key }
+            }
+        }
+    }
 
     func settlementState(for contentID: String?) -> SourceContributorSettlement {
-        guard let contentID, !MediaServerStore.shared.servers.isEmpty else { return .inactive }
-        guard settlementContentID == contentID else { return .pending }
+        guard let contentID, !MediaServerStore.shared.servers.isEmpty, let current = MediaServerOwner.current else { return .inactive }
+        guard owner == current, settlementContentID == contentID else { return .pending }
         guard settlementActive else { return .inactive }
         return settlementTerminal ? .terminal : .pending
     }
@@ -57,7 +77,12 @@ final class MediaServerSource: ObservableObject {
     func refresh(imdb: String?, season: Int? = nil, episode: Int? = nil, title: String? = nil,
                  year: Int? = nil, publicationTarget: SourceIndexIdentity.MediaServerTarget? = nil) {
         // DORMANCY GATE (synchronous, before any resolver work): no server -> no network, ever.
-        guard !MediaServerStore.shared.servers.isEmpty else {
+        let current = MediaServerOwner.current
+        if owner != current {
+            invalidateCache()
+            owner = current
+        }
+        guard let current, !MediaServerStore.shared.servers.isEmpty else {
             clearResults(settlementTarget: publicationTarget)
             return
         }
@@ -77,7 +102,7 @@ final class MediaServerSource: ObservableObject {
             task = nil
             inFlightKey = nil
             shownKey = fetchKey
-            publishedTarget = target
+            targetForOwner = target
             groups = cache[fetchKey] ?? []
             publishSettlement(contentID: target.token, active: true, terminal: cache[fetchKey] != nil)
         }
@@ -90,14 +115,19 @@ final class MediaServerSource: ObservableObject {
         inFlightKey = fetchKey
         publishSettlement(contentID: target.token, active: true, terminal: false)
         task = Task { [weak self] in
+            guard !Task.isCancelled, current == MediaServerOwner.current else { return }
             let hits = await MediaServerCoordinator.shared.find(imdb: imdb, season: season, episode: episode,
                                                                 title: title, year: year)
             guard !Task.isCancelled, let self,
                   self.shownKey == fetchKey,
                   self.inFlightKey == fetchKey else { return }
+            guard current == MediaServerOwner.current else {
+                self.invalidateCache()
+                return
+            }
             self.inFlightKey = nil
             self.task = nil
-            let built = Self.buildGroups(from: hits)
+            let built = Self.buildGroups(from: hits.filter { current.allows($0.serverId) })
             self.cache[fetchKey] = built
             self.groups = built
             self.publishSettlement(contentID: target.token, active: true, terminal: true)
@@ -131,7 +161,7 @@ final class MediaServerSource: ObservableObject {
         task = nil
         inFlightKey = nil
         shownKey = nil
-        publishedTarget = nil
+        targetForOwner = nil
         publishSettlement(contentID: settlementTarget?.token, active: false, terminal: true)
         if !groups.isEmpty { groups = [] }
     }
@@ -164,15 +194,25 @@ final class MediaServerSource: ObservableObject {
         if let s = hit.sizeBytes { descParts.append(byteSize(s)) }
         var behaviorHints: [String: Any] = ["bingeGroup": "vortx-ms-\(hit.serverId.uuidString)"]
         if let f = hit.fileName, !f.isEmpty { behaviorHints["filename"] = f }
+        // Keep both credentials and the temporary loopback capability out of stable
+        // identity, persistence and the JSON round-trip. Only playback needs them.
+        guard var locator = URLComponents(url: hit.streamURL, resolvingAgainstBaseURL: false) else { return nil }
+        locator.query = nil
+        locator.fragment = nil
+        guard let canonical = locator.url?.absoluteString else { return nil }
+        let digest = SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+        let identity = "vortx-media://\(hit.serverId.uuidString)/\(digest)"
         let json: [String: Any] = [
-            "url": hit.streamURL.absoluteString,
+            "url": identity,
             "name": hit.serverName.isEmpty ? "My Server" : hit.serverName,
             "description": descParts.joined(separator: " · "),
             "vortxProvider": hit.serverId.uuidString,
             "behaviorHints": behaviorHints,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: json) else { return nil }
-        return try? JSONDecoder().decode(CoreStream.self, from: data)
+        guard var stream = try? JSONDecoder().decode(CoreStream.self, from: data) else { return nil }
+        stream.mediaServerPlaybackURL = hit.playbackRoute ?? hit.streamURL
+        return stream
     }
 
     private nonisolated static func byteSize(_ bytes: Int64) -> String {

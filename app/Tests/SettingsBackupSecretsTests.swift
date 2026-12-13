@@ -278,6 +278,14 @@ struct SettingsBackupSecretsTests {
             exit(2)
         }
 
+        let privateKeys = ["vortx.mediaServers.list", "vortx.mediaServers.removed",
+                           "vortx.mediaServers.scoped.fixture.list", "vortx.mediaServers.scoped.fixture.removed",
+                           "vortx.mediaserver.deviceId", "vortx.mediaserver.plexClientId"]
+        check("legacy and per-account server defaults never seed another account or a backup",
+              privateKeys.allSatisfy { !SettingsBackup.isSyncable($0) })
+        check("private server keys absent from portable domain",
+              SettingsBackup.fileDomain(Dictionary(uniqueKeysWithValues: privateKeys.map { ($0, "private") }),
+                                        badgeOwnerPrefix: nil).isEmpty)
         var seeded: [String: Any] = [
             leakedKey: sessionBlob,
             leakedTraktKey: "SECRET-TOKEN-trakt-zzz",

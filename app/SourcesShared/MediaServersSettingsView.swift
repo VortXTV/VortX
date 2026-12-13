@@ -10,7 +10,16 @@ import SwiftUI
 /// the only surface that mentions the feature. The add flows are the only place a network call originates
 /// until a server exists.
 struct MediaServersSettingsView: View {
-    @ObservedObject private var store = MediaServerStore.shared
+    @ObservedObject private var profiles = ProfileStore.shared
+    @ObservedObject private var core = CoreBridge.shared
+
+    var body: some View {
+        MSAccountSettings(store: MediaServerStore.shared).id(MediaServerOwner.current)
+    }
+}
+
+private struct MSAccountSettings: View {
+    @ObservedObject var store: MediaServerStore
     @State private var adding: MediaServerKind?
     @State private var syncLogins = MediaServerStore.shared.syncLogins
 
@@ -18,22 +27,33 @@ struct MediaServersSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Media servers").screenTitleStyle()
-                Text("Connect your own Plex, Jellyfin, or Emby server to play what you already own straight from your box. Your logins stay on this device (in the keychain) and, if you leave the toggle on below, sync encrypted to your VortX account. Your servers rank against your other sources in Source Order.")
+                Text("Connect your own Plex, Jellyfin, or Emby server to play what you already own straight from your box. This device keeps server logins in the Keychain for your signed-in VortX account. Your servers rank against your other sources in Source Order.")
                     .font(Theme.Typography.body)
                     .foregroundStyle(Theme.Palette.textSecondary)
 
-                Toggle("Sync server logins to my VortX account", isOn: $syncLogins)
-                    .tint(Theme.Palette.accent)
-                    .onValueChange(of: syncLogins) { store.syncLogins = $0 }
+                Text("A VortX profile PIN only unlocks this profile. It does not switch Plex Home users or change server permissions.")
+                    .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                if let owner = MediaServerOwner.current, store.isCurrent {
+                    if store.servers.isEmpty {
+                        Text("If you connected a server before this update, sign in again to confirm its owner.")
+                            .font(Theme.Typography.label)
+                    }
+                    Toggle("Sync server logins to my VortX account", isOn: $syncLogins)
+                        .tint(Theme.Palette.accent)
+                        .onValueChange(of: syncLogins) { if owner == MediaServerOwner.current { store.syncLogins = $0 } }
 
-                ForEach(store.servers) { record in
-                    MSServerCard(record: record) { store.remove(id: record.id) }
-                }
+                    ForEach(store.servers) { record in
+                        MSServerCard(record: record) { if owner == MediaServerOwner.current { store.remove(id: record.id) } }
+                    }
 
-                if let kind = adding {
-                    MSAddServerFlow(kind: kind, onDone: { adding = nil }, onCancel: { adding = nil })
+                    if let kind = adding {
+                        MSAddServerFlow(owner: owner, kind: kind, onDone: { adding = nil }, onCancel: { adding = nil }).id(owner)
+                    } else {
+                        addSection
+                    }
                 } else {
-                    addSection
+                    Text("Media servers require an unlocked adult profile on the main account.")
+                        .font(Theme.Typography.label)
                 }
             }
             .padding(.horizontal, Theme.Space.screenInset)
@@ -41,6 +61,7 @@ struct MediaServersSettingsView: View {
             .frame(maxWidth: 720, alignment: .leading)
         }
         .background(Theme.Palette.canvas.ignoresSafeArea())
+        .onValueChange(of: MediaServerOwner.current) { _ in adding = nil }
     }
 
     private var addSection: some View {
@@ -75,15 +96,15 @@ private struct MSServerCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             HStack {
-                Text(record.name).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
+                Text(MediaServerAuth.safeLabel(record.name, token: MediaServerStore.shared.token(for: record.id) ?? "") ?? kindLabel).font(Theme.Typography.cardTitle).foregroundStyle(Theme.Palette.textPrimary)
                 Spacer()
                 Text(kindLabel).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textTertiary)
                 Circle()
                     .fill(record.needsReauth ? Theme.Palette.danger : Theme.Palette.accent)
                     .frame(width: 9, height: 9)
             }
-            if let url = record.urls.first {
-                Text(url).font(.system(size: 13, design: .monospaced))
+            if let url = record.urls.first.flatMap(MediaServerResolve.normalizedBase), let host = URL(string: url)?.host {
+                Text(host).font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(Theme.Palette.textTertiary).lineLimit(1).minimumScaleFactor(0.7)
             }
             if record.needsReauth {
@@ -142,6 +163,7 @@ private struct MSPairingPanel: View {
 // MARK: - Add-server flow (per kind)
 
 private struct MSAddServerFlow: View {
+    let owner: MediaServerOwner
     let kind: MediaServerKind
     let onDone: () -> Void
     let onCancel: () -> Void
@@ -149,9 +171,9 @@ private struct MSAddServerFlow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             switch kind {
-            case .plex:     MSPlexAddFlow(onDone: onDone)
-            case .jellyfin: MSJellyfinAddFlow(onDone: onDone)
-            case .emby:     MSEmbyAddFlow(onDone: onDone)
+            case .plex:     MSPlexAddFlow(owner: owner, onDone: onDone)
+            case .jellyfin: MSJellyfinAddFlow(owner: owner, onDone: onDone)
+            case .emby:     MSEmbyAddFlow(owner: owner, onDone: onDone)
             }
             Button("Cancel") { onCancel() }.buttonStyle(ChipButtonStyle(selected: false))
         }
@@ -164,6 +186,7 @@ private struct MSAddServerFlow: View {
 // MARK: Plex add flow
 
 private struct MSPlexAddFlow: View {
+    let owner: MediaServerOwner
     let onDone: () -> Void
     @State private var pin: MediaServerAuth.PlexPin?
     @State private var qr: CGImage?
@@ -196,26 +219,36 @@ private struct MSPlexAddFlow: View {
     }
 
     private func start() {
+        guard owner == MediaServerOwner.current else { return }
         task?.cancel(); errorMessage = nil; status = "Requesting a code…"
-        task = Task {
+        task = Task { @MainActor in
             do {
                 let p = try await MediaServerAuth.plexRequestPin()
-                let image = QRCodeImage.make(p.linkURL)
-                await MainActor.run { pin = p; qr = image; status = "Waiting for you to authorize…" }
+                guard !Task.isCancelled, owner == MediaServerOwner.current else { return }
+                pin = p; qr = QRCodeImage.make(p.linkURL); status = "Waiting for you to authorize…"
                 let token = try await MediaServerAuth.plexPollForToken(pin: p)
-                await MainActor.run { accountToken = token; status = "Finding your servers…" }
+                guard !Task.isCancelled, owner == MediaServerOwner.current else { return }
+                accountToken = token; status = "Finding your servers…"
                 let found = try await MediaServerAuth.plexDiscoverServers(accountToken: token)
-                if found.count == 1 { await MainActor.run { pick(found[0]) } }
-                else { await MainActor.run { candidates = found; pin = nil; qr = nil; status = ""
-                    if found.isEmpty { errorMessage = "No Plex Media Server was found on your account." } } }
-            } catch is CancellationError { return }
-            catch { await MainActor.run { errorMessage = (error as? MediaServerAuthError)?.errorDescription ?? error.localizedDescription; pin = nil; qr = nil; status = "" } }
+                guard !Task.isCancelled, owner == MediaServerOwner.current else { return }
+                if found.count == 1 { pick(found[0]); return }
+                candidates = found; pin = nil; qr = nil; status = ""
+                if found.isEmpty { errorMessage = "No Plex Media Server was found on your account." }
+            } catch {
+                guard !Task.isCancelled, owner == MediaServerOwner.current else { return }
+                errorMessage = (error as? MediaServerAuthError)?.errorDescription
+                pin = nil; qr = nil; status = ""
+            }
         }
     }
 
     private func pick(_ c: PlexServerCandidate) {
+        guard owner == MediaServerOwner.current else { return }
         let record = MediaServerRecord(name: c.name, kind: .plex, urls: c.urls, userId: "", machineId: c.machineId)
-        MediaServerStore.shared.add(record, token: c.accessToken, plexAccountToken: accountToken)
+        guard MediaServerStore.shared.add(record, token: c.accessToken, plexAccountToken: accountToken) else {
+            errorMessage = "Could not securely save this server. Please sign in again."
+            return
+        }
         onDone()
     }
 }
@@ -223,6 +256,7 @@ private struct MSPlexAddFlow: View {
 // MARK: Jellyfin add flow
 
 private struct MSJellyfinAddFlow: View {
+    let owner: MediaServerOwner
     let onDone: () -> Void
     @State private var base = ""
     @State private var phase: Phase = .url
@@ -260,6 +294,7 @@ private struct MSJellyfinAddFlow: View {
             if let errorMessage { Text(errorMessage).font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger) }
         }
         .onDisappear { task?.cancel() }
+        .onValueChange(of: base) { _ in task?.cancel() }
     }
 
     private var serverField: some View {
@@ -287,36 +322,59 @@ private struct MSJellyfinAddFlow: View {
     }
 
     private func beginQuickConnect() {
+        guard owner == MediaServerOwner.current, let root = MediaServerResolve.normalizedBase(base) else { return }
         task?.cancel(); errorMessage = nil; status = "Checking Quick Connect…"
-        task = Task {
-            let enabled = await MediaServerAuth.jellyfinQuickConnectEnabled(base: base)
-            guard enabled else { await MainActor.run { phase = .password; status = "" }; return }
+        task = Task { @MainActor in
+            let enabled = await MediaServerAuth.jellyfinQuickConnectEnabled(base: root)
+            guard current(root) else { return }
+            guard enabled else { phase = .password; status = ""; return }
             do {
-                let init0 = try await MediaServerAuth.jellyfinInitiateQuickConnect(base: base)
-                await MainActor.run { qc = init0; phase = .quickConnect; status = "Waiting for you to authorize…" }
-                let result = try await MediaServerAuth.jellyfinAwaitQuickConnect(base: base, secret: init0.secret)
-                await MainActor.run { finish(result) }
-            } catch is CancellationError { return }
-            catch { await MainActor.run { phase = .password; status = ""; errorMessage = (error as? MediaServerAuthError)?.errorDescription } }
+                let pair = try await MediaServerAuth.jellyfinInitiateQuickConnect(base: root)
+                guard current(root) else { return }
+                qc = pair; phase = .quickConnect; status = "Checking approval…"
+                let result = try await MediaServerAuth.jellyfinAwaitQuickConnect(base: root, secret: pair.secret) {
+                    if current(root) { status = "Quick Connect approval pending." }
+                }
+                finish(result, root: root)
+            } catch {
+                guard current(root) else { return }
+                phase = .password; status = ""; errorMessage = (error as? MediaServerAuthError)?.errorDescription
+            }
         }
+    }
+
+    private func current(_ root: String) -> Bool {
+        !Task.isCancelled && owner == MediaServerOwner.current && root == MediaServerResolve.normalizedBase(base)
     }
 
     private func signInPassword() {
+        guard owner == MediaServerOwner.current, let root = MediaServerResolve.normalizedBase(base) else { return }
         task?.cancel(); errorMessage = nil; status = "Signing in…"
-        task = Task {
+        task = Task { @MainActor [username, password] in
             do {
-                let result = try await MediaServerAuth.jellyfinAuthByPassword(base: base, username: username, password: password)
-                await MainActor.run { finish(result) }
-            } catch is CancellationError { return }
-            catch { await MainActor.run { status = ""; errorMessage = (error as? MediaServerAuthError)?.errorDescription ?? error.localizedDescription } }
+                let result = try await MediaServerAuth.jellyfinAuthByPassword(base: root, username: username, password: password)
+                finish(result, root: root)
+            } catch {
+                guard current(root) else { return }
+                status = ""; errorMessage = (error as? MediaServerAuthError)?.errorDescription
+            }
         }
     }
 
-    private func finish(_ result: MediaServerAuthResult) {
-        guard let root = MediaServerResolve.normalizedBase(base) else { errorMessage = "That server address does not look valid."; return }
+    private func finish(_ result: MediaServerAuthResult, root: String) {
+        guard current(root) else { return }
+        guard MediaServerResolve.validID(result.userId) else { errorMessage = "The server did not identify the signed-in user."; return }
         let name = result.serverName ?? URL(string: root)?.host ?? "Jellyfin"
-        let record = MediaServerRecord(name: name, kind: .jellyfin, urls: [root], userId: result.userId, machineId: result.serverId)
-        MediaServerStore.shared.add(record, token: result.accessToken)
+        let prior = MediaServerStore.shared.servers.first {
+            $0.needsReauth && $0.kind == .jellyfin && $0.urls.first == root &&
+                $0.userId == result.userId && $0.machineId == result.serverId
+        }
+        let record = MediaServerRecord(id: prior?.id ?? UUID(), name: name, kind: .jellyfin, urls: [root],
+                                       userId: result.userId, machineId: result.serverId)
+        guard MediaServerStore.shared.add(record, token: result.accessToken) else {
+            errorMessage = "Could not securely save this server. Please sign in again."
+            return
+        }
         onDone()
     }
 }
@@ -324,6 +382,7 @@ private struct MSJellyfinAddFlow: View {
 // MARK: Emby add flow
 
 private struct MSEmbyAddFlow: View {
+    let owner: MediaServerOwner
     let onDone: () -> Void
     @State private var base = ""
     @State private var username = ""
@@ -356,24 +415,28 @@ private struct MSEmbyAddFlow: View {
             if let errorMessage { Text(errorMessage).font(Theme.Typography.label).foregroundStyle(Theme.Palette.danger) }
         }
         .onDisappear { task?.cancel() }
+        .onValueChange(of: base) { _ in task?.cancel() }
     }
 
     private func signIn() {
+        guard owner == MediaServerOwner.current, let root = MediaServerResolve.normalizedBase(base) else { return }
         task?.cancel(); errorMessage = nil; status = "Signing in…"
-        task = Task {
+        task = Task { @MainActor [username, password] in
             do {
-                let result = try await MediaServerAuth.embyAuthByPassword(base: base, username: username, password: password)
-                await MainActor.run { finish(result) }
-            } catch is CancellationError { return }
-            catch { await MainActor.run { status = ""; errorMessage = (error as? MediaServerAuthError)?.errorDescription ?? error.localizedDescription } }
+                let result = try await MediaServerAuth.embyAuthByPassword(base: root, username: username, password: password)
+                guard !Task.isCancelled, owner == MediaServerOwner.current,
+                      MediaServerResolve.normalizedBase(base) == root else { return }
+                let name = result.serverName ?? URL(string: root)?.host ?? "Emby"
+                let record = MediaServerRecord(name: name, kind: .emby, urls: [root], userId: result.userId, machineId: result.serverId)
+                guard MediaServerStore.shared.add(record, token: result.accessToken) else {
+                    errorMessage = "Could not securely save this server. Please sign in again."
+                    return
+                }
+                onDone()
+            } catch {
+                guard !Task.isCancelled, owner == MediaServerOwner.current else { return }
+                status = ""; errorMessage = (error as? MediaServerAuthError)?.errorDescription
+            }
         }
-    }
-
-    private func finish(_ result: MediaServerAuthResult) {
-        guard let root = MediaServerResolve.normalizedBase(base) else { errorMessage = "That server address does not look valid."; return }
-        let name = result.serverName ?? URL(string: root)?.host ?? "Emby"
-        let record = MediaServerRecord(name: name, kind: .emby, urls: [root], userId: result.userId, machineId: result.serverId)
-        MediaServerStore.shared.add(record, token: result.accessToken)
-        onDone()
     }
 }

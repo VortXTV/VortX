@@ -1664,6 +1664,9 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     /// gets the honest direct-play error). Optional, so the synthesized `Decodable` uses `decodeIfPresent` and
     /// engine JSON WITHOUT the key decodes byte-identically; set only by `MediaServerSource`'s synthetic mapping.
     let vortxProvider: String?
+    /// Native-only playback handoff from MediaServerSource. This is deliberately
+    /// absent from CodingKeys, stream identity, and any source a remote add-on can set.
+    var mediaServerPlaybackURL: URL?
 
     /// Community JavaScript results must use the guarded routing contract before any direct URL reaches a
     /// player, download, subtitle, or warm path. Other stream classes preserve their established routing.
@@ -1711,7 +1714,9 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
     /// Episode-aware playable URL. Direct, usenet, and YouTube sources keep their existing behavior. Raw
     /// episode torrents require an explicit file selector so a season-pack hash can never default to file 0.
     func playableURL(isEpisode: Bool) -> URL? {
+        if let mediaServerPlaybackURL { return mediaServerPlaybackURL }
         if let url, let parsed = URL(string: url) {
+            guard parsed.scheme?.lowercased() != "vortx-media" else { return nil }
             guard isCommunityJavaScriptProvider else { return parsed }
             return CommunityStreamGateway.shared.localURLIfReady(for: self, upstream: parsed)
         }

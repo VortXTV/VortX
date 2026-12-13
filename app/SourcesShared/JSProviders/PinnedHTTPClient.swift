@@ -170,13 +170,88 @@ enum PinnedHTTPClient {
         let (peers, bytes) = try await withTimeout(limits.timeout) {
             try await prepare(request, limits: limits, resolver: resolver)
         }
+        try await stream(peers: peers, bytes: bytes, method: request.method, deadline: deadline, limits: limits,
+                         onHead: onHead, onBody: onBody)
+    }
+
+    /// A personal server may live on the LAN. Freeze its numeric peers once for this
+    /// exact original file. Neither a playlist nor an add-on URL can enter this path.
+    struct JellyfinFile: Sendable {
+        let url: URL
+        fileprivate let peers: [Endpoint]
+
+        fileprivate init(url: URL, peers: [Endpoint]) {
+            self.url = url
+            self.peers = peers
+        }
+
+        func request(method: String, range: String?, authorization: String) throws -> Request {
+            guard method == "GET" || method == "HEAD",
+                  authorization.hasPrefix("MediaBrowser "), isValidFieldValue(authorization)
+            else { throw Failure.unsafeHeader }
+            var headers = ["Authorization": authorization]
+            if let range {
+                guard range.utf8.count <= 128, range.range(of: #"^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$"#,
+                                                          options: .regularExpression) != nil,
+                      isValidFieldValue(range) else { throw Failure.unsafeHeader }
+                headers["Range"] = range
+            }
+            return Request(url: url, method: method, headers: headers)
+        }
+
+        func stream(method: String, range: String?, authorization: String,
+                    current: @escaping @Sendable () async -> Bool,
+                    onHead: @escaping @Sendable (ResponseHead) async throws -> Void,
+                    onBody: @escaping @Sendable (Data) async throws -> Void) async throws {
+            let request = try self.request(method: method, range: range, authorization: authorization)
+            #if MEDIA_SERVER_FIXTURES
+            guard await current() else { throw Failure.cancelled }
+            try await ServerFixture.stream(request, wire: requestBytes(for: request, endpoint: peers[0]),
+                                           onHead: onHead, onBody: onBody)
+            #else
+            let limits = Limits()
+            try await PinnedHTTPClient.stream(peers: peers, bytes: requestBytes(for: request, endpoint: peers[0]),
+                method: method, deadline: ProcessInfo.processInfo.systemUptime + limits.timeout, limits: limits,
+                current: current, onHead: onHead, onBody: onBody)
+            #endif
+        }
+    }
+
+    static func jellyfinFile(base: String, itemID: String, url: URL) async throws -> JellyfinFile {
+        guard let host = url.host, !host.isEmpty, url.user == nil, url.password == nil,
+              url.fragment == nil, !itemID.isEmpty,
+              itemID.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }),
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false), let fields = parts.queryItems,
+              Set(fields.map(\.name)).isSubset(of: ["static", "mediaSourceId", "container"]),
+              Set(fields.map(\.name)).count == fields.count, fields.first == URLQueryItem(name: "static", value: "true")
+        else { throw Failure.invalidURL }
+        parts.query = nil
+        guard parts.url?.absoluteString == "\(base)/Videos/\(itemID)/stream" else { throw Failure.invalidURL }
+        let limits = Limits()
+        let addresses = try await withTimeout(limits.timeout) {
+            #if MEDIA_SERVER_FIXTURES
+            return try ServerFixture.addresses(host)
+            #else
+            return try await ResolverOperation.resolve(host, linkedFile: true)
+            #endif
+        }
+        guard addresses.allSatisfy({ $0.isPublic || $0.isPrivateLAN }),
+              Set(addresses.map(\.isPublic)).count == 1 else { throw Failure.unsafeResolution }
+        return JellyfinFile(url: url, peers: try endpoints(for: url, addresses: addresses, limits: limits, allowsInsecureHTTP: true))
+    }
+
+    private static func stream(peers: [Endpoint], bytes: Data, method: String, deadline: TimeInterval, limits: Limits,
+                               current: @escaping @Sendable () async -> Bool = { true },
+                               onHead: @escaping @Sendable (ResponseHead) async throws -> Void,
+                               onBody: @escaping @Sendable (Data) async throws -> Void) async throws {
         var lastFailure: Error = Failure.connectionFailed
         for (index, endpoint) in peers.enumerated() {
+            guard await current() else { throw Failure.cancelled }
             try Task.checkCancellation()
             let timeout = try peerAttemptTimeout(for: index, peers: peers, deadline: deadline, limits: limits)
-            let operation = StreamingConnection(connection: makeConnection(endpoint), request: bytes, method: request.method,
+            let operation = StreamingConnection(connection: makeConnection(endpoint), request: bytes, method: method,
                                                limits: limits, onHead: onHead, onBody: onBody)
-            do { try await operation.run(responseHeadTimeout: timeout); return }
+            do { try await operation.run(responseHeadTimeout: timeout, current: current); return }
             catch {
                 if operation.didDeliverHead { throw error }
                 lastFailure = error
@@ -481,6 +556,13 @@ struct NumericAddress: Hashable, Comparable, Sendable {
         return nil
     }
 
+    fileprivate var isPrivateLAN: Bool {
+        let a = [UInt8](bytes)
+        if family == AF_INET6 { return a.count == 16 && a[0] & 0xfe == 0xfc }
+        guard family == AF_INET, a.count == 4 else { return false }
+        return a[0] == 10 || (a[0] == 172 && (16...31).contains(a[1])) || (a[0] == 192 && a[1] == 168)
+    }
+
     var isPublic: Bool {
         let octets = [UInt8](bytes)
         switch family {
@@ -539,10 +621,12 @@ private final class ResolverOperation: @unchecked Sendable {
     private var continuation: CheckedContinuation<[NumericAddress], Error>?
     private var cancelled = false
 
-    private init(host: String) { self.host = host }
+    private let linkedFile: Bool
 
-    static func resolve(_ host: String) async throws -> [NumericAddress] {
-        let operation = ResolverOperation(host: host)
+    private init(host: String, linkedFile: Bool) { self.host = host; self.linkedFile = linkedFile }
+
+    static func resolve(_ host: String, linkedFile: Bool = false) async throws -> [NumericAddress] {
+        let operation = ResolverOperation(host: host, linkedFile: linkedFile)
         return try await operation.run()
     }
 
@@ -563,7 +647,7 @@ private final class ResolverOperation: @unchecked Sendable {
         let shouldResolve = !cancelled
         lock.unlock()
         guard shouldResolve else { return }
-        complete(Self.resolveBlocking(host))
+        complete(Self.resolveBlocking(host, linkedFile: linkedFile))
     }
 
     private func cancel() {
@@ -583,7 +667,7 @@ private final class ResolverOperation: @unchecked Sendable {
         continuation?.resume(with: result)
     }
 
-    private static func resolveBlocking(_ host: String) -> Result<[NumericAddress], Error> {
+    private static func resolveBlocking(_ host: String, linkedFile: Bool) -> Result<[NumericAddress], Error> {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
@@ -607,7 +691,7 @@ private final class ResolverOperation: @unchecked Sendable {
                     return .failure(PinnedHTTPClient.Failure.unsafeResolution)
                 }
                 let answer = NumericAddress(family: AF_INET, bytes: numericAddressBytes(address), presentation: String(decoding: text.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
-                guard answer.isPublic else { return .failure(PinnedHTTPClient.Failure.unsafeResolution) }
+                guard answer.isPublic || (linkedFile && answer.isPrivateLAN) else { return .failure(PinnedHTTPClient.Failure.unsafeResolution) }
                 answers.insert(answer)
             case AF_INET6:
                 let address = socketAddress.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
@@ -617,7 +701,7 @@ private final class ResolverOperation: @unchecked Sendable {
                     return .failure(PinnedHTTPClient.Failure.unsafeResolution)
                 }
                 let answer = NumericAddress(family: AF_INET6, bytes: numericAddressBytes(address), presentation: String(decoding: text.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
-                guard answer.isPublic else { return .failure(PinnedHTTPClient.Failure.unsafeResolution) }
+                guard answer.isPublic || (linkedFile && answer.isPrivateLAN) else { return .failure(PinnedHTTPClient.Failure.unsafeResolution) }
                 answers.insert(answer)
             default:
                 return .failure(PinnedHTTPClient.Failure.unsafeResolution)
@@ -929,13 +1013,14 @@ private final class StreamingConnection: @unchecked Sendable {
 
     var didDeliverHead: Bool { lock.lock(); defer { lock.unlock() }; return deliveredHead }
 
-    func run(responseHeadTimeout: TimeInterval) async throws {
+    func run(responseHeadTimeout: TimeInterval, current: @escaping @Sendable () async -> Bool) async throws {
         try Task.checkCancellation()
         guard responseHeadTimeout > 0, responseHeadTimeout.isFinite else { throw PinnedHTTPClient.Failure.timedOut }
         try await withTaskCancellationHandler(operation: {
             defer { finish() }
             armResponseHeadTimeout(responseHeadTimeout)
             try await start()
+            guard await current(), !Task.isCancelled else { throw PinnedHTTPClient.Failure.cancelled }
             try await sendRequest()
             while true {
                 let received = try await receiveNext()

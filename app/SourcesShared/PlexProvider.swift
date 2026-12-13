@@ -30,12 +30,9 @@ actor PlexProvider: MediaServerProviding {
         guard !candidates.isEmpty else { return nil }
         self.token = config.apiKey
         self.serverId = config.id
-        self.serverName = config.displayName
+        self.serverName = MediaServerAuth.safeLabel(config.displayName, token: config.apiKey) ?? "Plex"
         self.urls = candidates
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
-        self.session = URLSession(configuration: cfg)
+        self.session = MediaServerAuth.client
     }
 
     // MARK: Decodable shapes (only the fields we read)
@@ -119,17 +116,23 @@ actor PlexProvider: MediaServerProviding {
     private func hit(for m: Metadatum) -> MediaServerHit? {
         guard let base = workingBase, let media = m.media?.first, let part = media.part?.first, let key = part.key,
               let url = streamURL(base: base, partKey: key) else { return nil }
-        let container = part.container ?? media.container
+        let container = MediaServerAuth.safeLabel(part.container ?? media.container, token: token)
         let resolution = Self.plexHeight(media.videoResolution)
         let coarseType = (m.type == "episode") ? "episode" : "movie"
-        let fileName = part.file.map { ($0 as NSString).lastPathComponent }
+        let fileName = MediaServerAuth.safeLabel(part.file.map { ($0 as NSString).lastPathComponent }, token: token)
         return MediaServerHit(kind: kind, itemId: m.ratingKey ?? key, name: m.title ?? "Plex", type: coarseType,
                               container: container, resolution: resolution, streamURL: url,
                               serverId: serverId, serverName: serverName, sizeBytes: part.size, fileName: fileName)
     }
 
     private func streamURL(base: String, partKey: String) -> URL? {
-        guard var comps = URLComponents(string: "\(base)\(partKey)") else { return nil }
+        guard partKey.hasPrefix("/"), !partKey.hasPrefix("//"), !partKey.contains(token),
+              var comps = URLComponents(string: "\(base)\(partKey)"),
+              let root = URL(string: base), let url = comps.url,
+              CommunityGatewayTransportPolicy.sameOrigin(root, url),
+              url.user == nil, url.password == nil, url.fragment == nil,
+              !(comps.queryItems ?? []).contains(where: { $0.name.lowercased() == "x-plex-token" })
+        else { return nil }
         var q = comps.queryItems ?? []
         q.append(URLQueryItem(name: "X-Plex-Token", value: token))
         comps.queryItems = q
@@ -171,9 +174,11 @@ actor PlexProvider: MediaServerProviding {
             req.setValue("application/json", forHTTPHeaderField: "Accept")
             req.setValue("VortX", forHTTPHeaderField: "X-Plex-Product")
             req.setValue(MediaServerStore.plexClientIdentifier, forHTTPHeaderField: "X-Plex-Client-Identifier")
+            guard !Task.isCancelled, await MediaServerCoordinator.requestAllowed() else { throw CancellationError() }
             guard let (data, response) = try? await session.data(for: req),
                   let code = (response as? HTTPURLResponse)?.statusCode else { lastError = .providerError("network"); continue }
-            if code == 401 || code == 403 { throw MediaServerError.authFailed }
+            if code == 401 { throw MediaServerError.authFailed }
+            if code == 403 { throw MediaServerError.accessDenied }
             guard (200...299).contains(code) else { lastError = .providerError("HTTP \(code)"); continue }
             workingBase = base
             guard let decoded = try? JSONDecoder().decode(Container.self, from: data) else { return [] }

@@ -3890,10 +3890,18 @@ struct CoreStreamList: View {
                     }
                     if let titleShareURL { TVTitleShareChip(url: titleShareURL).id(titleShareURL) }
                     if actionRows.showsDownload, let best {
-                        downloadChip(ready: watchReady) {
-                            let owner = sourcesOwner
-                            guard owner.ownsDevice else { return }
-                            requestDownload { Task { await downloadBest(best, owner: owner) } }
+                        let candidate = best.mediaServerPlaybackURL == nil ? best :
+                            StreamRanking.rankedCandidates(groups, continuity: remembered, pin: sourcePin,
+                                                           debridCachedHashes: debridCache.cachedHashes)
+                                .first { $0.mediaServerPlaybackURL == nil }
+                        if let best = candidate {
+                            downloadChip(ready: watchReady) {
+                                let owner = sourcesOwner
+                                guard owner.ownsDevice else { return }
+                                requestDownload { Task { await downloadBest(best, owner: owner) } }
+                            }
+                        } else {
+                            Text("Server download permission could not be verified.").font(Theme.Typography.label)
                         }
                     }
                     WatchlistChip()
