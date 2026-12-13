@@ -251,6 +251,7 @@ struct TVPlayerView: View {
     /// resume lookup exactly as `startFromZero` does and seeks here instead, leaving the stored resume point
     /// untouched. The engine records its own position from here on, so VortX stays the sole authority.
     var startAtSeconds: Double? = nil
+    var trackerResume: AcceptedTrackerResume? = nil
     /// Publishes only a media identity that reached the first-frame commit point. The detail page uses it to
     /// return to the episode actually watched while engine Continue Watching persistence catches up.
     var playbackQueueToken: PlaybackTitleQueue.Token? = nil
@@ -532,6 +533,7 @@ struct TVPlayerView: View {
     /// One bounded no-cache-hold nudge for the direct-AV fallback's cold libmpv resume only. Reset for every
     /// new source/episode and at first frame; it must never become a periodic seek loop.
     @State private var libmpvStartupNudgeIssued = false
+    @State private var trackerAttempt = TrackerResumeAttempt<PlayerLoadToken>()
     @State private var appliedResume = false
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
     @State private var aetherProgressOwner: PlayerLoadToken?
@@ -1468,13 +1470,10 @@ struct TVPlayerView: View {
             TVPlaybackIdleTimer.claim(playbackIdleTimerOwner)
             refreshPlaybackIdleTimer()
             if let explicit = startAtSeconds {
-                // Trakt "Resume from <time>": the viewer tapped a position another device reported. Seek there
-                // WITHOUT consulting the engine/account resume, and leave the stored resume point untouched:
-                // this is one playback's start position, not a new source of truth. From here the engine
-                // records its own position exactly as if the viewer had scrubbed to this spot by hand, so
-                // VortX's resume authority is never written by Trakt. Checked before startFromZero because a
-                // caller sets one or the other, never both.
-                resumeSeconds = explicit; maybeResume()
+                // A chip authorises the offered fraction for this play only. Ordinary
+                // explicit offsets retain their original absolute start position.
+                resumeSeconds = trackerResume == nil ? explicit : trackerLaunchOffset
+                maybeResume()
             } else if startFromZero {
                 // "Play from start": begin at 0:00 without consulting the engine/account resume. The stored
                 // resume point is deliberately left untouched (only WHERE playback begins changes), so a later
@@ -1777,7 +1776,7 @@ struct TVPlayerView: View {
         return RemuxResumePolicy.surfaceOrigin(
             isLive: engineSurfaceUsesActiveTuple ? curIsLive : initialLiveMode,
             activeOrigin: avSurfaceResumeOrigin, resolvedResume: resumeSeconds,
-            startFromZero: startFromZero, launchOffset: startAtSeconds,
+            startFromZero: startFromZero, launchOffset: trackerResume == nil ? startAtSeconds : trackerLaunchOffset,
             engineResume: activeMeta.flatMap { core.engineResumeSeconds(for: $0) }
         ) ?? (activeMeta == nil ? 0 : nil)
     }
@@ -1930,6 +1929,9 @@ struct TVPlayerView: View {
         guard loadToken == coordinator.player?.activeLoadToken,
               assetSanityAttempt.owner != loadToken else { return }
         assetSanityAttempt.begin(owner: loadToken)
+        if trackerResume != nil {
+            trackerAttempt.bind(loadToken, generation: (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0)
+        }
         terminalRetiredAssetSanityOwner = nil
         assetSanityTrackListToken = nil
         assetSanityRequestedResume = max(0, requestedResumeOrigin)
@@ -1998,6 +2000,45 @@ struct TVPlayerView: View {
             || incomingAudioInventory.permitsCommit(owner: loadToken)
     }
 
+    /// The offered time belongs to the old cut. Wait for this file's source
+    /// duration, including AV remuxes whose player clock can start at zero.
+    private var trackerLaunchOffset: Double {
+        guard trackerResume != nil else { return startAtSeconds ?? 0 }
+        return trackerAttempt.applied ?? 0
+    }
+
+    private func applyTrackerResume(owner: PlayerLoadToken, duration: Double) {
+        guard let trackerResume, let player = coordinator.player, player.activeLoadToken == owner,
+              assetSanityDeferredStartToken == owner, pendingAdvance == nil, hasStartedPlaying,
+              !isCurrentLiveStream, !isTrailer, downloadedPlayback == nil else { return }
+        // If the attempt was replaced, or this source cannot seek, protect existing
+        // local progress without replaying the original percentage on the successor.
+        let local = trackerAttempt.protectsLocal ? trackerResume.currentLocal(for: curMeta) : nil
+        let generation = (player as? AVPlayerEngineController)?.currentItemGeneration
+        let target = isSeekable && permitsDecoderResumeSeek
+            ? trackerAttempt.consume(trackerResume, owner: owner, generation: generation ?? 0,
+                                     meta: curMeta, duration: duration)
+            : nil
+        let floor = max(local ?? 0, target ?? 0)
+        if floor > (suppressedResumeFloor ?? 0), let media = resumeMediaIdentity(for: owner) {
+            suppressedResumeFloor = floor
+            retiredResumePersistenceFloor = .init(media: media, seconds: floor)
+        }
+        guard let target else { return }
+        assetSanityRequestedResume = target
+        currentTime = target
+        resumeSeconds = target
+        lastSaved = target
+        inFlightSeekTarget = target
+        inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
+        appliedResume = true
+        // The controller maps source time into the current AV window or remounts
+        // at the requested source time. Never seek the raw playlist directly.
+        player.seekForResume(to: target)
+        if (player as? AVPlayerEngineController)?.currentItemGeneration != generation { return }
+        armPostFrameResumeSeekWatchdog(target: target, owner: owner)
+    }
+
     private func publishAssetSanityStartEffectsIfNeeded(
         loadToken: PlayerLoadToken,
         position: Double
@@ -2018,6 +2059,7 @@ struct TVPlayerView: View {
               !leftPlayback, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let historyDuration = automaticHistoryDuration(owner: loadToken) else { return }
         assetSanityStartEffectsToken = loadToken
+        applyTrackerResume(owner: loadToken, duration: historyDuration)
         if pendingAdvance == nil, assetSanityDeferredStartToken == loadToken,
            coordinator.player?.activeLoadToken == loadToken, let meta = curMeta {
             _ = PlaybackTitleQueue.shared.acceptStarted(playbackQueueToken, meta: meta)
@@ -8446,6 +8488,7 @@ struct TVPlayerView: View {
     /// A user seek supersedes a cold-start resume seek. Without clearing the deferred target, the first-frame
     /// callback can apply the old library position after the viewer has explicitly moved elsewhere.
     private func cancelPendingLibmpvResumeForUserSeek() {
+        if trackerResume != nil { trackerAttempt.cancel() }
         retireAbandonedResumeForUserSeek()
         let oldTarget = pendingLibmpvResumeSeek ?? postFrameResumeSeekWatchdogTarget
         guard let oldTarget else { return }
@@ -8462,6 +8505,7 @@ struct TVPlayerView: View {
 
     /// Returns true when input belongs to the outstanding resume transaction. Never changes Play/Pause.
     private func handleDeferredResumeUserSeek(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {
+        if trackerResume != nil { trackerAttempt.cancel() }
         watchedDwell.reset()
         let unsettled = postFrameResumeSeekWatchdogOwner == coordinator.player?.activeLoadToken
             ? postFrameResumeSeekWatchdogTarget : nil

@@ -3526,6 +3526,7 @@ struct CoreStreamList: View {
     /// re-triggers; a viewer who backs out of the player lands on the full source list (the escape hatch).
     @State private var didAutoPick = false
     @State private var initialStartGate = OneShotResumeAdmissionGate<TraktSessionID>()
+    @State private var trackerPlaybackTask: Task<Void, Never>?
 
     /// Pin context derived from the title being shown - a movie pin or a show pin, both keyed by the
     /// library (meta) id. A series episode list passes a `type: "series"` PlaybackMeta, so every episode
@@ -3547,6 +3548,7 @@ struct CoreStreamList: View {
     /// state, then Unload -> Load the engine meta (via `performRefindLoad`) so expired sources are replaced. A
     /// plain re-Load would be an engine eq_update no-op; the Unload -> Load is what re-queries the add-ons.
     private func refindSources() {
+        trackerPlaybackTask?.cancel()
         randomPlayIntent?.revoke()
         if initialTraktNextEpisodeOffer != nil,
            !targetIsCurrent(videoID: episodeStreamId, generation: episodeTargetGeneration) { return }
@@ -3576,7 +3578,9 @@ struct CoreStreamList: View {
     /// is a PlaybackMeta (no runtime), so the fallback reads the loaded CoreMetaItem off the bridge.
     /// (`state.duration` is milliseconds, like `state.timeOffset`.)
     private var traktDurationSeconds: Double? {
-        if let d = core.metaDetails?.libraryItem?.state.duration, d > 0 { return d / 1000.0 }
+        if let meta, let row = core.metaDetails?.libraryItem, row.id == meta.libraryId,
+           !meta.usesSeriesLifecycle || row.state.videoId == meta.videoId,
+           row.state.duration.isFinite, row.state.duration > 0 { return row.state.duration / 1000.0 }
         return ResidentMeta.fenced(core.metaDetails?.meta, pageID: meta?.libraryId ?? "") { $0.id }?.runtimeSeconds
     }
 
@@ -3584,12 +3588,11 @@ struct CoreStreamList: View {
     /// consulted by `resumeSeconds` or by the primary Watch/Resume button, which keep reading VortX's own
     /// authority. All policy lives in `TraktPlaybackShadow`, shared with iOS so the two cannot drift.
     /// Suppressed for live channels, which have no resume point to offer.
-    private var traktSuggestion: AccountBoundResumeSuggestion<TraktSessionID>? {
+    private var traktSuggestion: AcceptedTrackerResume? {
         guard initialTraktNextEpisodeOffer == nil else { return nil }
         guard let meta, !isLive else { return nil }
-        return TraktPlaybackShadow.shared.suggestion(for: meta,
-                                                     localSeconds: resumeSeconds,
-                                                     durationSeconds: traktDurationSeconds)
+        return AcceptedTrackerResume.offer(for: meta, localSeconds: resumeSeconds,
+                                           durationSeconds: traktDurationSeconds)
     }
 
     /// Owns the source-list assembly + ranking OFF the SwiftUI render path (see `SourceListModel`):
@@ -4183,6 +4186,7 @@ struct CoreStreamList: View {
         }
         .onChange(of: core.playerActive, initial: false) { _, active in
             if active {
+                trackerPlaybackTask?.cancel()
                 sourceRefreshPlaybackGate.playbackStarted()
                 sourceRefreshDebounce?.cancel()
                 sourceRefreshDebounce = nil
@@ -4195,6 +4199,8 @@ struct CoreStreamList: View {
             sourceRefreshDebounce?.cancel()
             sourceRefreshDebounce = nil
             sourceRefreshPlaybackGate.reset()
+            trackerPlaybackTask?.cancel()
+            trackerPlaybackTask = nil
             cancelSourceContribution(reason: "detail disappeared")
             leaveTorBoxWaits()
         }
@@ -4647,6 +4653,7 @@ struct CoreStreamList: View {
         sourceOrigin: SourceOrigin? = nil
     ) {
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
+        trackerPlaybackTask?.cancel()
         randomPlayIntent?.revoke() // A manual source/trailer selection wins over pending auto Play.
         // #95: a tapped TRAILER row (a Streailer/YouTube `ytId` source) is NOT a content stream. Route it to
         // the trailer path (isTrailer:true, meta:nil) so a dead trailer hits TVPlayerView's isTrailer guard
@@ -4705,38 +4712,46 @@ struct CoreStreamList: View {
                                             trailerYouTubeID: stream.youTubeTrailerID)
     }
 
+    private func trackerChoiceIsCurrent(_ choice: AcceptedTrackerResume?) -> Bool {
+        guard let choice else { return true }
+        return !Task.isCancelled && presenter.request == nil && choice.isCurrent(for: meta)
+    }
+
     /// Watch resolves the exact ranked source once. The ordinary path remains available
     /// only when the provider has not been asked to resolve the row.
     /// `resumeSuggestion` is "Play from start" generalized past 0:00: begin at an explicit second, still WITHOUT
     /// re-picking the source and still WITHOUT touching the stored resume point. It carries the Trakt
     /// "Resume from <time>" chip's offer down to the player and is the ONLY way that feature reaches
-    /// playback. Nothing on this path reads Trakt. Mirrors iOS `playMovie(fromStart:resumeSuggestion:)`.
+    /// playback. Revalidation uses only cached state. Mirrors iOS `playMovie(fromStart:resumeSuggestion:)`.
     private func playBest(
         _ best: CoreStream,
         in groups: [CoreStreamSourceGroup],
         explicitSourceChoice: Bool = true,
         fromStart: Bool = false,
-        resumeSuggestion: AccountBoundResumeSuggestion<TraktSessionID>? = nil
+        resumeSuggestion: AcceptedTrackerResume? = nil
     ) {
         randomPlayIntent?.revoke() // Explicit Watch Now/quality/resume supersedes a pending request.
+        guard trackerChoiceIsCurrent(resumeSuggestion) else { return }
+        trackerPlaybackTask?.cancel()
         let proposedStart = proposedInitialStart(
             fromStart: fromStart,
             resumeSuggestion: resumeSuggestion
         )
-        Task {
+        let task = Task {
             await playBestResolving(
                 best,
                 in: groups,
                 fromStart: fromStart,
                 explicitSourceChoice: explicitSourceChoice,
-                startProposal: proposedStart
+                startProposal: proposedStart, trackerResume: resumeSuggestion
             )
         }
+        trackerPlaybackTask = resumeSuggestion == nil ? nil : task
     }
 
     private func proposedInitialStart(
         fromStart: Bool,
-        resumeSuggestion: AccountBoundResumeSuggestion<TraktSessionID>? = nil
+        resumeSuggestion: AcceptedTrackerResume? = nil
     ) -> AccountBoundResumeProposal<TraktSessionID> {
         if initialTraktNextEpisodeOffer != nil {
             return AccountBoundResumeProposal(seconds: nil, expectedSessionID: nil, consumesInitial: false)
@@ -4776,8 +4791,10 @@ struct CoreStreamList: View {
         fromStart: Bool = false,
         explicitSourceChoice: Bool = false,
         startProposal: AccountBoundResumeProposal<TraktSessionID>,
+        trackerResume: AcceptedTrackerResume? = nil,
         randomAttempt: RandomPlayAttempt? = nil
     ) async {
+        guard trackerChoiceIsCurrent(trackerResume) else { return }
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
@@ -4796,7 +4813,7 @@ struct CoreStreamList: View {
                 resumeResult = (URL(string: entry.url) ?? URL(fileURLWithPath: "/"), false, nil, nil)
             } else {
                 resumeResult = await CWResume.resolvedURL(for: entry)
-                guard !Task.isCancelled, await playbackOwner.isCurrent(), targetIsCurrent(
+                guard !Task.isCancelled, await playbackOwner.isCurrent(), trackerChoiceIsCurrent(trackerResume), targetIsCurrent(
                     videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
                 ) else { return }
             }
@@ -4814,10 +4831,12 @@ struct CoreStreamList: View {
                 guard targetIsCurrent(
                     videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
                 ) else { return }
+                guard trackerChoiceIsCurrent(trackerResume) else { return }
                 let engineVideoID = bindEngine(to: resumeSource, resolvedURL: url, in: groups)
                 guard targetIsCurrent(
                     videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
                 ) else { return }
+                guard trackerChoiceIsCurrent(trackerResume) else { return }
                 guard let admittedStart = initialStartGate.admit(
                     startProposal,
                     currentSessionID: TraktAuth.storedSessionID
@@ -4832,7 +4851,7 @@ struct CoreStreamList: View {
                                                     debridProviders: providers,
                                                     enginePlayerVideoId: engineVideoID,
                                                     wasExplicitPick: true, wasResume: true, startFromZero: fromStart,
-                                                    startAtSeconds: admittedStart.seconds,
+                                                    startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
                                                     playbackQueueToken: playbackQueueToken)
                 return
             }
@@ -4858,10 +4877,12 @@ struct CoreStreamList: View {
             ) else { return }
             // The provider returned a remote direct link: present it exactly as the single-resolve
             // debrid branch does (engine wired for state, torrent:false, no /create, no closeTorrent).
+            guard trackerChoiceIsCurrent(trackerResume) else { return }
             let engineVideoID = bindEngine(to: win.stream, resolvedURL: win.ref.url, in: groups)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
+            guard trackerChoiceIsCurrent(trackerResume) else { return }
             guard let admittedStart = initialStartGate.admit(
                 startProposal,
                 currentSessionID: TraktAuth.storedSessionID
@@ -4878,12 +4899,12 @@ struct CoreStreamList: View {
                                                 sourceStream: win.stream,
                                                 debridProviders: providers,
                                                 enginePlayerVideoId: engineVideoID, startFromZero: fromStart,
-                                                startAtSeconds: admittedStart.seconds,
+                                                startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
                                                 playbackQueueToken: playbackQueueToken)
             return
         }
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
-        guard !Task.isCancelled, await playbackOwner.isCurrent() else { return }
+        guard !Task.isCancelled, await playbackOwner.isCurrent(), trackerChoiceIsCurrent(trackerResume) else { return }
         guard selection.permitsFallback else {
             sourcePlaybackMessage = "This source could not be resolved. Try another source or check your debrid account."
             return
@@ -4893,7 +4914,7 @@ struct CoreStreamList: View {
             explicit: false,
             explicitSourceChoice: explicitSourceChoice,
             fromStart: fromStart,
-            startProposal: startProposal,
+            startProposal: startProposal, trackerResume: trackerResume,
             randomAttempt: randomAttempt
         )
     }
@@ -4906,10 +4927,12 @@ struct CoreStreamList: View {
         explicitSourceChoice: Bool = false,
         fromStart: Bool = false,
         startProposal: AccountBoundResumeProposal<TraktSessionID>,
+        trackerResume: AcceptedTrackerResume? = nil,
         enginePreference: PlayerEngineRouter.Override? = nil,
         sourceOrigin: SourceOrigin? = nil,
         randomAttempt: RandomPlayAttempt? = nil
     ) async {
+        guard trackerChoiceIsCurrent(trackerResume) else { return }
         let targetVideoID = episodeStreamId
         let targetGeneration = episodeTargetGeneration
         let targetHint = episodeHint
@@ -4974,10 +4997,12 @@ struct CoreStreamList: View {
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
+            guard trackerChoiceIsCurrent(trackerResume) else { return }
             let engineVideoID = bindEngine(to: stream, resolvedURL: ref.url, sourceOrigin: sourceOrigin)
             guard targetIsCurrent(
                 videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt
             ) else { return }
+            guard trackerChoiceIsCurrent(trackerResume) else { return }
             guard let admittedStart = initialStartGate.admit(
                 startProposal,
                 currentSessionID: TraktAuth.storedSessionID
@@ -4999,7 +5024,7 @@ struct CoreStreamList: View {
                                             debridProviders: providers,
                                             enginePlayerVideoId: engineVideoID, wasExplicitPick: explicit,
                                             startFromZero: fromStart,
-                                            startAtSeconds: admittedStart.seconds,
+                                            startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
                                             playbackQueueToken: playbackQueueToken)
             return
         }
@@ -5021,9 +5046,12 @@ struct CoreStreamList: View {
         }
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
         guard sourceOrigin == nil || admittedSourceOrigin(for: stream, clicked: sourceOrigin) != nil else { return }
+        guard trackerChoiceIsCurrent(trackerResume) else { return }
         let engineVideoID = bindEngine(to: stream, sourceOrigin: sourceOrigin)
+        guard trackerChoiceIsCurrent(trackerResume) else { return }
         prepareTorrent(stream)
         guard targetIsCurrent(videoID: targetVideoID, generation: targetGeneration, randomAttempt: randomAttempt) else { return }
+        guard trackerChoiceIsCurrent(trackerResume) else { return }
         guard let admittedStart = initialStartGate.admit(
             startProposal,
             currentSessionID: TraktAuth.storedSessionID
@@ -5042,7 +5070,7 @@ struct CoreStreamList: View {
                                             enginePlayerVideoId: engineVideoID,
                                             wasExplicitPick: explicit,
                                             startFromZero: fromStart,
-                                            startAtSeconds: admittedStart.seconds,
+                                            startAtSeconds: admittedStart.seconds, trackerResume: trackerResume,
                                             playbackQueueToken: playbackQueueToken)
     }
 
