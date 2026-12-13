@@ -1019,6 +1019,9 @@ struct TVPlayerView: View {
     // Next-episode preparation: settle, rank, and warm the source before the transition. The one live player
     // still mounts and decodes it at admission.
     @State private var preloaded: PreloadedEpisode?
+    /// What the libmpv prefetch handoff armed for the next episode, frozen until the advance opens it. Apple TV
+    /// arms only when the remote switch turns it on (BingePrefetchConfig: baked off for tvOS memory).
+    @State private var bingePrefetchArm: BingePrefetchArmRecord?
     @State private var preloadedSourceOwner: EpisodeSourceOwner?
     @State private var preloadPolicy = NextEpisodePreloadPolicy()
     @State private var preloadTask: Task<Void, Never>?
@@ -2809,6 +2812,7 @@ struct TVPlayerView: View {
                     warmNextIfReady()
                     keepPreparedTorrentWarmIfDue()
                     refreshPreparedTransportIfDue()
+                    armBingePrefetchIfEligible(position: d)
                 }
             }
         case MPVProperty.seekable:
@@ -10975,10 +10979,18 @@ struct TVPlayerView: View {
     }
 
     /// Auto-advance when an episode ends: next episode if there is one, otherwise leave the player.
+    /// Only the hand-off to playNext opens an armed libmpv prefetch; every other way out of an episode's end
+    /// removes the appended entry before keep-open goes off (BingePrefetchHandoff.swift).
     private func autoAdvance() {
+        guard !autoAdvanceDecision() else { return }
+        (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: nil, reason: "end-without-advance")
+    }
+
+    /// True only when it hands the end to playNext.
+    private func autoAdvanceDecision() -> Bool {
         guard automaticHistoryDuration(owner: coordinator.player?.activeLoadToken) != nil else {
             leavePlayback()
-            return
+            return false
         }
         if sleepAtEpisodeEnd {
             // Sleep timer set to "End of episode": this episode finished, so stop here instead of
@@ -10988,14 +11000,14 @@ struct TVPlayerView: View {
             sleepAtEpisodeEnd = false
             saveProgress(at: currentTime)
             leavePlayback()
-            return
+            return false
         }
         if upNextSuppressed {
             // User chose Watch Credits: play through to the end, then stop here instead of auto-jumping.
             // The episode is marked watched, so Continue Watching rolls forward on its own.
             saveProgress(at: currentTime)
             leavePlayback()
-            return
+            return false
         }
         if let meta = curMeta, PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: meta) {
             if stillWatchingPromptEnabled,
@@ -11006,7 +11018,7 @@ struct TVPlayerView: View {
             } else if PlaybackTitleQueue.shared.completed(playbackQueueToken, meta: meta) {
                 leavePlayback()
             }
-            return
+            return false
         }
         if downloadedPlayback != nil, isEpisodePlaybackContext {
             let mountGeneration = (coordinator.player as? AVPlayerEngineController)?.currentItemGeneration ?? 0
@@ -11014,7 +11026,7 @@ struct TVPlayerView: View {
                 $0.owner == coordinator.player?.activeLoadToken && $0.mountGeneration == mountGeneration
             } ?? false
             finishDownloadedEpisode(eligibleEOF: eligibleEOF)
-            return
+            return false
         }
         if hasNextEpisode {
             // "Still watching?" binge guard: after N back-to-back auto-advances with zero remote input,
@@ -11024,19 +11036,20 @@ struct TVPlayerView: View {
                 presentStillWatching(pendingAdvance: true)
             } else {
                 playNext()
+                return true
             }
-            return
+            return false
         }
         guard let m = curMeta else {
             saveProgress(at: currentTime)
             leavePlayback()
-            return
+            return false
         }
         if isEpisodePlaybackContext {
             let decision = terminalSeriesDecision(for: m)
             if decision == .refresh, !terminalFinalityRefreshUsed {
                 refreshTerminalSeriesInventory(for: m)
-                return
+                return false
             }
             guard AppleCWSeriesTerminalPolicy.canExitPlayer(
                 currentID: m.videoId,
@@ -11045,7 +11058,7 @@ struct TVPlayerView: View {
                 refreshAttempted: terminalRefreshResult == .completedWithFullInventory
             ) else {
                 presentUnavailableEpisodeInventory()
-                return
+                return false
             }
         } else if terminalRewindGate.issueTerminalRewind() {
             core.finishedWatching(libraryId: m.libraryId, target: playbackMutationTarget)
@@ -11054,6 +11067,7 @@ struct TVPlayerView: View {
         // TimeChanged/progress flush after it; series no-successor state remains engine/account-owned.
         if terminalRewindGate.permitsExitProgressFlush { saveProgress(at: currentTime) }
         leavePlayback()   // terminal: free the engine, then dismiss
+        return false
     }
 
     private func presentUnavailableEpisodeInventory() {
@@ -11465,12 +11479,24 @@ struct TVPlayerView: View {
                 )
                 // The final media URL the warm captured, for exactly this episode and add-on link and still
                 // fresh. libmpv opens it instead of replaying the add-on redirect; nil opens the add-on link.
-                let finalTransport = PreparedTransportPolicy.adoptedURL(
-                    pre.transport, episodeID: v.id, sourceURL: pre.url,
-                    enabled: RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
-                                                               default: PreparedTransportPolicy.bakedDefault),
-                    now: Date()
-                )
+                let adoptTransport = {
+                    PreparedTransportPolicy.adoptedURL(
+                        pre.transport, episodeID: v.id, sourceURL: pre.url,
+                        enabled: RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                                   default: PreparedTransportPolicy.bakedDefault),
+                        now: Date()
+                    )
+                }
+                // A prefetch armed for this episode and link opens exactly the URL it froze: any other URL would
+                // make mpv drop the open it already made.
+                let armedPrefetch = bingePrefetchArm.flatMap { record in
+                    (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL == record.armedURL
+                        ? record : nil
+                }
+                let finalTransport = armedPrefetch.map {
+                    $0.finalTransport(forEpisode: v.id, sourceURL: pre.url, adopt: adoptTransport)
+                } ?? adoptTransport()
+                bingePrefetchArm = nil
                 if let transport = pre.transport {
                     DiagnosticsLog.log("binge", "preload transport target=\(VXProbeRedaction.identityToken(v.id)) adopt=\(finalTransport != nil ? "final" : "addon") host=\(transport.host)")
                 }
@@ -11841,6 +11867,8 @@ struct TVPlayerView: View {
         var warmIssuedAt: Date?
         /// The one near-credits refresh of the final URL has been considered.
         var transportRefreshed = false
+        /// That refresh's read has not answered yet, so the final URL may still change.
+        var transportRefreshInFlight = false
     }
 
     private struct PreloadResolution: Sendable {
@@ -12685,6 +12713,52 @@ struct TVPlayerView: View {
         }
     }
 
+    /// Arms the libmpv prefetch of the held next episode (BingePrefetchHandoff.swift) in the last 150 s, on a
+    /// tick whose end would hand off to playNext, once the near-credits refresh can no longer move its URL.
+    /// Baked off on Apple TV; the remote switch turns it on.
+    private func armBingePrefetchIfEligible(position: Double) {
+        guard let mpv = coordinator.player as? MPVMetalViewController, mpv.bingePrefetchCanArm,
+              BingePrefetchConfig.isEnabled(platform: .current, feature: { RemoteConfig.snapshot.isFeatureOn($0, default: $1) }),
+              PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: position, duration: duration),
+              hasNextEpisode, let pre = preloaded, warmedID == pre.episodeID,
+              preloadedSourceOwner?.isCurrent == true, pre.choice == continuityChoice else { return }
+        let target = NextEpisodePreloadPolicy.Target(episodeID: pre.episodeID, generation: preloadGeneration)
+        let finalEnabled = RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                             default: PreparedTransportPolicy.bakedDefault)
+        let refreshes = finalEnabled && PreparedTransportPolicy.refreshesNearCredits(
+            url: pre.url, requestHeaders: pre.stream.requestHeaders, rawTorrent: pre.isRawTorrent)
+        let headerless = pre.stream.requestHeaders?.isEmpty ?? true
+        // The URL loadIntoPlayer opens: the adopted final URL, the add-on link, or (with headers) the loopback
+        // proxy, which the gate refuses.
+        let finalTransport = headerless
+            ? PreparedTransportPolicy.adoptedURL(pre.transport, episodeID: pre.episodeID, sourceURL: pre.url,
+                                                 enabled: finalEnabled, now: Date())
+            : nil
+        let opened = finalTransport ?? (headerless ? pre.url : StremioServer.proxiedURL(
+            for: pre.url, headers: pre.stream.requestHeaders ?? [:]) ?? pre.url)
+        let queueOwned = curMeta.map { PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: $0) } ?? false
+        let candidate = BingePrefetchArmCandidate(
+            enabled: true,
+            libmpvLane: true,
+            live: isCurrentLiveStream,
+            inArmWindow: true,
+            autoplayAdvances: !sleepAtEpisodeEnd && !upNextSuppressed && !queueOwned
+                && !(downloadedPlayback != nil && isEpisodePlaybackContext),
+            stillWatchingDue: BingePrefetchArmGate.stillWatchingDue(
+                promptEnabled: stillWatchingPromptEnabled, consecutiveAutoAdvances: consecutiveAutoAdvances,
+                after: stillWatchingAfterEpisodes),
+            advanceInFlight: pendingAdvance != nil,
+            transportSettled: preloadPolicy.isReady(for: target) && pre.generation == target.generation
+                && !pre.transportRefreshInFlight && (!refreshes || pre.transportRefreshed),
+            url: opened
+        )
+        guard BingePrefetchArmGate.hold(candidate) == nil,
+              mpv.armBingePrefetch(url: opened, headers: finalTransport == nil ? pre.stream.requestHeaders : nil)
+        else { return }
+        bingePrefetchArm = BingePrefetchArmRecord(episodeID: pre.episodeID, sourceURL: pre.url,
+                                                  finalTransport: finalTransport)
+    }
+
     /// A retained HTTP link is read once more (1 MiB) in the last 150 s, so the final URL the advance may hand
     /// to libmpv is minutes old (`PreparedTransportPolicy`). Skipped while the switch is off, for headered or
     /// local links and raw torrents, and when the last warm or capture is under two minutes old.
@@ -12710,7 +12784,11 @@ struct TVPlayerView: View {
             url: pre.url, headers: pre.stream.requestHeaders, range: 0...(bytes - 1), timeout: 30
         )
         let id = VXProbeRedaction.identityToken(pre.episodeID)
+        preloaded?.transportRefreshInFlight = true
         Task(priority: .utility) { @MainActor in
+            defer {
+                if preloaded?.episodeID == pre.episodeID { preloaded?.transportRefreshInFlight = false }
+            }
             guard !Task.isCancelled, target.generation == preloadGeneration else { return }
             let probe = await BoundedRangeWarmup.probe(request, limit: bytes)
             DiagnosticsLog.log("binge", "preload warm kind=refresh target=\(id) \(probe.receipt.logFields)")

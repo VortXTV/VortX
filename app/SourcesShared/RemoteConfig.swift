@@ -272,6 +272,11 @@ struct RemoteConfigData: Decodable {
         // replaying the add-on redirect (PreparedTransportPolicy). Baked ON; false keeps every advance on the
         // add-on link, without shipping a build. Read by iOS, macOS and Apple TV; Android reads the same key.
         let bingeFinalTransport: Bool?
+        // The libmpv prefetch handoff: the next episode opens while the current one ends
+        // (BingePrefetchHandoff.swift). Baked ON for Mac, iPhone and iPad and OFF for Apple TV
+        // (BingePrefetchConfig.bakedDefault); a remote value turns it on or off per fleet without a build.
+        // Android reads the same key and has no handoff yet.
+        let bingePrefetchHandoff: Bool?
     }
     struct Player: Decodable {
         struct ReadAhead: Decodable {
@@ -1101,6 +1106,7 @@ actor RemoteConfig {
             put("dvEnhancementLayer", f.dvEnhancementLayer)
             put("topShelfSpotlight", f.topShelfSpotlight)
             put("bingeFinalTransport", f.bingeFinalTransport)
+            put("bingePrefetchHandoff", f.bingePrefetchHandoff)
         }
 
         return ResolvedConfig(

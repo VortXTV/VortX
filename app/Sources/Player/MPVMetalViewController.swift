@@ -595,11 +595,19 @@ private struct MPVLoadfileIssue: Sendable {
     let uptimeNs: UInt64
 }
 
+/// What the latest accepted replace did to an armed or started prefetch, for the handoff line.
+private struct MPVPrefetchVerdict: Sendable {
+    let token: PlayerLoadToken
+    let outcome: MPVPrefetchReplaceOutcome
+}
+
 private final class MPVNativeState: Sendable {
     struct State: Sendable {
         var context: MPVNativeHandle?
         var loadProvenance = PlayerLoadProvenanceState()
         var loadfileIssue: MPVLoadfileIssue?
+        /// The prefetch outcome of the latest replace, labelled once its open completes.
+        var prefetchVerdict: MPVPrefetchVerdict?
         var contributionLoad: SubtitlePoolClient.ContributionLoad?
         var initializationFailure = MPVInitializationFailureState<PlayerLoadToken>()
         var requestedFreshOrigin: Double?
@@ -1051,6 +1059,19 @@ final class MPVMetalViewController: PlatformViewController {
     /// output list. The fallback receipt needs it to tell a deliberate choice from a CoreAudio failure.
     private var appliedCustomAudioOutput: String?
     private var configuredLiveMode = false
+    /// The libmpv prefetch handoff of the next episode (BingePrefetchHandoff.swift). Main actor only.
+    private var bingePrefetch = MPVPrefetchHandoff<PlayerLoadToken>(capBytes: BingePrefetchConfig.capBytes(for: .current))
+    /// One end of file per load: the kept-open end synthesized from eof-reached and mpv's own END_FILE eof.
+    private var bingeEOFDedupe = MPVEOFDedupe<PlayerLoadToken>()
+    /// The request identity the last load wrote into mpv's options; a prefetch opens with it.
+    private var appliedRequestIdentity: PlayerMediaRequestIdentity.Identity?
+    /// The last `demuxer-max-bytes` any path asked for, before the prefetch clamp.
+    private var requestedDemuxerMaxBytes: String?
+    private var bingePrefetchCacheSampledAt: TimeInterval = 0
+    /// The load whose refused arm was already logged: a header refusal does not spend the arm, so the tick asks
+    /// again, and one line per load is enough.
+    private var bingePrefetchRefusalLogged: PlayerLoadToken?
+    private static let demuxerMaxBytesOption = "demuxer-max-bytes"
     /// The forward-cache cap (`demuxer-max-bytes`, option-string form) loadFile applied for the CURRENT
     /// file, so the paused-cache clamp can restore it on resume. nil until the first load.
     private var activeReadAheadCap: String?
@@ -1994,6 +2015,8 @@ final class MPVMetalViewController: PlatformViewController {
         mpv_observe_property(mpv, 0, MPVProperty.seekable, MPV_FORMAT_FLAG)
         mpv_observe_property(mpv, 0, MPVProperty.demuxerCacheTime, MPV_FORMAT_DOUBLE)
         mpv_observe_property(mpv, 0, MPVProperty.pause, MPV_FORMAT_FLAG)
+        // keep-open holds an armed file at its end without END_FILE; eof-reached is then its end of file.
+        mpv_observe_property(mpv, 0, "eof-reached", MPV_FORMAT_FLAG)
         mpv_observe_property(mpv, 0, MPVProperty.trackList, MPV_FORMAT_NONE)
         mpv_observe_property(mpv, 0, "vortx-owned-subtitle-state", MPV_FORMAT_NONE)
         // mpv gets a retained relay holding a WEAK controller reference, never the controller
@@ -2226,6 +2249,13 @@ final class MPVMetalViewController: PlatformViewController {
                 ? PlayerLoadDiagnostics.elapsedMs(fromNs: issue.uptimeNs, toNs: DispatchTime.now().uptimeNanoseconds)
                 : nil
         }
+        if let verdict = native.read({ $0.prefetchVerdict }), verdict.token == loadToken {
+            native.update { $0.prefetchVerdict = nil }
+            let label = BingePrefetchLabel.label(verdict.outcome, openMs: openMs)
+            BingeHandoff.recorder.notePrefetch(label, owner: loadToken)
+            DiagnosticsLog.log("binge", "prefetch verdict token=\(loadToken.diagnosticLabel) prefetch=\(label.rawValue) "
+                + "open=\(openMs.map(String.init) ?? "-")ms")
+        }
         BingeHandoff.recorder.mark(.loaded, owner: loadToken)
         let byteSeeks = MPVDemuxerCacheSnapshot.read(from: handle).integer("debug-byte-level-seeks")
         DiagnosticsLog.log("player", PlayerLoadDiagnostics.openStatsLine(
@@ -2261,6 +2291,7 @@ final class MPVMetalViewController: PlatformViewController {
         restoreFramePresentationCscale()
         #endif
         invalidateLoadToken()
+        resetBingePrefetch()
         NotificationCenter.default.removeObserver(self)
         pausedCacheClampWork?.cancel(); pausedCacheClampWork = nil
         cacheReadaheadRampGeneration &+= 1
@@ -2366,6 +2397,145 @@ final class MPVMetalViewController: PlatformViewController {
 
     func configureFinalTransport(addonURL: URL) {
         requestedFinalTransportOrigin = addonURL
+    }
+
+    // MARK: - Binge prefetch handoff (BingePrefetchHandoff.swift)
+
+    private var bingePrefetchCommands: MPVPrefetchCommandSink? {
+        mpv.map { MPVPrefetchCommands(handle: $0) }
+    }
+
+    /// The playing load could arm now (nothing armed, its one arm not spent). A cheap check for every tick.
+    var bingePrefetchCanArm: Bool {
+        guard mpv != nil, !startMuted, let owner = activeLoadToken else { return false }
+        return bingePrefetch.canArm(owner: owner)
+    }
+
+    /// The URL a same-URL replace would still adopt: the armed one, or one whose prefetch a disarm orphaned.
+    var bingePrefetchReusableURL: URL? {
+        (bingePrefetch.armed?.url ?? bingePrefetch.prefetchedURL).flatMap(URL.init(string:))
+    }
+
+    /// Appends the next episode's `url` for mpv to prefetch while the playing file ends, and keeps that file
+    /// open at its end so the app's own replace, not mpv, starts the next episode. Once per load; the caller
+    /// has already applied the arm gate. Refused when `headers` would send another request identity than the
+    /// one the prefetch opens with.
+    @discardableResult
+    func armBingePrefetch(url: URL, headers: [String: String]?) -> Bool {
+        guard mpv != nil, !startMuted, narratesLoadDiagnostics, let applied = appliedRequestIdentity,
+              let owner = callbackLoadToken(requiresLoadedFile: true), owner == activeLoadToken else { return false }
+        let matches = PlayerMediaRequestIdentity.identity(for: headers) == applied
+        guard let sink = bingePrefetchCommands else { return false }
+        let outcome = bingePrefetch.arm(owner: owner, url: url.absoluteString, requestIdentityMatches: matches,
+                                        sink: sink)
+        let target = "host=\(url.host?.lowercased() ?? "-") url=\(VXProbeRedaction.token("url", url.absoluteString))"
+        switch outcome {
+        case .armed(let entryID):
+            bingePrefetchCacheSampledAt = 0
+            DiagnosticsLog.log("binge", "prefetch armed token=\(owner.diagnosticLabel) entry=\(entryID) \(target)")
+            return true
+        case .refused(let reason):
+            if reason != "armed" && reason != "once" && bingePrefetchRefusalLogged != owner {
+                bingePrefetchRefusalLogged = owner
+                DiagnosticsLog.log("binge", "prefetch refused token=\(owner.diagnosticLabel) reason=\(reason) \(target)")
+            }
+            return false
+        }
+    }
+
+    /// A non-advance end of the arm (still watching, credits, sleep, exit, error). `owner` nil disarms any load.
+    func disarmBingePrefetch(owner: PlayerLoadToken?, reason: String) {
+        guard let sink = bingePrefetchCommands, bingePrefetch.disarm(owner: owner, sink: sink) else { return }
+        DiagnosticsLog.log("binge", "prefetch disarmed reason=\(reason) bounded=\(bingePrefetch.capLowered ? "Y" : "N")")
+    }
+
+    /// Called after every accepted replace, right after the loadfile command.
+    private func completeBingePrefetchReplace(url: String, owner: PlayerLoadToken) {
+        guard let sink = bingePrefetchCommands else { return }
+        let outcome = bingePrefetch.completeReplace(url: url, sink: sink)
+        bingePrefetchCacheSampledAt = 0
+        native.update { $0.prefetchVerdict = outcome == .notArmed ? nil : MPVPrefetchVerdict(token: owner, outcome: outcome) }
+        guard outcome != .notArmed else { return }
+        DiagnosticsLog.log("binge", "prefetch replace token=\(owner.diagnosticLabel) outcome=\(outcome)")
+    }
+
+    /// The core is gone, and every started prefetch with it.
+    private func resetBingePrefetch() {
+        bingePrefetch.reset()
+        requestedDemuxerMaxBytes = nil
+        native.update { $0.prefetchVerdict = nil }
+    }
+
+    /// End of file for the kept-open armed load. mpv sends no END_FILE for it, so this is its only end. If the
+    /// end cannot be accepted here, the arm is dropped so mpv's own END_FILE takes over instead of the file
+    /// staying parked at its end.
+    private func synthesizeKeptOpenEOF(owner: PlayerLoadToken, seekEvidence: MPVSeekSettlementEvidence?) {
+        guard MPVEOFDedupe<PlayerLoadToken>.synthesizes(eofReached: true, keptOpenOwner: bingePrefetch.armed?.owner,
+                                                        owner: owner),
+              activeLoadToken == owner, mpv != nil else { return }
+        guard acceptsCurrentTerminalSeekEvent(seekEvidence, owner: owner), claimEndOfFile(owner) else {
+            disarmBingePrefetch(owner: owner, reason: "eof-unaccepted")
+            return
+        }
+        DiagnosticsLog.log("binge", "prefetch kept-open end token=\(owner.diagnosticLabel)")
+        handleEndFileEOF(loadToken: owner, seekEvidence: seekEvidence)
+    }
+
+    private func claimEndOfFile(_ owner: PlayerLoadToken) -> Bool {
+        bingeEOFDedupe.claim(owner)
+    }
+
+    /// mpv started the appended entry itself (an error end, which keep-open does not hold). It is removed so
+    /// nothing plays that the app did not load; the app's own error handling continues for the old load.
+    private func removeUnexpectedPrefetchAdvance(entryID: Int64) {
+        guard let sink = bingePrefetchCommands,
+              let removed = bingePrefetch.unexpectedAdvance(startedEntryID: entryID) else { return }
+        _ = sink.removePrefetchEntry(id: removed)
+        _ = sink.setPrefetchOption("keep-open", "no")
+        _ = sink.setPrefetchOption("prefetch-playlist", "no")
+        DiagnosticsLog.log("binge", "prefetch entry started by mpv; removed entry=\(removed)")
+    }
+
+    /// At most once a second while armed: once the demuxer has read the playing file to its end, mpv starts the
+    /// prefetch, and the global cap drops to the prefetch cap so the two demuxers stay bounded.
+    private func observeBingePrefetchCache(owner: PlayerLoadToken) {
+        guard bingePrefetch.keepsOpen(owner: owner), !bingePrefetch.capLowered, let mpv else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - bingePrefetchCacheSampledAt >= 1 else { return }
+        bingePrefetchCacheSampledAt = now
+        let demuxerEOF = MPVDemuxerCacheSnapshot.read(from: mpv).flag("eof") == true
+        guard bingePrefetch.observeCache(owner: owner, demuxerEOF: demuxerEOF) == .lower else { return }
+        reapplyDemuxerMaxBytes()
+        DiagnosticsLog.log("binge", "prefetch started token=\(owner.diagnosticLabel) cap=\(bingePrefetch.capBytes)")
+    }
+
+    /// A seek before the cached range while the cap is held: the playing demuxer must read again, so its own cap
+    /// comes back. The next cache sample at its end lowers it again.
+    private func seekLeavesPrefetchCache(target: Double) {
+        guard bingePrefetch.capLowered, let mpv, target.isFinite else { return }
+        let start = MPVDemuxerCacheSnapshot.read(from: mpv).double("seekable-start")
+        guard target < (start ?? .infinity), bingePrefetch.observeSeekOutOfCache() == .restore else { return }
+        reapplyDemuxerMaxBytes()
+        DiagnosticsLog.log("binge", "prefetch cap restored for a seek out of cache")
+    }
+
+    /// Every runtime `demuxer-max-bytes` write. While a started prefetch can be reading, the value never exceeds
+    /// the prefetch cap (memory shed, pause clamp and their restores included).
+    private func writeDemuxerMaxBytes(_ requested: String) {
+        requestedDemuxerMaxBytes = requested
+        let value: String
+        if let bytes = MPVByteSize.parse(requested) {
+            let clamped = bingePrefetch.clamp(requestedBytes: bytes)
+            value = clamped == bytes ? requested : String(clamped)
+        } else {
+            value = bingePrefetch.capLowered ? String(bingePrefetch.capBytes) : requested
+        }
+        setString(Self.demuxerMaxBytesOption, value)
+    }
+
+    private func reapplyDemuxerMaxBytes() {
+        guard let requestedDemuxerMaxBytes else { return }
+        writeDemuxerMaxBytes(requestedDemuxerMaxBytes)
     }
 
     func ownsLoadResumeOrigin(seconds: Double) -> Bool {
@@ -2519,6 +2689,8 @@ final class MPVMetalViewController: PlatformViewController {
         }
         setString("user-agent", userAgent.isEmpty ? defaultUserAgent : userAgent)
         setString("referrer", referrer)
+        // The same split as above (pinned by PlayerMediaRequestIdentity's contract test); trailers never arm.
+        appliedRequestIdentity = usesGoogleVideo ? nil : PlayerMediaRequestIdentity.identity(for: headers)
         finishCacheFlushFlight(cacheFlushFlight.reset())
         loggedHardwareDecoderNegotiation = false
         audioOutputReceipts = []
@@ -2817,7 +2989,10 @@ final class MPVMetalViewController: PlatformViewController {
                 url: finalTransportOrigin ?? url, headers: headers, live: live, audioSidecar: audioSidecar
             )
             finishCacheFlushFlight(cacheFlushFlight.reset(), sampleLiveState: false)
-            mpv_set_property_string(mpv, "demuxer-max-bytes", appliedCap)
+            // The replace above already cleared mpv's playlist and adopted or abandoned any prefetch; only now do
+            // keep-open and the playlist prefetch go off, and the new file's cap follows unclamped.
+            completeBingePrefetchReplace(url: args[0], owner: issuedToken)
+            writeDemuxerMaxBytes(appliedCap)
             activeReadAheadCap = appliedCap
             baselineReadAheadCap = appliedCap
             // Pace the forward-cache fill for an offload-armed remote VOD: start cache-secs small and ramp to the
@@ -2870,7 +3045,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// Decode only the command result map promised by mpv for `loadfile`. The pure field selector lives in
     /// `PlayerLoadProvenanceState` so malformed and duplicate result cases are covered by the standalone
     /// callback-provenance contract without mirroring libmpv's threading behavior.
-    private static func returnedPlaylistEntryID(from result: mpv_node) -> Int64? {
+    fileprivate nonisolated static func returnedPlaylistEntryID(from result: mpv_node) -> Int64? {
         guard result.format == MPV_FORMAT_NODE_MAP,
               let list = result.u.list,
               list.pointee.num > 0,
@@ -3076,7 +3251,7 @@ final class MPVMetalViewController: PlatformViewController {
             if pausedCacheClamped {
                 pausedCacheClamped = false
                 if mpv != nil, let cap = activeReadAheadCap {
-                    setString("demuxer-max-bytes", cap)
+                    writeDemuxerMaxBytes(cap)
                     mpvLog.log("resumed: paused cache clamp released, demuxer-max-bytes back to \(cap, privacy: .public)")
                 }
             }
@@ -3148,7 +3323,7 @@ final class MPVMetalViewController: PlatformViewController {
             return
         }
         pausedCacheClamped = true
-        setString("demuxer-max-bytes", Self.clampedCacheCap)
+        writeDemuxerMaxBytes(Self.clampedCacheCap)
         let flushDisposition = flushDemuxerCachePreservingPosition(reason: .pausedCacheClamp)
         mpvLog.log("\(reason, privacy: .public): demuxer cache clamped to \(Self.clampedCacheCap, privacy: .public) until resume (\(self.cacheFlushDispositionReceipt(flushDisposition), privacy: .public))")
         DiagnosticsLog.log("player", "\(reason): mpv read-ahead clamped to \(Self.clampedCacheCap) until resume (\(cacheFlushDispositionReceipt(flushDisposition)))")
@@ -3414,7 +3589,7 @@ final class MPVMetalViewController: PlatformViewController {
             memoryCacheClamped = true
             activeReadAheadCap = String(newCapBytes)
             if !pausedCacheClamped {
-                setString("demuxer-max-bytes", String(newCapBytes))
+                writeDemuxerMaxBytes(String(newCapBytes))
             }
         }
         let flushDisposition: CacheFlushDisposition
@@ -3517,7 +3692,7 @@ final class MPVMetalViewController: PlatformViewController {
             // property (re-inflating a parked player's read-ahead is the jetsam case the paused clamp
             // exists to prevent); pausedStateChanged picks the raised budget up on resume.
             if !pausedCacheClamped {
-                setString("demuxer-max-bytes", restoredString)
+                writeDemuxerMaxBytes(restoredString)
             }
             // Re-arm the one-shot proactive clamp on EVERY rung, including partial ones: a raise that left
             // the shrink control disabled would be a control that cannot answer the pressure the raise
@@ -3549,7 +3724,7 @@ final class MPVMetalViewController: PlatformViewController {
         let targetString = String(target)
         activeReadAheadCap = targetString
         if !pausedCacheClamped {
-            setString("demuxer-max-bytes", targetString)
+            writeDemuxerMaxBytes(targetString)
         }
         let flushDisposition = flushDemuxerCachePreservingPosition(reason: .proactiveMemoryPressure)
         let targetMiB = target >> 20
@@ -4182,6 +4357,7 @@ final class MPVMetalViewController: PlatformViewController {
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
+        seekLeavesPrefetchCache(target: seconds)
         // Mark this as a USER seek so the disk-cache read-ahead ramp does not misread the keyframe re-decode drop
         // burst as fill starvation (#202). Marshalled on `queue` to serialize with the ramp step's read/clear.
         queue.async { [weak self] in self?.userSeekedSinceRampSample = true }
@@ -4312,6 +4488,7 @@ final class MPVMetalViewController: PlatformViewController {
         retirePendingTrailerPreparation()
         cancelCacheReanchorForExplicitSeek()
         supersedeSeekEOFRecoveryForExplicitSeek()
+        seekLeavesPrefetchCache(target: getDouble(MPVProperty.timePos) + seconds)
         // Mark this as a USER seek (the tvOS remote's directional hop routes here via hiddenSeek) so the disk-cache
         // read-ahead ramp does not misread the keyframe re-decode drop burst as fill starvation (#202). Marshalled
         // on `queue` to serialize with the ramp step's read/clear.
@@ -7274,6 +7451,7 @@ final class MPVMetalViewController: PlatformViewController {
                                                     callbackToken: loadToken,
                                                     activeToken: self.activeLoadToken
                                                   ) else { return }
+                                            self.observeBingePrefetchCache(owner: loadToken)
                                             #if canImport(UIKit)
                                             self.completeCacheFlushFlightRecovery(
                                                 owner: loadToken,
@@ -7328,6 +7506,16 @@ final class MPVMetalViewController: PlatformViewController {
                                 self.pausedStateChanged(paused)
                             }
                             #endif
+                        case "eof-reached":
+                            // Only an armed (kept-open) file turns this into its end of file; every other file
+                            // still ends through END_FILE.
+                            guard property.format == MPV_FORMAT_FLAG,
+                                  UnsafePointer<Int32>(OpaquePointer(property.data))?.pointee == 1,
+                                  let owner = self.callbackLoadToken(requiresLoadedFile: true) else { break }
+                            let evidence = self.seekSettlement.evidence(owner: owner, seeking: nil, eofReached: nil)
+                            DispatchQueue.main.async { [weak self] in
+                                self?.synthesizeKeptOpenEOF(owner: owner, seekEvidence: evidence)
+                            }
                         case MPVProperty.trackList, "vortx-owned-subtitle-state":
                             self.emit(propertyName, nil)
                         default: break
@@ -7403,6 +7591,10 @@ final class MPVMetalViewController: PlatformViewController {
                         let start = UnsafePointer<mpv_event_start_file>(OpaquePointer(data)).pointee
                         self.bindStartFile(entryID: start.playlist_entry_id)
                         self.narrateStartFile(entryID: start.playlist_entry_id)
+                        let startedEntryID = start.playlist_entry_id
+                        DispatchQueue.main.async { [weak self] in
+                            self?.removeUnexpectedPrefetchAdvance(entryID: startedEntryID)
+                        }
                     }
                 case MPV_EVENT_FILE_LOADED:
                     self.markActiveFileLoaded()
@@ -7520,7 +7712,8 @@ final class MPVMetalViewController: PlatformViewController {
                             }
                         } else if ef.reason == MPV_END_FILE_REASON_EOF {
                             DispatchQueue.main.async { [weak self] in
-                                guard let self, rawTerminalOwner == loadToken else { return }
+                                guard let self, rawTerminalOwner == loadToken,
+                                      self.claimEndOfFile(loadToken) else { return }
                                 self.handleEndFileEOF(loadToken: loadToken, seekEvidence: rawTerminalSeekEvidence)
                             }
                         }
@@ -7614,4 +7807,52 @@ final class MPVMetalViewController: PlatformViewController {
         }
     }
 
+}
+
+// MARK: - The libmpv commands of the binge prefetch handoff
+
+/// The handoff's libmpv commands on one core handle. libmpv's client API is thread-safe; the handoff state that
+/// decides them stays on the controller's main actor.
+private final class MPVPrefetchCommands: MPVPrefetchCommandSink {
+    private let handle: OpaquePointer
+
+    init(handle: OpaquePointer) {
+        self.handle = handle
+    }
+
+    func setPrefetchOption(_ name: String, _ value: String) -> Bool {
+        mpv_set_property_string(handle, name, value) >= 0
+    }
+
+    /// `loadfile <url> append`. The entry only gives mpv something to prefetch; the app never plays it.
+    func appendPrefetchEntry(_ url: String) -> Int64? {
+        var node = mpv_node()
+        let status = Self.withCArgs(["loadfile", url, "append"]) { mpv_command_ret(handle, &$0, &node) }
+        guard status >= 0 else { return nil }
+        defer { mpv_free_node_contents(&node) }
+        return MPVMetalViewController.returnedPlaylistEntryID(from: node)
+    }
+
+    /// `playlist-remove` takes an index, so the entry is found by its id; an entry already gone is not an error.
+    func removePrefetchEntry(id: Int64) -> Bool {
+        var count = Int64()
+        guard mpv_get_property(handle, "playlist-count", MPV_FORMAT_INT64, &count) >= 0,
+              count > 0, count <= 1_024 else { return false }
+        for index in 0..<count {
+            var entryID = Int64()
+            guard mpv_get_property(handle, "playlist/\(index)/id", MPV_FORMAT_INT64, &entryID) >= 0,
+                  entryID == id else { continue }
+            return Self.withCArgs(["playlist-remove", String(index)]) { mpv_command(handle, &$0) } >= 0
+        }
+        return false
+    }
+
+    private static func withCArgs(_ words: [String], _ body: (inout [UnsafePointer<CChar>?]) -> Int32) -> Int32 {
+        var cargs: [UnsafePointer<CChar>?] = words.map { UnsafePointer(strdup($0)) }
+        cargs.append(nil)
+        defer {
+            for pointer in cargs { if let pointer { free(UnsafeMutablePointer(mutating: pointer)) } }
+        }
+        return body(&cargs)
+    }
 }

@@ -2061,6 +2061,8 @@ struct PlayerScreen: View {
     @State private var warmedEpisodeID: String?      // next-episode source already warmed this episode (F6 preload)
     @State private var preparingEpisodeID: String?
     @State private var preparedEpisode: PlayerEpisodeStream?
+    /// What the libmpv prefetch handoff armed for the next episode, frozen until the advance opens it.
+    @State private var bingePrefetchArm: BingePrefetchArmRecord?
     /// Wall-clock time the retained value was prepared; consumption rejects it after thirty minutes.
     @State private var preparedEpisodeReadyAt: Date?
     @State private var preparedEpisodeSourceOwner: EpisodeSourceOwner?
@@ -4208,6 +4210,9 @@ struct PlayerScreen: View {
                         || (duration <= 0 && d >= PreparedEpisodeAttemptPolicy.durationlessStartSeconds)) {
                         warmNextIfNeeded()
                     }
+                    // In the last 150 s, once the next episode's URL has settled, let mpv open it while this
+                    // one ends, so the auto-advance adopts that open (BingePrefetchHandoff.swift).
+                    if assetSanityAccepted, !effectivelyLive { armBingePrefetchIfEligible(position: d) }
                 }
                 if hasStartedPlaying, observedAudioLanguage == nil, incomingEpisodeChoice == nil,
                    assetSanityAttempt.isAccepted(owner: event.loadToken) {
@@ -4495,6 +4500,15 @@ struct PlayerScreen: View {
                 srcProbe("endFileError IGNORED (live stream owns its own reconnect) reason=\((data as? String) ?? "-")")
             }
         case MPVProperty.endFileEof:
+            // Only the auto-advance below opens the armed prefetch. Every other way out of this end removes the
+            // appended entry before keep-open goes off, so mpv never plays what the app did not load.
+            var keepsBingePrefetch = false
+            defer {
+                if !keepsBingePrefetch {
+                    (coordinator.player as? MPVMetalViewController)?
+                        .disarmBingePrefetch(owner: loadToken, reason: "end-without-advance")
+                }
+            }
             if let loadToken, rejectPrematureEOFIfNeeded(loadToken: loadToken,
                 seekEOF: data as? SeekEOFRecoveryExhaustion) { return }
             let completionOnly: Bool
@@ -4595,6 +4609,7 @@ struct PlayerScreen: View {
                     presentStillWatching(pendingNext: allEpisodeRefs[i + 1].id)
                 } else {
                     BingeHandoff.recorder.armAtEOF()
+                    keepsBingePrefetch = true
                     goToEpisode(allEpisodeRefs[i + 1].id, autoAdvance: true)
                 }
             } else if hasNext, !skipEditActive {
@@ -8984,6 +8999,56 @@ struct PlayerScreen: View {
         return nil
     }
 
+    /// Arms the libmpv prefetch of the next episode (BingePrefetchHandoff.swift) on a tick whose end would
+    /// auto-advance to the prepared episode, once that episode's URL can no longer change before the advance.
+    /// The controller arms once per load and refuses another request identity.
+    private func armBingePrefetchIfEligible(position: Double) {
+        guard let mpv = coordinator.player as? MPVMetalViewController, mpv.bingePrefetchCanArm,
+              BingePrefetchConfig.isEnabled(platform: .current, feature: { RemoteConfig.snapshot.isFeatureOn($0, default: $1) }),
+              PreparedEpisodeAttemptPolicy.isTransportRefreshWindow(position: position, duration: duration),
+              canNextEpisode, let i = episodeIndex else { return }
+        let nextID = allEpisodeRefs[i + 1].id
+        let prepared = preparedEpisode?.meta.videoId == nextID ? preparedEpisode : nil
+        let finalEnabled = RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                             default: PreparedTransportPolicy.bakedDefault)
+        let refreshes = prepared.map {
+            finalEnabled && PreparedTransportPolicy.refreshesNearCredits(
+                url: $0.url, requestHeaders: $0.stream.requestHeaders, rawTorrent: $0.isRawTorrent)
+        } ?? false
+        // The same URL and headers loadIntoPlayer will hand libmpv at the advance.
+        let finalTransport = prepared.flatMap { value in
+            (value.stream.requestHeaders?.isEmpty ?? true)
+                ? PreparedTransportPolicy.adoptedURL(value.transport, episodeID: nextID, sourceURL: value.url,
+                                                     enabled: finalEnabled, now: Date())
+                : nil
+        }
+        let opened = prepared.map { value in
+            finalTransport.map { (url: $0, headers: nil) } ?? playback(for: value.url, headers: value.stream.requestHeaders)
+        }
+        let queueOwned = !skipEditActive
+            && (curMeta.map { PlaybackTitleQueue.shared.ownsActive(playbackQueueToken, meta: $0) } ?? false)
+        let advanceIdle = episodeAdvanceInFlightTarget == nil
+        let candidate = BingePrefetchArmCandidate(
+            enabled: true,
+            libmpvLane: true,
+            live: effectivelyLive,
+            inArmWindow: true,
+            autoplayAdvances: !sleepAtEpisodeEnd && !upNextSuppressed && !skipEditActive && !queueOwned
+                && !(downloadedPlayback != nil && isEpisodePlaybackContext) && !playbackExited,
+            stillWatchingDue: BingePrefetchArmGate.stillWatchingDue(
+                promptEnabled: stillWatchingPromptEnabled, consecutiveAutoAdvances: consecutiveAutoAdvances,
+                after: stillWatchingAfterEpisodes),
+            advanceInFlight: !advanceIdle,
+            transportSettled: nextEpisodeAttemptPolicy.isTransportSettled(
+                targetEpisodeID: nextID, retainedRefreshesTransport: refreshes),
+            url: opened?.url
+        )
+        guard BingePrefetchArmGate.hold(candidate) == nil, let prepared, let opened,
+              mpv.armBingePrefetch(url: opened.url, headers: opened.headers) else { return }
+        bingePrefetchArm = BingePrefetchArmRecord(episodeID: nextID, sourceURL: prepared.url,
+                                                  finalTransport: finalTransport)
+    }
+
     /// Prepare the next episode through a bounded retry policy. Playback ticks may call this repeatedly,
     /// but only one active attempt, two delayed retries, and one final credits attempt can be admitted. A
     /// ready value is re-warmed in place once in the late re-warm window and refreshed once it is thirty
@@ -9723,12 +9788,24 @@ struct PlayerScreen: View {
             let preserveQualityHop = origin == .languageRecovery && qualityFloorHopUsed
             // The final media URL the prepared warm captured, for exactly this episode and add-on link and
             // still fresh. libmpv opens it instead of replaying the add-on redirect; nil opens the add-on link.
-            let finalTransport = PreparedTransportPolicy.adoptedURL(
-                es.transport, episodeID: es.meta.videoId, sourceURL: es.url,
-                enabled: RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
-                                                           default: PreparedTransportPolicy.bakedDefault),
-                now: Date()
-            )
+            let adoptTransport = {
+                PreparedTransportPolicy.adoptedURL(
+                    es.transport, episodeID: es.meta.videoId, sourceURL: es.url,
+                    enabled: RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                               default: PreparedTransportPolicy.bakedDefault),
+                    now: Date()
+                )
+            }
+            // A prefetch armed for this episode and link opens exactly the URL it froze, even if a refresh landed
+            // since: any other URL would make mpv drop the open it already made.
+            let armedPrefetch = bingePrefetchArm.flatMap { record in
+                (coordinator.player as? MPVMetalViewController)?.bingePrefetchReusableURL == record.armedURL
+                    ? record : nil
+            }
+            let finalTransport = armedPrefetch.map {
+                $0.finalTransport(forEpisode: es.meta.videoId, sourceURL: es.url, adopt: adoptTransport)
+            } ?? adoptTransport()
+            bingePrefetchArm = nil
             if let transport = es.transport {
                 DiagnosticsLog.log("binge", "next prepare transport target=\(VXProbeRedaction.identityToken(es.meta.videoId)) adopt=\(finalTransport != nil ? "final" : "addon") host=\(transport.host)")
             }

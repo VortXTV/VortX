@@ -287,6 +287,15 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
     private(set) var rewarmRetry = PreparedEpisodeRewarmPolicy.RetryBudget()
     private var nextSequence = 0
 
+    /// The retained value's URL cannot change again before the advance: it is ready for `targetEpisodeID`, no
+    /// attempt runs or waits for a retry, no refresh is due, and the rewarm (and the near-credits refresh of a
+    /// link this policy refreshes) has run or can no longer run. The libmpv prefetch handoff arms only then, so
+    /// the URL it freezes is the one the advance opens.
+    func isTransportSettled(targetEpisodeID: String, retainedRefreshesTransport: Bool) -> Bool {
+        self.targetEpisodeID == targetEpisodeID && ready && activeAttempt == nil && rewarmRetry.retryAt == nil
+            && !refreshDue && transportRewarmSettled && (!retainedRefreshesTransport || transportRefreshSettled)
+    }
+
     static func isCommitted(position: Double, duration: Double) -> Bool {
         duration > 0
             ? position / duration >= halfwayFraction

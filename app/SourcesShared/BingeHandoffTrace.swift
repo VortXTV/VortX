@@ -65,7 +65,7 @@ enum BingeHandoffMark: String, Sendable, CaseIterable {
     case audio
 }
 
-/// Whether a prefetched next file was ready at the handoff. Nothing arms one yet.
+/// Whether the libmpv prefetch of the next file opened it (BingePrefetchHandoff.swift).
 enum BingeHandoffPrefetch: String, Sendable {
     case used
     case missed
@@ -144,6 +144,13 @@ struct BingeHandoffTimeline<Owner: Hashable & Sendable>: Sendable {
         return nil
     }
 
+    /// The controller's verdict on the prefetch for the load `owner`, once its open completed. Ignored for any
+    /// other load, so a stale verdict never labels the bound handoff.
+    mutating func notePrefetch(_ prefetch: BingeHandoffPrefetch, owner: Owner) {
+        guard eofAtMs != nil, !written, owner == self.owner || owner == stagedOwner else { return }
+        self.prefetch = prefetch
+    }
+
     /// The deadline of a lane that never marks audio. Writes what is known, once.
     mutating func finish(owner: Owner, label: String) -> String? {
         guard owner == self.owner, !written else { return nil }
@@ -194,6 +201,10 @@ final class BingeHandoffRecorder<Owner: Hashable & Sendable>: @unchecked Sendabl
         let now = nowMs()
         let name = label(owner)
         if let line = locked({ $0.mark(mark, owner: owner, nowMs: now, label: name) }) { emit(line) }
+    }
+
+    func notePrefetch(_ prefetch: BingeHandoffPrefetch, owner: Owner) {
+        locked { $0.notePrefetch(prefetch, owner: owner) }
     }
 
     func finish(owner: Owner) {

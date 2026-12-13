@@ -412,6 +412,12 @@ object RemoteConfigDefaults {
     // The binge final transport (Apple RemoteConfig `bingeFinalTransport`): a prepared next episode opens the
     // final media URL its probe captured instead of re-resolving the add-on link. Baked ON; a remote false stops it.
     const val FEATURE_BINGE_FINAL_TRANSPORT = true
+    // The libmpv prefetch handoff (Apple RemoteConfig `bingePrefetchHandoff`, BingePrefetchHandoff.swift): the next
+    // episode is opened by mpv's playlist prefetch while the current one ends, and the advance's same-URL replace
+    // adopts that open. Android has no handoff yet: MpvPlayer would need keep-open, the appended entry, the
+    // eof-reached end of file and the arm-aware cap ported first, so nothing reads this key on Android today. It
+    // is pinned here, baked OFF, so the key stays one name on every platform when the port lands.
+    const val FEATURE_BINGE_PREFETCH_HANDOFF = false
 
     // --- Trickplay capture params (Apple RemoteConfigDefaults.captureIntervalSecs / trickplay*). ---
     const val CAPTURE_INTERVAL_SECS = 10

@@ -176,6 +176,9 @@ struct SeekEOFReloadSource { let url:URL; let headers:[String:String]?; let live
     let defaultBackBufferCap="24MiB"
     func finishCacheFlushFlight(_ value:Int,sampleLiveState:Bool) {}
     func armDiskCacheReadaheadRamp() {}
+    // Binge prefetch collaborators: nothing is armed in this fixture, so the cap writes through unclamped.
+    func completeBingePrefetchReplace(url:String,owner:PlayerLoadToken) {}
+    func writeDemuxerMaxBytes(_ requested:String) { setString("demuxer-max-bytes",requested) }
     func checkError(_ status:Int32) { precondition(status>=0) }
     func getString(_ name:String)->String? { if case let .scalar(value)?=NativePort.shared.values[name] { return value }; return nil }
     private func setString(_ name:String,_ value:String) {
