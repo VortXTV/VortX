@@ -341,7 +341,13 @@ object ThemeFile {
             notes.add("webCssTooLarge")
             return null
         }
+        // Cleaning can make the styles longer (a < in quotes becomes \3c, one in a built in image %3C, and open quotes
+        // get closed), so the cap applies to what is kept too. That keeps every theme VortX writes out well under 64 KB.
         val cleaned = ThemeCss.sanitize(raw.value)
+        if (utf8Length(cleaned.css) > MAX_WEB_CSS_BYTES) {
+            notes.add("webCssTooLarge")
+            return null
+        }
         cleaned.notes.forEach { notes.add(it) }
         return cleaned.css.ifEmpty { null }
     }

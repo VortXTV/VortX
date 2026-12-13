@@ -109,8 +109,10 @@ class ThemeFileTest {
             if (expect.has("canonical")) assertEquals("$name: canonical", expect.getString("canonical"), ThemeFile.encode(result.theme))
             // Written out by VortX and read again, a theme stays under the file cap, is unchanged and has nothing to say.
             val written = ThemeFile.encode(result.theme)
-            assertTrue("$name: written out within the file cap", written.toByteArray(Charsets.UTF_8).size <= ThemeFile.MAX_FILE_BYTES)
-            assertEquals("$name: reads back unchanged", ThemeFileResult.Accepted(result.theme, emptyList()), ThemeFile.validate(written))
+            val writtenBytes = written.toByteArray(Charsets.UTF_8).size
+            assertTrue("$name: written out within the file cap", writtenBytes <= ThemeFile.MAX_FILE_BYTES)
+            assertEquals("$name: reads back unchanged", ThemeFileResult.Accepted(result.theme, emptyList()),
+                ThemeFile.validate(written))
         }
     }
 
@@ -135,7 +137,8 @@ class ThemeFileTest {
         val input = JSONObject(case.getJSONObject("input").toString())
         if (case.has("pad")) {
             val pad = case.getJSONObject("pad")
-            input.put(pad.getString("key"), pad.optString("before") + pad.getString("char").repeat(pad.getInt("count")) + pad.optString("after"))
+            val run = pad.getString("char").repeat(pad.getInt("count"))
+            input.put(pad.getString("key"), pad.optString("before") + run + pad.optString("after"))
         }
         return ThemeFile.validate(input.toString())
     }

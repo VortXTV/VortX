@@ -326,7 +326,13 @@ function readWebCss(root: JsonObject, notes: Notes): string | undefined {
     notes.add("webCssTooLarge");
     return undefined;
   }
+  // Cleaning can make the styles longer (a < in quotes becomes \3c, one in a built in image %3C, and open quotes get
+  // closed), so the cap applies to what is kept too. That keeps every theme VortX writes out well under 64 KB.
   const cleaned = sanitizeWebCss(raw);
+  if (utf8Length(cleaned.css) > THEME_LIMITS.maxWebCssBytes) {
+    notes.add("webCssTooLarge");
+    return undefined;
+  }
   cleaned.notes.forEach((code) => notes.add(code));
   return cleaned.css || undefined;
 }

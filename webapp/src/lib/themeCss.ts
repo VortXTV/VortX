@@ -298,7 +298,8 @@ class Cleaner {
   }
 }
 
-/** Clean one theme's custom web styles. The caller has already checked the 16 KB size cap. */
+/** Clean one theme's custom web styles. The result can be longer than the input, so the caller checks the 16 KB size
+ *  cap on both. */
 export function sanitizeWebCss(input: string): WebCssResult {
   const flags = new Set<WebCssNote>();
   const css = new Cleaner(normalise(input, flags), flags).run();

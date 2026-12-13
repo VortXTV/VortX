@@ -48,7 +48,10 @@ object ThemeCss {
     private val FUNCTION_SET = ALLOWED_FUNCTIONS.toSet()
     private val DATA_PREFIXES = ALLOWED_DATA_IMAGES.flatMap { listOf("data:image/$it;", "data:image/$it,") }
 
-    /** Clean one theme's custom web styles. The caller has already checked the 16 KB size cap. */
+    /**
+     * Clean one theme's custom web styles. The result can be longer than the input, so the caller checks the 16 KB size
+     * cap on both.
+     */
     fun sanitize(input: String): Result {
         val flags = mutableSetOf<String>()
         val css = Cleaner(normalise(input, flags), flags).run()

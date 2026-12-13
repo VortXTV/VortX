@@ -46,7 +46,8 @@ enum ThemeCSS {
         [Array("data:image/\($0);".utf16), Array("data:image/\($0),".utf16)]
     }
 
-    /// Clean one theme's custom web styles. The caller has already checked the 16 KB size cap.
+    /// Clean one theme's custom web styles. The result can be longer than the input, so the caller checks the 16 KB size
+    /// cap on both.
     static func sanitize(_ input: String) -> (css: String, notes: [String]) {
         var flags = Set<String>()
         var cleaner = Cleaner(units: normalise(input, flags: &flags))
