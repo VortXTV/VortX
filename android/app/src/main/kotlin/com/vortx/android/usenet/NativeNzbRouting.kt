@@ -106,6 +106,7 @@ internal object NativeNzbRouting {
         /** Why the encrypted store could not supply every enabled login, if any. */
         savedLoginBlock: UsenetLoginBlock? = null,
         protectedLocal: Boolean = false,
+        allLocalRoutes: Boolean = true,
     ): NativeNzbPlayback? {
         var retained: NativeNzbPlayback? = null
         var transferred = false
@@ -115,7 +116,7 @@ internal object NativeNzbRouting {
                 require(urls.isNotEmpty()) { "NZB mirrors are missing" }
                 val addon = NativeNzbInputs.eligibleServers(addonServers)
                 val saved = NativeNzbInputs.eligibleServers(savedServers)
-                val complete = savedLoginBlock == null && addon.size == addonServers.size && saved.size == savedServers.size
+                val complete = allLocalRoutes && savedLoginBlock == null && addon.size == addonServers.size && saved.size == savedServers.size
                 val cloudOnly = complete && addonServers.isEmpty() && savedServers.isEmpty()
                 coroutineScope {
                     val work = async {

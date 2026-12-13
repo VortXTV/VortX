@@ -188,6 +188,41 @@ class NativeNzbSourcesTest {
         nzbSourceAggregator = source.aggregator(), sessionProvider = session,
     )
 
+    @Test fun addonRouteAuthorityIsBoundToTheExactPublishedInstallationAndRawNzb() = runBlocking {
+        val hash = "a".repeat(40)
+        val nzbHash = "b".repeat(32)
+        val transport = Transport().apply {
+            contentOverride = { request, _ ->
+                if (request.getString("resource") != "stream") null
+                else JSONObject().put("streams", JSONArray()
+                    .put(JSONObject().put("name", "Same").put("infoHash", hash)
+                        .put("sources", JSONArray().put("usenethash:" + nzbHash))
+                        .put("nzbUrl", "https://index.invalid/episode.nzb"))
+                    .put(JSONObject().put("name", "Torrent").put("infoHash", hash)))
+            }
+        }
+        open(transport, addonCount = 2).use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            val management = repo.addonManagementSnapshot().getOrThrow()
+            val slots = management.addons.map { repo.usenetRouteSlot(management, it) }
+            assertEquals(2, slots.filterNotNull().distinct().size)
+            val groups = repo.streams(MediaType.MOVIE, "tt123456", null).getOrThrow()
+            val sources = groups.flatMap { it.streams }.filter { it.isUsenet }
+            assertEquals(2, sources.size)
+            // The torrent cache probe and decorator only see the torrent hash on the actual torrent.
+            assertTrue(sources.all { it.infoHash == null && it.usenetKnownHash == nzbHash })
+            val torrents = groups.flatMap { it.streams }.filter { it.isTorrent }
+            assertEquals(listOf(hash, hash), torrents.map { it.infoHash })
+            assertEquals(slots.toSet(), sources.map { it.sourceInstallation?.usenetRouteSlot }.toSet())
+            val row = sources.first()
+            assertTrue(repo.resolve(row, null).isSuccess)
+            assertTrue(repo.resolve(row.copy(sourceInstallation = null), null).isFailure)
+            assertTrue(repo.resolve(row.copy(sourceInstallation = sources.last().sourceInstallation), null).isFailure)
+            assertTrue(repo.resolve(row.copy(usenetServers = listOf("nntps://other.invalid:563/4")), null).isFailure)
+            assertTrue(repo.resolve(row.copy(nzbUrl = "https://other.invalid/file"), null).isFailure)
+        }
+    }
+
     @Test fun downloadPreparationIsIsolatedCannotBeAdoptedAndRetiresOnOwnerABA() = runBlocking {
         for (type in listOf(MediaType.MOVIE, MediaType.SERIES)) {
             val episode = if (type == MediaType.SERIES) Episode("tt123456:1:2", "Second", 1, 2) else null

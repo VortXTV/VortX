@@ -56,7 +56,11 @@ class AddonsViewModel(
     private var pendingHealthUrls: List<String>? = null
     private var activeHealthUrls: List<String>? = null
     private var everLoaded = false
-    private var managementSnapshot: AddonManagementSnapshot? = null
+    private val _management = MutableStateFlow<AddonManagementSnapshot?>(null)
+    internal val routeManagement = _management.asStateFlow()
+    private var managementSnapshot: AddonManagementSnapshot?
+        get() = _management.value
+        set(value) { _management.value = value }
     private var managementGeneration = 0L
     private var visibilityOperation: Any? = null
     private val _loadingManagement = MutableStateFlow(true)
@@ -311,6 +315,18 @@ class AddonsViewModel(
         val force: Boolean,
         val retryWhenRateLimited: Boolean = false,
     )
+
+    /** A dialog retained across a viewer or installation change cannot edit the new viewer's slot. */
+    internal fun withUsenetRouteSlot(snapshot: AddonManagementSnapshot, addon: InstalledAddon,
+        action: (String) -> Boolean): Boolean {
+        if (managementSnapshot !== snapshot) return false
+        val native = repo as? com.vortx.android.engine.NativeCatalogRepository ?: return false
+        val slot = native.usenetRouteSlot(snapshot, addon) ?: return false
+        var accepted = false
+        return snapshot.publishIfCurrent {
+            if (managementSnapshot === snapshot) accepted = action(slot)
+        } && accepted
+    }
 
     /// Change the profile that produced this row, retaining its original Session/revision through
     /// queued IO and acknowledgment. Disabled add-ons remain in management and installed state;

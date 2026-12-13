@@ -69,6 +69,15 @@ class CredentialBackupRulesTest {
         assertTrue(file in excludes(xml, parentTag = "device-transfer"))
     }
 
+    @Test
+    fun localAddonRouteRulesNeverTravelInOsBackupOrTransfer() {
+        val directory = com.vortx.android.usenet.AddonUsenetStore.DIRECTORY
+        val xml = readXml("data_extraction_rules.xml")
+        assertTrue(directory in excludes(readXml("backup_rules.xml"), "full-backup-content", "file"))
+        assertTrue(directory in excludes(xml, "cloud-backup", "file"))
+        assertTrue(directory in excludes(xml, "device-transfer", "file"))
+    }
+
     private fun readXml(name: String): Element {
         val candidates = listOf(
             File("src/main/res/xml/$name"),
@@ -80,7 +89,7 @@ class CredentialBackupRulesTest {
         return DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file).documentElement
     }
 
-    private fun excludes(root: Element, parentTag: String): Set<String> {
+    private fun excludes(root: Element, parentTag: String, domain: String = "sharedpref"): Set<String> {
         val parents =
             if (root.tagName == parentTag) listOf(root) else {
                 val nodes = root.getElementsByTagName(parentTag)
@@ -89,7 +98,7 @@ class CredentialBackupRulesTest {
         return parents.flatMap { parent ->
             val nodes = parent.getElementsByTagName("exclude")
             (0 until nodes.length).mapNotNull { nodes.item(it) as? Element }
-        }.filter { it.getAttribute("domain") == "sharedpref" }
+        }.filter { it.getAttribute("domain") == domain }
             .map { it.getAttribute("path") }
             .filter { it.startsWith("vortx_") }
             .toSet()

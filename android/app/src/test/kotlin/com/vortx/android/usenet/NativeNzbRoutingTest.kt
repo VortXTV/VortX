@@ -312,6 +312,26 @@ class NativeNzbRoutingTest {
         }
     }
 
+    @Test fun omittedConfiguredRouteNeverTurnsACacheMissOrCoveredFailureIntoPaidAuthority() = withExplicitPlay {
+        for (cached in listOf(null, setOf(mirrors.first()))) for (remaining in listOf(emptyList(), saved)) {
+            var cloudCalls = 0
+            val result = NativeNzbRouting.resolve(mirrors, emptyList(), remaining, cached, true, isCurrent = { true },
+                allLocalRoutes = false,
+                local = { _, providers ->
+                    assertEquals(saved, providers)
+                    throw engineFailure()
+                },
+                torBox = { _, allowCreate ->
+                    cloudCalls++
+                    assertFalse(allowCreate)
+                    "https://cloud.invalid/existing"
+                },
+                claimFallbackCreate = { error("a partial plan cannot claim a creation") })
+            assertEquals(1, cloudCalls)
+            assertEquals("https://cloud.invalid/existing", result?.url)
+        }
+    }
+
     @Test fun `addon then saved are complete ordered arrays and cloud is last`() = runBlocking {
         val calls = mutableListOf<List<String>>()
         val result = NativeNzbRouting.resolve(mirrors, addon, saved, null, true, isCurrent = { true },

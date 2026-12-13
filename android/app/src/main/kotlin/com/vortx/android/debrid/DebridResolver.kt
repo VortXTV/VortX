@@ -1,6 +1,8 @@
 package com.vortx.android.debrid
 
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.usenet.AddonUsenetSelection
+import kotlin.coroutines.EmptyCoroutineContext
 import android.util.Log
 import com.vortx.android.integrations.ProviderSubmissionReceipt
 import com.vortx.android.integrations.NativeProviderAccess
@@ -64,6 +66,7 @@ class ProviderRenewal internal constructor(
     internal val usenet: Boolean, internal val hash: String, internal val episode: DebridResolver.Episode?,
     internal val index: Int?, internal val pattern: String?, internal val transfer: Int,
     internal val file: DebridResolver.DebridFile,
+    internal val addonSelection: AddonUsenetSelection? = null,
 ) : AbstractCoroutineContextElement(Key) {
     internal companion object Key : CoroutineContext.Key<ProviderRenewal>
 }
@@ -326,7 +329,8 @@ internal class DebridResolver(
     private suspend fun retainAdmission(owner: DebridOwnerToken, revision: Long) {
         val source = currentCoroutineContext()[ProviderSource] ?: return
         val store = keys
-        source.admission = { store.isCurrent(owner) && store.currentCredentialRevision() == revision }
+        val routes = currentCoroutineContext()[AddonUsenetSelection]
+        source.admission = { routes?.admitsCloud() != false && store.isCurrent(owner) && store.currentCredentialRevision() == revision }
     }
 
     private suspend fun rememberPlaying(owner: DebridOwnerToken, usenet: Boolean, hash: String,
@@ -336,22 +340,29 @@ internal class DebridResolver(
         val profile = source.profile ?: return
         val revision = context[ProviderCredential]?.snapshot?.revision ?: return
         if (usenet) retainAdmission(owner, revision)
-        source.renewal = ProviderRenewal(owner, revision, profile, usenet, hash, episode, index, pattern, id, file)
+        source.renewal = ProviderRenewal(owner, revision, profile, usenet, hash, episode, index, pattern, id, file,
+            if (usenet) context[AddonUsenetSelection] else null)
     }
 
     /** A player retry cannot adopt a replacement transfer simply because its release hash also matches. */
     suspend fun renewPlaying(proof: ProviderRenewal, usenet: Boolean, hashes: List<String>,
-                             episode: Episode?, index: Int?, pattern: String?): String {
+                             episode: Episode?, index: Int?, pattern: String?, addonSlot: String? = null): String {
         val source = currentCoroutineContext()[ProviderSource] ?: throw DebridException.OwnerChanged
+        val routes = proof.addonSelection
+        if (routes?.slot != addonSlot || routes?.admitsCloud() == false) throw DebridException.OwnerChanged
         if (!source.current() || source.profile != proof.profile || proof.usenet != usenet ||
             hashes.none { it.equals(proof.hash, true) } || episode != proof.episode ||
             index != proof.index || pattern != proof.pattern) throw DebridException.OwnerChanged
         val snapshot = credential(DebridService.TOR_BOX, proof.owner)
         if (snapshot.revision != proof.revision) throw DebridException.OwnerChanged
-        retainAdmission(proof.owner, proof.revision)
-        if (!usenet) return reresolveLink(DebridService.TOR_BOX, proof.hash, proof.transfer, proof.file.id,
-            index, episode, proof.owner, proof.revision, proof.file)
-        return withContext(Dispatchers.IO + ProviderCredential(DebridService.TOR_BOX, snapshot)) {
+        if (!usenet) {
+            retainAdmission(proof.owner, proof.revision)
+            return reresolveLink(DebridService.TOR_BOX, proof.hash, proof.transfer, proof.file.id,
+                index, episode, proof.owner, proof.revision, proof.file)
+        }
+        return withContext(Dispatchers.IO + ProviderCredential(DebridService.TOR_BOX, snapshot) +
+            (routes ?: EmptyCoroutineContext)) {
+            retainAdmission(proof.owner, proof.revision)
             val item = requestForOwner(proof.owner) { usenetItem(usenetBase, snapshot.key, proof.transfer, proof.hash) }
             val files = usenetLook(item, null).files ?: throw DebridException.NotReady
             if (pickUsenetFile(files.filter { it.id == proof.file.id }, pattern, index, episode) != proof.file) throw DebridException.NoMatchingFile
@@ -1074,11 +1085,13 @@ internal class DebridResolver(
          * the job, so the next play of the same release continues it.
          */
         wait: TorBoxUsenetWait? = null,
+        addonSelection: AddonUsenetSelection? = null,
         /** Runs once TorBox acknowledged a create, so a caller can spend the one fallback download it claimed. */
         onCreateAcknowledged: () -> Unit = {},
         onCreateIssued: () -> Unit = {},
     ): String = withContext(Dispatchers.IO + ProviderCredential(DebridService.TOR_BOX,
-        keys.credentialSnapshot(DebridService.TOR_BOX))) {
+        keys.credentialSnapshot(DebridService.TOR_BOX)) + (addonSelection ?: EmptyCoroutineContext)) {
+        if (addonSelection?.admitsCloud() == false) throw DebridException.OwnerChanged
         if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
         val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridException.NoKey
         if (!keys.isCurrent(owner)) throw DebridException.OwnerChanged
@@ -1618,6 +1631,7 @@ internal class DebridResolver(
         if (credential != null && keys.credentialSnapshot(credential.service) != credential.snapshot)
             throw DebridException.OwnerChanged
         if (context[ProviderPlay]?.current?.invoke() == false ||
+            context[AddonUsenetSelection]?.admitsCloud() == false ||
             context[ProviderSource]?.current?.invoke() == false) throw DebridException.OwnerChanged
     }
 
@@ -1740,6 +1754,7 @@ internal class DebridResolver(
                 if (!cont.isActive) return@Runnable
                 val outcome = runCatching {
                     if (cont.context[ProviderPlay]?.current?.invoke() == false ||
+                        cont.context[AddonUsenetSelection]?.admitsCloud() == false ||
                         cont.context[ProviderSource]?.current?.invoke() == false ||
                         (credential != null && keys.credentialSnapshot(credential.service) != credential.snapshot))
                         throw DebridException.OwnerChanged

@@ -667,7 +667,8 @@ class DetailViewModel(
     private val debridKeys = DebridKeys(app)
     // The TorBox waits this page began for tapped NZB rows (set up before any play can start).
     private val torBoxWaits = DetailTorBoxWaits()
-    private val debrid = DebridCoordinator(DebridResolver(debridKeys), debridKeys)
+    private val usenetRoutes = com.vortx.android.usenet.AddonUsenetStore.instance(app)
+    private val debrid = DebridCoordinator(DebridResolver(debridKeys), debridKeys, addonRoutes = usenetRoutes)
     private val torbox = TorBoxSearchSource(debridKeys)
     private val singularity = SourceIndexServeSource()
     private val communityJs = CommunityJsProviderSource(app)
@@ -2236,8 +2237,11 @@ class DetailViewModel(
                 return
             }
         } else null
+        val tappedRoutes = source.sourceInstallation?.usenetRouteSlot?.takeIf { manualPick && source.isUsenet }
+            ?.let(usenetRoutes::witness)
         val resolveLease = playbackResolveFence.begin(request) {
-            (manualDetail == null || manualDetail.supplementalEpisodes.any { it == manualEpisode }) &&
+            tappedRoutes?.invoke() != false &&
+                (manualDetail == null || manualDetail.supplementalEpisodes.any { it == manualEpisode }) &&
                 selection?.accepts(source) != false && (randomAdmission == null || acceptsRandomEpisodePlayback(randomAdmission)) &&
                 preparedAdmission?.invoke(publishedClass) != false
         }
@@ -2257,8 +2261,10 @@ class DetailViewModel(
                     BingeCandidates.firstPlayable(candidates, instantOnly) { candidate ->
                         // Only the tapped row carries the manual permission; a fallback row resolves as an automatic pick.
                         resolvePlaybackChoice(playAdmission.takeIf { candidate === source }) {
-                            if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)
-                            else resolveForOwner(candidate, episode, actionOwner)
+                            withTappedRoutes(source, tappedRoutes) {
+                                if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)
+                                else resolveForOwner(candidate, episode, actionOwner)
+                            }
                         }
                     }
                 } ?: (source to Result.failure(IllegalStateException("Could not start this source.")))
@@ -3059,6 +3065,18 @@ class DetailViewModel(
         return kotlinx.coroutines.withContext(preference) { action() }
     }
 
+    private suspend fun withTappedRoutes(
+        source: StreamSource, current: (() -> Boolean)?, resolve: suspend () -> Result<Playable>,
+    ): Result<Playable> {
+        if (current == null) return resolve()
+        val slot = checkNotNull(source.sourceInstallation?.usenetRouteSlot)
+        val tapped = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { usenetRoutes.capture(slot) }
+        if (!current() || tapped == null || !tapped.current()) {
+            return Result.failure(IllegalStateException("Check this add-on’s Usenet routes and select the source again."))
+        }
+        return kotlinx.coroutines.withContext(tapped) { resolve() }
+    }
+
     private suspend fun resolveForOwner(
         source: StreamSource,
         episode: Episode?,
@@ -3092,7 +3110,10 @@ class DetailViewModel(
     private suspend fun beginTorBoxWait(source: StreamSource, owner: DebridOwnerToken?) =
         torBoxWaits.begin(source, owner?.let(com.vortx.android.debrid.TorBoxUsenetWaitBoard::ownerTag)) {
             owner != null && kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                debridKeys.isConfigured(DebridService.TOR_BOX, owner)
+                val slot = source.sourceInstallation?.usenetRouteSlot
+                val tapped = currentCoroutineContext()[com.vortx.android.usenet.AddonUsenetSelection]
+                (slot == null || tapped?.let { it.slot == slot && it.admitsCloud() } == true) &&
+                    debridKeys.isConfigured(DebridService.TOR_BOX, owner)
             }
         }
 

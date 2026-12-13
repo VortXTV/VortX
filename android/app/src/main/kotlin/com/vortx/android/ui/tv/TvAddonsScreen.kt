@@ -235,6 +235,7 @@ internal fun TvAddonsScreen(
                             moveFocus = moveFocus,
                             moveFocusSequence = moveFocusSequence,
                         )
+                        if (canManageAddons) com.vortx.android.ui.screens.AddonUsenetRouteAction(viewModel, addon, tv = true)
                     }
                 }
             }

@@ -306,6 +306,7 @@ fun AddonsScreen(
                                 visibilityChanging = changingVisibility == addon.transportUrl,
                                 visibilityMessage = visibilityMessages[addon.transportUrl],
                             )
+                            if (canManageAddons) AddonUsenetRouteAction(viewModel, addon, tv = false)
                         }
                     }
                 }

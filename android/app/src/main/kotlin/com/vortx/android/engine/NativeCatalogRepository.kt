@@ -4,6 +4,7 @@ import com.vortx.android.mediaserver.MediaServerSelection
 import com.vortx.android.mediaserver.MediaServerRepository
 
 import com.vortx.android.model.SourceInstallation
+import com.vortx.android.usenet.AddonUsenetStore
 
 import com.vortx.android.downloads.playableDownloadResumeMs
 import com.vortx.android.downloads.DownloadedPlaybackPolicy
@@ -214,7 +215,8 @@ internal class NativeCatalogRepository(
                                         val admit: (() -> Boolean) -> Boolean)
     private val durableWatchReceipts = java.util.IdentityHashMap<DurableWatchedPlaybackReceipt, DurableWatchProof>()
     private class SourceBinding(val owner: VortxNativeOwner, @Volatile var context: PlaybackContext,
-        val pooled: NativeSourceIndexBinding? = null, val server: MediaServerSelection? = null)
+        val pooled: NativeSourceIndexBinding? = null, val server: MediaServerSelection? = null,
+        val usenet: StreamSource? = null)
     private sealed interface StreamEvent {
         data class Providers(val update: NativeProviderUpdate, val ticket: java.util.UUID,
             val accepted: CompletableDeferred<Unit>) : StreamEvent
@@ -1362,7 +1364,21 @@ internal class NativeCatalogRepository(
             // indexer query. Wait for this request's identity-checked, parental-approved metadata.
             if (currentDetail != null) approvedSearch = nativeNzbSearch(currentDetail, type, id, episodeId)
             val parsed = EngineState.parseStreamGroups(projection, episodeId ?: id)
-            val rawGroups = if (!context.downloadOnly) parsed else parsed.mapNotNull { group ->
+            val rawGroups = if (!context.downloadOnly) parsed.map { group ->
+                if (group.streams.none { it.isUsenet }) group else {
+                    // Unattributed NZBs have no route authority. An NZB carrying a torrent hash must
+                    // never join torrent cache probes, cache decoration or torrent contributions.
+                    val installed = addons.singleOrNull { it.transportUrl == group.base } != null
+                    group.copy(streams = group.streams.mapNotNull { row ->
+                        when {
+                            !row.isUsenet -> row
+                            !installed -> null
+                            row.infoHash != null -> row.copy(infoHash = null)
+                            else -> row
+                        }
+                    })
+                }
+            } else parsed.mapNotNull { group ->
                 val files = group.streams.filter { DownloadReplacement.matchesMetadata(it, checkNotNull(currentDetail),
                     context.episode, downloadYear) }
                 if (files.isEmpty()) null else group.copy(streams = files)
@@ -1406,7 +1422,9 @@ internal class NativeCatalogRepository(
                 }
                 groups.map { group ->
                     val installation = if (group.base.isBlank()) null else addons.singleOrNull { it.transportUrl == group.base }
-                        ?.let { installations.getOrPut(it.id) { SourceInstallation() } }
+                        ?.let { addon -> installations.getOrPut(addon.id) {
+                            SourceInstallation(AddonUsenetStore.slot(read.owner, addon.id))
+                        } }
                     group.copy(streams = group.streams.map { source ->
                         // A later partial must not revoke the source token already being resolved.
                         val poolBinding = if (group.base == com.vortx.android.singularity.SourceIndexClient.GROUP_ID)
@@ -1416,6 +1434,7 @@ internal class NativeCatalogRepository(
                         } else null
                         val tokenKey = if (server != null) listOf("repository-server", server)
                         else if (poolBinding != null) listOf("repository-pool", source.id)
+                        else if (source.isUsenet) listOf("repository-usenet", installation, source)
                         else listOf(installation, source.addon, source.id, source.fileIdx, source.fileMustInclude,
                             source.videoHash, source.videoSize, source.filename, source.bingeGroup, source.url, source.infoHash)
                         val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
@@ -1423,7 +1442,10 @@ internal class NativeCatalogRepository(
                             PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
                             selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
                             PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
-                        val binding = context.bindings.getOrPut(token) { SourceBinding(read.owner, playbackContext, poolBinding, server) }
+                        val binding = context.bindings.getOrPut(token) {
+                            SourceBinding(read.owner, playbackContext, poolBinding, server,
+                                source.takeIf { it.isUsenet }?.copy(sourceInstallation = installation))
+                        }
                         if (poolBinding != null) context.poolTokens += token
                         check(binding.owner == read.owner && binding.context.identityKey == playbackContext.identityKey) { "Native source identity changed" }
                         // Metadata may arrive after this stream. Enrich the stable binding, never replace its
@@ -1858,6 +1880,15 @@ internal class NativeCatalogRepository(
         }
         return AddonManagementSnapshot(installedAddonRows(read), authority, publication)
     }
+    /** Reuse the exact installed transport and native viewer from the displayed management snapshot.
+     * The caller must use snapshot.publishIfCurrent for both reading and changing the device setting. */
+    internal fun usenetRouteSlot(snapshot: AddonManagementSnapshot, addon: InstalledAddon): String? {
+        val authority = snapshot.visibilityOwner as? AddonManagementOwner ?: return null
+        if (authority.issuer !== this ||
+            snapshot.addons.singleOrNull { it.transportUrl == addon.transportUrl } != addon) return null
+        return AddonUsenetStore.slot(authority.owner, VortxResourceAddon.fromTransportUrl(addon.transportUrl).id)
+    }
+
     override suspend fun addonManagementSnapshot() = attempt {
         val session = addonSession()
         session.withCurrentRead { read -> addonManagementSnapshot(session, read) }
@@ -2162,6 +2193,14 @@ internal class NativeCatalogRepository(
         val sourceCurrent = { try { session.owned(read.owner) { requireCurrent(); true } } catch (_: Exception) { false } }
         val playable = try {
             val server = binding?.server
+            if (binding?.usenet != null || source.isUsenet) {
+                val original = checkNotNull(binding?.usenet) { "Usenet installation expired" }
+                check(source.isUsenet && original.sourceInstallation === source.sourceInstallation &&
+                    original.id == source.id && original.usenetUrls == source.usenetUrls &&
+                    original.usenetServers == source.usenetServers && original.usenetKnownHash == source.usenetKnownHash &&
+                    original.fileIdx == source.fileIdx && original.fileMustInclude == source.fileMustInclude &&
+                    original.url == source.url) { "Usenet installation changed" }
+            }
             check((server != null) == source.isMediaServer) { "Server source binding mismatch" }
             if (server != null) {
                 val lifetime = NativePlaybackLifetime(sessionProvider, session, read.owner)
