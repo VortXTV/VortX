@@ -8,6 +8,7 @@ import com.vortx.android.engine.withBingeTransport
 import com.vortx.android.sources.SeriesSourceSticky
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
+import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.CancellationException
@@ -604,7 +605,7 @@ internal fun completePlayerSourceSwitch(
             } else {
                 resolution.automaticSelection = pending.automatic
                 val replacement = resolution.playable
-                    .atSourceSwitchPosition(latestPositionMs)
+                    .atSourceSwitchPosition(latestPositionMs, state.playable)
                     .copy(
                         userForcedSource = !pending.automatic,
                         bingeQualityFloor = if (pending.automatic) {
@@ -770,8 +771,13 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
     }
 }
 
-/** The replacement resumes exactly where the outgoing engine is when its resolution is accepted. */
-internal fun Playable.atSourceSwitchPosition(positionMs: Long): Playable =
-    copy(startPositionMs = positionMs.coerceAtLeast(0L))
+/** Preserve the live offset within an edition. A different cut may have a different timeline. */
+internal fun Playable.atSourceSwitchPosition(positionMs: Long, outgoing: Playable? = null): Playable {
+    val from = outgoing?.playbackLease as? MediaServerPlayback
+    val to = playbackLease as? MediaServerPlayback
+    val sameTimeline = (from == null && to == null) ||
+        (from?.editionHandle != null && from.editionHandle == to?.editionHandle)
+    return copy(startPositionMs = if (sameTimeline) positionMs.coerceAtLeast(0L) else 0L)
+}
 
 private const val SOURCE_LABEL_LIMIT = 72

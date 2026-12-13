@@ -205,98 +205,111 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
     private val serverId: UUID = config.id
     private val serverName: String = config.displayName
 
-    override suspend fun findByImdb(providerId: String, season: Int?, episode: Int?): MediaServerHit? {
-        val q = providerQuery(providerId) ?: return null
-        if (season == null || episode == null) {
-            val items = queryItems(
-                "Recursive" to "true",
-                "IncludeItemTypes" to "Movie,Episode",
-                "Fields" to "ProviderIds,Path,MediaSources",
-                "AnyProviderIdEquals" to q.equals,
-                "Limit" to "50",
-            )
-            val match = items.firstOrNull(q.verify) ?: return null
-            return hit(match)
-        }
-        val seriesItems = queryItems(
+    override suspend fun editionsByImdb(providerId: String, season: Int?, episode: Int?,
+        onMiss: suspend () -> List<MediaServerHit>): List<MediaServerHit> {
+        val q = providerQuery(providerId) ?: return onMiss()
+        val series = season != null && episode != null
+        val matches = queryItems(
             "Recursive" to "true",
-            "IncludeItemTypes" to "Series",
-            "Fields" to "ProviderIds",
+            "IncludeItemTypes" to if (series) "Series" else "Movie",
+            "Fields" to if (series) "ProviderIds" else "ProviderIds,Path,MediaSources,MediaStreams",
             "AnyProviderIdEquals" to q.equals,
             "Limit" to "50",
-        )
-        val series = seriesItems.firstOrNull(q.verify) ?: return null
-        return episode(series.id, season, episode)
+        ).filter { q.matches(it, allowAbsent = false) }
+        if (matches.isEmpty()) return onMiss()
+        if (season == null || episode == null) return editions(matches.filter {
+            it.type == null || it.type.equals("Movie", true)
+        })
+        val show = matches.singleOrNull { it.type.equals("Series", true) } ?: return emptyList()
+        return episode(show.id, season, episode)
     }
 
-    override suspend fun findByTitle(title: String, year: Int?, season: Int?, episode: Int?): MediaServerHit? {
+    override suspend fun editionsByTitle(title: String, year: Int?, season: Int?, episode: Int?,
+        requestedId: String?): List<MediaServerHit> {
         val term = title.trim()
-        if (term.isEmpty()) return null
-        if (season == null || episode == null) {
-            val params = mutableListOf(
-                "Recursive" to "true",
-                "IncludeItemTypes" to "Movie",
-                "Fields" to "ProviderIds,Path,MediaSources",
-                "SearchTerm" to term,
-                "Limit" to "20",
-            )
-            if (year != null) params += "Years" to year.toString()
-            val items = queryItems(*params.toTypedArray())
-            val match = items.firstOrNull() ?: return null // SearchTerm is server-ranked; take the top
-            return hit(match)
-        }
+        if (term.isEmpty()) return emptyList()
+        val series = season != null && episode != null
+        val type = if (series) "Series" else "Movie"
         val params = mutableListOf(
             "Recursive" to "true",
-            "IncludeItemTypes" to "Series",
-            "Fields" to "ProviderIds",
+            "IncludeItemTypes" to type,
+            "Fields" to if (series) "ProviderIds" else "ProviderIds,Path,MediaSources,MediaStreams",
             "SearchTerm" to term,
             "Limit" to "20",
         )
         if (year != null) params += "Years" to year.toString()
-        val seriesItems = queryItems(*params.toTypedArray())
-        val series = seriesItems.firstOrNull() ?: return null
-        return episode(series.id, season, episode)
+        val expected = requestedId?.let(::providerQuery)
+        val match = queryItems(*params.toTypedArray()).singleOrNull {
+            expected?.matches(it, allowAbsent = true) != false &&
+                it.name?.trim().equals(term, true) && it.type.equals(type, true) && (year == null || it.year == year)
+        } ?: return emptyList()
+        return if (season == null || episode == null) editions(listOf(match))
+            else episode(match.id, season, episode)
     }
 
-    private suspend fun episode(seriesId: String, season: Int, episode: Int): MediaServerHit? {
+    private suspend fun episode(seriesId: String, season: Int, episode: Int): List<MediaServerHit> {
         val items = queryItems(
             "ParentId" to seriesId,
             "Recursive" to "true",
             "IncludeItemTypes" to "Episode",
-            "Fields" to "ProviderIds,Path,MediaSources",
+            "Fields" to "ProviderIds,Path,MediaSources,MediaStreams",
             "Limit" to "1000",
-        )
-        val best = items
-            .mapNotNull { item ->
-                val s = MediaServerResolve.episodeMatchScore(item.parentIndex, item.index, season, episode)
-                if (s > 0) item to s else null
-            }
-            .maxByOrNull { it.second }?.first ?: return null
-        return hit(best)
+        ).filter { it.type.equals("Episode", true) }
+        val scores = items.groupBy { MediaServerResolve.episodeMatchScore(it.parentIndex, it.index, season, episode) }
+        return editions(scores[2] ?: listOfNotNull(scores[1]?.singleOrNull()))
     }
 
-    // MARK: Hit assembly
+    private fun editions(items: List<Item>): List<MediaServerHit> {
+        val uniqueItems = items.groupBy { it.id }.values.mapNotNull { it.singleOrNull() }
+        val hits = uniqueItems.flatMap { item ->
+            item.mediaSources.groupBy { it.serverId("Id") }.values.mapNotNull { versions ->
+                versions.singleOrNull()?.let { hit(item, it) }
+            }
+        }
+        return orderedEditions(hits, items.size > 1)
+    }
 
-    private fun hit(item: Item): MediaServerHit? {
-        val source = item.mediaSources.firstOrNull()
-        val container = source?.container
-        val resolution = source?.videoHeight
-        val url = streamUrl(item.id, source?.id, container) ?: return null
-        val coarseType = if (item.type.equals("episode", ignoreCase = true)) "episode" else "movie"
-        val fileName = serverFileLabel(source?.path)?.takeUnless { it.contains(apiKey) }
+    private fun hit(item: Item, source: JSONObject): MediaServerHit? {
+        val id = (source.opt("Id") as? String)?.takeIf { it == source.serverId("Id") } ?: return null
+        if (!source.singleServerPart() ||
+            (!source.isNull("SupportsDirectPlay") && source.opt("SupportsDirectPlay") != true) ||
+            (!source.isNull("RequiresOpening") && source.opt("RequiresOpening") != false)) return null
+        val container = (source.opt("Container") as? String).serverText(apiKey)
+        val url = streamUrl(item.id, id, container) ?: return null
+        val streams = source.optJSONArray("MediaStreams")
+        val video = (0 until (streams?.length() ?: 0)).mapNotNull { streams?.optJSONObject(it) }
+            .singleOrNull { it.optString("Type").equals("Video", true) && it.opt("IsExternal") != true }
+        val width = video?.serverDimension("Width")
+        val height = video?.serverDimension("Height")
+        val range = (video?.opt("VideoRangeType") as? String).serverText(apiKey)
+            ?: (video?.opt("VideoRange") as? String).serverText(apiKey)
         return MediaServerHit(
             kind = kind,
             itemId = item.id,
-            name = item.name?.takeUnless { it.contains(apiKey) } ?: "Server file",
-            type = coarseType,
+            name = item.name.serverText(apiKey) ?: "Server file",
+            type = if (item.type.equals("episode", true)) "episode" else "movie",
             container = container,
-            resolution = resolution,
+            resolution = serverResolution(width, height),
             streamUrl = url,
             serverId = serverId,
-            serverName = serverName,
-            sizeBytes = source?.size,
-            fileName = fileName,
-            mediaSourceId = source?.id,
+            serverName = serverName.serverText(apiKey) ?: "My Server",
+            sizeBytes = source.serverAmount("Size"),
+            fileName = serverFileLabel(source.opt("Path") as? String).serverText(apiKey),
+            mediaSourceId = id,
+            editionId = id,
+            partId = id,
+            mediaSourceCount = item.sourceCount,
+            editionLabel = (source.opt("Name") as? String).serverText(apiKey),
+            hasAlternateCuts = id != item.id,
+            width = width,
+            height = height,
+            videoRange = range,
+            videoProfile = (video?.opt("Profile") as? String).serverText(apiKey),
+            bitrate = source.serverAmount("Bitrate"),
+            durationMs = source.serverAmount("RunTimeTicks")?.div(10000)?.takeIf { it > 0L },
+            canDownload = if (!source.isNull("CanDownload") && source.opt("CanDownload") != true)
+                false else item.canDownload,
+            itemVersion = item.etag,
         )
     }
 
@@ -341,69 +354,48 @@ internal class JellyfinProvider(private val config: MediaServerConfig,
         val parentIndex: Int?,
         val index: Int?,
         val providerIds: Map<String, String>,
-        val mediaSources: List<Source>,
-    )
-
-    private data class Source(
-        val id: String?,
-        val container: String?,
-        val path: String?,
-        val size: Long?,
-        val videoHeight: Int?,
+        val year: Int?,
+        val sourceCount: Int,
+        val mediaSources: List<JSONObject>,
+        val canDownload: Boolean?,
+        val etag: String?,
     )
 
     private fun parseItem(o: JSONObject): Item? {
-        val id = (o.opt("Id") as? String)?.takeIf { it.isNotBlank() } ?: return null
+        val id = (o.opt("Id") as? String)?.takeIf { it == o.serverId("Id") } ?: return null
         val providerIds = o.optJSONObject("ProviderIds")?.let { p ->
             p.keys().asSequence().associateWith { p.optString(it) }
         } ?: emptyMap()
-        val sources = o.optJSONArray("MediaSources")?.let { arr ->
-            (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(::parseSource) }
-        } ?: emptyList()
+        val sources = o.optJSONArray("MediaSources")
+        val direct = o.singleServerPart() && (o.isNull("PlayAccess") || o.opt("PlayAccess") == "Full") &&
+            (o.isNull("SupportsDirectPlay") || o.opt("SupportsDirectPlay") == true)
         return Item(
             id = id,
-            name = o.optString("Name").takeIf { it.isNotEmpty() },
-            type = o.optString("Type").takeIf { it.isNotEmpty() },
-            parentIndex = o.optIntOrNull("ParentIndexNumber"),
-            index = o.optIntOrNull("IndexNumber"),
+            name = o.opt("Name") as? String,
+            type = o.opt("Type") as? String,
+            parentIndex = o.serverIndex("ParentIndexNumber"),
+            index = o.serverIndex("IndexNumber"),
             providerIds = providerIds,
-            mediaSources = sources,
+            year = o.serverIndex("ProductionYear"),
+            sourceCount = sources?.length() ?: 0,
+            mediaSources = if (direct && sources != null)
+                (0 until sources.length()).mapNotNull { sources.optJSONObject(it) } else emptyList(),
+            canDownload = o.opt("CanDownload") as? Boolean,
+            etag = if (kind == MediaServerKind.JELLYFIN) (o.opt("Etag") as? String)?.takeIf { it.isNotBlank() } else null,
         )
     }
 
-    private fun parseSource(o: JSONObject): Source {
-        val height = o.optJSONArray("MediaStreams")?.let { streams ->
-            (0 until streams.length())
-                .mapNotNull { streams.optJSONObject(it) }
-                .firstOrNull { it.optString("Type").equals("Video", ignoreCase = true) }
-                ?.optIntOrNull("Height")
+    private fun providerQuery(id: String): ProviderQuery? =
+        MediaServerResolve.parseImdb(id)?.let { ProviderQuery("imdb", it) }
+            ?: MediaServerResolve.parseTmdb(id)?.let { ProviderQuery("tmdb", it) }
+
+    private class ProviderQuery(val key: String, val expected: String) {
+        val equals = "$key.$expected"
+        fun matches(item: Item, allowAbsent: Boolean): Boolean {
+            val values = item.providerIds.filterKeys { it.equals(key, ignoreCase = true) }.values
+            return if (values.isEmpty()) allowAbsent else values.all { it == expected }
         }
-        return Source(
-            id = o.optString("Id").takeIf { it.isNotEmpty() },
-            container = o.optString("Container").takeIf { it.isNotEmpty() },
-            path = o.optString("Path").takeIf { it.isNotEmpty() },
-            size = o.optLongOrNull("Size"),
-            videoHeight = height,
-        )
     }
-
-    private fun providerId(item: Item, key: String): String? =
-        item.providerIds.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
-
-    /// Parse a VortX detail id into the Jellyfin `AnyProviderIdEquals` value + a client-side verifier (the
-    /// server filter has a known whole-library bug). Supports imdb (`tt...`) and tmdb (`tmdb:123`).
-    private fun providerQuery(id: String): ProviderQuery? {
-        val s = id.trim()
-        if (s.startsWith("tt")) return ProviderQuery("imdb.$s") { providerId(it, "imdb") == s }
-        if (s.startsWith("tmdb:")) {
-            val n = s.removePrefix("tmdb:")
-            if (n.isEmpty()) return null
-            return ProviderQuery("tmdb.$n") { providerId(it, "tmdb") == n }
-        }
-        return null
-    }
-
-    private inner class ProviderQuery(val equals: String, val verify: (Item) -> Boolean)
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 }

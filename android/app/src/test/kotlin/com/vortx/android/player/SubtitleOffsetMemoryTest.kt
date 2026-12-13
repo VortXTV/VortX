@@ -352,7 +352,7 @@ class SubtitleOffsetMemoryTest {
             chromeRequirements.all(chrome::contains) &&
             switching.substringBefore("val replacement = resolution.playable").trimEnd().endsWith(selectionAssignment) &&
             replacement == """
-                .atSourceSwitchPosition(latestPositionMs)
+                .atSourceSwitchPosition(latestPositionMs, state.playable)
                 .copy(
                     $forcedSourceAssignment,
                     bingeQualityFloor = if (pending.automatic) {

@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.mediaserver.MediaServerOriginal
 import com.vortx.android.mediaserver.MediaServerSelection
 import com.vortx.android.mediaserver.MediaServerRepository
 
@@ -1288,11 +1289,12 @@ internal class NativeCatalogRepository(
             lookup(detail.id, episode?.season, episode?.episode, detail.name, detail.releaseInfo?.take(4)?.toIntOrNull())
         else emptyList()
         check(context.isCurrent()) { "Media server owner changed" }
-        sourceUpdates(context, servers = selections).collect { emit(it) }
+        sourceUpdates(context, servers = selections, serverEpisode = episode).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
     private fun sourceUpdates(context: SourceContext, shown: MetaDetail? = null,
-                              servers: List<MediaServerSelection> = emptyList()): Flow<StreamLoadUpdate> = flow {
+                              servers: List<MediaServerSelection> = emptyList(),
+                              serverEpisode: Episode? = null): Flow<StreamLoadUpdate> = flow {
         synchronized(this@NativeCatalogRepository) {
             check(!context.started && !context.closed) { "Native source consumer already used" }
             context.started = true
@@ -1376,7 +1378,9 @@ internal class NativeCatalogRepository(
             val selectedEpisode = detail?.videos?.find { it.id == episodeId }
             val indexerGroups = if (nzbSourceAggregator?.isAdmitted(direct, coroutine.isActive) == true) direct.groups else emptyList()
             val pooled = context.poolResult?.takeIf { it.isCurrent(context.poolTarget) }
-            val serverRows = servers.filter { it.current() }.map { StreamGroup(it.row.addon, listOf(it.row)) }
+            val serverRows = servers.filter { it.current() }.groupBy { it.row.vortxProvider }.values.map { versions ->
+                StreamGroup(versions.first().row.addon, versions.map { it.row })
+            }
             val combined = mergeNzbGroups(rawGroups, indexerGroups) + (pooled?.groups() ?: emptyList()) + serverRows
             val groups = if (parental(read)) combined.map { group -> group.copy(streams = group.streams.filter {
                 StreamRanking.passesUserFilters(it, com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT.copy(isKids = true))
@@ -1419,9 +1423,10 @@ internal class NativeCatalogRepository(
                         else listOf(installation, source.addon, source.id, source.fileIdx, source.fileMustInclude,
                             source.videoHash, source.videoSize, source.filename, source.bingeGroup, source.url, source.infoHash)
                         val token = tokens.getOrPut(tokenKey) { java.util.UUID.randomUUID().toString() }
+                        val boundEpisode = if (server != null) serverEpisode else selectedEpisode
                         val playbackContext = PlaybackContext(
                             PlaybackContext.Owner(read.owner.profileID, true), id, episodeId ?: id, type.id,
-                            selectedEpisode?.season, selectedEpisode?.episode, detail?.name ?: id, detail?.poster,
+                            boundEpisode?.season, boundEpisode?.episode, detail?.name ?: id, detail?.poster,
                             PlaybackContext.Provenance(source.addon, source.quality, false, null, null), nativeSessionRevision = read.owner.revision)
                         val binding = context.bindings.getOrPut(token) { SourceBinding(read.owner, playbackContext, poolBinding, server) }
                         if (poolBinding != null) context.poolTokens += token
@@ -2118,6 +2123,26 @@ internal class NativeCatalogRepository(
             }
         } }
     } }.getOrDefault(false)
+    /** A download candidate may only come from the exact, still-published foreground version.
+     * It supplies metadata to a separate authorisation check, never a playback URL to the downloader. */
+    internal fun serverOriginal(source: StreamSource, episode: Episode?): MediaServerOriginal? {
+        val token = source.nativePlaybackToken ?: return null
+        val context = synchronized(this) { foregroundSources } ?: return null
+        val binding = synchronized(this) { context.bindings[token] } ?: return null
+        val server = binding.server ?: return null
+        val identity = binding.context
+        if (context.prepared || context.downloadOnly || binding.owner != context.read.owner ||
+            identity.contentId != context.id || identity.videoId != (episode?.id ?: context.id) ||
+            identity.season != episode?.season || identity.episode != episode?.episode ||
+            (context.type == MediaType.SERIES) != (episode != null)) return null
+        return server.originalDownload(source) {
+            context.isCurrent() && synchronized(this) {
+                foregroundSources === context && context.bindings[token] === binding &&
+                    context.latestGroups.any { source in it.streams }
+            }
+        }
+    }
+
     override suspend fun resolve(source: StreamSource, episode: Episode?): Result<Playable> =
         resolveForeground(source, episode, permitsUsenetFallbackCreate = false)
     override suspend fun resolveForDownload(source: StreamSource, episode: Episode?): Result<Playable> =
@@ -2132,6 +2157,13 @@ internal class NativeCatalogRepository(
         check(binding != null && binding.owner == read.owner) { "Native source selection expired; reload sources" }
         check(binding.pooled == null || binding.pooled.accepts(source, context?.poolTarget)) { "Pooled source admission expired" }
         check(episode == null || episode.id == binding.context.videoId) { "Native episode selection changed" }
+        if (binding.server != null) {
+            val target = binding.context
+            check((target.type == MediaType.SERIES.id) == (episode != null) &&
+                target.season == episode?.season && target.episode == episode?.episode) {
+                "Server episode changed. Reload sources."
+            }
+        }
         if (context?.prepared == false && context.episode != null)
             check(episode == context.episode) { "Episode selection changed" }
         resolveOwned(session, read, source, episode, binding, context,
@@ -2164,6 +2196,7 @@ internal class NativeCatalogRepository(
             val server = binding?.server
             check((server != null) == source.isMediaServer) { "Server source binding mismatch" }
             if (server != null) {
+                check(!download) { "Server downloads require separate permission." }
                 val lifetime = NativePlaybackLifetime(sessionProvider, session, read.owner)
                 server.resolve(source, lifetime::retained)
             } else com.vortx.android.debrid.withProviderSource(sourceCurrent, read.owner.profileID) {
@@ -2184,7 +2217,8 @@ internal class NativeCatalogRepository(
             check(playable.providerIsCurrent()) { "Provider changed" }
             return session.owned(read.owner) {
                 requireCurrent()
-                if (binding == null) playable else {
+                // Title history has no edition witness. Never seek a different cut to that offset.
+                if (binding == null || binding.server?.requiresEditionResume == true) playable else {
                     val resume = session.resolve(JSONObject().put("kind", "resume_point").put("id", binding.context.videoId), read.owner)
                     check(resume.getString("kind") == "resume_point") { "Native resume projection unavailable" }
                     playable.copy(startPositionMs = resume.optJSONObject("resume")?.getLong("offsetMs") ?: 0L)

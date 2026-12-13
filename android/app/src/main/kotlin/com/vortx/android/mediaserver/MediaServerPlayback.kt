@@ -41,6 +41,8 @@ internal class MediaServerPlayback(
     private val refusal: (Int) -> Unit,
     private val calls: Call.Factory = MediaServerHttp.client,
     private val kind: MediaServerKind? = null,
+    // Opaque file identity for in-process switches only. Never inferred from a title or URL.
+    val editionHandle: String? = null,
 ) : AutoCloseable {
     @Volatile private var lastIssue: ServerPlaybackIssue? = null
     val issue: ServerPlaybackIssue? get() = if (closed) null else lastIssue

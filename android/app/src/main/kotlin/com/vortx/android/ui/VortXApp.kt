@@ -110,6 +110,7 @@ import com.vortx.android.downloads.DownloadedContinueWatchingResult
 import com.vortx.android.downloads.refreshDownloadedPlaybackAdmission
 import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.atSourceSwitchPosition
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.BingePrefetchConfig
@@ -1568,7 +1569,7 @@ fun VortXApp(
                                 // choice: mark it userForcedSource so the player lets it play
                                 // instead of condemning it again (the never-poison gates stay on).
                                 playing = if (manualSourcePick) {
-                                    pb.playable.copy(userForcedSource = true, startPositionMs = retryResumePositionMs.coerceAtLeast(0L))
+                                    pb.playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)
                                 } else {
                                     pb.playable
                                 }

@@ -431,15 +431,11 @@ object MediaServerRepository {
                     async {
                         try {
                             if (!current() || sp.id in refused.value) return@async null
-                            var hit = if (detailId.isNotEmpty()) {
-                                sp.provider.findByImdb(detailId, season, episode)
-                            } else {
-                                null
+                            sp.provider.editionsByImdb(detailId, season, episode) {
+                                if (title.isNotEmpty() && current() && sp.id !in refused.value)
+                                    sp.provider.editionsByTitle(title, year, season, episode, detailId)
+                                else emptyList()
                             }
-                            if (hit == null && title.isNotEmpty() && current() && sp.id !in refused.value) {
-                                hit = sp.provider.findByTitle(title, year, season, episode)
-                            }
-                            hit
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: MediaServerProviderException.AuthFailed) {
@@ -452,7 +448,7 @@ object MediaServerRepository {
                             null // fail soft: a flaky/unreachable server never breaks the others
                         }
                     }
-                }.awaitAll().filterNotNull()
+                }.awaitAll().filterNotNull().flatten()
             }
             if (!current()) return@withContext emptyList()
             val latest = providerState
@@ -465,7 +461,8 @@ object MediaServerRepository {
                 val config = configs.configs.singleOrNull { it.id == hit.serverId && it.kind == hit.kind }
                     ?: return@mapNotNull null
                 if (hit.serverId in refused.value) return@mapNotNull null
-                MediaServerSelection(config, hit,
+                val version = if (hits.size > 1) hit.copy(hasAlternateCuts = true) else hit
+                MediaServerSelection(config, version,
                     current = { current() && hit.serverId !in refused.value },
                     refusal = { refused(hit.serverId, snapshot.generation, viewer, it) })
             }
@@ -496,15 +493,23 @@ object MediaServerRepository {
             add("Direct Play")
             add("Media3 only · private server login")
             hit.container?.takeIf { it.isNotEmpty() }?.let { add(it) }
-            hit.sizeBytes?.let { add(byteSize(it)) }
+            hit.sizeBytes?.takeIf { it > 0 }?.let { add(byteSize(it)) }
+            hit.videoRange?.let { add(it) }
+            hit.videoProfile?.let { add(it) }
+            if (hit.hasAlternateCuts) add("Resume needs a matching version")
         }
         // The file name carries remux/HDR/codec tags the ranker parses; the resolution feeds its quality
         // label. Stable identity deliberately excludes the locator, credential and human labels.
-        val title = serverFileLabel(hit.fileName) ?: serverFileLabel(hit.name) ?: "Server file"
+        val file = serverFileLabel(hit.fileName) ?: serverFileLabel(hit.name) ?: "Server file"
+        val title = listOfNotNull(hit.editionLabel?.takeUnless { it == file }, file).joinToString(" · ")
+        val legacyId = "${hit.serverId}\u0000${hit.itemId}\u0000${hit.mediaSourceId.orEmpty()}"
+        // Jellyfin and Emby already included the media-source id. Plex needs both Media and Part.
+        val identity = if (hit.kind == MediaServerKind.PLEX && hit.editionId != null)
+            "$legacyId\u0000${hit.editionId}\u0000${hit.partId}" else legacyId
         val quality = hit.resolution?.let { "${it}p" }
         return StreamSource(
             id = "server-${hit.kind.wire}-" + UUID.nameUUIDFromBytes(
-                "${hit.serverId}\u0000${hit.itemId}\u0000${hit.mediaSourceId.orEmpty()}".toByteArray()
+                identity.toByteArray()
             ),
             addon = hit.serverName.ifEmpty { "My Server" },
             title = title,

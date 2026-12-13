@@ -46,6 +46,7 @@ import com.vortx.android.downloads.DownloadStore
 import com.vortx.android.downloads.continueWatchingDownloadTarget
 import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.VortXApplication
+import com.vortx.android.player.atSourceSwitchPosition
 import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueueToken
 import com.vortx.android.player.queue.PlaybackQueueAcceptedTarget
@@ -741,7 +742,7 @@ fun TvApp(
                         playerVm.clearPlayback()
                         retryingSource = false
                         playing = if (manualSourcePick) {
-                            state.playable.copy(userForcedSource = true, startPositionMs = retryResumePositionMs.coerceAtLeast(0L))
+                            state.playable.atSourceSwitchPosition(retryResumePositionMs, playable).copy(userForcedSource = true)
                         } else state.playable
                         manualSourcePick = false
                     }
