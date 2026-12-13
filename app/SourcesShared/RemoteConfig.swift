@@ -275,8 +275,11 @@ struct RemoteConfigData: Decodable {
         // The libmpv prefetch handoff: the next episode opens while the current one ends
         // (BingePrefetchHandoff.swift). Baked ON for Mac, iPhone and iPad and OFF for Apple TV
         // (BingePrefetchConfig.bakedDefault); a remote value turns it on or off per fleet without a build.
-        // Android reads the same key and has no handoff yet.
+        // Android reads its own key (bingePrefetchHandoffAndroid), so this one never turns it on.
         let bingePrefetchHandoff: Bool?
+        // Ambient screen (AmbientIdle.remoteFeature). Baked ON (the viewer still has to turn ambient on in
+        // Settings); a remote false stops it on every Apple TV without a build. Android reads the same key.
+        let ambientScreen: Bool?
     }
     struct Player: Decodable {
         struct ReadAhead: Decodable {
@@ -1107,6 +1110,7 @@ actor RemoteConfig {
             put("topShelfSpotlight", f.topShelfSpotlight)
             put("bingeFinalTransport", f.bingeFinalTransport)
             put("bingePrefetchHandoff", f.bingePrefetchHandoff)
+            put("ambientScreen", f.ambientScreen)
         }
 
         return ResolvedConfig(

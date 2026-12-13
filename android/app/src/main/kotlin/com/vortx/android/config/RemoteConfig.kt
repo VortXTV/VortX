@@ -404,6 +404,10 @@ object RemoteConfigDefaults {
     const val FEATURE_SUBTITLE_UPLOAD = true       // pooled-subtitle upload (wave-5)
     const val FEATURE_LANGUAGE_INDEX = true       // audio/sub language availability read + contribute (wave-5)
     const val FEATURE_LANGUAGE_INDEX_CONTRIBUTE = true // language-index contribute (wave-5)
+
+    /** Remote names of the two language index switches, the same keys Apple reads (`features.languageIndex`). */
+    const val FEATURE_LANGUAGE_INDEX_KEY = "languageIndex"
+    const val FEATURE_LANGUAGE_INDEX_CONTRIBUTE_KEY = "languageIndexContribute"
     const val FEATURE_LOCALIZED_METADATA = true   // localized metadata (wave-5)
     const val FEATURE_SOURCE_INDEX = true         // Singularity community source-index hoard + serve (wave-5)
     // Community JavaScript providers are an explicit opt-in on BOTH axes. A missing/failed remote
@@ -412,10 +416,12 @@ object RemoteConfigDefaults {
     // The binge final transport (Apple RemoteConfig `bingeFinalTransport`): a prepared next episode opens the
     // final media URL its probe captured instead of re-resolving the add-on link. Baked ON; a remote false stops it.
     const val FEATURE_BINGE_FINAL_TRANSPORT = true
-    // The libmpv prefetch handoff (Apple RemoteConfig `bingePrefetchHandoff`, BingePrefetchHandoff.kt): the next
+    // The libmpv prefetch handoff (BingePrefetchHandoff.kt, remote key `bingePrefetchHandoffAndroid`): the next
     // episode is opened by mpv's playlist prefetch while the current one ends, the advance carries that engine
     // and its same-URL replace adopts the open. Baked OFF on Android until a device check: the engine carry across
-    // the episode key and the kept-open end have only unit and contract coverage so far. A remote true turns it on.
+    // the episode key and the kept-open end have only unit and contract coverage so far, and mpv's own end seek
+    // still reaches a kept-open file's position (Apple's MPVKeptOpenPositionPolicy is not ported yet). Its key is
+    // not Apple's `bingePrefetchHandoff`, so turning Apple TV on never turns Android on. A remote true turns it on.
     const val FEATURE_BINGE_PREFETCH_HANDOFF = false
 
     // --- Trickplay capture params (Apple RemoteConfigDefaults.captureIntervalSecs / trickplay*). ---

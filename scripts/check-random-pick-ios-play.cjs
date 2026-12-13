@@ -21,6 +21,15 @@ function method(text, name) {
 function before(text, first, second, label) {
   need(text.includes(first) && text.includes(second) && text.indexOf(first) < text.indexOf(second), label);
 }
+const movieHandoff = [
+  'let launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)',
+  'guard sourceOrigin == nil || launchOrigin != nil,',
+  '      admitQueuedSource(pm, ref: ref) else { return }',
+  'if torBoxWait != nil, let launchOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: launchOrigin.id) }',
+  'torBoxWait?.played()',
+  'didTransferPlayback = true',
+  'presentation = .player',
+].join('\n        ');
 function contract(text) {
   const split = text.indexOf('struct iOSEpisodeStreams: View');
   need(split > 0, 'Missing actual episode view');
@@ -78,7 +87,18 @@ function contract(text) {
   for (const [view, names] of [[movie, ['playMovie', 'playStream', 'playLiveStream']], [episode, ['play', 'playBest']]]) {
     for (const name of names) {
       const body = method(view, name);
-      need(body.includes('let preparingAttempt = preparation.begin()') && body.includes('preparation.finish(preparingAttempt)'), name + ': attempt-owned cleanup');
+      if (name === 'playStream' || name === 'play') {
+        need(body.includes('let preparingAttempt: UUID? = torBoxWait == nil ? preparation.begin() : nil') &&
+          body.includes('defer { if let preparingAttempt { preparation.finish(preparingAttempt) } }') &&
+          body.includes('defer { torBoxWaits.finished(torBoxWait) }'), name + ': ticket or attempt owns cleanup');
+        const resumed = body.slice(body.indexOf('let resumeProposal = await proposedResume'));
+        before(resumed, 'guard torBoxWaits.permitsPlayback(torBoxWait) else { return }',
+          name === 'playStream' ? 'initialResumeGate.admit' : 'core.loadEnginePlayer', name + ': check ticket after resume lookup');
+        need(body.includes('if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }'),
+          name + ': rejected play closes its own lease and prime');
+      } else {
+        need(body.includes('let preparingAttempt = preparation.begin()') && body.includes('preparation.finish(preparingAttempt)'), name + ': attempt-owned cleanup');
+      }
       need(!body.includes('preparing = false'), name + ': old callback cannot clear new spinner');
     }
   }
@@ -87,14 +107,23 @@ function contract(text) {
   need((playMovie.match(/guard admitRandomPickPlayback\([^\n]+else \{ return \}\n(?:\s+didTransferPlayback = true\n)?\s+presentation = \.player/g) || []).length === 3,
     'all three movie admissions immediately precede publication');
   before(method(movie, 'playStream'), 'cancelPendingQuickWatch()', 'if stream.isYouTubeTrailer', 'manual source cancels before content/trailer resolution');
-  need(/guard sourceOrigin == nil \|\| SourceOrigin\.current\(for: stream, clicked: sourceOrigin, groups: sourceList\.groups\) != nil,\s*admitQueuedSource\(pm, ref: ref\) else \{ return \}\s*didTransferPlayback = true\s*presentation = \.player/.test(method(movie, 'playStream')), 'manual movie source validates clicked origin and queue, then transfers ownership immediately before launch');
+  const manualMovie = method(movie, 'playStream');
+  const early = manualMovie.slice(0, manualMovie.indexOf('let resumeProposal = await proposedResume'));
+  need((early.match(/core\.loadEnginePlayer/g) || []).length === 1 &&
+    early.includes('if torBoxWait == nil, let currentOrigin { core.loadEnginePlayer(for: stream, sourceGroupID: currentOrigin.id) }'),
+    'a waiting movie cannot rebind progress before the resume lookup');
+  before(manualMovie, 'guard torBoxWait == nil || presentation == nil else { return }', 'initialResumeGate.admit',
+    'a waiting movie must have a free presentation before consuming resume');
+  before(manualMovie, 'initialResumeGate.admit', movieHandoff,
+    'manual movie validates clicked origin and queue before synchronous binding, transfer and launch');
   need((playMovie.match(/playbackQueueToken: playbackQueueToken/g) || []).length === 3, 'three movie autoplay handoffs retain original queue token');
   need(method(movie, 'playStream').includes('playbackQueueToken: playbackQueueToken'), 'manual movie source retains original queue token');
   before(method(movie, 'playTrailerStream'), 'cancelPendingQuickWatch()', 'await iOSDetailView.resolveTrailerLaunch', 'manual trailer cancels first');
   for (const name of ['play', 'playBest', 'playTrailerStream']) {
     const block = method(episode, name);
     before(block, 'if quickWatchScope == nil { cancelPendingAutoPick() }', 'let target = shownVideo', 'manual episode ' + name + ' retires auto before work');
-    if (name !== 'playTrailerStream') need(/guard admitRandomPickPlayback\([^\n]+else \{ return \}\n\s+didTransferPlayback = true\n\s+presentation = \.player/.test(block), 'episode ' + name + ': atomic final handoff');
+    if (name === 'play') need(/guard admitRandomPickPlayback\([^\n]+else \{ return \}\n\s+torBoxWait\?\.played\(\)\n\s+didTransferPlayback = true\n\s+presentation = \.player/.test(block), 'episode play: ticket settles only at atomic final handoff');
+    if (name === 'playBest') need(/guard admitRandomPickPlayback\([^\n]+else \{ return \}\n\s+didTransferPlayback = true\n\s+presentation = \.player/.test(block), 'episode playBest: atomic final handoff');
     if (name !== 'playTrailerStream') need(block.includes('playbackQueueToken: playbackQueueToken'), 'episode ' + name + ': source/quality selection retains queue token');
   }
   need(playMovie.includes('if !didTransferPlayback { ref?.nativeUsenetLease?.close(); attemptPrime?.cancel() }') &&
@@ -120,9 +149,17 @@ const mutations = [
   ['guard admitRandomPickPlayback(quickWatchScope: quickWatchScope, ref: ref, meta: pm) else { return }', '', 'movie fallback skips admission'],
   ['return admitQueuedSource(meta, ref: ref)', 'return true', 'manual source skips original queue admission'],
   ['admitQueuedSource(pm, ref: ref)', 'true', 'manual movie skips queue admission'],
-  ['guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil,\n              admitQueuedSource(pm, ref: ref) else { return }', 'guard admitQueuedSource(pm, ref: ref) else { return }', 'manual movie loses final clicked-source admission'],
-  ['admitQueuedSource(pm, ref: ref) else { return }\n        didTransferPlayback = true', 'admitQueuedSource(pm, ref: ref) else { return }\n        didTransferPlayback = false', 'manual movie fails lease ownership transfer'],
-  ['admitQueuedSource(pm, ref: ref) else { return }\n        didTransferPlayback = true', 'admitQueuedSource(pm, ref: ref) else { return }\n        await Task.yield()\n        didTransferPlayback = true', 'manual movie suspends after final admission'],
+  [movieHandoff, movieHandoff.replace('sourceOrigin == nil || launchOrigin != nil', 'true'), 'manual movie loses final clicked-source admission'],
+  [movieHandoff, movieHandoff.replace('didTransferPlayback = true', 'didTransferPlayback = false'), 'manual movie fails lease ownership transfer'],
+  [movieHandoff, movieHandoff.replace('didTransferPlayback = true', 'await Task.yield()\n        didTransferPlayback = true'), 'manual movie suspends after final admission'],
+  ['torBoxWait == nil ? preparation.begin() : nil', 'preparation.begin()', 'row wait takes the page spinner'],
+  ['defer { torBoxWaits.finished(torBoxWait) }', '', 'page keeps a finished ticket'],
+  ['if torBoxWait == nil, let currentOrigin { core.loadEnginePlayer', 'if let currentOrigin { core.loadEnginePlayer', 'pending movie replaces progress owner early'],
+  ['if torBoxWait != nil, let launchOrigin { core.loadEnginePlayer', 'if false, let launchOrigin { core.loadEnginePlayer', 'waiting movie never binds progress'],
+  ['guard torBoxWait == nil || presentation == nil else { return }', '', 'waiting movie overwrites another presentation'],
+  ['guard torBoxWaits.permitsPlayback(torBoxWait) else { return }\n        // A wait', '// A wait', 'movie ignores Back during resume lookup'],
+  ['await proposedResume(pm)\n        guard torBoxWaits.permitsPlayback(torBoxWait) else { return }', 'await proposedResume(pm)', 'episode ignores Back during resume lookup'],
+  ['torBoxWait?.played()\n        didTransferPlayback = true\n        presentation = .player(iOSDetailView.PlayerLaunch', 'torBoxWait?.played()\n        await Task.yield()\n        didTransferPlayback = true\n        presentation = .player(iOSDetailView.PlayerLaunch', 'episode suspends after final admission'],
   ['playbackQueueToken: playbackQueueToken', 'playbackQueueToken: nil', 'accepted source loses original queue token'],
   ['playbackQueueToken?.routingToken(\n                                    contentID: m.id, videoID: v.id, type: "series")', 'playbackQueueToken', 'unrelated manual episode inherits exact-episode queue capability'],
   ['if quickWatchScope == nil { cancelPendingQuickWatch() }', '', 'manual hero competes with auto'],

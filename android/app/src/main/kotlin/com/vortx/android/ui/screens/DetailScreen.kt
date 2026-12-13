@@ -138,6 +138,9 @@ import com.vortx.android.trailer.TrailerCoordinator
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.randompick.RandomEpisodePickControls
 import com.vortx.android.ui.components.Chip
+import com.vortx.android.ui.components.TITLE_LANGUAGE_CHIPS_PHONE_LIMIT
+import com.vortx.android.ui.components.TitleLanguageChipRow
+import com.vortx.android.ui.components.rememberTitleLanguageChips
 import com.vortx.android.ui.components.episodeRailTargetIndex
 import com.vortx.android.ui.components.episodeRailPageIndex
 import com.vortx.android.ui.components.cinemaCardFacts
@@ -148,6 +151,11 @@ import com.vortx.android.ui.components.PosterArt
 import com.vortx.android.ui.components.PosterCard
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SourceRow
+import com.vortx.android.ui.components.SourceTorBoxWait
+import com.vortx.android.ui.components.TorBoxWaitAnnouncer
+import com.vortx.android.ui.components.TorBoxWaitRows
+import com.vortx.android.ui.components.rememberTorBoxWaitRows
+import com.vortx.android.debrid.TorBoxWaitAction
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.shimmer
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
@@ -232,6 +240,19 @@ fun DetailScreen(
     // DET meta recovery: a non-`tt` catalog id nothing could resolve shows the terminal "Details
     // unavailable" page (with a working Try Again) instead of the old back-navigating error.
     val metaUnavailable by viewModel.metaUnavailable.collectAsStateWithLifecycle()
+    // TorBox usenet waits: each one shows on its source row while this page is on screen. Leaving the page (Back,
+    // the player, another title) stops waiting; TorBox keeps the job.
+    val torBoxStatuses by remember(viewModel) { viewModel.torBoxWaitStatuses() }
+        .collectAsStateWithLifecycle(emptyMap())
+    DisposableEffect(viewModel) {
+        viewModel.showTorBoxWaits()
+        onDispose { viewModel.leaveTorBoxWaits() }
+    }
+    val torBoxStarting by viewModel.torBoxWaitStarting.collectAsStateWithLifecycle()
+    TorBoxWaitAnnouncer(torBoxStatuses, torBoxStarting)
+    val torBoxWaits = rememberTorBoxWaitRows(torBoxStatuses) { key, action ->
+        if (action == TorBoxWaitAction.STOP_WAITING) viewModel.stopTorBoxWait(key) else viewModel.dismissTorBoxWait(key)
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val episodeFocusRequesters = remember { mutableStateMapOf<String, FocusRequester>() }
@@ -365,6 +386,14 @@ fun DetailScreen(
     }
     val castImdbId = loadedMeta?.data?.id
     val castType = loadedMeta?.data?.type
+    // Title language chips ("Also available in"): the languages this title's sources, the files played on this
+    // device and the community say it comes in. Display only; Apple's iPhone row, placed after the credits.
+    val titleLanguageChips = rememberTitleLanguageChips(
+        titleId = castImdbId,
+        isSeries = castType == MediaType.SERIES,
+        groups = (streamsState as? UiState.Success)?.data,
+        limit = TITLE_LANGUAGE_CHIPS_PHONE_LIMIT,
+    )
     val hasDescription = !loadedMeta?.data?.description.isNullOrBlank()
     LaunchedEffect(castImdbId, castType) {
         castMembers = emptyList()
@@ -571,7 +600,8 @@ fun DetailScreen(
         (if (sourcesOpen) 1 else 0) +
         (if (currentDetail?.description?.takeIf(String::isNotBlank) != null || fallbackOverview != null) 1 else 0) +
         (if (watchAvail != null && currentDetail != null && !isLiveType(currentDetail.type)) 1 else 0) +
-        (if (currentDetail != null && (currentDetail.cast.isNotEmpty() || castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())) 1 else 0)
+        (if (currentDetail != null && (currentDetail.cast.isNotEmpty() || castMembers.isNotEmpty() || currentDetail.directors.isNotEmpty() || currentDetail.writers.isNotEmpty())) 1 else 0) +
+        (if (titleLanguageChips.isNotEmpty()) 1 else 0)
     LaunchedEffect(episodeBrowseAnchor, currentDetail?.id, railItemIndex) {
         val anchor = episodeBrowseAnchor ?: return@LaunchedEffect
         if (currentDetail?.videos?.any { it.id == anchor.videoId } != true) return@LaunchedEffect
@@ -764,6 +794,7 @@ fun DetailScreen(
                                         beginPlaybackWithEngine(engine) { viewModel.play(source) }
                                     },
                                     onDownload = viewModel::download,
+                                    torBoxWaits = torBoxWaits,
                                 )
                             }
                         }
@@ -804,6 +835,15 @@ fun DetailScreen(
                                     personTarget = person
                                 }
                             },
+                        )
+                    }
+                }
+                if (titleLanguageChips.isNotEmpty()) {
+                    item(key = "title-languages") {
+                        TitleLanguageChipRow(
+                            chips = titleLanguageChips,
+                            tv = false,
+                            horizontalPadding = VortXTheme.spacing.edge,
                         )
                     }
                 }
@@ -1454,7 +1494,7 @@ private fun ActionsCluster(
             // WHY audit 04.2: unlike Apple's display-only availability pills, these trailer dub chips replay
             // the same YouTube id immediately with the tapped language forced through TrailerCoordinator.
             Text(
-                text = "Also available in",
+                text = stringResource(R.string.trailer_languages_heading),
                 style = VortXTheme.type.eyebrow.copy(color = VortXTheme.colors.textTertiary),
             )
             LazyRow(horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
@@ -2240,6 +2280,7 @@ private fun SourcesSection(
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
     onDownload: (StreamSource) -> Unit,
+    torBoxWaits: TorBoxWaitRows = TorBoxWaitRows.NONE,
 ) {
     // The menu belongs to one configured instance and row, even when providers return equal stream IDs.
     var pinMenuFor by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -2522,6 +2563,7 @@ private fun SourcesSection(
                                 // SET-10: thread the live compact-rows setting through the DET-2 grouped layout.
                                 compact = compactRows,
                             )
+                            SourceTorBoxWait(source, torBoxWaits) { onPlay(source) }
                         }
                     }
                 }

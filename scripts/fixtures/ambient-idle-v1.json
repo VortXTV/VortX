@@ -1,0 +1,191 @@
+{
+  "version": 1,
+  "about": "Ambient screen rules shared by Apple TV (app/SourcesShared/AmbientIdleController.swift, scripts/test-ambient-idle.sh) and Android TV (AmbientIdleController.kt, AmbientIdleControllerTest). Off until the viewer turns it on; never during playback, a profile picker or a PIN; hands the screen back to the system after the maximum time.",
+  "settings": {
+    "enabled": { "key": "vortx.ambient.enabled", "default": false, "scope": "device" },
+    "delayMinutes": { "key": "vortx.ambient.delayMinutes", "default": 5, "choices": [2, 5, 10, 15, 30], "scope": "device" },
+    "genericArt": { "key": "vortx.ambient.genericArt", "default": false, "scope": "device" }
+  },
+  "remote": { "feature": "ambientScreen", "default": true },
+  "maximumMinutes": 60,
+  "slideSeconds": 20,
+  "delayReads": [
+    { "stored": null, "minutes": 5 },
+    { "stored": 2, "minutes": 2 },
+    { "stored": 10, "minutes": 10 },
+    { "stored": 30, "minutes": 30 },
+    { "stored": 7, "minutes": 5 },
+    { "stored": 0, "minutes": 5 },
+    { "stored": -3, "minutes": 5 },
+    { "stored": 600, "minutes": 5 }
+  ],
+  "phases": [
+    { "name": "off until the viewer turns it on", "enabled": false, "remote": true, "blocked": false, "idleSeconds": 99999, "delayMinutes": 5, "phase": "off", "holdsSystemIdle": false },
+    { "name": "the remote switch turns it off everywhere", "enabled": true, "remote": false, "blocked": false, "idleSeconds": 600, "delayMinutes": 5, "phase": "off", "holdsSystemIdle": false },
+    { "name": "never during playback, a profile picker or a PIN", "enabled": true, "remote": true, "blocked": true, "idleSeconds": 600, "delayMinutes": 5, "phase": "blocked", "holdsSystemIdle": false },
+    { "name": "waits through the delay", "enabled": true, "remote": true, "blocked": false, "idleSeconds": 299, "delayMinutes": 5, "phase": "waiting", "holdsSystemIdle": true },
+    { "name": "appears at the delay", "enabled": true, "remote": true, "blocked": false, "idleSeconds": 300, "delayMinutes": 5, "phase": "showing", "holdsSystemIdle": true },
+    { "name": "still showing a second before the maximum time", "enabled": true, "remote": true, "blocked": false, "idleSeconds": 3899, "delayMinutes": 5, "phase": "showing", "holdsSystemIdle": true },
+    { "name": "hands the screen back to the system at the maximum time", "enabled": true, "remote": true, "blocked": false, "idleSeconds": 3900, "delayMinutes": 5, "phase": "handedBack", "holdsSystemIdle": false },
+    { "name": "a longer delay waits longer", "enabled": true, "remote": true, "blocked": false, "idleSeconds": 599, "delayMinutes": 10, "phase": "waiting", "holdsSystemIdle": true },
+    { "name": "a longer delay then appears", "enabled": true, "remote": true, "blocked": false, "idleSeconds": 600, "delayMinutes": 10, "phase": "showing", "holdsSystemIdle": true },
+    { "name": "an unknown delay reads as the default", "enabled": true, "remote": true, "blocked": false, "idleSeconds": 300, "delayMinutes": 7, "phase": "showing", "holdsSystemIdle": true },
+    { "name": "a clock that moved backwards counts as fresh input", "enabled": true, "remote": true, "blocked": false, "idleSeconds": -5, "delayMinutes": 5, "phase": "waiting", "holdsSystemIdle": true }
+  ],
+  "dimming": [
+    { "shownSeconds": 0, "level": 1.0 },
+    { "shownSeconds": 899, "level": 1.0 },
+    { "shownSeconds": 900, "level": 0.75 },
+    { "shownSeconds": 1800, "level": 0.55 },
+    { "shownSeconds": 2700, "level": 0.4 },
+    { "shownSeconds": 3599, "level": 0.4 },
+    { "shownSeconds": -1, "level": 1.0 }
+  ],
+  "slides": [
+    { "shownSeconds": 0, "count": 3, "index": 0 },
+    { "shownSeconds": 19, "count": 3, "index": 0 },
+    { "shownSeconds": 20, "count": 3, "index": 1 },
+    { "shownSeconds": 59, "count": 3, "index": 2 },
+    { "shownSeconds": 60, "count": 3, "index": 0 },
+    { "shownSeconds": 100, "count": 1, "index": 0 },
+    { "shownSeconds": 100, "count": 0, "index": 0 },
+    { "shownSeconds": -20, "count": 3, "index": 0 }
+  ],
+  "drift": {
+    "tolerance": 0.001,
+    "cases": [
+      { "shownSeconds": 0, "reduceMotion": false, "x": 0.0, "y": 0.0 },
+      { "shownSeconds": 150, "reduceMotion": false, "x": 40.0, "y": 13.7143 },
+      { "shownSeconds": 450, "reduceMotion": false, "x": -40.0, "y": 6.8571 },
+      { "shownSeconds": 600, "reduceMotion": false, "x": 0.0, "y": 6.8571 },
+      { "shownSeconds": 3599, "reduceMotion": false, "x": -0.2667, "y": -6.6286 },
+      { "shownSeconds": 150, "reduceMotion": true, "x": 37.3333, "y": 16.0 },
+      { "shownSeconds": 159, "reduceMotion": true, "x": 37.3333, "y": 16.0 },
+      { "shownSeconds": 160, "reduceMotion": true, "x": 37.3333, "y": 11.4286 },
+      { "shownSeconds": 3599, "reduceMotion": true, "x": -5.3333, "y": -2.2857 }
+    ]
+  },
+  "presses": [
+    { "phase": "showing", "press": "select", "resumable": true, "outcome": "resume" },
+    { "phase": "showing", "press": "select", "resumable": false, "outcome": "dismiss" },
+    { "phase": "showing", "press": "back", "resumable": true, "outcome": "dismiss" },
+    { "phase": "showing", "press": "other", "resumable": true, "outcome": "dismiss" },
+    { "phase": "waiting", "press": "select", "resumable": true, "outcome": "passThrough" },
+    { "phase": "handedBack", "press": "other", "resumable": false, "outcome": "passThrough" },
+    { "phase": "blocked", "press": "select", "resumable": true, "outcome": "passThrough" },
+    { "phase": "off", "press": "back", "resumable": false, "outcome": "passThrough" }
+  ],
+  "feeds": [
+    {
+      "name": "an ordinary profile: resume first, then today's episodes, the watchlist and For You, each title once",
+      "isKids": false,
+      "genericArt": false,
+      "continueWatching": [
+        { "id": "tt9000001", "type": "series", "title": "Harbour Lights", "videoID": "tt9000001:2:3", "resumeSeconds": 610 },
+        { "id": "tt9000002", "type": "movie", "title": "Paper Moon Run", "resumeSeconds": 1200 }
+      ],
+      "airingToday": [
+        { "id": "tt9000001", "type": "series", "title": "Harbour Lights" },
+        { "id": "tt9000003", "type": "series", "title": "Quiet Coast", "videoID": "tt9000003:3:1", "resumeSeconds": 90 }
+      ],
+      "watchlist": [
+        { "id": "tt9000004", "type": "movie", "title": "North Window" },
+        { "id": "tt9000002", "type": "movie", "title": "Paper Moon Run" }
+      ],
+      "forYou": [
+        { "id": "tt9000005", "type": "movie", "title": "Lantern Field" }
+      ],
+      "slides": [
+        { "kind": "continueWatching", "type": "series", "id": "tt9000001", "resumable": true, "videoID": "tt9000001:2:3", "resumeSeconds": 610 },
+        { "kind": "continueWatching", "type": "movie", "id": "tt9000002", "resumable": true, "resumeSeconds": 1200 },
+        { "kind": "airingToday", "type": "series", "id": "tt9000003", "resumable": false },
+        { "kind": "watchlist", "type": "movie", "id": "tt9000004", "resumable": false },
+        { "kind": "forYou", "type": "movie", "id": "tt9000005", "resumable": false }
+      ]
+    },
+    {
+      "name": "a Kids profile shows only its own Continue Watching and today's episodes, never a watchlist or a recommendation",
+      "isKids": true,
+      "genericArt": false,
+      "continueWatching": [
+        { "id": "tt9100001", "type": "series", "title": "Little Lighthouse", "videoID": "tt9100001:1:4", "resumeSeconds": 95 }
+      ],
+      "airingToday": [
+        { "id": "tt9100002", "type": "series", "title": "Puddle Patrol" }
+      ],
+      "watchlist": [
+        { "id": "tt9100003", "type": "movie", "title": "Grown Up Thriller" }
+      ],
+      "forYou": [
+        { "id": "tt9100004", "type": "movie", "title": "Late Night Drama" }
+      ],
+      "slides": [
+        { "kind": "continueWatching", "type": "series", "id": "tt9100001", "resumable": true, "videoID": "tt9100001:1:4", "resumeSeconds": 95 },
+        { "kind": "airingToday", "type": "series", "id": "tt9100002", "resumable": false }
+      ]
+    },
+    {
+      "name": "generic art shows nothing personal and resumes nothing",
+      "isKids": false,
+      "genericArt": true,
+      "continueWatching": [
+        { "id": "tt9000001", "type": "series", "title": "Harbour Lights", "videoID": "tt9000001:2:3", "resumeSeconds": 610 }
+      ],
+      "airingToday": [],
+      "watchlist": [],
+      "forYou": [
+        { "id": "tt9000005", "type": "movie", "title": "Lantern Field" }
+      ],
+      "slides": [
+        { "kind": "generic", "type": "", "id": "generic", "resumable": false }
+      ]
+    },
+    {
+      "name": "nothing to show falls back to generic art",
+      "isKids": false,
+      "genericArt": false,
+      "continueWatching": [],
+      "airingToday": [],
+      "watchlist": [],
+      "forYou": [],
+      "slides": [
+        { "kind": "generic", "type": "", "id": "generic", "resumable": false }
+      ]
+    },
+    {
+      "name": "each section keeps its own limit and a movie and a series may share an id",
+      "isKids": false,
+      "genericArt": false,
+      "continueWatching": [
+        { "id": "c1", "type": "movie", "title": "One", "resumeSeconds": 10 },
+        { "id": "c2", "type": "movie", "title": "Two", "resumeSeconds": 10 },
+        { "id": "c3", "type": "movie", "title": "Three", "resumeSeconds": 10 },
+        { "id": "c4", "type": "movie", "title": "Four", "resumeSeconds": 10 },
+        { "id": "c5", "type": "movie", "title": "Five", "resumeSeconds": 10 },
+        { "id": "c6", "type": "movie", "title": "Six", "resumeSeconds": 10 },
+        { "id": "c7", "type": "movie", "title": "Seven", "resumeSeconds": 10 }
+      ],
+      "airingToday": [],
+      "watchlist": [
+        { "id": "c1", "type": "series", "title": "One, the series" },
+        { "id": "w2", "type": "movie", "title": "W2" },
+        { "id": "w3", "type": "movie", "title": "W3" },
+        { "id": "w4", "type": "movie", "title": "W4" },
+        { "id": "w5", "type": "movie", "title": "W5" }
+      ],
+      "forYou": [],
+      "slides": [
+        { "kind": "continueWatching", "type": "movie", "id": "c1", "resumable": true, "resumeSeconds": 10 },
+        { "kind": "continueWatching", "type": "movie", "id": "c2", "resumable": true, "resumeSeconds": 10 },
+        { "kind": "continueWatching", "type": "movie", "id": "c3", "resumable": true, "resumeSeconds": 10 },
+        { "kind": "continueWatching", "type": "movie", "id": "c4", "resumable": true, "resumeSeconds": 10 },
+        { "kind": "continueWatching", "type": "movie", "id": "c5", "resumable": true, "resumeSeconds": 10 },
+        { "kind": "continueWatching", "type": "movie", "id": "c6", "resumable": true, "resumeSeconds": 10 },
+        { "kind": "watchlist", "type": "series", "id": "c1", "resumable": false },
+        { "kind": "watchlist", "type": "movie", "id": "w2", "resumable": false },
+        { "kind": "watchlist", "type": "movie", "id": "w3", "resumable": false },
+        { "kind": "watchlist", "type": "movie", "id": "w4", "resumable": false }
+      ]
+    }
+  ]
+}

@@ -11,6 +11,7 @@ import {
   playbackFallbacks,
   rankedGroups,
   releaseLabel,
+  resolutionOf,
   rowFacts,
   rowViewerLanguage,
   sortedSourceRows,
@@ -50,6 +51,11 @@ import { badgePainter, sourceBadgeRow } from "../lib/sourceBadges";
 import { blockHeldActivation, fitBadges, openBadgeChooser } from "./sourceBadgeControls";
 import { fetchRatings, ratingsText, type Ratings } from "../lib/mdblist";
 import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
+import { parseRoute, replaceRoute, type Route } from "../lib/router";
+import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
+import { admittedGroups, bingePick, reanchor, type WatchedSource } from "../lib/bingePick";
+import { preparedFresh } from "../lib/nextEpisodeTiming";
+import { decodedFloor, type HopFacts } from "../lib/sourceStall";
 
 // The Detail page: a full-bleed backdrop with a gradient scrim, a logo/title hero, a meta row
 // (rating, year, runtime, genres), a primary Watch button that plays the best ranked source, a
@@ -81,7 +87,23 @@ interface DetailState {
   ratings: Ratings | null; // MDBList IMDb/RT/TMDB, fetched async when an MDBList key is set
   similar: MetaItem[]; // "More Like This" - keyless Cinemeta genre catalog, fetched async
   trailerUrl: string | null; // resolved backend full-trailer mp4 url (trailer.vortx.tv), null until/if resolved
+  // A VortX link's offer on this page: the video it lands on (the film, or an episode) and its time, until Play is
+  // first pressed for that video. Null for a plain open, an episode the title does not list, or once used.
+  link: { videoId: string; startSeconds: number | null; from: DetailLink } | null;
+  // What the next episode's automatic pick follows on this visit: the add-on, release, class and picture being
+  // watched (see bingePick). Null until a source of this title has played.
+  watched: WatchedSource | null;
+  // The next episode's sources, found ahead of time at the player's ask (never a link opened), and a lookup still
+  // out. Used once, by moving on to that episode, while fresh (see nextEpisodeTiming).
+  prepared: { episodeId: string; groups: StreamGroup[]; at: number } | null;
+  preparing: { episodeId: string; promise: Promise<StreamGroup[] | null> } | null;
+  // The next episode did not start on its own because no source was as good as the one watched: its sources are
+  // listed with a note until the viewer acts.
+  bingeHeld: boolean;
 }
+
+/** Who started a play: the viewer (a press, a row, a variant) or the binge (the next episode on its own). */
+type PlayHow = "viewer" | "binge";
 
 // Aborts the in-flight backend-trailer probe when the user navigates to another title.
 let trailerAbort: AbortController | null = null;
@@ -96,14 +118,24 @@ let streamReqToken = 0;
 let dismissBadges: (() => void) | null = null;
 let badgeSizes: ResizeObserver | undefined;
 
-/** Open the Detail surface for a title. Loads meta first (so the page paints), then streams. */
-export async function openDetail(host: HTMLElement, installed: Addon[], type: string, id: string): Promise<void> {
+/** Open the Detail surface for a title. Loads meta first (so the page paints), then streams. A VortX link in the
+ *  route (`link`, read from the address by default) opens its episode with Play ready and offers its time on Play;
+ *  it never starts playback. It is the same open as any other, for the same profile. */
+export async function openDetail(
+  host: HTMLElement,
+  installed: Addon[],
+  type: string,
+  id: string,
+  link: DetailLink | null = detailLinkOf(parseRoute(), type, id),
+): Promise<void> {
   dismissBadges?.();
   dismissBadges = null;
   badgeSizes?.disconnect();
   addons = installed;
   hostEl = host;
   streamReqToken++; // navigating to a new title invalidates any prior in-flight stream fetch
+  if (link) armLinkFocus();
+  else disarmLinkFocus();
   state = {
     type,
     id,
@@ -123,6 +155,11 @@ export async function openDetail(host: HTMLElement, installed: Addon[], type: st
     ratings: null,
     similar: [],
     trailerUrl: null,
+    link: null,
+    watched: null,
+    prepared: null,
+    preparing: null,
+    bingeHeld: false,
   };
   host.innerHTML = `<div class="detail"><div class="detail-loading">Loading…</div></div>`;
 
@@ -135,14 +172,98 @@ export async function openDetail(host: HTMLElement, installed: Addon[], type: st
     return;
   }
 
-  // A movie loads its streams immediately; a series waits until an episode is opened.
-  if (!isSeries(type, meta)) {
+  const series = isSeries(type, meta);
+  if (link) landLink(state, meta, link, series);
+  // A movie loads its streams immediately; a series waits until an episode is opened (a link may have opened one).
+  if (state.openEpisode) {
+    void loadStreams(type, state.openEpisode.id);
+  } else if (!series) {
     void loadStreams(type, id);
   }
   void loadRatings(meta); // IMDb/RT/TMDB, only when an MDBList key is set; repaints when it lands
   void loadSimilar(meta); // "More Like This" rail; keyless, repaints when it lands
   void loadTrailer(meta); // full trailer via trailer.vortx.tv; repaints when it resolves (fail-soft)
   render();
+}
+
+/** Put a link's landing on the page: its episode opened (a link names it exactly, watched or not) and its offer
+ *  kept for the video it lands on. An episode the title does not list leaves the page as it opens, with no time. */
+function landLink(s: DetailState, meta: MetaItem, link: DetailLink, series: boolean): void {
+  const landing = linkLanding(link, series, meta.videos ?? []);
+  if (landing.episode) {
+    s.selectedSeason = landing.episode.season ?? null;
+    s.openEpisode = landing.episode;
+  }
+  const videoId = landing.episode?.id ?? (series ? null : meta.id);
+  s.link = videoId ? { videoId, startSeconds: landing.startSeconds, from: link } : null;
+}
+
+/** The link's time still offered for `videoId`, or null. */
+function linkStartFor(videoId: string | undefined): number | null {
+  const link = state?.link;
+  return link && videoId === link.videoId ? link.startSeconds : null;
+}
+
+/** Spend the link's offer when Play is pressed for its video, and return its time. The address drops the time so a
+ *  refresh or a redraw does not offer it again, and Play gets its usual words back. Undefined for any other video. */
+function useLinkOffer(videoId: string | undefined): number | undefined {
+  const s = state;
+  const link = s?.link;
+  if (!s || !link || videoId !== link.videoId) return undefined;
+  s.link = null;
+  if (link.from.startSeconds !== null || link.from.play) forgetLinkTime(s, link.from);
+  refreshPrimaryWords();
+  return link.startSeconds ?? undefined;
+}
+
+/** Replace the address with the title route the link leaves behind: its episode, without the time or play request.
+ *  Only while the address is still this title's. */
+function forgetLinkTime(s: DetailState, from: DetailLink): void {
+  const current = parseRoute();
+  if (current.name !== "detail" || current.type !== s.type || current.id !== s.id) return;
+  const route: Route = from.season !== null && from.episode !== null
+    ? { name: "detail", type: s.type, id: s.id, season: from.season, episode: from.episode }
+    : { name: "detail", type: s.type, id: s.id };
+  replaceRoute(route);
+}
+
+// A link's page lands on its Play (the page's primary action) once it can play, unless the viewer acts first: a key,
+// a point, a control pressed, or focus moved on from one of the page's controls (a game controller or a screen
+// reader's cursor, which send no key). Their own place stands. A seat from nothing, or from outside the page (the
+// TV remote layer's first focus), is not the viewer's. Nothing is armed for a plain open.
+let releaseLinkFocus: (() => void) | null = null;
+
+function armLinkFocus(): void {
+  disarmLinkFocus();
+  const viewerActed = (): void => disarmLinkFocus();
+  const focusMoved = (event: FocusEvent): void => {
+    const from = event.relatedTarget;
+    if (from instanceof HTMLElement && hostEl?.contains(from)) disarmLinkFocus();
+  };
+  document.addEventListener("keydown", viewerActed, true);
+  document.addEventListener("pointerdown", viewerActed, true);
+  document.addEventListener("focusin", focusMoved, true);
+  releaseLinkFocus = () => {
+    document.removeEventListener("keydown", viewerActed, true);
+    document.removeEventListener("pointerdown", viewerActed, true);
+    document.removeEventListener("focusin", focusMoved, true);
+  };
+}
+
+function disarmLinkFocus(): void {
+  const release = releaseLinkFocus;
+  releaseLinkFocus = null;
+  release?.();
+}
+
+/** Focus the page's Play once it is on screen and enabled, for a link still waiting to land. Never under the player. */
+function landLinkFocus(host: HTMLElement): void {
+  if (!releaseLinkFocus || isPlayerOpen()) return;
+  const primary = host.querySelector<HTMLElement>(".btn-primary:not([disabled])");
+  if (!primary) return;
+  disarmLinkFocus();
+  primary.focus({ preventScroll: true });
+  primary.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
 /** Resolve the FULL trailer for this title from the VortX trailer backend (the same /yt resolver the native
@@ -290,6 +411,8 @@ export function closeDetail(): void {
   dismissBadges?.();
   dismissBadges = null;
   badgeSizes?.disconnect();
+  disarmLinkFocus();
+  removePageStatus();
   trailerAbort?.abort();
   trailerAbort = null;
   state = null;
@@ -302,6 +425,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   if (!state) return false;
   const hit = actionOf(target);
   if (!hit) return false;
+  disarmLinkFocus(); // the viewer chose a control, so a link no longer moves focus
 
   switch (hit.action) {
     case "play-best":
@@ -440,6 +564,7 @@ function render(): void {
   if (isSeries(state.type, state.meta)) renderSeries(hostEl, state.meta);
   else renderMovie(hostEl, state.meta);
   if (tv) restoreControlFocus(hostEl, before, wishes);
+  if (!dismissBadges) landLinkFocus(hostEl);
   badgeSizes?.disconnect();
   if (state.showAllSources) {
     badgeSizes = fitBadges(hostEl);
@@ -623,13 +748,10 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
       ${extraActions}</div>`;
   }
 
-  // Saved resume position -> the primary reads "Resume · 12:34" (playback already seeks to it).
-  const resumeId = state.openEpisode?.id ?? state.meta?.id;
-  const resumePos = resumeId ? cwPosition(resumeId) : 0;
-  const watchText =
-    resumePos > 0 ? `Resume · ${formatTime(resumePos)}` : `Watch · ${escapeHtml(watchLabel(top))}`;
+  const words = primaryWords(top);
+  const spoken = words.spoken ? ` aria-label="${escapeHtml(words.spoken)}"` : "";
   return `<div class="hero-actions">
-    <button class="btn-primary" data-action="play-best">${icon("play")}<span>${watchText}</span></button>
+    <button class="btn-primary" data-action="play-best"${spoken}>${icon("play")}<span>${escapeHtml(words.text)}</span></button>
     <button class="chip" data-action="toggle-picker" aria-expanded="${state.pickerOpen}">${icon("quality")}<span>Quality</span></button>
     <button class="chip${state.showAllSources ? " selected" : ""}" data-action="toggle-sources">${icon("sources")}<span>${
       state.showAllSources ? "Hide sources" : `Sources · ${shownCount}`
@@ -638,9 +760,37 @@ function heroActions(groups: RankedGroup[], extraActions: string): string {
     ${extraActions}</div>`;
 }
 
+/** Play's words for the source `top`: a link's time ("Play from 1:30", with a fuller spoken form), else the saved
+ *  place ("Resume · 12:34", playback seeks there), else the source's quality. */
+function primaryWords(top: Stream): { text: string; spoken: string | null } {
+  const shownId = state?.openEpisode?.id ?? state?.meta?.id;
+  const linked = linkStartFor(shownId);
+  if (linked !== null) return playFromWords(linked);
+  const resumePos = shownId ? cwPosition(shownId) : 0;
+  return { text: resumePos > 0 ? `Resume · ${formatTime(resumePos)}` : `Watch · ${watchLabel(top)}`, spoken: null };
+}
+
+/** Put Play's words right in place after its offer changed, without drawing the page again (which would move
+ *  focus off the pressed button in the browser). */
+function refreshPrimaryWords(): void {
+  const button = hostEl?.querySelector<HTMLElement>('[data-action="play-best"]');
+  const label = button?.querySelector<HTMLElement>("span");
+  if (!button || !label) return;
+  const settings = getSettings();
+  const top = best(rankedFiltered(shownReleases()), settings.sourceOrder, shownReleases(), settings.preferKeywords);
+  if (!top) return;
+  const words = primaryWords(top);
+  label.textContent = words.text;
+  if (words.spoken) button.setAttribute("aria-label", words.spoken);
+  else button.removeAttribute("aria-label");
+}
+
 /** A slim status line under the actions: the "no playable web source" explainer, or "still finding more". */
 function streamStatusNote(groups: RankedGroup[]): string {
   if (!state) return "";
+  if (state.bingeHeld && !state.streamsLoading) {
+    return `<p class="stream-note">${BINGE_HELD_NOTE}</p>`;
+  }
   const settings = getSettings();
   const top = best(groups, settings.sourceOrder, shownReleases(), settings.preferKeywords);
   if (!top && !state.streamsLoading) {
@@ -658,6 +808,10 @@ function streamStatusNote(groups: RankedGroup[]): string {
   if (top && state.streamsLoading) return `<p class="muted small">Still finding more sources…</p>`;
   return "";
 }
+
+/** Why the next episode is waiting on the viewer (see playNextPick). */
+const BINGE_HELD_NOTE =
+  "This episode has no source as good as the one you were watching, so it did not start on its own. Pick one below.";
 
 /** The elevated panel holding the quality picker + the all-sources list, shown only when toggled open. */
 function streamPanel(groups: RankedGroup[]): string {
@@ -823,6 +977,14 @@ function seriesPrimaryButton(videos: Video[]): string {
 function seriesPrimaryEpisode(videos: Video[]): { video: Video; label: string } | null {
   const eps = videos.filter((v) => v.episode !== undefined || v.season !== undefined);
   if (!eps.length) return null;
+  // A link's episode stays the one to play, with its time, until Play is first pressed for it.
+  const link = state?.link;
+  const linked = link ? eps.find((e) => e.id === link.videoId) : undefined;
+  if (link && linked) {
+    const code = `S${linked.season ?? 0}E${linked.episode ?? 0}`;
+    const from = link.startSeconds !== null ? ` from ${formatTime(link.startSeconds)}` : "";
+    return { video: linked, label: `Play ${code}${from}` };
+  }
   const rid = state?.meta ? cwResumeId(state.meta.id) : null;
   if (rid) {
     const v = eps.find((e) => e.id === rid);
@@ -1038,10 +1200,19 @@ function closeTrailer(): void {
 // ---- Playback wiring ---------------------------------------------------------------------------
 
 /** Play a stream: direct/debrid urls go straight to the player; inside the desktop shell a torrent plays in
- *  native mpv through the embedded VortX streaming server. `stream` is the user's chosen source; the rest of
- *  the ranked pool becomes the ordered fallback chain the player auto-advances through on a decode /
- *  silent-audio failure (D6), with browser-decodable audio preferred. */
-async function playStream(stream: Stream): Promise<void> {
+ *  native mpv through the embedded VortX streaming server. `stream` is the chosen source (`how` says whether the
+ *  viewer or the binge chose it); the rest of the ranked pool becomes the ordered fallback chain the player
+ *  auto-advances through on a decode / silent-audio failure (D6), with browser-decodable audio preferred. A binge
+ *  play's chain holds only the sources the next episode may start on by itself (see bingePick). The page that owns
+ *  the play lends the player each source's label and class, prepares the next episode when asked, and learns
+ *  the source watched from each first frame; a play no page owns does none of that. */
+async function playStream(stream: Stream, how: PlayHow = "viewer"): Promise<void> {
+  const owner = state;
+  if (owner?.bingeHeld) {
+    liftBingeHold(owner);
+    render();
+  }
+  const groupsAtPlay = owner?.groups;
   const episode = state?.openEpisode ?? undefined;
   const title = episode
     ? `${state?.meta?.name ?? ""} · S${episode.season ?? 0}E${episode.episode ?? 0}`
@@ -1049,6 +1220,8 @@ async function playStream(stream: Stream): Promise<void> {
   if (isDesktop() && isTorrent(stream)) {
     // One player at a time: the native session takes over the host from a running in-page player.
     if (isPlayerOpen()) closePlayer();
+    // The native player reports no first frame here, so its start is what the next episode follows.
+    if (owner && groupsAtPlay) learnWatched(owner, groupsAtPlay, stream, { kind: "played" }, how === "viewer");
     const native = episode ? nextEpisode(episode) : null;
     const nativeMeta = state?.meta;
     await playNative(stream, title, {
@@ -1069,18 +1242,20 @@ async function playStream(stream: Stream): Promise<void> {
   // One player at a time: an in-page source revokes an active or pending native request (synchronously, so play()
   // below still starts inside the click's user-activation window).
   if (nativePlaybackOwned()) releaseNative();
+  // A link's time is used by the first play of the video it lands on (no await: the gesture window stays open).
+  const startSeconds = useLinkOffer(episode?.id ?? state?.meta?.id);
 
   // Fallback chain: the chosen url first, then the decodable-audio-preferred pool (deduped). So an
   // undecodable-audio pick still starts where the user asked but can auto-advance to a source with sound.
   const ranked = rankedFiltered();
-  const pool = playbackFallbacks(ranked, getSettings().sourceOrder, releases(), getSettings().preferKeywords)
-    .map((s) => s.url)
-    .filter((u): u is string => !!u && /^https?:\/\//i.test(u));
-  const fallbacks = [stream.url, ...pool.filter((u) => u !== stream.url)];
-  // The chain is urls; keep each one's stream so a failure or a start can be remembered against it.
-  const byUrl = new Map<string, Stream>();
-  for (const s of ranked.flatMap((g) => g.streams)) if (s.url && !byUrl.has(s.url)) byUrl.set(s.url, s);
-  byUrl.set(stream.url, stream);
+  const chainGroups = how === "binge" && owner?.watched ? admittedGroups(ranked, owner.watched) : ranked;
+  // Keep the chosen row first. When several add-ons list the same URL, only the first admitted fallback
+  // for that URL supplies its facts and identity, and it is tried only once.
+  const byUrl = new Map<string, Stream>([[stream.url, stream]]);
+  for (const candidate of playbackFallbacks(chainGroups, getSettings().sourceOrder, releases(), getSettings().preferKeywords)) {
+    if (candidate.url && /^https?:\/\//i.test(candidate.url) && !byUrl.has(candidate.url)) byUrl.set(candidate.url, candidate);
+  }
+  const fallbacks = [...byUrl.keys()];
   const next = episode ? nextEpisode(episode) : null;
   const meta = state?.meta;
 
@@ -1099,8 +1274,16 @@ async function playStream(stream: Stream): Promise<void> {
       : undefined,
     subtitles: meta ? fetchSubtitles(addons, meta.type, episode?.id ?? meta.id) : undefined,
     fallbacks,
-    onNextEpisode: next ? () => void playEpisodeById(next.id) : undefined,
-    onSourceOutcome: (url, outcome) => rememberSourceOutcome(byUrl.get(url), outcome),
+    sourceFacts: owner ? sourceFactsOf(fallbacks, byUrl) : undefined,
+    onNextEpisode: owner && next ? () => void playEpisodeById(next.id, owner, token) : undefined,
+    onPrepareNextEpisode: owner && next ? () => prepareNextEpisode(owner, next) : undefined,
+    onSourceOutcome: (url, outcome) => {
+      const played = byUrl.get(url);
+      rememberSourceOutcome(played, outcome);
+      // Only the source the viewer chose counts as their pick; a fallback the player moved to is automatic.
+      if (owner && groupsAtPlay) learnWatched(owner, groupsAtPlay, played, outcome, how === "viewer" && url === stream.url);
+    },
+    startSeconds,
   });
 
   // Skip segments are a playback nicety that only matters minutes in, so they're fetched OFF the gesture path
@@ -1130,23 +1313,192 @@ function nextEpisode(current: Video): Video | null {
   return i >= 0 && i < ordered.length - 1 ? ordered[i + 1] : null;
 }
 
-/** Open an episode by id and immediately play its best source (used by the player's Next Episode action).
- *  Mirrors openEpisode's state setup, then auto-picks like the Watch button so playback is continuous. */
-async function playEpisodeById(videoId: string): Promise<void> {
-  if (!state?.meta) return;
-  const episode = state.meta.videos?.find((v) => v.id === videoId);
-  if (!episode) return;
-  state.openEpisode = episode;
-  state.showAllSources = false;
-  state.sourceFilter = null;
-  state.pickerOpen = false;
-  state.pickerTier = null;
-  resetListSession(state);
+/** Each source of a play's chain, as the player's stall hop judges it: its label and whether it is P2P. */
+function sourceFactsOf(chain: readonly string[], byUrl: ReadonlyMap<string, Stream>): Map<string, HopFacts> {
+  const facts = new Map<string, HopFacts>();
+  for (const url of chain) {
+    const stream = byUrl.get(url);
+    if (stream) facts.set(url, { resolution: resolutionOf(stream), p2p: isTorrent(stream) });
+  }
+  return facts;
+}
+
+/** Whether `a` and `b` are the same source: the same object, url, or torrent file. */
+function sameSource(a: Stream, b: Stream): boolean {
+  if (a === b) return true;
+  if (a.url || b.url) return a.url === b.url;
+  return !!a.infoHash && a.infoHash === b.infoHash && (a.fileIdx ?? null) === (b.fileIdx ?? null);
+}
+
+/** Learn what the next episode follows from a source's first frame (`groups` are the page's sources when the play
+ *  began): its add-on, release, class, label and decoded picture. A viewer's pick re-anchors outright; an automatic
+ *  one only within the binge rules (see bingePick.reanchor). */
+function learnWatched(owner: DetailState, groups: readonly StreamGroup[], stream: Stream | undefined, outcome: SourceOutcome, explicit: boolean): void {
+  if (!stream || outcome.kind !== "played" || state !== owner) return;
+  const decoded = outcome.width !== undefined && outcome.height !== undefined ? decodedFloor(outcome.width, outcome.height) : null;
+  // A shared URL or torrent file does not identify the add-on. Prefer the exact row, and only use a
+  // copied row's handle when it identifies a single group.
+  const exact = groups.filter((group) => group.streams.includes(stream));
+  const matches = exact.length ? exact : groups.filter((group) => group.streams.some((candidate) => sameSource(candidate, stream)));
+  const base = matches.length === 1 ? matches[0].transportUrl : null;
+  owner.watched = reanchor(owner.watched, {
+    base,
+    release: stream.behaviorHints?.bingeGroup ?? null,
+    p2p: isTorrent(stream),
+    label: resolutionOf(stream),
+    decoded,
+  }, explicit);
+}
+
+/** Find `next`'s sources ahead of time, at the player's ask: the add-ons' stream lists only, never a link opened
+ *  or anything added to a debrid account. Skipped while a fresh result or a lookup for it is in hand; a lookup that
+ *  finds nothing is kept for no one, so the next ask tries again. Nothing on screen changes. */
+function prepareNextEpisode(owner: DetailState, next: Video): void {
+  if (state !== owner) return;
+  const ready = owner.prepared;
+  if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now())) return;
+  if (owner.preparing?.episodeId === next.id) return;
+  const settle = (groups: StreamGroup[] | null): StreamGroup[] | null => {
+    if (owner.preparing?.promise !== lookup) return groups;
+    owner.preparing = null;
+    if (groups?.some((group) => group.streams.length > 0)) owner.prepared = { episodeId: next.id, groups, at: Date.now() };
+    return groups;
+  };
+  const lookup: Promise<StreamGroup[] | null> = fetchStreams(addons, owner.type, next.id).then(settle, () => settle(null));
+  owner.preparing = { episodeId: next.id, promise: lookup };
+}
+
+/** Show `episodeId`'s prepared sources at once, when fresh ones are in hand; true when it did. Spent either way. */
+function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
+  const ready = owner.prepared;
+  if (!ready || ready.episodeId !== episodeId) return false;
+  owner.prepared = null;
+  if (!preparedFresh(ready.at, Date.now())) return false;
+  streamReqToken++; // an older lookup must not replace these
+  owner.groups = ready.groups;
+  owner.streamsLoading = false;
+  owner.sourcePage = 0;
   render();
-  if (!await loadStreams(state.type, episode.id)) return;
+  return true;
+}
+
+/** Load `episodeId`'s sources, waiting for a lookup the player's ask already has out instead of asking again (and
+ *  asking afresh if it found nothing). Only the newest request may repaint the page, as loadStreams. */
+async function loadEpisodeStreams(owner: DetailState, episodeId: string): Promise<boolean> {
+  const lookup = owner.preparing?.episodeId === episodeId ? owner.preparing.promise : null;
+  if (!lookup) return loadStreams(owner.type, episodeId);
+  const token = ++streamReqToken;
+  owner.streamsLoading = true;
+  owner.sourcePage = 0;
+  owner.groups = [];
+  render();
+  const groups = await lookup;
+  if (state !== owner || token !== streamReqToken) return false;
+  if (!groups?.some((group) => group.streams.length > 0)) return loadStreams(owner.type, episodeId);
+  owner.prepared = null;
+  owner.groups = groups;
+  owner.streamsLoading = false;
+  render();
+  return true;
+}
+
+/** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one
+ *  watched, nothing starts: the player gives way to the episode's sources and a note, focus (the TV remote's too)
+ *  lands on the first source, and the note is read out once. With no sources at all the page shows that as usual. */
+async function playNextPick(owner: DetailState): Promise<void> {
+  if (state !== owner) return;
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
-  const top = pickPreferred(rankedFiltered(), preferredQuality, sourceOrder, releases(), preferKeywords);
-  if (top) await playStream(top);
+  const ranked = rankedFiltered();
+  const top = bingePick(ranked, owner.watched, preferredQuality, sourceOrder, releases(), preferKeywords);
+  if (top) return playStream(top, "binge");
+  if (!owner.watched || streamCount(ranked) === 0) return;
+  closePlayer();
+  owner.bingeHeld = true;
+  owner.showAllSources = true;
+  renderFocusing({ action: "play-stream" });
+  // The player's controls went with it, so off the TV too focus lands on the first source rather than nowhere.
+  if (hostEl && !tvFocusOn()) restoreControlFocus(hostEl, null, [{ action: "play-stream" }]);
+  announceOnPage(BINGE_HELD_NOTE);
+}
+
+/** The next episode is no longer held: its note leaves the page, and the read-out a screen reader could still
+ *  find goes with it. */
+function liftBingeHold(s: DetailState): void {
+  if (!s.bingeHeld) return;
+  s.bingeHeld = false;
+  clearPageStatus();
+}
+
+// A polite status region kept outside the page's markup, which every draw replaces: a note set here is read out once,
+// as a change (a region that arrives with its text already in it is commonly skipped), and never again on a redraw.
+let pageStatus: HTMLElement | null = null;
+let pageStatusTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** How long after the region is emptied its text is set, so even the same note twice is read as a change. */
+const PAGE_STATUS_DELAY_MS = 100;
+
+/** Read `message` out through the page's status region. */
+function announceOnPage(message: string): void {
+  clearPageStatus();
+  const region = pageStatus?.isConnected ? pageStatus : addPageStatus();
+  pageStatusTimer = setTimeout(() => {
+    pageStatusTimer = null;
+    region.textContent = message;
+  }, PAGE_STATUS_DELAY_MS);
+}
+
+function addPageStatus(): HTMLElement {
+  const region = document.createElement("div");
+  region.setAttribute("role", "status");
+  region.setAttribute("aria-live", "polite");
+  Object.assign(region.style, {
+    position: "absolute",
+    width: "1px",
+    height: "1px",
+    overflow: "hidden",
+    clipPath: "inset(50%)",
+    whiteSpace: "nowrap",
+  });
+  document.body.appendChild(region);
+  pageStatus = region;
+  return region;
+}
+
+/** Empty the page's status region, and drop a read-out still waiting for its beat. */
+function clearPageStatus(): void {
+  if (pageStatusTimer !== null) clearTimeout(pageStatusTimer);
+  pageStatusTimer = null;
+  if (pageStatus) pageStatus.textContent = "";
+}
+
+function removePageStatus(): void {
+  clearPageStatus();
+  pageStatus?.remove();
+  pageStatus = null;
+}
+
+/** Open an episode by id and play it on its own (the player's Next Episode action and its end of episode). Mirrors
+ *  openEpisode's state setup; prepared sources start it in the same turn, keeping the press's gesture. */
+async function playEpisodeById(videoId: string, owner = state, token = currentPlayToken()): Promise<void> {
+  if (!owner?.meta || state !== owner || token !== currentPlayToken()) return;
+  const episode = owner.meta?.videos?.find((v) => v.id === videoId);
+  if (!episode) return;
+  // Rolling on is not a press of Play: reaching the linked episode this way spends its offer without the time.
+  useLinkOffer(episode.id);
+  owner.openEpisode = episode;
+  owner.showAllSources = false;
+  owner.sourceFilter = null;
+  owner.pickerOpen = false;
+  owner.pickerTier = null;
+  liftBingeHold(owner);
+  resetListSession(owner);
+  if (!usePreparedStreams(owner, episode.id)) {
+    render();
+    if (!await loadEpisodeStreams(owner, episode.id)) return;
+  }
+  // Closing or replacing the player cancels autoplay even when the episode page stayed open.
+  if (token !== currentPlayToken() || owner.openEpisode !== episode) return;
+  await playNextPick(owner);
 }
 
 async function playBest(): Promise<boolean> {
@@ -1217,6 +1569,7 @@ async function openEpisode(node: HTMLElement): Promise<boolean> {
   state.sourceFilter = null;
   state.pickerOpen = false;
   state.pickerTier = null;
+  liftBingeHold(state);
   resetListSession(state);
   render();
   await loadStreams(state.type, episode.id);
@@ -1229,6 +1582,7 @@ async function closeEpisode(): Promise<boolean> {
   state.openEpisode = null;
   state.groups = [];
   state.streamsLoading = false;
+  liftBingeHold(state);
   state.sourcePage = 0;
   state.showAllSources = false;
   state.sourceFilter = null;

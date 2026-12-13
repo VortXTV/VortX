@@ -66,6 +66,27 @@ class BingePrefetchScreenWiringTest {
         assertTrue(ended.contains("engine.disarmNextEpisodePrefetch(\"junk\")"))
     }
 
+    @Test fun `every natural end, the kept-open one included, meets the end-of-file guard before it can advance`() {
+        // libmpv's kept-open end and its own END_FILE eof both arrive here as playerState.hasEnded
+        // (MpvPrefetchHandoffWiringTest), so this one effect guards both.
+        val ended = screen.substringAfter("var queueCompletionAttempted by remember(playbackSessionKey)")
+            .substringBefore("// Periodic progress writeback while playing")
+        val guardLine = "if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable)) {"
+        val guard = ended.indexOf(guardLine)
+        assertTrue("the end effect checks the end against the expected runtime", guard >= 0)
+        assertTrue("the end effect reads the hasEnded state the engine publishes", ended.indexOf("!playerState.hasEnded") in 0 until guard)
+        val rejected = ended.substring(guard).substringBefore("\n        }\n")
+        assertTrue("a rejected end disarms and leaves without advancing",
+            rejected.contains("engine.disarmNextEpisodePrefetch(\"junk\")") && rejected.contains("return@LaunchedEffect"))
+        for (effect in listOf("currentOnDownloadedNaturalEnd", "currentOnQueueNaturalEnd?.invoke()",
+            "BingeHandoffTrace.recorder.armAtEof()", "currentOnEnded()")) {
+            val at = ended.indexOf(effect)
+            assertTrue("$effect runs only after the end-of-file guard", at > guard)
+        }
+        assertTrue("the advance is the last step of the guarded effect",
+            ended.trimEnd().endsWith("BingeHandoffTrace.recorder.armAtEof()\n        currentOnEnded()\n    }"))
+    }
+
     @Test fun `an accepted episode the engine already opens parks the engine before the new session key`() {
         val accept = screen.substringAfter("publishState = { accepted, acknowledgePublished ->")
             .substringBefore("acknowledgePublished()")

@@ -109,6 +109,23 @@ enum SettingsBackup {
         // Settings > Game controller (ControllerActionTable.settingKey): chosen for the controller paired with THIS
         // device, and the pinned engine's website parser rejects unknown synced keys, so it never travels.
         "vortx.input.controllerEnabled",
+        // Settings > Ambient screen (AmbientIdle): whether this television shows ambient when idle, after how
+        // long, and with personal or generic art. Chosen for the screen in this room, and the pinned engine's
+        // website parser rejects unknown synced keys, so none of the three travels. Android lists the same keys.
+        "vortx.ambient.enabled",
+        "vortx.ambient.delayMinutes",
+        "vortx.ambient.genericArt",
+        // My MDBList lists (MDBListUserLists.shownListsKey): which of the viewer's own MDBList lists show as
+        // Home rows. The ids belong to the MDBList key on THIS device, and the pinned engine's website parser
+        // rejects unknown synced keys (Android twin lists the same).
+        "vortx.mdblist.shownLists",
+        // Settings > Playback: the time beside the progress bar, the clock and the press and hold speed. The
+        // pinned engine's website parser rejects unknown synced playback keys, so for now each device keeps its
+        // own, like the controller choice above. Written out so runners that compile this file alone still do;
+        // the names match PlayerTimeLabelCore.Keys, Android and the web (test_player_time_label_twins.py).
+        "vortx.player.timeLabelMode",
+        "vortx.player.showClock",
+        "vortx.player.holdSpeed",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test

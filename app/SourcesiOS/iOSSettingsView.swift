@@ -188,6 +188,16 @@ struct iOSSettingsView: View {
     /// guard and the binge-boundary guard in PlayerScreen (and TVPlayerView, same key), so playback never
     /// pauses to ask and auto-advance always proceeds straight through.
     @AppStorage("vortx.stillWatchingPrompt") private var stillWatchingPromptEnabled = true
+    /// Time label, Show clock and Hold to speed up: kept on this device under the same keys as Apple TV, Android
+    /// and the web (PlayerTimeLabel.swift).
+    @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
+    @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
+    @AppStorage(PlayerTimeLabelCore.Keys.holdSpeed) private var holdSpeed = PlayerTimeLabelCore.defaultHoldSpeed
+    /// Use a game controller: a controller's buttons in the player. Off by default and kept on this device under the
+    /// same key as Android and the web (ControllerActionTable). The description names the buttons of the
+    /// controller in use, read when it shows and whenever a controller connects or disconnects.
+    @AppStorage(ControllerActionTable.settingKey) private var controllerEnabled = ControllerActionTable.settingDefault
+    @State private var controllerFamily: ControllerGlyphFamily?
     @AppStorage("vortx.stillWatchingAfterEpisodes") private var stillWatchingAfterEpisodes = 4
     /// Auto-delete watched downloads: when ON, a completed download whose title crosses the watched
     /// threshold is removed to reclaim space. Default OFF. Read by DownloadManager at its watched-state tick.
@@ -988,6 +998,35 @@ struct iOSSettingsView: View {
                     ForEach([2, 3, 4, 5, 6, 8, 10], id: \.self) { Text("\($0)").tag($0) }
                 }
             }
+            Picker(PlayerTimeChrome.text("SETTING_TIME_LABEL"), selection: Binding(
+                get: { PlayerTimeLabelCore.parseTimeLabelMode(timeLabelModeRaw).rawValue },
+                set: { timeLabelModeRaw = $0 })) {
+                ForEach(PlayerTimeLabelCore.Mode.allCases, id: \.self) { mode in
+                    Text(PlayerTimeChrome.modeTitle(mode)).tag(mode.rawValue)
+                }
+            }
+            Text(PlayerTimeChrome.text("SETTING_TIME_LABEL_DESCRIPTION"))
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle(PlayerTimeChrome.text("SETTING_CLOCK"), isOn: $showPlayerClock)
+                .tint(Theme.Palette.accent)
+            Text(PlayerTimeChrome.text("SETTING_CLOCK_DESCRIPTION"))
+                .font(.caption).foregroundStyle(.secondary)
+            Picker(PlayerTimeChrome.text("SETTING_HOLD_SPEED"), selection: Binding(
+                get: { PlayerTimeLabelCore.parseHoldSpeed(holdSpeed) },
+                set: { holdSpeed = $0 })) {
+                ForEach(PlayerTimeLabelCore.holdSpeedChoices, id: \.self) { speed in
+                    Text(PlayerTimeLabelCore.holdPill(speed).text).tag(speed)
+                }
+            }
+            Text(PlayerTimeChrome.text("SETTING_HOLD_SPEED_DESCRIPTION"))
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle(PlayerControllerCopy.toggleLabel, isOn: $controllerEnabled)
+                .tint(Theme.Palette.accent)
+            Text(PlayerControllerCopy.description(family: controllerFamily, platform: .apple))
+                .font(.caption).foregroundStyle(.secondary)
+                .accessibilityLabel(PlayerControllerCopy.description(family: controllerFamily, platform: .apple, spoken: true))
+                .onAppear { controllerFamily = PlayerControllerPad.connectedFamily() }
+                .onReceive(PlayerControllerPad.changes) { _ in controllerFamily = PlayerControllerPad.connectedFamily() }
             #if os(iOS)
             Toggle("Landscape in player", isOn: $autoLandscapeInPlayer)
                 .tint(Theme.Palette.accent)
@@ -2417,7 +2456,8 @@ private enum SettingsSearchSection: CaseIterable {
                                 "credits", "skip timestamps", "skip database", "seek bar", "community scrub previews",
                                 "trickplay", "autoplay trailers", "trailer language", "default volume",
                                 "auto-add watched", "landscape", "background playback", "keep playing", "play in",
-                                "external player", "still watching", "idle"]
+                                "external player", "still watching", "idle", "time label", "time left", "ends at",
+                                "clock", "hold to speed up", "hold speed"] + PlayerControllerCopy.searchTerms
         case .downloads:
             let terms = ["downloads", "auto-delete", "delete watched", "offline", "storage", "reclaim space"]
             #if os(macOS)

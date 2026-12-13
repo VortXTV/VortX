@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shown over the player on a phone or tablet while a file from another app is dragged over it (design S6).
+         Dropping an SRT, VTT, ASS or SSA file adds it to the subtitle list and turns it on. -->
+    <string name="subtitle_drop_hint">Drop to add this subtitle file</string>
+</resources>

@@ -55,6 +55,7 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Surface
 import com.vortx.android.R
+import com.vortx.android.ambient.AmbientIdleController
 import com.vortx.android.sources.SourceQuickFilterMemory
 import com.vortx.android.BuildConfig
 import androidx.compose.foundation.layout.widthIn
@@ -100,6 +101,9 @@ import com.vortx.android.player.MatchFrameRateSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.player.PerformanceMode
+import com.vortx.android.player.PlayerTimeChrome
+import com.vortx.android.player.PlayerTimeLabel
+import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.SubtitleStyle
 import com.vortx.android.player.LoudnessNormalizationSetting
 import com.vortx.android.profile.ProfileStore
@@ -187,6 +191,10 @@ fun TvSettingsScreen(
     // TV-2: the Play Next "Continue Watching" row Show/Hide toggle. Seeded from the same key the publisher
     // reads; turning it off clears the published rows immediately (an on flip republishes on the next CW tick).
     var showCwOnHome by remember { mutableStateOf(TopShelfSettings.showContinueWatching(appContext)) }
+    // Ambient screen (TvAmbientScreen.kt): off until the viewer turns it on; all three stay on this device.
+    var ambientEnabled by remember { mutableStateOf(TvAmbientSettings.enabled(appContext)) }
+    var ambientDelay by remember { mutableStateOf(TvAmbientSettings.delayMinutes(appContext)) }
+    var ambientGeneric by remember { mutableStateOf(TvAmbientSettings.genericArt(appContext)) }
     // New-episode alerts (F5), same key `stremiox.notifyNewEpisodes` as every other surface. Enabling arms
     // the library sweep and (API 33+) requests POST_NOTIFICATIONS in context.
     var notifyNewEpisodes by remember { mutableStateOf(NewEpisodeNotifications.isEnabled(appContext)) }
@@ -198,6 +206,7 @@ fun TvSettingsScreen(
     // could never be turned on. This is its first (and the natural 10-foot) writer: refresh-rate matching is a
     // TV-panel setting. Same key/default as Apple, so the account restores one value.
     var matchFrameRate by remember { mutableStateOf(MatchFrameRateSetting.isEnabled(appContext)) }
+    var showPlayerClock by remember { mutableStateOf(PlayerTimeLabelSettings.showClock(appContext)) }
     // The 10-foot settings search: filters which sections render. Blank shows everything.
     var settingsQuery by remember { mutableStateOf("") }
 
@@ -206,6 +215,8 @@ fun TvSettingsScreen(
         ?: remember { mutableStateOf(null) })
 
     if (route == TvSettingsRoute.PROFILES) {
+        // Never cover the profile list or its PIN steps with the ambient screen.
+        TvAmbientBlocker()
         TvProfilesScreen(onBack = { route = TvSettingsRoute.ROOT; restoreProfilesFocus = true }, onSelected = onProfileSelected, modifier = modifier)
         return
     }
@@ -394,7 +405,7 @@ fun TvSettingsScreen(
 
     if (route == TvSettingsRoute.PLAYBACK) {
         BackHandler { route = TvSettingsRoute.ROOT }
-        PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier)
+        PlaybackSettingsScreen(onBack = { route = TvSettingsRoute.ROOT }, modifier = modifier, showPlayerTime = false)
         return
     }
 
@@ -553,6 +564,49 @@ fun TvSettingsScreen(
                 }
             }
 
+            if (show("ambient", "screen saver", "screensaver", "idle", "dim", "artwork", "appearance")) item {
+                TvSettingsSection(stringResource(R.string.ambient_setting_title)) {
+                    TvToggleRow(
+                        label = stringResource(R.string.ambient_setting_title),
+                        detail = stringResource(R.string.ambient_setting_detail),
+                        checked = ambientEnabled,
+                        onToggle = {
+                            val next = !ambientEnabled
+                            ambientEnabled = next
+                            TvAmbientSettings.setEnabled(appContext, next)
+                        },
+                    )
+                    if (ambientEnabled) {
+                        TvToggleRow(
+                            label = stringResource(R.string.ambient_generic_title),
+                            detail = stringResource(R.string.ambient_generic_detail),
+                            checked = ambientGeneric,
+                            onToggle = {
+                                val next = !ambientGeneric
+                                ambientGeneric = next
+                                TvAmbientSettings.setGenericArt(appContext, next)
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (ambientEnabled && show("ambient", "screen saver", "screensaver", "idle", "dim", "artwork", "appearance", "delay", "minutes", "start")) item {
+                TvSettingsSection(stringResource(R.string.ambient_delay_title)) {
+                    AmbientIdleController.DELAY_CHOICES.forEach { minutes ->
+                        TvOptionRow(
+                            label = stringResource(R.string.ambient_delay_choice, minutes),
+                            detail = null,
+                            selected = minutes == ambientDelay,
+                            onClick = {
+                                ambientDelay = minutes
+                                TvAmbientSettings.setDelayMinutes(appContext, minutes)
+                            },
+                        )
+                    }
+                }
+            }
+
             if (show("library", "auto-add", "watched", "new episode", "alerts", "notifications", "upcoming", "coming soon", "imported", "collections", "xperience")) item {
                 TvSettingsSection("Library") {
                     onImportedCollections?.let { open ->
@@ -625,7 +679,7 @@ fun TvSettingsScreen(
             if (show(
                     "playback", "player", "still watching", "seek", "volume", "default volume",
                     "match frame rate", "afr", "refresh rate", "24p", "community scrub previews",
-                    "trickplay", "scrub", "trailers",
+                    "trickplay", "scrub", "trailers", "time label", "time left", "ends at", "total time", "clock",
                 )
             ) item {
                 TvSettingsSection("Playback") {
@@ -644,6 +698,19 @@ fun TvSettingsScreen(
                             val next = !matchFrameRate
                             matchFrameRate = next
                             MatchFrameRateSetting.setEnabled(appContext, next)
+                        },
+                    )
+                    // The time beside the progress bar and the clock in the player controls (device-local, the
+                    // same keys as the phone, Apple and the web). The TV player has no hold to speed up yet.
+                    TvPlayerTimeLabelChoice()
+                    TvToggleRow(
+                        label = stringResource(R.string.player_time_setting_clock),
+                        detail = stringResource(R.string.player_time_setting_clock_description),
+                        checked = showPlayerClock,
+                        onToggle = {
+                            val next = !showPlayerClock
+                            showPlayerClock = next
+                            PlayerTimeLabelSettings.setShowClock(appContext, next)
                         },
                     )
                 }
@@ -1106,6 +1173,33 @@ private fun TvEffectChoice(title: String, detail: String, key: String, options: 
         TvOptionRow(label = label, detail = null, selected = stored == value) {
             stored = value
             VisualEffects.set(context, key, value)
+        }
+    }
+}
+
+/// The player time label choice (Total, Time left, Ends at) as radio rows, like [TvEffectChoice]. The player
+/// switches it too: Select on the time in the controls.
+@Composable
+private fun TvPlayerTimeLabelChoice() {
+    val context = LocalContext.current.applicationContext
+    var mode by remember { mutableStateOf(PlayerTimeLabelSettings.mode(context)) }
+    Column(
+        modifier = Modifier.padding(start = VortXTheme.spacing.xs, top = VortXTheme.spacing.sm),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            stringResource(R.string.player_time_setting_label),
+            style = VortXTheme.type.cardTitle.copy(color = VortXTheme.colors.textPrimary),
+        )
+        Text(
+            stringResource(R.string.player_time_setting_label_description),
+            style = VortXTheme.type.label.copy(color = VortXTheme.colors.textSecondary),
+        )
+    }
+    PlayerTimeLabel.Mode.entries.forEach { option ->
+        TvOptionRow(label = stringResource(PlayerTimeChrome.modeNameRes(option)), detail = null, selected = option == mode) {
+            mode = option
+            PlayerTimeLabelSettings.setMode(context, option)
         }
     }
 }
