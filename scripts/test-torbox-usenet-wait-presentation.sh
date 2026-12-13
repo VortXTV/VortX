@@ -36,29 +36,53 @@ check iphoneos arm64-apple-ios16.0
 check macosx arm64-apple-macos14.0
 
 # The screens: each explicit NZB tap hands its wait to the resolver, each usenet row shows the wait under it, and
-# leaving the page stops waiting without touching the TorBox job. A plain-text check, so it fails for a missing
-# wire, not for wording.
+# leaving the page stops waiting without touching the TorBox job. A plain-text check of the exact lines each screen
+# needs, counted, so a removed or loosened line fails here rather than on a device. The rules themselves (which
+# answers play, which say nothing, when Ready is said) are the tested TorBoxUsenetWaitPage and presentation above.
 wired() {
-  local file=$1 needle=$2 label=$3
-  grep -Fq -- "$needle" "$file" || fail "$label ($file is missing: $needle)"
+  local file=$1 count=$2 needle=$3 label=$4 found
+  found=$(grep -Fc -- "$needle" "$file" || true)
+  [[ "$found" == "$count" ]] || fail "$label ($file has $found of $count: $needle)"
   printf 'wired: %s\n' "$label"
 }
 tv=app/SourcesTV/DetailView.swift
 ios=app/SourcesiOS/iOSDetailView.swift
-wired "$tv" 'wait: torBoxWait?.wait' 'Apple TV and Lite: the explicit NZB play waits for TorBox'
-wired "$tv" 'TorBoxUsenetWaitStrip(' 'Apple TV and Lite: the usenet row shows the wait'
-wired "$tv" 'leaveTorBoxWaits()' 'Apple TV and Lite: leaving the page stops waiting'
-wired "$tv" 'TorBoxUsenetWaitAnnouncer(' 'Apple TV and Lite: VoiceOver hears each new stage'
-wired "$tv" 'torBoxWait?.wait.token.isStopped == true' 'Apple TV and Lite: nothing plays after Stop waiting'
-[[ $(grep -Fc -- 'wait: torBoxWait?.wait' "$ios") -ge 2 ]] \
-  || fail "iPhone, iPad and Mac: the movie row and the episode row both wait for TorBox ($ios)"
-printf 'wired: %s\n' 'iPhone, iPad and Mac: the movie row and the episode row wait for TorBox'
-wired "$ios" 'TorBoxUsenetWaitStrip(' 'iPhone, iPad and Mac: the usenet row shows the wait'
-[[ $(grep -Fc -- 'leaveTorBoxWaits()' "$ios") -ge 2 ]] \
-  || fail "iPhone, iPad and Mac: leaving the movie page or the episode page stops waiting ($ios)"
-printf 'wired: %s\n' 'iPhone, iPad and Mac: leaving either page stops waiting'
-wired "$ios" 'TorBoxUsenetWaitAnnouncer(' 'iPhone, iPad and Mac: VoiceOver hears each new stage'
-[[ $(grep -Fc -- 'torBoxWait?.wait.token.isStopped == true' "$ios") -ge 2 ]] \
-  || fail "iPhone, iPad and Mac: nothing plays after Stop waiting on the movie page or the episode page ($ios)"
-printf 'wired: %s\n' 'iPhone, iPad and Mac: nothing plays after Stop waiting'
+stopped='if torBoxWait?.wait.token.isStopped == true { resolved.nativeUsenetLease?.close(); return }'
+quiet='if !TorBoxUsenetWaitPresentation.rowCarries(message, waited: torBoxWait != nil) {'
+held='defer { torBoxWaits.finished(torBoxWait) }'
+
+wired "$tv" 1 'torBoxWait = torBoxWaits.begin(for: stream)' 'Apple TV and Lite: one place begins a wait'
+grep -A4 -F 'if explicit, stream.isUsenet {' "$tv" | grep -Fq 'torBoxWait = torBoxWaits.begin(for: stream)' \
+  || fail "Apple TV and Lite: only the viewer's own tap on an NZB row waits for TorBox ($tv)"
+printf 'wired: %s\n' "Apple TV and Lite: only the viewer's own tap waits"
+wired "$tv" 1 'wait: torBoxWait?.wait' 'Apple TV and Lite: the explicit NZB play hands its wait to the resolver'
+wired "$tv" 1 'guard !usenetResolutionInFlight, !torBoxWaits.isWaiting(for: stream) else { return }' \
+  'Apple TV and Lite: a second press on a waiting row adds nothing'
+wired "$tv" 1 "$held" 'Apple TV and Lite: the page holds the play until it has started or given up'
+wired "$tv" 1 "$stopped" 'Apple TV and Lite: nothing plays after Stop waiting'
+wired "$tv" 1 "$quiet" 'Apple TV and Lite: no alert on top of what the row already says'
+wired "$tv" 1 'torBoxWait?.played()' 'Apple TV and Lite: a play that starts clears the row'
+wired "$tv" 1 'TorBoxUsenetWaitStrip(key: stream.torBoxWaitKey)' 'Apple TV and Lite: the usenet row shows the wait'
+wired "$tv" 1 'torBoxWaits.leave()' 'Apple TV and Lite: leaving stops the waits this page began'
+wired "$tv" 2 'leaveTorBoxWaits()' 'Apple TV and Lite: leaving the page stops waiting'
+wired "$tv" 1 '.background(TorBoxUsenetWaitAnnouncer())' 'Apple TV and Lite: VoiceOver hears each new stage'
+
+wired "$ios" 2 'torBoxWaits.begin(for: stream)' 'iPhone, iPad and Mac: two places begin a wait'
+wired "$ios" 1 'let torBoxWait = stream.isUsenet ? torBoxWaits.begin(for: stream) : nil' \
+  'iPhone, iPad and Mac: a tapped movie NZB row waits'
+wired "$ios" 1 'let torBoxWait = explicit && stream.isUsenet && quickWatchScope == nil ? torBoxWaits.begin(for: stream) : nil' \
+  'iPhone, iPad and Mac: only a tapped episode NZB row waits, never an automatic pick'
+wired "$ios" 2 'wait: torBoxWait?.wait' 'iPhone, iPad and Mac: the movie row and the episode row hand their wait on'
+wired "$ios" 2 'guard !preparing, !torBoxWaits.isWaiting(for: stream)' \
+  'iPhone, iPad and Mac: a second tap on a waiting row adds nothing'
+wired "$ios" 2 "$held" 'iPhone, iPad and Mac: each page holds the play until it has started or given up'
+wired "$ios" 2 "$stopped" 'iPhone, iPad and Mac: nothing plays after Stop waiting'
+wired "$ios" 2 "$quiet" 'iPhone, iPad and Mac: no alert on top of what the row already says'
+wired "$ios" 1 'guard torBoxWait == nil || presentation == nil else { return }' \
+  'iPhone, iPad and Mac: a wait that finishes while something else plays keeps Play now'
+wired "$ios" 2 'torBoxWait?.played()' 'iPhone, iPad and Mac: a play that starts clears the row'
+wired "$ios" 1 'TorBoxUsenetWaitStrip(key: stream.torBoxWaitKey)' 'iPhone, iPad and Mac: the usenet row shows the wait'
+wired "$ios" 2 'torBoxWaits.leave()' 'iPhone, iPad and Mac: leaving stops the waits each page began'
+wired "$ios" 4 'leaveTorBoxWaits()' 'iPhone, iPad and Mac: leaving the movie page or the episode page stops waiting'
+wired "$ios" 2 '.background(TorBoxUsenetWaitAnnouncer())' 'iPhone, iPad and Mac: VoiceOver hears each new stage'
 echo "TorBox wait rows: vectors replayed, ticket checked, type-checked on tvOS, tvOS Lite, iOS and macOS, screens wired"
