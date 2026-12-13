@@ -109,6 +109,10 @@ enum SettingsBackup {
         // Settings > Game controller (ControllerActionTable.settingKey): chosen for the controller paired with THIS
         // device, and the pinned engine's website parser rejects unknown synced keys, so it never travels.
         "vortx.input.controllerEnabled",
+        // My MDBList lists (MDBListUserLists.shownListsKey): which of the viewer's own MDBList lists show as
+        // Home rows. The ids belong to the MDBList key on THIS device, and the pinned engine's website parser
+        // rejects unknown synced keys (Android twin lists the same).
+        "vortx.mdblist.shownLists",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
