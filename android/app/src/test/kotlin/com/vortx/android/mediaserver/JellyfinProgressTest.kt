@@ -1,5 +1,6 @@
 package com.vortx.android.mediaserver
 
+import com.vortx.android.model.PlaybackContext
 import com.vortx.android.player.JellyfinProgressChoice
 import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.PlayerSourceSwitchCoordinator
@@ -42,13 +43,14 @@ class JellyfinProgressTest {
     private var response = page().toString()
     private var beforeReply: () -> Unit = {}
     private var projectRequestedFields = false
+    private var serve: ((Request) -> String)? = null
     private val calls = MediaServerHttp.client.newBuilder().dns(object : okhttp3.Dns {
         override fun lookup(hostname: String) = error("No DNS in progress fixtures")
     }).addInterceptor { chain ->
         val request = chain.request()
         requests.add(request)
         beforeReply()
-        val body = if (!projectRequestedFields) response else {
+        val body = serve?.invoke(request) ?: if (!projectRequestedFields) response else {
             val fields = request.url.queryParameter("Fields").orEmpty().split(',')
             page { item, _, _ ->
                 item.put("Name", "Fixture").put("ProviderIds", JSONObject().put("Imdb", "tt123"))
@@ -121,6 +123,126 @@ class JellyfinProgressTest {
                 seeks.clear()
                 assertNull(menu.preview())
             }
+        }
+    }
+
+    @Test fun playableFallbacksAndForeignEpisodesCannotBindHistoryOrTrakt() = runBlocking {
+        val series = "4".repeat(32)
+        val title = "tt123456"
+        val provider = JellyfinProvider(config, MediaServerHttp(calls))
+        val context = PlaybackContext(PlaybackContext.Owner("owner", true), title, "$title:3:2", "series", 3, 2,
+            "Fixture", null, PlaybackContext.Provenance(null, null, false, null, null))
+        var parent: Int? = 3
+        var show = series
+        serve = { request ->
+            if (request.url.queryParameter("IncludeItemTypes") == "Series") {
+                val row = JSONObject().put("Type", "Series").put("Id", series)
+                    .put("ProviderIds", JSONObject().put("Imdb", title))
+                JSONObject().put("Items", JSONArray().put(row)).toString()
+            } else page { row, _, _ -> row.put("Type", "Episode").put("SeriesId", show)
+                .put("ParentIndexNumber", parent).put("IndexNumber", 2) }.toString()
+        }
+        suspend fun selection() = provider.editionsByImdb(title, 3, 2).single()
+        val exact = selection()
+        mount(file = exact).use { lease ->
+            lease.bindProgress(context)
+            assertTrue(lease.ownsProgress(context))
+            assertTrue(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
+            show = other
+            assertFalse(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
+        }
+        val foreign = selection()
+        show = series
+        parent = null
+        val missingSeason = selection()
+        parent = 3
+        for (row in listOf(foreign, missingSeason)) {
+            mount(file = row).use { lease ->
+                lease.bindProgress(context)
+                assertFalse(lease.ownsProgress(context))
+                assertFalse(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
+            }
+        }
+        for (wrong in listOf(context.copy(videoId = "tt111111"), context.copy(season = 2),
+            context.copy(episode = 3), context.copy(contentId = "tt999999"))) {
+            mount(file = exact).use { lease ->
+                lease.bindProgress(wrong)
+                assertFalse(lease.ownsProgress(wrong))
+            }
+        }
+        serve = { page { row, _, _ -> row.put("Name", "Fixture") }.toString() }
+        val fallback = provider.editionsByTitle("Fixture", null, null, null, title).single()
+        assertNull(fallback.progressTitle)
+        serve = { page { row, _, _ -> row.put("ProviderIds", JSONObject().put("Imdb", title)) }.toString() }
+        val movie = provider.editionsByImdb(title, null, null).single()
+        assertEquals(title, movie.progressTitle)
+        mount(file = movie).use { lease ->
+            assertTrue(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
+            serve = { page { row, _, _ -> row.put("ProviderIds", JSONObject().put("Imdb", "tt111111")) }.toString() }
+            assertFalse(checkNotNull(lease.checkProgress(duration) { true }).exactTitle)
+        }
+    }
+
+    @Test fun tenTwentyThirtyAndRestartAreSeparateChoicesBoundToLiveViewerAndDirection() = runBlocking {
+        response = page { row, _, _ -> row.put("ProviderIds", JSONObject().put("Imdb", "tt123456")) }.toString()
+        mount(file = hit.copy(progressTitle = "tt123456")).use { lease ->
+            val context = PlaybackContext(PlaybackContext.Owner("owner", true), "tt123456", "tt123456", "movie",
+                null, null, "Fixture", null, PlaybackContext.Provenance(null, null, false, null, null))
+            assertFalse(lease.ownsProgress(context))
+            lease.bindProgress(context)
+            assertFalse(lease.ownsProgress(context.copy()))
+            val menu = JellyfinProgressChoice(lease, { player }, { switches.captureSourceWitness(outer) }, { seeks.add(it) }, context)
+            var admitted = true
+            var reads = 0
+            suspend fun compare(retire: Boolean = false) = coroutineScope {
+                val server = requireNotNull(menu.preview())
+                repeat(2) {
+                    menu.compare(this, server, { admitted }, { admitted }) { request, current ->
+                        reads++
+                        assertTrue(current())
+                        assertNull(request.body)
+                        if (retire) admitted = false
+                        request.read(200, """[{"type":"movie","movie":{"ids":{"imdb":"tt123456"}},"progress":16.66667,"paused_at":"2024-01-01T00:00:00Z"}]""")
+                    }
+                }
+            }
+            checkOnce(menu)
+            assertEquals(0, reads)
+            assertEquals(600000L, player!!.positionMs)
+            assertEquals(1800000L, menu.preview()!!.positionMs)
+            compare()
+            assertEquals(1, reads)
+            val trakt = requireNotNull(menu.traktPreview())
+            assertEquals(1200000L, trakt.positionMs)
+            assertTrue(seeks.isEmpty())
+            player = player!!.copy(positionMs = 1300000)
+            menu.chooseTrakt(trakt, 600000)
+            assertTrue(seeks.isEmpty())
+            admitted = false
+            menu.chooseTrakt(trakt, 1300000)
+            assertTrue(seeks.isEmpty())
+            assertNull(menu.traktPreview())
+            admitted = true
+            assertNull(menu.traktPreview())
+            menu.dismiss()
+            checkOnce(menu)
+            compare(retire = true)
+            assertNull(menu.traktPreview())
+            menu.dismiss()
+            admitted = true
+            checkOnce(menu)
+            compare()
+            val active = requireNotNull(menu.traktPreview())
+            menu.chooseTrakt(trakt, 1300000)
+            menu.chooseTrakt(active, 1300000)
+            menu.chooseTrakt(active, 1300000)
+            assertEquals(listOf(1200000L), seeks)
+            checkOnce(menu)
+            val offered = requireNotNull(menu.preview())
+            menu.restart(offered, 1300000)
+            menu.restart(offered, 1300000)
+            assertEquals(listOf(1200000L, 0L), seeks)
+            assertEquals(3, reads)
         }
     }
 

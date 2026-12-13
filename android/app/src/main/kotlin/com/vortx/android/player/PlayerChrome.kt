@@ -140,6 +140,8 @@ import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
+import com.vortx.android.integrations.TraktAuth
+import com.vortx.android.ui.components.personalViewer
 import com.vortx.android.ui.components.qrBitmap
 import com.vortx.android.ui.theme.VortXGlass
 import com.vortx.android.ui.theme.vortxGlass
@@ -1129,20 +1131,31 @@ internal fun PlayerChrome(
             )
             ControlSheet.JELLYFIN_PROGRESS -> {
                 DisposableEffect(jellyfinProgress) { onDispose { jellyfinProgress?.dismiss() } }
-                ControlSelectionSheet(
-                    title = stringResource(R.string.jf_progress_title),
-                    options = jellyfinProgressOptions(jellyfinProgress, playable.startPositionMs, state.positionMs),
-                    emberAccent = emberAccent,
-                    onDismiss = { openSheet = ControlSheet.NONE },
-                )
+                val viewer = if (jellyfinProgress?.canCompare() == true) personalViewer(ratings = false) else null
+                val options = jellyfinProgressOptions(jellyfinProgress, playable.startPositionMs, state.positionMs, progressScope, viewer)
+                // A held press cannot turn into a different action when a read inserts a new row.
+                androidx.compose.runtime.key(jellyfinProgress, viewer, jellyfinProgress?.preview(), jellyfinProgress?.traktPreview(),
+                    options.map { it.label to it.enabled },
+                    jellyfinProgress?.preview()?.positionMs?.compareTo(state.positionMs),
+                    jellyfinProgress?.traktPreview()?.positionMs?.compareTo(state.positionMs)) {
+                    ControlSelectionSheet(
+                        title = stringResource(R.string.jf_progress_title),
+                        options = options,
+                        emberAccent = emberAccent,
+                        onDismiss = {
+                            jellyfinProgress?.dismiss()
+                            openSheet = ControlSheet.NONE
+                        },
+                    )
+                }
             }
-            ControlSheet.MORE -> ControlSelectionSheet(
-                title = "More player controls",
-                options = buildList {
-                    if (jellyfinProgress?.available() == true) {
+            ControlSheet.MORE -> {
+                val progressOffer = jellyfinProgress?.takeIf { it.available() }
+                val moreOptions = buildList {
+                    if (progressOffer != null) {
                         add(SheetOption(stringResource(R.string.jf_progress_check), false, showChevron = true,
                             detail = stringResource(R.string.jf_progress_read_only), dismissOnPick = false, onPick = {
-                                if (jellyfinProgress.check(progressScope)) openMoreSubsheet(ControlSheet.JELLYFIN_PROGRESS)
+                                if (progressOffer.check(progressScope)) openMoreSubsheet(ControlSheet.JELLYFIN_PROGRESS)
                             }))
                     }
                     onShowQueue?.let { show ->
@@ -1199,13 +1212,18 @@ internal fun PlayerChrome(
                     add(SheetOption("Player settings", false, detail = "›", onPick = {
                         openMoreSubsheet(ControlSheet.PLAYER_SETTINGS)
                     }, dismissOnPick = false))
-                },
-                emberAccent = emberAccent,
-                accessory = castButton,
-                onDismiss = {
-                    openSheet = ControlSheet.NONE
-                },
-            )
+                }
+                // Never turn a held Queue/Volume press into a progress read as the first frame arrives.
+                androidx.compose.runtime.key(progressOffer) {
+                    ControlSelectionSheet(
+                        title = "More player controls",
+                        options = moreOptions,
+                        emberAccent = emberAccent,
+                        accessory = castButton,
+                        onDismiss = { openSheet = ControlSheet.NONE },
+                    )
+                }
+            }
             ControlSheet.PLAYER_SETTINGS -> ControlSelectionSheet(
                 title = "Player Settings",
                 options = buildList {
@@ -1799,9 +1817,13 @@ private data class SheetOption(
 )
 
 @Composable
-private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Long, positionMs: Long): List<SheetOption> {
+private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Long, positionMs: Long,
+                                    scope: kotlinx.coroutines.CoroutineScope,
+                                    viewer: com.vortx.android.ui.components.PersonalViewer?): List<SheetOption> {
     val context = LocalContext.current
     val preview = choice?.preview()
+    fun date(value: java.time.Instant) = java.time.format.DateTimeFormatter
+        .ofLocalizedDate(java.time.format.FormatStyle.MEDIUM).withZone(java.time.ZoneId.systemDefault()).format(value)
     return buildList {
         add(SheetOption(context.getString(R.string.jf_progress_keep), false,
             detail = context.getString(R.string.jf_progress_local, formatTime(positionMs), formatTime(startMs))))
@@ -1812,20 +1834,66 @@ private fun jellyfinProgressOptions(choice: JellyfinProgressChoice?, startMs: Lo
             choice?.loading == true -> status(context.getString(R.string.jf_progress_loading))
             choice == null || preview == null -> status(context.getString(R.string.jf_progress_unavailable))
             else -> {
-                val date = preview.lastPlayed?.let {
-                    java.time.format.DateTimeFormatter.ofLocalizedDate(java.time.format.FormatStyle.MEDIUM)
-                        .withZone(java.time.ZoneId.systemDefault()).format(it)
-                }
                 status(context.getString(if (preview.watched) R.string.jf_progress_watched else R.string.jf_progress_unwatched),
-                    date?.let { context.getString(R.string.jf_progress_last_played, it) }.orEmpty())
+                    preview.lastPlayed?.let { context.getString(R.string.jf_progress_last_played, date(it)) }.orEmpty())
+                val local = choice.localReview(preview)
+                if (local != null && choice.importState != JellyfinProgressChoice.Import.SAVED) {
+                    status(context.getString(if (local.watched) R.string.jf_local_watched else R.string.jf_local_unwatched),
+                        if (local.positionMs > 0) context.getString(R.string.jf_local_resume, formatTime(local.positionMs)) else "")
+                }
+                val pause = viewer?.let { choice.traktPreview() }
+                if (pause != null) status(context.getString(R.string.jf_trakt_time, formatTime(pause.positionMs)),
+                    context.getString(R.string.jf_trakt_pause, date(pause.pausedAt)))
+                when (choice.importState) {
+                    JellyfinProgressChoice.Import.CONFIRM -> {
+                        status(context.getString(R.string.jf_import_detail), context.getString(R.string.jf_import_hold))
+                        add(SheetOption(context.getString(R.string.jf_import_confirm), false,
+                            detail = context.getString(R.string.jf_import_scope), dismissOnPick = false,
+                            onPick = { choice.confirmImport(scope, preview) }))
+                        return@buildList
+                    }
+                    JellyfinProgressChoice.Import.SAVING -> {
+                        status(context.getString(R.string.jf_import_saving))
+                        return@buildList
+                    }
+                    JellyfinProgressChoice.Import.SAVED -> status(context.getString(R.string.jf_import_saved),
+                        context.getString(R.string.jf_import_hold))
+                    JellyfinProgressChoice.Import.UNCONFIRMED -> status(context.getString(R.string.jf_import_changed))
+                    JellyfinProgressChoice.Import.OFFER -> if (preview.watched && local?.watched == false) {
+                        add(SheetOption(context.getString(R.string.jf_import_review), false, showChevron = true,
+                            enabled = choice.comparisonState != JellyfinProgressChoice.Comparison.CHECKING,
+                            detail = context.getString(R.string.jf_import_scope), dismissOnPick = false,
+                            onPick = { choice.reviewImport(preview) }))
+                    }
+                }
+                fun direction(target: Long) = context.getString(if (target < positionMs) R.string.jf_progress_back
+                    else R.string.jf_progress_forward)
                 if (choice.canSeek(preview, positionMs)) {
                     add(SheetOption(context.getString(R.string.jf_progress_use, formatTime(preview.positionMs)), false,
-                        detail = context.getString(if (preview.positionMs < positionMs) R.string.jf_progress_back
-                            else R.string.jf_progress_forward), onPick = { choice.choose(preview, positionMs) }))
+                        detail = direction(preview.positionMs), onPick = { choice.choose(preview, positionMs) }))
                 } else if (!preview.watched) {
                     status(context.getString(if (preview.positionMs > 0 && preview.positionMs == positionMs)
                         R.string.jf_progress_same else R.string.jf_progress_no_position))
                 }
+                if (viewer != null) when (choice.comparisonState) {
+                    JellyfinProgressChoice.Comparison.OFFER -> if (choice.importState == JellyfinProgressChoice.Import.OFFER) {
+                        add(SheetOption(context.getString(R.string.jf_trakt_check), false,
+                            detail = context.getString(R.string.jf_trakt_read), dismissOnPick = false, onPick = {
+                                choice.compare(scope, preview, viewer.current, viewer::admitted) { request, current ->
+                                    TraktAuth.personalAction(viewer.account, viewer.epoch, request, current)
+                                }
+                            }))
+                    }
+                    JellyfinProgressChoice.Comparison.CHECKING -> status(context.getString(R.string.jf_trakt_loading))
+                    JellyfinProgressChoice.Comparison.CHECKED -> if (pause == null) {
+                        status(context.getString(R.string.jf_trakt_unavailable))
+                    } else if (pause.positionMs != positionMs) {
+                        add(SheetOption(context.getString(R.string.jf_trakt_use, formatTime(pause.positionMs)), false,
+                            detail = direction(pause.positionMs), onPick = { choice.chooseTrakt(pause, positionMs) }))
+                    }
+                }
+                if (positionMs > 0) add(SheetOption(context.getString(R.string.jf_progress_restart), false,
+                    detail = direction(0), onPick = { choice.restart(preview, positionMs) }))
             }
         }
         status(context.getString(R.string.jf_progress_read_only), context.getString(R.string.jf_progress_history))

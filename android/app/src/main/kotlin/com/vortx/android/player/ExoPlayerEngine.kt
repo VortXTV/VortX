@@ -158,7 +158,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     private var subtitleReleased = false
 
     private var embeddedReference: Media3EmbeddedReferenceCapture? = null
-    private var embeddedReferenceLoad: Any? = null
+    @Volatile private var embeddedReferenceLoad: Any? = null
     /// The binge final transport of the current load: the playable whose captured final URL Media3 opened, and
     /// the one-shot reopen of its add-on link ([PreparedTransportFallback]).
     private var transportOrigin: Playable? = null
@@ -408,6 +408,13 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     private data class ServerRead(val load: Any?, val tracks: Tracks, val overlay: Any?) {
         override fun toString() = "ServerRead(<private>)"
+    }
+
+    /** Capture on the player looper. Workers compare only the one-way load identity. */
+    internal fun captureServerLoad(lease: com.vortx.android.mediaserver.MediaServerPlayback): (() -> Boolean)? {
+        if (!holdsServerFile(lease)) return null
+        val load = embeddedReferenceLoad ?: return null
+        return { embeddedReferenceLoad === load }
     }
 
     /** A sidecar can remount the same reader or replace a same-language track without changing its title. */

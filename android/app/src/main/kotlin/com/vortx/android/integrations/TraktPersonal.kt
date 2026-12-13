@@ -74,7 +74,45 @@ internal object TraktPersonal {
         return Title(bucket, null, number)
     }
 
+    private const val MOVIE_PLAYBACK = "/sync/playback/movies?extended=full"
+    private const val EPISODE_PLAYBACK = "/sync/playback/episodes?extended=full"
+    class Pause(val positionMs: Long, val pausedAt: java.time.Instant) : Result
+
     class Title(private val bucket: String, private val imdb: String?, private val tmdb: Int?) {
+        /** Trakt records a percentage for a title, never an edition-bound file position. */
+        fun playback(season: Int?, episode: Int?, durationMs: Long): Request? {
+            val series = bucket == "shows"
+            if (durationMs <= 0) return null
+            if (series && ((season ?: -1) < 0 || (episode ?: 0) <= 0)) return null
+            if (!series && (season != null || episode != null)) return null
+            return Request(if (series) EPISODE_PLAYBACK else MOVIE_PLAYBACK) { status, bytes ->
+                require(status == 200)
+                val match = OHJson.array(bytes).map(::playbackRow).singleOrNull { row ->
+                    val ids = row.obj(if (series) "show" else "movie").obj("ids")
+                    val sameTitle = if (imdb != null) ids["imdb"]?.let { OHJson.utf8(it) != "null" && OHJson.text(it) == imdb } == true
+                    else ids["tmdb"]?.let { OHJson.utf8(it) != "null" && OHJson.integer(it) == tmdb?.toLong() } == true
+                    sameTitle && (!series || row.obj("episode").let {
+                        OHJson.integer(it.raw("season")) == season?.toLong() &&
+                            OHJson.integer(it.raw("number")) == episode?.toLong()
+                    })
+                } ?: return@Request Unavailable
+                val raw = OHJson.utf8(match.raw("progress"))
+                require(raw.length <= 24 && raw.all { it in '0'..'9' || it == '.' })
+                val percent = raw.toBigDecimal()
+                require(percent.signum() > 0 && percent < 95.toBigDecimal())
+                val position = percent.movePointLeft(2).multiply(durationMs.toBigDecimal()).toLong()
+                require(position in 1L until durationMs)
+                val pausedAt = match.text("paused_at")
+                require(pausedAt.length in 20..40)
+                Pause(position, java.time.Instant.ofEpochMilli(java.time.Instant.parse(pausedAt).toEpochMilli()))
+            }
+        }
+
+        private fun playbackRow(raw: ByteArray) = OHJson.Obj(raw).also { row ->
+            if (bucket == "shows") require(row.text("type") == "episode" && "movie" !in row.keys)
+            else require(row.text("type") == "movie" && "show" !in row.keys && "episode" !in row.keys)
+        }
+
         fun rate(score: Int) = if (score in 1..10) submit(score) else null
         fun remove() = submit(null)
 
@@ -114,7 +152,7 @@ internal object TraktPersonal {
     ) {
         init {
             if (body != null) require(path == "/sync/ratings" || path == "/sync/ratings/remove")
-            else require(path == "/users/me/lists" ||
+            else require(path == MOVIE_PLAYBACK || path == EPISODE_PLAYBACK || path == "/users/me/lists" ||
                 path.matches(Regex("/users/me/lists/[1-9][0-9]*/items/movie,show[?]page=[1-9][0-9]*&limit=$PAGE_SIZE")))
         }
 

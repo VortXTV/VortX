@@ -16,6 +16,38 @@ class TraktPersonalTest {
     private val movie = checkNotNull(TraktPersonal.title(MediaType.MOVIE, "tt1234567"))
     private val show = checkNotNull(TraktPersonal.title(MediaType.SERIES, "tmdb:tv:12"))
 
+    @Test fun playbackIsStrictReadOnlyExactAndNeverUsesAnEpisodeIdAsTheSeries() {
+        val movieRead = requireNotNull(movie.playback(null, null, 7200000))
+        assertNull(movieRead.body)
+        assertEquals("/sync/playback/movies?extended=full", movieRead.path)
+        val row = """{"type":"movie","movie":{"ids":{"imdb":"tt1234567"}},"progress":16.66667,"paused_at":"2024-01-01T00:00:00Z"}"""
+        val pause = movieRead.read(200, "[$row]") as TraktPersonal.Pause
+        assertEquals(1200000L, pause.positionMs)
+        assertEquals(2024, pause.pausedAt.atZone(java.time.ZoneOffset.UTC).year)
+        assertSame(TraktPersonal.Unavailable, movieRead.read(401, "[$row]"))
+        for (bad in listOf("[]", "[$row,$row]", "[" + row.replace("tt1234567", "tt1234568") + "]",
+                "[" + row.replace("2024-01-01", "2024-02-31") + "]",
+                "[" + row.replace("16.66667", "12,\"progress\":34") + "]") +
+                listOf("0", "95", "-1", "1e1000", "null", "true", "\"12\"").map { "[" + row.replace("16.66667", it) + "]" }) {
+            assertSame(TraktPersonal.Unavailable, movieRead.read(200, bad))
+        }
+        val episodeRead = requireNotNull(show.playback(1, 2, 3600000))
+        assertEquals("/sync/playback/episodes?extended=full", episodeRead.path)
+        assertNull(episodeRead.body)
+        val episode = """{"type":"episode","show":{"ids":{"tmdb":12}},"episode":{"ids":{"tmdb":12},"season":1,"number":2},"progress":50,"paused_at":"2024-01-02T00:00:00Z"}"""
+        assertEquals(1800000L, (episodeRead.read(200, "[$episode]") as TraktPersonal.Pause).positionMs)
+        for (wrong in listOf(episode.replaceFirst(":12", ":13"), episode.replace(":2}", ":3}"),
+            episode.replace(":2}", ":2.0}"), episode.replace(":1,", ":0,"), row)) {
+            assertSame(TraktPersonal.Unavailable, episodeRead.read(200, "[$wrong]"))
+        }
+        assertNull(show.playback(null, 1, 1000))
+        assertNull(show.playback(1, 0, 1000))
+        assertNull(movie.playback(1, 1, 1000))
+        assertNull(movie.playback(null, null, 0))
+        assertTrue(runCatching { TraktPersonal.Request(movieRead.path, "{}") { _, _ -> TraktPersonal.Saved } }.isFailure)
+        assertTrue(runCatching { TraktPersonal.Request(movieRead.path + "&user=other") { _, _ -> TraktPersonal.Saved } }.isFailure)
+    }
+
     @Test fun privateActionsAreExclusiveToTheAdmittedNonKidsAccountOwner() {
         val owner = UserProfile(id = "A", name = "A", avatar = "A", isOwner = true)
         val guest = UserProfile(id = "B", name = "B", avatar = "B")

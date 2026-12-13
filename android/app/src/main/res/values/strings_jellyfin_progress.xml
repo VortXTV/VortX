@@ -2,7 +2,7 @@
 <resources>
     <string name="jf_progress_title">Jellyfin progress</string>
     <string name="jf_progress_check">Check Jellyfin progress</string>
-    <string name="jf_progress_read_only">VortX only reads Jellyfin progress</string>
+    <string name="jf_progress_read_only">Read Jellyfin progress without changing it</string>
     <string name="jf_progress_keep">Keep my current position</string>
     <string name="jf_progress_local">VortX %1$s · Started at %2$s</string>
     <string name="jf_progress_loading">Checking this file on Jellyfin…</string>
@@ -16,4 +16,23 @@
     <string name="jf_progress_same">Already at the Jellyfin position</string>
     <string name="jf_progress_no_position">No usable position on Jellyfin</string>
     <string name="jf_progress_history">Your VortX history and Trakt settings still apply.</string>
+    <string name="jf_progress_restart">Restart this file</string>
+    <string name="jf_local_watched">Already watched in VortX</string>
+    <string name="jf_local_unwatched">Unwatched in VortX</string>
+    <string name="jf_local_resume">VortX saved position · %1$s</string>
+    <string name="jf_import_review">Review watched mark from Jellyfin</string>
+    <string name="jf_import_scope">Rechecks this file on Jellyfin. Only your VortX history changes.</string>
+    <string name="jf_import_detail">Mark this movie or episode watched in your VortX profile and replace its saved position?</string>
+    <string name="jf_import_hold">VortX will resume saving progress the next time you open it.</string>
+    <string name="jf_import_confirm">Confirm watched mark in VortX</string>
+    <string name="jf_import_saving">Rechecking Jellyfin and VortX history…</string>
+    <string name="jf_import_saved">Marked watched in VortX</string>
+    <string name="jf_import_changed">Could not confirm the change. Check progress again.</string>
+    <string name="jf_trakt_check">Compare with Trakt</string>
+    <string name="jf_trakt_read">Read paused movies or episodes from your linked account to find this title</string>
+    <string name="jf_trakt_loading">Checking Trakt…</string>
+    <string name="jf_trakt_unavailable">No verified Trakt position for this movie or episode</string>
+    <string name="jf_trakt_time">Trakt · about %1$s</string>
+    <string name="jf_trakt_pause">Paused %1$s · Estimated from the title percentage. The edition may differ.</string>
+    <string name="jf_trakt_use">Use Trakt estimate · %1$s</string>
 </resources>

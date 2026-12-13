@@ -47,7 +47,7 @@ import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
 import com.vortx.android.ui.tv.TvFilterChip
 import kotlinx.coroutines.launch
 
-private class PersonalViewer(
+internal class PersonalViewer(
     val account: SessionOwnerSnapshot.Account,
     val epoch: Long,
     val current: () -> Boolean,
@@ -58,7 +58,7 @@ private class PersonalViewer(
 }
 
 @Composable
-private fun personalViewer(ratings: Boolean): PersonalViewer? {
+internal fun personalViewer(ratings: Boolean): PersonalViewer? {
     if (!TraktAuth.isConfigured) return null
     val app = LocalContext.current.applicationContext as? VortXApplication ?: return null
     remember(app) { TraktAuth.init(app) }

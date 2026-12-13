@@ -1,5 +1,7 @@
 package com.vortx.android.engine
 
+import com.vortx.android.mediaserver.JellyfinProgress
+import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.mediaserver.MediaServerOriginal
 import com.vortx.android.mediaserver.MediaServerSelection
 import com.vortx.android.mediaserver.MediaServerRepository
@@ -220,7 +222,9 @@ internal class NativeCatalogRepository(
     }
     private data class DiscoverPage(val owner: VortxNativeOwner, val spec: CatalogSpec, val extra: List<Pair<String, String>>,
                                     val items: List<MetaItem>, val count: Int)
-    private data class Playing(val token: PlaybackSessionToken, val owner: VortxNativeOwner, val context: PlaybackContext)
+    private class Playing(val token: PlaybackSessionToken, val owner: VortxNativeOwner, val context: PlaybackContext) {
+        var importedWatch = false
+    }
     private var discoverPage: DiscoverPage? = null
     // Scoped to the native owner revision. Registry edits retire this revision even on remove/reinstall.
     private var installationOwner: VortxNativeOwner? = null
@@ -2081,6 +2085,77 @@ internal class NativeCatalogRepository(
         }
     }
 
+    internal data class WatchReview(val token: PlaybackSessionToken, val watched: Boolean,
+                                    val positionMs: Long, val updatedAt: Long)
+
+    /** Read the same profile and exact movie/episode that receives this player's progress ticks. */
+    internal suspend fun reviewJellyfinWatch(lease: MediaServerPlayback, context: PlaybackContext,
+                                             durationMs: Long, current: () -> Boolean): WatchReview? =
+        jellyfinWatch(lease, context, durationMs, current, null)
+
+    /** Confirmation consumes a second independent Jellyfin read, never a cached Played flag. */
+    internal suspend fun importJellyfinWatch(lease: MediaServerPlayback, context: PlaybackContext,
+                                             durationMs: Long, offered: JellyfinProgress, review: WatchReview,
+                                             foreground: () -> Boolean, current: () -> Boolean): Boolean {
+        if (!offered.watched || !offered.exactTitle || review.watched || !lease.ownsProgress(context) ||
+            !current() || !foreground()) return false
+        val fresh = lease.checkProgress(durationMs, current) ?: return false
+        if (!fresh.watched || !fresh.exactTitle || offered.lastPlayed != fresh.lastPlayed ||
+            offered.positionMs != fresh.positionMs || !foreground()) return false
+        return jellyfinWatch(lease, context, durationMs, current, review) != null
+    }
+
+    private suspend fun jellyfinWatch(lease: MediaServerPlayback, context: PlaybackContext, durationMs: Long,
+                                      current: () -> Boolean, confirm: WatchReview?): WatchReview? = attempt {
+        val session = session()
+        val read = session.read()
+        val job = currentCoroutineContext()
+        session.owned(read.owner) { synchronized(this) {
+            val mount = checkNotNull(playing)
+            fun guard() {
+                job.ensureActive()
+                check(current() && playing === mount && mount.context === context && mount.owner == read.owner &&
+                    context.nativeSessionRevision == read.owner.revision && sessionProvider() === session &&
+                    lease.ownsProgress(context) && lease.canCheckProgress(durationMs))
+            }
+            guard()
+            val type = MediaType.fromId(context.type)
+            requireWatchIdentity(read, type, context.contentId)
+            val state = playback(read)
+            val movie = type == MediaType.MOVIE
+            val titles = state.getJSONObject("watchedTitles")
+            val marks = state.getJSONObject("watchedVideoIdsByTitle")
+            val own = context.contentId
+            val key = context.videoId
+            if (!movie) check(!titles.has(key) && !marks.has(key))
+            for (other in marks.keys()) {
+                if (other != own) check(key !in marks.getJSONArray(other).strings())
+            }
+            for (group in listOf("history", "continueWatching")) {
+                for (row in state.getJSONArray(group).objects()) {
+                    if ((row.optStringOrNull("videoId") ?: row.getString("metaId")) == key) {
+                        check(row.getString("metaId") == own && row.optStringOrNull("type")?.let { it == context.type } != false)
+                    }
+                }
+            }
+            val watched = if (movie) titles.optInt(own) > 0 else key in marks.optJSONArray(own)?.strings().orEmpty()
+            val points = state.getJSONObject("resumeById")
+            val resume = if (points.isNull(key)) null else points.getJSONObject(key)
+            val review = WatchReview(mount.token, watched, resume?.getLong("offsetMs") ?: 0L,
+                resume?.getLong("updatedAt") ?: 0L)
+            guard()
+            if (confirm != null) {
+                check(!mount.importedWatch && !watched && review == confirm)
+                val detail = MetaDetail(context.contentId, type, context.title, poster = context.poster)
+                dispatchWatched(session, read, detail, if (movie) null else listOf(context.videoId), true, guard = ::guard)
+                // An explicit import wins over already queued ticks for this token, never the next play.
+                mount.importedWatch = true
+                editionResume.clear()
+            }
+            review
+        } }
+    }.getOrNull()
+
     override suspend fun beginPlaybackSession(context: PlaybackContext?, ownerToken: ContinueWatchingOwner?) = attempt {
         val session = session(); val read = session.read()
         val captured = context ?: return@attempt synchronized(this) {
@@ -2107,7 +2182,7 @@ internal class NativeCatalogRepository(
         require(positionMs >= 0 && durationMs >= 0)
         session.owned(current.owner) {
             synchronized(this) {
-                if (playing !== current) return@owned
+                if (playing !== current || current.importedWatch) return@owned
                 val before = editionResume.beforeReport(current.context) { session.resolve(it, current.owner) }
                 val report = session.dispatch(listOf(action("report_progress").put("metaId", current.context.contentId).put("videoId", current.context.videoId)
                     .put("name", current.context.title).put("positionMs", positionMs).put("durationMs", durationMs)
@@ -2142,6 +2217,8 @@ internal class NativeCatalogRepository(
             try {
                 // A rejected or unstarted source has no admitted progress snapshot. Retire its
                 // session without replacing an existing resume position with the empty snapshot.
+                // A user-imported mark is not a playback completion or a download cleanup receipt.
+                if (current.importedWatch) return@owned null
                 if (positionMs == 0L && durationMs == 0L) return@owned null
                 val query = JSONObject().put("kind", "profile_playback").put("profileId", current.owner.profileID)
                 val prior = watchedStamp(nativeSession.resolve(query, current.owner), current.context, false) ?: 0L
@@ -2351,6 +2428,7 @@ internal class NativeCatalogRepository(
                     val offset = editionResume.selected(read.owner, captured, binding.server) { session.resolve(it, read.owner) }
                     requireCurrent()
                     check(playable.providerIsCurrent()) { "Server source changed" }
+                    (playable.playbackLease as? MediaServerPlayback)?.bindProgress(captured)
                     playable.copy(playbackContext = captured, startPositionMs = offset)
                 }
                 if (!download && sequenceOwner === resolveSequence) synchronized(this) {
