@@ -62,6 +62,14 @@ for needle in 'NZBIndexerConnectionTest.start(' 'profileCurrent: NZBIndexerStore
 done
 printf '%s\n' 'PASS: the indexer editor runs the test, picks the key the shared rule allows and cancels on close'
 
+# The editor's real view tree on Mac (the type SwiftUI builds for its body, not the source text): the Test
+# section and its result row sit inside the editor's Form.
+printf '%s\n' 'NZB indexer editor: the Test section is inside the Form'
+nice -n 15 xcrun swiftc "${common_flags[@]}" -target "$host_arch-apple-macosx14.0" -sdk "$host_sdk" \
+  "${client_sources[@]}" app/Tests/NZBIndexerSettingsViewStubs.swift app/SourcesShared/NZBIndexerSettingsView.swift \
+  app/Tests/NZBIndexerSettingsViewChecks.swift -o "$work_dir/editor"
+run_check 'the indexer editor checks' "$work_dir/editor"
+
 # The editor itself, with only CoreBridge stood in. Each platform the app ships the editor on, at its floor.
 typecheck() {
   local label=$1 sdk=$2 target=$3
