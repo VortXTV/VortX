@@ -2,6 +2,7 @@ package com.vortx.android.usenet
 
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.engine.VortxServer
 import com.vortx.android.engine.OHJson
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -38,7 +39,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal class NativeNzbPlayback(val url: String, val lease: AutoCloseable, val isLocal: Boolean = true) {
+internal class NativeNzbPlayback(val url: String, val lease: AutoCloseable, val isLocal: Boolean = true,
+    val localAdmission: (() -> Boolean)? = null) {
     override fun toString(): String = "NativeNzbPlayback(<local lease>)"
 }
 
@@ -120,6 +122,7 @@ internal class NativeNzbTransport(
         onRelease: ((ReleaseReport) -> Unit)? = null,
         isCurrent: () -> Boolean,
     ): NativeNzbPlayback {
+        if (VortxServer.protectedTrial) throw NativeNzbRouting.ControlUnavailable()
         require(timeoutMs > 0) { "Invalid NZB deadline" }
         val urls = NativeNzbInputs.mirrors(null, mirrors)
         val providers = NativeNzbInputs.eligibleServers(servers)
@@ -207,7 +210,7 @@ internal class NativeNzbTransport(
     suspend fun lookUpReleaseOutcomes(base: String, lookup: OutcomeLookup): UsenetOutcomeEngine.Answer =
         withContext(Dispatchers.IO) {
             try {
-                if (lookup.servers.isEmpty()) return@withContext UsenetOutcomeEngine.Answer.Unreachable
+                if (VortxServer.protectedTrial || lookup.servers.isEmpty()) return@withContext UsenetOutcomeEngine.Answer.Unreachable
                 val origin = localBase(base)
                 val capability = request(Request.Builder().url("$origin/nzb/capabilities").get().build(), 2_000)
                 if (capability.first != 200) return@withContext UsenetOutcomeEngine.Answer.Unreachable
@@ -226,6 +229,7 @@ internal class NativeNzbTransport(
     /** Asks the local engine at [base] to forget every release it remembers; true when it did (204). */
     suspend fun forgetReleaseOutcomes(base: String): Boolean = withContext(Dispatchers.IO) {
         try {
+            if (VortxServer.protectedTrial) return@withContext false
             val origin = localBase(base)
             val capability = request(Request.Builder().url("$origin/nzb/capabilities").get().build(), 2_000)
             if (capability.first != 200 || !advertisesReleaseOutcomes(capability.second)) return@withContext false
@@ -481,7 +485,7 @@ internal class NativeNzbTransport(
             OHJson.integer(OHJson.Obj(raw.toByteArray()).raw("segmentHealth")) == 1L
         }.getOrDefault(false)
 
-        private fun selectedMissingParts(raw: String): Int? = runCatching {
+        internal fun selectedMissingParts(raw: String): Int? = runCatching {
             val response = OHJson.Obj(raw.toByteArray())
             if ("error" in response.keys) return@runCatching null
             val health = response.obj("segmentHealth")

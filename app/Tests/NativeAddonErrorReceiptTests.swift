@@ -24,6 +24,9 @@ final class ReceiptSink: @unchecked Sendable {
     func lines() -> [String] { lock.withLock { values.filter { $0.0 == "native-addon" }.map(\.1) } }
 }
 enum VXProbe {
+    private static let switchState = FixtureLease()
+    static var enabled: Bool { (try? switchState.withActive { true }) == true }
+    static func turnOff() { switchState.revoke() }
     static func log(_ category: StaticString, _ message: @autoclosure () -> String) {
         ReceiptSink.shared.append(category: String(describing: category), text: message())
     }
@@ -93,13 +96,19 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
         let request: VortxResourceRequest
         let addons: [VortxResourceAddon]
         let budgetMs: UInt64
+        struct Trial: Decodable { let version: Int, nonce: String }
+        let streamRows: Trial?
     }
     private let condition = NSCondition()
     private var holding: Bool
+    private var sizes: [Int] = []
+    func observedSizes() -> [Int] { condition.withLock { sizes } }
     private var calls = 0
     private var budgets: [UInt64] = []
     private var resources: [VortxResourceRequest.Resource] = []
     private let mixed: Bool
+    private var trials: [(VortxResourceRequest.Resource, Input.Trial)] = []
+    func observedTrials() -> [(VortxResourceRequest.Resource, Input.Trial)] { condition.withLock { trials } }
     private let lateFailure: Bool
     init(held: Bool = false, mixed: Bool = true, lateFailure: Bool = false) {
         holding = held; self.mixed = mixed; self.lateFailure = lateFailure
@@ -114,6 +123,8 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
         guard input.addons.count == 1, let addon = input.addons.first,
               let ordinal = Int(addon.id.dropFirst("source-".count)) else { throw VortxNativeError.invalidResponse }
         condition.lock(); calls += 1; budgets.append(input.budgetMs); resources.append(input.request.resource)
+        sizes.append(requestJSON.utf8.count)
+        if let trial = input.streamRows { trials.append((input.request.resource, trial)) }
         while holding { condition.wait() }
         condition.unlock()
         // Intentionally ignore cancellation to test the production publication/receipt fences.
@@ -147,10 +158,23 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
             group = .object(["addonId": .string(addon.id), "status": .string("ready"), "content": content])
         }
         let request = try JSONDecoder().decode(VortxJSON.self, from: JSONEncoder().encode(input.request))
-        let result = VortxJSON.object(["kind": .string("resource_result"), "requestId": .string(input.requestId),
+        var result: [String: VortxJSON] = ["kind": .string("resource_result"), "requestId": .string(input.requestId),
             "generation": .unsigned(input.generation), "request": request,
-            "groups": .array(mixed && ordinal == 13 ? [] : [group]), "cancelled": .bool(false)])
-        return String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
+            "groups": .array(mixed && ordinal == 13 ? [] : [group]), "cancelled": .bool(false)]
+        if !mixed, let trial = input.streamRows, ordinal == 7 {
+            result["groups"] = .array([Self.error(addon.id, code: "malformed")])
+            let surviving = (0..<100).filter { $0 != 37 }.map { VortxJSON.integer(Int64($0)) }
+            result["streamRows"] = .object(["version": .integer(1), "nonce": .string(trial.nonce),
+                "groups": .array([.object(["slot": .integer(0), "status": .string("partial"),
+                                           "count": .integer(100), "ordinals": .array(surviving)])])])
+        } else if !mixed, let trial = input.streamRows, ordinal != 3 {
+            // Third installation emulates an older host. Bad optional data leaves legacy intact.
+            result["streamRows"] = ordinal == 4 ? .string("wrong-shape") : .object([
+                "version": .integer(1), "nonce": .string(ordinal == 5 ? "stale" : trial.nonce),
+                "groups": .array([.object(["slot": .integer(ordinal == 6 ? 1 : 0), "status": .string("complete"),
+                                          "count": .integer(1), "ordinals": .array([.integer(0)])])])])
+        }
+        return String(decoding: try JSONEncoder().encode(VortxJSON.object(result)), as: UTF8.self)
     }
     private static func error(_ addon: String, code: String, status: Int? = nil, groupStatus: String = "error") -> VortxJSON {
         var error: [String: VortxJSON] = ["code": .string(code)]
@@ -290,6 +314,7 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
         do { _ = try await pending.value; expect(false, "\(boundary) rejects retired operation") }
         catch { expect(true, "\(boundary) rejects retired operation") }
         expect(ReceiptSink.shared.lines().isEmpty, "\(boundary) late responses cannot emit accepted terminal receipts")
+        expect(await session.streamRowCounts.groups.isEmpty, "\(boundary) late successes cannot publish row counts")
         expect(updates.snapshots().count == incumbentUpdates, "\(boundary) late success and error cannot publish after retirement")
     }
     @MainActor private static func metadataOnlyAndNoSources() async throws {
@@ -322,8 +347,65 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
         catch { expect(true, "replacement rejects incumbent operation") }
         let value = try await replacement.value
         expect(value["streams"]?.array?.count == 2, "replacement owns its exact two-source presentation")
+        expect(await session.streamRowCounts.addressable == 2, "only current workers contribute after supersession")
         let lines = ReceiptSink.shared.lines(), parsed = lines.map(fields)
         expect(lines.count == 4 && Set(parsed.compactMap { $0["request"] }).count == 1, "only replacement emits its four accepted terminal receipts")
+    }
+    @MainActor private static func streamRows() async throws {
+        ReceiptSink.shared.reset()
+        let transport = FixtureTransport(mixed: false)
+        let session = VortxNativeSession(transport: transport)
+        let output = try await session.loadMeta(request: meta, stream: stream, addons: Array(registry.prefix(6)))
+        let trials = transport.observedTrials()
+        expect(transport.count() == 12 && trials.count == 6 && Set(trials.map { $0.1.nonce }).count == 6 &&
+            trials.allSatisfy { resource, trial in
+                resource == .stream && trial.version == 1 && trial.nonce.count == 32 &&
+                trial.nonce.allSatisfy { "0123456789abcdef".contains($0) } && trial.nonce.contains { $0 != "0" }
+            }, "each direct worker gets an independent trial once and no metadata leg or retry")
+        let rows = await session.streamRowCounts
+        let legacy = output["streams"]?.array ?? []
+        expect(rows.groups.isEmpty && legacy.count == 6 &&
+            legacy.allSatisfy { $0["content"]?["content"]?.array?.count == 1 },
+            "old pin, wrong shape, stale nonce and wrong slot preserve all six delivered legacy rows")
+        let lines = ReceiptSink.shared.lines()
+        expect(lines.count == 12 && trials.allSatisfy { trial in !lines.contains { $0.contains(trial.1.nonce) } },
+               "no row nonce or additional receipt leaves diagnostics memory")
+        _ = try await session.loadMeta(request: meta, stream: stream, addons: Array(registry.prefix(2)))
+        let accepted = await session.streamRowCounts
+        expect(accepted.groups == [.complete: 2] && accepted.addressable == 2,
+               "identically labelled rows from two generation-one workers have distinct positions")
+        let corrupt = try await session.loadMeta(request: meta, stream: stream, addons: [registry[6]])
+        let opaque = await session.streamRowCounts
+        expect(opaque.unjoined == 1 && opaque.reported == 99 && opaque.addressable == 0 &&
+               corrupt["streams"]?.array?.first?["content"]?["type"] == .string("Err"),
+               "a partial report for a malformed group never delivers a recovered row")
+        await session.changeConfiguration()
+        expect(await session.streamRowCounts.groups.isEmpty, "registry retirement clears aggregate counts")
+        let sizing = FixtureTransport(mixed: false)
+        let sized = VortxResourceBridge(transport: sizing, observeStreamRows: { true })
+        let limit = 2 * 1024 * 1024
+        func padded(_ count: Int) -> VortxResourceAddon {
+            .init(id: registry[0].id, transportUrl: registry[0].transportUrl,
+                  manifest: .object(["name": .string("é" + String(repeating: "x", count: count))]))
+        }
+        _ = try await sized.load(ownerID: "fixture", request: stream, addons: [padded(0)])
+        let left = limit - sizing.observedSizes()[0]
+        _ = try await sized.load(ownerID: "fixture", request: stream, addons: [padded(left)])
+        _ = try await sized.load(ownerID: "fixture", request: stream, addons: [padded(left + 1)])
+        expect(sizing.count() == 3 && sizing.observedTrials().count == 2 &&
+               sizing.observedSizes()[1] == limit && sizing.observedSizes()[2] < limit,
+               "one UTF-8 byte over the host ceiling drops only the optional observation")
+        let positive = FixtureTransport(mixed: false)
+        let active = VortxNativeSession(transport: positive)
+        _ = try await active.loadMeta(request: meta, stream: stream, addons: Array(registry.prefix(1)))
+        expect(await active.streamRowCounts.reported == 1, "current diagnostics available before revocation")
+        await active.revokeLeaseOnly()
+        expect(await active.streamRowCounts.groups.isEmpty, "completed counts disappear on lease revocation")
+        let plain = FixtureTransport(mixed: false)
+        let bridge = VortxResourceBridge(transport: plain)
+        let page = try await bridge.load(ownerID: "fixture", request: stream, addons: Array(registry.prefix(1)))
+        expect(page.streamRows == nil && plain.observedTrials().isEmpty && plain.count() == 1,
+               "unrequested worker omits the option and preserves one legacy call")
     }
     @MainActor static func main() async {
         do {
@@ -332,6 +414,13 @@ private final class FixtureTransport: VortxResourceTransport, @unchecked Sendabl
             try await metadataOnlyAndNoSources()
             for boundary in ["cancellation", "profile", "configuration", "lease", "account"] { try await staleCompletion(boundary) }
             try await newOwnerCompletion()
+            try await streamRows()
+            let transport = FixtureTransport(mixed: false)
+            let session = VortxNativeSession(transport: transport)
+            let output = try await session.loadMeta(request: meta, stream: stream, addons: Array(registry.prefix(2)),
+                onUpdate: { _ in VXProbe.turnOff() })
+            expect(transport.count() == 4 && output["streams"]?.array?.count == 2 &&
+                   transport.observedTrials().isEmpty, "switching probes off before dispatch suppresses new observations only")
         } catch { expect(false, "fixture finished without unexpected error") }
         print("Native addon error receipt checks=\(checks) failures=\(failures)")
         if failures > 0 { exit(1) }
