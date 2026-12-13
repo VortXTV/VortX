@@ -117,7 +117,7 @@ internal fun AddonUsenetRouteAction(viewModel: AddonsViewModel, addon: Installed
 
 @Composable
 private fun RouteToggle(label: String, checked: Boolean, enabled: Boolean, update: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().toggleable(checked, enabled, Role.Checkbox, update),
+    Row(Modifier.fillMaxWidth().toggleable(checked, enabled, Role.Checkbox, onValueChange = update),
         verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked = checked, onCheckedChange = null, enabled = enabled, modifier = Modifier.padding(12.dp))
         Text(label)
