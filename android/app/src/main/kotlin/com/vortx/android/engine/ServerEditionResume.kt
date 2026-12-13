@@ -6,17 +6,55 @@ import com.vortx.android.mediaserver.MediaServerSelection
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
-import com.vortx.android.profile.ProfileStore
 import java.lang.ref.WeakReference
 import java.security.MessageDigest
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Local consent only. Every change retires the identity held by selections, receipts and pending clicks. */
+internal class ServerEditionTrial {
+    class Choice(val available: Boolean, val permits: ((String?) -> Boolean)? = null)
+
+    private val chosen = MutableStateFlow(Choice(available = true))
+    val state = chosen.asStateFlow()
+
+    fun policy(available: Boolean) {
+        chosen.update { if (it.available == available) it else Choice(available) }
+    }
+
+    fun checked(expected: Choice) =
+        expected.permits?.invoke(null) == true && chosen.value === expected
+
+    fun change(expected: Choice, next: ((String?) -> Boolean)?): Boolean {
+        if (!expected.available || next?.invoke(null) == false) return false
+        val replacement = Choice(true, next)
+        if (!chosen.compareAndSet(expected, replacement)) return false
+        if (next == null || checked(replacement)) return true
+        chosen.compareAndSet(replacement, Choice(true))
+        return false
+    }
+
+    fun access(profile: String): Choice? {
+        val original = chosen.value
+        val permits = original.permits ?: return null
+        if (permits(profile)) return original.takeIf { chosen.value === it }
+        chosen.compareAndSet(original, Choice(original.available))
+        return null
+    }
+
+    companion object {
+        const val FLAG = "serverSelection"
+        val local = ServerEditionTrial()
+    }
+}
+
 /** One process-local receipt, under the repository monitor. Never persist or sync server identity. */
 internal class ServerEditionResume(
-    // Reconfirming the same profile after the picker can leave both the profile ID and owner epoch intact.
-    private val playbackAccess: () -> Any? = { ProfileStore.sharedOrNull()?.preparedPlaybackAccess },
-    private val enabled: () -> Boolean = { RemoteConfig.isFeatureOn("serverSelection", false) },
+    private val playbackAccess: (String) -> Any? = ServerEditionTrial.local::access,
+    private val enabled: () -> Boolean = { RemoteConfig.isFeatureOn(ServerEditionTrial.FLAG, true) },
 ) {
     private class Selection(
         context: PlaybackContext, server: MediaServerSelection,
@@ -44,7 +82,7 @@ internal class ServerEditionResume(
         if (!enabled() || context.nativeSessionRevision != owner.revision ||
             context.owner != PlaybackContext.Owner(owner.profileID, true) || context.videoId.isBlank()) return 0
         val viewer = PlaybackOwnerEpoch.capture() ?: return 0
-        val access = playbackAccess() ?: return 0
+        val access = playbackAccess(owner.profileID) ?: return 0
         val file = server.editionDigest ?: return 0
         val generation = MediaServerRepository.configurationBoundary.value
         val facts = JSONArray(listOf("resume-v1", owner.scope.digest, owner.profileID, owner.revision, generation,
@@ -52,7 +90,7 @@ internal class ServerEditionResume(
         val digest = MessageDigest.getInstance("SHA-256").digest(facts.toString().toByteArray(Charsets.UTF_8))
             .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
         val next = Selection(context, server, digest, viewer, access, generation)
-        if (!next.current(playbackAccess())) return 0
+        if (!next.current(playbackAccess(owner.profileID))) return 0
         selected = next
         if (previous == null || previous.viewer !== viewer || previous.access !== access || previous.digest != digest) return 0
         val request = JSONObject().put("kind", "edition_resume").put("version", 1)
@@ -62,7 +100,7 @@ internal class ServerEditionResume(
         // Older engines reject this query. Title-only history cannot establish an edition.
         val reply = query(resolve, request) ?: return 0
         if (reply.length() != 3 || reply.opt("kind") != "edition_resume" || reply.integer("version") != 1L ||
-            reply.integer("offsetMs") != previous.offset || !enabled() || !next.current(playbackAccess())) return 0
+            reply.integer("offsetMs") != previous.offset || !enabled() || !next.current(playbackAccess(owner.profileID))) return 0
         receipt = previous
         return previous.offset
     }
@@ -79,7 +117,7 @@ internal class ServerEditionResume(
     private fun admitted(context: PlaybackContext): Selection? {
         val bound = selected ?: return null
         if (bound.context.get() !== context) return null
-        if (enabled() && bound.current(playbackAccess())) return bound
+        if (enabled() && bound.current(playbackAccess(context.owner.profileId))) return bound
         clear()
         return null
     }

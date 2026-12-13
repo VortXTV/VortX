@@ -9,6 +9,7 @@ import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.Playable
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.StreamSource
+import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.flow.collect
 import org.json.JSONObject
@@ -47,7 +48,7 @@ class ServerEditionResumeTest {
         null, null, "Movie", null, PlaybackContext.Provenance(null, null, false, null, null), owner.revision)
     private val selected = fixture.selection()
     private var enabled = true
-    private val gate = fixture.gate { enabled }
+    private var gate = fixture.gate { enabled }
     private val point = JSONObject("""{"kind":"resume_point","resume":{"offsetMs":20001,"durationMs":100000,"updatedAt":9}}""")
     private fun reply() = JSONObject("""{"kind":"edition_resume","version":1,"offsetMs":20001}""")
 
@@ -159,5 +160,120 @@ class ServerEditionResumeTest {
         }
         record(response = JSONObject().put("kind", "resume_point").put("resume", JSONObject.NULL))
         refused()
+    }
+
+    @Test fun localConsentIsOffUntilChosenAndRemoteReopeningNeverGrantsIt() {
+        val session = ServerEditionTrial()
+        val permission: (String?) -> Boolean = { it == null || it == owner.profileID }
+        val off = session.state.value
+        assertNull(session.access(owner.profileID))
+        assertTrue(session.change(off, permission))
+        val first = session.state.value
+        assertSame(first, session.access(owner.profileID))
+        session.policy(true)
+        assertSame(first, session.access(owner.profileID))
+        assertFalse(session.change(off, null))
+        assertTrue(session.change(first, null))
+        assertNull(session.access(owner.profileID))
+        assertFalse("Stale switch cannot re-enable", session.change(off, permission))
+        assertTrue(session.change(session.state.value, permission))
+        session.policy(false)
+        assertFalse(session.state.value.available)
+        assertFalse(session.change(session.state.value, permission))
+        session.policy(true)
+        assertNull(session.access(owner.profileID))
+        assertTrue(session.change(session.state.value, permission))
+        assertNull(session.access("a different viewer"))
+        assertNull(session.access(owner.profileID))
+        assertFalse(session.change(session.state.value) { false })
+    }
+
+    @Test fun ordinaryGateConsumesOnlyTheLocalSessionAndRechecksItsOriginalAccess() {
+        val trial = ServerEditionTrial.local
+        val original = fixture.access
+        gate = ServerEditionResume()
+        record()
+        assertNull(trial.access(owner.profileID))
+        try {
+            assertTrue(trial.change(trial.state.value) { profile ->
+                (profile == null || profile == owner.profileID) && original === fixture.access
+            })
+            assertEquals(0L, gate.selected(owner, context, selected) { fail("Recorded while off"); reply() })
+            record()
+            assertEquals(20001L, gate.selected(owner, context, selected) { reply() })
+            fixture.access = Any()
+            assertEquals(0L, gate.selected(owner, context, fixture.selection()) { fail("Access renewed"); reply() })
+            assertNull(trial.access(owner.profileID))
+        } finally {
+            trial.change(trial.state.value, null)
+        }
+    }
+
+    @Test fun aNewOptInCannotAdoptThePreviousFileReceiptOrInflightTicks() {
+        val session = ServerEditionTrial()
+        var mounted = true
+        val permission: (String?) -> Boolean = { mounted && (it == null || it == owner.profileID) }
+        gate = ServerEditionResume(session::access) { true }
+        fun on() = assertTrue(session.change(session.state.value, permission))
+        fun off() = assertTrue(session.change(session.state.value, null))
+        fun noReceipt() = assertEquals(0L, gate.selected(owner, context, selected) { throw AssertionError("Retired receipt reached the engine") })
+        record()
+        on()
+        noReceipt()
+        record()
+        assertEquals(20001L, gate.selected(owner, context, selected) { reply() })
+        off()
+        on()
+        noReceipt()
+        record()
+        session.policy(false)
+        session.policy(true)
+        on()
+        noReceipt()
+        record()
+        assertEquals(0L, gate.selected(owner, context, selected) { off(); on(); reply() })
+        noReceipt()
+        gate.begin(context)
+        val prior = gate.beforeReport(context) { JSONObject().put("kind", "resume_point").put("resume", JSONObject.NULL) }
+        assertEquals(0L, prior)
+        off()
+        on()
+        gate.afterReport(context, prior, listOf("""{"ok":true}"""), 20001, 100000) { throw AssertionError("Retired tick") }
+        noReceipt()
+        record()
+        mounted = false
+        noReceipt()
+        mounted = true
+        assertNull(session.access(owner.profileID))
+        on()
+        noReceipt()
+    }
+
+    @Test fun bothSettingsHostsReachTheOrdinaryNativeResolverWithoutChangingRemoteSettings() {
+        fun source(path: String) = listOf("", "app/", "android/app/").map {
+            File(it + "src/main/kotlin/com/vortx/android/$path.kt")
+        }.first(File::isFile).readText()
+        assertTrue("MediaServersScreen(" in source("ui/VortXApp"))
+        assertTrue("MediaServersScreen(" in source("ui/tv/TvSettingsScreen"))
+        val settings = source("ui/screens/MediaServersScreen")
+        val toggle = settings.substringAfter("private fun ServerEditionSwitch(").substringBefore("private fun AddSection(")
+        assertTrue("ServerEditionSwitch(" in settings.substringBefore("private fun ServerEditionSwitch("))
+        val proof = settings.substringAfter("private fun serverEditionPermission(").substringBefore("private fun ServerEditionSwitch(")
+        assertTrue("serverProfileEligible(" in proof && "store.preparedPlaybackAccess" in proof)
+        assertTrue("roster.mount === mount.get()" in proof && "isPickerMountCurrent(" in proof)
+        assertTrue("configurationBoundary.value == boundary" in proof && "viewer.matches(" in proof)
+        assertTrue("ServerEditionTrial.local" in toggle && "trial.change(" in toggle)
+        assertTrue("val expected = trial.state.collectAsState().value" in toggle)
+        assertTrue("scope.isActive" in toggle && "viewer.current()" in toggle && "Role.Switch" in toggle)
+        assertFalse("getSharedPreferences" in toggle || "RemoteConfig" in toggle)
+        val remote = source("config/RemoteConfig")
+        assertTrue("ServerEditionTrial.local.policy(" in remote)
+        val repository = source("engine/NativeCatalogRepository")
+        assertTrue("ServerEditionResume = ServerEditionResume()" in repository)
+        assertTrue("editionResume.selected(read.owner, captured, binding.server)" in repository)
+        assertTrue("playable.copy(playbackContext = captured, startPositionMs = offset)" in repository)
+        val detail = source("ui/viewmodel/DetailViewModel")
+        assertTrue("repo.mediaServerStreams(detail, episodeId)" in detail)
+        assertTrue("repo.resolveExplicitPick(source, episode)" in detail)
     }
 }
