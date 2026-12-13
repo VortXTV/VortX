@@ -684,7 +684,9 @@ object StreamRanking {
         if (prefs.typeOrder.firstOrNull() == sourceType(source, t)) why += "your preferred source type"
         prefs.preferTerms.firstOrNull { t.contains(it) }?.let { why += "preferred: $it" }
         if (prefs.avoidBehavior == "rank") {
-            if (prefs.keywordsAreRegex) {
+            if (!prefs.useAddonOrder && prefs.patterns.matches(t)) {
+                why += "ranked down by your imported list"
+            } else if (prefs.keywordsAreRegex) {
                 prefs.excludeRegex?.let { if (it.containsMatchIn(t)) why += "ranked down" }
             } else {
                 prefs.excludeTerms.firstOrNull { t.contains(it) }?.let { why += "ranked down: $it" }
@@ -981,6 +983,7 @@ object StreamRanking {
         // sink the score in computeScore. On a Kids profile the Avoid words always DROP (a parental hide
         // tool), whatever avoidBehavior says.
         val avoidRanks = prefs.avoidBehavior == "rank" && !kids
+        if (!avoidRanks && prefs.patterns.matches(text)) return false
         if (prefs.keywordsAreRegex) {
             if (!avoidRanks) prefs.excludeRegex?.let { if (it.containsMatchIn(text)) return false }
             prefs.includeRegex?.let { if (!it.containsMatchIn(text)) return false }
@@ -1081,6 +1084,7 @@ object StreamRanking {
     /// Whether the stream text matches the viewer's Avoid (Hide / exclude) terms, honoring regex vs
     /// substring mode. Used only by the "rank" Avoid path. Mirrors Apple `avoidMatches`.
     private fun avoidMatches(text: String, prefs: SourcePrefsSnapshot): Boolean {
+        if (prefs.patterns.matches(text)) return true
         if (prefs.keywordsAreRegex) {
             return prefs.excludeRegex?.containsMatchIn(text) ?: false
         }
@@ -1231,7 +1235,9 @@ object StreamRanking {
     /// The score for [source] under [prefs]. Memoized by (stream id + preference fingerprint) so two
     /// different snapshots never share a cached score, mirroring Apple's per-preference cache invalidation.
     fun score(source: StreamSource, prefs: SourcePrefsSnapshot = installedReading): Int {
-        val key = source.id + "\u0000" + prefs.cacheTag
+        // Add-ons may reuse a handle for a changed title. Never reuse a demotion after a list match changes.
+        val demoted = prefs.patterns.active && prefs.avoidBehavior == "rank" && prefs.patterns.matches(qualityText(source))
+        val key = source.id + "\u0000" + prefs.cacheTag + if (demoted) "|imported" else ""
         scoreCache[key]?.let { return it }
         val value = computeScore(source, prefs)
         if (scoreCache.size > 32_768) scoreCache.clear()
