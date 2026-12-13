@@ -167,7 +167,7 @@ jobs:
       # if the files pin a different date, rustup auto-installs that toolchain WITHOUT the Android
       # targets and the cargo-ndk build dies with a missing-target error.
       - name: Install Rust nightly + Android targets
-        uses: dtolnay/rust-toolchain@4fd1da8b0805d2d2e936788875a7d65dbd677dc2 # nightly branch, 2026-07-19
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly branch, 2026-12-10
         with:
           toolchain: nightly-2026-07-19
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
