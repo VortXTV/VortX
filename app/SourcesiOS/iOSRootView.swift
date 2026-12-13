@@ -204,6 +204,8 @@ struct iOSRootView: View {
     var body: some View {
         shellWithProfilePicker
             .modifier(iOSPlaybackTitleQueueHost())
+            // A shared VortX link opens its title page once the picker and any PIN are done.
+            .modifier(iOSDeepLinkHost(pickerOwed: pickerOwed))
     }
 
     /// Keeps the base presentation subtree in its own inferred type so the root's long-lived

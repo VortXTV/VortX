@@ -31,6 +31,8 @@ import {
   canonSubFont,
   canonSubColor,
   canonSubEdge,
+  canonMinResolution,
+  canonSourceSort,
   type Settings,
   type SubtitlesMode,
   type Performance,
@@ -40,6 +42,9 @@ import {
   type SourceType,
 } from "../lib/settings";
 import { TIMING_COPY } from "../lib/subtitleTimingContract";
+import { controllerSettingDescription, type GlyphFamily } from "../lib/gamepad";
+import { connectedControllerFamily } from "../lib/controllerInput";
+import { markFocus, restoreFocus } from "../lib/focusKeep";
 import {
   HOLD_SPEED_CHOICES,
   TIME_LABEL_COPY,
@@ -78,6 +83,18 @@ const MAX_QUALITY_OPTS: { v: number; l: string }[] = [
   { v: 2160, l: "4K" },
   { v: 1080, l: "1080p" },
   { v: 720, l: "720p" },
+];
+// The apps' Minimum quality choices; a source that states no quality is always kept by this floor.
+const MIN_QUALITY_OPTS: { v: number; l: string }[] = [
+  { v: 0, l: "Off" },
+  { v: 720, l: "720p" },
+  { v: 1080, l: "1080p" },
+  { v: 2160, l: "4K" },
+];
+const SOURCE_SORT_OPTS: { v: string; l: string }[] = [
+  { v: "best", l: "Best" },
+  { v: "size", l: "Size" },
+  { v: "seeders", l: "Seeders" },
 ];
 const MAX_SIZE_OPTS: { v: number; l: string }[] = [
   { v: 0, l: "Unlimited" },
@@ -122,6 +139,7 @@ export function renderSettings(target: HTMLElement): void {
       ${appearanceSection(s.accentID, s.background, s.textScale, s.performance)}
       ${audioSubtitlesSection(s.audioLang, s.subtitleLang, s.subtitlesMode, s.subtitleAutoTiming)}
       ${subtitleStyleSection(s.subtitleScale, s.subtitleFont, s.subtitleColor, s.subtitleEdge)}
+      ${controllerSection(s.controllerEnabled, connectedControllerFamily())}
       ${backupSection()}
       ${aboutSection()}
     </div>`;
@@ -343,23 +361,49 @@ function streamsSection(s: Settings): string {
     "set-maxsize",
     "ms",
   );
+  const minQ = segmented(
+    MIN_QUALITY_OPTS.map((o) => ({ value: String(o.v), label: o.l, on: s.minResolution === o.v })),
+    "set-minq",
+    "minq",
+  );
+  const sort = segmented(
+    SOURCE_SORT_OPTS.map((o) => ({ value: o.v, label: o.l, on: s.defaultSourceSort === o.v })),
+    "set-source-sort",
+    "sort",
+  );
+  // In pattern mode the examples show a pattern, so the field says how it will be read.
+  const patterns = s.keywordsAreRegex;
+  // While signed in the account decides how the synced words read, so the switch shows its choice and is locked.
+  const patternsFollowAccount = currentSession() !== null;
   const body =
     row("Quality preset", presetSeg, preset === null ? "Custom" : undefined) +
     row("Use add-on ranking order", toggle("toggle-addon-order", s.useAddonOrder)) +
     reorderList(s.sourceOrder) +
     row("Safety filter", safety) +
-    row("Hide words", textField("hide-words", "hide", s.hideWords, "cam, ts, hdcam")) +
-    row("Require words", textField("require-words", "require", s.requireWords, "remux, 2160p")) +
+    row("Hide words", textField("hide-words", "hide", s.hideWords, patterns ? "cam|telesync" : "cam, ts, hdcam", "Hide words")) +
+    row("Require words", textField("require-words", "require", s.requireWords, patterns ? "2160p|4k" : "remux, 2160p", "Require words")) +
+    row("Match words as patterns", toggle("toggle-keyword-patterns", s.keywordsAreRegex, patternsFollowAccount),
+      "Read Hide words and Require words as one pattern each, not a comma list. A pattern that does not work hides nothing.",
+      patternsFollowAccount ? "Follows your VortX account, so your words mean the same on every device. Change it in the VortX app." : undefined) +
+    row("Prefer words", textField("prefer-words", "prefer", s.preferKeywords, "remux, imax", "Prefer words"),
+      "Sources with any of these words move up within their type. They are never hidden.") +
     row("Instant sources only", toggle("toggle-instant", s.instantOnly)) +
     row("Hide dead torrents", toggle("toggle-dead", s.hideDeadTorrents)) +
     row("HDR sources only", toggle("toggle-hdr", s.hdrOnly)) +
     row("Hide AV1 sources", toggle("toggle-av1", s.hideAV1)) +
     row("Max quality", maxQ) +
-    row("Max file size", maxS);
+    row("Minimum quality", minQ, "Hides sources that say they are below this. Sources that do not say are kept.") +
+    row("Hide sources without a stated quality", toggle("toggle-unknown-quality", s.hideUnknownResolution)) +
+    row("Only my audio language", toggle("toggle-my-audio", s.preferredAudioOnly),
+      "Hides a release that clearly has one other audio language. Releases with several languages, or none stated, stay.") +
+    row("Max file size", maxS) +
+    row("Sort sources by", sort, "How a title's source list starts. You can change it on the title too.") +
+    row("Compact source rows", toggle("toggle-compact-rows", s.compactLabels),
+      "Show each source's quality pills and size without the full release name.");
   return group(
     "Streams",
     body,
-    "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. Source priority and torrent / Usenet filters carry over to your other VortX devices; torrents are shown here but cannot play in the browser.",
+    "When add-on ranking order is off, VortX ranks sources by quality. Filters apply to every source list. Source priority and torrent / Usenet filters carry over to your other VortX devices; torrents are shown here but cannot play in the browser. Prefer words, minimum and stated quality, audio language, sort and compact rows stay on this browser. Match words as patterns follows your account while you are signed in.",
   );
 }
 
@@ -463,6 +507,13 @@ function subtitleStyleSection(scale: number, font: SubtitleFont, color: Subtitle
   return group("Subtitle Style", body, "Styles the player's subtitle track.");
 }
 
+/** Game controller: one device-local switch, off until turned on. The description names the buttons printed on
+ *  the pad used last (the generic A and B before any pad has been used). */
+function controllerSection(on: boolean, family: GlyphFamily | null): string {
+  const label = "Use a game controller";
+  return group("Game controller", row(label, toggle("toggle-controller", on, false, label), controllerSettingDescription(family)));
+}
+
 function backupSection(): string {
   const body = `
     <div class="settings-actions">
@@ -499,8 +550,12 @@ function segmented(opts: { value: string; label: string; on: boolean }[], action
   return `<div class="segmented" role="group">${items}</div>`;
 }
 
-function toggle(action: string, on: boolean): string {
-  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" data-action="${action}"><span class="switch-knob"></span></button>`;
+/** A switch. A locked one (`locked`) shows its state but cannot be pressed; its row says why. `label` gives it its
+ *  own spoken name when the row's text alone is not enough for a screen reader. */
+function toggle(action: string, on: boolean, locked = false, label?: string): string {
+  const name = label ? ` aria-label="${escapeHtml(label)}"` : "";
+  return `<button class="switch${on ? " on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}"${name} data-action="${action}"${
+    locked ? " disabled" : ""}><span class="switch-knob"></span></button>`;
 }
 
 /** A -/+ stepper showing a percentage. `dir` is carried on data-dir; `kind` distinguishes which value. */
@@ -513,9 +568,10 @@ function stepper(action: string, pct: number, atMin: boolean, atMax: boolean, ki
     </div>`;
 }
 
-function textField(id: string, key: string, value: string, placeholder: string): string {
+/** A text field. `label` names it for screen readers; it falls back to the placeholder for older rows. */
+function textField(id: string, key: string, value: string, placeholder: string, label = placeholder): string {
   return `<input class="field settings-key" type="text" id="${id}" data-text-input="${key}"
-    placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(value)}" autocomplete="off" spellcheck="false" aria-label="${escapeHtml(placeholder)}" />`;
+    placeholder="${escapeHtml(placeholder)}" value="${escapeHtml(value)}" autocomplete="off" spellcheck="false" aria-label="${escapeHtml(label)}" />`;
 }
 
 /** A masked (password-dots) field for secrets like API keys, with a Show/Hide reveal toggle. */
@@ -583,6 +639,20 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ maxQuality: Number(d.mq) || 0 });
     case "set-maxsize":
       return commit({ maxFileSizeGB: Number(d.ms) || 0 });
+    case "set-minq":
+      return commit({ minResolution: canonMinResolution(Number(d.minq)) });
+    case "set-source-sort":
+      return commit({ defaultSourceSort: canonSourceSort(d.sort) });
+    case "toggle-keyword-patterns":
+      // Signed in, the account decides it (see streamsSection): a press that reaches here changes nothing.
+      if (currentSession() !== null) return true;
+      return commit({ keywordsAreRegex: !getSettings().keywordsAreRegex });
+    case "toggle-unknown-quality":
+      return commit({ hideUnknownResolution: !getSettings().hideUnknownResolution });
+    case "toggle-my-audio":
+      return commit({ preferredAudioOnly: !getSettings().preferredAudioOnly });
+    case "toggle-compact-rows":
+      return commit({ compactLabels: !getSettings().compactLabels });
     case "toggle-addon-order":
       return commit({ useAddonOrder: !getSettings().useAddonOrder });
     case "toggle-instant":
@@ -605,6 +675,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ holdSpeed: parseHoldSpeed(Number(d.speed)) });
     case "toggle-sub-timing":
       return commit({ subtitleAutoTiming: !getSettings().subtitleAutoTiming });
+    case "toggle-controller":
+      return commit({ controllerEnabled: !getSettings().controllerEnabled });
     case "toggle-alerts":
       return toggleAlerts();
     case "source-move":
@@ -758,6 +830,9 @@ function wireSettings(target: HTMLElement): void {
         case "require":
           updateSettings({ requireWords: val });
           break;
+        case "prefer":
+          updateSettings({ preferKeywords: val });
+          break;
         case "profile-name":
           updateProfileMeta(activeProfileId(), { name: val });
           rerender(); // reflect the new name in the profile chip
@@ -794,8 +869,13 @@ function setBackupStatus(message: string): void {
   if (status) status.textContent = message;
 }
 
+/** Repaint the page and put focus back on the control the viewer was on, so a change made with a controller,
+ *  remote or keyboard does not send the next press back to the tab bar. */
 function rerender(): void {
-  if (host) renderSettings(host);
+  if (!host) return;
+  const mark = markFocus(host);
+  renderSettings(host);
+  restoreFocus(host, mark);
 }
 
 function clampScale(v: number): number {

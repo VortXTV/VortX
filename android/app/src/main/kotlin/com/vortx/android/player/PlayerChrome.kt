@@ -112,6 +112,7 @@ import com.vortx.android.engine.StreamRanking
 import com.vortx.android.player.extras.AutoLandscapeSetting
 import com.vortx.android.player.extras.HdrToneMapSetting
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
+import com.vortx.android.player.extras.HandoffSubtitle
 import com.vortx.android.player.extras.PlayerHandoff
 import com.vortx.android.player.extras.SeekBarStyle
 import com.vortx.android.player.extras.SkipBand
@@ -1341,7 +1342,14 @@ internal fun PlayerChrome(
                         detail = "Hand off to an installed video app",
                         onPick = {
                             if (!state.isPaused) onTogglePause()
-                            PlayerHandoff.openInExternalPlayerForResult(context, playable, state.positionMs) { externalPlayer.launch(it) }
+                            // The add-on subtitle on screen goes along, named as its row here; the player only
+                            // receives it in the extras its own documentation names.
+                            val chosen = addonSubtitles
+                                .firstOrNull { subtitleTiming.isActive(SubtitleTimingMemory.addonSubtitleKey(it.url)) }
+                                ?.let { HandoffSubtitle(it.url, "${it.lang} · ${it.displayTitle}") }
+                            PlayerHandoff.openInExternalPlayerForResult(context, playable, state.positionMs, subtitle = chosen) {
+                                externalPlayer.launch(it)
+                            }
                         },
                     ),
                 ),

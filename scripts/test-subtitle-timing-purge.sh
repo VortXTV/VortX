@@ -38,8 +38,10 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -parse-as-library \
   app/SourcesShared/InfuseReturn.swift \
   app/SourcesShared/DevicePlaybackMemory.swift \
   app/SourcesShared/UsenetReleaseMemory.swift \
+  app/SourcesShared/VerifiedTrackFacts.swift \
   app/Sources/Player/AudioLanguagePolicy.swift \
   app/SourcesShared/SeriesSubtitleMemory.swift \
+  app/SourcesShared/SourceQuickFilterMemoryKeys.swift \
   app/SourcesShared/LiveGuide.swift \
   app/SourcesShared/LiveTVPreferences.swift \
   app/Tests/SubtitleTimingPurgeTests.swift -o "$purge_dir/purge"

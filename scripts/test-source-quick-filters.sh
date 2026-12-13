@@ -9,6 +9,9 @@ facet_out="$(mktemp -d "$facet_root/app/build/source-quick-filters.XXXXXX")"
 facet_phase="source-conservation"
 facet_inputs=(
   "$facet_root/app/SourcesShared/SourceQuickFilterPolicy.swift"
+  "$facet_root/app/SourcesShared/SourceSearch.swift"
+  "$facet_root/app/SourcesShared/SourceQuickFilterMemory.swift"
+  "$facet_root/app/SourcesShared/SourceQuickFilterMemoryKeys.swift"
   "$facet_root/app/SourcesShared/SourceQuickFilterControls.swift"
   "$facet_root/app/SourcesShared/SourceListModel.swift"
   "$facet_root/app/SourcesShared/CoreModels.swift"
@@ -72,6 +75,7 @@ facet_phase="strict-swift-compile"
   -module-cache-path "$facet_out/module-cache" -module-name SourceQuickFilterHarness \
   "$facet_out/ExtractedSourceModels.swift" \
   "$facet_root/app/SourcesShared/UsenetStreamValidation.swift" \
+  "$facet_root/app/SourcesShared/SourceSearch.swift" \
   "$facet_root/app/SourcesShared/SourceQuickFilterPolicy.swift" \
   "$facet_root/app/SourcesTV/TVDetailSourceColumnFocusPolicy.swift" \
   "$facet_root/app/Tests/SourceQuickFilterTests.swift" \

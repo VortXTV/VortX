@@ -156,6 +156,9 @@ struct iOSSettingsView: View {
     @AppStorage("vortx.mergeHomeDiscover") private var mergeHomeDiscover = true
     // Compact source rows (#117): parsed quality line instead of the raw release name. SAME key as tvOS.
     @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
+    // Remember filters: the source list's chips carry to the next title for this profile on this device.
+    // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key tvOS and Android bind.
+    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
     #if os(iOS) || os(macOS)
     @AppStorage(PlayerEngineRouter.overrideKey) private var playerEngine = PlayerEngineRouter.Override.auto.rawValue
     // Dolby Vision for MKV (Beta): in-app remux -> AVPlayer. Stored as an OPTIONAL Bool for the same reason
@@ -1355,6 +1358,14 @@ struct iOSSettingsView: View {
             Toggle("Compact source rows", isOn: $compactStreamLabels).tint(Theme.Palette.accent)
             Text("Show each source as its parsed quality line (resolution, format, size) instead of the raw release name.")
                 .font(.footnote).foregroundStyle(.secondary)
+            // Remember filters: device-local, per profile; turning it off forgets what was kept.
+            Toggle("Remember filters", isOn: Binding(get: { rememberQuickFilters }, set: { (on: Bool) in
+                rememberQuickFilters = on
+                if !on { SourceQuickFilterMemory.forgetAll() }
+            }))
+            .tint(Theme.Palette.accent)
+            Text("Keep your Cache, range and codec choices in the source list for the next title, for this profile on this device.")
+                .font(.footnote).foregroundStyle(.secondary)
             // Pinned sources (#15): long-press a source on any title to pin it; this clears them all.
             if pinStore.pinnedCount > 0 {
                 Button(role: .destructive) { pinStore.clearAll() } label: {
@@ -2410,7 +2421,7 @@ private enum SettingsSearchSection: CaseIterable {
         case .notifications: return ["new episode alerts", "episode", "notification"]
         case .streams: return ["quality preset", "smart source selection", "add-on ranking", "source type",
                                "safety filter", "regex", "max quality", "minimum quality", "max file size",
-                               "compact source rows", "pinned sources", "resolution"]
+                               "compact source rows", "remember filters", "pinned sources", "resolution"]
         case .community: return ["contribute", "anonymized data", "singularity", "privacy"]
         case .server: return ["server", "configure server", "server log", "restart", "embedded", "node", "lan", "share",
                               "engine", "external engine", "act as the engine", "engine host", "pair a device",

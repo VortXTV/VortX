@@ -9,7 +9,12 @@ enum SourceQuickFilterPolicy {
         var confirmedCacheOnly = false
         var range: Range?
         var codec: Codec?
-        var isActive: Bool { confirmedCacheOnly || range != nil || codec != nil }
+        /// The typed source search. It is part of the list filters, so Reset clears it, and it is never
+        /// remembered: a new title always opens with an empty search.
+        var search: SourceSearch.Query = .empty
+        var isActive: Bool { confirmedCacheOnly || range != nil || codec != nil || search.isActive }
+        /// The chips alone, without the search: what Remember filters may keep for the next title.
+        var pills: Selection { Selection(confirmedCacheOnly: confirmedCacheOnly, range: range, codec: codec) }
     }
     struct Row: Identifiable, Equatable, Sendable {
         let id: UUID
@@ -20,6 +25,8 @@ enum SourceQuickFilterPolicy {
         fileprivate let codecs: Set<Codec>
         fileprivate let cacheHash: String?
         fileprivate let cacheURLs: [String]
+        /// The reported tags, parsed once: they serve the chips here and the search words when a search is typed.
+        fileprivate let tags: [String]
     }
     struct Group: Identifiable, Equatable, Sendable {
         let group: CoreStreamSourceGroup
@@ -53,11 +60,17 @@ enum SourceQuickFilterPolicy {
     }
     struct Index: Sendable {
         let groups: [Group]
+        private let searchWords: SearchWords
         static let empty = Index(groups: [], reportedTags: { _ in [] })
 
         /// Called once in SourceListModel's existing detached rebuild, never from a View body.
         /// Reuse IDs by full record before filtering/sorting, including across changed ranking order.
-        init(groups: [CoreStreamSourceGroup], previous: Index? = nil, reportedTags: (CoreStream) -> [String]) {
+        /// `searchLabel` is the row's quality label for search ("Other" adds nothing). The search words are
+        /// not built here: see `SearchWords`.
+        init(groups: [CoreStreamSourceGroup], previous: Index? = nil, reportedTags: (CoreStream) -> [String],
+             searchLabel: @escaping @Sendable (CoreStream) -> String = { _ in "Other" }) {
+            let priorWords = previous?.searchWords.reusable() ?? [:]
+            var keptWords: [UUID: SourceSearch.Document] = [:]
             var priorIDs: [RecordKey: [UUID]] = [:]
             for group in previous?.groups ?? [] {
                 for row in group.rows {
@@ -72,7 +85,10 @@ enum SourceQuickFilterPolicy {
                     used[key] = occurrence + 1
                     let previous = priorIDs[key] ?? []
                     let id = occurrence < previous.count ? previous[occurrence] : UUID()
-                    let tags = Set(reportedTags(stream))
+                    // The same record keeps its identity, so it keeps its search words too.
+                    if occurrence < previous.count, let words = priorWords[id] { keptWords[id] = words }
+                    let reported = reportedTags(stream)
+                    let tags = Set(reported)
                     var ranges = Set(Range.allCases.filter { $0 != .unknown && tags.contains($0.rawValue) })
                     var codecs = Set(Codec.allCases.filter { $0 != .unknown && tags.contains($0.rawValue) })
                     if ranges.isEmpty { ranges.insert(.unknown) }
@@ -80,14 +96,22 @@ enum SourceQuickFilterPolicy {
                     return Row(id: id,
                         addon: group.addon, groupID: group.id, stream: stream, ranges: ranges, codecs: codecs,
                         cacheHash: stream.isUsenet ? nil : stream.infoHash?.lowercased(),
-                        cacheURLs: stream.isUsenet ? stream.usenetURLs : [])
+                        cacheURLs: stream.isUsenet ? stream.usenetURLs : [], tags: reported)
                 }
                 return Group(group: group, rows: rows)
             }
+            self.searchWords = SearchWords(label: searchLabel, kept: keptWords)
+        }
+
+        /// Builds every row's search words now. The rank rebuild calls it off the main actor while a search
+        /// is typed, so the projection on the main actor only reads them.
+        func prepareSearch() {
+            _ = searchWords.documents(for: groups)
         }
 
         func project(_ selection: Selection, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) -> [Group] {
             guard selection.isActive else { return groups }
+            let words = selection.search.isActive ? searchWords.documents(for: groups) : [:]
             return groups.compactMap { group in
                 let rows = group.rows.filter { row in
                     let confirmed = row.cacheHash.map(cachedHashes.contains) == true
@@ -95,9 +119,48 @@ enum SourceQuickFilterPolicy {
                     return (!selection.confirmedCacheOnly || confirmed)
                         && (selection.range.map(row.ranges.contains) ?? true)
                         && (selection.codec.map(row.codecs.contains) ?? true)
+                        && (!selection.search.isActive
+                            || words[row.id].map { SourceSearch.matches(selection.search, $0) } == true)
                 }
                 guard !rows.isEmpty else { return nil }
                 return Group(group: .init(id: group.group.id, addon: group.group.addon, streams: rows.map(\.stream)), rows: rows)
+            }
+        }
+    }
+    /// Each row's search words, by row identity. The rank rebuild runs on every source that arrives, so it
+    /// builds none while nobody searches: they are built once per list, the first time a search is typed (or
+    /// by `prepareSearch` while one is typed), and never per keystroke. A rebuild takes over the words of
+    /// every row it keeps, so a search typed while sources are still arriving builds only the new rows' words.
+    /// Copies of an index share one box. The lock covers the first build, which the main actor and a
+    /// detached rebuild reading this index as its previous one can reach at the same time.
+    private final class SearchWords: @unchecked Sendable {
+        private let lock = NSLock()
+        private let label: @Sendable (CoreStream) -> String
+        private var words: [UUID: SourceSearch.Document]
+        private var complete = false
+
+        init(label: @escaping @Sendable (CoreStream) -> String, kept: [UUID: SourceSearch.Document]) {
+            self.label = label
+            self.words = kept
+        }
+
+        /// The words built or taken over so far, for the next rebuild to keep.
+        func reusable() -> [UUID: SourceSearch.Document] {
+            lock.withLock { words }
+        }
+
+        func documents(for groups: [Group]) -> [UUID: SourceSearch.Document] {
+            lock.withLock {
+                if !complete {
+                    for group in groups {
+                        for row in group.rows where words[row.id] == nil {
+                            words[row.id] = SourceSearch.document(addon: row.addon, stream: row.stream,
+                                                                  qualityLabel: label(row.stream), tags: row.tags)
+                        }
+                    }
+                    complete = true
+                }
+                return words
             }
         }
     }
@@ -107,9 +170,12 @@ enum SourceQuickFilterPolicy {
         private(set) var index = Index.empty
         private(set) var selection = Selection()
         private(set) var groups: [Group] = []
-        mutating func install(_ index: Index, resetSelection: Bool, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {
+        /// A reset (new title, profile or account scope) starts from `restoring`: the remembered chips when
+        /// Remember filters is on, otherwise nothing. A search never survives a reset.
+        mutating func install(_ index: Index, resetSelection: Bool, restoring: Selection = .init(),
+                              cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {
             self.index = index
-            if resetSelection { selection = .init() }
+            if resetSelection { selection = restoring.pills }
             refresh(cachedHashes: cachedHashes, cachedUsenetURLs: cachedUsenetURLs)
         }
         mutating func select(_ selection: Selection, cachedHashes: Set<String>, cachedUsenetURLs: Set<String>) {

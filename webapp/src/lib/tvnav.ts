@@ -162,17 +162,29 @@ function preferredFocus(roots: HTMLElement[]): HTMLElement | null {
   if (!detailActive) {
     const entry = pick(".featured .btn-primary") ?? pick("a.poster");
     if (entry) return entry;
+  } else {
+    // The title page opens on Play (or the episode to play), not on whatever comes first, such as Episodes.
+    const play = pick(".btn-primary:not([disabled])");
+    if (play) return play;
   }
   const activeTab = document.querySelector<HTMLElement>(".tab.active");
   if (activeTab && roots.some((root) => root.contains(activeTab)) && isDisplayed(activeTab)) return activeTab;
   return focusablesIn(roots)[0] ?? null;
 }
 
+/** The focused element when it is on the surface the viewer sees (inside the current scope and displayed), else
+ *  null: nothing focused, a node torn out by a repaint, or a poster left behind under the title page. */
+function seatedIn(roots: HTMLElement[]): HTMLElement | null {
+  const ae = document.activeElement;
+  if (!(ae instanceof HTMLElement) || ae === document.body) return null;
+  return roots.some((r) => r.contains(ae)) && isDisplayed(ae) ? ae : null;
+}
+
 /** Ensure a sane focus target exists inside the current scope (so the first D-pad press lands somewhere).
  *  Returns the currently focused element when it is still valid. */
 function ensureSeated(roots: HTMLElement[]): HTMLElement | null {
-  const ae = document.activeElement as HTMLElement | null;
-  if (ae && ae !== document.body && roots.some((r) => r.contains(ae)) && isDisplayed(ae)) return ae;
+  const seated = seatedIn(roots);
+  if (seated) return seated;
   const target = preferredFocus(roots);
   if (target) focusEl(target);
   return target;
@@ -202,22 +214,25 @@ function move(dir: Dir): void {
 /** BACK: close the player's innermost open surface (a menu, a subtitle timing tool), else hide its visible
  *  control bar (as a TV viewer expects, so one press never ends playback they only wanted to tidy), else the
  *  player, else leave Detail, else head to Home, else exit to the launcher. Mirrors the Escape handling in
- *  playerControls.ts and main.ts, extended with the top-level exit a TV Back button needs. */
-function back(): void {
+ *  playerControls.ts and main.ts, extended with the top-level exit a TV Back button needs. `canExit` is false in
+ *  a browser tab, where Home has nowhere further back; the return says whether anything happened. */
+function back(canExit = true): boolean {
   if (isPlayerOpen()) {
     if (!dismissPlayerSurface() && !hidePlayerControls()) closePlayer();
-    return;
+    return true;
   }
   const detail = el("detail-host");
   if (detail && detail.classList.contains("active")) {
     navigate({ name: "home" });
-    return;
+    return true;
   }
   if (parseRoute().name !== "home") {
     navigate({ name: "home" });
-    return;
+    return true;
   }
+  if (!canExit) return false;
   exitApp();
+  return true;
 }
 
 /** Return to the platform launcher from Home. Each TV exposes its own exit; window.close() is the webOS
@@ -284,6 +299,29 @@ function onKeydown(e: KeyboardEvent): void {
     default:
       return;
   }
+}
+
+const CONTROLLER_DIRECTIONS: Readonly<Record<string, Dir>> = { moveUp: "up", moveDown: "down", moveLeft: "left", moveRight: "right" };
+
+/** A game controller's choose, back and move presses (controllerInput.ts). Unlike the remote keys above this
+ *  works in the browser build too, so it never waits for the TV layer; only Back from Home leaves the app, and
+ *  only on a TV. Over the player only Back is used for now: the player's own controller actions come with the
+ *  player wiring. A press that finds focus off the surface the viewer sees (nothing focused yet, a repainted page, or
+ *  a poster left behind when its title page opened over it) only seats focus, so it never presses something hidden.
+ *  Returns whether the press was used. */
+export function controllerNavigate(action: string): boolean {
+  if (action === "back") return back(active);
+  if (isPlayerOpen()) return false;
+  const roots = scopeRoots();
+  if (!roots.length) return false;
+  const dir = CONTROLLER_DIRECTIONS[action];
+  if (action !== "select" && !dir) return false;
+  if ((dir === "left" || dir === "right") && isTextInput(document.activeElement)) return false; // caret movement
+  const current = seatedIn(roots);
+  if (!current) return !!ensureSeated(roots);
+  if (action === "select") current.click();
+  else move(dir);
+  return true;
 }
 
 /** Re-seat focus after a surface re-render tore the focused node out of the DOM. Debounced to a frame so

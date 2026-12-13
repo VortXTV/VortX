@@ -90,6 +90,9 @@ enum SettingsBackup {
         // confirmed. A copy from another device could pay a debt that is not its own, or bring a paid one back.
         "vortx.usenetReleaseMemory.engineForgetOwed",
         "vortx.usenetReleaseMemory.engineForgetPaid",
+        // The tracks this device's players verified inside the files they opened (VerifiedTrackFactsStore). They
+        // are forgotten at this device's account boundary, so an account copy would bring a purged memory back.
+        "vortx.verifiedTrackFacts.v1",
         // Network shares are addresses on this device's network, and their passwords stay in this
         // device's Keychain, so a synced copy would arrive as a share that cannot log in.
         "vortx.networkShares.list",
@@ -99,6 +102,13 @@ enum SettingsBackup {
         // The recommended titles the Apple TV Top Shelf last published, which a trailer link from the shelf is
         // checked against. It describes this television's shelf only.
         "vortx.topShelf.trailerLedger",
+        // Remember filters for the source list. The account engine does not know this key yet, so syncing it
+        // would leave a change that can never settle. The chips it keeps are per profile, under
+        // "vortx.streams.savedQuickFilters." in deviceLocalKeyPrefixes. Android lists the same keys.
+        "vortx.streams.rememberQuickFilters",
+        // Settings > Game controller (ControllerActionTable.settingKey): chosen for the controller paired with THIS
+        // device, and the pinned engine's website parser rejects unknown synced keys, so it never travels.
+        "vortx.input.controllerEnabled",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
@@ -155,6 +165,9 @@ enum SettingsBackup {
         // Per-profile saved subtitle hand timings (SubtitleTimingMemory, SubtitleTimingContract.MEMORY_KEY_PREFIX).
         // Device-local by design (subtitle timing design 5.9): a delay tuned for one file on this device.
         "vortx.subtitleTiming.v3.",
+        // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory), `<prefix><profile id>`. They
+        // name this device's profiles, and the account boundary forgets them with this device's playback memory.
+        "vortx.streams.savedQuickFilters.",
         // Per-profile Live TV favourites, recent channels and reminders (LiveTVPreferences), `<list>.<profile id>`.
         // Device-local until they have a synced per-profile record; the account boundary forgets them with the
         // rest of this device's playback memory.

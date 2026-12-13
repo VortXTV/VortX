@@ -382,3 +382,247 @@ test("pressing the switch turns automatic subtitle timing off and on again", () 
     assert.deepEqual(commits, [{ subtitleAutoTiming: !current }]);
   }
 });
+
+// MARK: - Source list settings: seven fields under the Apple and Android key names, none written to the account.
+//
+// keywordsAreRegex, preferKeywords, minResolution, hideUnknownResolution, preferredAudioOnly, defaultSourceSort
+// and compactLabels use the apps' names and start off. The account's playback parser rejects keys it does not
+// take from the web, so none of them is a playback intent field, a host setting or a sync list entry. Six stay
+// on this device and read-down never sets them. keywordsAreRegex is read down on purpose: it says how the synced
+// Hide and Require words read, so while signed in this browser follows the account's switch (an account profile
+// without it reads as off, as in the apps). They all ride in the local backup with the rest of the settings blob.
+
+const SOURCE_LIST_DEFAULTS = {
+  keywordsAreRegex: false, preferKeywords: "", minResolution: 0, hideUnknownResolution: false,
+  preferredAudioOnly: false, defaultSourceSort: "best", compactLabels: false,
+};
+const SOURCE_LIST_SET = {
+  keywordsAreRegex: true, preferKeywords: "remux, imax", minResolution: 1080, hideUnknownResolution: true,
+  preferredAudioOnly: true, defaultSourceSort: "seeders", compactLabels: true,
+};
+const SOURCE_LIST_FIELDS = Object.keys(SOURCE_LIST_DEFAULTS);
+
+test("the source list settings start off, under the apps' key names", () => {
+  const settings = getSettings();
+  for (const [field, value] of Object.entries(SOURCE_LIST_DEFAULTS)) assert.equal(settings[field], value, field);
+});
+
+test("the canonical form keeps real values and reads anything else as the default", () => {
+  const base = getSettings();
+  assert.deepEqual(Object.fromEntries(SOURCE_LIST_FIELDS.map((f) => [f, canonicalizeSettings({ ...base, ...SOURCE_LIST_SET })[f]])),
+    SOURCE_LIST_SET);
+  for (const minResolution of [0, 720, 1080, 2160]) {
+    assert.equal(canonicalizeSettings({ ...base, minResolution }).minResolution, minResolution);
+  }
+  for (const sort of ["best", "size", "seeders"]) {
+    assert.equal(canonicalizeSettings({ ...base, defaultSourceSort: sort }).defaultSourceSort, sort);
+  }
+  const junk = { keywordsAreRegex: "true", preferKeywords: 7, minResolution: 1440, hideUnknownResolution: 1,
+    preferredAudioOnly: null, defaultSourceSort: "Size", compactLabels: "yes" };
+  assert.deepEqual(Object.fromEntries(SOURCE_LIST_FIELDS.map((f) => [f, canonicalizeSettings({ ...base, ...junk })[f]])),
+    SOURCE_LIST_DEFAULTS);
+  for (const minResolution of [480, -1, 4000, "1080", NaN]) {
+    assert.equal(canonicalizeSettings({ ...base, minResolution }).minResolution, 0, String(minResolution));
+  }
+  const older = Object.fromEntries(Object.entries(base).filter(([key]) => !SOURCE_LIST_FIELDS.includes(key)));
+  assert.deepEqual(Object.fromEntries(SOURCE_LIST_FIELDS.map((f) => [f, canonicalizeSettings(older)[f]])), SOURCE_LIST_DEFAULTS,
+    "a settings blob from before the fields");
+});
+
+test("saved source list settings survive a reload, and junk reads as the default", async () => {
+  try {
+    store.set(SETTINGS_KEY, JSON.stringify(SOURCE_LIST_SET));
+    const saved = (await import("./settings.ts?source-list=saved")).getSettings();
+    for (const [field, value] of Object.entries(SOURCE_LIST_SET)) assert.equal(saved[field], value, field);
+    store.set(SETTINGS_KEY, JSON.stringify({ minResolution: 999, defaultSourceSort: "random", compactLabels: "on" }));
+    const healed = (await import("./settings.ts?source-list=junk")).getSettings();
+    assert.equal(healed.minResolution, 0);
+    assert.equal(healed.defaultSourceSort, "best");
+    assert.equal(healed.compactLabels, false);
+  } finally {
+    store.delete(SETTINGS_KEY);
+  }
+});
+
+test("the source list settings never reach the account", () => {
+  const set = { ...getSettings(), ...SOURCE_LIST_SET };
+  for (const field of SOURCE_LIST_FIELDS) {
+    assert.throws(() => validatePlaybackPatch({ [field]: SOURCE_LIST_SET[field] }), `${field} is not a playback intent field`);
+    assert.throws(() => validatePlaybackPatch({ subtitleLang: "en", [field]: SOURCE_LIST_SET[field] }));
+    assert.equal(hostSettingField(field), null);
+  }
+  const written = JSON.stringify(mergeWebappSettingsIntoProfile({}, set));
+  for (const field of SOURCE_LIST_FIELDS) assert.equal(written.includes(`"${field}"`), false, `${field} is never written up`);
+  assert.deepEqual(mergeWebappSettingsPatchIntoProfile({}, set, SOURCE_LIST_FIELDS), { playback: {} });
+  const patch = settingsPatchFromDoc(docWithPlayback({ ...SOURCE_LIST_SET, preferKeywords: "from-account" }));
+  for (const field of SOURCE_LIST_FIELDS.filter((f) => f !== "keywordsAreRegex")) {
+    assert.equal(field in patch, false, `read-down never sets ${field}`);
+  }
+
+  const account = readFileSync(new URL("./account.ts", import.meta.url), "utf8");
+  const listed = (start) => account.slice(account.indexOf(start), account.indexOf("];", account.indexOf(start)) + 2);
+  const scoped = account.slice(account.indexOf("const ACCOUNT_SCOPED_SETTING_DEFAULTS"),
+    account.indexOf("};", account.indexOf("const ACCOUNT_SCOPED_SETTING_DEFAULTS")));
+  for (const block of [scoped, listed("const PLAYBACK_SETTING_KEYS"), listed("const PROFILE_SCOPED_SETTING_KEYS")]) {
+    assert.ok(block.length > 40, "the sync lists were found");
+    for (const field of SOURCE_LIST_FIELDS) assert.equal(block.includes(field), false, `${field} is in no account sync list`);
+  }
+});
+
+test("Match words as patterns is read down from the account, so the synced words read the same everywhere", () => {
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ excludeKeywords: "cam|ts", keywordsAreRegex: true })).keywordsAreRegex, true);
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ keywordsAreRegex: true }, { viaOverlay: true })).keywordsAreRegex, true,
+    "from a newer web or dashboard overlay too");
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ keywordsAreRegex: false })).keywordsAreRegex, false);
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ excludeKeywords: "cam, ts" })).keywordsAreRegex, false,
+    "an account profile without the switch reads as off, as the apps read it");
+  assert.equal(settingsPatchFromDoc(docWithPlayback({ keywordsAreRegex: "true" })).keywordsAreRegex, false,
+    "anything but a real true or false reads as off");
+  assert.equal("keywordsAreRegex" in settingsPatchFromDoc({}), false, "no account profile leaves this browser's choice");
+  const account = readFileSync(new URL("./account.ts", import.meta.url), "utf8");
+  const reset = account.slice(account.indexOf("const ACCOUNT_READ_SETTING_DEFAULTS"),
+    account.indexOf("};", account.indexOf("const ACCOUNT_READ_SETTING_DEFAULTS")));
+  assert.match(reset, /keywordsAreRegex: false/, "an account change resets it with the account's other settings");
+});
+
+test("the local backup carries the source list settings and restores them", async () => {
+  const previous = { document: globalThis.document, window: globalThis.window, matchMedia: globalThis.matchMedia };
+  globalThis.document ??= { documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } };
+  globalThis.window ??= new EventTarget();
+  globalThis.matchMedia ??= () => ({ matches: false });
+  try {
+    const { exportBackup, importBackup } = await import("./store.ts");
+    store.set(SETTINGS_KEY, JSON.stringify({ ...SOURCE_LIST_SET, mdblistKey: "secret" }));
+    const backup = JSON.parse(exportBackup());
+    for (const [field, value] of Object.entries(SOURCE_LIST_SET)) assert.deepEqual(backup.data[SETTINGS_KEY][field], value, field);
+    store.delete(SETTINGS_KEY);
+    assert.equal(importBackup(JSON.stringify(backup)), true);
+    const restored = JSON.parse(store.get(SETTINGS_KEY));
+    for (const [field, value] of Object.entries(SOURCE_LIST_SET)) assert.deepEqual(restored[field], value, field);
+  } finally {
+    store.delete(SETTINGS_KEY);
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+});
+
+// The Streams group on the real Settings screen: plain labels, each control off at first, and every press saved
+// on this browser only.
+class ScreenElement {
+  innerHTML = "";
+  dataset;
+  constructor(dataset = {}) { this.dataset = dataset; }
+  closest() { return this; }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+}
+
+/** The real Settings screen, with the few browser globals it touches stubbed (settings.remembered-usenet does
+ *  the same). */
+async function settingsScreen() {
+  globalThis.document ??= { documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } };
+  globalThis.window ??= new EventTarget();
+  globalThis.matchMedia ??= () => ({ matches: false });
+  globalThis.HTMLElement ??= ScreenElement;
+  assert.equal(globalThis.HTMLElement, ScreenElement, "the screen reads clicks from this stub");
+  return { ...(await import("../views/settings.ts")), Element: ScreenElement };
+}
+
+/** The rendered Streams group, up to the next group's heading. */
+function streamsGroup(html) {
+  const start = html.indexOf('t-eyebrow">Streams</span>');
+  assert.ok(start >= 0, "the Streams group is on the screen");
+  return html.slice(start, html.indexOf('t-eyebrow">', start + 1));
+}
+
+/** One labelled row of the Streams group in the rendered markup. */
+function streamsRow(html, label) {
+  const streams = streamsGroup(html);
+  const at = streams.indexOf(`<span>${escapeHtml(label)}</span>`);
+  assert.ok(at >= 0, `the Streams group has a ${label} row`);
+  const end = streams.indexOf('<div class="settings-row">', at);
+  return streams.slice(streams.lastIndexOf('<div class="settings-row">', at), end < 0 ? undefined : end);
+}
+
+test("Streams shows the source list settings with plain labels, each off at first", async () => {
+  store.delete(SETTINGS_KEY);
+  const { renderSettings, Element } = await settingsScreen();
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings(SOURCE_LIST_DEFAULTS);
+  const host = new Element();
+  renderSettings(host);
+  const html = host.innerHTML;
+  const prefer = streamsRow(html, "Prefer words");
+  assert.match(prefer, /data-text-input="prefer"/);
+  assert.match(prefer, /aria-label="Prefer words"/);
+  assert.match(prefer, /never hidden/);
+  for (const [label, action] of [["Match words as patterns", "toggle-keyword-patterns"],
+    ["Hide sources without a stated quality", "toggle-unknown-quality"], ["Only my audio language", "toggle-my-audio"],
+    ["Compact source rows", "toggle-compact-rows"]]) {
+    const row = streamsRow(html, label);
+    assert.match(row, new RegExp(`role="switch" aria-checked="false" data-action="${action}"`), label);
+  }
+  const minimum = streamsRow(html, "Minimum quality");
+  for (const [value, name] of [["0", "Off"], ["720", "720p"], ["1080", "1080p"], ["2160", "4K"]]) {
+    const selected = value === "0" ? " selected" : "";
+    assert.ok(minimum.includes(`<button class="seg${selected}" data-action="set-minq" data-minq="${value}">${name}</button>`), name);
+  }
+  const sort = streamsRow(html, "Sort sources by");
+  for (const [value, name] of [["best", "Best"], ["size", "Size"], ["seeders", "Seeders"]]) {
+    const selected = value === "best" ? " selected" : "";
+    assert.ok(sort.includes(`<button class="seg${selected}" data-action="set-source-sort" data-sort="${value}">${name}</button>`), name);
+  }
+  assert.match(html, /stay on this browser/, "the group says which settings do not travel with the account");
+  assert.match(html, /Match words as patterns follows your account while you are signed in/);
+  assert.doesNotMatch(html, /Patterns, Prefer words/, "patterns are no longer said to stay on this browser");
+  const patterns = streamsRow(html, "Match words as patterns");
+  assert.doesNotMatch(patterns, /disabled/, "signed out, the switch is this browser's own");
+  assert.doesNotMatch(patterns, /Follows your VortX account/);
+  assert.doesNotMatch(streamsGroup(html), /[\u2013\u2014]/,
+    "no en or em dashes in the Streams copy");
+});
+
+test("pressing each source list control saves it on this browser", async () => {
+  const { renderSettings, handleSettingsClick, Element } = await settingsScreen();
+  const { updateSettings } = await import("./settings.ts");
+  updateSettings(SOURCE_LIST_DEFAULTS);
+  const host = new Element();
+  renderSettings(host);
+  const press = (action, data = {}) => assert.equal(handleSettingsClick(new Element({ action, ...data })), true, action);
+  try {
+    for (const [action, field] of [["toggle-keyword-patterns", "keywordsAreRegex"], ["toggle-unknown-quality", "hideUnknownResolution"],
+      ["toggle-my-audio", "preferredAudioOnly"], ["toggle-compact-rows", "compactLabels"]]) {
+      press(action);
+      assert.equal(getSettings()[field], true, field);
+      assert.match(streamsRow(host.innerHTML, {
+        keywordsAreRegex: "Match words as patterns", hideUnknownResolution: "Hide sources without a stated quality",
+        preferredAudioOnly: "Only my audio language", compactLabels: "Compact source rows" }[field]), /aria-checked="true"/);
+      press(action);
+      assert.equal(getSettings()[field], false, field);
+    }
+    press("set-minq", { minq: "1080" });
+    assert.equal(getSettings().minResolution, 1080);
+    press("set-minq", { minq: "999" });
+    assert.equal(getSettings().minResolution, 0, "a value off the list reads as off");
+    press("set-source-sort", { sort: "seeders" });
+    assert.equal(getSettings().defaultSourceSort, "seeders");
+    press("set-source-sort", { sort: "newest" });
+    assert.equal(getSettings().defaultSourceSort, "best");
+    const stored = JSON.parse(store.get(SETTINGS_KEY));
+    assert.equal(stored.defaultSourceSort, "best");
+
+    // The Prefer words field saves on change, trimmed, like Hide and Require words.
+    const listeners = {};
+    const input = { dataset: { textInput: "prefer" }, value: "  remux, imax ", addEventListener: (type, fn) => { listeners[type] = fn; } };
+    const wired = new Element();
+    wired.querySelectorAll = (selector) => (selector === "input[data-text-input]" ? [input] : []);
+    renderSettings(wired);
+    listeners.change();
+    assert.equal(getSettings().preferKeywords, "remux, imax");
+  } finally {
+    updateSettings(SOURCE_LIST_DEFAULTS);
+    store.delete(SETTINGS_KEY);
+  }
+});

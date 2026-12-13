@@ -154,7 +154,7 @@ LINK_ENUM = "enum Link: Equatable"
 LINK_SWITCH = "switch link"
 TRAILER_CASE = "        case trailer(type: String, id: String)\n"
 TRAILER_ARM = "        case let .trailer(type, id):\n"
-OPEN_LOG = 'DiagnosticsLog.log("deeplink", "open detail type=\\(type)")'
+ROUTER_LOG = 'DiagnosticsLog.log("deeplink", "trailer detail type=\\(type)")'
 DEEPLINK_LOG = re.compile(r'DiagnosticsLog\.log\(\s*"deeplink"')
 
 
@@ -249,13 +249,13 @@ def _() -> None:
 
 @check("a deeplink log line that interpolates the id is refused")
 def _() -> None:
-    rejects(log_contract, changed(read(ROUTER), OPEN_LOG, OPEN_LOG.replace('")', ' id=\\(id)")')))
+    rejects(log_contract, changed(read(ROUTER), ROUTER_LOG, ROUTER_LOG.replace('")', ' id=\\(id)")')))
 
 
 @check("a deeplink log line that reaches the id through a member or by concatenation is refused")
 def _() -> None:
-    rejects(log_contract, changed(read(ROUTER), OPEN_LOG, OPEN_LOG.replace('")', ' \\(link.id)")')))
-    rejects(log_contract, changed(read(ROUTER), OPEN_LOG, OPEN_LOG.replace('")', ' " + id)')))
+    rejects(log_contract, changed(read(ROUTER), ROUTER_LOG, ROUTER_LOG.replace('")', ' \\(link.id)")')))
+    rejects(log_contract, changed(read(ROUTER), ROUTER_LOG, ROUTER_LOG.replace('")', ' " + id)')))
 
 
 @check("a router with no deeplink log line is refused, so the log check cannot pass on nothing")
@@ -3174,7 +3174,14 @@ SHELF_TRAILER_CLAIM = "private func shelfTrailerClaim(for target: DeepLinkDetail
 CLAIM_TRAILER = "func claimTrailer(for target: DeepLinkDetailTarget) -> Bool"
 HANDLE = "func handle(_ url: URL, applyInfuseImmediately: Bool)"
 LINK_TARGET = "struct DeepLinkDetailTarget: Identifiable, Hashable"
-LINK_TARGET_FIELDS = "let id: String let type: String let action: TopShelfPlan.LinkAction let parkedAt: Date"
+LINK_TARGET_FIELDS = ("let id: String let type: String let action: TopShelfPlan.LinkAction let parkedAt: Date "
+                      "var episode: VortXLink.Episode? = nil var startSeconds: Int? = nil "
+                      "var intent: VortXLink.Intent = .open")
+ADMISSION_SOURCE = "app/SourcesShared/VortXLinkAdmission.swift"
+ADMISSION_DECIDE = "static func decide("
+ADMISSION_DECISION_ARGUMENTS = ("requested: .open, isKids: isKids, selectionLoaded: kids.loaded, "
+                                "isInContinueWatching: kids.contains, isPublishedRecommendation: false, "
+                                "trailersEnabled: false")
 CLAIM_BODY = ("guard target.action == .trailer, detailTarget == target, claimedTrailer != target else { return false } "
               "claimedTrailer = target return true")
 LINK_DECISION_ARGUMENTS = ('requested: target.action, isKids: isKids, selectionLoaded: kids.loaded, '
@@ -3208,6 +3215,7 @@ KIDS_BODY = ("let snapshot = TopShelfSnapshotWriter.publicationSnapshot(core: co
              "item.type == target.type && item.id == target.id } return (loaded: true, contains: contains)")
 LINK_COVER_ARM = "case .deepLink(let target, let action):"
 LINK_COVER = ("NavigationStack { DetailView(type: target.type, id: target.id, "
+              "initialResumeSeconds: target.startSeconds.map(Double.init), linkEpisode: target.episode, "
               "shelfTrailerClaim: shelfTrailerClaim(for: target, presenting: action)) }")
 QUEUE_COVER_ARM = "case .queueDetail(let route):"
 CLAIM_HELPER_BODY = ("guard action == .trailer else { return nil } let claim: @MainActor () -> Bool = { () -> Bool in "
@@ -3266,9 +3274,18 @@ def link_decision_contract(root: str, router: str, sources: Dict[str, str]) -> N
     Continue Watching changes and every second while it waits, so a selection from Trakt or SIMKL, which the
     engine's publisher does not announce, presents it within a second; it is dropped once it has waited longer
     than ten seconds.
+
+    On iPhone, iPad and Mac a shared link has no trailer: `VortXLinkAdmission.decide` asks the same rule for an
+    open link only, never as a published recommendation and never with trailers on, so the Kids rule is the one
+    Apple TV applies. Nothing else in the apps takes the decision.
     """
-    if app_calls(sources, "linkDecision") != [("app/SourcesTV/RootTabView.swift", "syncShellCover")]:
-        raise ValueError("the link decision is not taken in syncShellCover alone")
+    expected = [(ADMISSION_SOURCE, "decide"), ("app/SourcesTV/RootTabView.swift", "syncShellCover")]
+    if app_calls(sources, "linkDecision") != expected:
+        raise ValueError("the link decision is not taken in syncShellCover and the shared link admission alone")
+    admission = scan(sources[ADMISSION_SOURCE], keep_literals=False)
+    asked = calls(block(admission, ADMISSION_DECIDE), "TopShelfPlan.linkDecision")
+    if len(asked) != 1 or squeeze(asked[0][1]) != ADMISSION_DECISION_ARGUMENTS:
+        raise ValueError("the shared link admission asks for more than an open link under the Kids rule")
     text, code = scan(root, keep_literals=True), scan(root, keep_literals=False)
     sync = block(text, SYNC_SHELL_COVER)
     decisions = calls(sync, "TopShelfPlan.linkDecision")
@@ -3402,6 +3419,16 @@ def _() -> None:
     rejects(link_decision_contract, changed(root, "        guard router.detailTarget == target else { return }\n"
                                                   "        router.detailTarget = nil\n",
                                             "        router.detailTarget = nil\n"), router, sources)
+    admission = sources[ADMISSION_SOURCE]
+    for old, new in (("requested: .open,", "requested: .trailer,"),
+                     ("isPublishedRecommendation: false,", "isPublishedRecommendation: true,"),
+                     ("trailersEnabled: false)", "trailersEnabled: true)"),
+                     ("isInContinueWatching: kids.contains,", "isInContinueWatching: true,")):
+        rejects(link_decision_contract, root, router, {**sources, ADMISSION_SOURCE: changed(admission, old, new)})
+    rejects(link_decision_contract, root, router, {**sources, "app/SourcesiOS/iOSDeepLinkHost.swift": sources[
+        "app/SourcesiOS/iOSDeepLinkHost.swift"] + "\nfunc admitted() -> TopShelfPlan.LinkDecision { "
+        "TopShelfPlan.linkDecision(requested: .open, isKids: false, selectionLoaded: true, isInContinueWatching: "
+        "false, isPublishedRecommendation: false, trailersEnabled: false) }\n"})
 
 
 @check("only a link presented as a trailer runs one, once, through the title page's own trailer action")
@@ -3427,6 +3454,9 @@ def _() -> None:
             sources)
     rejects(link_claim_contract, root, router, changed(detail, "        return fencedMeta?.id\n", "        return id\n"),
             sources)
+    for old in ("initialResumeSeconds: target.startSeconds.map(Double.init),\n", "linkEpisode: target.episode,\n"):
+        rejects(link_claim_contract, changed(root, old, ""), router, detail, sources)
+    rejects(link_claim_contract, root, changed(router, "    var startSeconds: Int? = nil\n", ""), detail, sources)
     rejects(link_claim_contract, root, router, detail, {**sources, "app/SourcesTV/HomeView.swift": read(HOME)
                                                         + "\nfunc replay(_ t: DeepLinkDetailTarget) -> Bool "
                                                           "{ DeepLinkRouter.shared.claimTrailer(for: t) }\n"})

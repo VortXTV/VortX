@@ -23,8 +23,13 @@ internal data class SourceQuickFilters(
     val cache: SourceCacheFacet = SourceCacheFacet.ALL,
     val range: SourceRangeFacet? = null,
     val codec: SourceCodecFacet? = null,
+    /** The typed source search: a list filter like the chips, so Reset clears it, and never remembered. */
+    val search: SourceSearchQuery = SourceSearchQuery.EMPTY,
 ) {
-    val active: Boolean get() = cache != SourceCacheFacet.ALL || range != null || codec != null
+    val active: Boolean get() = cache != SourceCacheFacet.ALL || range != null || codec != null || search.isActive
+
+    /** The chips alone, without the search: what Remember filters may keep for the next title. */
+    val pills: SourceQuickFilters get() = copy(search = SourceSearchQuery.EMPTY)
 
     internal fun acceptsCache(confirmedCached: Boolean): Boolean =
         (cache == SourceCacheFacet.ALL ||
@@ -48,25 +53,44 @@ internal data class SourceQuickFilterFacts(
  * value, not a map keyed by provider-controlled id: duplicate IDs with different handles/metadata remain
  * distinct. Group slots/order (including newly empty groups) stay intact so TV's existing base/index
  * focus and collapse identities do not shift. No rank, deduplication, preference, fetch or play occurs.
+ *
+ * [searchFacts] adds the platform's parsed facts to each row's searched words (the screens pass
+ * `sourceSearchFacts`: the quality label and tags); the add-on name and release text are always searched.
  */
-internal class SourceQuickFilterIndex(private val groups: List<StreamGroup>) {
+internal class SourceQuickFilterIndex(
+    private val groups: List<StreamGroup>,
+    private val searchFacts: (StreamSource) -> List<String> = { emptyList() },
+) {
     private val entries by lazy {
         groups.map { group -> group.streams.map { source -> source to sourceQuickFilterFacts(source) } }
+    }
+    private val documents by lazy {
+        groups.map { group -> group.streams.map { source -> sourceSearchDocument(group.addon, source, searchFacts(source)) } }
     }
 
     fun matchingGroups(filters: SourceQuickFilters, currentCacheRevision: Long = -1L): List<StreamGroup> {
         if (!filters.active) return groups
         return groups.mapIndexed { index, group ->
+            val found = searchMatches(filters.search, index)
             // All and cache-only never parse provider metadata. Format facts are lazy/cached per snapshot.
             val sources = if (filters.range == null && filters.codec == null) {
-                group.streams.filter { filters.acceptsCache(sourceConfirmedCacheIsCurrent(it, currentCacheRevision)) }
+                group.streams.filterIndexed { row, it ->
+                    found(row) && filters.acceptsCache(sourceConfirmedCacheIsCurrent(it, currentCacheRevision))
+                }
             } else {
-                entries[index].mapNotNull { (source, facts) ->
+                entries[index].filterIndexed { row, _ -> found(row) }.mapNotNull { (source, facts) ->
                     source.takeIf { filters.accepts(facts, sourceConfirmedCacheIsCurrent(source, currentCacheRevision)) }
                 }
             }
             if (sources.size == group.streams.size) group else group.copy(streams = sources)
         }
+    }
+
+    /** Search reads words built once per snapshot, and only once a search is typed. */
+    private fun searchMatches(query: SourceSearchQuery, index: Int): (Int) -> Boolean {
+        if (!query.isActive) return { true }
+        val rows = documents[index]
+        return { row -> query.matches(rows[row]) }
     }
 }
 

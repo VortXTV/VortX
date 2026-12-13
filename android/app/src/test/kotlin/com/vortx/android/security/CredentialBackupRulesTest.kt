@@ -114,6 +114,9 @@ class CredentialBackupRulesTest {
             "vortx_usenet_release_memory.xml",
             // The Live TV favourites, recent channels and reminders: what this device's owner chose here.
             "vortx_live.xml",
+            // The tracks this device's players verified inside the files its owner played here
+            // (VerifiedTrackFactsStore.PREFERENCES_FILE).
+            "vortx_verified_track_facts.xml",
         )
 
         val expectedExcludedFiles = expectedCredentialFiles + expectedDeviceLocalMemoryFiles
