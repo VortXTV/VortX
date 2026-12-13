@@ -171,6 +171,7 @@ enum UsenetNodeClient {
     struct SegmentHealth: Sendable {
         let enabled: @Sendable () -> Bool
         let warn: @Sendable (Int) -> Void
+        var warnBytes: (@Sendable (Int, Int64) -> Void)?
 
         private static func integer(_ field: Any?) -> Int? {
             guard let value = field as? NSNumber, CFGetTypeID(value) == CFNumberGetTypeID(),
@@ -695,12 +696,14 @@ enum UsenetNodeClient {
     }
 
     static func createStream(channel: Channel, addon: Bool, nzbURLs: [String], servers: [String],
+                             savedEligibility: [String]? = nil,
                              session: URLSession, timeout: TimeInterval, selection: Selection,
                              onRelease: @escaping @Sendable (ReleaseReport) -> Void,
-                             segmentHealth: SegmentHealth,
+                             segmentHealth: SegmentHealth, complete: Bool = false,
                              ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> CreatedStream {
         switch channel {
         case .legacy(let endpoint):
+            guard savedEligibility == nil else { throw ClientError.nativeUnavailable }
             return try await createStream(endpoint: endpoint, nzbURLs: nzbURLs, servers: servers,
                 session: session, timeout: timeout, selection: selection, onRelease: onRelease,
                 segmentHealth: segmentHealth, ownerIsCurrent: ownerIsCurrent)
@@ -715,7 +718,8 @@ enum UsenetNodeClient {
             let created: ProtectedNzbControl.Created
             do {
                 created = try await binding.create(route: addon ? .addon : .saved, body: payload,
-                                                   requested: allowance.requested, free: allowance.free)
+                                                   requested: allowance.requested, free: allowance.free,
+                                                   savedEligibility: savedEligibility)
             } catch {
                 guard binding.isCurrent(), !Task.isCancelled, await ownerIsCurrent() else { throw CancellationError() }
                 throw ClientError.nativeUnavailable
@@ -732,7 +736,8 @@ enum UsenetNodeClient {
                 guard let media = URL(string: "http://127.0.0.1:\(binding.mediaPort)") else { throw ClientError.badResponse }
                 // No protected report may enter the unscoped legacy outcome store.
                 let stream = try await decodeCreate(origin: media, data: created.reply.body, code: created.reply.status,
-                                                    onRelease: nil, segmentHealth: health, lease: lease)
+                                                    onRelease: nil, segmentHealth: health, lease: lease,
+                                                    selectedGapBytes: complete ? created.reply.selectedGapBytes : nil)
                 lease?.bindMedia(stream.url)
                 try await lease?.validateOwner()
                 lease?.startMonitoring()
@@ -849,7 +854,8 @@ enum UsenetNodeClient {
 
     private static func decodeCreate(origin: URL, data: Data, code: Int,
                                      onRelease: (@Sendable (ReleaseReport) -> Void)?,
-                                     segmentHealth: SegmentHealth?, lease: OperationLease?) async throws -> CreatedStream {
+                                     segmentHealth: SegmentHealth?, lease: OperationLease?,
+                                     selectedGapBytes: Int64? = nil) async throws -> CreatedStream {
         onRelease?(releaseReport(statusCode: code, body: data))
         if code == 422 {
             // A 422 also covers a selector with no matching file. Do not turn every native refusal
@@ -884,7 +890,13 @@ enum UsenetNodeClient {
         }
         if let segmentHealth, let count = SegmentHealth.warning(in: object, key: key) {
             try await lease.validateOwner()
-            if segmentHealth.enabled(), !Task.isCancelled, !lease.isClosed { segmentHealth.warn(count) }
+            if segmentHealth.enabled(), !Task.isCancelled, !lease.isClosed {
+                if let selectedGapBytes, let warnBytes = segmentHealth.warnBytes {
+                    warnBytes(count, selectedGapBytes)
+                } else {
+                    segmentHealth.warn(count)
+                }
+            }
         }
         return CreatedStream(url: streamURL, lease: lease)
     }

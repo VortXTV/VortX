@@ -20,6 +20,7 @@ private enum UsenetProviderConfigurationTests {
         try legacyDecodeKeepsEveryField()
         try malformedAndFuturePayloadsAreDroppedFailSoft()
         try encodedPayloadValidationIsFailClosed()
+        try restrictedListsRefuseOlderReaders()
         try emptyAndDisabledListsYieldNoEnabledServers()
         try enabledOrderIsPriorityOrder()
         try oldPlainLoginsStayEditableWithoutBeingUsed()
@@ -78,6 +79,43 @@ private enum UsenetProviderConfigurationTests {
                                            username: "u", password: "p", maxConnections: 4, useSSL: true)
         try check(UsenetProviderServerList(servers: [invalid]).encoded() == nil,
                   "save encoding rejects URL-form hosts")
+    }
+
+    private static func restrictedListsRefuseOlderReaders() throws {
+        let unrestricted = server("ordinary", host: "one.example")
+        var disabled = server("disabled", host: "two.example", enabled: false)
+        disabled.usage = .metered
+        var blocked = server("blocked", host: "three.example")
+        blocked.usage = .blocked
+        var original = UsenetProviderServerList(servers: [unrestricted, disabled, blocked])
+        let encoded = try unwrap(original.encoded())
+        var document = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        try check(document["version"] as? Int == 3, "v2 readers ignore restrictions, so restricted lists must use v3")
+        var rows = document["servers"] as! [[String: Any]]
+        try check(rows.map { $0["automaticUse"] as? String } == ["unmetered", "metered", "blocked"],
+                  "v3 explicitly declares each account including disabled servers")
+        let restored = try unwrap(UsenetProviderServerList.decode(encoded))
+        try check(restored.servers == original.servers, "v3 preserves every account and field")
+        rows[2].removeValue(forKey: "automaticUse")
+        document["servers"] = rows
+        let missing = try JSONSerialization.data(withJSONObject: document)
+        try check(UsenetProviderServerList.decode(missing) == nil, "missing v3 choices cannot silently grant permission")
+        original.servers[2].usage = .unmetered
+        let disabledOnly = try unwrap(UsenetProviderServerList.decode(try unwrap(original.encoded())))
+        try check(disabledOnly.version == 3, "an older reader could re-enable a disabled restricted account")
+        original.servers[1].usage = .unmetered
+        let ordinary = try unwrap(original.encoded())
+        let ordinaryDocument = try JSONSerialization.jsonObject(with: ordinary) as! [String: Any]
+        let ordinaryRows = ordinaryDocument["servers"] as! [[String: Any]]
+        try check(ordinaryDocument["version"] as? Int == 2 && ordinaryRows.allSatisfy { $0["automaticUse"] == nil },
+                  "removing the last restriction restores the original v2 format")
+        try check(UsenetProviderServerList.decode(ordinary)?.servers == original.servers,
+                  "returning to v2 keeps credentials and priority intact")
+        var unguarded = document
+        unguarded["servers"] = ordinaryRows
+        let malformed = try JSONSerialization.data(withJSONObject: unguarded)
+        try check(UsenetProviderServerList.decode(malformed) == nil, "v3 cannot lack policy evidence")
+        print("PASS restricted v3, disabled retention, strict policy and lossless return to v2")
     }
 
     private static func emptyAndDisabledListsYieldNoEnabledServers() throws {

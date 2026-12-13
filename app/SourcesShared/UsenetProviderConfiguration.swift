@@ -67,6 +67,9 @@ struct UsenetProviderCredentials: Codable, Sendable, Equatable {
 /// ARRAY ORDER IS PRIORITY: the first enabled server in `UsenetProviderServerList.servers` is the primary,
 /// later ones are lower-priority fallbacks handed to the Node engine in the same order.
 struct UsenetProviderServer: Codable, Sendable, Equatable, Identifiable {
+    enum AutomaticUse: String, Codable, Sendable {
+        case unmetered, metered, blocked
+    }
     static let legacyServerID = "legacy-usenet-provider"
     var id: String
     var name: String
@@ -77,6 +80,20 @@ struct UsenetProviderServer: Codable, Sendable, Equatable, Identifiable {
     var maxConnections: Int
     var useSSL: Bool
     var enabled: Bool
+
+    // The original Keychain row had no restriction. Keep that representation
+    // on ordinary saves. A restriction follows this account through reordering.
+    private var automaticUse: AutomaticUse?
+    var usage: AutomaticUse {
+        get { automaticUse ?? .unmetered }
+        set { automaticUse = newValue == .unmetered ? nil : newValue }
+    }
+
+    fileprivate func withUsageField(explicit: Bool) -> Self {
+        var row = self
+        row.automaticUse = explicit || usage != .unmetered ? usage : nil
+        return row
+    }
 
     init(id: String = UUID().uuidString, name: String, host: String, port: Int, username: String,
          password: String, maxConnections: Int, useSSL: Bool, enabled: Bool = true) {
@@ -141,14 +158,28 @@ struct UsenetProviderServer: Codable, Sendable, Equatable, Identifiable {
 /// the new shape. Because old and new payloads share one key, a FAILED write can never lose the old data —
 /// the previous JSON is simply still there and still decodable.
 struct UsenetProviderServerList: Codable, Sendable, Equatable {
+    // Older clients ignore unknown fields in v2. Write v3 whenever any
+    // saved row has a restriction, even one an older client could re-enable.
     static let currentVersion = 2
+    private static let restrictedVersion = 3
+
+    private static func format(for servers: [UsenetProviderServer]) -> Int {
+        servers.contains { $0.usage != .unmetered } ? restrictedVersion : currentVersion
+    }
 
     var version: Int
     var servers: [UsenetProviderServer]
 
     init(servers: [UsenetProviderServer]) {
-        self.version = UsenetProviderServerList.currentVersion
+        self.version = Self.format(for: servers)
         self.servers = servers
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        let format = Self.format(for: servers)
+        try container.encode(format, forKey: .version)
+        try container.encode(servers.map { $0.withUsageField(explicit: format == Self.restrictedVersion) }, forKey: .servers)
     }
 
     /// The enabled servers IN ARRAY ORDER (priority order). Disabled servers stay saved but are never
@@ -160,13 +191,14 @@ struct UsenetProviderServerList: Codable, Sendable, Equatable {
     /// A partial set of providers cannot establish absence on every configured server.
     static func lookupURLs(_ configured: [UsenetProviderServer]) -> [String] {
         let active = configured.filter(\.enabled)
-        guard active.allSatisfy(\.canConnect) else { return [] }
+        guard active.allSatisfy({ $0.canConnect && $0.usage == .unmetered }) else { return [] }
         return active.map(\.nntpServerURL)
     }
 
     /// The first usable server as a legacy single credential, for compatibility callers.
     var firstEnabledCredentials: UsenetProviderCredentials? {
-        guard let first = servers.first(where: \.canConnect) else { return nil }
+        guard !enabledServers.contains(where: { $0.usage != .unmetered }),
+              let first = servers.first(where: \.canConnect) else { return nil }
         return UsenetProviderCredentials(host: first.host, port: first.port, username: first.username,
                                          password: first.password, maxConnections: first.maxConnections,
                                          useSSL: first.useSSL)
@@ -174,10 +206,9 @@ struct UsenetProviderServerList: Codable, Sendable, Equatable {
 
     /// Encode the current version, or nil (caller must abort and keep the old Keychain value).
     func encoded() -> Data? {
-        guard version == UsenetProviderServerList.currentVersion,
+        guard version == Self.currentVersion || version == Self.restrictedVersion,
               UsenetProviderConfiguration.isValidServerList(servers) else { return nil }
-        let payload = self
-        return try? JSONEncoder().encode(payload)
+        return try? JSONEncoder().encode(self)
     }
 
     /// Decode a Keychain JSON blob: the current versioned list first, then the legacy single-server
@@ -186,17 +217,19 @@ struct UsenetProviderServerList: Codable, Sendable, Equatable {
     static func decode(_ data: Data) -> UsenetProviderServerList? {
         // A version marker is authoritative. Never reinterpret an unreadable or future
         // versioned payload as the legacy shape.
-        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           object["version"] != nil {
-            guard let list = try? JSONDecoder().decode(UsenetProviderServerList.self, from: data),
-                  list.version == UsenetProviderServerList.currentVersion,
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if object["version"] != nil {
+            guard let rows = object["servers"] as? [[String: Any]],
+                  !rows.contains(where: { $0["automaticUse"] is NSNull }),
+                  let list = try? JSONDecoder().decode(Self.self, from: data),
                   UsenetProviderConfiguration.isValidServerList(list.servers) else { return nil }
-            return list
-        }
-        if let list = try? JSONDecoder().decode(UsenetProviderServerList.self, from: data),
-           list.version == UsenetProviderServerList.currentVersion,
-           UsenetProviderConfiguration.isValidServerList(list.servers) {
-            return list
+            if list.version == Self.restrictedVersion {
+                // Every account must have a choice. A damaged v3 row must
+                // never acquire the unrestricted default used by legacy data.
+                guard rows.allSatisfy({ $0["automaticUse"] != nil }),
+                      Self.format(for: list.servers) == Self.restrictedVersion else { return nil }
+            } else if list.version != Self.currentVersion { return nil }
+            return Self(servers: list.servers.map { $0.withUsageField(explicit: false) })
         }
         if let legacy = try? JSONDecoder().decode(UsenetProviderCredentials.self, from: data), legacy.isValid {
             let server = UsenetProviderServer(legacy: legacy)
