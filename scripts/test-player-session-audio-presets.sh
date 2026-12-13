@@ -114,12 +114,13 @@ for (const signature of ['func setupMpv()', 'func stop()']) {
 for (const path of paths.slice(2, 4)) {
   const source = read(path);
   const rows = declaration(source, path.includes('SourcesTV') ? 'private var audioPresetRows: [OptionRow]' : 'private var audioPresetRows: [Row]');
-  // The note comes from the shared state: the lane-free name today, or the lane-aware note once the menu
-  // passes the player the source is on. Never a menu-local literal.
+  // The note comes from the shared state and names the player the source is on (AVPlayer, AetherEngine, or a
+  // VortX Player that is not ready yet). Never a menu-local literal, and never the note that names no player.
   assert(rows.length < 2200 && rows.includes('PlayerSessionAudioPreset.allCases') &&
-    (rows.includes('PlayerSessionAudioPresetState.avPlayerUnavailable') ||
-      rows.includes('PlayerSessionAudioPresetState.unavailableNote(on:')) &&
-    rows.includes('isEnabled: unavailable == nil'), 'same shared three presets, explicit note on another player');
+    rows.includes('PlayerSessionAudioPresetState.unavailableNote(on: isAetherEngineActive ? .aetherEngine : ' +
+      '(isAVPlayerActive ? .avPlayer : .vortxPlayer))') &&
+    !rows.includes('avPlayerUnavailable') &&
+    rows.includes('isEnabled: unavailable == nil'), 'same shared three presets, the note names the player in use');
   assert(rows.includes('(coordinator.player as? MPVMetalViewController)?.setSessionAudioPreset(preset)'),
     'activation resolves current controller rather than a captured retired engine');
   const menu = declaration(source, path.includes('SourcesTV') ? 'private var optionRows: [OptionRow]' : 'private func rows(for p: Panel)');
