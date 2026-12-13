@@ -299,6 +299,18 @@ test("a hold whose release never reaches the picture still ends: a lost pointer,
   ui.stage.setPointerCapture = (id) => captured.push(id);
   ui.video.playbackRate = 1.25;
 
+  ui.pointer("pointerdown", { pointerId: 7, pointerType: "mouse" });
+  ui.pointer("pointerleave", { pointerId: 8 });
+  assert.equal(pending(450).length, 1, "another pointer cannot cancel the press");
+  ui.pointer("pointerleave", { pointerId: 7 });
+  assert.equal(pending(450).length, 0, "leaving before capture cancels the pending hold");
+  ui.stage.hasPointerCapture = () => false;
+  ui.pointer("pointerdown", { pointerId: 7 });
+  fire(450);
+  assert.equal(ui.video.playbackRate, 1.25, "a browser that ignored capture must not leave speed stuck");
+  delete ui.stage.hasPointerCapture;
+  captured.length = 0;
+
   ui.pointer("pointerdown", { pointerId: 7 });
   assert.deepEqual(captured, [], "a press that is not yet a hold leaves the pointer alone");
   fire(450);
@@ -702,4 +714,86 @@ test("the subtitle picker remembers and forgets a series without accepting retir
     ui.host.querySelector('[data-action="player-series-forget"]').click();
     assert.deepEqual(actions, ["remember", "forget"]);
   } finally { ui.dispose(); }
+});
+
+test("right-side touch volume requires opt-in and a single vertical drag, separate from holds and taps", () => {
+  reset();
+  const ui = mount();
+  const surface = ui.host.querySelector("#pl-touch-volume");
+  const drag = (type, init = {}) => ui.pointer(type, { target: surface, pointerType: "touch", clientX: 300, clientY: 180, ...init });
+  ui.stage.getBoundingClientRect = () => ({ width: 400, height: 360, left: 0, top: 0 });
+  assert.ok(surface?.hidden);
+  updateSettings({ verticalSwipes: true });
+  try {
+    assert.equal(surface.hidden, false);
+    drag("pointerdown");
+    drag("pointermove", { clientY: 175 });
+    assert.equal(ui.video.volume, 0.5);
+    drag("pointermove", { clientX: 240 });
+    drag("pointermove", { clientY: 0 });
+    drag("pointerup");
+    assert.equal(ui.video.volume, 0.5, "horizontal movement stays outside the gesture");
+    drag("pointerdown");
+    drag("pointermove", { clientY: 90 });
+    assert.equal(pending(450).length, 0);
+    assert.ok(ui.video.volume > 0.5 && ui.video.volume < 1);
+    assert.match(ui.pill().textContent, /Volume .*%/);
+    drag("pointermove", { clientY: 600 });
+    assert.equal(ui.video.volume, 0);
+    assert.ok(ui.video.muted);
+    drag("pointermove", { clientY: -200 });
+    assert.equal(ui.video.volume, 1);
+    assert.equal(ui.video.muted, false);
+    drag("pointerup");
+    assert.equal(ui.pill().hidden, true);
+    surface.dispatchEvent(new FakeEvent("click", { bubbles: true, detail: 1 }));
+    assert.equal(ui.video.paused, false, "swiping does not also toggle playback");
+    drag("pointerdown");
+    fire(450);
+    drag("pointermove", { clientY: 330 });
+    assert.equal(ui.video.volume, 1, "a speed hold owns the press");
+    drag("pointerup");
+    assert.equal(ui.video.playbackRate, 1);
+    for (const cancel of [
+      () => drag("pointercancel"),
+      () => drag("lostpointercapture"),
+      () => drag("pointerdown", { pointerId: 2, isPrimary: false }),
+      () => window.dispatchEvent(new Event("blur")),
+      () => dom.document.dispatchEvent(new FakeEvent("visibilitychange")),
+    ]) {
+      drag("pointerdown");
+      cancel();
+      drag("pointermove", { clientY: 350 });
+      assert.equal(ui.video.volume, 1);
+      assert.equal(pending(450).length, 0);
+    }
+    drag("pointerdown");
+    updateSettings({ verticalSwipes: false });
+    drag("pointermove", { clientY: 350 });
+    assert.ok(surface.hidden);
+    assert.equal(ui.video.volume, 1);
+  } finally {
+    updateSettings({ verticalSwipes: false });
+    ui.dispose();
+  }
+});
+
+test("a browser that fixes media volume leaves mute alone and directs viewers to device buttons", () => {
+  updateSettings({ verticalSwipes: true });
+  const ui = mount();
+  const surface = ui.host.querySelector("#pl-touch-volume");
+  try {
+    ui.video.muted = true;
+    for (const set of [() => {}, () => { throw new Error("read only"); }]) {
+      Object.defineProperty(ui.video, "volume", { configurable: true, get: () => 0.5, set });
+      ui.pointer("pointerdown", { target: surface, pointerType: "touch" });
+      ui.pointer("pointermove", { target: surface, pointerType: "touch", clientY: 0 });
+      assert.equal(ui.video.muted, true);
+      assert.match(ui.pill().textContent, /device/i);
+      ui.pointer("pointerup", { target: surface, pointerType: "touch" });
+    }
+  } finally {
+    updateSettings({ verticalSwipes: false });
+    ui.dispose();
+  }
 });

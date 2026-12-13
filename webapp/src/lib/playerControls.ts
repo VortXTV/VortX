@@ -149,6 +149,7 @@ export interface PlayerController {
   gamepadTarget(): HTMLElement | null;
   gamepad(event: ControllerInputEvent): boolean;
   isPrompting(): boolean;
+  holdKey(event: KeyboardEvent): boolean;
   stepSpeed(direction: 1 | -1): boolean;
   seekKey(event: KeyboardEvent, delta: number): boolean;
   /** Wire the Quality + Audio-track menus from an hls.js instance (call once it exists; null for direct). */
@@ -237,6 +238,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   stageRoot.className = "pl-stage";
   stageRoot.id = "pl-stage";
   stageRoot.innerHTML = `
+      <div class="pl-touch-volume" id="pl-touch-volume" aria-hidden="true" hidden></div>
       <div class="pl-spinner" id="pl-spinner" aria-hidden="true"></div>
       <div class="pl-toptint" aria-hidden="true"></div>
       <div class="pl-bottomtint" aria-hidden="true"></div>
@@ -310,11 +312,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
 
   const $ = <T extends HTMLElement = HTMLElement>(id: string) => host.querySelector<T>("#" + id);
   const stage = $("pl-stage")!;
+  const touchVolume = $("pl-touch-volume")!;
+  touchVolume.hidden = !getSettings().verticalSwipes;
+  const picture = (target: EventTarget | null) => target === stage || (target === touchVolume && !touchVolume.hidden);
   // OK launches from a still-mounted button on TV. Start on a neutral surface so the next key
   // reaches playback, while buttons and sliders keep their own keys when focused deliberately.
   stage.tabIndex = -1;
   stage.setAttribute("role", "group");
   stage.setAttribute("aria-labelledby", "pl-title");
+  stage.setAttribute("aria-keyshortcuts", "H");
   const seek = $("pl-seek")!;
   const played = $("pl-played")!;
   const buffered = $("pl-buffered")!;
@@ -551,7 +557,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const renderer = mountCaptions(video, stage, captions, () => {
     if (openMenu === "subs") buildSubsMenu();
   });
-  const offSettings = onSettingsChange(() => {
+  const offSettings = onSettingsChange((settings) => {
+    if (!settings.verticalSwipes && !touchVolume.hidden) endHold();
+    touchVolume.hidden = !settings.verticalSwipes;
     renderer.refresh();
     renderTime();
     renderClock();
@@ -716,6 +724,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     pause: () => video.pause(),
     resume: () => void video.play().catch(() => undefined),
     show: (reason) => {
+      endHold();
       cancelSeek();
       const text = $("pl-still-text");
       if (text) setText(text, STILL_WATCHING_COPY[reason]);
@@ -1003,6 +1012,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
   });
   $("pl-subs-btn")!.addEventListener("click", () => {
+    endHold();
     const show = openMenu !== "subs";
     timing.closeEar();
     closeMenus();
@@ -1281,7 +1291,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     flash(delta < 0 ? `« ${Math.abs(delta)}s` : `${delta}s »`);
   };
   stage.addEventListener("click", (e) => {
-    if (e.target !== stage) return; // only the bare backdrop, not a control
+    if (!picture(e.target)) return; // only the bare backdrop, not a control
     if (suppressClick) {
       // The click that ends a press and hold or dismisses Stay here is not a tap.
       suppressClick = false;
@@ -1314,7 +1324,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }, 300);
   });
   stage.addEventListener("dblclick", (e) => {
-    if (e.target !== stage || isTouch) return; // touch double-taps are handled on click above
+    if (!picture(e.target) || isTouch) return; // touch double-taps are handled on click above
     $("pl-fs")!.click();
   });
 
@@ -1396,81 +1406,134 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     return true;
   };
 
-  // ---- press and hold for speed ----
-  // Holding the main button (or a finger) on the bare picture plays at the hold speed with a pill saying so;
-  // letting go gives back the speed from before. Not on a live stream, while paused, or with a menu open, and a
-  // pointer that moves away before the hold starts is left to the other gestures.
-  // The pill is for the eye; a screen reader hears the hold through a status that is always rendered (a live
-  // region announces a change to its text, not a region that appears with its text already in it).
+  // A single press can become a speed hold or a vertical volume drag, never both. The right-side
+  // surface leaves menus, sliders, the left half and pinch zoom to their normal browser behavior.
   const ratePill = $("pl-rate")!;
   const rateStatus = $("pl-rate-status")!;
   let holdTimer = 0;
-  let holdFrom: { x: number; y: number } | null = null;
+  let holdFrom: {
+    id: number; x: number; y: number; volume: number | null; dragging: boolean; height: number;
+  } | null = null;
   let heldRate: number | null = null;
+  let heldCode = "";
   let suppressClick = false;
-  const cancelHoldTimer = () => {
-    window.clearTimeout(holdTimer);
-    holdTimer = 0;
-    holdFrom = null;
-  };
-  // Lets go of a hold however it ends: the release, a cancelled or lost pointer, another window or a hidden page.
-  // The click that ends the same press is then not a tap (the next press clears that).
+  const canGesture = () => previewTime === null && scrubPointer === null && canSeek() && speed.current() && !video.ended;
+  const speedAvailable = () => onDemand() && !video.paused && !video.seeking && (video.readyState ?? 4) >= 2;
   const endHold = () => {
-    cancelHoldTimer();
+    window.clearTimeout(holdTimer);
+    if (holdFrom && (holdFrom.dragging || heldRate !== null)) suppressClick = true;
+    holdFrom = null;
+    heldCode = "";
+    ratePill.hidden = true;
     if (heldRate === null) return;
-    window.removeEventListener("blur", endHold);
-    document.removeEventListener("visibilitychange", endHold);
     const restored = setRate(video, heldRate);
     // If the original rate has become unavailable, try normal. Never offer to save a stuck hold.
     holdUnrestored = !restored && !setRate(video, 1);
     heldRate = null;
-    ratePill.hidden = true;
-    rateStatus.textContent = ""; // so the next hold is a change again and is announced
-    suppressClick = true;
+    rateStatus.textContent = "";
     if (!restored && !disposed) reportSpeed(unavailable);
   };
+  const startHold = () => {
+    const before = video.playbackRate || 1;
+    if (!setRate(video, getSettings().holdSpeed)) {
+      if (holdFrom) suppressClick = true;
+      endHold();
+      reportSpeed(unavailable);
+      return;
+    }
+    heldRate = before;
+    const pill = holdPill(video.playbackRate);
+    ratePill.textContent = pill.text;
+    ratePill.hidden = false;
+    rateStatus.textContent = pill.accessibility;
+  };
+  // The letter H may live on a different physical key. Its label may change before release.
+  const physicalCode = (e: KeyboardEvent) => e.code === "Unidentified" ? "" : e.code;
+  const holdKey = (e: KeyboardEvent) => {
+    if (heldRate !== null || holdFrom || !canGesture() || !speedAvailable()) return false;
+    heldCode = physicalCode(e);
+    startHold();
+    return true;
+  };
+  const releaseKey = (e: KeyboardEvent) => {
+    if (holdFrom || heldRate === null) return;
+    const code = physicalCode(e);
+    if (heldCode && code ? code === heldCode : e.key?.toLowerCase() === "h") endHold();
+  };
   const onHoldDown = (e: PointerEvent) => {
+    if (holdFrom || heldRate !== null) endHold();
+    if (e.isPrimary === false) return;
     // Hiding Stay here on press can retarget the release click to the bare picture.
     suppressClick = e.target === stayBtn && stayBtn?.hidden === true;
-    if (e.target !== stage || e.button !== 0 || e.isPrimary === false) return;
-    if (!onDemand() || !speedCurrent() || video.paused || openMenu || timing.earOpen()) return;
-    cancelHoldTimer();
-    holdFrom = { x: e.clientX, y: e.clientY };
-    const pointerId = e.pointerId;
+    if (!picture(e.target) || e.button !== 0 || !canGesture()) return;
+    const swipe = e.pointerType === "touch" && e.target === touchVolume;
+    const speedAllowed = speedAvailable();
+    if (!speedAllowed && !swipe) return;
+    const target = swipe ? touchVolume : stage;
+    holdFrom = {
+      id: e.pointerId, x: e.clientX, y: e.clientY, dragging: false,
+      volume: swipe ? video.volume : null, height: swipe ? stage.getBoundingClientRect().height : 0,
+    };
+    if (!speedAllowed) return;
     holdTimer = window.setTimeout(() => {
-      holdTimer = 0;
-      holdFrom = null;
-      if (!onDemand() || !speedCurrent() || video.paused || openMenu || timing.earOpen()) return;
-      // The hold keeps its pointer, so the release comes back to the picture wherever it happens.
+      if (!holdFrom || holdFrom.id !== e.pointerId || holdFrom.dragging) return;
+      if (!canGesture() || !speedAvailable()) return endHold();
       try {
-        stage.setPointerCapture(pointerId);
-      } catch {
-        return; // the pointer has already gone, so there is no hold to start
-      }
-      const before = video.playbackRate || 1;
-      const temporary = getSettings().holdSpeed;
-      if (!setRate(video, temporary)) {
-        suppressClick = true;
-        reportSpeed(unavailable);
-        return;
-      }
-      window.addEventListener("blur", endHold);
-      document.addEventListener("visibilitychange", endHold);
-      heldRate = before;
-      const pill = holdPill(video.playbackRate);
-      ratePill.textContent = pill.text;
-      ratePill.hidden = false;
-      rateStatus.textContent = pill.accessibility;
+        target.setPointerCapture(e.pointerId);
+        if (target.hasPointerCapture?.(e.pointerId) === false) return endHold();
+      } catch { return endHold(); }
+      startHold();
     }, HOLD_DELAY_MS);
   };
   const onHoldMove = (e: PointerEvent) => {
-    if (holdFrom && Math.hypot(e.clientX - holdFrom.x, e.clientY - holdFrom.y) > HOLD_SLOP_PX) cancelHoldTimer();
+    const press = holdFrom;
+    if (!press || press.id !== e.pointerId || heldRate !== null) return;
+    const dy = press.y - e.clientY;
+    const dx = e.clientX - press.x;
+    if (!press.dragging) {
+      if (Math.hypot(dx, dy) <= HOLD_SLOP_PX) return;
+      window.clearTimeout(holdTimer);
+      if (press.volume === null || press.height <= 0 || Math.abs(dy) <= Math.abs(dx)) return endHold();
+      try { touchVolume.setPointerCapture(e.pointerId); } catch { return endHold(); }
+      press.dragging = true;
+      lastTap = 0;
+      window.clearTimeout(tapTimer);
+    }
+    if (press.volume === null) return;
+    if (!canGesture() || touchVolume.hidden) return endHold();
+    const value = Math.round(Math.max(0, Math.min(1, press.volume + dy / press.height)) * 100) / 100;
+    // Some mobile browsers ignore or reject volume writes. Do not unmute if the adjustment failed.
+    const previous = video.volume;
+    try { if (value !== previous) video.volume = value; } catch { /* Check the actual level below. */ }
+    if (Math.abs(video.volume - value) > 0.005) {
+      press.volume = null;
+      ratePill.textContent = "Use your device volume buttons";
+    } else {
+      if (value === 0) video.muted = true;
+      else if (value > previous) video.muted = false;
+      ratePill.textContent = (video.muted ? "Muted · " : "Volume ") + Math.round(video.volume * 100) + "%";
+    }
+    ratePill.hidden = false;
   };
+  const releasePointer = (e: PointerEvent) => {
+    if (holdFrom && e.pointerId === holdFrom.id) endHold();
+  };
+  const focusChanged = (e: FocusEvent) => { if (e.target !== stage) endHold(); };
   stage.addEventListener("pointerdown", onHoldDown);
   stage.addEventListener("pointermove", onHoldMove);
-  stage.addEventListener("pointerup", endHold);
-  stage.addEventListener("pointercancel", endHold);
-  stage.addEventListener("lostpointercapture", endHold);
+  stage.addEventListener("pointerleave", (e) => {
+    if (heldRate === null && !holdFrom?.dragging) releasePointer(e);
+  });
+  stage.addEventListener("pointerup", releasePointer);
+  stage.addEventListener("pointercancel", releasePointer);
+  stage.addEventListener("lostpointercapture", releasePointer);
+  const stopEvents = ["ended", "emptied", "error", "loadstart", "seeking", "waiting"];
+  for (const event of stopEvents) video.addEventListener(event, endHold);
+  document.addEventListener("keyup", releaseKey, true);
+  document.addEventListener("focusin", focusChanged);
+  document.addEventListener("visibilitychange", endHold);
+  window.addEventListener?.("blur", endHold);
+  window.addEventListener?.("pagehide", endHold);
 
   // ---- wheel ----
   // Over the picture or the bar, the wheel seeks by the skip step (up is forward), and Shift and the wheel change
@@ -1690,6 +1753,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     gamepadTarget,
     gamepad,
     isPrompting: stillWatching.isPrompting,
+    holdKey,
     stepSpeed,
     seekKey: keys.press,
     setHls(next: Hls | null) {
@@ -1753,6 +1817,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       host.removeEventListener("pointerdown", noteStillHere);
       document.removeEventListener("keydown", noteStillHere);
       endHold();
+      for (const event of stopEvents) video.removeEventListener(event, endHold);
+      document.removeEventListener("keyup", releaseKey, true);
+      document.removeEventListener("focusin", focusChanged);
+      document.removeEventListener("visibilitychange", endHold);
+      window.removeEventListener?.("blur", endHold);
+      window.removeEventListener?.("pagehide", endHold);
       offSpeed();
       offMoments?.();
       if (moments) {

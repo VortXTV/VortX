@@ -326,7 +326,7 @@ function metadataSection(mdblistKey: string, tmdbKey: string): string {
 }
 
 /** The Playback fields the screen shows beyond the first four arguments. */
-type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "trailerLanguage" | "autoSkipDelaySeconds"
+type PlaybackRowFields = Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "verticalSwipes" | "trailerLanguage" | "autoSkipDelaySeconds"
   | "stillWatchingPrompt" | "stillWatchingAfterEpisodes">;
 
 function playbackSection(
@@ -376,7 +376,7 @@ function playbackSection(
 
 /** The player controls rows: the time label beside the progress bar, the clock and the hold speed. These stay on
  *  this device (the apps keep the same values under vortx.player.*). */
-function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed">): string {
+function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "holdSpeed" | "verticalSwipes">): string {
   const modes: { value: TimeLabelMode; label: string }[] = [
     { value: "total", label: TIME_LABEL_COPY.MODE_TOTAL },
     { value: "remaining", label: TIME_LABEL_COPY.MODE_REMAINING },
@@ -395,7 +395,9 @@ function playerTimeRows(player: Pick<Settings, "timeLabelMode" | "showClock" | "
   return (
     row(TIME_LABEL_COPY.SETTING_TIME_LABEL, mode, TIME_LABEL_COPY.SETTING_TIME_LABEL_DESCRIPTION) +
     row(TIME_LABEL_COPY.SETTING_CLOCK, toggle("toggle-player-clock", player.showClock), TIME_LABEL_COPY.SETTING_CLOCK_DESCRIPTION) +
-    row(TIME_LABEL_COPY.SETTING_HOLD_SPEED, speed, TIME_LABEL_COPY.SETTING_HOLD_SPEED_DESCRIPTION)
+    row(TIME_LABEL_COPY.SETTING_HOLD_SPEED, speed, TIME_LABEL_COPY.SETTING_HOLD_SPEED_DESCRIPTION + " Hold H on a keyboard for the same effect.") +
+    row("Swipe to change volume", toggle("toggle-vertical-swipes", player.verticalSwipes),
+      "Swipe up or down on the right half of the picture. Some browsers require the device volume buttons.")
   );
 }
 
@@ -890,6 +892,8 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       return commit({ timeLabelMode: parseTimeLabelMode(d.mode) });
     case "toggle-player-clock":
       return commit({ showClock: !getSettings().showClock });
+    case "toggle-vertical-swipes":
+      return commit({ verticalSwipes: !getSettings().verticalSwipes });
     case "set-hold-speed":
       return commit({ holdSpeed: parseHoldSpeed(Number(d.speed)) });
     case "toggle-sub-only-preferred":

@@ -165,14 +165,29 @@ test("pressing the rows stores a parsed mode, flips the clock and stores a liste
     assert.equal(click({ dataset: { action: "set-time-label", mode: "endsAt" } }), true);
     assert.equal(click({ dataset: { action: "set-time-label", mode: "bogus" } }), true);
     assert.equal(click({ dataset: { action: "toggle-player-clock" } }), true);
+    assert.equal(click({ dataset: { action: "toggle-vertical-swipes" } }), true);
     assert.equal(click({ dataset: { action: "set-hold-speed", speed: "2.5" } }), true);
     assert.equal(click({ dataset: { action: "set-hold-speed", speed: "9" } }), true);
     assert.deepEqual(commits, [
       { timeLabelMode: "endsAt" },
       { timeLabelMode: "total" },
       { showClock: !clock },
+      { verticalSwipes: true },
       { holdSpeed: 2.5 },
       { holdSpeed: 2 },
     ]);
   }
+});
+
+test("vertical volume swipes are local, explicitly enabled, and offered with the hold key hint", () => {
+  const base = getSettings();
+  assert.equal(base.verticalSwipes, false);
+  assert.equal(canonicalizeSettings({ ...base, verticalSwipes: "true" }).verticalSwipes, false);
+  const enabled = canonicalizeSettings({ ...base, verticalSwipes: true });
+  assert.equal(enabled.verticalSwipes, true);
+  assert.doesNotMatch(JSON.stringify(mergeWebappSettingsIntoProfile({}, enabled)), /verticalSwipes/);
+  const rows = playbackSection(false, 10, 0, true, enabled);
+  assert.match(rowOf(rows, "Swipe to change volume"), /data-action="toggle-vertical-swipes"/);
+  assert.match(rowOf(rows, "Swipe to change volume"), /aria-checked="true"/);
+  assert.match(rowOf(rows, label.TIME_LABEL_COPY.SETTING_HOLD_SPEED), /Hold H/);
 });

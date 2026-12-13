@@ -2467,6 +2467,8 @@ video::cue {
   -webkit-user-select: none;
   font-size: 0.95rem;
 }
+/* Claim vertical drags only over the right half of the picture. Menus keep native scrolling. */
+.pl-touch-volume { position: absolute; inset: 0 0 0 50%; z-index: -1; touch-action: pan-x pinch-zoom; }
 .pl-toptint, .pl-bottomtint {
   position: absolute;
   left: 0;
