@@ -399,6 +399,30 @@ test("range and codec filters narrow the list only, count each choice, and reset
   });
 });
 
+test("with one add-on chosen, the range and codec choices count only that add-on's sources", async () => {
+  await withSettings({}, async () => {
+    fixture(movie, async () => [titled("a", ["Film 2160p DV HEVC", "Film 2160p DV x265"]), titled("b", ["Film 1080p x264", "Film 720p x264"])]);
+    const host = new Element();
+    await openDetail(host, [], "movie", "tt1"); await flush();
+    await action("toggle-sources");
+    await action("filter", { base: "b" });
+    await action("quick-menu", { menu: "range" });
+    for (const option of ["All ranges (2)", "Unknown (2)"]) assert.ok(host.innerHTML.includes(`>${option}</button>`), option);
+    assert.doesNotMatch(host.innerHTML, />Dolby Vision \(/, "a range the chosen add-on does not have is left out");
+    await action("quick-menu", { menu: "codec" });
+    for (const option of ["All codecs (2)", "AVC / H.264 (2)"]) assert.ok(host.innerHTML.includes(`>${option}</button>`), option);
+    assert.doesNotMatch(host.innerHTML, />HEVC \/ H\.265 \(/);
+    assert.match(host.innerHTML, /data-action="filter" data-base="">All \(4\)</, "the add-on chips still count every add-on");
+    assert.match(host.innerHTML, /data-base="a">a \(2\)</);
+
+    await action("filter", { base: "" });
+    await action("quick-menu", { menu: "range" });
+    for (const option of ["All ranges (4)", "Dolby Vision (2)", "Unknown (2)"]) {
+      assert.ok(host.innerHTML.includes(`>${option}</button>`), `${option} with every add-on`);
+    }
+  });
+});
+
 test("a list filter is kept across a refresh and cleared for the next episode", async () => {
   await withSettings({}, async () => {
     fixture(() => series, async (id) => [titled("a", [`${id} 2160p DV`, `${id} 1080p`])]);
