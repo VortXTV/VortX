@@ -72,6 +72,9 @@ object RemoteConfig {
         val revokeLocal = snapshot.isFeatureOn("protectedUsenetControl", false) &&
             !next.isFeatureOn("protectedUsenetControl", false)
         snapshot = next
+        com.vortx.android.engine.ServerEditionTrial.local.policy(
+            next.isFeatureOn(com.vortx.android.engine.ServerEditionTrial.FLAG, true)
+        )
         if (!next.isFeatureOn(com.vortx.android.usenet.RepairOptIn.FLAG, true))
             com.vortx.android.usenet.RepairOptIn.local.revoke()
         if (revokeLocal) com.vortx.android.engine.VortxServer.protectedRuntime?.invalidate()

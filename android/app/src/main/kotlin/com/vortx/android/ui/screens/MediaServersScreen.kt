@@ -1,5 +1,6 @@
 package com.vortx.android.ui.screens
 
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
@@ -16,6 +18,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -30,14 +33,24 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.vortx.android.R
+import com.vortx.android.VortXApplication
+import com.vortx.android.engine.ServerEditionTrial
+import com.vortx.android.mediaserver.serverProfileEligible
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.mediaserver.MediaServerAuthException
 import com.vortx.android.mediaserver.serverSignInMessage
 import com.vortx.android.mediaserver.MediaServerAuthResult
@@ -59,13 +72,17 @@ import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.theme.VortXIcons
+import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
+import com.vortx.android.ui.theme.vortxGlassRow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import java.util.UUID
 
 /// Settings > Media servers: connect and manage the user's own Plex, Jellyfin, and Emby servers so a title
@@ -156,6 +173,10 @@ private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, o
                 Text(it, style = VortXTheme.type.label.copy(color = VortXTheme.colors.danger))
             }
 
+            if (adding == null && servers.any { !it.needsReauth && it.id !in refused }) {
+                ServerEditionSwitch(viewer, boundary)
+            }
+
             servers.forEach { record ->
                 ServerCard(
                     record = record,
@@ -204,6 +225,67 @@ private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, o
                 AddSection(hasServers = servers.isNotEmpty(), onPick = { adding = it })
             }
         }
+    }
+}
+
+// Retain no screen, server record, credential or native session. The resolver can run under its
+// own monitor, so check only published state there. The settings click also checks viewer.current().
+private fun serverEditionPermission(
+    app: VortXApplication, viewer: ServerSettingsViewer, boundary: Long, mount: WeakReference<Any>,
+): (String?) -> Boolean = proof@{ requested ->
+    val store = ProfileStore.sharedOrNull() ?: return@proof false
+    val roster = store.pickerRoster.value ?: return@proof false
+    val active = store.active ?: return@proof false
+    (requested == null || requested == active.id) &&
+        serverProfileEligible(active, store.needsPicker || roster.needsSelection) &&
+        store.profiles === roster.profiles && active.id == roster.activeID && roster.mount === mount.get() &&
+        app.nativeStreamingAccounts().isPickerMountCurrent(roster.mount, roster.account) &&
+        app.syncManager?.sessionOwnerPresentation?.value == roster.account &&
+        MediaServerRepository.configurationBoundary.value == boundary &&
+        viewer.matches(PlaybackOwnerEpoch.capture(), store.preparedPlaybackAccess) && store.pickerRoster.value === roster
+}
+
+@Composable
+private fun ServerEditionSwitch(viewer: ServerSettingsViewer, boundary: Long) {
+    val app = LocalContext.current.applicationContext as? VortXApplication ?: return
+    val mount = ProfileStore.sharedOrNull()?.pickerRoster?.value?.mount ?: return
+    val permission = remember(viewer, boundary, mount) {
+        serverEditionPermission(app, viewer, boundary, WeakReference(mount))
+    }
+    val trial = ServerEditionTrial.local
+    // Capture the rendered identity. A queued click must not read a newer choice from the delegate.
+    val expected = trial.state.collectAsState().value
+    val checked = trial.checked(expected)
+    val enabled = expected.available && permission(null)
+    val scope = rememberCoroutineScope()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var focused by remember { mutableStateOf(false) }
+    val colors = VortXTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .vortxGlassRow(focused = focused)
+            .then(if (focused) Modifier.border(2.dp, colors.accent, VortXShapes.card) else Modifier)
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch) { next ->
+                if (scope.isActive && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                    viewer.current() && permission(null)) {
+                    trial.change(expected, if (next) permission else null)
+                }
+            }
+            .padding(VortXTheme.spacing.md),
+        horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.server_edition_resume_title), style = VortXTheme.type.cardTitle)
+            Text(
+                stringResource(if (expected.available) R.string.server_edition_resume_detail
+                    else R.string.server_edition_resume_unavailable),
+                style = VortXTheme.type.label.copy(color = colors.textSecondary),
+            )
+        }
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 
