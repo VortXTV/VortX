@@ -43,6 +43,7 @@ internal object NzbIndexerTestCopy {
         NzbIndexerTestOutcome.NotNewznab -> R.string.usenet_test_not_newznab
         is NzbIndexerTestOutcome.ServerTrouble -> R.string.usenet_test_server_trouble
         is NzbIndexerTestOutcome.UnexpectedAnswer -> R.string.usenet_test_unexpected_answer
+        is NzbIndexerTestOutcome.Blocked -> R.string.usenet_test_blocked
         NzbIndexerTestOutcome.Unreachable -> R.string.usenet_test_unreachable
         NzbIndexerTestOutcome.TimedOut -> R.string.usenet_test_timed_out
         NzbIndexerTestOutcome.Insecure -> R.string.usenet_test_insecure

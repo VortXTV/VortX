@@ -24,8 +24,10 @@ import kotlinx.coroutines.withContext
  *  2. a one-item search (`t=search&limit=1`) proves the API key, because most indexers answer caps without one.
  *     When caps is not offered or fails, this search alone decides.
  * Only fixed Newznab codes and HTTP statuses reach the user (100 to 102 and 910 are key or account problems, 500
- * and 501 are limits, as for playback refusals); the indexer's description text never does. The key and the
- * request URLs are never logged.
+ * and 501 are limits, as for playback refusals); the indexer's description text never does. HTTP 401 or 403 means
+ * the key only when the answer is empty or a Newznab document: a web page in its place (a firewall, VPN or region
+ * block) is a blocked connection, so nobody re-copies a key that works. The key and the request URLs are never
+ * logged.
  */
 internal class NzbIndexerConnectionTest(
     private val transport: NzbTestTransport = UrlConnectionNzbTestTransport,
@@ -72,6 +74,8 @@ internal class NzbIndexerConnectionTest(
         data object Releases : Answer
         data class Refusal(val code: Int) : Answer
         data class Http(val status: Int) : Answer
+        /** HTTP 401 or 403 with a body that is neither empty nor Newznab: something in front of the indexer said no. */
+        data class Blocked(val status: Int) : Answer
         data object NotNewznab : Answer
         data class Transport(val failure: NzbTestFailure) : Answer
     }
@@ -97,12 +101,18 @@ internal class NzbIndexerConnectionTest(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                if (succeeded) Answer.NotNewznab else Answer.Http(reply.code)
+                when {
+                    succeeded -> Answer.NotNewznab
+                    (reply.code == 401 || reply.code == 403) && !reply.body.isBlank() -> Answer.Blocked(reply.code)
+                    else -> Answer.Http(reply.code)
+                }
             }
         }
     }
 
-    /** Answers that settle the test wherever they appear: key and account refusals, limits, transport failures. */
+    private fun ByteArray.isBlank(): Boolean = all { it == 0x20.toByte() || it == 0x09.toByte() || it == 0x0A.toByte() || it == 0x0D.toByte() }
+
+    /** Answers that settle the test wherever they appear: key and account refusals, blocks, limits, transport failures. */
     private fun settled(answer: Answer): NzbIndexerTestOutcome? = when (answer) {
         is Answer.Refusal -> when (answer.code) {
             100 -> NzbIndexerTestOutcome.Refused(NzbIndexerRefusal.Key)
@@ -118,6 +128,7 @@ internal class NzbIndexerConnectionTest(
             429 -> NzbIndexerTestOutcome.Refused(NzbIndexerRefusal.RequestLimit)
             else -> null
         }
+        is Answer.Blocked -> NzbIndexerTestOutcome.Blocked(answer.status)
         is Answer.Transport -> when (answer.failure) {
             NzbTestFailure.TIMED_OUT -> NzbIndexerTestOutcome.TimedOut
             NzbTestFailure.INSECURE -> NzbIndexerTestOutcome.Insecure
@@ -139,7 +150,7 @@ internal class NzbIndexerConnectionTest(
                 capabilities != null -> NzbIndexerTestOutcome.UnexpectedAnswer(search.status)
                 else -> NzbIndexerTestOutcome.NotNewznab
             }
-            is Answer.Capabilities, Answer.NotNewznab, is Answer.Transport -> NzbIndexerTestOutcome.NotNewznab
+            is Answer.Capabilities, Answer.NotNewznab, is Answer.Transport, is Answer.Blocked -> NzbIndexerTestOutcome.NotNewznab
         }
 
     internal companion object {
@@ -214,6 +225,7 @@ internal sealed interface NzbIndexerTestOutcome {
     data object NotNewznab : NzbIndexerTestOutcome { override val key get() = "notNewznab" }
     data class ServerTrouble(override val status: Int) : NzbIndexerTestOutcome { override val key get() = "serverTrouble" }
     data class UnexpectedAnswer(override val status: Int) : NzbIndexerTestOutcome { override val key get() = "unexpectedAnswer" }
+    data class Blocked(override val status: Int) : NzbIndexerTestOutcome { override val key get() = "blocked" }
     data object Unreachable : NzbIndexerTestOutcome { override val key get() = "unreachable" }
     data object TimedOut : NzbIndexerTestOutcome { override val key get() = "timedOut" }
     data object Insecure : NzbIndexerTestOutcome { override val key get() = "insecure" }

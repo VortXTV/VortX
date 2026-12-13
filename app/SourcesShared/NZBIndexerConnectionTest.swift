@@ -9,8 +9,10 @@ import Foundation
 ///   2. a one-item search (`t=search&limit=1`): proves the API key, because most indexers answer caps without
 ///      one. When caps is not offered or fails, this search alone decides.
 /// Only fixed Newznab codes and HTTP statuses reach the user (100 to 102 and 910 are key or account problems,
-/// 500 and 501 are limits, as in UsenetFailureMessage); the indexer's own description text never does. The key
-/// and the request URLs are never logged.
+/// 500 and 501 are limits, as in UsenetFailureMessage); the indexer's own description text never does. HTTP 401
+/// or 403 means the key only when the answer is empty or a Newznab document: a web page in its place (a firewall,
+/// VPN or region block) is a blocked connection, so nobody re-copies a key that works. The key and the request
+/// URLs are never logged.
 enum NZBIndexerConnectionTest {
     static let timeout: TimeInterval = 20
     static let buttonTitle = "Test connection"
@@ -37,6 +39,7 @@ enum NZBIndexerConnectionTest {
         case notNewznab
         case serverTrouble(status: Int)
         case unexpectedAnswer(status: Int)
+        case blocked(status: Int)
         case unreachable, timedOut, insecure, redirected
         case invalidAddress, missingKey
 
@@ -58,6 +61,7 @@ enum NZBIndexerConnectionTest {
             case .notNewznab: return "notNewznab"
             case .serverTrouble: return "serverTrouble"
             case .unexpectedAnswer: return "unexpectedAnswer"
+            case .blocked: return "blocked"
             case .unreachable: return "unreachable"
             case .timedOut: return "timedOut"
             case .insecure: return "insecure"
@@ -74,7 +78,7 @@ enum NZBIndexerConnectionTest {
         }
         var status: Int? {
             switch self {
-            case .serverTrouble(let status), .unexpectedAnswer(let status): return status
+            case .serverTrouble(let status), .unexpectedAnswer(let status), .blocked(let status): return status
             default: return nil
             }
         }
@@ -155,6 +159,8 @@ enum NZBIndexerConnectionTest {
         case releases
         case refusal(code: Int)
         case http(status: Int)
+        /// HTTP 401 or 403 with a body that is neither empty nor Newznab: something in front of the indexer said no.
+        case blocked(status: Int)
         case notNewznab
         case transport(TransportFailure)
 
@@ -183,12 +189,17 @@ enum NZBIndexerConnectionTest {
             } catch NZBIndexerClient.Failure.api(let code) {
                 return .refusal(code: code)
             } catch {
-                return succeeded ? .notNewznab : .http(status: status)
+                if succeeded { return .notNewznab }
+                if status == 401 || status == 403, !isBlank(body) { return .blocked(status: status) }
+                return .http(status: status)
             }
         }
     }
 
-    /// Answers that settle the test wherever they appear: key and account refusals, limits, and transport failures.
+    private static func isBlank(_ body: Data) -> Bool { body.allSatisfy { [0x20, 0x09, 0x0A, 0x0D].contains($0) } }
+
+    /// Answers that settle the test wherever they appear: key and account refusals, blocks, limits, and transport
+    /// failures.
     private static func settled(_ answer: Answer) -> Outcome? {
         switch answer {
         case .refusal(code: 100), .http(status: 401), .http(status: 403): return .refused(.key)
@@ -197,6 +208,7 @@ enum NZBIndexerConnectionTest {
         case .refusal(code: 910): return .refused(.apiDisabled)
         case .refusal(code: 500), .http(status: 429): return .refused(.requestLimit)
         case .refusal(code: 501): return .refused(.downloadLimit)
+        case .blocked(let status): return .blocked(status: status)
         case .transport(.timedOut): return .timedOut
         case .transport(.insecure): return .insecure
         case .transport(.redirected): return .redirected
@@ -219,7 +231,7 @@ enum NZBIndexerConnectionTest {
         case .http(let status):
             if capabilities != nil { return .unexpectedAnswer(status: status) }
             return .notNewznab
-        case .capabilities, .notNewznab, .transport:
+        case .capabilities, .notNewznab, .transport, .blocked:
             return .notNewznab
         }
     }
@@ -246,6 +258,9 @@ enum NZBIndexerConnectionTest {
         case .serverTrouble(let status): return "The indexer is having trouble right now (error \(status)). Try again later."
         case .unexpectedAnswer(let status):
             return "The indexer gave an unexpected answer (error \(status)). Check the address, or try again later."
+        case .blocked(let status):
+            return "The indexer's site turned this connection away (error \(status)). Check the address and API key."
+                + " A VPN or network filter can also cause this."
         case .unreachable: return "Couldn't reach this indexer. Check the address and your internet connection."
         case .timedOut: return "The indexer took too long to answer. Try again in a moment."
         case .insecure: return "Couldn't make a secure connection to this indexer. Check the address."

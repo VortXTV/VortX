@@ -20,6 +20,7 @@
     <string name="usenet_test_not_newznab">Something answered at this address, but it isn\'t a Newznab API. Check the address; it usually ends in /api.</string>
     <string name="usenet_test_server_trouble">The indexer is having trouble right now (error %1$d). Try again later.</string>
     <string name="usenet_test_unexpected_answer">The indexer gave an unexpected answer (error %1$d). Check the address, or try again later.</string>
+    <string name="usenet_test_blocked">The indexer\'s site turned this connection away (error %1$d). Check the address and API key. A VPN or network filter can also cause this.</string>
     <string name="usenet_test_unreachable">Couldn\'t reach this indexer. Check the address and your internet connection.</string>
     <string name="usenet_test_timed_out">The indexer took too long to answer. Try again in a moment.</string>
     <string name="usenet_test_insecure">Couldn\'t make a secure connection to this indexer. Check the address.</string>
