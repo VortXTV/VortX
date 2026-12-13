@@ -12,8 +12,11 @@ import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.debrid.ProviderRenewal
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.debrid.TorBoxWaitShownOnRow
+import com.vortx.android.debrid.captureProviderGesture
+import com.vortx.android.debrid.withProviderPlay
 import com.vortx.android.catalog.DetailMetaRecoveryPolicy
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
@@ -97,6 +100,7 @@ private data class RandomEpisodePlayTarget(
     val access: RandomEpisodeAccess,
     val detail: MetaDetail,
     val episode: Episode,
+    val providerGesture: () -> Boolean,
 )
 
 internal data class EpisodeSwitchRollbackTarget(val episodeId: String?, val season: Int?)
@@ -229,7 +233,7 @@ internal class PlaybackResolveFence {
 
     var attemptGeneration = 0L
         private set
-    private var activeLease: Lease? = null
+    @Volatile private var activeLease: Lease? = null
 
     fun begin(request: SourceRequestFence.Token, admission: () -> Boolean = { true }): Lease =
         Lease(request, ++attemptGeneration, admission).also { activeLease = it }
@@ -482,6 +486,11 @@ internal fun nativeDebridResumeRef(
     )
 }
 
+internal suspend fun <T> resolvePlaybackChoice(
+    isCurrent: (() -> Boolean)?,
+    resolve: suspend () -> T,
+): T = if (isCurrent == null) resolve() else withProviderPlay(isCurrent = isCurrent) { resolve() }
+
 internal suspend fun <T> ownerBoundResult(
     expectedOwner: DebridOwnerToken?,
     currentOwner: () -> DebridOwnerToken?,
@@ -519,7 +528,7 @@ internal fun detailSourceAudioLanguages(
 
 /** Session-only language intent. It never mutates the detail filter or persisted global preferences. */
 internal class PlaybackBingeAudioPreference {
-    var revision: Long = 0L
+    @Volatile var revision: Long = 0L
         private set
     var language: String? = null
         private set
@@ -773,6 +782,7 @@ class DetailViewModel(
     /// quality signature + bingeGroup into the NEXT episode's pick (the ranking's continuity/binge
     /// bonuses: same release family, no quality jump mid-binge). Never read outside auto-advance.
     @Volatile private var lastPlayedSource: StreamSource? = null
+    private var lastProviderRenewal: ProviderRenewal? = null
 
     // An automatic first pick may not have a manually saved release. Follow the accepted playback.
     // [continuation] marks an in-player binge continuation, the only playback the decoded check judges.
@@ -802,7 +812,7 @@ class DetailViewModel(
         currentEpisodeId = { _selectedEpisodeId.value },
     )
     internal val randomEpisodePickState get() = randomEpisodePicker.state
-    private var randomEpisodePlayLease: RandomEpisodePlaybackLease<RandomEpisodeAccess>? = null
+    @Volatile private var randomEpisodePlayLease: RandomEpisodePlaybackLease<RandomEpisodeAccess>? = null
 
     private fun currentRandomEpisodeAccess(): RandomEpisodeAccess? {
         val store = ProfileStore.sharedOrNull() ?: return null
@@ -865,6 +875,7 @@ class DetailViewModel(
     }
 
     internal fun playRandomEpisode() {
+        val gesture = captureProviderGesture()
         randomEpisodePicker.forAction { detail, episode, access ->
             if (currentRandomEpisodeAccess() != access) return@forAction
             retireRandomEpisodePlayback()
@@ -876,7 +887,7 @@ class DetailViewModel(
             // Explicit Play is independent of the optional Smart Source Selection setting. A fresh
             // normal source request also handles an already-selected episode without stale rows.
             pendingAutoPick = true
-            startSourceLoad(episode.id, randomPlay = RandomEpisodePlayTarget(access, detail, episode))
+            startSourceLoad(episode.id, randomPlay = RandomEpisodePlayTarget(access, detail, episode, gesture))
         }
     }
 
@@ -1185,7 +1196,10 @@ class DetailViewModel(
         sourceSelectionRevision = DetailSourceSelectionRevision(token.generation, _sourceAudioLanguageHint.value)
         // Install the witness before launch: an immediate cached source update may not suspend.
         randomEpisodePlayLease = randomPlay?.let {
-            RandomEpisodePlaybackLease(it.access, it.detail.id, it.detail.type, it.episode, token)
+            RandomEpisodePlaybackLease(it.access, it.detail.id, it.detail.type, it.episode, token,
+                providerPlay = providerPlayAdmission(true, debridKeys.ownerToken()) {
+                    it.providerGesture() && sourceRequestFence.accepts(token, sourceSticky.currentProfileId())
+                })
         }
         sourceSettlement.value = EpisodeSourceSettlement(token)
         sourceLoadJob?.cancel()
@@ -1219,6 +1233,7 @@ class DetailViewModel(
                     !preserveAudioIntent || StreamRanking.admitsBingeSource(candidate, sticky, keepsInstantSource(), allowDebridResolution = true)
                 }
                 if (best != null) playAutomatically(best, preserveAudioIntent = preserveAudioIntent,
+                    randomPlay = if (hint == null) randomEpisodePlayLease?.takeProviderPlay(request) else null,
                     bingeQualityFloor = sticky?.resolution,
                     fallbacks = if (preserveAudioIntent && keepsInstantSource()) bingeFallbacks(current?.groups.orEmpty(), hint, sticky,
                         lastCtx?.prefs ?: playbackSourcePreferences()) else emptyList())
@@ -1298,7 +1313,13 @@ class DetailViewModel(
             retireRejectedPlaybackResolve(lease)
             return false
         }
+        if (state is Playback.Ready && !state.playable.providerIsCurrent()) {
+            state.playable.playbackLease?.close()
+            retireRejectedPlaybackResolve(lease)
+            return false
+        }
         // Ready outlives the resolver fence: preserve its immutable admission through screen handoff.
+        lastProviderRenewal = (state as? Playback.Ready)?.playable?.providerRenewal
         _playback.value = if (state is Playback.Ready) state.copy(
             admission = lease.readyAdmission(
                 sourceIsCurrent = { sourceRequestFence.accepts(it, sourceSticky.currentProfileId()) },
@@ -1362,6 +1383,7 @@ class DetailViewModel(
         resumeRef = null
         lastCtx = null
         lastPlayedSource = null
+        lastProviderRenewal = null
         bingeAnchor = null
         pendingAutoPick = false
         pendingAdvanceHint = null
@@ -1540,6 +1562,7 @@ class DetailViewModel(
                             "peer=${pick?.let(StreamRanking::isPeerToPeer) ?: "-"}")
                         when {
                             pick != null -> playAutomatically(pick, preserveAudioIntent = hint != null,
+                                randomPlay = if (hint == null) randomEpisodePlayLease?.takeProviderPlay(request) else null,
                                 bingeQualityFloor = if (hint != null) sticky?.resolution else null,
                                 fallbacks = if (hint != null && ctx.keepInstantSource)
                                     bingeFallbacks(rankedGroups, hint, sticky, ctx.prefs) else emptyList())
@@ -1902,6 +1925,8 @@ class DetailViewModel(
     private fun playAutomatically(source: StreamSource, startPositionOverrideMs: Long? = null,
                                   preserveAudioIntent: Boolean = false, bingeQualityFloor: Int? = null,
                                   fallbacks: List<StreamSource> = emptyList(),
+                                  providerRetry: ProviderRenewal? = null,
+                                  randomPlay: (() -> Boolean)? = null,
                                   preparedAdmission: ((SeriesSourceSticky.WatchedClass?) -> Boolean)? = null) {
         val randomLease = randomEpisodePlayLease
         if (randomLease != null && !acceptsRandomEpisodePlayback(randomLease)) {
@@ -1910,7 +1935,7 @@ class DetailViewModel(
         }
         play(source, manualPick = false, startPositionOverrideMs = startPositionOverrideMs,
             freshPlayback = !preserveAudioIntent, bingeQualityFloor = bingeQualityFloor, fallbacks = fallbacks,
-            preparedAdmission = preparedAdmission)
+            providerRetry = providerRetry, randomPlay = randomPlay, preparedAdmission = preparedAdmission)
     }
 
     private fun play(
@@ -1921,6 +1946,8 @@ class DetailViewModel(
         bingeQualityFloor: Int? = null,
         // The ranked rows behind an automatic binge pick, tried when the binge transport refuses its hash.
         fallbacks: List<StreamSource> = emptyList(),
+        providerRetry: ProviderRenewal? = null,
+        randomPlay: (() -> Boolean)? = null,
         preparedAdmission: ((SeriesSourceSticky.WatchedClass?) -> Boolean)? = null,
     ) {
         if (!isRouteAdmissionCurrent()) {
@@ -1955,7 +1982,11 @@ class DetailViewModel(
             (randomAdmission == null || acceptsRandomEpisodePlayback(randomAdmission)) &&
                 preparedAdmission?.invoke(publishedClass) != false
         }
-        playbackResolveJob = viewModelScope.launch {
+        val playAdmission = providerPlayAdmission(manualPick, actionOwner) { canPublishPlaybackResolve(resolveLease) }
+            ?: randomPlay?.takeIf { randomAdmission != null }?.let { grant ->
+                { grant() && canPublishPlaybackResolve(resolveLease) }
+            }
+        playbackResolveJob = viewModelScope.launch(providerRetry ?: kotlin.coroutines.EmptyCoroutineContext) {
             if (!canPublishPlaybackResolve(resolveLease)) {
                 retireRejectedPlaybackResolve(resolveLease)
                 return@launch
@@ -1965,8 +1996,10 @@ class DetailViewModel(
             val (chosen, result) = withBingeTransport(instantOnly) {
                 BingeCandidates.firstPlayable(candidates, instantOnly) { candidate ->
                     // Only the tapped row carries the manual permission; a fallback row resolves as an automatic pick.
-                    if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)
-                    else resolveForOwner(candidate, episode, actionOwner)
+                    resolvePlaybackChoice(playAdmission.takeIf { candidate === source }) {
+                        if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick)
+                        else resolveForOwner(candidate, episode, actionOwner)
+                    }
                 }
             } ?: (source to Result.failure(IllegalStateException("Could not start this source.")))
             if (!canPublishPlaybackResolve(resolveLease)) {
@@ -2027,7 +2060,10 @@ class DetailViewModel(
      * accepts the exact outer-session/request token. A failed or stale resolve therefore cannot dismiss or poison
      * the healthy playback session underneath it.
      */
-    suspend fun resolveSourceSwitch(source: StreamSource): Result<PlayerSourceSwitchResolution> {
+    suspend fun resolveSourceSwitch(
+        source: StreamSource,
+        switchIsCurrent: (() -> Boolean)? = null,
+    ): Result<PlayerSourceSwitchResolution> {
         if (_playback.value is Playback.Resolving) return Result.failure(IllegalStateException())
         val request = sourceRequestFence.currentToken() ?: return Result.failure(IllegalStateException())
         if (!sourceRequestFence.accepts(request, sourceSticky.currentProfileId())) {
@@ -2037,7 +2073,11 @@ class DetailViewModel(
         val episode = currentModelEpisode()
         val actionOwner = debridKeys.ownerToken()
         val ref = currentMediaRef()
-        val result = resolveForOwner(source, episode, actionOwner)
+        val playAdmission = providerPlayAdmission(switchIsCurrent != null, actionOwner) {
+            switchIsCurrent?.invoke() == true && sourceSwitchCommitGate.isValid() &&
+                sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
+        }
+        val result = resolvePlaybackChoice(playAdmission) { resolveForOwner(source, episode, actionOwner) }
         if (
             !isActionOwnerCurrent(actionOwner) ||
             !sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
@@ -2070,6 +2110,7 @@ class DetailViewModel(
                     // published next-episode warm must not override that choice (phone or TV).
                     invalidateWarmNextSource()
                     lastPlayedSource = source
+                    lastProviderRenewal = resolved.providerRenewal
                     if (!automatic) stickyWrite?.let { sourceSticky.record(it, source.addon, source.bingeGroup, StreamRanking.knownResolution(source)) }
                     rememberWatchedClass(stickyWrite, resolved, explicit = !automatic,
                         continuation = automatic && bingeAnchor?.continuation == true)
@@ -2085,7 +2126,10 @@ class DetailViewModel(
      * [PlayerSourceSwitchResolution]'s commit seam publishes identity only after the player accepts its
      * exact request authority. Mirrors [resolveSourceSwitch], scoped to a new episode target.
      */
-    suspend fun resolveEpisodeSwitch(episodeId: String): Result<PlayerSourceSwitchResolution> {
+    suspend fun resolveEpisodeSwitch(
+        episodeId: String,
+        switchIsCurrent: (() -> Boolean)? = null,
+    ): Result<PlayerSourceSwitchResolution> {
         if (type != MediaType.SERIES || _playback.value is Playback.Resolving) {
             return Result.failure(IllegalStateException())
         }
@@ -2101,6 +2145,7 @@ class DetailViewModel(
         val previousTarget = episodeSwitchRollbackTarget(lastAcceptedEpisodeId, _selectedEpisodeId.value,
             _selectedSeason.value, detail.videos)
         val previousSource = lastPlayedSource
+        val previousRenewal = lastProviderRenewal
         val previousBingeAnchor = bingeAnchor
         val previousAcceptedEpisode = lastAcceptedEpisodeId
         val previousManualEpisode = explicitManualEpisodeId
@@ -2114,6 +2159,12 @@ class DetailViewModel(
         startSourceLoad(target.id)
         val request = sourceRequestFence.currentToken()
             ?: return Result.failure(IllegalStateException())
+        val actionOwner = debridKeys.ownerToken()
+        val playAdmission = providerPlayAdmission(switchIsCurrent != null, actionOwner) {
+            switchIsCurrent?.invoke() == true && sourceSwitchCommitGate.isValid() &&
+                sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+                playbackAudioPreference.revision == audioRevision
+        }
         val selectionLease = EpisodeSwitchSelectionLease(
             request = request,
             targetEpisodeId = target.id,
@@ -2121,6 +2172,7 @@ class DetailViewModel(
             previousSeason = previousTarget.season,
             restoreAcceptedMetadata = {
                 lastPlayedSource = previousSource
+                lastProviderRenewal = previousRenewal
                 bingeAnchor = previousBingeAnchor
                 lastAcceptedEpisodeId = previousAcceptedEpisode
                 explicitManualEpisodeId = previousManualEpisode
@@ -2177,12 +2229,13 @@ class DetailViewModel(
                     IllegalStateException("No playable source for this episode."),
                 )
             }
-            val actionOwner = debridKeys.ownerToken()
             // A lead hash the transport refuses gives way to the next ranked row.
             val picked = budget.candidate(discard = { it?.second?.getOrNull()?.playbackLease?.close() }) {
                 withBingeTransport(instantOnly) {
-                    BingeCandidates.firstPlayable(BingeCandidates.ordered(ranked.first(), ranked), instantOnly) {
-                        resolveForOwner(it, target, actionOwner)
+                    BingeCandidates.firstPlayable(BingeCandidates.ordered(ranked.first(), ranked), instantOnly) { candidate ->
+                        resolvePlaybackChoice(playAdmission.takeIf { candidate === ranked.first() }) {
+                            resolveForOwner(candidate, target, actionOwner)
+                        }
                     }
                 }
             }
@@ -2227,6 +2280,7 @@ class DetailViewModel(
                     },
                     commitAccepted = {
                         lastPlayedSource = source
+                        lastProviderRenewal = resolved.providerRenewal
                         resumeRef = null
                         explicitManualEpisodeId = target.id
                         lastAcceptedEpisodeId = target.id
@@ -2260,6 +2314,7 @@ class DetailViewModel(
         val previousContext = lastCtx
         val previousPublicationId = sourcePublicationBridge.publicationId(sourceRequestFence.currentToken())
         val previousSource = lastPlayedSource
+        val previousRenewal = lastProviderRenewal
         val previousBingeAnchor = bingeAnchor
         val previousAcceptedEpisode = lastAcceptedEpisodeId
         val previousManualEpisode = explicitManualEpisodeId
@@ -2300,6 +2355,7 @@ class DetailViewModel(
                         token, lastPlayedSource?.let { StreamRanking.signature(it) to it.bingeGroup }),
                     sourcePublicationId)
                 lastPlayedSource = prepared.source
+                lastProviderRenewal = prepared.playable.providerRenewal
                 resumeRef = null
                 explicitManualEpisodeId = target.id
                 lastAcceptedEpisodeId = target.id
@@ -2315,6 +2371,7 @@ class DetailViewModel(
                         previousPublicationId)
                     if (previousStreams !is UiState.Success) _streams.value = previousStreams
                     lastPlayedSource = previousSource
+                lastProviderRenewal = previousRenewal
                     bingeAnchor = previousBingeAnchor
                     lastAcceptedEpisodeId = previousAcceptedEpisode
                     explicitManualEpisodeId = previousManualEpisode
@@ -2484,14 +2541,14 @@ class DetailViewModel(
     /// three legs below by not reading [resumeOffsetMs]; nothing engine/account state is written.
     fun playBest(fromStart: Boolean = false) {
         clearRandomEpisodePick()
-        playBest(fromStart, startPositionOverrideMs = linkStartOverrideMs().takeUnless { fromStart })
+        playBest(fromStart, startPositionOverrideMs = linkStartOverrideMs().takeUnless { fromStart }, userPlay = true)
     }
 
     /** A queued Library Play carries its immutable route/profile witness into the real resolver. */
-    internal fun playBestWhen(admission: () -> Boolean) {
+    internal fun playBestWhen(admission: () -> Boolean, userPlay: (() -> Boolean)? = null) {
         clearRandomEpisodePick()
         if (!admission()) return
-        playBest(fromStart = false, startPositionOverrideMs = null, admission = admission)
+        playBest(fromStart = false, startPositionOverrideMs = null, admission = admission, delayedPlay = userPlay)
     }
 
     private fun playBest(
@@ -2499,6 +2556,8 @@ class DetailViewModel(
         startPositionOverrideMs: Long?,
         freshPlayback: Boolean = true,
         admission: () -> Boolean = { true },
+        userPlay: Boolean = false,
+        delayedPlay: (() -> Boolean)? = null,
     ) {
         if (!admission()) return
         if (_playback.value is Playback.Resolving) return
@@ -2516,6 +2575,9 @@ class DetailViewModel(
         val classWrite = if (type == MediaType.SERIES) sourceSticky.capture(id) else null
         playbackResolveJob?.cancel()
         val resolveLease = playbackResolveFence.begin(request, admission)
+        val playAdmission = providerPlayAdmission(userPlay || delayedPlay != null, actionOwner) {
+            canPublishPlaybackResolve(resolveLease) && (userPlay || delayedPlay?.invoke() == true)
+        }
         playbackResolveJob = viewModelScope.launch {
             if (!isActionOwnerCurrent(actionOwner) || !canPublishPlaybackResolve(resolveLease)) {
                 publishPlaybackResolve(resolveLease, Playback.Failed(OWNER_CHANGED_MESSAGE))
@@ -2524,7 +2586,7 @@ class DetailViewModel(
             // Resolve the labeled best through the repository (direct / media-server / debrid). Native sources
             // carry an immutable session/source lease, so a cached fast path cannot manufacture an unowned
             // Playable after an account change.
-            val resolved = resolveForOwner(best, episode, actionOwner)
+            val resolved = resolvePlaybackChoice(playAdmission) { resolveForOwner(best, episode, actionOwner) }
             if (!canPublishPlaybackResolve(resolveLease)) {
                 resolved.getOrNull()?.playbackLease?.close()
                 retireRejectedPlaybackResolve(resolveLease)
@@ -2603,6 +2665,18 @@ class DetailViewModel(
 
     private fun isActionOwnerCurrent(owner: DebridOwnerToken?): Boolean =
         isRouteAdmissionCurrent() && debridKeys.ownerToken() == owner
+
+    // Capture the credentials before any suspension. A later route, owner or key cannot inherit this Play.
+    private fun providerPlayAdmission(
+        deliberate: Boolean,
+        owner: DebridOwnerToken?,
+        current: () -> Boolean,
+    ): (() -> Boolean)? {
+        if (!deliberate || owner == null) return null
+        val revision = debridKeys.currentCredentialRevision()
+        if (revision < 0L) return null
+        return { current() && isActionOwnerCurrent(owner) && debridKeys.currentCredentialRevision() == revision }
+    }
 
     private suspend fun resolveForOwner(
         source: StreamSource,
@@ -3172,9 +3246,10 @@ class DetailViewModel(
         val source = lastPlayedSource ?: return false
         if (sameSourceReresolved) return false
         if (_playback.value is Playback.Resolving) return false
+        val providerRetry = if (source.isTorrent || source.isUsenet) lastProviderRenewal ?: return false else null
         sameSourceReresolved = true
         playAutomatically(source, resumePositionMs, preserveAudioIntent = true,
-            bingeQualityFloor = continuationFloor())
+            providerRetry = providerRetry, bingeQualityFloor = continuationFloor())
         return true
     }
 
@@ -3604,7 +3679,7 @@ sealed interface Playback {
     data object Idle : Playback
     data object Resolving : Playback
     data class Ready(val playable: Playable, val admission: () -> Boolean = { true }) : Playback {
-        fun isAdmitted(): Boolean = runCatching(admission).getOrDefault(false)
+        fun isAdmitted(): Boolean = playable.providerIsCurrent() && runCatching(admission).getOrDefault(false)
     }
     data class Failed(val message: String) : Playback
 }

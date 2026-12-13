@@ -137,7 +137,15 @@ actor ProviderCircuitBreaker {
 }
 struct FixtureStream: Sendable {
     let usenetURLs: [String]
-    let usenetServers: [String]
+    let servers: [String]?
+    var usenetServers: [String] { UsenetStreamValidation.nntpServers(servers) }
+
+    init(usenetURLs: [String], usenetServers: [String], fileIdx: Int?, fileMustInclude: String?) {
+        self.usenetURLs = usenetURLs
+        self.servers = usenetServers
+        self.fileIdx = fileIdx
+        self.fileMustInclude = fileMustInclude
+    }
     let fileIdx: Int?
     let fileMustInclude: String?
     var isUsenet: Bool { !usenetURLs.isEmpty }

@@ -355,12 +355,64 @@ extension UsenetNodeClient {
         let cloudAfterRetirement = await FixtureCloudResolver.shared.calls
         check(retiredFailureResult == nil && cloudBeforeRetirement == cloudAfterRetirement,
               "actual final local error plus owner retirement makes zero cloud calls")
-        let ordinaryFallback = await CoordinatorFixture().resolvedPlaybackRef(for: failureStream)
+        let automatic = await CoordinatorFixture().resolvedPlaybackRef(for: failureStream)
+        let automaticCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        check(automatic == nil && automaticCreate == false, "automatic local fallback must not submit an NZB")
+        let automaticCached = await CoordinatorFixture().resolvedPlaybackRef(
+            for: failureStream, confirmedUsenetURLs: Set(failureStream.usenetURLs))
+        let automaticCachedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        check(automaticCached == nil && automaticCachedCreate == false, "cached label does not authorise an automatic NZB create")
+        let beforeExplicit = await FixtureCloudResolver.shared.calls
+        let ordinaryFallback = await CoordinatorFixture().resolvedPlaybackRef(
+            for: failureStream, permitsUsenetFallbackCreate: true)
         let cloudAfterNormalFallback = await FixtureCloudResolver.shared.calls
-        check(ordinaryFallback?.usenetRoute == .torBoxCloud && cloudAfterNormalFallback == cloudAfterRetirement + 1,
+        check(ordinaryFallback?.usenetRoute == .torBoxCloud && cloudAfterNormalFallback == beforeExplicit + 1,
               "actual live-owner local failure preserves configured cloud fallback")
         let fallbackAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
         check(fallbackAllowedCreate == true, "without own providers the cloud fallback may start a download")
+        let unreadable = CoordinatorFixture(savedServers: nil)
+        let noServers = FixtureStream(usenetURLs: ["https://fixture.invalid/unreadable"], usenetServers: [],
+                                      fileIdx: nil, fileMustInclude: nil)
+        _ = await unreadable.resolveExplicitUsenetPlayback(for: noServers)
+        let unreadableCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        check(unreadableCreate == false, "an unreadable account is not permission to submit to the cloud")
+        let plainLogin = UsenetProviderServer(name: "Old", host: "old.invalid", port: 119,
+            username: "fixture", password: "synthetic", maxConnections: 2, useSSL: false)
+        let blocked = CoordinatorFixture(savedServers: [plainLogin])
+        let blockedOnly = FixtureStream(usenetURLs: ["https://fixture.invalid/plain"], usenetServers: [],
+                                        fileIdx: nil, fileMustInclude: nil)
+        let beforeBlocked = try await creates().count
+        _ = await blocked.resolveExplicitUsenetPlayback(for: blockedOnly)
+        let blockedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        let afterBlocked = try await creates().count
+        check(afterBlocked == beforeBlocked && blockedCreate != true,
+              "a blocked saved login sends no local credentials and grants no cloud create")
+        let insecureHint = FixtureStream(usenetURLs: ["https://fixture.invalid/insecure-hint"],
+            usenetServers: ["nntp://fixture:synthetic@old.invalid:119/2"], fileIdx: nil, fileMustInclude: nil)
+        _ = await CoordinatorFixture().resolveExplicitUsenetPlayback(for: insecureHint)
+        let afterInsecure = try await creates().count
+        let hintCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        check(afterInsecure == afterBlocked && hintCreate != true, "a rejected add-on cannot enable a new download")
+        _ = await blocked.resolvedPlaybackRef(for: blockedOnly, confirmedUsenetURLs: Set(blockedOnly.usenetURLs))
+        let blockedHintCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        check(blockedHintCreate == false, "an automatic cache hint cannot turn a paused login into cloud consent")
+        _ = await blocked.resolveExplicitUsenetPlayback(for: blockedOnly, torBoxCachedUsenetURLs: Set(blockedOnly.usenetURLs))
+        let blockedExplicitCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        check(blockedExplicitCreate == false, "a cached label does not prove ownership of an existing download")
+        await FixtureCloudResolver.shared.setExistingJob(true)
+        let reused = await blocked.resolvedPlaybackRef(for: blockedOnly)
+        let reusedCreate = await FixtureCloudResolver.shared.lastAllowCreate
+        await FixtureCloudResolver.shared.setExistingJob(false)
+        check(reused?.usenetRoute == .torBoxCloud && reusedCreate == false,
+              "a paused login does not prevent reuse of a verified cloud job")
+        let secureBackup = UsenetProviderServer(name: "Backup", host: "secure.invalid", port: 563,
+            username: "fixture", password: "synthetic", maxConnections: 2, useSSL: true)
+        let mixed = CoordinatorFixture(savedServers: [plainLogin, secureBackup])
+        let backup = await mixed.resolvedPlaybackRef(for: blockedOnly)
+        let sentToBackup = try await creates().last?["servers"] as? [String]
+        check(backup?.usenetRoute == .savedNNTP && sentToBackup == [secureBackup.nntpServerURL],
+              "an old plain login leaves the encrypted backup usable")
+        backup?.nativeUsenetLease?.close()
         let ownProviders = CoordinatorFixture(savedServers: [
             .init(name: "Fixture", host: "saved.invalid", port: 563, username: "fixture", password: "synthetic",
                   maxConnections: 2, useSSL: true)
@@ -478,6 +530,12 @@ extension UsenetNodeClient {
         // message names the indexer, not TorBox.
         let refusedStream = FixtureStream(usenetURLs: ["https://fixture.invalid/indexer-refused"],
                                           usenetServers: [], fileIdx: nil, fileMustInclude: nil)
+        let partlyBlocked = await mixed.resolveExplicitUsenetPlayback(for: refusedStream, titleID: "tt-mixed")
+        if case .failed(let message) = partlyBlocked {
+            check(message == UsenetFailureMessage.forLocalReason("http_502_nzb_indexer_error_code_501")
+                  && UsenetIndexerRefusals.shared.refusedHosts(titleID: "tt-mixed") == ["fixture.invalid"],
+                  "the encrypted backup's indexer refusal stays actionable with a paused login")
+        } else { check(false, "a mixed list must report the indexer refusal") }
         let refused = await ownProviders.resolveExplicitUsenetPlayback(for: refusedStream)
         let refusedAllowedCreate = await FixtureCloudResolver.shared.lastAllowCreate
         if case .failed(let message) = refused {

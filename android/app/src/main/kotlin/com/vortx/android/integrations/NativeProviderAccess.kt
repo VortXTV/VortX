@@ -110,6 +110,21 @@ internal class NativeProviderVault(private val secure: CredentialStoreAccess, pr
             "Provider secure readback unavailable"
         }
     }
+    /** Separate, device-only encrypted slot. Receipts can veto a second write but never authorize playback. */
+    fun reserveSubmission(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials, service: String,
+                          profile: String, release: String, now: Long): Boolean {
+        if (value.scope != scope(owner) || profile.isBlank() || value.value(service).isNullOrBlank()) return false
+        val slot = "provider.submissions." + ProviderSubmissionReceipt.digest(value.scope)
+        val snapshot = secure.confirmedSnapshot(slot)
+        if (snapshot.availability != PersistentCredentialAvailability.AVAILABLE || !snapshot.values.containsKey(slot)) return false
+        val before = snapshot.values[slot]
+        val after = ProviderSubmissionReceipt.reserve(before, now, value.submissionNamespace(service),
+            value.scope, profile, service, release) ?: return false
+        if (!secure.replaceConfirmed(mapOf(slot to before), mapOf(slot to after))) return false
+        val check = secure.confirmedSnapshot(slot)
+        return check.availability == PersistentCredentialAvailability.AVAILABLE && check.values[slot] == after
+    }
+
     fun revision(owner: SessionOwnerSnapshot.Account, value: NativeProviderCredentials): Long {
         val events = value.events(NativeProviderCredentials.KEYS)
         if (owner != observedOwner || !NativeProviderCredentials.same(events, observedEvents)) {
@@ -402,6 +417,14 @@ internal object NativeProviderAccess {
             if (selected !== guard.bindingIdentity || !guard.matches(value)) null else action()
         }
     }
+    fun reserveSubmission(owner: SessionOwnerSnapshot.Account, service: String, expectedRevision: Long,
+                          profile: String, release: String): Boolean = runCatching {
+        access(owner) { selected, captured, value ->
+            selected.vault.revision(captured, value) == expectedRevision &&
+                selected.vault.reserveSubmission(captured, value, service, profile, release, System.currentTimeMillis())
+        } == true
+    }.getOrDefault(false)
+
     fun authorize(key: String, expectedValue: String, expectedRevision: Long, issue: () -> Unit): Boolean =
         runCatching { access { selected, owner, value ->
             if (expectedValue.isEmpty() || value.value(key) != expectedValue || selected.vault.revision(owner, value) != expectedRevision) false

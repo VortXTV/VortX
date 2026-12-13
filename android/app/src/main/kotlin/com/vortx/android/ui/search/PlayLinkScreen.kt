@@ -34,6 +34,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import com.vortx.android.data.CatalogRepository
+import com.vortx.android.debrid.withProviderPlay
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.model.Playable
 import com.vortx.android.player.PlaybackBehaviorSettings
 import com.vortx.android.search.PlayLinkTarget
@@ -78,9 +80,17 @@ fun PlayLinkScreen(
         working = true
         status = if (magnetLink != null) "Fetching torrent info. This can take up to a minute." else null
         isError = false
+        // Capture before the launch and repository IO hops. No credential values are requested.
+        val current = if (magnetLink == null) null else captureProviderGesture()
         scope.launch {
-            val result = resolve()
+            val result = if (current == null) resolve() else withProviderPlay(current) { resolve() }
             working = false
+            if (current != null && !current()) {
+                result.getOrNull()?.playbackLease?.close()
+                isError = true
+                status = "This account changed. Select the link again."
+                return@launch
+            }
             result.onSuccess { playable ->
                 // #81: bind the exact played file onto an ALREADY-saved magnet (update-only, so a one-off
                 // play never clutters the Saved list).

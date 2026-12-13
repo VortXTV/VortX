@@ -45,6 +45,13 @@ private enum UsenetNodeRoutingContractTests {
         check("Node TLS scheme and credential delimiters are canonicalized without changing credentials",
               UsenetStreamValidation.nntpServers(["NNTPS://u:p%3Aa%40b@NEWS.example:563/4"])
                 == ["nntps://u:p%3Aa%40b@news.example:563/4"])
+        check("plain logins cannot displace a secure provider",
+              UsenetStreamValidation.nntpServers(["nntp://u:p@news.example:119/4", "NnTp://u:p@news.example:563/4",
+                                                   "nntps://u:p@second.example:119/4"])
+                == ["nntps://u:p@second.example:119/4"])
+        check("a refused login remains visible to cloud admission after URL filtering",
+              UsenetStreamValidation.hasPlainLogin(["  NnTp://user:pw@old.example:119/2"])
+              && !UsenetStreamValidation.hasPlainLogin(servers))
         check("unsupported Node IPv6 host does not reach the parser",
               UsenetStreamValidation.nntpServers(["nntps://u:p@[::1]:563/4"]).isEmpty)
         check("production validation preserves plural-only identity", UsenetStreamValidation.nzbURLs(singular: nil, plural: ["https://only.example/a.nzb"]) == ["https://only.example/a.nzb"])

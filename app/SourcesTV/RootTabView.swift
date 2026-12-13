@@ -46,7 +46,7 @@ struct PlaybackRequest: Identifiable {
     /// Account-confirmed debrid-cache snapshot captured at launch, so the player's cached-advance / binge /
     /// failover re-rank (`rankedCandidates` / `best` / `bestCachedResolution`) sees the same cache awareness
     /// the source list ranked with (Beta 26 A2). Default empty keeps every existing request site compiling.
-    var debridCachedHashes: Set<String> = []
+    var debridProviders: DebridProviderSnapshot? = nil
     /// Exact series engine identity confirmed by the launch path. nil keeps engine writes closed.
     var enginePlayerVideoId: String? = nil
     /// yt-direct adaptive pair (trailers / pasted YouTube links): the separate AUDIO stream mpv mounts
@@ -341,7 +341,7 @@ struct RootView: View {
                              initialSourceStream: req.sourceStream,
                              initialSourceAddon: req.sourceAddon,
                              initialEnginePlayerVideoId: req.enginePlayerVideoId,
-                             debridCachedHashes: req.debridCachedHashes,
+                             debridProviders: req.debridProviders,
                              startedFromExplicitPick: req.wasExplicitPick, startedFromResume: req.wasResume,
                              startFromZero: req.startFromZero, startAtSeconds: req.startAtSeconds,
                              playbackQueueToken: req.playbackQueueToken,

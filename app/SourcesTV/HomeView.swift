@@ -1346,7 +1346,7 @@ struct CoreContinueWatchingRow: View {
                   intent?.isCurrent(core: core, profiles: profiles) != false,
                   traktSessionID == nil || TraktAuth.storedSessionID == traktSessionID else { return }
             let hashShort = (entry.infoHash?.prefix(8)).map(String.init) ?? "-"
-            let (resolvedURL, refreshed) = await CWResume.resolvedURL(for: entry)
+            let (resolvedURL, refreshed, verifiedTorrentId, verifiedFileId) = await CWResume.resolvedURL(for: entry)
             guard !Task.isCancelled, continueWatchingRequestID == requestID,
                   presenter.requestGeneration == presentation, presenter.request == nil,
                   !resolvedURL.isFileURL, upNextStartIsCurrent(upNextLock),
@@ -1387,7 +1387,7 @@ struct CoreContinueWatchingRow: View {
                                      groups: groups, resolvedURL: resolvedURL)
                 }
                 let ref = DebridPlaybackRef(url: resolvedURL, service: service, infoHash: hash,
-                                            torrentId: entry.debridTorrentId, fileId: entry.debridFileId,
+                                            torrentId: verifiedTorrentId, fileId: verifiedFileId,
                                             fileIdx: entry.fileIdx)
                 presenter.request = PlaybackRequest(
                     url: resolvedURL, title: entry.title, meta: meta, episodes: eps,

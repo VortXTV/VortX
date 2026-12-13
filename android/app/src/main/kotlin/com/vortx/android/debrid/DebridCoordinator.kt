@@ -104,8 +104,7 @@ internal class DebridCoordinator(
     /// The provenance of a natively-resolved debrid link: enough to regenerate a FRESH link straight from the
     /// provider (skipping the add step) when the minted URL has expired. Carried from the resolve site to the
     /// play-record so a Continue-Watching resume can [reresolve] the SAME source. [torrentId]/[fileId] are the
-    /// provider ids that avoid a re-add; [infoHash]/[fileIdx] let a provider re-add from scratch if the id is
-    /// gone. A usenet ref carries an empty [infoHash] (no reresolve id: the url alone plays). Mirrors the
+    /// provider ids checked against [infoHash] during renewal. A missing id cannot authorize a new job. A usenet ref carries an empty [infoHash] (no reresolve id: the url alone plays). Mirrors the
     /// Apple `DebridPlaybackRef`.
     data class DebridPlaybackRef(
         val url: String,
@@ -121,6 +120,7 @@ internal class DebridCoordinator(
         val isNativeFile: Boolean = false,
         /** Live native NNTP producer. This is intentionally non-persisted and must be closed on stale/drop. */
         val progressiveSession: AutoCloseable? = null,
+        val credentialRevision: Long? = null,
     )
 
     /// A resolvable source the failover race operates on. The source-list assembly wave maps each ranked
@@ -261,8 +261,7 @@ internal class DebridCoordinator(
         trackers: List<String> = emptyList(),
     ): Pair<DebridResolver.ResolvedLink, DebridService> {
         val owner = keys.ownerToken() ?: throw DebridResolver.DebridException.NoKey
-        val chosen = service?.takeIf { keys.isConfigured(it, owner) }
-            ?: keys.configuredServices(owner).firstOrNull()
+        val chosen = service ?: keys.configuredServices(owner).firstOrNull()
             ?: throw DebridResolver.DebridException.NoKey
         val link = resolver.resolveWithIds(
             chosen,
@@ -286,9 +285,10 @@ internal class DebridCoordinator(
         fileId: Int?,
         fileIdx: Int?,
         episode: DebridResolver.Episode?,
-        expectedOwner: DebridOwnerToken? = null,
+        expectedOwner: DebridOwnerToken,
+        expectedCredentialRevision: Long?,
     ): String {
-        val owner = expectedOwner ?: keys.ownerToken() ?: throw DebridResolver.DebridException.NoKey
+        val owner = expectedOwner
         if (!keys.isCurrent(owner)) throw DebridResolver.DebridException.OwnerChanged
         if (!keys.isConfigured(service, owner)) throw DebridResolver.DebridException.NoKey
         return resolver.reresolveLink(
@@ -299,6 +299,7 @@ internal class DebridCoordinator(
             fileIdx,
             episode,
             owner,
+            expectedCredentialRevision,
         )
             .also {
                 if (!keys.isCurrent(owner)) throw DebridResolver.DebridException.OwnerChanged
@@ -431,7 +432,7 @@ internal class DebridCoordinator(
                         try {
                             resolver.resolveUsenet(url, candidate.usenetKnownHash, candidate.fileMustInclude, candidate.fileIdx,
                                 episode, owner, allowCreate = allowCreate, wait = usenetWait,
-                                onCreateAcknowledged = { UsenetFallbackCreates.spend(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url) })
+                                onCreateIssued = { UsenetFallbackCreates.spend(owner.scope, keys.key(DebridService.TOR_BOX, owner), candidate.usenetKnownHash ?: url) })
                         } catch (notCached: DebridResolver.DebridException.NotCached) {
                             // No TorBox job and none may start: the route reports the own providers' failure instead.
                             if (allowCreate) throw notCached else null
@@ -582,6 +583,7 @@ internal class DebridCoordinator(
                     infoHash = hash,
                     torrentId = link.torrentId,
                     fileId = link.fileId,
+                    credentialRevision = link.credentialRevision,
                     fileIdx = candidate.fileIdx,
                     episode = episode,
                 )
@@ -758,10 +760,8 @@ internal class DebridCoordinator(
     ///    so hand [storedUrl] straight back with `refreshed = true` (no reresolve round-trip). This keeps the
     ///    "quick pause then resume" case instant.
     ///  - Older than the window (or no mint timestamp): mint a FRESH link for the SAME file through the SAME
-    ///    provider via [reresolve] (on TorBox a single requestdl off the stored ids; others re-add from the
-    ///    infoHash) and return it with `refreshed = true`.
-    ///  - Same source genuinely unavailable (evicted / no key / reresolve throws): fall back to [storedUrl]
-    ///    with `refreshed = false`, letting the caller's own player failover take over only now.
+    ///    provider via [reresolve] only when the current account and transfer can verify its identity.
+    ///  - If it cannot be verified, return no link. Renewal never authorizes a new transfer.
     ///
     /// [linkSavedAtMillis] is the epoch-millis the stored link was minted (null when unknown). Never throws
     /// (except on real cancellation).
@@ -777,7 +777,8 @@ internal class DebridCoordinator(
         }
         // A direct link minted for a different account generation is never replayed, even inside the fresh
         // window. This catches A -> signed out -> A as well as A -> B because generation is mutation-based.
-        if (!keys.isCurrent(ref.owner)) {
+        if (!keys.isCurrent(ref.owner) || (ref.credentialRevision != null &&
+                keys.currentCredentialRevision() != ref.credentialRevision)) {
             return ResumeResolution("", refreshed = false)
         }
         if (ref.infoHash.isEmpty()) {
@@ -799,10 +800,8 @@ internal class DebridCoordinator(
                 }
             }
         }
-        // Key removed since the entry was recorded: skip the doomed reresolve and fall back to the stored link
-        // (Apple's reresolve throws .noKey here, caught to the same fallback).
-        if (!keys.isConfigured(ref.service, ref.owner)) {
-            return ResumeResolution(storedUrl.orEmpty(), refreshed = false)
+        if (!keys.isConfigured(ref.service, ref.owner) || ref.credentialRevision == null) {
+            return ResumeResolution("", refreshed = false)
         }
         // Older than the window (or no mint timestamp): mint a FRESH link for the SAME file, SAME provider.
         val fresh = try {
@@ -814,6 +813,7 @@ internal class DebridCoordinator(
                 ref.fileIdx,
                 ref.episode,
                 ref.owner,
+                ref.credentialRevision,
             )
         } catch (cancel: CancellationException) {
             throw cancel
@@ -821,10 +821,9 @@ internal class DebridCoordinator(
             Log.d(TAG, "CW resume reresolve failed for ${ref.service.displayName}: ${error.message}")
             null
         }
-        if (!keys.isCurrent(ref.owner)) return ResumeResolution("", refreshed = false)
-        if (fresh != null) return ResumeResolution(fresh, refreshed = true)
-        // Same source genuinely unavailable: fall back to the possibly-stale stored link.
-        return ResumeResolution(storedUrl.orEmpty(), refreshed = false)
+        if (!keys.isCurrent(ref.owner) || keys.currentCredentialRevision() != ref.credentialRevision)
+            return ResumeResolution("", refreshed = false)
+        return ResumeResolution(fresh.orEmpty(), refreshed = fresh != null)
     }
 
     // ------------------------------------------------------------------------------------------------
@@ -877,7 +876,10 @@ internal class DebridCoordinator(
         if (!keys.isCurrent(owner)) throw DebridResolver.DebridException.OwnerChanged
         if (!keys.isConfigured(item.service, owner)) throw DebridResolver.DebridException.NoKey
         return resolver.resolveLibraryItem(item, owner).also {
-            if (!keys.isCurrent(owner)) throw DebridResolver.DebridException.OwnerChanged
+            // Revalidate after returning from IO, before a caller can mount the direct URL.
+            val current = keys.credentialSnapshot(item.service)
+            if (current.owner != owner || current.revision != item.credentialRevision || current.key.isEmpty())
+                throw DebridResolver.DebridException.OwnerChanged
         }
     }
 

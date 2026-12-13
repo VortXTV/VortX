@@ -163,15 +163,16 @@ function isCached(s: Stream, text: string): boolean {
   ) {
     return false;
   }
-  if (
+  return cacheMarker(text) || (!!s.url && !s.infoHash);
+}
+
+function cacheMarker(text: string): boolean {
+  return (
     text.includes("⚡") || // high voltage
     text.includes("+]") ||
     text.includes("instant") ||
     text.includes("cached")
-  ) {
-    return true;
-  }
-  return !!s.url && !s.infoHash;
+  );
 }
 
 // ---- Scoring -----------------------------------------------------------------------------------
@@ -862,6 +863,45 @@ function streamTechnicalTags(s: Stream, clean: (text: string) => string = (text)
  *  subtitle tags. */
 function audioLanguageCodes(tags: string): string[] {
   return AUDIO_LANGUAGE_MATCHERS.filter(([, matchers]) => matchers.some((claims) => claims(tags))).map(([code]) => code);
+}
+
+// Three-letter language tags can contradict a spelled-out audio claim. They
+// are not sufficient by themselves to infer the audio language of a release.
+const AUDIO_ISO_CODES: Readonly<Record<string, string>> = {
+  ara: "ar", deu: "de", ger: "de", eng: "en", spa: "es", fre: "fr", fra: "fr", hin: "hi",
+  ita: "it", jpn: "ja", kor: "ko", por: "pt", rus: "ru", zho: "zh", chi: "zh",
+  tam: "ta", tel: "te", mal: "ml", kan: "kn", mar: "mr", pan: "pa", ben: "bn", urd: "ur", guj: "gu",
+};
+
+/** Only unambiguous, instant rows can be considered for automatic playback. A cache
+ *  marker on a raw torrent never turns it into a ready HTTP file. */
+export function continuityFacts(stream: Stream): { language: string; tier: "direct" | "cached" } | null {
+  if (!stream.url || !/^https?:\/\//i.test(stream.url) || stream.behaviorHints?.notWebReady) return null;
+  const text = qualityText(stream);
+  // Ranking tolerates loose markers. Automatic playback cannot accept a negative
+  // or contradictory cache claim, even beside a lightning bolt or service tag.
+  if (!isCached(stream, text) || text.includes("❌") ||
+    /(?:^|[^a-z0-9])(?:not|non|no|un)[\s_-]*(?:yet[\s_-]*)?(?:cached?|instant|ready)(?![a-z0-9])/.test(text) ||
+    /(?:^|[^a-z0-9])(?:cache[\s_-]*(?:miss|pending)|(?:cached?|instant)[:\s=_-]*[\[(]?\s*(?:false|no|0))(?![a-z0-9])/.test(text)) return null;
+  const cached = text.includes("⚡") || text.includes("+]") || bounded(text, "cached|instant");
+  if (!cached && cacheMarker(text)) return null;
+  if (stream.infoHash !== undefined && (typeof stream.infoHash !== "string" ||
+    !/^[a-f0-9]{40}$/i.test(stream.infoHash) || !Number.isSafeInteger(stream.fileIdx) || stream.fileIdx! < 0)) return null;
+  const sizes = new Set(Array.from(text.matchAll(/(?<![a-z0-9])(?:\d{3,5}[x×])?(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])/g), match => match[1]));
+  if (bounded(text, "4k") || bounded(text, "uhd")) sizes.add("2160");
+  if (sizes.size > 1) return null;
+  const tags = streamTechnicalTags(stream, withoutRowNoise);
+  if (isMultiLanguage(tags) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
+  if (bounded(text, "dub|dubbed") && isMultiLanguage(text)) return null;
+  // A second language outside the row parser's supported set is still a conflict.
+  if (bounded(tags, "tamil|telugu|malayalam|kannada|marathi|punjabi|bengali|urdu|gujarati|dutch|polish|turkish|thai|vietnamese|indonesian|swedish|danish|finnish|norwegian")) return null;
+  const languages = audioLanguageCodes(tags);
+  if (languages.length !== 1) return null;
+  for (const [token] of tags.matchAll(/(?<![a-z0-9])[a-z]{3}(?![a-z0-9])/g)) {
+    const code = AUDIO_ISO_CODES[token];
+    if (code && code !== languages[0]) return null;
+  }
+  return { language: languages[0], tier: cached ? "cached" : "direct" };
 }
 
 const RANGE_TAGS: ReadonlySet<string> = new Set(["DV", "HDR10+", "HDR10", "HDR"]);

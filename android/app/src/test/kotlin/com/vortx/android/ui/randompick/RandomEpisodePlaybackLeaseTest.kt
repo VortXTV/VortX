@@ -16,6 +16,18 @@ class RandomEpisodePlaybackLeaseTest {
     private val owner = Owner("profile", "principal", 3, false, "pin-v1", false)
     private val lease = RandomEpisodePlaybackLease(owner, detail.id, detail.type, episode, request)
 
+    @Test fun onlyOneWinnerCanTakeTheGrantAndLaterRevocationStillApplies() {
+        var current = true
+        val explicit = RandomEpisodePlaybackLease(owner, detail.id, detail.type, episode, request, providerPlay = { current })
+        assertTrue(lease.takeProviderPlay(request) == null)
+        assertTrue(explicit.takeProviderPlay(Any()) == null)
+        val first = requireNotNull(explicit.takeProviderPlay(request))
+        assertTrue(first())
+        assertTrue(explicit.takeProviderPlay(request) == null)
+        current = false
+        assertFalse(first())
+    }
+
     @Test fun completeOwnerAndExactRequestAreRequired() {
         assertTrue(accepts())
         assertFalse(accepts(currentOwner = owner.copy(principal = "different")))

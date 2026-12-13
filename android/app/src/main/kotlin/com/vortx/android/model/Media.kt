@@ -750,7 +750,12 @@ data class Playable(
     /// When [transportUrl] was captured (the [com.vortx.android.player.warm.PreparedTransportPolicy] clock), so a
     /// prefetch arm that froze it can age it out like any capture. In memory only, like [transportUrl].
     val transportResolvedAtMs: Long? = null,
+    /// Opaque, in-memory proof for the provider file accepted by this player. Not logged or synced.
+    val providerRenewal: com.vortx.android.debrid.ProviderRenewal? = null,
+    private val providerAdmission: (() -> Boolean)? = null,
 ) {
+    internal fun providerIsCurrent(): Boolean = runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
+
     override fun toString(): String =
         "Playable(url=${redactedTransportUrl(url)}, title=$title, viaStreamingServer=$viaStreamingServer, " +
             "isTorrent=$isTorrent, headerCount=${headers.size}, externalSubtitleCount=${externalSubtitleTracks.size}, " +

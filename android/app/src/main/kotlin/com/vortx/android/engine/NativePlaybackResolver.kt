@@ -4,6 +4,8 @@ import android.content.Context
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridKeys
 import com.vortx.android.debrid.DebridResolver
+import com.vortx.android.debrid.ProviderRenewal
+import com.vortx.android.debrid.ProviderSource
 import com.vortx.android.debrid.TorBoxUsenetWaitElement
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
@@ -105,7 +107,20 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
         // Capture the user choice before debrid/network work. Never adopt a newer server after I/O.
         val selectedServer = if (source.isTorrent) StreamingServerSelectionStore.instance(context).capture() else null
         val direct = nativeDirectPlayable(source)
+        val retry = currentCoroutineContext()[ProviderRenewal]
         val playable = when {
+            retry != null -> {
+                val renewed = if (source.isUsenet) {
+                    val target = source.usenetResolveTarget(episode)
+                    val hashes = target.knownHash?.let(::listOf) ?: target.nzbUrls.map(resolver::usenetIdentifier)
+                    resolver.renewPlaying(retry, true, hashes, target.episode, target.fileIdx, target.fileMustInclude)
+                } else {
+                    check(source.isTorrent)
+                    val target = source.debridResolveTarget(source.id.substringBefore('#'), episode)
+                    resolver.renewPlaying(retry, false, listOf(target.infoHash), target.episode, target.fileIdx, null)
+                }
+                Playable(renewed, source.title)
+            }
             direct != null -> direct
             source.isUsenet -> {
                 val target = source.usenetResolveTarget(episode)
@@ -132,6 +147,8 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                 else {
                     // A "cached" marker is only a hint. Never create a P2P route on an automatic cache miss.
                     requirePeerFallbackAllowed()
+                    if (!isCurrent() || !com.vortx.android.debrid.claimProviderPlay())
+                        throw DebridResolver.DebridException.NotCached
                     val fallbackFileIdx = checkNotNull(nativeTorrentFallbackFileIndex(target.fileIdx, episode != null)) {
                         "This source could not be resolved for the selected episode. Choose another source or check your debrid account."
                     }
@@ -147,7 +164,9 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
             }
             else -> throw UnsupportedOperationException("This native source type cannot be resolved")
         }
-        return playable.copy(isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
+        val provider = currentCoroutineContext()[ProviderSource]
+        return playable.copy(providerRenewal = retry ?: provider?.renewal, providerAdmission = provider?.admission,
+            isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
             subtitleMetadata = SubtitleRequestMetadata(source.filename, source.videoHash, source.videoSize))
     }
 }

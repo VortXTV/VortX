@@ -358,6 +358,57 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
                                    fileIdx: 0, episode: .init(season: 2, episode: 34), wait: wait)
     }
 
+    static func replayGuards(session: URLSession) async {
+        var failures = 0
+        func verify(_ ok: Bool, _ label: String) {
+            if !ok { failures += 1 }
+            print(ok ? "PASS" : "FAIL", label)
+        }
+        let api = DebridHTTPSession.make()
+        defer { api.invalidateAndCancel() }
+        let delegate = api.delegate as! DebridRedirectPolicyDelegate
+        let source = URL(string: "https://8.8.8.8/fixture")!
+        for method in ["GET", "POST"] {
+            var initial = URLRequest(url: source)
+            initial.httpMethod = method
+            let task = api.dataTask(with: initial) // Never resumed. Invoke the actual delegate directly.
+            for status in [302, 307, 308] {
+                var proposed = URLRequest(url: URL(string: "https://1.1.1.1/replay")!)
+                proposed.httpMethod = method
+                let response = HTTPURLResponse(url: source, statusCode: status, httpVersion: nil, headerFields: nil)!
+                var rejected = false
+                delegate.urlSession(api, task: task, willPerformHTTPRedirection: response, newRequest: proposed) {
+                    rejected = $0 == nil
+                }
+                verify(rejected, "API rejects \(status) replay of \(method)")
+            }
+        }
+        let stop = TorBoxUsenetWaitToken()
+        fixture.reset(.init(readyAt: 0, onLookup: { stop.stop() }))
+        let interrupted = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let stopped = try? await waitResolve(interrupted, makeWait(WaitUpdates(), token: stop))
+        verify(stopped == nil && fixture.snapshot().creates == 0, "Stop during lookup prevents create")
+        let lateStop = TorBoxUsenetWaitToken()
+        fixture.reset(.init(readyAt: 0, existing: true, onRequestDL: { lateStop.stop() }))
+        let late = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+        let updates = WaitUpdates()
+        let rejected = try? await waitResolve(late, makeWait(updates, token: lateStop))
+        verify(rejected == nil && !updates.snapshot().contains(.ready), "Stop before link return suppresses ready")
+        for (label, input) in [
+            ("contradictory hash", TorBoxFixture.State(readyAt: 0, hash: "other")),
+            ("nonvideo", TorBoxFixture.State(readyAt: 0, videos: [.init(id: 9, name: "note.txt", size: 40)])),
+            ("duplicate file ID", TorBoxFixture.State(readyAt: 0, videos: [
+                .init(id: 9, name: "Show.S02E33.mkv", size: 901), .init(id: 9, name: "Show.S02E34.mkv", size: 902)]))
+        ] {
+            fixture.reset(input)
+            let resolver = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
+            let result = try? await resolve(resolver)
+            verify(result == nil && !fixture.snapshot().requests.contains(where: { $0.url?.lastPathComponent == "requestdl" }),
+                   "Usenet rejects " + label)
+        }
+        if failures > 0 { exit(1) }
+    }
+
     static func progressCases() {
         typealias P = TorBoxUsenetProgress
         let downloading = P.observe(state: "Downloading", progress: 0.256, eta: 125, ready: false)
@@ -680,6 +731,14 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
     #endif
 
     static func main() async throws {
+        #if TORBOX_USENET_BASELINE || TORBOX_USENET_SELECTOR_BASELINE
+        try await run()
+        #else
+        try await DebridResolve.$submissionOwner.withValue({ true }) { try await run() }
+        #endif
+    }
+
+    static func run() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [TorBoxFixtureProtocol.self]
         let session = URLSession(configuration: config)
@@ -722,6 +781,7 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
         #else
         try await selectorCases(session: session)
         #if !TORBOX_USENET_SELECTOR_BASELINE
+        await replayGuards(session: session)
         try await waitCases(session: session)
         #endif
         fixture.reset()
@@ -748,6 +808,15 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
         precondition(fixture.snapshot().creates == 0, "existing authoritative hash must skip create")
         precondition(fixture.snapshot().requests.count == 2, "completed lookup should mint directly without redundant poll")
         print("PASS pre-existing completed job adopted by hash without create")
+
+        fixture.reset(.init(readyAt: 0, existing: true, jobState: "downloading"))
+        let contradictory = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero, pollAttempts: 1)
+        let rejected = try? await resolve(contradictory)
+        if rejected != nil || fixture.snapshot().requests.contains(where: { $0.url?.lastPathComponent == "requestdl" }) {
+            print("FAIL conflicting Usenet transfer evidence must not mint a link")
+            exit(1)
+        }
+        print("PASS conflicting Usenet transfer evidence withheld")
 
         fixture.reset(.init(readyAt: 11))
         let boundary = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero)
@@ -939,14 +1008,19 @@ final class TorBoxFixtureProtocol: URLProtocol, @unchecked Sendable {
         fixture.reset(.init(hash: "provider-derived-hash"))
         let beforeRebuild = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session,
                                                  pollInterval: .zero, pollAttempts: 2)
-        do { _ = try await resolve(beforeRebuild); preconditionFailure("pending job must not mint media") }
+        // Without an authoritative indexer hash, provider and URL digests need not agree.
+        do {
+            _ = try await beforeRebuild.resolve(nzbUrl: nzb, knownHash: nil, fileMustInclude: nil,
+                                                fileIdx: 0, episode: .init(season: 2, episode: 34))
+            preconditionFailure("pending job must not mint media")
+        }
         catch { precondition(error as? DebridError == .notReady) }
         precondition(fixture.snapshot().creates == 1)
         fixture.ready()
         let rebuilt = TorBoxUsenetResolver(apiKey: "fixture-key-a", session: session, pollInterval: .zero,
                                            jobLedger: beforeRebuild.ledgerForReplacement(apiKey: "fixture-key-a"))
-        let rebuiltHasJob = await rebuilt.hasJob(nzbURL: nzb, knownHash: "fixture-hash")
-        let resumedAfterRebuild = try await rebuilt.resolve(nzbUrl: nzb, knownHash: "fixture-hash", fileMustInclude: nil,
+        let rebuiltHasJob = await rebuilt.hasJob(nzbURL: nzb, knownHash: nil)
+        let resumedAfterRebuild = try await rebuilt.resolve(nzbUrl: nzb, knownHash: nil, fileMustInclude: nil,
                                                             fileIdx: 0, episode: .init(season: 2, episode: 34),
                                                             allowCreate: false)
         precondition(rebuiltHasJob && resumedAfterRebuild.path == "/fixture-video.mkv"

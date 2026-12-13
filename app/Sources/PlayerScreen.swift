@@ -5851,6 +5851,8 @@ struct PlayerScreen: View {
             return DebridEpisode(season: season, episode: episode)
         }
         let retryRequiresSemanticSelection = isEpisodePlaybackContext
+        let retryOwner = UsenetLocalResolver.captureNativeOwner()
+        let retryRevision = DebridKeys.shared.revision
         let hasExactProviderIDs = ref.service == .torBox && ref.torrentId != nil && ref.fileId != nil
         // Raw fileIdx is not a provider-array selector. Missing semantic identity may try only TorBox's exact
         // provider-ID path; the resolver closes before any re-add if that fast path fails.
@@ -5888,14 +5890,11 @@ struct PlayerScreen: View {
                     for: retrySource, previous: ref, episode: episodeHint
                 )
             } else {
-                let fresh = try? await DebridCoordinator.shared.reresolve(
+                resolvedRef = try? await DebridCoordinator.shared.reresolveOwned(
                     service: ref.service, infoHash: ref.infoHash,
                     torrentId: ref.torrentId, fileId: ref.fileId, fileIdx: ref.fileIdx,
-                    episode: episodeHint, requiresSemanticSelection: retryRequiresSemanticSelection)
-                resolvedRef = fresh.map {
-                    DebridPlaybackRef(url: $0, service: ref.service, infoHash: ref.infoHash,
-                                      torrentId: ref.torrentId, fileId: ref.fileId, fileIdx: ref.fileIdx)
-                }
+                    episode: episodeHint, requiresSemanticSelection: retryRequiresSemanticSelection,
+                    inheritedOwner: retryOwner, expectedRevision: retryRevision)
             }
             let activeMeta = pendingAdvance?.meta ?? curMeta
             let activeRef = pendingAdvance?.debridRef ?? curDebridRef
@@ -6297,7 +6296,7 @@ struct PlayerScreen: View {
         if let target = failedEpisodeResolutionID {
             // goToEpisode clears the error only after admitting a resolver. If admission is unavailable,
             // retain the target and the overlay rather than retrying the finished episode by accident.
-            if !goToEpisode(target) {
+            if !goToEpisode(target, origin: .retry) {
                 loadErrorMsg = "The episode's sources are not available. Go back and try again."
                 presentTerminalLoadFailure()
             }
@@ -8303,7 +8302,7 @@ struct PlayerScreen: View {
         pendingAdvance = nil
         supersededAdvance = nil
         DiagnosticsLog.log("binge", "audio choice restarted exact episode=\(VXProbeRedaction.identityToken(target))")
-        if !goToEpisode(target) {
+        if !goToEpisode(target, origin: .languageRecovery) {
             failedEpisodeResolutionID = target
             loadErrorMsg = "Couldn't reload this episode with your selected audio language. Retry to find its sources again."
             presentTerminalLoadFailure()

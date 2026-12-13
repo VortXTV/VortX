@@ -231,7 +231,8 @@ struct TVPlayerView: View {
     /// Account-confirmed debrid-cache snapshot captured at launch, so the cached-advance / binge / failover
     /// re-rank (`rankedCandidates` / `best` / `bestCachedResolution`) sees the same cache awareness the source
     /// list ranked with (Beta 26 A2). Default empty keeps every other construction site compiling unchanged.
-    var debridCachedHashes: Set<String> = []
+    var debridProviders: DebridProviderSnapshot? = nil
+    private var debridCachedHashes: Set<String> { debridProviders?.hashes ?? [] }
     /// True when the LAUNCH source was an explicit user choice (a tapped source-list row / quality pick),
     /// false for an auto-pick (Watch Now / a Continue-Watching resume). An explicit pick is HONORED on a
     /// start-timeout: retry the SAME source in place with a longer first-buffer grace rather than silently
@@ -313,6 +314,8 @@ struct TVPlayerView: View {
         guard let target else { return }
         invalidateEpisodeResolution()
         episodeSwitchGeneration &+= 1
+        sourceResolutionTask?.cancel()
+        sourceResolutionTask = nil
         sourceSwitchGeneration &+= 1
         resumeRetryGeneration &+= 1
         if pendingAdvance?.issued == true {
@@ -332,7 +335,7 @@ struct TVPlayerView: View {
             presentTerminalLoadFailure()
             return
         }
-        play(episode: episode)
+        play(episode: episode, origin: .languageRecovery)
     }
 
     private func rememberAcceptedSeriesChoice() {
@@ -936,6 +939,7 @@ struct TVPlayerView: View {
     @State private var curDebridRef: DebridPlaybackRef?
     @State private var curSourceStream: CoreStream?
     @State private var sourceSwitchGeneration = 0
+    @State private var sourceResolutionTask: Task<Void, Never>?
     @State private var resumeRetryGeneration = 0
     @State private var episodeSwitchGeneration = 0
     /// Retains only the newest manual Next/Previous request while direct-resume metadata is still becoming
@@ -4498,11 +4502,18 @@ struct TVPlayerView: View {
         return id
     }
 
-    private func resolvedEpisodeRef(for stream: CoreStream,
+    private func knownCachedHash(for stream: CoreStream) -> Set<String>? {
+        guard stream.isTorrent, let hash = stream.infoHash?.lowercased(), debridCachedHashes.contains(hash) else { return nil }
+        return [hash]
+    }
+
+    private func resolvedEpisodeRef(for stream: CoreStream, userInitiated: Bool,
                                     meta: PlaybackMeta?) async -> DebridPlaybackRef? {
         let hint = episodeHint(for: meta)
         if isEpisodePlaybackContext, stream.url == nil, hint == nil { return nil }
-        return await DebridCoordinator.shared.resolvedPlaybackRef(for: stream, episode: hint)
+        return await DebridCoordinator.shared.resolvedPlaybackRef(
+            for: stream, episode: hint, confirmedCachedHashes: knownCachedHash(for: stream),
+            providerEvidence: debridProviders?.evidence(for: stream), permitsProviderCreate: userInitiated)
     }
 
     @discardableResult
@@ -5043,6 +5054,8 @@ struct TVPlayerView: View {
         if userInitiated, loadFailed {
             playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         }
+        sourceResolutionTask?.cancel()
+        sourceResolutionTask = nil
         sourceSwitchGeneration &+= 1
         let generation = sourceSwitchGeneration
         guard let target = sourceTargetMeta, !leftPlayback else { return }
@@ -5059,13 +5072,13 @@ struct TVPlayerView: View {
             replacementOwner = nil
         }
         let resolutionTask = Task { @MainActor in
-            let ref = await resolvedEpisodeRef(for: stream, meta: target)
+            let ref = await resolvedEpisodeRef(for: stream, userInitiated: userInitiated, meta: target)
             guard !Task.isCancelled, !leftPlayback,
                   generation == sourceSwitchGeneration,
-                  sourceTargetMeta?.videoId == target.videoId else { return }
+                  sourceTargetMeta?.videoId == target.videoId else { ref?.nativeUsenetLease?.close(); return }
             guard let newURL = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
                 isUsenet: stream.isUsenet, resolvedURL: ref?.url,
-                fallbackURL: playableURL(for: stream)
+                fallbackURL: knownCachedHash(for: stream) == nil ? playableURL(for: stream) : nil
             ) else {
                 if let replacementOwner {
                     failEpisodeResolutionIfCurrent(
@@ -5075,12 +5088,13 @@ struct TVPlayerView: View {
                 }
                 return
             }
-            switchStream(
+            if !switchStream(
                 to: stream, url: newURL, debridRef: ref,
                 targetMeta: target, userInitiated: userInitiated,
                 sourceGenerationAlreadyClaimed: true, addon: addon
-            )
+            ) { ref?.nativeUsenetLease?.close() }
         }
+        sourceResolutionTask = resolutionTask
         if replacementOwner != nil {
             episodeResolutionTask = resolutionTask
         }
@@ -5176,6 +5190,8 @@ struct TVPlayerView: View {
         // Cancel that preparation so the next player tick ranks against the source that actually won.
         invalidateNextEpisodePreparation(reason: "source switch")
         if !sourceGenerationAlreadyClaimed {
+            sourceResolutionTask?.cancel()
+            sourceResolutionTask = nil
             sourceSwitchGeneration &+= 1
         }
         resumeRetryGeneration &+= 1
@@ -7204,7 +7220,7 @@ struct TVPlayerView: View {
     private func retryPlaybackByUser() {
         playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         if let target = failedEpisodeResolutionTarget {
-            play(episode: target)
+            play(episode: target, origin: .retry)
             return
         }
         localNNTPStallRecovery = .init()
@@ -8776,6 +8792,8 @@ struct TVPlayerView: View {
         if isUsenetRecovery, ref.url != curURL { return false }
         let hint = episodeHint(for: retryMeta)
         let retryRequiresSemanticSelection = isEpisodePlaybackContext
+        let retryOwner = UsenetLocalResolver.captureNativeOwner()
+        let retryRevision = DebridKeys.shared.revision
         let hasExactProviderIDs = ref.service == .torBox && ref.torrentId != nil && ref.fileId != nil
         // Raw fileIdx is not a provider-array selector. Missing semantic identity may try only TorBox's exact
         // provider-ID path; the resolver closes before any re-add if that fast path fails.
@@ -8808,14 +8826,11 @@ struct TVPlayerView: View {
                     for: retrySource, previous: ref, episode: hint
                 )
             } else {
-                let fresh = try? await DebridCoordinator.shared.reresolve(
+                resolvedRef = try? await DebridCoordinator.shared.reresolveOwned(
                     service: ref.service, infoHash: ref.infoHash,
                     torrentId: ref.torrentId, fileId: ref.fileId, fileIdx: ref.fileIdx,
-                    episode: hint, requiresSemanticSelection: retryRequiresSemanticSelection)
-                resolvedRef = fresh.map {
-                    DebridPlaybackRef(url: $0, service: ref.service, infoHash: ref.infoHash,
-                                      torrentId: ref.torrentId, fileId: ref.fileId, fileIdx: ref.fileIdx)
-                }
+                    episode: hint, requiresSemanticSelection: retryRequiresSemanticSelection,
+                    inheritedOwner: retryOwner, expectedRevision: retryRevision)
             }
             let activeMeta = pendingAdvance?.meta ?? curMeta
             let activeRef = pendingAdvance?.debridRef ?? curDebridRef
@@ -11571,6 +11586,8 @@ struct TVPlayerView: View {
         episodeSwitchGeneration &+= 1
         let episodeGeneration = episodeSwitchGeneration
         resumeRetryGeneration &+= 1
+        sourceResolutionTask?.cancel()
+        sourceResolutionTask = nil
         sourceSwitchGeneration &+= 1
         let sourceGeneration = sourceSwitchGeneration
         autoRetryTask?.cancel()
@@ -11828,21 +11845,28 @@ struct TVPlayerView: View {
                             overallDeadline: resolutionBudget.candidateDeadline, now: ProcessInfo.processInfo.systemUptime,
                             isUsenet: candidate.isUsenet, remainingCandidates: candidates.count - index) else { break }
                         let ref: DebridPlaybackRef?
+                        let confirmed = knownCachedHash(for: candidate)
+                        let evidence = debridProviders?.evidence(for: candidate)
                         if candidate.url == nil, hint == nil {
                             ref = nil
                         } else {
                             ref = await BoundedPreloadWorkPool.valueBeforeDeadline(legDeadline) {
                                 await DebridCoordinator.shared.resolvedPlaybackRef(
-                                    for: candidate, episode: hint,
+                                    for: candidate, episode: hint, confirmedCachedHashes: confirmed,
                                     waitForLocalUsenetNode: candidate.isUsenet,
-                                    usenetResolveTimeout: .seconds(max(0, legDeadline - ProcessInfo.processInfo.systemUptime))
+                                    usenetResolveTimeout: .seconds(max(0, legDeadline - ProcessInfo.processInfo.systemUptime)),
+                                    providerEvidence: evidence, permitsProviderCreate: resolutionBudget.origin == .manual && index == 0
                                 )
                             } ?? nil
-                            guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
+                            guard admitted(), resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else {
+                                ref?.nativeUsenetLease?.close()
+                                return
+                            }
                         }
                         // A cache probe is only a hint. Never let failed debrid resolution
                         // fall through to the raw hash URL during an instant-source advance.
                         if choice?.keepsInstantSource == true, candidate.isTorrent, ref == nil { continue }
+                        if confirmed != nil, ref == nil { continue }
                         if let url = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
                             isUsenet: candidate.isUsenet, resolvedURL: ref?.url,
                             fallbackURL: candidate.playableURL(isEpisode: true)
@@ -13162,6 +13186,8 @@ struct TVPlayerView: View {
         cancelAssetSanityObservationDeadline()
         persistenceBlockedForExit = hasUncommittedIssuedMedia
         episodeSwitchGeneration &+= 1
+        sourceResolutionTask?.cancel()
+        sourceResolutionTask = nil
         sourceSwitchGeneration &+= 1
         resumeRetryGeneration &+= 1
         pendingAdvance = nil

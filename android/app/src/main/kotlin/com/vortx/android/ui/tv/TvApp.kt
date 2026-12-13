@@ -29,6 +29,7 @@ import com.vortx.android.data.PlaybackSessionLifecycle
 import com.vortx.android.data.PreviewAuthRepository
 import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.deeplink.VortXDeepLinkEvent
 import com.vortx.android.deeplink.admit
 import com.vortx.android.model.MetaDetail
@@ -334,7 +335,7 @@ fun TvApp(
                 }
             }
         }
-        fun openLibraryPlay(item: MetaItem) {
+        fun openLibraryPlay(item: MetaItem, randomPlay: Boolean = false, providerGesture: (() -> Boolean)? = null) {
             if (fileRecoveryPausedNow()) return
             retireLibraryPlayRoute()
             val store = profileStore ?: return
@@ -350,6 +351,8 @@ fun TvApp(
                 owner = repo.continueWatchingOwner(),
                 profile = profile,
                 detailGeneration = detailGeneration + 1,
+                randomPlay = randomPlay,
+                providerGesture = providerGesture,
             )
             if (!request.isCurrent(
                     currentOwner = repo.continueWatchingOwner(),
@@ -535,10 +538,11 @@ fun TvApp(
                 visible.entries.none { it == token.entry }) return false
             // Revoke the outgoing resolver before moving to an ordinary detail/source route.
             // The item carries only catalog metadata; it cannot reuse another viewer's resolved URL.
+            val gesture = if (automatic) null else captureProviderGesture()
             playerVm?.abandonPlaybackRoute()
             playing = null
             playingMeta = null
-            openLibraryPlay(token.entry.item)
+            openLibraryPlay(token.entry.item, providerGesture = gesture)
             val request = pendingLibraryPlay
             if (request == null || request.owner != token.owner || !isLibraryPlayCurrent(request) ||
                 !queue.accepts(token)) {
@@ -697,7 +701,10 @@ fun TvApp(
                 if (!retryingSource || playerVm == null || launchedPlayerViewModel !== playerVm || launchedPlayerPrincipal != currentPlayerPrincipal) return@LaunchedEffect
                 when (val state = retryPlayback) {
                     is Playback.Ready -> {
-                        if (playing !== playable || !playerVm.isRouteAdmissionCurrent()) {
+                        if (playerVm.playback.value !== state) return@LaunchedEffect
+                        if (playing !== playable || !playerVm.isRouteAdmissionCurrent() || !state.isAdmitted()) {
+                            playerVm.clearPlayback()
+                            retryingSource = false
                             state.playable.playbackLease?.close()
                             return@LaunchedEffect
                         }
@@ -768,23 +775,23 @@ fun TvApp(
                 episodeOptions = playerEpisodeOptions,
                 currentSource = playerVm?.currentPlayerSource(),
                 onSwitchSource = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { source ->
+                    { source, playAdmission ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         cancelPreload()
                         advancingEpisode = false
                         autoAdvanceStreak[0] = 0
-                        try { vm.resolveSourceSwitch(source) } finally { cancelPreload() }
+                        try { vm.resolveSourceSwitch(source, playAdmission) } finally { cancelPreload() }
                     }
                 },
                 onSwitchEpisode = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { episodeId ->
+                    { episodeId, playAdmission ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         cancelPreload()
                         val sequence = ++episodeResolveSequence
                         advancingEpisode = true
-                        try { vm.resolveEpisodeSwitch(episodeId) } finally {
+                        try { vm.resolveEpisodeSwitch(episodeId, playAdmission) } finally {
                             if (sequence == episodeResolveSequence) advancingEpisode = false
                         }
                     }
@@ -1024,6 +1031,11 @@ fun TvApp(
                         autoWatch = pendingLibraryPlay?.let { request ->
                             !request.consumed && isLibraryPlayCurrent(request)
                         } == true,
+                        autoWatchUserPlay = when {
+                            queuePlayRequest != null && !queuePlayAutomatic -> libraryPlayRequest?.providerGesture
+                            libraryPlayRequest?.randomPlay == true && !libraryPlayRequest.consumed -> libraryPlayRequest.providerGesture
+                            else -> null
+                        },
                         autoWatchAdmission = {
                             libraryPlayRequest != null && libraryPlayRequest.sameIntent(pendingLibraryPlay) &&
                                 isLibraryPlayCurrent(libraryPlayRequest)
@@ -1173,7 +1185,7 @@ fun TvApp(
                         importedReturnSignal = importedReturnSignal,
                         onItem = { openDetail(it) },
                         onLocalResume = { openDetail(it, tryLocalResume = true) },
-                        onDirectResume = ::openLibraryPlay,
+                        onRandomPlay = { item, gesture -> openLibraryPlay(item, randomPlay = true, providerGesture = gesture) },
                         // A finished download plays straight into the shared player slot (no detail page), the same
                         // slot a streamed source resolves into. Clears any stale detail meta so the player reads the
                         // local file, not a previous title's badges.

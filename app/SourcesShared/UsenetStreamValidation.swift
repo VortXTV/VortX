@@ -28,12 +28,18 @@ enum UsenetStreamValidation {
         }
     }
 
+    static func hasPlainLogin(_ candidates: [String]?) -> Bool {
+        candidates?.contains {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("nntp:")
+        } == true
+    }
+
     static func nntpServers(_ candidates: [String]?) -> [String] {
         (candidates ?? []).reduce(into: [String]()) { result, candidate in
             let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
             guard var parsed = URLComponents(string: trimmed),
                   let scheme = parsed.scheme?.lowercased(),
-                  (scheme == "nntp" || scheme == "nntps"),
+                  scheme == "nntps",
                   let host = parsed.host, !host.isEmpty,
                   !host.contains(":"), !host.contains("["), !host.contains("]"),
                   let user = parsed.user, !user.isEmpty,

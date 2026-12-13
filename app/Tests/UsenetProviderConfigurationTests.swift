@@ -22,6 +22,7 @@ private enum UsenetProviderConfigurationTests {
         try encodedPayloadValidationIsFailClosed()
         try emptyAndDisabledListsYieldNoEnabledServers()
         try enabledOrderIsPriorityOrder()
+        try oldPlainLoginsStayEditableWithoutBeingUsed()
         try savedServersSubmitAsOneOrderedCreateAfterAddon()
         try exactIdentitiesDedupeWithinSavedAndAgainstAddon()
         try exclusionsAndLegacySingleServerAPIRemainIntact()
@@ -97,6 +98,43 @@ private enum UsenetProviderConfigurationTests {
         ])
         try check(list.enabledServers.map(\.name) == ["second", "third"],
                   "enabled servers keep array (priority) order with disabled ones skipped in place")
+    }
+
+    private static func oldPlainLoginsStayEditableWithoutBeingUsed() throws {
+        var old = server("Old", host: "old.example")
+        old.useSSL = false
+        old.port = 119
+        let first = server("First", host: "secure.example")
+        let second = server("Second", host: "second.example")
+        let saved = UsenetProviderServerList(servers: [old, first, second])
+        let payload = try unwrap(saved.encoded())
+        let restored = try unwrap(UsenetProviderServerList.decode(payload))
+        try check(restored.servers == saved.servers, "keep untouched settings and credentials for repair")
+        try check(restored.enabledServers.count == 3, "blocking a login must not imply that no provider was configured")
+        try check(restored.firstEnabledCredentials?.host == first.host, "skip a plain login without losing encrypted backups")
+        let legacy = #"{"host":"news.example","port":119,"username":"u","password":"p","maxConnections":4,"useSSL":false}"#
+        let migrated = try unwrap(UsenetProviderServerList.decode(Data(legacy.utf8)))
+        try check(migrated.firstEnabledCredentials == nil, "a lone plain legacy entry cannot authorise playback")
+        try check(migrated.servers.first?.password == "p", "keep the saved password for the same server")
+        try check(UsenetProviderServerList.lookupURLs(restored.enabledServers).isEmpty,
+                  "an incomplete provider list cannot mark a release missing everywhere")
+        try check(UsenetProviderServerList.lookupURLs([second, first]) == [second.nntpServerURL, first.nntpServerURL],
+                  "a complete lookup keeps priority")
+        var disabled = old
+        disabled.enabled = false
+        try check(UsenetProviderServerList.lookupURLs([disabled, first]) == [first.nntpServerURL],
+                  "disabling the paused login restores the complete lookup")
+        try check(old.suggestedSecurePort == 563 && old.port == 119 && !old.useSSL,
+                  "suggest a secure default without editing the old account")
+        try check(old.canKeepPassword(host: "OLD.EXAMPLE", port: 563, username: old.username),
+                  "keep the existing login during the same server's secure upgrade")
+        try check(!old.canKeepPassword(host: "new.example", port: 563, username: old.username)
+                  && !old.canKeepPassword(host: old.host, port: 564, username: old.username)
+                  && !old.canKeepPassword(host: old.host, port: 563, username: "other"),
+                  "do not carry a saved login to a different destination or user")
+        old.port = 8989
+        try check(old.suggestedSecurePort == 8989 && !old.canKeepPassword(host: old.host, port: 563, username: old.username),
+                  "preserve the custom port and require the password if the port changes")
     }
 
     // MARK: Routing

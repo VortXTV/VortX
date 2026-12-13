@@ -4,6 +4,17 @@ import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.model.MediaType
 import com.vortx.android.profile.UserProfile
 
+/** Quick Watch is consumed only by the exact detail route opened by the gesture. */
+internal class QuickWatchRequest(
+    private val type: MediaType,
+    private val id: String,
+    private val generation: Long,
+    val providerGesture: () -> Boolean,
+) {
+    fun matches(currentType: MediaType, currentId: String, currentGeneration: Long): Boolean =
+        type == currentType && id == currentId && generation == currentGeneration
+}
+
 /** One in-memory Library Play intent. A consumed intent still fences its unresolved source result. */
 internal data class RandomTitlePlayRequest(
     val type: MediaType,
@@ -12,6 +23,8 @@ internal data class RandomTitlePlayRequest(
     val profile: UserProfile,
     val detailGeneration: Long,
     val consumed: Boolean = false,
+    val randomPlay: Boolean = false,
+    val providerGesture: (() -> Boolean)? = null,
 ) {
     fun isCurrent(
         currentOwner: ContinueWatchingOwner,

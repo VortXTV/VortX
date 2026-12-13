@@ -128,6 +128,30 @@ class DebridFileSelectionTest {
         )
     }
 
+    @Test fun strictSelectionRequiresAConsistentSingleEpisodeOnTheActualFile() {
+        val target = DebridResolver.Episode(1, 2)
+        fun pick(name: String, short: String = name.substringAfterLast('/')) = DebridFileSelection.pick(
+            listOf(video(1, name, 1).copy(shortName = short)), target, null, requireEpisodeMatch = true)
+        for (conflict in listOf("Show.S01E02/Show.S01E03.mkv", "Show.S01E03/Show.S01E02.mkv", "Show.S01E02/opaque.mkv",
+            "Show.S01E02.S01E03.mkv", "Show.S01E02E03.mkv", "Show.S01E02-E03.mkv",
+            "Show.1x02-03.mkv", "Show.S01E02.2x03.mkv", "Show.Season 1 Episode 2 Episode 3.mkv")) {
+            assertNull(conflict, pick(conflict))
+        }
+        assertNull(pick("Show.S01E02.mkv", "Show.S01E03.mkv"))
+        assertEquals(1, pick("Show.S01E02/Show.S01E02.mkv")?.id)
+        assertEquals(1, pick("Show.S01E02.1920x1080.mkv")?.id)
+        assertEquals(1, pick("Show.1x02-720p.mp4")?.id)
+        assertEquals(1, pick("Show.Season 01 Episode 02.mkv")?.id)
+    }
+
+    @Test fun archiveExtensionVetoesAConflictingVideoMimeOrShortName() {
+        val video = video(1, "Show.S01E02.mkv", 1).copy(mimetype = "video/mp4")
+        assertEquals(false, video.copy(name = "Show.S01E02.rar").isVideo)
+        assertEquals(false, video.copy(shortName = "Show.S01E02.zip").isVideo)
+        assertEquals(false, video.copy(name = "Show.S01E02.7z.001").isVideo)
+        assertEquals(true, video.isVideo)
+    }
+
     private fun video(id: Int, name: String, size: Long) =
         DebridResolver.DebridFile(id = id, name = name, shortName = name.substringAfterLast('/'), size = size)
 }

@@ -233,7 +233,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private lazy var releaseLookups: UsenetReleaseLookups = {
         let endpoint: @MainActor () -> String? = { StremioServer.usenetEndpoint?.base }
         let servers: @Sendable () -> [String] = {
-            UsenetProviderStore.loadEnabledServers().filter { $0.enabled && $0.isValid }.map(\.nntpServerURL)
+            UsenetProviderServerList.lookupURLs(UsenetProviderStore.loadEnabledServers())
         }
         return UsenetReleaseLookups(endpoint: endpoint, servers: servers)
     }()

@@ -84,6 +84,7 @@ import com.vortx.android.data.PlaybackSessionLifecycle
 import com.vortx.android.data.PreviewAuthRepository
 import com.vortx.android.data.PreviewCatalogRepository
 import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.debrid.captureProviderGesture
 import com.vortx.android.deeplink.VortXDeepLink
 import com.vortx.android.deeplink.VortXDeepLinkEvent
 import com.vortx.android.deeplink.admit
@@ -147,6 +148,7 @@ import com.vortx.android.ui.profilepicker.ProfilePickerToolsHost
 import com.vortx.android.ui.viewmodel.rememberPickerToolsModel
 import com.vortx.android.ui.profilepicker.ProfileSelectionOrigin
 import com.vortx.android.ui.profilepicker.ProfileSelectionPresentation
+import com.vortx.android.ui.randompick.QuickWatchRequest
 import com.vortx.android.ui.randompick.RandomTitlePlayRequest
 import com.vortx.android.sources.SourceSettingsRevision
 import com.vortx.android.update.UpdatePromptHost
@@ -505,7 +507,7 @@ fun VortXApp(
         var catalogBrowseTarget by remember { mutableStateOf<HomeCatalogTarget?>(null) }
         var catalogBrowseIsClientRail by remember { mutableStateOf(false) }
         var quickViewItem by remember { mutableStateOf<MetaItem?>(null) }
-        var quickWatchIdentity by remember { mutableStateOf<String?>(null) }
+        var quickWatchIdentity by remember { mutableStateOf<QuickWatchRequest?>(null) }
         // Nested under Downloads: the queue manager (reorder / concurrency / storage). Checked BEFORE the
         // showDownloads overlay so it renders on top, and cleared on Back to reveal Downloads underneath.
         var showDownloadQueue by remember { mutableStateOf(false) }
@@ -556,7 +558,7 @@ fun VortXApp(
             detailGeneration += 1
             openDetail(it)
         }
-        val onRandomLibraryPlay: (MetaItem) -> Unit = randomPlay@{ item ->
+        val onRandomLibraryPlay: (MetaItem, () -> Boolean) -> Unit = randomPlay@{ item, gesture ->
             if (fileRecoveryPausedNow()) return@randomPlay
             val store = profileStore ?: return@randomPlay
             val profile = store.active ?: return@randomPlay
@@ -569,7 +571,8 @@ fun VortXApp(
             quickWatchIdentity = null
             detailGeneration += 1
             openDetail(item)
-            val request = RandomTitlePlayRequest(item.type, item.id, owner, profile, detailGeneration)
+            val request = RandomTitlePlayRequest(item.type, item.id, owner, profile, detailGeneration,
+                randomPlay = true, providerGesture = gesture)
             pendingRandomTitlePlayRequest = request.takeIf {
                 it.isCurrent(
                     currentOwner = repo.continueWatchingOwner(),
@@ -849,13 +852,14 @@ fun VortXApp(
                     it.entries.any { entry -> entry == token.entry } } != true || repo.continueWatchingOwner() != token.owner
             ) return@queuePlay false
             if (fileRecoveryPausedNow()) return@queuePlay false
+            val gesture = if (automatic) null else captureProviderGesture()
             queueDeparture.retire()
             playing = null
             playingMeta = null
             detailGeneration += 1
             openDetail(token.entry.item)
             val request = RandomTitlePlayRequest(token.entry.item.type, token.entry.item.id,
-                token.owner, profile, detailGeneration)
+                token.owner, profile, detailGeneration, providerGesture = gesture)
             val admitted = request.isCurrent(repo.continueWatchingOwner(), store.active,
                 store.needsPicker, MediaType.entries.firstOrNull { it.id == savedDetailType },
                 savedDetailId, detailGeneration) && queue.accepts(token)
@@ -1263,25 +1267,25 @@ fun VortXApp(
                     episodeOptions = playerEpisodeOptions,
                     currentSource = advanceVm?.currentPlayerSource(),
                     onSwitchSource = advanceVm?.let { vm ->
-                        { source ->
+                        { source, playAdmission ->
                             // A new explicit source can teach a different release family. Retire warm
                             // scheduling before AND after resolution; the accepted VM commit also
                             // invalidates its published cache, while a failed pick leaves choice intact.
                             preloadTaskOwner.cancel()
                             preloadPolicy.invalidate()
-                            try { vm.resolveSourceSwitch(source) } finally {
+                            try { vm.resolveSourceSwitch(source, playAdmission) } finally {
                                 preloadTaskOwner.cancel()
                                 preloadPolicy.invalidate()
                             }
                         }
                     },
                     onSwitchEpisode = advanceVm?.let { vm ->
-                        { episodeId ->
+                        { episodeId, playAdmission ->
                             // A manual episode target makes the current warm irrelevant immediately.
                             // The accepted transition re-keys the owner; a failed resolver may later
                             // re-admit a fresh warm through the policy instead of keeping hidden I/O alive.
                             preloadTaskOwner.cancel()
-                            vm.resolveEpisodeSwitch(episodeId)
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission)
                         }
                     },
                     episodeHandoffRequest = episodeHandoffRequest,
@@ -1495,7 +1499,11 @@ fun VortXApp(
                             is Playback.Ready -> {
                                 // An outgoing retry may already have sampled Ready when a queue action
                                 // retires the route; it still cannot remount over the newly chosen title.
-                                if (playing !== playable || !advanceVm.isRouteAdmissionCurrent()) {
+                                if (advanceVm.playback.value !== pb) return@LaunchedEffect
+                                if (playing !== playable || !advanceVm.isRouteAdmissionCurrent() || !pb.isAdmitted()) {
+                                    advanceVm.clearPlayback()
+                                    retryingSource = false
+                                    manualSourcePick = false
                                     pb.playable.playbackLease?.close()
                                     return@LaunchedEffect
                                 }
@@ -1871,7 +1879,7 @@ fun VortXApp(
                 watchlistStore = com.vortx.android.library.WatchlistStore.shared(appContext),
                 onClose = { quickViewItem = null },
                 onWatch = {
-                    quickWatchIdentity = "${item.type.id}:${item.id}"
+                    quickWatchIdentity = QuickWatchRequest(item.type, item.id, detailGeneration + 1, captureProviderGesture())
                     quickViewItem = null
                     catalogBrowseTarget = null
                     onItem(item)
@@ -2013,6 +2021,7 @@ fun VortXApp(
                 val queueTokenForDetail = pendingQueueToken?.takeIf {
                     it.entry.item.type == current.type && it.entry.item.id == current.id && randomRequestForDetail != null
                 }
+                val quickWatchForDetail = quickWatchIdentity?.takeIf { it.matches(current.type, current.id, detailGeneration) }
                 val randomDetailGeneration = detailGeneration
                 val randomDetailRouteIsCurrent: () -> Boolean = {
                     savedDetailType == current.type.id && savedDetailId == current.id &&
@@ -2136,7 +2145,7 @@ fun VortXApp(
                         }
                     },
                     autoWatch = randomRequestForDetail?.consumed == false ||
-                        quickWatchIdentity == "${current.type.id}:${current.id}",
+                        quickWatchForDetail != null,
                     onAutoWatchConsumed = {
                         if (!randomDetailRouteIsCurrent()) {
                             false
@@ -2146,10 +2155,16 @@ fun VortXApp(
                                 pendingRandomTitlePlayRequest = if (admitted) randomRequestForDetail.copy(consumed = true) else null
                             }
                             admitted
-                        } else {
+                        } else if (quickWatchForDetail != null && quickWatchIdentity === quickWatchForDetail) {
                             quickWatchIdentity = null
                             true
-                        }
+                        } else false
+                    },
+                    autoWatchUserPlay = when {
+                        queueTokenForDetail != null && !pendingQueueAutomatic -> randomRequestForDetail?.providerGesture
+                        randomRequestForDetail?.randomPlay == true && !randomRequestForDetail.consumed -> randomRequestForDetail.providerGesture
+                        randomRequestForDetail == null -> quickWatchForDetail?.providerGesture
+                        else -> null
                     },
                     autoWatchAdmission = randomTitlePlayIsCurrent,
                     onAutoWatchCancelled = {

@@ -40,7 +40,6 @@ interface NativeItem {
 export interface NativePlayOptions {
   item?: NativeItem;
   startSeconds?: number;
-  onStarted?: () => void;
   onNextEpisode?: (isCurrent: () => boolean) => void;
 }
 
@@ -374,7 +373,6 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     removeKeyHandler();
     return;
   }
-  if (admitted()) options.onStarted?.();
   setStatus(host, "");
   autoHide = true;
   revealChrome(host);

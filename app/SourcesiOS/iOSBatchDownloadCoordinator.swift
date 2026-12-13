@@ -74,7 +74,7 @@ final class BatchDownloadCoordinator: ObservableObject {
         let pin: ResolvedPin?
         let sticky: (addon: String?, bingeGroup: String?)?
         let desiredAudioLanguage: String?
-        let cachedHashes: Set<String>
+        let providers: DebridProviderSnapshot
         let downloadOwner: NativeDownloadOwner
     }
 
@@ -114,6 +114,7 @@ final class BatchDownloadCoordinator: ObservableObject {
         let pm: PlaybackMeta
         let episode: DebridEpisode?
         let owner: NativeDownloadOwner
+        let evidence: DebridProviderEvidence?
     }
 
     // MARK: Published state (drives the inline status line on the detail page)
@@ -185,7 +186,7 @@ final class BatchDownloadCoordinator: ObservableObject {
     /// 1" then "download season 2" behaves as one longer queue.
     func enqueue(seriesId: String, seriesName: String, identityRoles: SourceIndexIdentity.Roles,
                  fallbackPoster: String?,
-                 episodes: [CoreVideo], continuity: String?, pin: ResolvedPin?, cachedHashes: Set<String>) {
+                 episodes: [CoreVideo], continuity: String?, pin: ResolvedPin?, providers: DebridProviderSnapshot) {
         guard !episodes.isEmpty else { return }
         // A fresh batch (nothing running) starts a clean tally and clears the previous summary.
         if worker == nil {
@@ -210,7 +211,7 @@ final class BatchDownloadCoordinator: ObservableObject {
             jobs.append(Job(seriesId: seriesId, seriesName: seriesName, identityRoles: identityRoles,
                             fallbackPoster: fallbackPoster, video: video, continuity: continuity,
                             pin: pin, sticky: sticky, desiredAudioLanguage: choice.audioLanguage,
-                            cachedHashes: cachedHashes, downloadOwner: downloadOwner))
+                            providers: providers, downloadOwner: downloadOwner))
         }
 
         pending.append(contentsOf: jobs)
@@ -373,7 +374,7 @@ final class BatchDownloadCoordinator: ObservableObject {
         let candidates = StreamRanking.rankedCandidates(groups, continuity: job.continuity, pin: job.pin,
                                             sticky: job.sticky, stickyAuthoritative: false, preserveChosenRelease: true,
                                             desiredAudioLanguage: job.desiredAudioLanguage,
-                                            debridCachedHashes: job.cachedHashes)
+                                            debridCachedHashes: job.providers.hashes)
         if Task.isCancelled { return .cancelled }   // don't start a debrid resolve for a stopped batch
         // PRESENCE, not truthiness: episode ZERO is a valid coordinate (specials), and both coordinates are
         // already optionals here, so absence is expressed by the flatMap rather than by a sentinel value.
@@ -385,7 +386,7 @@ final class BatchDownloadCoordinator: ObservableObject {
         let downloadCandidates = candidates.filter { job.downloadOwner.allows($0) }
         let requiresNativeOwner = downloadCandidates.contains { $0.isUsenet }
         guard let selected = await iOSResolveRankedEpisodeCandidate(
-            downloadCandidates, episode: ep, deadline: slotPolicy.startedAt + slotPolicy.maximumDuration,
+            downloadCandidates, episode: ep, providers: job.providers, deadline: slotPolicy.startedAt + slotPolicy.maximumDuration,
             stillCurrent: {
                 self.currentSeriesId == job.seriesId && self.currentVideoId == job.video.id
                     && (!requiresNativeOwner || job.downloadOwner.isCurrent)
@@ -416,7 +417,8 @@ final class BatchDownloadCoordinator: ObservableObject {
         // byte transfer. Same ranking the batch just used (rankedCandidates mirrors best()); a nil alternate
         // (nothing else playable) arms no plan, so that episode simply fails honestly as before.
         if let alternate = downloadCandidates.dropFirst(selected.index + 1).first(where: { !sameSource($0, best) }) {
-            retryPlans[record.id] = RetryPlan(alternate: alternate, pm: pm, episode: ep, owner: job.downloadOwner)
+            retryPlans[record.id] = RetryPlan(alternate: alternate, pm: pm, episode: ep, owner: job.downloadOwner,
+                                              evidence: job.providers.evidence(for: alternate))
         }
         return .queued
     }
@@ -464,10 +466,11 @@ final class BatchDownloadCoordinator: ObservableObject {
                 ref = nil
             } else {
                 ref = await DebridCoordinator.shared.resolvedPlaybackRef(
-                    for: plan.alternate, episode: plan.episode
+                    for: plan.alternate, episode: plan.episode, providerEvidence: plan.evidence
                 )
             }
             guard (!replacingNative || plan.owner.isCurrent), plan.owner.allows(plan.alternate) else { ref?.nativeUsenetLease?.close(); return }
+            guard ref != nil || plan.evidence == nil else { return }
             let resolved = ref?.url
             if resolved == nil, plan.alternate.isTorrent { _ = prepareTorrentStream(plan.alternate) }
             guard let fallback = EpisodePlaybackIdentity.resolvedEpisodeMediaURL(
