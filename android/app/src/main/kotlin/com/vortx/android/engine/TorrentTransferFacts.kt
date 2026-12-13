@@ -65,6 +65,10 @@ class LocalTorrentObservation private constructor(
 ) {
     internal fun admits(url: String) = owner.isActive && current() && url == "$base/$hash/$file"
 
+    /** Compare to the resolver's actual file. A missing source index cannot borrow the movie fallback. */
+    internal fun admitsFile(url: String, infoHash: String?, index: Int?, viewer: PlaybackOwnerToken): Boolean =
+        owner === viewer && file == index && hash == infoHash?.lowercase() && admits(url)
+
     internal suspend fun sample(
         url: String,
         visible: () -> Boolean,

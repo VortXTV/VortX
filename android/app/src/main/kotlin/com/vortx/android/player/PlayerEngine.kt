@@ -400,6 +400,8 @@ data class PlayerTrack(
     /// mpv `demux-channel-count` / ExoPlayer `Format.channelCount`.
     val channels: Int = 0,
     val disposition: TrackDisposition = TrackDisposition(),
+    /** A supported audio stream of this input. A sidecar or unknown origin supplies no evidence. */
+    val fileAudio: Boolean = false,
 )
 
 /** True only for roles explicitly reported by the engine. Selection is a separate, mutable fact. */

@@ -26,6 +26,21 @@ class TitleLanguageObservationsTest {
 
     private fun store() = VerifiedTrackFactsStore(MemoryStorage(), owner = { "account-a" })
 
+    @Test fun playedAudioDoesNotProveSubtitlesOrAnUnconfirmedIndex() {
+        val row = source("English", infoHash = hashA, fileIdx = 0)
+        val file = requireNotNull(TitleLanguageObservations.fileKey(row))
+        assertNull(TitleLanguageObservations.fileKey(row.copy()))
+        val facts = store()
+        facts.record(VerifiedTrackFacts.Reading(
+            audio = listOf(VerifiedTrackFacts.Reading.Audio("ja", 2, null))), file)
+        val claims = listOf(TitleLanguageObservations.SourceClaim(file, listOf("en"), listOf("de")))
+        val observed = TitleLanguageObservations.from(claims, facts.snapshot()::facts)
+        assertEquals(listOf("ja"), observed.verifiedAudio)
+        assertEquals(emptyList<String>(), observed.claimedAudio)
+        assertEquals(listOf("de"), observed.claimedSub)
+        assertEquals(emptyList<String>(), observed.verifiedSub)
+    }
+
     private fun source(
         title: String,
         addon: String = "Torrentio",
@@ -42,7 +57,7 @@ class TitleLanguageObservationsTest {
         infoHash = infoHash,
         fileIdx = fileIdx,
         usenetKnownHash = usenetKnownHash,
-    )
+    ).withDeclaredIndex(fileIdx)
 
     @Test fun `a played file's tracks replace what its name claims`() {
         val facts = store()
