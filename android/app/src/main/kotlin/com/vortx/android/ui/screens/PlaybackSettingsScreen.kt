@@ -45,7 +45,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.R
+import com.vortx.android.VortXApplication
+import com.vortx.android.profile.ProfileStore
 import com.vortx.android.model.LanguagePriority
 import com.vortx.android.model.TrackPreferences
 import com.vortx.android.model.TrackPreferencesStore
@@ -115,7 +118,9 @@ fun PlaybackSettingsScreen(
     // device-scoped values read at player load, so a write-through keeps the UI and the engine in step.
     // The constrained-device flag is injected exactly as PlayerScreen.kt:138 does, so the Anime4K guard
     // and the hardware-aware upscaling default behave identically to the playback path.
-    val trackStore = remember {
+    val viewer = (appContext as? VortXApplication)?.syncManager?.sessionOwnerPresentation?.collectAsStateWithLifecycle()?.value
+    val roster = ProfileStore.sharedOrNull()?.pickerRoster?.collectAsStateWithLifecycle()?.value
+    val trackStore = remember(viewer, roster) {
         TrackPreferencesStore(appContext, PerformanceMode.isConstrainedDevice(appContext))
     }
 
@@ -123,7 +128,7 @@ fun PlaybackSettingsScreen(
     var cacheBytes by remember { mutableStateOf(DiskCacheSetting.storedBytes(appContext)) }
     var perfOverride by remember { mutableStateOf(PerformanceMode.currentOverride(appContext)) }
     var subtitleStyle by remember { mutableStateOf(SubtitleStyle.current(appContext)) }
-    var trackPrefs by remember { mutableStateOf(trackStore.current) }
+    var trackPrefs by remember(trackStore) { mutableStateOf(trackStore.current) }
     var subtitlesOnlyPreferred by remember { mutableStateOf(trackStore.subtitlesOnlyPreferred) }
     var preferAddonSubtitles by remember { mutableStateOf(trackStore.prefersAddonSubtitles) }
     var autoSubtitleTiming by remember { mutableStateOf(trackStore.autoSubtitleTiming) }
@@ -456,6 +461,29 @@ fun PlaybackSettingsScreen(
                 )
             }
 
+            if (trackStore.canEditPriorities) SettingsSection(
+                title = stringResource(R.string.track_priority_title),
+                footer = stringResource(R.string.track_priority_detail),
+            ) {
+                TrackPreferences.AudioRole.entries.forEach { role ->
+                    val label = when (role) {
+                        TrackPreferences.AudioRole.ANY -> R.string.track_role_any
+                        TrackPreferences.AudioRole.DESCRIPTION -> R.string.track_role_description
+                        TrackPreferences.AudioRole.HEARING_IMPAIRED -> R.string.track_role_hearing
+                    }
+                    OptionRow(label = stringResource(label), detail = null, selected = trackPrefs.audioRole == role,
+                        onClick = { updateTracks(trackPrefs.copy(audioRole = role)) })
+                }
+                ToggleRow(label = stringResource(R.string.track_default_audio),
+                    detail = stringResource(R.string.track_default_audio_detail),
+                    checked = trackPrefs.preferDefaultAudio,
+                    onCheckedChange = { updateTracks(trackPrefs.copy(preferDefaultAudio = it)) })
+                ToggleRow(label = stringResource(R.string.track_prefer_sdh),
+                    detail = stringResource(R.string.track_prefer_sdh_detail),
+                    checked = trackPrefs.preferSdh,
+                    onCheckedChange = { updateTracks(trackPrefs.copy(preferSdh = it)) })
+            }
+
             SettingsSection(
                 title = "Subtitles when you got your audio language",
                 footer = "Forced-only shows just the foreign-dialogue captions. This is what most viewers want.",
@@ -467,6 +495,12 @@ fun PlaybackSettingsScreen(
                         selected = policy == trackPrefs.forcedPolicy,
                         onClick = { updateTracks(trackPrefs.copy(forcedPolicy = policy)) },
                     )
+                }
+                if (trackStore.canEditPriorities && trackPrefs.forcedPolicy == TrackPreferences.ForcedPolicy.FORCED) {
+                    ToggleRow(label = stringResource(R.string.track_follow_audio),
+                        detail = stringResource(R.string.track_follow_audio_detail),
+                        checked = trackPrefs.followPlayingAudio,
+                        onCheckedChange = { updateTracks(trackPrefs.copy(followPlayingAudio = it)) })
                 }
             }
 

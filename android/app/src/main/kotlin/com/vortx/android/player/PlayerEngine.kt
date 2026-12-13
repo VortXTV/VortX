@@ -383,6 +383,16 @@ data class PlayerTrack(
     /// deliberately omits (`TrackSelector.swift` notes it "carries no channel counts to break ties on").
     /// mpv `demux-channel-count` / ExoPlayer `Format.channelCount`.
     val channels: Int = 0,
+    val disposition: TrackDisposition = TrackDisposition(),
+)
+
+/** True only for roles explicitly reported by the engine. Selection is a separate, mutable fact. */
+data class TrackDisposition(
+    val described: Boolean = false,
+    val hearingImpaired: Boolean = false,
+    val sdh: Boolean = false,
+    val commentary: Boolean = false,
+    val containerDefault: Boolean = false,
 )
 
 /// A single chapter marker from the container, for the chrome's chapter picker. `startMs` is the chapter

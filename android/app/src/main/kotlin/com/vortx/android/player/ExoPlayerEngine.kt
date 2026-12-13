@@ -86,6 +86,15 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 
+/** Media3 has no unambiguous hearing-impaired audio flag. Enhanced dialogue is a different role. */
+internal fun media3TrackDisposition(type: Int, roles: Int, selection: Int) = TrackDisposition(
+    described = type == C.TRACK_TYPE_AUDIO && roles and C.ROLE_FLAG_DESCRIBES_VIDEO != 0,
+    sdh = type == C.TRACK_TYPE_TEXT && roles and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0 &&
+        roles and (C.ROLE_FLAG_TRANSCRIBES_DIALOG or C.ROLE_FLAG_CAPTION) != 0,
+    commentary = roles and C.ROLE_FLAG_COMMENTARY != 0,
+    containerDefault = selection and C.SELECTION_FLAG_DEFAULT != 0,
+)
+
 /// The Media3/ExoPlayer [PlayerEngine]: the DV/Atmos-preferred engine AND the runtime fallback when
 /// libmpv is unavailable. This is the same ExoPlayer setup the original [PlayerScreen] carried (one
 /// [ExoPlayer] built with [DefaultRenderersFactory], rendered through a [PlayerView] as a SurfaceView),
@@ -422,6 +431,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
                     // Carry the container's forced disposition so TrackSelector's forced-subtitle policy
                     // can key off the flag (not the title text), matching the mpv engine.
                     forced = (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0,
+                    disposition = media3TrackDisposition(group.type, format.roleFlags, format.selectionFlags),
                     // Audio channel count for the fidelity tie-break (0 for non-audio; NO_VALUE there).
                     channels = if (group.type == C.TRACK_TYPE_AUDIO && format.channelCount != Format.NO_VALUE) {
                         format.channelCount

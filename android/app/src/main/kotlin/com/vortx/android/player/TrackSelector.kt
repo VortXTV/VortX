@@ -1,17 +1,18 @@
 package com.vortx.android.player
 
+import com.vortx.android.R
 import com.vortx.android.model.TrackPreferences
+import com.vortx.android.model.TrackPreferences.AudioRole
+import com.vortx.android.player.audio.AudioRoute
+import com.vortx.android.player.audio.AudioTrackFidelity
 
 /**
  * Picks the audio and subtitle track to auto-select from the available tracks and the user's
  * preferences. Pure and side-effect free (so it is unit-testable), and engine-agnostic: it operates on
  * the chrome's own [PlayerTrack] list, so ONE selector serves both libmpv and ExoPlayer.
  *
- * The Android port of Apple `app/Sources/Player/TrackSelector.swift`, kept faithful to its policy so both
- * platforms auto-pick the same track for the same file + preferences (issue #76: a Turkish-only
- * preference must not silently play a French dub off a multi-language European release). [PlayerTrack]
- * carries the same fields Apple's `MPVTrack` did (id / lang / title / forced), so the selection rules map
- * across one-for-one.
+ * Language order comes first. Optional track roles and the file default narrow the same-language
+ * candidates before output channel matching. Explicit viewer selections bypass this policy.
  */
 object TrackSelector {
 
@@ -20,7 +21,7 @@ object TrackSelector {
      * [audioId] means "leave the engine's default" (neither the user's chain nor the English fallback
      * matched, so the container/first-track default the engine already chose is kept).
      */
-    data class Selection(val audioId: Int?, val subtitleId: Int?)
+    data class Selection(val audioId: Int?, val subtitleId: Int?, val audioReason: Int, val subtitleReason: Int)
 
     /**
      * The audio and subtitle track to auto-select. Mirrors Apple `TrackSelector.select`.
@@ -37,15 +38,84 @@ object TrackSelector {
         subtitles: List<PlayerTrack>,
         preferences: TrackPreferences,
         matchAudioSub: Boolean = false,
+        route: AudioRoute? = null,
     ): Selection {
         // "Match audio to subtitle languages" (Apple `matchAudioSub`): the audio pick follows the SUBTITLE
         // language chain, so a viewer who set a subtitle language also gets audio in that language. Default
         // OFF keeps the independent audio chain and every existing call site unchanged.
         val audioChain = if (matchAudioSub) preferences.subtitleLanguages else preferences.audioLanguages
-        val chainPick = firstMatch(audio, audioChain, preferences.rejectTerms)
-        val audioPick = chainPick ?: firstMatch(audio, listOf("en"), preferences.rejectTerms)
-        val subtitle = selectSubtitle(subtitles, preferences, gotPreferredAudio = chainPick != null)
-        return Selection(audioPick?.id, subtitle)
+        val candidates = audioCandidates(audio, preferences)
+        val chainPick = firstMatch(candidates, audioChain, preferences.rejectTerms)
+        val first = chainPick ?: firstMatch(candidates, listOf("en"), preferences.rejectTerms)
+        var audioReason = when {
+            first == null -> R.string.track_reason_player
+            chainPick == null -> R.string.track_reason_english
+            matchAudioSub -> R.string.track_reason_linked
+            else -> R.string.track_reason_language
+        }
+        var eligible = candidates
+        var picked = first
+        if (first != null && (preferences.audioRole != AudioRole.ANY || preferences.preferDefaultAudio)) {
+            eligible = candidates.filter { matches(it.lang, first.lang) && !isRejected(it, preferences.rejectTerms) }
+            val role = when (preferences.audioRole) {
+                AudioRole.ANY -> emptyList()
+                AudioRole.DESCRIPTION -> eligible.filter { it.disposition.described }
+                AudioRole.HEARING_IMPAIRED -> eligible.filter { it.disposition.hearingImpaired }
+            }
+            if (role.isNotEmpty()) {
+                eligible = role
+                audioReason = if (preferences.audioRole == AudioRole.DESCRIPTION)
+                    R.string.track_reason_description else R.string.track_reason_hearing
+            }
+            if (preferences.preferDefaultAudio) {
+                val defaults = eligible.filter { it.disposition.containerDefault }
+                if (defaults.isNotEmpty() && defaults.size < eligible.size) {
+                    eligible = defaults
+                    audioReason = R.string.track_reason_default
+                }
+            }
+            picked = eligible.first()
+        }
+        val id = if (route == null) picked?.id else
+            AudioTrackFidelity.refine(eligible, picked?.id, preferences.rejectTerms, route)
+        if (id != picked?.id) audioReason = R.string.track_reason_route
+
+        val sameLanguage = playingAudioMatches(audio, preferences)
+        val usePreferredPolicy = if (preferences.followsAudio) sameLanguage == true else chainPick != null
+        val subtitle = selectSubtitle(subtitles, preferences, usePreferredPolicy)
+        val subtitleReason = when {
+            usePreferredPolicy && preferences.forcedPolicy == TrackPreferences.ForcedPolicy.OFF -> R.string.track_reason_off
+            usePreferredPolicy && preferences.forcedPolicy == TrackPreferences.ForcedPolicy.FORCED ->
+                if (sameLanguage == true) R.string.track_reason_same_audio else R.string.track_reason_forced
+            subtitle == SUBTITLE_OFF -> R.string.track_reason_unmatched
+            preferences.preferSdh && subtitles.any { it.id == subtitle && it.disposition.sdh && !it.forced } ->
+                R.string.track_reason_sdh
+            sameLanguage == false -> R.string.track_reason_foreign
+            else -> R.string.track_reason_language
+        }
+        return Selection(id, subtitle, audioReason, subtitleReason)
+    }
+
+    private fun audioCandidates(audio: List<PlayerTrack>, preferences: TrackPreferences): List<PlayerTrack> =
+        if (preferences.audioRole == AudioRole.ANY && !preferences.preferDefaultAudio) audio
+        else audio.filterNot { it.disposition.commentary }
+
+    private val TrackPreferences.followsAudio: Boolean
+        get() = followPlayingAudio && forcedPolicy == TrackPreferences.ForcedPolicy.FORCED
+
+    /** Unknown, ambiguous or still-changing engine selection cannot justify hiding a caption. */
+    internal fun playingAudioMatches(audio: List<PlayerTrack>, preferences: TrackPreferences): Boolean? {
+        if (!preferences.followsAudio) return null
+        val playing = playbackAudioLanguage(audio.singleOrNull { it.selected }?.lang) ?: return null
+        val wanted = playbackAudioLanguage(preferences.subtitleLanguages.firstOrNull()) ?: return null
+        return playing == wanted
+    }
+
+    /** A single unlabelled selection still releases a previous language match. During a transition
+     * with zero or several selected rows, wait for the engine to settle instead of flipping visibility. */
+    internal fun suppressFullCaptions(audio: List<PlayerTrack>, preferences: TrackPreferences): Boolean? {
+        if (!preferences.followsAudio || audio.singleOrNull { it.selected } == null) return null
+        return playingAudioMatches(audio, preferences) == true
     }
 
     /**
@@ -63,11 +133,12 @@ object TrackSelector {
         matchAudioSub: Boolean = false,
     ): Boolean {
         val audioChain = if (matchAudioSub) preferences.subtitleLanguages else preferences.audioLanguages
-        val gotPreferredAudio = firstMatch(audio, audioChain, preferences.rejectTerms) != null
+        val gotPreferredAudio = if (preferences.followsAudio) playingAudioMatches(audio, preferences) == true
+            else firstMatch(audioCandidates(audio, preferences), audioChain, preferences.rejectTerms) != null
         // With preferred audio present, only the "always" policy shows full subtitles; off/forced-only must
         // not trigger a full external sub. Foreign-language content (no preferred audio) always wants them.
         if (gotPreferredAudio && preferences.forcedPolicy != TrackPreferences.ForcedPolicy.ALWAYS) return false
-        return preferAddonSubtitles || firstMatch(subtitles, preferences.subtitleLanguages, preferences.rejectTerms) == null
+        return preferAddonSubtitles || preferredCaption(subtitles, preferences, allowForcedFallback = false) == null
     }
 
     /**
@@ -90,7 +161,7 @@ object TrackSelector {
         val selectable = subtitles.filterNot { it.id == secondarySubtitleId }
         for (language in preferences.subtitleLanguages) {
             if (matches(primary?.lang, language)) return SUBTITLE_OFF
-            firstMatch(selectable, listOf(language), preferences.rejectTerms)?.let { return it.id }
+            preferredCaption(selectable, preferences, listOf(language))?.let { return it.id }
         }
         return null
     }
@@ -103,6 +174,29 @@ object TrackSelector {
         return null
     }
 
+    internal fun preferredCaption(
+        tracks: List<PlayerTrack>, preferences: TrackPreferences,
+        languages: List<String> = preferences.subtitleLanguages,
+        allowForcedFallback: Boolean = true,
+    ): PlayerTrack? {
+        if (!preferences.preferSdh && !preferences.followsAudio) {
+            return firstMatch(tracks, languages, preferences.rejectTerms)
+        }
+        val sdhReject = preferences.rejectTerms.filterNot { it.equals("sdh", ignoreCase = true) }
+        val full = tracks.filterNot { it.disposition.commentary || it.forced || it.title.contains("forced", ignoreCase = true) }
+        for (language in languages) {
+            if (preferences.preferSdh) full.firstOrNull {
+                it.disposition.sdh && matches(it.lang, language) && !isRejected(it, sdhReject)
+            }?.let { return it }
+            full.firstOrNull {
+                matches(it.lang, language) && !isRejected(it, preferences.rejectTerms)
+            }?.let { return it }
+        }
+        // Keep foreign-dialogue cues on screen while waiting for a full external caption.
+        if (!allowForcedFallback) return null
+        return firstMatch(tracks.filterNot { it.disposition.commentary }, languages, preferences.rejectTerms)
+    }
+
     /** The subtitle track id to select, or `-1` for "off". Mirrors Apple `selectSubtitle`. */
     private fun selectSubtitle(
         subs: List<PlayerTrack>,
@@ -112,12 +206,12 @@ object TrackSelector {
         if (subs.isEmpty()) return SUBTITLE_OFF
         // Foreign-language content (no preferred audio matched): show full subtitles so you can follow.
         if (!gotPreferredAudio) {
-            return firstMatch(subs, preferences.subtitleLanguages, preferences.rejectTerms)?.id ?: SUBTITLE_OFF
+            return preferredCaption(subs, preferences)?.id ?: SUBTITLE_OFF
         }
         return when (preferences.forcedPolicy) {
             TrackPreferences.ForcedPolicy.OFF -> SUBTITLE_OFF
             TrackPreferences.ForcedPolicy.ALWAYS ->
-                firstMatch(subs, preferences.subtitleLanguages, preferences.rejectTerms)?.id ?: SUBTITLE_OFF
+                preferredCaption(subs, preferences)?.id ?: SUBTITLE_OFF
             TrackPreferences.ForcedPolicy.FORCED -> selectForcedSubtitle(subs, preferences)
         }
     }

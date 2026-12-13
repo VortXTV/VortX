@@ -1,6 +1,7 @@
 package com.vortx.android.player.mpv
 
 import com.vortx.android.player.PlayerTrack
+import com.vortx.android.player.TrackDisposition
 import org.json.JSONArray
 import com.vortx.android.player.presenting
 
@@ -27,6 +28,13 @@ internal fun parseMpvTrackSnapshot(json: String?): MpvTrackSnapshot? {
                 selected = track.optBoolean("selected", false),
                 forced = track.optBoolean("forced", false),
                 channels = if (type == "audio") track.optInt("demux-channel-count", 0) else 0,
+                disposition = TrackDisposition(
+                    described = type == "audio" && track.opt("visual-impaired") == true,
+                    hearingImpaired = type == "audio" && track.opt("hearing-impaired") == true,
+                    sdh = type == "sub" && track.opt("hearing-impaired") == true,
+                    commentary = track.opt("commentary") == true,
+                    containerDefault = track.opt("default") == true,
+                ),
             )
             when (type) {
                 "audio" -> audio.add(entry)
