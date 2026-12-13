@@ -21,6 +21,20 @@ struct PlaybackMeta: Hashable {
     let episode: Int?
 }
 
+// The production routing gate reads the selected streaming server and the shared hand-off policy; this harness
+// only checks the links, so both stand in with the narrowest shape ExternalPlayer.swift calls.
+enum StremioServer {
+    static let isCustom = false
+    static let base = "http://127.0.0.1:11470"
+}
+
+enum SourcePlayerChoicePolicy {
+    static func canHandOffExternally(url: URL?, isTorrent: Bool, isUsenet: Bool, requestHeaders: [String: String]?,
+                                     selectedServerURL: URL? = nil) -> Bool {
+        !isTorrent && !isUsenet && url != nil
+    }
+}
+
 // Production InfuseReturnCoordinator registers the handoff with CoreBridge/ProfileStore; this harness
 // only needs the link it returns.
 @MainActor
@@ -73,7 +87,7 @@ private func tvDefaultRouteKeepsTrailersNative(_ source: String) -> Bool {
         to: "/// A concise one-line label for a source"
     )
     return ordered([
-        "guard let player = ExternalPlayers.defaultPlayer(),",
+        "let player = ExternalPlayers.defaultPlayer(),",
         "!isTrailer,",
         "!isTorrentPlayback",
         "ExternalPlayers.open(u, in: player, metadata: curMeta, startSeconds: resumeSeconds,"
