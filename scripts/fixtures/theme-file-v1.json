@@ -2162,6 +2162,70 @@
    }
   },
   {
+   "name": "same letter spelt two ways",
+   "about": "Field names are compared exactly as spelt, never by how they look, so é written as one character and as e plus an accent are two different fields (as are Å and A plus a ring, and the kelvin sign and K). Neither is a field themes use, so the file is read with a note.",
+   "text": "{\"format\":\"vortx-theme\",\"version\":1,\"name\":\"Two spellings\",\"colors\":{\"accent\":\"#4C90E2\",\"\\u00C5\":1,\"A\\u030A\":2},\"caf\\u00e9\":1,\"cafe\\u0301\":2,\"K\":1,\"\\u212A\":2}",
+   "expect": {
+    "theme": {
+     "name": "Two spellings",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "notUsed",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "same letter spelt two ways as written",
+   "about": "The same file with the characters written out rather than escaped, given as bytes so no editor can change how they are spelt.",
+   "textBase64": "eyJmb3JtYXQiOiJ2b3J0eC10aGVtZSIsInZlcnNpb24iOjEsIm5hbWUiOiJUd28gc3BlbGxpbmdzIiwiY29sb3JzIjp7ImFjY2VudCI6IiM0QzkwRTIiLCLDhSI6MSwiQcyKIjoyfSwiY2Fmw6kiOjEsImNhZmXMgSI6MiwiSyI6MSwi4oSqIjoyfQ==",
+   "expect": {
+    "theme": {
+     "name": "Two spellings",
+     "chrome": "tinted",
+     "colors": {
+      "accent": "#4C90E2",
+      "accentBright": "#82B1EB",
+      "onAccent": "#1A1A1C",
+      "canvas": "#0E1216",
+      "surface1": "#161B21",
+      "surface2": "#1E252D",
+      "surface3": "#262F39",
+      "hairline": "#2C3642",
+      "focusRing": "#82B1EB",
+      "playerAccent": "#4C90E2"
+     },
+     "textScale": 1.0,
+     "cornerScale": 1.0,
+     "depth": "standard"
+    },
+    "notes": [
+     {
+      "code": "notUsed",
+      "field": null
+     }
+    ]
+   }
+  },
+  {
    "name": "wrong format",
    "about": "A file for something else is refused.",
    "input": {
