@@ -3000,39 +3000,63 @@ fun PlayerScreen(
         return true
     }
 
-    fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS &&
-        !playerExitRequested && !castOwned && !effectiveError && !sourceSwitchState.isSwitching &&
+    fun evidenceActive() = !playerExitRequested && !castOwned && !effectiveError && !sourceSwitchState.isSwitching &&
         sourceSwitchState.sessionKey == playbackSessionKey && originalPlaybackOwner?.isActive == true &&
         builtEngine === engine && engineHolder.get() === engine &&
         !engine.state.value.hasError && !engine.state.value.hasEnded && engine.state.value.engineFallbackReason == null
 
-    // Keep the last sample only inside this open sheet and this physical mount. Recheck Android's
-    // route around the asynchronous read as a route can change without a device being disconnected.
-    val soundFacts = if (soundPanelActive()) {
+    fun soundPanelActive() = controlSheet.value == ControlSheet.AUDIO_SETTINGS && evidenceActive()
+    fun playbackInfoActive() = controlSheet.value == ControlSheet.INFO && evidenceActive()
+
+    // Reading output in Info never authorises the audio settings actions. A replacement sheet, load,
+    // device or track discards the old sample, including during paused playback.
+    val diagnosticsView = androidx.compose.ui.platform.LocalView.current
+    val (soundFacts, infoRows) = if (soundPanelActive() || playbackInfoActive()) {
+        val sheet = controlSheet.value
         val selected = playerState.audioTracks.singleOrNull { it.selected }?.id
         val changedAt = routeChangedAtMs
-        key(engine, playbackSessionKey, sourceSwitchState.revision, changedAt, selected, audioOutputMode, audioDelaySeconds) {
+        val source = sourceSwitchState.currentSource
+        val claims = remember(sheet, source) {
+            if (sheet == ControlSheet.INFO && source != null) playbackSourceFacts(source) else null
+        }
+        key(engine, playbackSessionKey, sheet, changedAt, selected, audioOutputMode, audioDelaySeconds,
+            playerState.startupEvidence, playerState.metadata, playerState.audioTracks, playerState.subtitleTracks) {
             var observed by remember { mutableStateOf(SoundPanelFacts()) }
-            LaunchedEffect(lifecycleOwner) {
+            var rows by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+            LaunchedEffect(lifecycleOwner, diagnosticsView) {
                 lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    fun current() = controlSheet.value == sheet && evidenceActive() && routeChangedAtMs == changedAt &&
+                        engine.state.value.audioTracks.singleOrNull { it.selected }?.id == selected
                     try {
-                        while (isActive && soundPanelActive()) {
+                        while (isActive && current()) {
                             observed = sampleSoundPanel(
-                                active = { soundPanelActive() && routeChangedAtMs == changedAt &&
-                                    engine.state.value.audioTracks.singleOrNull { it.selected }?.id == selected },
+                                active = ::current,
                                 route = { withContext(Dispatchers.IO) { AudioRoute.reportedMediaDevice(context) } },
                                 read = { id -> if (selected != null) engine.readAudioOutput(changedAt, id) else null },
                             )
+                            if (sheet == ControlSheet.INFO && current()) {
+                                rows = samplePlaybackInfo(
+                                    active = ::playbackInfoActive, state = playerState, current = { engine.state.value },
+                                    claims = claims, sound = observed,
+                                    display = {
+                                        diagnosticsView.display?.takeIf { it.isValid }?.mode?.let {
+                                            displayModeLabel(it.physicalWidth, it.physicalHeight, it.refreshRate)
+                                        }
+                                    },
+                                    stats = engine::playbackStats,
+                                )
+                            }
                             delay(1000L)
                         }
                     } finally {
                         observed = SoundPanelFacts()
+                        rows = emptyList()
                     }
                 }
             }
-            observed
+            observed to rows
         }
-    } else SoundPanelFacts()
+    } else SoundPanelFacts() to emptyList()
 
     fun gamepadContext(): GamepadContext {
         val state = engine.state.value
@@ -3363,8 +3387,6 @@ fun PlayerScreen(
                         !playerExitRequested && !castOwned && live.isBuffering && !live.hasError && !live.hasEnded
                 }
             } else null,
-            // Share the same active-media evidence as the badge row; unknown range stays absent.
-            dynamicRange = playerState.metadata.dynamicRange.label,
             seekStepMs = seekStepMs,
             backStepMs = backStepMs,
             seekStepSeconds = seekStepSeconds,
@@ -3615,8 +3637,8 @@ fun PlayerScreen(
                     enginePreference = effective
                 }
             },
-            // Playback Info: read the live engine stats on each call so the overlay refreshes while open.
-            playbackInfo = { engine.playbackStats() },
+            // Recheck ownership before handing the current sample to either host.
+            playbackInfo = { if (playbackInfoActive()) infoRows else emptyList() },
             // Hardware/software decode (mpv-only). Host-tracked so the checkmark is reactive.
             hardwareDecodingAvailable = engine.hardwareDecodingAvailable,
             hardwareDecoding = hardwareDecoding,

@@ -163,9 +163,6 @@ internal fun PlayerChrome(
     playable: Playable,
     state: PlayerState,
     torrentStatus: String? = null,
-    /// Active input/decoded dynamic range for Playback Info, not a display/output guarantee.
-    /// Null omits the row when the current engine has no unambiguous evidence.
-    dynamicRange: String? = null,
     /// The relative-seek step (ms + whole seconds) for the transport +/- buttons, from the viewer's Skip
     /// step setting (Apple `stremiox.seekStep`). Defaults keep the chrome usable in isolation at 10s.
     seekStepMs: Long = 10_000L,
@@ -301,8 +298,7 @@ internal fun PlayerChrome(
     enginePreference: PlayerEngineRouter.Override = PlayerEngineRouter.Override.AUTO,
     liveEngineLabel: String = "",
     onSelectEnginePreference: (PlayerEngineRouter.Override) -> Unit = {},
-    /// Live playback stats for the Playback Info sheet, re-read on each recomposition so the overlay stays
-    /// current while open. Empty when the engine exposes nothing.
+    /// The guarded snapshot is available only while this mount owns the open Info sheet.
     playbackInfo: () -> List<Pair<String, String>> = { emptyList() },
     /// Hardware / software decode toggle (mpv-only; hidden on the Dolby Vision player). Software is the
     /// escape hatch for green / garbled frames; Hardware (mediacodec) stays the default.
@@ -1431,7 +1427,8 @@ internal fun PlayerChrome(
             )
             ControlSheet.INFO -> ControlSelectionSheet(
                 title = "Playback Info",
-                options = playbackInfoOptions(playable, currentSource, dynamicRange, playbackInfo()),
+                options = listOf(SheetOption("Close", false)),
+                accessory = { PlaybackInfoRows(playbackInfo(), emberAccent) },
                 emberAccent = emberAccent,
                 onDismiss = { openSheet = ControlSheet.NONE },
             )
@@ -1824,29 +1821,23 @@ private fun StreamLinkQrOverlay(link: String, title: String, onDismiss: () -> Un
     }
 }
 
-/// Build the Playback Info sheet rows: the title, the current source (release / add-on / size), and the
-/// live engine stats. Every row is informational (non-interactive). Mirrors the Apple Playback Info panel.
-private fun playbackInfoOptions(
-    playable: Playable,
-    currentSource: StreamSource?,
-    dynamicRange: String?,
-    stats: List<Pair<String, String>>,
-): List<SheetOption> = buildList {
-    add(SheetOption("Now Playing", false, enabled = false, isHeader = true))
-    add(SheetOption(playable.title, false, enabled = false))
-    // The honest dynamic-range line: true Dolby Vision on the DV lane, or "HDR10 (tone-mapped from Dolby
-    // Vision)" for a DV source on the libmpv lane, so the app never claims DV over tone-mapped pixels.
-    dynamicRange?.let { add(SheetOption("Dynamic range", false, detail = it, enabled = false)) }
-    currentSource?.let { src ->
-        add(SheetOption("Source", false, enabled = false, isHeader = true))
-        val release = src.title.lineSequence().firstOrNull()?.trim().orEmpty().ifBlank { src.addon }
-        if (release.isNotBlank()) add(SheetOption("Release", false, detail = release.take(80), enabled = false))
-        if (src.addon.isNotBlank()) add(SheetOption("Add-on", false, detail = src.addon, enabled = false))
-        StreamRanking.sizeText(src)?.let { add(SheetOption("Size", false, detail = it, enabled = false)) }
-    }
-    if (stats.isNotEmpty()) {
-        add(SheetOption("Playback", false, enabled = false, isHeader = true))
-        stats.forEach { (label, value) -> add(SheetOption(label, false, detail = value, enabled = false)) }
+/** A single spoken label per fact. TV viewers can scroll read-only rows without activating a button. */
+@Composable
+private fun PlaybackInfoRows(rows: List<Pair<String, String>>, accent: Color) {
+    val tv = LocalPlayerChromeIsTv.current
+    Column {
+        if (rows.isEmpty()) Text("Playback details unavailable", color = Color.White, fontSize = 15.sp)
+        rows.forEach { (label, value) ->
+            var focused by remember { mutableStateOf(false) }
+            Text(
+                text = "$label · $value",
+                color = if (focused) accent else Color.White,
+                fontSize = 15.sp,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .then(if (tv) Modifier.onFocusChanged { focused = it.isFocused }.focusable() else Modifier)
+                    .padding(vertical = 12.dp, horizontal = 4.dp),
+            )
+        }
     }
 }
 

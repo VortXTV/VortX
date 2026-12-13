@@ -6,6 +6,10 @@ data class PlaybackMetadata(
     val dynamicRange: PlaybackDynamicRange = PlaybackDynamicRange.UNKNOWN,
     val audioSelected: Boolean = false, val audioLanguage: String? = null,
     val audioCodec: String? = null, val audioChannels: Int = 0,
+    /** mpv's post-filter video transfer, before the Android compositor. Null if not reported. */
+    val filterOutputRange: PlaybackDynamicRange? = null,
+    /** Native selector paired with this input. Null while decoder and selection callbacks disagree. */
+    val audioTrackId: Int? = null,
 ) {
     fun pills(): List<PlaybackMetadataPill> = buildList {
         if (width > 0 && height > 0) {
@@ -15,7 +19,7 @@ data class PlaybackMetadata(
             }
             add(PlaybackMetadataPill("quality", quality, "Video resolution: $width by $height, $quality"))
         }
-        dynamicRange.label?.let { add(PlaybackMetadataPill("range", it, "Active video dynamic range: $it")) }
+        (filterOutputRange ?: dynamicRange).label?.let { add(PlaybackMetadataPill("range", it, "Active video dynamic range: $it")) }
         if (audioSelected) {
             val parts = mutableListOf<String>()
             audioLanguage?.trim()?.takeIf {
