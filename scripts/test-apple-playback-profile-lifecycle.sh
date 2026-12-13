@@ -216,9 +216,14 @@ ${settlement}
     }
 }
 @MainActor final class UIApplication { static let shared=UIApplication(); var isIdleTimerDisabled=false }
+@MainActor final class UIScreen { var brightness: CGFloat = 0.5 }
+${player.includes('private struct PlayerBrightnessLease') ? declaration(player, 'private struct PlayerBrightnessLease') : ''}
 ${idle}
 @MainActor final class IdlePresentation {
     let playbackIdleTimerOwner=UUID()
+    func adjust(_ screen: UIScreen, level: Double) {
+        ${idle.includes('static func adjustBrightness') ? 'IOSPlaybackIdleTimer.adjustBrightness(playbackIdleTimerOwner, screen: screen, level: level)' : ''}
+    }
     func appear() {
 ${lifecycle.appear}
     }
