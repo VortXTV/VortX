@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.prefs.AppLanguage
 import com.vortx.android.ui.prefs.AppearancePrefs
+import com.vortx.android.ui.theme.LocalProfileTheme
 import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXTheme
@@ -78,7 +79,10 @@ fun AppearanceScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.md),
         ) {
-            SettingsSection(
+            val localTheme = LocalProfileTheme.current
+            ThemeImportControls(localTheme, isTv)
+            val showProfileColors = localTheme == null || (localTheme.loaded && localTheme.palette == null)
+            if (showProfileColors) SettingsSection(
                 title = "Accent",
                 footer = "Changes apply immediately to selection, focus, progress, and primary actions.",
             ) {
@@ -102,7 +106,7 @@ fun AppearanceScreen(
 
             SourceBadgeSettings(isTv)
 
-            SettingsSection(
+            if (showProfileColors) SettingsSection(
                 title = "Background",
                 footer = "OLED Black uses true black for the canvas and neutral dark surfaces.",
             ) {

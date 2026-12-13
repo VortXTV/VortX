@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="theme_import_title">Theme file</string>
+    <string name="theme_import_scope">Choose a local VortX theme file up to 64 KB. Applied colours stay on this device for this profile.</string>
+    <string name="theme_import_unavailable">Select an adult profile on a signed-in account to use a local theme.</string>
+    <string name="theme_import_loading">Updating theme…</string>
+    <string name="theme_import_pick">Choose theme file</string>
+    <string name="theme_import_no_picker">No file picker is available. You can still use the built-in colours.</string>
+    <string name="theme_import_no_tv_picker">This TV has no compatible file picker. You can still use the built-in colours.</string>
+    <string name="theme_import_not_local">Choose one file from Downloads or device storage.</string>
+    <string name="theme_import_save_failed">The change could not be saved. Check the active profile and available storage.</string>
+    <string name="theme_import_active">Local theme active. Reset to use your saved accent and background again.</string>
+    <string name="theme_import_reset">Reset local theme</string>
+    <string name="theme_import_preview">Preview colours</string>
+    <string name="theme_import_sample">Sample title</string>
+    <string name="theme_import_supported">Applies the accent, glow, background, panels and dividers. Android keeps your text size, corners and depth. Separate focus and player colours and web styles are ignored.</string>
+    <string name="theme_import_apply">Apply colours</string>
+    <string name="theme_import_cancel">Cancel</string>
+</resources>
