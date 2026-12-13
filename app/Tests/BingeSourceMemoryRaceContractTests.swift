@@ -255,6 +255,7 @@ private func settledOld(_ groups: [CoreStreamSourceGroup], loaded: Int, total: I
 @main
 enum BingeSourceMemoryRaceContractTests {
     static func main() async {
+        ranksOnlyTheRequestedOrder()
         watchedSourcePermutations()
         SourcePreferences.stub = StubPrefs()   // default order: debrid first (torrents NOT ranked first)
 
@@ -810,6 +811,35 @@ enum BingeSourceMemoryRaceContractTests {
                    "a raw torrent the debrid service holds cached keeps the watched add-on in front, addonOrder=\(addonOrder)")
         }
         SourcePreferences.stub = StubPrefs()
+    }
+
+    private static func ranksOnlyTheRequestedOrder() {
+        let first = stream(#"{"url":"https://cdn.invalid/a.mkv","name":"Show 1080p WEB","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let second = stream(#"{"url":"https://cdn.invalid/b.mkv","name":"Show 1080p WEB","behaviorHints":{"bingeGroup":"pack"}}"#)
+        let duplicate = stream(#"{"url":"https://cdn.invalid/a.mkv","name":"Rival 1080p WEB"}"#)
+        let groups = [group("B", [duplicate, direct720]), group("A", [first, second])]
+        defer { SourcePreferences.stub = StubPrefs() }
+        for addonOrder in [false, true] {
+            SourcePreferences.stub = StubPrefs()
+            SourcePreferences.stub.useAddonOrder = addonOrder
+            for (strict, preserve) in [(true, true), (false, true), (false, false)] {
+                var reads: [String] = []
+                let rows = StreamRanking.rankedCandidates(groups, continuity: hint1080, binge: "pack",
+                    pin: ResolvedPin(addon: "A"), sticky: (addon: "A", bingeGroup: "pack"),
+                    stickyAuthoritative: false, preserveChosenRelease: preserve, desiredAudioLanguage: "en",
+                    qualityFloor: 1080, keepInstantSource: true, strictEpisode: strict,
+                    providerPenalty: { reads.append($0); return $0 == "B" })
+                let expected = strict ? [first, second] :
+                    (addonOrder && !preserve ? [first, direct720, second] : [first, second, direct720])
+                let mode = "strict=\(strict) preserve=\(preserve) addonOrder=\(addonOrder)"
+                expect(rows == expected, "ranking preserves stable ties, the pinned duplicate and floor admission, \(mode)")
+                // One priority read in the chosen order and one score read when ranking is enabled.
+                let perRow = (preserve ? 1 : 0) + (addonOrder ? 0 : 1)
+                expect(reads.filter { $0 == "A" }.count == 2 * perRow
+                       && reads.filter { $0 == "B" }.count == (strict ? 1 : 2) * perRow,
+                       "ranking does not run a discarded order over admitted rows, \(mode)")
+            }
+        }
     }
 
     private static func automaticEpisodeAdmission() {
