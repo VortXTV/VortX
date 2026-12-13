@@ -134,6 +134,10 @@ object SettingsBackup {
         "vortx.ambient.enabled",
         "vortx.ambient.delayMinutes",
         "vortx.ambient.genericArt",
+        // My MDBList lists (MdbListUserLists.SHOWN_LISTS_KEY): which of the viewer's own MDBList lists show as
+        // Home rows. The ids belong to the MDBList key on THIS device, and the pinned engine's website parser
+        // rejects unknown synced keys (Apple twin lists the same).
+        "vortx.mdblist.shownLists",
     )
 
     /** Per-account sync bookkeeping and Keychain mutation state belong only to the current device. */
