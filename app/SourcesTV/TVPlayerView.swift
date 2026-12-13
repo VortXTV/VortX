@@ -4026,6 +4026,7 @@ struct TVPlayerView: View {
         var isStatus: Bool = false     // a Timing status line: drawn as text, never capitalised, never focused
         var isEnabled: Bool = true
         var skipField: SkipField? = nil   // non-nil only on the skip editor's Start/End rows
+        var sourceBadges: PlayerSourceBadges?
         var action: () -> Void = {}
 
         init(
@@ -4037,6 +4038,7 @@ struct TVPlayerView: View {
             isStatus: Bool = false,
             isEnabled: Bool = true,
             skipField: SkipField? = nil,
+            sourceBadges: PlayerSourceBadges? = nil,
             action: @escaping () -> Void = {}
         ) {
             let identity = accessibilityID ?? "row.\(UUID().uuidString)"
@@ -4050,6 +4052,7 @@ struct TVPlayerView: View {
             self.isStatus = isStatus
             self.isEnabled = isEnabled
             self.skipField = skipField
+            self.sourceBadges = sourceBadges
             self.action = action
         }
 
@@ -4063,6 +4066,7 @@ struct TVPlayerView: View {
                 isStatus: isStatus,
                 isEnabled: isEnabled,
                 skipField: skipField,
+                sourceBadges: sourceBadges,
                 action: action
             )
         }
@@ -4750,6 +4754,8 @@ struct TVPlayerView: View {
         }
         let owner = EpisodeSourceOwner(core: core, account: account)
         let revision = DebridKeys.shared.revision
+        let badgeStyle = PlayerSourceBadges.Style()
+        var groupCount = 0
         let qualityOptions = StreamRanking.resolutionOptions(groups)
         if qualityOptions.count > 1 {
             rows.append(OptionRow(accessibilityID: "sources.quality", label: "Quality", detail: "›") {
@@ -4779,23 +4785,27 @@ struct TVPlayerView: View {
                     .map(\.stream)
                 guard !best.isEmpty else { continue }
                 let groupIdentity = VXProbeRedaction.identityToken(group.id)
+                groupCount += 1
                 rows.append(OptionRow(
                     accessibilityID: "sources.group.\(groupIdentity)",
-                    label: group.addon,
+                    label: SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)"),
                     isHeader: true
                 ))
                 for stream in best {
                     guard count < maxInPlayerSources else { break }
                     count += 1
                     let info = StreamRanking.sourceRowDetail(stream)
-                    let name = String(sourceLabel(stream).prefix(40))
+                    let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
+                    let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
+                    let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts)
                     let row = TVSourcePanelPolicy.Row(target: target, owner: owner, revision: revision,
                         origin: SourceOrigin(id: group.id, addon: group.addon), stream: stream)
                     rows.append(OptionRow(
                         accessibilityID: "sources.stream.\(groupIdentity).\(VXProbeRedaction.identityToken(stream.id))",
                         label: "\(info.tags)   \(name)",
                         detail: info.size ?? "",
-                        isSelected: playableURL(for: stream) == curURL
+                        isSelected: playableURL(for: stream) == curURL,
+                        sourceBadges: badges
                     ) {
                         resolveAndSwitchStream(row)
                     })
@@ -5997,13 +6007,19 @@ struct TVPlayerView: View {
                                         .id(i)
                                 } else {
                                     HStack {
-                                        Text(row.label).lineLimit(1)
-                                            .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+                                        if let badges = row.sourceBadges, badges.palette != nil {
+                                            badges.line
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+                                                .environment(\.sourceBadgeHighlighted, i == optionRow)
+                                        } else {
+                                            Text(row.label).lineLimit(1)
+                                                .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.textPrimary)
+                                        }
                                         Spacer()
                                         if row.isSelected {
                                             Image(systemName: "checkmark")
                                                 .foregroundStyle(i == optionRow ? Theme.Palette.canvas : Theme.Palette.accent)
-                                        } else if !row.detail.isEmpty {
+                                        } else if !row.detail.isEmpty, row.sourceBadges?.palette == nil {
                                             Text(row.detail)
                                                 .foregroundStyle(i == optionRow ? Theme.Palette.canvas.opacity(0.85) : Theme.Palette.textSecondary)
                                         }
@@ -14528,8 +14544,8 @@ struct TVPlayerView: View {
                 if !row.isEnabled { traits.insert(.notEnabled) }
                 return .init(
                     id: "option.\(row.accessibilityID)",
-                    label: row.label,
-                    value: value,
+                    label: row.sourceBadges?.spoken ?? row.label,
+                    value: row.sourceBadges?.spoken == nil ? value : nil,
                     hint: opensSubmenu ? "Opens submenu" : nil,
                     traits: traits,
                     isEnabled: row.isEnabled && !row.isHeader

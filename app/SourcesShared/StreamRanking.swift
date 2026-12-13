@@ -1663,6 +1663,10 @@ enum StreamRanking {
     /// the iOS/Mac source row renders it as a prominent badge, so repeating it in the tag line read
     /// as a doubled "4K · 4K · HDR". The in-player lists, which have no badge, use `sourceDetail`.
     static func flavorTags(_ s: CoreStream) -> [String] {
+        rowTags(s).tags
+    }
+
+    private static func rowTags(_ s: CoreStream) -> (tags: [String], cacheClaim: Bool) {
         let t = qualityText(s)
         var tags: [String] = []
         // Source / encode
@@ -1699,11 +1703,12 @@ enum StreamRanking {
             tags.append("H.264")
         }
         // The viewer's own media server plays directly from their server, so it reads Direct, never Cached.
+        let marker = s.vortxProvider == nil ? cacheMarker(t) : nil
         if s.vortxProvider != nil { tags.append("Direct") }
-        else if isCached(s, t) { tags.append("Cached") }
+        else if marker ?? (s.url != nil && s.infoHash == nil) { tags.append("Cached") }
         // Why this source sits at the bottom. `score` sinks a junk name on a media server too, so it shows there.
         if let junk = junkClass(t) { tags.append(junk) }
-        return tags
+        return (tags, marker == true)
     }
 
     /// WEB, WEB-DL, WEBRip, WEBHD or WEBCap as a whole token, so a name such as Webster is not a WEB release.
@@ -1730,7 +1735,9 @@ enum StreamRanking {
     /// A source row's detail line: the release this device remembers ("Unavailable", "Played fine") first,
     /// then `sourceDetail`. `showsRelease` false leaves the label out (a row that already says it played).
     static func sourceRowDetail(_ s: CoreStream, showsRelease: Bool = true) -> (tags: String, size: String?) {
-        let detail = sourceDetail(s)
+        let detail = rowParseCache.existingValue(for: ScoreStreamKey(s)).map { parse in
+            (tags: ([parse.quality ?? "Other"] + parse.tags).joined(separator: " · "), size: parse.size)
+        } ?? sourceDetail(s)
         guard showsRelease, let label = releaseLabel(s) else { return detail }
         return ("\(label) · \(detail.tags)", detail.size)
     }
@@ -1759,11 +1766,37 @@ enum StreamRanking {
     /// is never shown as cached: it plays directly from the viewer's own server.
     static func rowFacts(_ s: CoreStream, debridCached: Bool = false) -> SourceRowFacts {
         let parse = rowParseCache.value(for: ScoreStreamKey(s)) { parseRow(s) }
+        return projectRow(s, parse: parse, debridCached: debridCached)
+    }
+
+    /// The chooser and player borrow only an already drawn row. Reapply the
+    /// current viewer's ordering and cache evidence without matching text again.
+    /// Player menus lack a live scoped cache check. Pass nil there so a
+    /// previously cached torrent cannot become an apparent swarm on reopen.
+    static func displayedRowFacts(_ s: CoreStream, debridCached: Bool?) -> SourceRowFacts? {
+        guard let parse = rowParseCache.existingValue(for: ScoreStreamKey(s)) else { return nil }
+        var result = projectRow(s, parse: parse, debridCached: debridCached == true)
+            .admitted(showSwarm: debridCached != nil)
+        // Direct URLs retain their existing instant-play ranking. A new
+        // preview or player badge needs an actual cache marker or account hit.
+        result.showsCached = s.vortxProvider == nil && (debridCached == true || parse.cacheClaim)
+        return result
+    }
+
+    private static func projectRow(_ s: CoreStream, parse: RowParse, debridCached: Bool) -> SourceRowFacts {
         let codes = viewerFirst(parse.languageCodes)
         let languages = codes.isEmpty ? [] : [codes.map { $0.uppercased() }.joined(separator: " ")]
-        return SourceRowFacts(quality: parse.quality, pills: parse.pills, facts: parse.facts + languages,
-                              showsCached: s.vortxProvider == nil && (debridCached || parse.tags.contains("Cached")),
-                              languageCodes: codes, flavorTags: parse.tags, size: parse.size)
+        let cached = s.vortxProvider == nil && (debridCached || parse.tags.contains("Cached"))
+        var result = SourceRowFacts(quality: parse.quality, pills: parse.pills, facts: parse.facts + languages,
+                                    showsCached: cached, languageCodes: codes, flavorTags: parse.tags, size: parse.size)
+        result.reportedSeeders = parse.reportedSeeders
+        if !cached, parse.supportsSwarm, s.externalUrl == nil, s.ytId == nil,
+           s.nzbUrl == nil, s.nzbUrls?.isEmpty != false,
+           let hash = s.infoHash, hash.utf8.count == 40, hash.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+            result.isSwarm = true
+            if parse.validCount { result.seeders = parse.reportedSeeders }
+        }
+        return result
     }
 
     /// The part of a row's facts that depends on the stream alone. The viewer's languages and the
@@ -1775,6 +1808,10 @@ enum StreamRanking {
         let facts: [String]
         let tags: [String]
         let size: String?
+        let reportedSeeders: String?
+        let supportsSwarm: Bool
+        let validCount: Bool
+        let cacheClaim: Bool
         /// Sorted; `rowFacts` puts the viewer's languages first.
         let languageCodes: [String]
     }
@@ -1786,7 +1823,7 @@ enum StreamRanking {
     private static let rowParseCache = RankingMemo<ScoreStreamKey, RowParse>(capacity: 4_096)
 
     private static func parseRow(_ s: CoreStream) -> RowParse {
-        let tags = flavorTags(s)
+        let (tags, cacheClaim) = rowTags(s)
         let label = qualityLabel(s)
         var pills = rangePillTags.filter(tags.contains).prefix(2).map { $0 }
         if let junk = tags.lazy.compactMap({ junkWords[$0] }).first {
@@ -1799,9 +1836,36 @@ enum StreamRanking {
         if s.vortxProvider != nil { facts.append("Direct") }
         let size = sizeText(s)
         if let size { facts.append(size) }
-        if s.isTorrent, let seeders = displaySeeders(s) { facts.append(seedersText(seeders)) }
+        let text = qualityText(s)
+        let supportsSwarm = s.isTorrent && sourceType(s, text) == .torrent
+            && !advertisesCache(text) && !boundedMatch(text, "cached")
+        let count = s.isTorrent ? displaySeeders(s) : nil
+        let reported = count.map(seedersText)
+        if let reported { facts.append(reported) }
         return RowParse(quality: label == "Other" ? nil : label, pills: pills, facts: facts, tags: tags, size: size,
-                        languageCodes: audioLanguageCodes(s))
+                        reportedSeeders: reported, supportsSwarm: supportsSwarm,
+                        validCount: supportsSwarm && (count.map { exactCount($0, in: s) } ?? false),
+                        cacheClaim: cacheClaim, languageCodes: audioLanguageCodes(s))
+    }
+
+    /// Ranking can clamp a numeric prefix. A displayed count needs a whole,
+    /// positive integer with no contradictory report on the same source.
+    private static func exactCount(_ count: Int, in s: CoreStream) -> Bool {
+        let peer = #"(?:peers?|leech(?:ers|es)?)(?![a-z])"#
+        let label = #"(?:👤[:\h]*|(?<![\p{L}\p{N}])seed(?:er)?s?\h*:\h*|(?<![\p{L}\p{N}])seed(?:s|ers)\h+(?=\d+\h*(?:[|,/]\h*)?\#(peer)))"#
+        // Only a field end, another recognised label or a layout separator
+        // may follow. An unmatched label invalidates the whole report.
+        let value = #"([0-9]{1,7}(?=\h*(?:$|[\r\n|•·\p{So}]|(?:[,/]\h*)?\#(peer))))?"#
+        guard (1...1_000_000).contains(count), let marker = regex(label + value) else { return false }
+        var found = false
+        for field in [s.name, s.description, s.behaviorHints?.filename].compactMap({ $0 }) {
+            let text = field.lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
+            for match in marker.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                guard let range = Range(match.range(at: 1), in: text), Int(text[range]) == count else { return false }
+                found = true
+            }
+        }
+        return found
     }
 
     /// The audio language codes a row shows, read the way the ranker reads audio (`languageScore`): only in
@@ -2079,6 +2143,10 @@ enum StreamRanking {
            debridCachedHashes.contains(hash) {
             return true
         }
+        return cacheMarker(text) ?? (s.url != nil && s.infoHash == nil)
+    }
+
+    private static func cacheMarker(_ text: String) -> Bool? {
         // "[RD download]" forms, "⏳" hourglass, "⬇" download arrow, "❌ not ready", "🎟" ticket.
         // "download" is only a cache signal inside a bracketed service tag ([PM download]); the bare
         // word appears in ordinary release names ("Download.2005") and must not force uncached.
@@ -2087,17 +2155,18 @@ enum StreamRanking {
             || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#) {
             return false
         }
+        return advertisesCache(text) ? true : nil
+    }
+
+    private static func advertisesCache(_ text: String) -> Bool {
         // "[RD+]"-style plus tags, "⚡" bolt, "(Instant RD)" (instant bound to a service code, so the movie
         // title "Instant Family" is not read as cached, T9), a bounded "cached" inside the technical tags
         // (after the year/resolution marker, so a title word does not force it), "🎫" ticket.
         // The "+" plus tag only counts bound to a known service code inside brackets; a bare "+]"
         // substring occurs in ordinary release names and would misclassify them as cached.
-        if text.contains("⚡") || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]"#)
+        text.contains("⚡") || matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]"#)
             || matches(text, #"instant\s*(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)(?![a-z0-9])"#)
-            || boundedMatch(technicalTags(text), "cached") || text.contains("🎫") {
-            return true
-        }
-        return s.url != nil && s.infoHash == nil   // plain URL with no contrary marker
+            || boundedMatch(technicalTags(text), "cached") || text.contains("🎫")
     }
 }
 
@@ -2109,15 +2178,34 @@ struct SourceRowFacts: Equatable, Sendable {
     /// Range pills (at most two), then the junk word or the audio pill.
     let pills: [String]
     /// Source class, codec, Direct, size, seeders (torrents only) and advertised audio language codes.
-    let facts: [String]
+    var facts: [String]
     /// The CACHED pill: text marker or coordinator proof, never on the viewer's own media server.
-    let showsCached: Bool
+    var showsCached: Bool
     /// Advertised audio language codes, the viewer's language first.
     let languageCodes: [String]
     /// Every parsed tag (`StreamRanking.flavorTags`) and the size, so the Compact labels line reuses this parse.
     let flavorTags: [String]
     let size: String?
     var factsLine: String { facts.joined(separator: " · ") }
+
+    fileprivate var reportedSeeders: String?
+    var isSwarm = false
+    var seeders: String?
+    var swarmDescription: String? { isSwarm ? (seeders ?? "Seeder count unavailable") : nil }
+
+    /// Keep the shared raw parse and sort contract intact. Only admitted
+    /// evidence may reach a displayed or spoken source row.
+    func admitted(showSwarm: Bool = true) -> Self {
+        var row = self
+        if !showSwarm {
+            row.isSwarm = false
+            row.seeders = nil
+        }
+        if let reportedSeeders, row.seeders == nil {
+            row.facts.removeAll { $0 == reportedSeeders }
+        }
+        return row
+    }
 }
 
 /// Opaque add-on binge groups are compared for equality only, and scoped to their add-on when known.

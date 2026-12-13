@@ -36,17 +36,28 @@ def wired(paths):
         text=pathlib.Path("app", source).read_text()
         for marker in markers:
             assert marker in text, f"{source} lost {marker}"
+        if source.endswith("/DetailView.swift") or source.endswith("/iOSDetailView.swift"):
+            assert "StreamRanking.displayedRowFacts(stream, debridCached: nil)" in text, "chooser must not infer swarm eligibility"
+            assert "rowFacts(stream, debridCached: debridCached).admitted(showSwarm: enabled)" in text
+            assert "facts.swarmDescription" in text
 wired({
     "SourcesTV/TVSourceRowBadgeLine.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes"],
     "SourcesiOS/iOSSourceRowBadges.swift": ["if let palette", "SourceBadgeLines(row: SourceBadgeRow(", "languageCodes: facts.languageCodes"],
     "SourcesTV/DetailView.swift": [".modifier(SourceBadgeOpacity(enabled: enabled))", ".modifier(SourceBadgeOpacity(enabled: enabled, detail: true))", "SourceBadgeScope(rows: shownRows.count, playback: presenter.request != nil)"],
     "SourcesiOS/iOSDetailView.swift": [".modifier(SourceBadgeOpacity(enabled: enabled))", ".modifier(SourceBadgeOpacity(enabled: enabled, detail: true))", "SourceBadgeScope(rows: plan.shown, playback: isSuspended)", r".environment(\.sourceBadgeHighlighted, active)"],
     "SourcesTV/SettingsView.swift": ["SourceBadgeSettings()"],
+    "Sources/PlayerScreen.swift": ["let badgeStyle = PlayerSourceBadges.Style()", "StreamRanking.displayedRowFacts(stream, debridCached: nil)",
+        "sourceBadges: badges", "badges.line", "row.sourceBadges?.spoken ?? row.label", "switchStream(to: stream, url: sURL"],
+    "SourcesTV/TVPlayerView.swift": ["let badgeStyle = PlayerSourceBadges.Style()", "StreamRanking.displayedRowFacts(stream, debridCached: nil)",
+        "sourceBadges: badges", "sourceBadges: sourceBadges", "badges.line", "row.sourceBadges?.spoken ?? row.label",
+        "resolveAndSwitchStream(row)"],
     "SourcesiOS/iOSSettingsView.swift": ["SourceBadgeSettings()"],
     "SourcesShared/SourceRowBadges.swift": ["SourceBadgeShape(drawing:", "Text(verbatim: badge.spoken)", "plate(short)", "highlighted: focused || highlighted"],
     "SourcesShared/SourceBadgeSettings.swift": ["choice.shouldShow(rows: rows, kids: viewer.isKids",
         "picker: profiles.needsPicker", "playback || gate.playerActive", "pinChallenge != nil", "eligible(choice.wrappedValue) == offered",
         '.onExitCommand { answer("back") }', ".keyboardShortcut(.cancelAction)", "SourceBadgeBook.shared.swatches",
+        "await Task.yield()", "visit == Self.currentVisit", "ContinueWatchingPreferences.selectionEpoch",
+        "sample: preview?().map(SourceBadgeSample.init)", "SourceBadgePreview(sample: .partial",
         'if selected.style == "tinted"', "ColorPicker(", "choice.tints.removeAll()"]
 })
 # Keep the production serializer and all its filters. Only the secret key prefixes need stubs.
@@ -70,13 +81,16 @@ cat > "$dir/UIStubs.swift" <<'SWIFT'
 import SwiftUI
 struct BadgeHost: View {
     var body: some View {
-        SourceBadgeSettings().modifier(SourceBadgeScope(rows: 2, playback: false))
+        SourceBadgeSettings().modifier(SourceBadgeScope(rows: 2, playback: false) { nil })
     }
 }
+enum ContinueWatchingPreferences { static let selectionEpoch: UInt64 = 0 }
 @MainActor final class VortXSyncManager: ObservableObject {
     static let shared = VortXSyncManager()
 }
-struct SourceRowFacts { let factsLine: String }
+SWIFT
+sed -n '/^struct SourceRowFacts: /,/^}/p' app/SourcesShared/StreamRanking.swift >> "$dir/UIStubs.swift"
+cat >> "$dir/UIStubs.swift" <<'SWIFT'
 enum StreamRanking {
     static func spokenFacts(_ facts: SourceRowFacts) -> String { facts.factsLine }
     static func spokenPill(_ pill: String) -> String { pill }

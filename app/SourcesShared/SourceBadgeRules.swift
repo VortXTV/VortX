@@ -131,6 +131,59 @@ struct SourceBadge: Sendable {
     }
 }
 
+/// Player and preview layouts accept only catalogue entries. In particular a
+/// missing quality is not a free-form fallback for an add-on's title or URL.
+struct SourceBadgeSample: Sendable {
+    let badges: [SourceBadge]
+    let note: String?
+    var spoken: String { (badges.map(\.spoken) + [note].compactMap { $0 }).joined(separator: ", ") }
+
+    static let example = Self(quality: "4K", pills: ["DV", "ATMOS 7.1"], facts: ["WEB", "HEVC"])
+    static let partial = Self(quality: nil, pills: [], facts: ["WEB"])
+
+    init(quality: String?, pills: [String], facts: [String], cached: Bool = false,
+         languages: [String] = [], missingSeeders: Bool = false) {
+        let book = SourceBadgeBook.shared
+        var parts: [SourceBadge] = []
+        if let quality, book.lookup.quality[quality] != nil,
+           let item = SourceBadge.resolve("quality", quality) { parts.append(item) }
+        if cached, let item = SourceBadge.resolve("cached", "showsCached") { parts.append(item) }
+        parts += pills.compactMap { SourceBadge.resolve("pill", $0) }
+        for value in facts where value.utf8.count <= 36 {
+            guard let item = SourceBadge.resolve("fact", value) else { continue }
+            if item.spec.id == "languages" {
+                guard value == languages.map({ $0.uppercased() }).joined(separator: " "),
+                      languages.allSatisfy({ book.languages[$0] != nil }) else { continue }
+            }
+            if item.spec.id == "seeders" && cached { continue }
+            parts.append(item)
+        }
+        badges = parts
+        if missingSeeders { note = "Seeder count unavailable" }
+        else if parts.isEmpty { note = "No details reported" }
+        else if !parts.contains(where: { $0.spec.category == "quality" }) { note = "Quality not reported" }
+        else { note = nil }
+    }
+
+    /// Keep short human names. Avoid URLs, account addresses, opaque IDs and
+    /// credential-like labels. Never fall back to descriptions or filenames.
+    static func title(_ value: String?, fallback: String) -> String {
+        guard let value, value.utf8.count <= 56 else { return fallback }
+        let title = value.trimmingCharacters(in: .whitespaces)
+        let folded = title.lowercased().filter(\.isLetter)
+        let words = title.lowercased().split(whereSeparator: { !$0.isLetter })
+        guard !title.isEmpty, title.contains(where: \.isLetter),
+              title.allSatisfy({ $0.isLetter || $0.isNumber || " -+()".contains($0) }),
+              title.filter(\.isNumber).count <= 4, UUID(uuidString: title) == nil,
+              !title.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains(where: { $0.count > 18 }),
+              !words.contains(where: { ["key", "pin", "code", "id", "seeds", "seeders"].contains($0) }),
+              !["token", "password", "secret", "credential", "apikey", "passkey", "bearer", "auth", "login", "cookie",
+                "username", "account", "session"]
+                  .contains(where: folded.contains) else { return fallback }
+        return title
+    }
+}
+
 /// Classification consumes only facts the existing parser has already admitted.
 struct SourceBadgeRow {
     enum Piece {
@@ -182,6 +235,12 @@ struct SourceBadgeViewer: Equatable, Sendable {
     func prefixIfCurrent(_ current: Self?) -> String? {
         current == self ? prefix : nil
     }
+}
+
+/// The same profile can leave and return without a new account session.
+struct SourceBadgeVisit: Equatable, Sendable {
+    let viewer: SourceBadgeViewer
+    let selection: UInt64
 }
 
 struct SourceBadgeChoice: Equatable, Sendable {

@@ -2061,6 +2061,7 @@ struct PlayerScreen: View {
         var wraps: Bool = false
         var isEnabled: Bool = true
         var accessibilityHint: String = ""
+        var sourceBadges: PlayerSourceBadges?
         var apply: () -> Void = {}
     }
 
@@ -13232,11 +13233,15 @@ struct PlayerScreen: View {
                     .contentShape(Rectangle())
                 } else {
                     HStack {
-                        Text(row.label).foregroundStyle(.white).lineLimit(1)
+                        if let badges = row.sourceBadges, badges.palette != nil {
+                            badges.line.foregroundStyle(.white)
+                        } else {
+                            Text(row.label).foregroundStyle(.white).lineLimit(1)
+                        }
                         Spacer()
                         if row.selected {
                             Image(systemName: "checkmark").foregroundStyle(Theme.Palette.accent)
-                        } else if !row.detail.isEmpty {
+                        } else if !row.detail.isEmpty, row.sourceBadges?.palette == nil {
                             Text(row.detail).font(.subheadline).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
                         }
                     }
@@ -13248,8 +13253,8 @@ struct PlayerScreen: View {
             .disabled(!row.isEnabled)
             .opacity(row.isEnabled ? 1 : 0.6)
             .buttonStyle(.plain)
-            .accessibilityLabel(row.label)
-            .accessibilityValue(row.detail)
+            .accessibilityLabel(row.sourceBadges?.spoken ?? row.label)
+            .accessibilityValue(row.sourceBadges?.spoken == nil ? row.detail : "")
             .accessibilityHint(row.accessibilityHint)
         }
     }
@@ -13980,7 +13985,8 @@ struct PlayerScreen: View {
             openPanel(.sourceAudio)
         })
         rs.append(Row(label: "Sources", isHeader: true))
-        var count = 0
+        let badgeStyle = PlayerSourceBadges.Style()
+        var count = 0, groupCount = 0
         // Install the session audio-language filter as a task-local for the ranking reads only: #204 does
         // the same in SourceListModel's detached rank. `StreamRanking.score` -> `languageScore` reads
         // `TrackPreferences.current.audioLanguages` live at score time (StreamRanking.swift:561), so this
@@ -13994,15 +14000,19 @@ struct PlayerScreen: View {
                     .prefix(perAddon)
                     .map(\.stream)
                 guard !best.isEmpty, count < maxInPlayerSources else { continue }
-                rs.append(Row(label: group.addon, isHeader: true))
+                groupCount += 1
+                let heading = SourceBadgeSample.title(group.addon, fallback: "Group \(groupCount)")
+                rs.append(Row(label: heading, isHeader: true))
                 for stream in best {
                     guard count < maxInPlayerSources, let sURL = playableURL(for: stream) else { continue }
                     count += 1
                     let info = StreamRanking.sourceRowDetail(stream)
-                    let name = String(sourceLabel(stream).prefix(40))
+                    let name = SourceBadgeSample.title(stream.name, fallback: "Source \(count)")
+                    let facts = StreamRanking.displayedRowFacts(stream, debridCached: nil)
+                    let badges = PlayerSourceBadges(style: badgeStyle, name: name, facts: facts)
                     rs.append(Row(label: "\(info.tags)   \(name)", detail: info.size ?? "",
                                   selected: sURL == curURL,
-                                  accessibilityHint: "Switches at the current playback position") {
+                                  accessibilityHint: "Switches at the current playback position", sourceBadges: badges) {
                         switchStream(to: stream, url: sURL, userInitiated: true, explicitPick: true,
                                      addon: group.addon, engineAddonBaseOverride: SourceOrigin(id: group.id, addon: group.addon).engineBase)
                     })

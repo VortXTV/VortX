@@ -166,6 +166,121 @@ private func stream(_ fields: [String: String]) -> CoreStream {
     try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: fields))
 }
 
+private func checkPlayerReuse(_ failures: inout Failures) {
+    let rows = (0..<243).map { index in
+        stream(["url": "https://fixture.invalid/route/\(index)", "name": "Group \(index / 81) row \(index) 1080p WEB HDR10"])
+    }
+    // An optional read can miss, even when the producer is still working.
+    let memo = RankingMemo<Int, Int>(capacity: 2)
+    let started = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0), settled = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        _ = memo.value(for: 1) {
+            started.signal()
+            _ = finish.wait(timeout: .now() + 5)
+            return 7
+        }
+        settled.signal()
+    }
+    precondition(started.wait(timeout: .now() + 5) == .success)
+    failures.check("pending", "no partial result", memo.existingValue(for: 1), nil)
+    memo.invalidate()
+    finish.signal()
+    precondition(settled.wait(timeout: .now() + 5) == .success)
+    failures.check("retired producer", "late result discarded", memo.existingValue(for: 1), nil)
+    let groups = (0..<3).map { i in
+        CoreStreamSourceGroup(id: "group-\(i)", addon: "Example \(i)", streams: Array(rows[(i * 81)..<((i + 1) * 81)]))
+    }
+    let ids = rows.map(\.id)
+    for pass in 0..<20 {
+        let selected = (pass * 53) % rows.count
+        var hits = 0
+        var inferredCache = false
+        for row in rows {
+            if let shown = StreamRanking.displayedRowFacts(row, debridCached: false) {
+                hits += 1
+                inferredCache = inferredCache || shown.showsCached
+            }
+        }
+        failures.check("direct", "no unsupported cache claim", inferredCache, false)
+        failures.check("three providers", "first playable", StreamRanking.firstPlayable(groups)?.id, ids.first)
+        failures.check("panel pack \(pass)", "memo hits", hits, pass == 0 ? 0 : rows.count)
+        failures.check("panel pack \(pass)", "unchanged pick", groups[selected / 81].streams[selected % 81].id, ids[selected])
+        if pass == 0 {
+            for row in rows {
+                failures.check("optional read", "does not populate an unseen row",
+                               StreamRanking.displayedRowFacts(row, debridCached: false), nil)
+                _ = StreamRanking.rowFacts(row)
+            }
+        }
+    }
+    let explicit = stream(["url": "https://fixture.invalid/media", "name": "4K ⚡"])
+    _ = StreamRanking.rowFacts(explicit)
+    failures.check("marker", "reported cache", StreamRanking.displayedRowFacts(explicit, debridCached: false)?.showsCached, true)
+    let swarm = stream(["infoHash": String(repeating: "b", count: 40), "name": "1080p English German Seeders: 33"])
+    let disabled = StreamRanking.rowFacts(swarm).admitted(showSwarm: false)
+    failures.check("disabled row", "no spoken count", disabled.swarmDescription, nil)
+    failures.check("disabled row", "no visible count", disabled.facts.contains("33 seeders"), false)
+    let preview = StreamRanking.displayedRowFacts(swarm, debridCached: nil)
+    failures.check("disabled preview", "retains quality", preview?.quality, disabled.quality)
+    failures.check("disabled preview", "does not restore a count", preview?.facts, disabled.facts)
+    failures.check("disabled preview", "no spoken swarm", preview?.swarmDescription, nil)
+    _ = StreamRanking.rowFacts(swarm, debridCached: true)
+    let independent = StreamRanking.displayedRowFacts(swarm, debridCached: nil)
+    failures.check("unknown viewer", "retains quality", independent?.quality, "1080p")
+    failures.check("unknown viewer", "no stale hit", independent?.showsCached, false)
+    failures.check("unknown viewer", "no inferred swarm", independent?.isSwarm, false)
+    failures.check("unknown viewer", "no spoken count", independent?.facts.contains("33 seeders"), false)
+    for german in [false, true, false] {
+        TrackPreferences.$audioLanguagesOverride.withValue(german ? ["de"] : ["en"]) {
+            let reused = StreamRanking.displayedRowFacts(swarm, debridCached: german)
+            failures.check("viewer", "current language first", reused?.languageCodes.first, german ? "de" : "en")
+            failures.check("viewer", "current cache evidence", reused?.swarmDescription, german ? nil : "33 seeders")
+        }
+    }
+    print("Checked 243 rows across three groups in 20 cold and warm presentation passes")
+}
+
+private func checkSwarmPresentation(_ failures: inout Failures) {
+    let hash = String(repeating: "a", count: 40)
+    let plain = ["name": "1080p WEB", "infoHash": hash]
+    for (label, suffix, cached, expected) in [
+        ("one", "Seeders: 1", false, "1 seeder"), ("worded", "Seeds 17 Peers 3", false, "17 seeders"),
+        ("emoji", "👤 1000", false, "1,000 seeders"), ("zero", "Seeds: 0", false, ""),
+        ("peers", "Seeders 28 | Leechers 91", false, "28 seeders"),
+        ("inline", "👤 42 💾 7.4GB", false, "42 seeders"),
+        ("mixed fields", "Seeders: 63\n👤 63", false, "63 seeders"),
+        ("cut off", "Seeders:\n2025 Film", false, ""),
+        ("fraction", "Seeders: 2.3", false, ""), ("suffix", "👤 34kb", false, ""),
+        ("exponent", "Seeders: 1e3", false, ""), ("prefix", "Seeders: +7", false, ""),
+        ("over limit", "Seeders: 1000001", false, ""), ("separate", "Seeders: 12,345", false, ""),
+        ("ambiguous", "👤 52 Seeders: 28", false, ""), ("marker", "⚡ Seeders: 14", false, ""),
+        ("thin space", "Seeders: 1 402", false, ""), ("range", "Seeders: 3 - 5", false, ""),
+        ("en dash", "Seeders: 3–7", false, ""), ("ratio", "Seeders: 3/4", false, ""),
+        ("at least", "Seeders: 21+", false, ""), ("percent", "👤 9%", false, ""),
+        ("usenet", "NZB 720p Seeders: 42", false, ""), ("provider", "TorBox Seeders: 42", false, ""),
+        ("conflicting", "⚡ uncached Seeders: 3", false, ""), ("cache words", "cached uncached 👤 21", false, ""),
+        ("confirmed", "Seeders: 44", true, ""), ("unknown", "Peers 20", false, "")
+    ] {
+        var input = plain
+        input["description"] = suffix
+        let facts = StreamRanking.rowFacts(stream(input), debridCached: cached).admitted()
+        failures.check("swarm " + label, "announced", facts.facts.first { $0.contains("seeder") } ?? "", expected)
+    }
+    let split = stream(["infoHash": hash, "name": "Seeders:", "description": "2025 Film"])
+    failures.check("cross-field", "title year cannot become seeders", StreamRanking.rowFacts(split).admitted().seeders, nil)
+    for (label, field, value) in [
+        ("http", "url", "https://example.invalid/video"), ("external", "externalUrl", "https://example.invalid"),
+        ("video", "ytId", "clip"), ("invalid", "infoHash", "invalid"), ("media", "vortxProvider", "server"),
+        ("nzb", "nzbUrl", "https://example.invalid/media.nzb")
+    ] {
+        var input = plain
+        input["description"] = "Seeders: 52"
+        input[field] = value
+        let facts = StreamRanking.rowFacts(stream(input)).admitted()
+        failures.check("non-swarm " + label, "no count", facts.facts.contains("52 seeders"), false)
+    }
+}
+
 /// The row parse may be reused across calls, but never across what it does not depend on: the viewer's
 /// languages, the coordinator's cache proof, or two streams that share their text but not their kind.
 private func checkReuse(_ failures: inout Failures) {
@@ -217,6 +332,8 @@ private func checkReuse(_ failures: inout Failures) {
                 }
             }
             checkReuse(&failures)
+            checkSwarmPresentation(&failures)
+            checkPlayerReuse(&failures)
         }
         for item in fixture.displayDolbyVision {
             failures.check("dv \"\(item.text)\"", "routing", StreamRanking.isDolbyVision(item.text), item.routing)

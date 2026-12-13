@@ -69,23 +69,30 @@ private struct SourceBadgeProfile<Content: View>: View {
     }
 }
 
+private extension ProfileStore {
+    var currentBadgeVisit: SourceBadgeVisit? {
+        sourceBadgeViewer.map { SourceBadgeVisit(viewer: $0, selection: ContinueWatchingPreferences.selectionEpoch) }
+    }
+}
+
 struct SourceBadgeScope: ViewModifier {
     let rows: Int
     let playback: Bool
+    var preview: (() -> SourceRowFacts?)? = nil
     @ObservedObject private var profiles = ProfileStore.shared
     @ObservedObject private var gate = FullscreenPlaybackGate.shared
     @ObservedObject private var theme = ThemeManager.shared
     @Environment(\.scenePhase) private var phase
-    @State private var showing: SourceBadgeViewer?
+    @State private var showing: SourceBadgeVisit?
 
-    private func eligible(_ choice: SourceBadgeChoice) -> SourceBadgeViewer? {
+    private func eligible(_ choice: SourceBadgeChoice) -> SourceBadgeVisit? {
         guard phase == .active, let viewer = profiles.active else { return nil }
         // Both the manual PIN challenge and a PIN opened from the picker
         // belong to the root picker presentation.
         guard choice.shouldShow(rows: rows, kids: viewer.isKids,
                                 pin: profiles.pickerPresentation().pinChallenge != nil,
                                 picker: profiles.needsPicker, playback: playback || gate.playerActive) else { return nil }
-        return profiles.sourceBadgeViewer
+        return profiles.currentBadgeVisit
     }
 
     func body(content: Content) -> some View {
@@ -94,51 +101,109 @@ struct SourceBadgeScope: ViewModifier {
             let offered = eligible(value)
             let palette = value.style == "classic" ? nil : SourceBadgeColours(theme: theme, style: value.style, tints: value.tints)
             content.environment(\.sourceBadgePalette, palette)
-                .task(id: offered) { showing = offered }
+                .task(id: offered) {
+                    guard let offered else { showing = nil; return }
+                    await Task.yield()
+                    guard !Task.isCancelled, eligible(choice.wrappedValue) == offered else { return }
+                    showing = offered
+                }
                 .sheet(isPresented: Binding(get: { offered != nil && showing == offered }, set: { visible in
                     if !visible { answer("back", offered, choice) }
                 })) {
-                    SourceBadgeChooser(theme: theme, tints: value.tints) { action in
-                        answer(action, offered, choice)
+                    if let offered, showing == offered, eligible(choice.wrappedValue) == offered {
+                        SourceBadgeChooser(theme: theme, tints: value.tints, sample: preview?().map(SourceBadgeSample.init)) { action in
+                            answer(action, offered, choice)
+                        }
                     }
                 }
         }
     }
 
-    private func answer(_ action: String, _ offered: SourceBadgeViewer?, _ choice: Binding<SourceBadgeChoice>) {
+    private func answer(_ action: String, _ offered: SourceBadgeVisit?, _ choice: Binding<SourceBadgeChoice>) {
         guard let offered, showing == offered, eligible(choice.wrappedValue) == offered else { return }
         showing = nil
         choice.wrappedValue.answer(action)
     }
 }
 
+private extension SourceBadgeSample {
+    init(_ row: SourceRowFacts) {
+        self.init(quality: row.quality, pills: row.pills, facts: row.facts, cached: row.showsCached,
+                  languages: row.languageCodes, missingSeeders: row.isSwarm && row.seeders == nil)
+    }
+}
+
 private struct SourceBadgePreview: View {
-    let style: String
+    let sample: SourceBadgeSample
     let palette: SourceBadgeColours?
-    var second = false
 
     var body: some View {
-        let quality = second ? "1080p" : "4K"
-        let range = second ? "HDR10+" : "DV"
-        let audio = second ? "DD+ 5.1" : "ATMOS 7.1"
         FlowLayout(spacing: 8, constrainOversizedItems: true) {
-            if let palette {
-                if let item = SourceBadge.resolve("quality", quality) { SourceBadgePlate(badge: item, palette: palette) }
-                if let item = SourceBadge.resolve("pill", range) { SourceBadgePlate(badge: item, palette: palette) }
-                if let item = SourceBadge.resolve("pill", audio) { SourceBadgePlate(badge: item, palette: palette) }
-            } else {
-                SourceRowBadge(text: quality, style: .quality)
-                SourceRowBadge(text: range, spoken: StreamRanking.spokenPill(range))
-                SourceRowBadge(text: audio, spoken: StreamRanking.spokenPill(audio))
+            ForEach(Array(sample.badges.enumerated()), id: \.offset) { _, item in
+                if let palette {
+                    SourceBadgePlate(badge: item, palette: palette)
+                } else {
+                    SourceRowBadge(text: item.label, style: item.spec.category == "quality" ? .quality : .neutral,
+                                   spoken: item.spoken)
+                }
+            }
+            if let note = sample.note {
+                Text(verbatim: note).font(.footnote).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .accessibilityLabel(Text(verbatim: style.capitalized))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: sample.spoken))
+    }
+}
+
+/// Read preferences once per panel, never per source. A badge is optional
+/// presentation only and never owns a selection, URL or provider request.
+@MainActor struct PlayerSourceBadges {
+    struct Style {
+        let visit: SourceBadgeVisit
+        let palette: SourceBadgeColours?
+
+        @MainActor init?() {
+            guard let visit = PlayerSourceBadges.currentVisit else { return nil }
+            self.visit = visit
+            let choice = SourceBadgeChoice.read(visit.viewer.key)
+            palette = choice.style == "classic" ? nil :
+                SourceBadgeColours(theme: ThemeManager.shared, style: choice.style, tints: choice.tints)
+        }
+    }
+
+    private static var currentVisit: SourceBadgeVisit? {
+        let profiles = ProfileStore.shared
+        guard profiles.active?.isKids == false, !profiles.needsPicker,
+              profiles.pickerPresentation().pinChallenge == nil else { return nil }
+        return profiles.currentBadgeVisit
+    }
+
+    let name: String
+    let sample: SourceBadgeSample
+    private let style: Style
+    init?(style: Style?, name: String, facts: SourceRowFacts?) {
+        guard let style, let facts else { return nil }
+        self.name = name
+        self.style = style
+        sample = SourceBadgeSample(facts)
+    }
+    var current: Bool { style.visit == Self.currentVisit }
+    var palette: SourceBadgeColours? { current ? style.palette : nil }
+    var spoken: String? { current ? name + ", " + sample.spoken : nil }
+
+    var line: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(verbatim: name).lineLimit(1)
+            SourceBadgePreview(sample: sample, palette: style.palette)
+        }
     }
 }
 
 private struct SourceBadgeChooser: View {
     @ObservedObject var theme: ThemeManager
     let tints: [String: String]
+    let sample: SourceBadgeSample?
     let answer: (String) -> Void
     @ReducedMotion private var reduceMotion
     #if os(tvOS)
@@ -175,12 +240,10 @@ private struct SourceBadgeChooser: View {
     private func option(_ style: String) -> some View {
         let palette = SourceBadgeColours(theme: theme, style: style, tints: tints)
         return VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 8) {
-                SourceBadgePreview(style: style, palette: palette)
-                SourceBadgePreview(style: style, palette: palette, second: true)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(verbatim: "Preview of two sources with \(style.capitalized) badges"))
+            Text(sample == nil ? "Example source" : "From this list").font(.caption)
+            SourceBadgePreview(sample: sample ?? .example, palette: palette)
+            Text("Example with fewer details").font(.caption)
+            SourceBadgePreview(sample: .partial, palette: palette)
             Button { answer(style) } label: {
                 Text(verbatim: style.capitalized).frame(maxWidth: .infinity)
             }
@@ -222,8 +285,12 @@ struct SourceBadgeSettings: View {
                 #if !os(tvOS)
                 .buttonStyle(.bordered)
                 #endif
-                SourceBadgePreview(style: selected.style, palette: selected.style == "classic" ? nil :
-                    SourceBadgeColours(theme: theme, style: selected.style, tints: selected.tints))
+                let palette = selected.style == "classic" ? nil :
+                    SourceBadgeColours(theme: theme, style: selected.style, tints: selected.tints)
+                Text("Example source").font(.caption)
+                SourceBadgePreview(sample: .example, palette: palette)
+                Text("Example with fewer details").font(.caption)
+                SourceBadgePreview(sample: .partial, palette: palette)
                 Text("How the details on each source look. Classic is today's look.")
                     .font(.footnote).foregroundStyle(.secondary)
             }

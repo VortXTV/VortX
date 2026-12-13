@@ -64,6 +64,22 @@ enum SourceBadgeTests {
         let labels = SourceBadgeRow(quality: nil, addon: "Example", torrent: false, cached: false, pills: [],
                                     facts: ["HD", "EN DE"], device: "mac", languageCodes: ["en", "de"])
         check(labels.tail.map(\.id) == ["HD", "languages"], "only advertised audio codes count as languages")
+        let preview = SourceBadgeSample(quality: "4K", pills: ["DV", "ATMOS 5.1"], facts: ["WEB", "13 seeders", "EN"], languages: ["en"])
+        check(preview.badges.map(\.spec.id) == ["quality.4k", "range.dv", "audio.atmos", "source.web", "seeders", "languages"],
+              "only admitted fields in the preview")
+        check(SourceBadgeSample.partial.note == "Quality not reported", "partial preview names the missing fact")
+        let privateText = "https://fixture.invalid/private?token=value"
+        let untrusted = SourceBadgeSample(quality: privateText, pills: [privateText], facts: [privateText, "ZZ", "EN"])
+        check(untrusted.badges.isEmpty && untrusted.spoken == "No details reported", "no private preview fallback")
+        for value in [privateText, "API key value", "API-key value", "passkey abc", "person@example.invalid", "account:private",
+                      "Bearer private", "secret", "b42d25362ffd4b3fa3eb3", "", "abc\naccess",
+                      "Session key ABC123", "PIN 1234", "PIN1234", "Code9978", "6C9C41E6-44B7-4EEE-81FE-783D8C7909A2",
+                      "key 9031", "Account private", "Username ABC", "Code 997812", "Seeders 34"] {
+            check(SourceBadgeSample.title(value, fallback: "Source 2") == "Source 2", "unsafe title fallback")
+        }
+        for value in ["Lantern", "Harborline 4K", "TorBox Search", "Public TV", "Bücher"] {
+            check(SourceBadgeSample.title(value, fallback: "Source 2") == value, "ordinary provider name")
+        }
         let colours = fixture["colour"] as! Item
         func compare(_ look: SourceBadgeColours.Look, _ want: Item, _ name: String) {
             for (key, colour) in [("plate", look.plate), ("ink", look.ink), ("edge", look.edge)] {
@@ -149,6 +165,8 @@ enum SourceBadgeTests {
         let owner = SourceBadgeChoice.ownerPrefix("account-one")
         let other = SourceBadgeChoice.ownerPrefix("account-two")
         let first = SourceBadgeViewer(profile: "main", prefix: owner, epoch: 1)
+        check(SourceBadgeVisit(viewer: first, selection: 1) != SourceBadgeVisit(viewer: first, selection: 3),
+              "the same viewer returning cannot inherit an earlier offer or playback badge")
         let second = SourceBadgeViewer(profile: "main", prefix: other, epoch: 2)
         let back = SourceBadgeViewer(profile: "main", prefix: owner, epoch: 3)
         check(first != second && first != back && first.key == back.key, "a stale picker cannot follow an account switch")

@@ -18,6 +18,11 @@ struct RankingMemo<Key: Hashable & Sendable, Value: Sendable>: Sendable {
         self.capacity = capacity
     }
 
+    /// Optional presentation must never wait for a producer or start one.
+    func existingValue(for key: Key) -> Value? {
+        storage.withLockIfAvailable { $0.values[key] } ?? nil
+    }
+
     func value(for key: Key, compute: () -> Value) -> Value {
         let lookup = storage.withLock { state in
             (value: state.values[key], generation: state.generation)
