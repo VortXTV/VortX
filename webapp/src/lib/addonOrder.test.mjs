@@ -26,6 +26,7 @@ registerHooks({ resolve(specifier, context, next) {
 globalThis.HTMLElement = class extends EventTarget {};
 const dom = createFakeDom({ Base: HTMLElement });
 globalThis.document = dom.document;
+document.documentElement.style = { setProperty() {}, removeProperty() {} };
 document.querySelectorAll = selector => document.documentElement.querySelectorAll(selector);
 document.querySelector = selector => document.documentElement.querySelector(selector);
 dom.FakeElement.prototype.insertAdjacentHTML = function (where, html) {
@@ -65,7 +66,7 @@ const A = make("Alpha"), B = make("Bravo","series"), C = make("Charlie","tv");
 const base = [A, B, C];
 const allow = list => saved.set(installed, JSON.stringify(list.map(a=>a.transportUrl)));
 const requests = [];
-let pending, missingMeta, missingEpisodes;
+let pending, missingMeta, missingEpisodes, streamReply, customMeta;
 const wait = (...ids) => { for (const id of ids) pending.set(id, Promise.withResolvers()); };
 async function finish(...ids) { for (const id of ids) { pending.get(id).resolve(); await tick(); } }
 globalThis.fetch = async url => {
@@ -74,6 +75,8 @@ globalThis.fetch = async url => {
   if (pathname.endsWith("/manifest.json")) return Response.json({});
   requests.push([id, pathname]);
   await pending.get(id)?.promise;
+  if (pathname.includes("/meta/") && customMeta) return Response.json({meta: customMeta});
+  if (pathname.includes("/stream/") && streamReply) return streamReply(id, pathname);
   if (pathname.includes("/meta/") && id === missingMeta) return Response.json({});
   if (pathname.includes("/meta/series/") && id === missingEpisodes) {
     return Response.json({meta:{id:"tt123",type:"series",name:"Series"}});
@@ -106,7 +109,7 @@ function arrange() {
   pick("search"); move(2);
 }
 beforeEach(() => {
-  quota=false; missingMeta=null; missingEpisodes=null; pending=new Map(); requests.length=0;
+  streamReply=null; customMeta=null; quota=false; missingMeta=null; missingEpisodes=null; pending=new Map(); requests.length=0;
   for (const [k] of local()) saved.delete(k);
   saved.set(rosterKey, JSON.stringify(roster)); saved.set(selected,"one");
   allow(base);
@@ -512,4 +515,304 @@ test("Live keeps catalogue order when the last provider responds first, de-dupli
   await finish("bravo","alpha","charlie");await loading;
   const labels = host.querySelectorAll('[data-action="live-open"]').map(node=>node.getAttribute("title"));
   assert.deepEqual(labels,["charlie","same-charlie","alpha","bravo"]);
+});
+
+const streamHosts = () => requests.filter(([, path]) => path.includes("/stream/")).map(([id]) => id);
+const backup = index => click(`[data-backup="${index}"]`);
+const direct = (id,episode) => ({
+  name:"1080p English H.264 AAC", url:`https://media.invalid/${id}${episode ?? ""}.mp4`,
+  behaviorHints:{ bingeGroup:"same", filename:episode ? `Series.S01E0${episode}.1080p.mp4` : "Film.1080p.mp4" },
+});
+function useBackups(threshold = 2) {
+  show(); pick("stream"); backup(1);
+  if (threshold !== 2) click(`[data-needed="${threshold}"]`);
+  streamReply = id => Response.json({streams:[direct(id)]});
+}
+async function film() {
+  await openDetail(host,base,"movie","tt123",null);
+  await tick();await tick();
+}
+const allBackups = () => find('[data-action="all-backups"]');
+
+test("backup roles belong to the exact installation, viewer and stream task alone", async () => {
+  const other = make("Alpha");other.transportUrl="https://second.invalid/private/manifest.json";
+  const list=[A,other,B];allow(list);show(list);
+  assert.equal(find("[data-backup]"),null);
+  pick("stream");
+  assert.equal(find('[data-needed="2"]').getAttribute("aria-pressed"),"true");
+  assert.notEqual(find('[data-backup="0"]').getAttribute("aria-label"),find('[data-backup="1"]').getAttribute("aria-label"));
+  backup(1);
+  assert.equal(document.activeElement,find('[data-backup="1"]'));
+  move(1);
+  assert.equal(find('[data-backup="0"]').getAttribute("aria-pressed"),"true");
+  click('[data-needed="3"]');
+  assert.doesNotMatch(JSON.stringify(local()),/secret|alpha|invalid|private|manifest|owner/i);
+  assert.doesNotMatch(store.exportBackup(),/addon-order/);
+  const stale=find('[data-backup="1"]');
+  const before=JSON.stringify(local());
+  saved.set(selected,"two"); stale.click();
+  assert.equal(JSON.stringify(local()),before);
+  show(list);pick("stream");
+  assert.equal(find('[data-backup="1"]').getAttribute("aria-pressed"),"false");
+  saved.set(selected,"one");show(list);pick("stream");
+  assert.equal(find('[data-needed="3"]').getAttribute("aria-pressed"),"true");
+  backup(1);
+  assert.ok(find('[data-backup="2"]').disabled,"leave at least one primary");
+  click("[data-backup-reset]");
+  assert.equal(find('[data-backup="0"]').getAttribute("aria-pressed"),"false");
+  assert.equal(find('[data-needed="2"]').getAttribute("aria-pressed"),"true");
+  assert.deepEqual(names(),["Alpha","Alpha","Bravo"]);
+});
+
+test("two distinct usable HD links defer the middle installation until a deliberate Show all", async () => {
+  useBackups();
+  await film();
+  assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  assert.match(allBackups().textContent,/show all/i);
+  allBackups().focus();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  assert.equal(host.querySelectorAll(".stream").length,2);
+  wait("bravo");const before=allBackups();
+  const loading=handleDetailClick(before);
+  await handleDetailClick(before);
+  assert.deepEqual(streamHosts(),["alpha","charlie","bravo"]);
+  const last=host.querySelectorAll(".stream").at(-1);
+  last.focus();
+  await finish("bravo");await loading;
+  assert.deepEqual(host.querySelectorAll(".stream").map(row=>row.dataset.base),base.map(a=>a.transportUrl));
+  assert.equal(document.activeElement.dataset.base,C.transportUrl);
+  assert.equal(allBackups(),null);
+  await handleDetailClick(before);
+  assert.equal(streamHosts().length,3);
+});
+
+test("filtered, unknown, rejected, duplicate and contradictory primary choices still ask backups", async () => {
+  const {updateSettings,getSettings}=await import("./settings.ts");
+  const old=getSettings().hideWords;
+  useBackups();
+  const a = direct("alpha");
+  try {
+    updateSettings({hideWords:"avoid"});
+    for (const bad of [null,{...a,name:"1080p English avoid"},{...a,name:"1080p English CAM"},{...a,name:"1080p English HEVC"},
+      {...a,name:"480p English",behaviorHints:{}},{...a,name:"1080p 720p English"},{...a,name:"1080p EN",behaviorHints:{notWebReady:true}},
+      {name:"Unknown",url:a.url},{...a,name:"1080p EN H.264 AAC"},{...a,externalUrl:a.url},{...a,infoHash:"a".repeat(40)},
+      {...a,url:"https://"}, {...a,url:direct("charlie").url+"?auth=other#t=2"},
+      {...a,behaviorHints:{filename:"Film.S01E01.mkv"}},{...a,behaviorHints:{filename:"Film.Sample.mp4"}}]) {
+      requests.length=0;
+      streamReply=id=>id==="alpha"&&!bad ? new Response("",{status:500}) : Response.json({streams:[id==="alpha"?bad:direct(id)]});
+      await film();
+      assert.deepEqual(streamHosts(),["alpha","charlie","bravo"],JSON.stringify(bad));
+      assert.equal(allBackups(),null);
+      closeDetail();
+    }
+  } finally {updateSettings({hideWords:old});}
+});
+
+test("a preference read failure falls back to all eligible providers, while a retired viewer never dispatches a second wave", async () => {
+  useBackups();
+  const [[key,raw]]=local();
+  saved.set(key,"future");
+  await film();assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
+  assert.equal(saved.get(key),"future");
+  closeDetail();saved.set(key,raw);requests.length=0;
+  streamReply=id=>Response.json({streams:id==="alpha"?[]:[direct(id)]});
+  wait("charlie");await film();
+  saved.set(selected,"two");
+  await finish("charlie");await tick();
+  assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  assert.equal(find('[data-action="play-best"]'),null);
+});
+
+test("Show all cannot issue a late request for a removed installation or publish results across viewers", async () => {
+  useBackups(1);await film();
+  allow([A,C]);await handleDetailClick(allBackups());
+  assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  closeDetail();allow(base);requests.length=0;
+  await film();wait("bravo");
+  const loading=handleDetailClick(allBackups());
+  saved.set(selected,"two");await finish("bravo");await loading;
+  assert.equal(find(`[data-base="${B.transportUrl}"]`),null);
+  assert.equal(find('[data-action="play-best"]'),null);
+});
+
+test("live titles and marked live episodes keep the original full fan-out", async () => {
+  useBackups(1);
+  customMeta={id:"tt123",type:"movie",name:"Live",isLive:true};
+  await film();assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
+  closeDetail();requests.length=0;
+  customMeta={id:"tt123",type:"series",name:"Live",videos:[{id:"tt123:1:1",season:1,episode:1,isLive:true}]};
+  streamReply=id=>Response.json({streams:[direct(id,1)]});
+  await openDetail(host,base,"series","tt123",null);
+  assert.equal(streamHosts().length,0);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
+});
+
+for (const mode of ["matching","wrong episode","provider change","no measurement","conflicting labels"]) {
+  test("prepared Next respects the watched episode and backup threshold on "+mode, async () => {
+    useBackups(1);
+    globalThis.episodePlays=[];
+    streamReply=(id,path)=>{
+      const next = path.endsWith(":2.json");
+      const row=direct(id,next?2:1);
+      if (next && mode==="wrong episode") row.behaviorHints.filename="Series.S01E03.mp4";
+      if (next && mode==="conflicting labels") row.title="Series.S01E03";
+      if (next && mode==="provider change") row.behaviorHints.bingeGroup="other";
+      return Response.json({streams:[row]});
+    };
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    assert.deepEqual(streamHosts(),["alpha","charlie"]);
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play]=episodePlays;
+    if (mode!=="no measurement") play.continuity.measured(1920,1080);
+    requests.length=0;
+    play.onPrepareNextEpisode();await tick();await tick();
+    const expected=mode==="matching"?["alpha","charlie"]:["alpha","charlie","bravo"];
+    assert.deepEqual(streamHosts(),expected);
+    play.onNextEpisode();await tick();await tick();
+    assert.deepEqual(streamHosts(),expected);
+    if (mode==="matching") {
+      assert.equal(episodePlays[1]?.item.resumeId,"tt123:1:2");
+      assert.ok(allBackups());
+    }
+  });
+}
+
+test("a failed manual wave retries only backups and keeps the displayed primary results", async () => {
+  useBackups();
+  let attempts=0;
+  streamReply=id=>id==="bravo" && ++attempts===1 ? new Response("",{status:503}) : Response.json({streams:[direct(id)]});
+  await film();
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  await handleDetailClick(allBackups());
+  assert.equal(host.querySelectorAll(".stream").length,2);
+  assert.match(allBackups().textContent,/retry/i);
+  await handleDetailClick(allBackups());
+  assert.equal(host.querySelectorAll(".stream").length,3);
+  assert.deepEqual(streamHosts(),["alpha","charlie","bravo","bravo"]);
+});
+
+test("losing a backup preference during the first wave cannot hide enabled results", async () => {
+  useBackups();wait("charlie");
+  await film();assert.deepEqual(streamHosts(),["alpha","charlie"]);
+  saved.delete(local()[0][0]);
+  await finish("charlie");await tick();
+  assert.deepEqual(streamHosts(),["alpha","charlie","bravo"]);
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.equal(host.querySelectorAll(".stream").length,3);
+});
+
+test("real stream parsing rejects malformed shapes, retaining mixed direct and non-URL rows and extension fields", async () => {
+  const {fetchStreams}=await import("./addon.ts");
+  const rows=[direct("alpha"),{infoHash:"a".repeat(40),fileIdx:0,sources:["dht:a"]},{ytId:"video"},
+    {externalUrl:"https://external.invalid/"},{extension:{other:42}}];
+  rows[0].future={x:1};rows[0].behaviorHints.extra="kept";
+  streamReply=id=>Response.json({streams:id==="bravo" ? "bad" : id==="charlie" ? {length:1} :
+    [null,23,false,"",[],{url:33},{url:"https://bad.invalid",name:{}},{behaviorHints:{filename:12}},...rows]});
+  const groups=await fetchStreams(base,"movie","tt123");
+  assert.deepEqual(groups.map(g=>g.streams),[rows]);
+  assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
+  requests.length=0;useBackups(1);
+  streamReply=id=>Response.json({streams:id==="alpha" ? [null,[],{url:11}] : id==="charlie" ? "broken" : [direct(id)]});
+  await film();
+  assert.deepEqual(streamHosts(),["alpha","charlie","bravo"]);
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+for (const change of ["fresh", "expired", "new order", "replacement player"]) {
+  test("a failed watched source requests only missing providers for a prepared Next when " + change, async () => {
+    useBackups(1);globalThis.episodePlays=[];
+    streamReply=(id,path)=>Response.json({streams:[direct(id,path.endsWith(":2.json")?2:1)]});
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play]=episodePlays;
+    play.continuity.measured(1920,1080);
+    requests.length=0;
+    play.onPrepareNextEpisode();await tick();await tick();
+    assert.deepEqual(streamHosts(),["alpha","charlie"]);
+    play.onSourceOutcome(direct("alpha",1).url,{kind:"failed"});
+    const now = Date.now;
+    try {
+      if (change === "expired") Date.now = () => now() + 31 * 60_000;
+      if (change === "new order") {
+        const { addonOrder } = await import("./addonOrder.ts");
+        assert.ok(addonOrder(base,"stream").save([C,B,A]));
+      }
+      wait("bravo");
+      play.onNextEpisode();await tick();
+      const expected = change === "expired" ? ["alpha","charlie","alpha","charlie","bravo"] :
+        change === "new order" ? ["alpha","charlie","charlie","alpha","bravo"] : ["alpha","charlie","bravo"];
+      assert.deepEqual(streamHosts(), expected);
+      if (change === "replacement player") episodePlays.push({});
+      await finish("bravo");await tick();
+      assert.deepEqual(streamHosts(),expected);
+      assert.equal(episodePlays.length,change === "replacement player" ? 2 : 1);
+      const displayed = host.querySelectorAll(".stream").map(row=>row.dataset.base);
+      const order = change === "new order" ? [C,B,A] : base;
+      assert.deepEqual(displayed,change === "replacement player" ? [] : order.map(addon=>addon.transportUrl));
+    } finally { Date.now=now; }
+  });
+}
+
+test("a replacement player or a closed episode retires prepared backup dispatch", async () => {
+  useBackups(1);
+  streamReply=(id,path)=>Response.json({streams:path.endsWith(":2.json")?[]:[direct(id,1)]});
+  for (const stop of ["player","episode"]) {
+    globalThis.episodePlays=[];pending=new Map();
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    await handleDetailClick(find('[data-action="play-best"]'));
+    const [play]=episodePlays;
+    requests.length=0;wait("charlie");
+    play.onPrepareNextEpisode();await tick();
+    if (stop==="player") episodePlays.push({});
+    else await handleDetailClick(find('[data-action="close-episode"]'));
+    await finish("charlie");await tick();
+    assert.deepEqual(streamHosts(),["alpha","charlie"],stop);
+    closeDetail();
+  }
+});
+
+test("contradictory labels for one signed path, ambiguous ranges and mismatched episode folders keep backups available", async () => {
+  useBackups(1);
+  for (const filename of ["Series.S01E01 to 03.mp4","S01E02/Series.S01E01.mp4","Series.S01E03.mp4"]) {
+    requests.length=0;
+    const first=direct("alpha",1);
+    const conflict={...first,url:first.url+"?token=other",behaviorHints:{filename}};
+    streamReply=id=>Response.json({streams:id==="alpha" ?
+      (filename==="Series.S01E03.mp4" ? [first,conflict] : [conflict]) : []});
+    await openDetail(host,base,"series","tt123",null);
+    await handleDetailClick(find('[data-action="open-episode"]'));
+    assert.deepEqual(streamHosts(),["alpha","charlie","bravo"],filename);
+    closeDetail();
+  }
+});
+
+test("three links really means three distinct paths and respects the viewer's earlier provider order", async () => {
+  useBackups(3);move(2);move(1);
+  streamReply=id=>Response.json({streams:id==="alpha" ? [direct("a"),direct("b")] : [direct(id)]});
+  await film();assert.deepEqual(streamHosts(),["charlie","alpha"]);
+  await handleDetailClick(allBackups());
+  await handleDetailClick(find('[data-action="toggle-sources"]'));
+  assert.deepEqual(host.querySelectorAll(".stream").map(r=>r.dataset.base),[C,A,A,B].map(a=>a.transportUrl));
+  closeDetail();requests.length=0;
+  streamReply=id=>Response.json({streams:id==="alpha" ? [direct("a"),direct("a")] : [direct(id)]});
+  await film();assert.deepEqual(streamHosts(),["charlie","alpha","bravo"]);
+});
+
+test("a different viewer observed while reading the optional roles cannot start a listing", async () => {
+  useBackups();
+  const [[key]]=local();
+  const read=localStorage.getItem;
+  try {
+    localStorage.getItem=k=>{
+      if (k===key) saved.set(selected,"two");
+      return read(k);
+    };
+    await film();
+    assert.deepEqual(streamHosts(),[]);
+  } finally { localStorage.getItem=read; }
 });

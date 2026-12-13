@@ -456,6 +456,16 @@ export interface StreamGroup {
   streams: Stream[];
 }
 
+// Only validate fields consumed by the client. Keep non-URL routes and unknown extension data intact.
+function isStreamRow(row: Stream): boolean {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+  const hints = row.behaviorHints;
+  if (hints != null && (typeof hints !== "object" || Array.isArray(hints) ||
+      (hints.notWebReady != null && typeof hints.notWebReady !== "boolean"))) return false;
+  return [row.url, row.name, row.title, row.description, row.externalUrl, row.ytId, row.infoHash,
+    hints?.filename, hints?.bingeGroup].every(value => value == null || typeof value === "string");
+}
+
 /** Fetch streams for `id` from every add-on that serves `stream` for `type`, in parallel, grouped.
  *  Each group resolves independently so the Detail page can show progress and partial results. */
 export async function fetchStreams(addons: Addon[], type: string, id: string): Promise<StreamGroup[]> {
@@ -466,7 +476,8 @@ export async function fetchStreams(addons: Addon[], type: string, id: string): P
       const url = `${base}/stream/${encodeURIComponent(type)}/${encodeId(id)}.json`;
       try {
         const data = await fetchJson<StreamResponse>(url);
-        const streams = data.streams ?? [];
+        if (!Array.isArray(data?.streams)) return null;
+        const streams = data.streams.filter(isStreamRow);
         if (!streams.length) return null;
         return { addonName: addon.manifest.name, transportUrl: addon.transportUrl, streams };
       } catch {
