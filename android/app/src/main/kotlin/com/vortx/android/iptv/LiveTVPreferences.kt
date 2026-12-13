@@ -114,8 +114,14 @@ data class LiveReminder(
     val title: String,
     val startMs: Long,
     val endMs: Long,
+    val occurrence: LiveGuideOccurrence? = null,
+    /** Even a title without a usable event ID belongs to the station that supplied it. */
+    val stationKey: String? = occurrence?.station,
 ) {
-    val id: String get() = LiveReminderPolicy.id(channelKey, startMs)
+    val id: String get() = LiveReminderPolicy.id(channelKey, startMs, occurrence, stationKey)
+    fun matches(channel: LiveGuideChannel): Boolean =
+        channel.key == channelKey && (stationKey == null || stationKey == channel.stationKey) &&
+            (occurrence == null || occurrence.station == channel.stationKey)
 }
 
 /**
@@ -126,15 +132,79 @@ object LiveReminderPolicy {
     const val LEAD_TIME_MS = 120_000L
     const val LIMIT = 50
 
-    fun id(channelKey: String, startMs: Long): String = "$channelKey@${Math.floorDiv(startMs + 500, 1_000L)}"
+    private val digest = Regex("[0-9a-f]{64}")
+
+    private fun seconds(atMs: Long) = Math.floorDiv(atMs + 500, 1_000L)
+
+    fun id(
+        channelKey: String, startMs: Long, occurrence: LiveGuideOccurrence? = null, stationKey: String? = occurrence?.station,
+    ): String = when {
+        occurrence != null -> "$channelKey@${occurrence.station}:${occurrence.event}"
+        stationKey != null -> "$channelKey@$stationKey:${seconds(startMs)}"
+        else -> "$channelKey@${seconds(startMs)}"
+    }
 
     /** Only a programme that has not started yet can have a reminder. */
     fun canRemind(programme: LiveGuideProgramme, nowMs: Long): Boolean = programme.startMs > nowMs
 
+    internal enum class Slot { FREE, SET, AMBIGUOUS }
+
+    /** A manual cancellation can still find a legacy time slot after IDs appear or disappear.
+     * This match never grants permission to move an event, or to infer a missing station. */
+    private fun LiveReminder.inSlot(key: String, start: Long, station: String?): Boolean =
+        channelKey == key && seconds(startMs) == seconds(start) &&
+            (stationKey == null || station == null || stationKey == station)
+
+    internal fun slot(
+        list: List<LiveReminder>, key: String, start: Long, station: String?, event: LiveGuideOccurrence?,
+    ): Slot {
+        var found = false
+        for (saved in list) {
+            if (!saved.inSlot(key, start, station)) {
+                if (event != null && saved.occurrence == event) return Slot.AMBIGUOUS
+                continue
+            }
+            if (found || (event != null && saved.occurrence != null && saved.occurrence != event)) return Slot.AMBIGUOUS
+            found = true
+        }
+        return if (found) Slot.SET else Slot.FREE
+    }
+
     fun toggled(reminder: LiveReminder, list: List<LiveReminder>, nowMs: Long): List<LiveReminder> {
         val current = pruned(list, nowMs)
-        if (current.any { it.id == reminder.id }) return current.filter { it.id != reminder.id }
-        return (current + reminder).sortedBy { it.startMs }.take(LIMIT)
+        val key = reminder.channelKey
+        val station = reminder.stationKey
+        return when (slot(current, key, reminder.startMs, station, reminder.occurrence)) {
+            Slot.SET -> current.filterNot { it.inSlot(key, reminder.startMs, station) }
+            Slot.AMBIGUOUS -> current
+            Slot.FREE -> (current + reminder).sortedBy { it.startMs }.take(LIMIT)
+        }
+    }
+
+    /** An absent event in a rolling guide is not a cancellation. Never move a legacy time-only
+     * reminder, guess between repeated IDs, or merge an occupied slot into another occurrence. */
+    internal fun reconciled(
+        list: List<LiveReminder>, channel: LiveGuideChannel, programmes: List<LiveGuideProgramme>, nowMs: Long,
+    ): List<LiveReminder> {
+        if (list.none { it.occurrence != null && it.matches(channel) }) return list
+        val candidates = programmes.groupBy { it.occurrence }
+        val slots = programmes.groupingBy { id(channel.key, it.startMs) }.eachCount()
+        return list.mapNotNull { saved ->
+            val event = saved.occurrence ?: return@mapNotNull saved
+            if (!saved.matches(channel) || list.count { it.occurrence == event } != 1) return@mapNotNull saved
+            val current = candidates[event]?.singleOrNull() ?: return@mapNotNull saved
+            // Some providers recycle a single slot ID for unrelated programmes.
+            if (current.stationKey != channel.stationKey || current.title.isBlank() ||
+                current.title.equals("Programme", true) || current.title.equals("null", true) ||
+                current.title != saved.title) return@mapNotNull saved
+            val slot = id(channel.key, current.startMs)
+            if (current.endMs <= current.startMs || slots[slot] != 1 || list.any { other ->
+                    other !== saved && other.matches(channel) && id(other.channelKey, other.startMs) == slot
+                }) return@mapNotNull saved
+            if (current.endMs <= nowMs) return@mapNotNull null
+            if (current.startMs == saved.startMs && current.endMs == saved.endMs) saved
+            else saved.copy(startMs = current.startMs, endMs = current.endMs)
+        }.sortedBy { it.startMs }
     }
 
     fun pruned(list: List<LiveReminder>, nowMs: Long): List<LiveReminder> = list.filter { it.endMs > nowMs }
@@ -148,8 +218,11 @@ object LiveReminderPolicy {
 
     fun encode(list: List<LiveReminder>): String = JSONArray().also { array ->
         list.forEach {
-            array.put(JSONObject().put("channel", it.channelKey).put("channelName", it.channelName).put("title", it.title)
-                .put("start", Math.floorDiv(it.startMs + 500, 1_000L)).put("end", Math.floorDiv(it.endMs + 500, 1_000L)))
+            val item = JSONObject().put("channel", it.channelKey).put("channelName", it.channelName).put("title", it.title)
+                .put("start", seconds(it.startMs)).put("end", seconds(it.endMs))
+            it.stationKey?.let { station -> item.put("station", station) }
+            it.occurrence?.let { occurrence -> item.put("event", occurrence.event) }
+            array.put(item)
         }
     }.toString()
 
@@ -163,8 +236,15 @@ object LiveReminderPolicy {
                 val end = item.optDouble("end", Double.NaN)
                 val key = item.optString("channel")
                 if (key.isEmpty() || start.isNaN() || end.isNaN()) return@mapNotNull null
+                val station = if (item.has("station")) {
+                    (item.opt("station") as? String)?.takeIf(digest::matches) ?: return@mapNotNull null
+                } else null
+                val occurrence = if (item.has("event")) {
+                    val event = (item.opt("event") as? String)?.takeIf(digest::matches) ?: return@mapNotNull null
+                    LiveGuideOccurrence(station ?: return@mapNotNull null, event)
+                } else null
                 LiveReminder(key, item.optString("channelName"), item.optString("title"),
-                    Math.round(start * 1_000), Math.round(end * 1_000))
+                    Math.round(start * 1_000), Math.round(end * 1_000), occurrence, station)
             }
         } catch (_: JSONException) {
             emptyList()
@@ -227,9 +307,16 @@ class LiveTVPreferences(
         val reminders: List<LiveReminder> = emptyList(),
         /** The digest of the owner this memory was read for; null while no owner is confirmed and nothing is read. */
         val ownerTag: String? = null,
+        /** Stays with state copies, changes even when switching away from and back to the same profile. */
+        internal val binding: Any = Any(),
     ) {
         val previousKey: String? get() = LiveTVLibraryPolicy.previous(recents)
-        val reminderIds: Set<String> get() = reminders.mapTo(HashSet()) { it.id }
+        private fun slot(key: String, programme: LiveGuideProgramme) =
+            LiveReminderPolicy.slot(reminders, key, programme.startMs, programme.stationKey, programme.occurrence)
+        fun reminded(key: String, programme: LiveGuideProgramme): Boolean =
+            slot(key, programme) == LiveReminderPolicy.Slot.SET
+        fun canToggle(key: String, programme: LiveGuideProgramme): Boolean =
+            slot(key, programme) != LiveReminderPolicy.Slot.AMBIGUOUS
     }
 
     // The last owner's digest, so a check for a changed owner costs a string compare.
@@ -271,18 +358,34 @@ class LiveTVPreferences(
     }
 
     fun hasReminder(channelKey: String, startMs: Long): Boolean =
-        LiveReminderPolicy.id(channelKey, startMs) in mutableState.value.reminderIds
+        mutableState.value.reminders.any { LiveReminderPolicy.id(it.channelKey, it.startMs) == LiveReminderPolicy.id(channelKey, startMs) }
 
     @Synchronized
-    fun toggleReminder(reminder: LiveReminder, nowMs: Long = System.currentTimeMillis()) {
-        val state = owned(nowMs) ?: return
-        saveReminders(state, LiveReminderPolicy.toggled(reminder, state.reminders, nowMs))
+    internal fun isCurrent(expected: State): Boolean = expected.binding === mutableState.value.binding &&
+        expected.ownerTag != null && expected.ownerTag == currentOwnerTag()
+
+    @Synchronized
+    internal fun reconcile(
+        expected: State, channel: LiveGuideChannel, programmes: List<LiveGuideProgramme>,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (!isCurrent(expected)) return
+        val state = mutableState.value
+        val updated = LiveReminderPolicy.reconciled(state.reminders, channel, programmes, nowMs)
+        if (updated != state.reminders && isCurrent(expected)) saveReminders(state, updated)
+    }
+
+    @Synchronized
+    fun toggleReminder(reminder: LiveReminder, nowMs: Long = System.currentTimeMillis(), expected: State = mutableState.value) {
+        if (!isCurrent(expected) || mutableState.value !== expected) return
+        saveReminders(expected, LiveReminderPolicy.toggled(reminder, expected.reminders, nowMs))
     }
 
     @Synchronized
     fun dismissReminder(reminder: LiveReminder) {
-        val state = owned() ?: return
-        saveReminders(state, state.reminders.filter { it.id != reminder.id })
+        val state = mutableState.value
+        if (!isCurrent(state) || state.reminders.none { it === reminder }) return
+        saveReminders(state, state.reminders.filter { it !== reminder })
     }
 
     fun dueReminders(nowMs: Long = System.currentTimeMillis()): List<LiveReminder> =
@@ -293,8 +396,12 @@ class LiveTVPreferences(
      * Only a channel that is found uses the reminder up; one that is not (its catalog is still loading, or its
      * add-on was removed) opens nothing and keeps the reminder.
      */
+    @Synchronized
     fun <T : Any> watchReminder(reminder: LiveReminder, resolve: (String) -> T?): T? {
+        val state = mutableState.value
+        if (!isCurrent(state) || state.reminders.none { it === reminder }) return null
         val channel = resolve(reminder.channelKey) ?: return null
+        if (!isCurrent(state) || mutableState.value !== state) return null
         dismissReminder(reminder)
         return channel
     }

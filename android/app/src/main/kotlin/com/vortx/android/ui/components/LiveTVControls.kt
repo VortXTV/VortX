@@ -22,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,6 +44,7 @@ import com.vortx.android.iptv.LiveChannelKeys
 import com.vortx.android.iptv.LiveChannelNumberEntry
 import com.vortx.android.iptv.LiveChannelNumbers
 import com.vortx.android.iptv.LiveGuideChannel
+import com.vortx.android.iptv.LiveGuideLoader
 import com.vortx.android.iptv.LiveGuideProgramme
 import com.vortx.android.iptv.LiveReminder
 import com.vortx.android.iptv.LiveReminderPolicy
@@ -75,6 +77,19 @@ fun rememberLiveTVPreferences(): LiveTVPreferences {
     // Read again on every Live screen: the device owner may have changed (another account, or a sign-out) since
     // the memory was read, and another owner's lists must not show.
     return remember { LiveTVPreferences.shared(context).also { it.refresh() } }
+}
+
+/** Retire outstanding schedule reads with the station list or viewer that issued them. */
+@Composable
+internal fun rememberLiveGuideLoader(
+    channels: List<LiveGuideChannel>, live: LiveTVPreferences, state: LiveTVPreferences.State,
+): LiveGuideLoader = androidx.compose.runtime.key(channels, live, state.binding) {
+    val scope = rememberCoroutineScope()
+    remember {
+        LiveGuideLoader(scope, onLoaded = { channel, programmes ->
+            live.reconcile(state, channel, programmes)
+        })
+    }
 }
 
 /** Digits typed on a remote's number keys, and the channel they open after a pause (or at once when unambiguous). */
@@ -179,6 +194,7 @@ fun rememberDueReminder(live: LiveTVPreferences): Pair<LiveReminder, Long>? {
             delay(BANNER_TICK_MS)
         }
     }
+    if (!live.isCurrent(state)) return null
     val reminder = LiveReminderPolicy.due(state.reminders, now).firstOrNull() ?: return null
     return reminder to now
 }
@@ -239,8 +255,8 @@ fun LiveChannelMenu(
     nowMs: Long = System.currentTimeMillis(),
     onWatch: (() -> Unit)? = null,
 ) {
-    val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) }
-    val reminded = remindable != null && LiveReminderPolicy.id(key, remindable.startMs) in state.reminderIds
+    val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
+    val reminded = remindable != null && state.reminded(key, remindable)
     val favourite = key in state.favourites
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         onWatch?.let { watch ->
@@ -249,7 +265,7 @@ fun LiveChannelMenu(
         if (remindable != null) {
             DropdownMenuItem(
                 text = { Text(stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)) },
-                onClick = { onDismiss(); toggleReminder(live, key, name, remindable) },
+                onClick = { onDismiss(); toggleReminder(live, state, key, name, remindable) },
             )
         }
         DropdownMenuItem(
@@ -269,18 +285,23 @@ fun liveChannelActions(
     programme: LiveGuideProgramme? = null,
     nowMs: Long = System.currentTimeMillis(),
 ): List<CustomAccessibilityAction> {
-    val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) }
-    val reminded = remindable != null && LiveReminderPolicy.id(key, remindable.startMs) in state.reminderIds
+    val remindable = programme?.takeIf { LiveReminderPolicy.canRemind(it, nowMs) && state.canToggle(key, it) }
+    val reminded = remindable != null && state.reminded(key, remindable)
     val reminderLabel = stringResource(if (reminded) R.string.live_cancel_reminder else R.string.live_remind_me)
     val favouriteLabel = stringResource(if (key in state.favourites) R.string.live_remove_favourite else R.string.live_add_favourite)
     return buildList {
-        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { toggleReminder(live, key, name, remindable); true })
+        if (remindable != null) add(CustomAccessibilityAction(reminderLabel) { toggleReminder(live, state, key, name, remindable); true })
         add(CustomAccessibilityAction(favouriteLabel) { live.toggleFavourite(key); true })
     }
 }
 
-private fun toggleReminder(live: LiveTVPreferences, key: String, name: String, programme: LiveGuideProgramme) {
-    live.toggleReminder(LiveReminder(key, name, programme.title, programme.startMs, programme.endMs))
+private fun toggleReminder(
+    live: LiveTVPreferences, state: LiveTVPreferences.State, key: String, name: String, programme: LiveGuideProgramme,
+) {
+    val now = System.currentTimeMillis()
+    if (!LiveReminderPolicy.canRemind(programme, now)) return
+    live.toggleReminder(LiveReminder(key, name, programme.title, programme.startMs, programme.endMs,
+        programme.occurrence, programme.stationKey), now, state)
 }
 
 private const val MISSING_NUMBER_MS = 2_000L
