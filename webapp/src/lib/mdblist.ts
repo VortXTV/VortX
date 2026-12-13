@@ -58,6 +58,8 @@ export const MDBLIST_SHOWN_LISTS_KEY = "vortx.mdblist.shownLists";
 export const MDBLIST_MAX_SHOWN_LISTS = 10;
 export const MDBLIST_ITEM_CAP = 150;
 export const MDBLIST_MAX_PAGES = 10;
+/** A request with no answer by then is given up and reads as a network failure, as on the apps. */
+export const MDBLIST_REQUEST_TIMEOUT_MS = 20_000;
 const MDBLIST_MAX_PAGE_LIMIT = 1000;
 const MDBLIST_MAX_RESPONSE_CHARS = 4 * 1024 * 1024;
 const MDBLIST_ROW_ID_PREFIX = "imported:mdblist:list:";
@@ -167,13 +169,26 @@ const REQUEST_INIT: RequestInit = {
   headers: { Accept: "application/json" },
 };
 
+/** One GET, given up after MDBLIST_REQUEST_TIMEOUT_MS even if the transport ignores the abort. Null on any failure. */
 async function apiGet(url: string, fetchImpl: MdblistFetch): Promise<{ response: MdblistHttpResponse; body: string } | null> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => { controller.abort(); resolve(null); }, MDBLIST_REQUEST_TIMEOUT_MS);
+  });
+  const read = (async () => {
+    try {
+      const response = await fetchImpl(url, { ...REQUEST_INIT, signal: controller.signal });
+      const body = await response.text();
+      return { response, body: body.length > MDBLIST_MAX_RESPONSE_CHARS ? "" : body };
+    } catch {
+      return null;
+    }
+  })();
   try {
-    const response = await fetchImpl(url, REQUEST_INIT);
-    const body = await response.text();
-    return { response, body: body.length > MDBLIST_MAX_RESPONSE_CHARS ? "" : body };
-  } catch {
-    return null;
+    return await Promise.race([read, timedOut]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -184,12 +199,15 @@ function failureFor(response: MdblistHttpResponse, body: string): MdblistFailure
   if (status === 401) return "invalidKey";
   if (status === 403) return "forbidden";
   if (status === 429) {
+    // The daily and five minute limits share a status. The error text tells them apart, and the daily quota
+    // header reads 0 only when the day is used up; the reset header rides on every answer.
     let text = "";
     try {
       const parsed = JSON.parse(body) as { error?: unknown };
       if (typeof parsed?.error === "string") text = parsed.error.toLowerCase();
     } catch { /* not JSON */ }
-    return text.includes("daily") || response.headers.get("X-RateLimit-Reset") !== null ? "dailyLimit" : "rateLimited";
+    const dailyQuotaSpent = headerInt(response.headers.get("X-RateLimit-Remaining")) === 0;
+    return text.includes("daily") || dailyQuotaSpent ? "dailyLimit" : "rateLimited";
   }
   return "unavailable";
 }

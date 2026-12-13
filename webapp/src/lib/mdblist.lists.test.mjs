@@ -174,3 +174,21 @@ test("a resolved list becomes poster items with tt ids only", () => {
   assert.deepEqual(items.map((item) => item.type), ["movie", "series", "movie"]);
   assert.ok(items.every((item) => item.poster === `https://images.metahub.space/poster/medium/${item.id}/img`));
 });
+
+test("a request that never answers gives up after the timeout and reads as a network failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  assert.equal(mdblist.MDBLIST_REQUEST_TIMEOUT_MS, 20_000);
+  let signal = null;
+  const stalled = mdblist.fetchMyLists(KEY, (url, init) => {
+    signal = init.signal ?? null;
+    return new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new DOMException("timed out", "AbortError"))));
+  });
+  t.mock.timers.tick(mdblist.MDBLIST_REQUEST_TIMEOUT_MS);
+  assert.equal((await stalled).failure, "network");
+  assert.equal(signal?.aborted, true, "the stalled request is cancelled, not left open");
+
+  // A transport that ignores the signal and never settles still gives up.
+  const deaf = mdblist.fetchListItems(101, KEY, 150, () => new Promise(() => {}));
+  t.mock.timers.tick(mdblist.MDBLIST_REQUEST_TIMEOUT_MS);
+  assert.equal((await deaf).failure, "network");
+});
