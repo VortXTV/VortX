@@ -1,6 +1,7 @@
 package com.vortx.android.player
 
 import android.view.KeyEvent
+import android.view.MotionEvent
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 
@@ -66,6 +67,65 @@ internal fun playerKeyboardShortcut(
         KeyEvent.KEYCODE_N -> PlayerKeyboardShortcut.NEXT_EPISODE
         else -> null
     }
+}
+
+/**
+ * The game controller branch, beside the keyboard one above. It answers only for events from a gamepad
+ * (InputDevice.SOURCE_GAMEPAD), so keyboard behaviour is unchanged; a gamepad is never an alphabetic keyboard, so
+ * the keyboard branch never answers a gamepad either. A, B and the D-pad are left out: Android already turns them
+ * into centre, back and focus moves (ControllerActionTable.systemOwns). The map is the shared one in
+ * scripts/fixtures/controller-actions-v1.json.
+ *
+ * When this is wired, the player must consume both the down and the up of a button it handles. Android sends an
+ * unhandled X, Y or Start on as a fallback key (centre or back), so a Y the player ignored would leave it.
+ */
+internal fun playerGamepadButton(keyCode: Int, fromGamepad: Boolean): ControllerButton? {
+    if (!fromGamepad) return null
+    return when (keyCode) {
+        KeyEvent.KEYCODE_BUTTON_X -> ControllerButton.X
+        KeyEvent.KEYCODE_BUTTON_Y -> ControllerButton.Y
+        KeyEvent.KEYCODE_BUTTON_L1 -> ControllerButton.L1
+        KeyEvent.KEYCODE_BUTTON_R1 -> ControllerButton.R1
+        KeyEvent.KEYCODE_BUTTON_L2 -> ControllerButton.L2
+        KeyEvent.KEYCODE_BUTTON_R2 -> ControllerButton.R2
+        KeyEvent.KEYCODE_BUTTON_START -> ControllerButton.START
+        KeyEvent.KEYCODE_BUTTON_SELECT -> ControllerButton.SELECT
+        else -> null
+    }
+}
+
+internal fun playerGamepadAction(keyCode: Int, fromGamepad: Boolean): ControllerAction? =
+    playerGamepadButton(keyCode, fromGamepad)?.let { ControllerActionTable.action(it, ControllerContext.PLAYER) }
+
+/** The trigger an analogue MotionEvent axis reports. Pads differ: some use the trigger axes, some brake and gas. */
+internal fun playerGamepadTriggerAxis(axis: Int): ControllerButton? = when (axis) {
+    MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE -> ControllerButton.L2
+    MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS -> ControllerButton.R2
+    else -> null
+}
+
+/** Both trigger values from one MotionEvent ([read] is its getAxisValue), the stronger axis winning per side. */
+internal fun playerGamepadTriggerValues(read: (Int) -> Float): Map<ControllerButton, Double> =
+    TRIGGER_AXES.groupBy({ playerGamepadTriggerAxis(it) ?: ControllerButton.L2 }, { read(it).toDouble() })
+        .mapValues { (_, values) -> values.max() }
+
+private val TRIGGER_AXES = listOf(MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_BRAKE, MotionEvent.AXIS_RTRIGGER, MotionEvent.AXIS_GAS)
+
+/**
+ * The keyboard shortcut that already does what a controller action asks, so the player can reuse it. Sources has
+ * none yet, and choosing, going back and moving stay with the focus system. PREVIOUS and NEXT map to the episode
+ * shortcuts; ControllerShoulder decides first whether a chapter is the better target.
+ */
+internal fun ControllerAction.keyboardEquivalent(): PlayerKeyboardShortcut? = when (this) {
+    ControllerAction.PLAY_PAUSE -> PlayerKeyboardShortcut.TOGGLE_PLAYBACK
+    ControllerAction.SEEK_BACK -> PlayerKeyboardShortcut.SEEK_BACK
+    ControllerAction.SEEK_FORWARD -> PlayerKeyboardShortcut.SEEK_FORWARD
+    ControllerAction.TRACKS -> PlayerKeyboardShortcut.SUBTITLE_MENU
+    ControllerAction.INFO -> PlayerKeyboardShortcut.PLAYBACK_INFO
+    ControllerAction.PREVIOUS -> PlayerKeyboardShortcut.PREVIOUS_EPISODE
+    ControllerAction.NEXT -> PlayerKeyboardShortcut.NEXT_EPISODE
+    ControllerAction.SOURCES, ControllerAction.SELECT, ControllerAction.BACK, ControllerAction.MOVE_UP,
+    ControllerAction.MOVE_DOWN, ControllerAction.MOVE_LEFT, ControllerAction.MOVE_RIGHT -> null
 }
 
 internal fun playerKeyboardShortcutHints(

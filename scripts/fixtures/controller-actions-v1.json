@@ -1,0 +1,451 @@
+{
+  "version": 1,
+  "about": "One game controller map for every VortX app. The Apple (scripts/test-controller-actions.sh), Android (ControllerActionTableTest) and web (gamepad.test.mjs) tests replay this file, so a change here must land on every platform at once. Buttons are named by position: a is the bottom face button, b the right one, x the left one and y the top one, whatever is printed on them.",
+  "setting": {
+    "key": "vortx.input.controllerEnabled",
+    "webField": "controllerEnabled",
+    "default": false,
+    "scope": "device"
+  },
+  "buttons": ["a", "b", "x", "y", "l1", "r1", "l2", "r2", "start", "select", "up", "down", "left", "right"],
+  "actions": {
+    "select": "Choose",
+    "back": "Back",
+    "moveUp": "Move up",
+    "moveDown": "Move down",
+    "moveLeft": "Move left",
+    "moveRight": "Move right",
+    "playPause": "Play or pause",
+    "seekBack": "Skip back",
+    "seekForward": "Skip forward",
+    "previous": "Previous chapter or episode",
+    "next": "Next chapter or episode",
+    "sources": "Sources",
+    "tracks": "Subtitles and audio",
+    "info": "Playback info"
+  },
+  "contexts": {
+    "browse": {
+      "a": "select",
+      "b": "back",
+      "up": "moveUp",
+      "down": "moveDown",
+      "left": "moveLeft",
+      "right": "moveRight"
+    },
+    "player": {
+      "a": "select",
+      "b": "back",
+      "x": "tracks",
+      "y": "sources",
+      "l1": "previous",
+      "r1": "next",
+      "l2": "seekBack",
+      "r2": "seekForward",
+      "start": "playPause",
+      "select": "info",
+      "up": "moveUp",
+      "down": "moveDown",
+      "left": "moveLeft",
+      "right": "moveRight"
+    }
+  },
+  "systemOwned": {
+    "about": "Inputs the platform already turns into focus moves, select and back. VortX leaves them alone there so nothing is handled twice.",
+    "apple": [],
+    "apple-tv": ["a", "b", "up", "down", "left", "right", "stick"],
+    "android": ["a", "b", "up", "down", "left", "right", "stick"],
+    "web": []
+  },
+  "navigationRepeat": { "delayMs": 400, "intervalMs": 150 },
+  "seekAcceleration": {
+    "about": "A trigger seeks one step on the press. Held, it repeats after delayMs and then every intervalMs, and each repeat jumps the step times the multiplier of the last tier reached. The step is the viewer's own seek step setting.",
+    "delayMs": 400,
+    "intervalMs": 400,
+    "tiers": [
+      { "heldMs": 0, "multiplier": 1 },
+      { "heldMs": 2000, "multiplier": 3 },
+      { "heldMs": 5000, "multiplier": 6 },
+      { "heldMs": 9000, "multiplier": 12 }
+    ],
+    "multipliers": [
+      { "heldMs": 0, "multiplier": 1 },
+      { "heldMs": 1999, "multiplier": 1 },
+      { "heldMs": 2000, "multiplier": 3 },
+      { "heldMs": 4999, "multiplier": 3 },
+      { "heldMs": 5000, "multiplier": 6 },
+      { "heldMs": 9000, "multiplier": 12 },
+      { "heldMs": 60000, "multiplier": 12 }
+    ],
+    "emissions": [
+      { "afterMs": -1, "throughMs": 0, "multipliers": [1] },
+      { "afterMs": 0, "throughMs": 399, "multipliers": [] },
+      { "afterMs": 0, "throughMs": 400, "multipliers": [1] },
+      { "afterMs": -1, "throughMs": 2500, "multipliers": [1, 1, 1, 1, 1, 3, 3] },
+      { "afterMs": 1600, "throughMs": 2000, "multipliers": [3] },
+      { "afterMs": 4800, "throughMs": 5600, "multipliers": [6, 6] },
+      { "afterMs": 8800, "throughMs": 9200, "multipliers": [12] }
+    ],
+    "seconds": [
+      { "stepSeconds": 10, "heldMs": 0, "seconds": 10 },
+      { "stepSeconds": 10, "heldMs": 2400, "seconds": 30 },
+      { "stepSeconds": 15, "heldMs": 5200, "seconds": 90 },
+      { "stepSeconds": 30, "heldMs": 9200, "seconds": 360 }
+    ]
+  },
+  "analogGates": {
+    "about": "Analogue inputs become presses with a gap between the press and release points, so a trigger or stick resting near one point never flickers.",
+    "trigger": { "pressAt": 0.5, "releaseAt": 0.3 },
+    "stick": { "pressAt": 0.6, "releaseAt": 0.35 },
+    "triggerVectors": [
+      {
+        "name": "a full squeeze presses once and a let go releases once",
+        "values": [0, 0.2, 0.49, 0.5, 0.4, 0.31, 0.3, 0.6, 1, 0],
+        "edges": ["", "", "", "press", "", "", "release", "press", "", "release"]
+      },
+      {
+        "name": "a resting trigger never presses",
+        "values": [0.1, 0.45, 0.2, 0.49],
+        "edges": ["", "", "", ""]
+      }
+    ]
+  },
+  "shoulders": {
+    "about": "L1 and R1. With two or more chapters they move between chapters, like a disc player: previous restarts the current chapter when more than restartAfterSeconds into it. From the first or last chapter, and without chapters, they go to the previous or next episode. A chapter list that does not start at 0 gains a chapter at 0. Live streams have neither.",
+    "restartAfterSeconds": 3,
+    "landingSlackSeconds": 1,
+    "vectors": [
+      { "name": "next goes to the next chapter", "direction": "next", "position": 100, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "chapter", "seconds": 300 } },
+      { "name": "next just short of a chapter mark skips past the chapter it just landed on", "direction": "next", "position": 299.5, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "chapter", "seconds": 900 } },
+      { "name": "next in the last chapter goes to the next episode", "direction": "next", "position": 1600, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "episode" } },
+      { "name": "next in the last chapter of a film does nothing", "direction": "next", "position": 1600, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": false, "hasNextEpisode": false, "live": false, "result": { "kind": "none" } },
+      { "name": "next without chapters goes to the next episode", "direction": "next", "position": 100, "chapters": [], "hasPreviousEpisode": false, "hasNextEpisode": true, "live": false, "result": { "kind": "episode" } },
+      { "name": "next without chapters or a next episode does nothing", "direction": "next", "position": 100, "chapters": [], "hasPreviousEpisode": true, "hasNextEpisode": false, "live": false, "result": { "kind": "none" } },
+      { "name": "a single chapter at 0 counts as no chapters", "direction": "next", "position": 100, "chapters": [0], "hasPreviousEpisode": false, "hasNextEpisode": true, "live": false, "result": { "kind": "episode" } },
+      { "name": "previous well into a chapter restarts it", "direction": "previous", "position": 450, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "chapter", "seconds": 300 } },
+      { "name": "previous at the start of a chapter goes to the one before", "direction": "previous", "position": 302, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "chapter", "seconds": 0 } },
+      { "name": "previous just short of a chapter mark counts as that chapter", "direction": "previous", "position": 299.6, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "chapter", "seconds": 0 } },
+      { "name": "previous at the very start goes to the previous episode", "direction": "previous", "position": 2, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "episode" } },
+      { "name": "previous at the very start of a film does nothing", "direction": "previous", "position": 2, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": false, "hasNextEpisode": false, "live": false, "result": { "kind": "none" } },
+      { "name": "previous inside the first chapter restarts it", "direction": "previous", "position": 10, "chapters": [0, 300, 900, 1500], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "chapter", "seconds": 0 } },
+      { "name": "previous without chapters goes to the previous episode", "direction": "previous", "position": 1200, "chapters": [], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "episode" } },
+      { "name": "previous without chapters or a previous episode does nothing", "direction": "previous", "position": 1200, "chapters": [], "hasPreviousEpisode": false, "hasNextEpisode": true, "live": false, "result": { "kind": "none" } },
+      { "name": "chapters out of order and repeated are tidied first", "direction": "next", "position": 400, "chapters": [900, 0, 300, 300, 1500], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "chapter", "seconds": 900 } },
+      { "name": "a list that starts late gains a chapter at 0", "direction": "previous", "position": 50, "chapters": [120, 600], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": false, "result": { "kind": "chapter", "seconds": 0 } },
+      { "name": "one late chapter mark is enough to use chapters", "direction": "next", "position": 50, "chapters": [600], "hasPreviousEpisode": false, "hasNextEpisode": true, "live": false, "result": { "kind": "chapter", "seconds": 600 } },
+      { "name": "live streams have no chapters or episodes to move to", "direction": "next", "position": 100, "chapters": [0, 300], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": true, "result": { "kind": "none" } },
+      { "name": "live streams ignore previous too", "direction": "previous", "position": 100, "chapters": [], "hasPreviousEpisode": true, "hasNextEpisode": true, "live": true, "result": { "kind": "none" } }
+    ]
+  },
+  "sequences": {
+    "about": "Each step feeds the input state at a time in milliseconds: press or release a button, an analogue trigger value, a left stick position (x right and y down, from -1 to 1), or a tick that lets held buttons repeat. Repeats due at one tick are joined into one event: seek multipliers add up, and a focus move happens once.",
+    "cases": [
+      {
+        "name": "a tap on Start plays or pauses once",
+        "platform": "web",
+        "context": "player",
+        "steps": [
+          { "at": 0, "press": "start" },
+          { "at": 90, "release": "start" },
+          { "at": 1000, "tick": true }
+        ],
+        "events": [
+          { "at": 0, "action": "playPause", "button": "start", "multiplier": 1, "repeat": false }
+        ]
+      },
+      {
+        "name": "holding the right trigger seeks faster the longer it is held",
+        "platform": "web",
+        "context": "player",
+        "steps": [
+          { "at": 0, "analog": "r2", "value": 0.2 },
+          { "at": 100, "analog": "r2", "value": 0.7 },
+          { "at": 300, "tick": true },
+          { "at": 500, "tick": true },
+          { "at": 1300, "tick": true },
+          { "at": 2100, "tick": true },
+          { "at": 2150, "analog": "r2", "value": 0.4 },
+          { "at": 2600, "tick": true },
+          { "at": 2700, "analog": "r2", "value": 0.25 },
+          { "at": 3000, "tick": true }
+        ],
+        "events": [
+          { "at": 100, "action": "seekForward", "button": "r2", "multiplier": 1, "repeat": false },
+          { "at": 500, "action": "seekForward", "button": "r2", "multiplier": 1, "repeat": true },
+          { "at": 1300, "action": "seekForward", "button": "r2", "multiplier": 2, "repeat": true },
+          { "at": 2100, "action": "seekForward", "button": "r2", "multiplier": 4, "repeat": true },
+          { "at": 2600, "action": "seekForward", "button": "r2", "multiplier": 3, "repeat": true }
+        ]
+      },
+      {
+        "name": "a light squeeze on a trigger does nothing",
+        "platform": "web",
+        "context": "player",
+        "steps": [
+          { "at": 0, "analog": "l2", "value": 0.45 },
+          { "at": 1000, "tick": true }
+        ],
+        "events": []
+      },
+      {
+        "name": "holding the D-pad moves once, waits, then repeats",
+        "platform": "web",
+        "context": "browse",
+        "steps": [
+          { "at": 0, "press": "down" },
+          { "at": 300, "tick": true },
+          { "at": 400, "tick": true },
+          { "at": 560, "tick": true },
+          { "at": 1000, "tick": true },
+          { "at": 1010, "release": "down" },
+          { "at": 1200, "tick": true }
+        ],
+        "events": [
+          { "at": 0, "action": "moveDown", "button": "down", "multiplier": 1, "repeat": false },
+          { "at": 400, "action": "moveDown", "button": "down", "multiplier": 1, "repeat": true },
+          { "at": 560, "action": "moveDown", "button": "down", "multiplier": 1, "repeat": true },
+          { "at": 1000, "action": "moveDown", "button": "down", "multiplier": 1, "repeat": true }
+        ]
+      },
+      {
+        "name": "the left stick moves focus past a dead zone",
+        "platform": "web",
+        "context": "browse",
+        "steps": [
+          { "at": 0, "stick": [0.3, 0] },
+          { "at": 10, "stick": [0.7, 0.2] },
+          { "at": 20, "stick": [0.5, 0.1] },
+          { "at": 30, "stick": [0.2, 0] },
+          { "at": 40, "stick": [0, -0.9] },
+          { "at": 50, "stick": [0, 0] },
+          { "at": 60, "stick": [-0.8, 0.79] }
+        ],
+        "events": [
+          { "at": 10, "action": "moveRight", "button": "right", "multiplier": 1, "repeat": false },
+          { "at": 40, "action": "moveUp", "button": "up", "multiplier": 1, "repeat": false },
+          { "at": 60, "action": "moveLeft", "button": "left", "multiplier": 1, "repeat": false }
+        ]
+      },
+      {
+        "name": "buttons without a browse action do nothing outside the player",
+        "platform": "web",
+        "context": "browse",
+        "steps": [
+          { "at": 0, "press": "start" },
+          { "at": 10, "press": "x" },
+          { "at": 20, "press": "y" },
+          { "at": 30, "analog": "l2", "value": 1 },
+          { "at": 40, "press": "l1" },
+          { "at": 50, "press": "select" },
+          { "at": 60, "press": "a" },
+          { "at": 70, "press": "b" },
+          { "at": 1000, "tick": true }
+        ],
+        "events": [
+          { "at": 60, "action": "select", "button": "a", "multiplier": 1, "repeat": false },
+          { "at": 70, "action": "back", "button": "b", "multiplier": 1, "repeat": false }
+        ]
+      },
+      {
+        "name": "on Apple TV the focus engine keeps A, B, the D-pad and the stick",
+        "platform": "apple-tv",
+        "context": "player",
+        "steps": [
+          { "at": 0, "press": "a" },
+          { "at": 10, "press": "b" },
+          { "at": 20, "press": "up" },
+          { "at": 30, "stick": [0.9, 0] },
+          { "at": 40, "press": "y" },
+          { "at": 50, "press": "x" },
+          { "at": 60, "press": "select" },
+          { "at": 70, "press": "l1" },
+          { "at": 80, "press": "r1" },
+          { "at": 90, "press": "start" }
+        ],
+        "events": [
+          { "at": 40, "action": "sources", "button": "y", "multiplier": 1, "repeat": false },
+          { "at": 50, "action": "tracks", "button": "x", "multiplier": 1, "repeat": false },
+          { "at": 60, "action": "info", "button": "select", "multiplier": 1, "repeat": false },
+          { "at": 70, "action": "previous", "button": "l1", "multiplier": 1, "repeat": false },
+          { "at": 80, "action": "next", "button": "r1", "multiplier": 1, "repeat": false },
+          { "at": 90, "action": "playPause", "button": "start", "multiplier": 1, "repeat": false }
+        ]
+      },
+      {
+        "name": "on Android the framework keeps A, B, the D-pad and the stick",
+        "platform": "android",
+        "context": "player",
+        "steps": [
+          { "at": 0, "press": "a" },
+          { "at": 10, "press": "down" },
+          { "at": 20, "press": "start" },
+          { "at": 30, "analog": "l2", "value": 0.9 },
+          { "at": 40, "press": "l2" },
+          { "at": 50, "release": "l2" },
+          { "at": 1000, "tick": true }
+        ],
+        "events": [
+          { "at": 20, "action": "playPause", "button": "start", "multiplier": 1, "repeat": false },
+          { "at": 30, "action": "seekBack", "button": "l2", "multiplier": 1, "repeat": false }
+        ]
+      },
+      {
+        "name": "on iPhone, iPad and Mac A and B are VortX's own",
+        "platform": "apple",
+        "context": "browse",
+        "steps": [
+          { "at": 0, "press": "a" },
+          { "at": 10, "press": "b" },
+          { "at": 20, "stick": [0, 1] }
+        ],
+        "events": [
+          { "at": 0, "action": "select", "button": "a", "multiplier": 1, "repeat": false },
+          { "at": 10, "action": "back", "button": "b", "multiplier": 1, "repeat": false },
+          { "at": 20, "action": "moveDown", "button": "down", "multiplier": 1, "repeat": false }
+        ]
+      },
+      {
+        "name": "a second press of a held button and a held menu button never repeat",
+        "platform": "web",
+        "context": "player",
+        "steps": [
+          { "at": 0, "press": "y" },
+          { "at": 50, "press": "y" },
+          { "at": 1000, "tick": true },
+          { "at": 1100, "release": "y" },
+          { "at": 1200, "press": "y" }
+        ],
+        "events": [
+          { "at": 0, "action": "sources", "button": "y", "multiplier": 1, "repeat": false },
+          { "at": 1200, "action": "sources", "button": "y", "multiplier": 1, "repeat": false }
+        ]
+      }
+    ]
+  },
+  "glyphs": {
+    "about": "What a button is called on the connected pad. label is printed on screen, spoken is read by VoiceOver and TalkBack, symbol is an SF Symbol that exists on every Apple floor (iOS 16, tvOS 18, macOS 14). A missing symbol means show the label. On Apple a symbol the system reports for the element itself wins over this table.",
+    "families": {
+      "xbox": {
+        "a": { "label": "A", "spoken": "A button", "symbol": "a.circle" },
+        "b": { "label": "B", "spoken": "B button", "symbol": "b.circle" },
+        "x": { "label": "X", "spoken": "X button", "symbol": "x.circle" },
+        "y": { "label": "Y", "spoken": "Y button", "symbol": "y.circle" },
+        "l1": { "label": "LB", "spoken": "Left bumper", "symbol": "lb.rectangle.roundedbottom" },
+        "r1": { "label": "RB", "spoken": "Right bumper", "symbol": "rb.rectangle.roundedbottom" },
+        "l2": { "label": "LT", "spoken": "Left trigger", "symbol": "lt.rectangle.roundedtop" },
+        "r2": { "label": "RT", "spoken": "Right trigger", "symbol": "rt.rectangle.roundedtop" },
+        "start": { "label": "Menu", "spoken": "Menu button", "symbol": "line.3.horizontal.circle" },
+        "select": { "label": "View", "spoken": "View button", "symbol": "rectangle.fill.on.rectangle.fill.circle" }
+      },
+      "dualsense": {
+        "a": { "label": "Cross", "spoken": "Cross button", "symbol": "xmark.circle" },
+        "b": { "label": "Circle", "spoken": "Circle button", "symbol": "circle.circle" },
+        "x": { "label": "Square", "spoken": "Square button", "symbol": "square.circle" },
+        "y": { "label": "Triangle", "spoken": "Triangle button", "symbol": "triangle.circle" },
+        "l1": { "label": "L1", "spoken": "L1 button", "symbol": "l1.rectangle.roundedbottom" },
+        "r1": { "label": "R1", "spoken": "R1 button", "symbol": "r1.rectangle.roundedbottom" },
+        "l2": { "label": "L2", "spoken": "L2 button", "symbol": "l2.rectangle.roundedtop" },
+        "r2": { "label": "R2", "spoken": "R2 button", "symbol": "r2.rectangle.roundedtop" },
+        "start": { "label": "Options", "spoken": "Options button", "symbol": "line.3.horizontal.circle" },
+        "select": { "label": "Create", "spoken": "Create button", "symbol": null }
+      },
+      "dualshock": {
+        "a": { "label": "Cross", "spoken": "Cross button", "symbol": "xmark.circle" },
+        "b": { "label": "Circle", "spoken": "Circle button", "symbol": "circle.circle" },
+        "x": { "label": "Square", "spoken": "Square button", "symbol": "square.circle" },
+        "y": { "label": "Triangle", "spoken": "Triangle button", "symbol": "triangle.circle" },
+        "l1": { "label": "L1", "spoken": "L1 button", "symbol": "l1.rectangle.roundedbottom" },
+        "r1": { "label": "R1", "spoken": "R1 button", "symbol": "r1.rectangle.roundedbottom" },
+        "l2": { "label": "L2", "spoken": "L2 button", "symbol": "l2.rectangle.roundedtop" },
+        "r2": { "label": "R2", "spoken": "R2 button", "symbol": "r2.rectangle.roundedtop" },
+        "start": { "label": "Options", "spoken": "Options button", "symbol": "line.3.horizontal.circle" },
+        "select": { "label": "Share", "spoken": "Share button", "symbol": null }
+      },
+      "nintendo": {
+        "a": { "label": "B", "spoken": "B button", "symbol": "b.circle" },
+        "b": { "label": "A", "spoken": "A button", "symbol": "a.circle" },
+        "x": { "label": "Y", "spoken": "Y button", "symbol": "y.circle" },
+        "y": { "label": "X", "spoken": "X button", "symbol": "x.circle" },
+        "l1": { "label": "L", "spoken": "L button", "symbol": "l.rectangle.roundedbottom" },
+        "r1": { "label": "R", "spoken": "R button", "symbol": "r.rectangle.roundedbottom" },
+        "l2": { "label": "ZL", "spoken": "ZL button", "symbol": "zl.rectangle.roundedtop" },
+        "r2": { "label": "ZR", "spoken": "ZR button", "symbol": "zr.rectangle.roundedtop" },
+        "start": { "label": "+", "spoken": "Plus button", "symbol": "plus.circle" },
+        "select": { "label": "-", "spoken": "Minus button", "symbol": "minus.circle" }
+      },
+      "generic": {
+        "a": { "label": "A", "spoken": "A button", "symbol": "a.circle" },
+        "b": { "label": "B", "spoken": "B button", "symbol": "b.circle" },
+        "x": { "label": "X", "spoken": "X button", "symbol": "x.circle" },
+        "y": { "label": "Y", "spoken": "Y button", "symbol": "y.circle" },
+        "l1": { "label": "L1", "spoken": "L1 button", "symbol": "l1.rectangle.roundedbottom" },
+        "r1": { "label": "R1", "spoken": "R1 button", "symbol": "r1.rectangle.roundedbottom" },
+        "l2": { "label": "L2", "spoken": "L2 button", "symbol": "l2.rectangle.roundedtop" },
+        "r2": { "label": "R2", "spoken": "R2 button", "symbol": "r2.rectangle.roundedtop" },
+        "start": { "label": "Start", "spoken": "Start button", "symbol": "line.3.horizontal.circle" },
+        "select": { "label": "Select", "spoken": "Select button", "symbol": null }
+      }
+    },
+    "directions": {
+      "up": { "label": "Up", "spoken": "D-pad up", "symbol": "dpad.up.fill" },
+      "down": { "label": "Down", "spoken": "D-pad down", "symbol": "dpad.down.fill" },
+      "left": { "label": "Left", "spoken": "D-pad left", "symbol": "dpad.left.fill" },
+      "right": { "label": "Right", "spoken": "D-pad right", "symbol": "dpad.right.fill" }
+    },
+    "appleCategories": [
+      { "category": "Xbox One", "family": "xbox" },
+      { "category": "DualSense", "family": "dualsense" },
+      { "category": "DualShock 4", "family": "dualshock" },
+      { "category": "Switch Pro Controller", "family": "nintendo" },
+      { "category": "Nintendo Switch Joy-Con (L/R)", "family": "nintendo" },
+      { "category": "MFi", "family": "generic" },
+      { "category": "HID", "family": "generic" },
+      { "category": "Arcade Stick", "family": "generic" },
+      { "category": "Siri Remote (2nd Generation)", "family": null },
+      { "category": "Siri Remote (1st Generation)", "family": null },
+      { "category": "Control Center Remote", "family": null },
+      { "category": "Universal Electronics Remote", "family": null },
+      { "category": "Coalesced Remote", "family": null },
+      { "category": "Keyboard", "family": null },
+      { "category": "Mouse", "family": null }
+    ],
+    "usbDevices": [
+      { "vendorId": 1118, "productId": 2835, "family": "xbox" },
+      { "vendorId": 1356, "productId": 3302, "family": "dualsense" },
+      { "vendorId": 1356, "productId": 3570, "family": "dualsense" },
+      { "vendorId": 1356, "productId": 2508, "family": "dualshock" },
+      { "vendorId": 1356, "productId": 1476, "family": "dualshock" },
+      { "vendorId": 1406, "productId": 8201, "family": "nintendo" },
+      { "vendorId": 11720, "productId": 24577, "family": "generic" },
+      { "vendorId": 0, "productId": 0, "family": "generic" }
+    ],
+    "webIds": [
+      { "id": "Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 0b13)", "family": "xbox" },
+      { "id": "45e-b13-Xbox Wireless Controller", "family": "xbox" },
+      { "id": "DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)", "family": "dualsense" },
+      { "id": "054c-0ce6-DualSense Wireless Controller", "family": "dualsense" },
+      { "id": "Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 09cc)", "family": "dualshock" },
+      { "id": "Pro Controller (STANDARD GAMEPAD Vendor: 057e Product: 2009)", "family": "nintendo" },
+      { "id": "Xbox 360 Controller (XInput STANDARD GAMEPAD)", "family": "xbox" },
+      { "id": "DualSense Wireless Controller", "family": "dualsense" },
+      { "id": "Nintendo Switch Pro Controller", "family": "nintendo" },
+      { "id": "Generic USB Joystick (STANDARD GAMEPAD Vendor: 0079 Product: 0006)", "family": "generic" },
+      { "id": "Unknown Gamepad", "family": "generic" }
+    ]
+  },
+  "bindings": {
+    "about": "Where each button comes from on each platform. web uses the W3C standard gamepad mapping, android the KeyEvent key codes and MotionEvent axes, apple the GCExtendedGamepad element names.",
+    "web": {
+      "buttons": { "0": "a", "1": "b", "2": "x", "3": "y", "4": "l1", "5": "r1", "6": "l2", "7": "r2", "8": "select", "9": "start", "12": "up", "13": "down", "14": "left", "15": "right" },
+      "analog": ["l2", "r2"],
+      "stickAxes": [0, 1]
+    },
+    "android": {
+      "keys": { "KEYCODE_BUTTON_X": "x", "KEYCODE_BUTTON_Y": "y", "KEYCODE_BUTTON_L1": "l1", "KEYCODE_BUTTON_R1": "r1", "KEYCODE_BUTTON_L2": "l2", "KEYCODE_BUTTON_R2": "r2", "KEYCODE_BUTTON_START": "start", "KEYCODE_BUTTON_SELECT": "select" },
+      "triggerAxes": { "AXIS_LTRIGGER": "l2", "AXIS_BRAKE": "l2", "AXIS_RTRIGGER": "r2", "AXIS_GAS": "r2" }
+    },
+    "apple": {
+      "elements": { "buttonA": "a", "buttonB": "b", "buttonX": "x", "buttonY": "y", "leftShoulder": "l1", "rightShoulder": "r1", "leftTrigger": "l2", "rightTrigger": "r2", "buttonMenu": "start", "buttonOptions": "select", "dpad": "directions", "leftThumbstick": "stick" }
+    }
+  }
+}

@@ -1,5 +1,6 @@
 import "./styles/app.css";
 import "./styles/tv.css"; // 10-foot presentation; scoped under html.tv, inert unless the TV layer turns on
+import "./styles/controller.css"; // game controller focus ring; scoped under html.controller-focus
 
 import type { Addon } from "./lib/types";
 import { loadInstalledAddons } from "./lib/store";
@@ -30,6 +31,7 @@ import { applySettings } from "./lib/settings";
 import { ensureValidSession, startAccountSync, subscribe } from "./lib/account";
 import { sessionOwner, startSessionAuthority, type Session } from "./lib/vault";
 import { initTvPlatform } from "./lib/tvnav";
+import { initControllerInput } from "./lib/controllerInput";
 import { activeScope } from "./lib/profiles";
 import { setReleaseAccount, setReleaseScope } from "./lib/usenetReleaseMemory";
 
@@ -392,6 +394,7 @@ async function start(): Promise<void> {
   wireGlobalClicks();
   initCardMenu(); // right-click / long-press context menu on poster cards
   initTvPlatform(); // D-pad + OK + BACK remote input on webOS/Tizen; no-op in the browser
+  initControllerInput(); // game controllers; reads nothing until Settings > Game controller is turned on
 
   // Install receiving listeners before the first async load so a fast account GET cannot be missed.
   window.addEventListener("vortx:addons-changed", () => void reloadAddonsAndRender(true));

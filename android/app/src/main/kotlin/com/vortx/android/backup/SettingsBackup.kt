@@ -125,6 +125,9 @@ object SettingsBackup {
         // Remember filters belongs to this device (Apple twin lists the same). The pinned engine's website parser
         // also rejects unknown synced keys. The chips it keeps are per profile, in DEVICE_LOCAL_KEY_PREFIXES.
         "vortx.streams.rememberQuickFilters",
+        // Settings > Game controller (ControllerActionTable.SETTING_KEY): chosen for the controller paired with THIS
+        // device, and the pinned engine's website parser rejects unknown synced keys (Apple twin lists the same).
+        "vortx.input.controllerEnabled",
     )
 
     /** Per-account sync bookkeeping and Keychain mutation state belong only to the current device. */

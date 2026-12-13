@@ -95,6 +95,9 @@ export interface Settings {
   preferredAudioOnly: boolean; // hide a release that clearly has one audio language other than yours
   defaultSourceSort: SourceSort; // the order a title's source list starts in
   compactLabels: boolean; // source rows show their pills and facts line, not the full release name
+  // Game controller (controllerInput.ts). Device-local like the player controls above; the apps keep the same
+  // value under vortx.input.controllerEnabled. Off until the viewer turns it on.
+  controllerEnabled: boolean;
 }
 
 /** The accent palette, ported 1:1 from ThemeManager.accents (the app's source of truth). base/bright are
@@ -186,6 +189,7 @@ const DEFAULTS: Settings = {
   preferredAudioOnly: false,
   defaultSourceSort: "best",
   compactLabels: false,
+  controllerEnabled: false,
 };
 
 // SubtitleStyle.sizeScaleRange (0.60...1.80). The webapp's floor used to be 0.7, so the web slider could
@@ -267,6 +271,7 @@ export function canonicalizeSettings(s: Settings): Settings {
     preferredAudioOnly: canonBool(s.preferredAudioOnly, DEFAULTS.preferredAudioOnly),
     defaultSourceSort: canonSourceSort(s.defaultSourceSort),
     compactLabels: canonBool(s.compactLabels, DEFAULTS.compactLabels),
+    controllerEnabled: s.controllerEnabled === true,
   };
 }
 

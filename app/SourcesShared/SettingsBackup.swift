@@ -106,6 +106,9 @@ enum SettingsBackup {
         // would leave a change that can never settle. The chips it keeps are per profile, under
         // "vortx.streams.savedQuickFilters." in deviceLocalKeyPrefixes. Android lists the same keys.
         "vortx.streams.rememberQuickFilters",
+        // Settings > Game controller (ControllerActionTable.settingKey): chosen for the controller paired with THIS
+        // device, and the pinned engine's website parser rejects unknown synced keys, so it never travels.
+        "vortx.input.controllerEnabled",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
