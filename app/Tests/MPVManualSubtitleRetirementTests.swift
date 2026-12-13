@@ -23,7 +23,7 @@ private final class NativePort: Sendable {
     func command(_ arguments: [String]) -> Int32 {
         state.withLock {
             $0.commands.append(arguments)
-            if $0.commandStatus >= 0 { $0.properties[MPVProperty.sid] = "external:" + (arguments.dropFirst().first ?? "") }
+            if $0.commandStatus >= 0, arguments.first == "sub-add", arguments[2] == "select" { $0.properties[MPVProperty.sid] = "external:" + (arguments.dropFirst().first ?? "") }
             return $0.commandStatus
         }
     }
@@ -61,6 +61,9 @@ private final class MPVNativeHandle: Sendable {
 private func mpv_command(_ handle: OpaquePointer, _ arguments: inout [UnsafePointer<CChar>?]) -> Int32 {
     var owned: [String] = []
     for argument in arguments { guard let argument else { break }; owned.append(String(cString: argument)) }
+#if VORTX_DOWNLOAD_SUBTITLE
+    if owned == ["sub-remove", "17"] { return NativeRegistry.port(handle).command(owned) }
+#endif
     precondition(owned.first == "sub-add" && owned.count == 5)
     return NativeRegistry.port(handle).command(owned)
 }
@@ -84,6 +87,7 @@ private enum CredentialPublicationOutbox {
 }
 private struct MPVAlignedSubtitleRecord: Sendable {}
 
+// @source:downloadRecord
 // @source:native
 
 private final class QueueGate: Sendable {
@@ -134,6 +138,59 @@ private struct PendingSubtitle: Sendable {
 // @source:delay
 // @source:enqueueManualSubtitleProperty
 // @source:mountLocalExternalSubtitle
+
+#if VORTX_DOWNLOAD_SUBTITLE
+// @source:downloadAccess
+    private var mountedSubtitleTracks: [String: Int] = [:]
+    var activeLoadToken: PlayerLoadToken? { loadProvenance.activeToken }
+    private nonisolated func getString(_ name: String, handle: OpaquePointer) -> String? {
+        NativeRegistry.port(handle).snapshot.properties[name]
+    }
+    private nonisolated func getFlag(_ name: String, handle: OpaquePointer) -> Bool {
+        getString(name, handle: handle) == "yes"
+    }
+    private nonisolated func diagnosticFlag(_ name: String, handle: OpaquePointer) -> Bool? {
+        getString(name, handle: handle).map { $0 == "yes" }
+    }
+    func publishSubtitleRow(_ id: Int, external: Bool?, file: String?) {
+        port.set("track-list/count", "1")
+        port.set("track-list/0/type", "sub")
+        port.set("track-list/0/id", String(id))
+        if let external { port.set("track-list/0/external", external ? "yes" : "no") }
+        if let file { port.set("track-list/0/external-filename", file) }
+    }
+
+    func installDownload(_ permit: @escaping @Sendable () -> Bool) -> PlayerLoadToken {
+        let load = loadProvenance.activeToken!
+        let file = URL(fileURLWithPath: "/synthetic/captured.srt")
+        native.update { $0.downloadSubtitle = MPVDownloadSubtitle(load: load, file: file, track: 17, permits: permit) }
+        publishDownloadTrack()
+        return load
+    }
+    func publishDownloadTrack() {
+        let file = URL(fileURLWithPath: "/synthetic/captured.srt")
+        port.set("track-list/count", "1")
+        port.set("track-list/0/type", "sub")
+        port.set("track-list/0/external", "yes")
+        port.set("track-list/0/external-filename", file.path)
+        port.set("track-list/0/id", "17")
+    }
+    func addPrivateCaption() async -> Int? {
+        let load = loadProvenance.activeToken!, context = nativeContext!
+        return await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let file = URL(fileURLWithPath: "/synthetic/captured.srt")
+                let track: Int? = context.withBorrow { handle -> Int? in
+                    guard self.mountLocalExternalSubtitle(file, title: "captured", lang: "hi",
+                                                         handle: handle, select: false) else { return nil }
+                    return self.selectDownloadTrack(file, load: load, handle: handle, permits: { true })
+                } ?? nil
+                continuation.resume(returning: track)
+            }
+        }
+    }
+    func replacePhysicalTrack() { port.set("track-list/0/external-filename", "/synthetic/another.srt") }
+#endif
 
     init() { replaceLoad() }
     private func setString(_ name: String, _ value: String) { port.set(name, value) }
@@ -234,6 +291,99 @@ private struct PendingSubtitle: Sendable {
     static func main() async {
         await lateApplyAfterSelection(-1, name: "pending-then-Off")
         await lateApplyAfterSelection(8, name: "pending-then-embedded")
+#if VORTX_DOWNLOAD_SUBTITLE
+        do {
+            let controller = MPVMetalViewController()
+            check(await controller.addPrivateCaption() == nil
+                  && controller.snapshot.properties[MPVProperty.sid] == nil
+                  && controller.snapshot.properties[MPVProperty.subVisibility] == nil,
+                  "unknown native file identity grants no selection or visibility")
+            controller.publishDownloadTrack()
+            controller.setSubtitleTrack(17)
+            await controller.settleQueue()
+            check(controller.snapshot.properties[MPVProperty.sid] == nil,
+                  "publication of a missing id later grants no stale pick")
+            check(await controller.addPrivateCaption() == 17
+                  && controller.snapshot.properties[MPVProperty.sid] == "17"
+                  && controller.snapshot.properties[MPVProperty.subVisibility] == "yes"
+                  && controller.snapshot.commands.allSatisfy { $0[2] == "auto" },
+                  "exact file is added unselected, then selected under its permit")
+        }
+        do {
+            let controller = MPVMetalViewController()
+            let gate = QueueGate()
+            check(await controller.addPrivateCaption() == nil, "private file awaits its track identity")
+            controller.holdSelections(gate)
+            await gate.awaitEntry()
+            controller.setSubtitleTrack(17)
+            controller.setSecondarySubtitleTrack(17)
+            // The picker can already show a subtitle row while its filename is absent.
+            controller.publishSubtitleRow(17, external: true, file: nil)
+            gate.open()
+            await controller.settleQueue()
+            check(controller.snapshot.properties[MPVProperty.sid] == nil
+                  && controller.snapshot.properties[MPVProperty.secondarySid] == nil
+                  && controller.snapshot.properties[MPVProperty.subVisibility] == nil,
+                  "held primary and secondary taps cannot reveal a pathless external row")
+            controller.publishSubtitleRow(17, external: true, file: "/synthetic/another.srt")
+            controller.setSecondarySubtitleTrack(17)
+            await controller.settleQueue()
+            check(controller.snapshot.properties[MPVProperty.secondarySid] == "17",
+                  "positive proof of another file allows a new secondary pick")
+        }
+        do {
+            let controller = MPVMetalViewController()
+            check(await controller.addPrivateCaption() == nil, "no private ID was confirmed")
+            controller.publishSubtitleRow(8, external: nil, file: nil)
+            controller.setSubtitleTrack(8)
+            await controller.settleQueue()
+            check(controller.snapshot.properties[MPVProperty.sid] == nil,
+                  "a missing external flag is not embedded-track proof")
+            controller.publishSubtitleRow(8, external: false, file: nil)
+            controller.setSubtitleTrack(8)
+            await controller.settleQueue()
+            check(controller.snapshot.properties[MPVProperty.sid] == "8",
+                  "a proven embedded subtitle stays selectable while a different file is unresolved")
+        }
+        do {
+            let controller = MPVMetalViewController()
+            let permit = OSAllocatedUnfairLock(initialState: true)
+            let load = controller.installDownload { permit.withLock { $0 } }
+            controller.setSubtitleTrack(17)
+            await controller.settleQueue()
+            check(controller.snapshot.properties[MPVProperty.sid] == "17", "current offline caption can be selected")
+            controller.setSubtitleTrack(6)
+            await controller.settleQueue()
+            let gate = QueueGate()
+            controller.holdSelections(gate)
+            await gate.awaitEntry()
+            controller.setSubtitleTrack(17)
+            controller.setSecondarySubtitleTrack(17)
+            permit.withLock { $0 = false }
+            controller.withdrawExpiredDownloadSubtitle(load: load)
+            gate.open()
+            await controller.settleQueue()
+            check(controller.snapshot.properties[MPVProperty.sid] == "6"
+                  && controller.snapshot.properties[MPVProperty.secondarySid] == nil,
+                  "queued expired primary and secondary picks preserve the unrelated selection")
+            check(controller.snapshot.commands == [["sub-remove", "17"]],
+                  "only the expired, path-matched companion is removed")
+        }
+        do {
+            let controller = MPVMetalViewController()
+            let load = controller.installDownload { false }
+            controller.replacePhysicalTrack()
+            controller.withdrawExpiredDownloadSubtitle(load: load)
+            await controller.settleQueue()
+            check(controller.snapshot.commands.isEmpty, "track id alone cannot remove another physical file")
+            controller.replaceLoad()
+            controller.withdrawExpiredDownloadSubtitle(load: load)
+            controller.setSubtitleTrack(17)
+            await controller.settleQueue()
+            check(controller.snapshot.commands.isEmpty && controller.snapshot.properties[MPVProperty.sid] == "17",
+                  "an old load cannot hide the same track id on a successor")
+        }
+#endif
 #if VORTX_CURRENT_ALIGNMENT
         do {
             let controller = MPVMetalViewController()

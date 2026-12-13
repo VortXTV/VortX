@@ -939,6 +939,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// A pending overlay can outlive its automatic request. Keep the exact file's
     /// worker-safe permit with its cues through delayed native deselection.
     private var externalSubtitlePermit: (@Sendable () -> Bool)?
+    private(set) var externalLocalSubtitleID: URL?
     // Asset chapter markers, loaded async once the item is ready (empty when the asset carries none).
     private var loadedChapters: [MPVChapter] = []
     // Container frame rate for the subtitle release fingerprint (Gap 8), loaded async at readyToPlay from the
@@ -4113,6 +4114,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     return
                 }
                 self.externalSubtitlePermit = nil
+                self.externalLocalSubtitleID = nil
                 self.subtitleRenderer.load(cues: cues)
                 self.externalSubLabel = (title: title, lang: lang)
                 self.updatePendingSelectionIntent { $0.selectExternalSubtitle() }
@@ -4142,7 +4144,26 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard discardingCues else { return }
         externalSubLabel = nil
         externalSubtitlePermit = nil
+        externalLocalSubtitleID = nil
         subtitleRenderer.clear()
+    }
+
+    /// A local companion may lose its grant after successful raw settlement,
+    /// including while paused. Remove only expired cues, preserving any newer pick.
+    func withdrawExpiredDownloadSubtitle(load: PlayerLoadToken, file: URL) {
+        guard activeLoadToken == load, externalLocalSubtitleID == file,
+              externalSubtitlePermit?() == false else { return }
+        if let request = automaticSubtitleRequest, !request.permitsUse() {
+            retireSubtitleAlignment(revealRequestedFile: false, cause: .ownerRevoked)
+        }
+        if externalSubActive { subtitleOverlay?.setText(nil) }
+        externalSubActive = false
+        externalSubtitleSettlement.clear()
+        externalSubLabel = nil
+        externalSubtitlePermit = nil
+        externalLocalSubtitleID = nil
+        subtitleRenderer.clear()
+        publishTrackListIfTopologyReady()
     }
 
     /// AVFoundation cannot time-shift native embedded/HLS legible renditions. Only the VortX-owned external
@@ -4391,6 +4412,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // acknowledgement is owned by the same request and cannot publish after retirement.
             request.nativeCommitStarted = true
             self.externalSubtitlePermit = request.permitsUse
+            self.externalLocalSubtitleID = source.identityURL
             self.subtitleRenderer.load(cues: result.1)
             self.externalSubLabel = (title: title, lang: lang)
             self.updatePendingSelectionIntent { $0.selectExternalSubtitle() }
@@ -4512,6 +4534,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // effect. Owner-nil ordinary selection keeps the existing item/load/revision guards;
             // no native owner or account grant is invented for that compatibility path.
             self.externalSubtitlePermit = request.permitsUse
+            self.externalLocalSubtitleID = localSource?.identityURL
             self.subtitleRenderer.load(cues: cues)
             self.externalSubLabel = (title: title, lang: lang)
             self.updatePendingSelectionIntent { $0.selectExternalSubtitle() }

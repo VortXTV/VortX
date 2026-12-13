@@ -652,6 +652,12 @@ final class ProfileStore: ObservableObject {
             try await CoreBridge.shared.deleteNativeProfile(profile.id, target: captured)
             // The deletion is acknowledged: the playback memory this device kept for the profile goes with it.
             DevicePlaybackMemory.purge(profileID: profile.id)
+            #if os(iOS) || os(macOS)
+            if case .native(let binding?) = captured {
+                DownloadSubtitleFile.removeProfile(profile.id, namespace: binding.credential.namespace,
+                                                   in: DownloadSubtitleFile.applicationSupport)
+            }
+            #endif
             SourceBadgeChoice.store(nil, profile: badgeKey)
             UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + badgeKey)
             nativeProfileError = nil; return true

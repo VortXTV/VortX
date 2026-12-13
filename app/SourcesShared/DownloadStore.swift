@@ -456,6 +456,9 @@ final class DownloadStore: ObservableObject {
         #else
         try? fileManager.removeItem(at: url)
         #endif
+        #if os(iOS) || os(macOS)
+        DownloadSubtitleFile.removeDownload(id, in: DownloadSubtitleFile.applicationSupport)
+        #endif
         pendingProgressRecords.removeValue(forKey: id)
         records.remove(at: idx)
         persist()

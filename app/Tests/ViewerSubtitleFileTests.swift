@@ -464,6 +464,136 @@ private func ownFileStaysOutOfTheCommunity(pool: String, surfaces: [String]) -> 
     check(!ownFileStaysOutOfTheCommunity(pool: "", surfaces: [iOS, tv]), "a missing pool client is caught")
 }
 
+@MainActor private func downloadCompanions() {
+    let manager = FileManager.default
+    let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? manager.removeItem(at: root) }
+    let id = UUID(), profile = UUID(), second = UUID()
+    func slot(_ namespace: String = "account-a", _ viewer: UUID? = nil, _ cut: String = "cut1",
+              download: UUID? = nil) -> DownloadSubtitleFile {
+        DownloadSubtitleFile(root: root, namespace: namespace, profile: viewer ?? profile,
+                             download: download ?? id, media: [cut])
+    }
+    let input = root.appendingPathComponent("sensitive-original-name.ass")
+    let video = root.appendingPathComponent("video.mkv")
+    @MainActor func save(_ destination: DownloadSubtitleFile, _ value: String, language: String = "hi",
+              admitted: Bool = true) throws {
+        try Sample.data(value).write(to: input)
+        let prior = destination.revision
+        let draft = try destination.stage(input, language: language)
+        defer { draft.discard() }
+        try destination.commit(draft, replacing: prior, isCurrent: { admitted })
+    }
+    do {
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        try Sample.data("retained video").write(to: video)
+        let first = slot()
+        try save(first, Sample.ass)
+        let owner = DownloadSubtitleLifetime()
+        let read = try slot().load(permitsUse: { owner.isCurrent })
+        check(read?.language == "hi" && text(read?.file) == Sample.plain,
+              "cold read restores chosen language and both timed cues")
+        let renderer = SubtitleCueRenderer()
+        renderer.load(cues: SubtitleCueRenderer.parse(data: read?.file.source.data ?? Data()))
+        check(renderer.activeText(atClock: 61.5) == "Second line"
+              && renderer.activeText(atClock: 1.5) == "Hello there"
+              && renderer.activeText(atClock: 20) == nil,
+              "the real renderer seeks forward, backward and into a caption gap after reopening the local file")
+        check(read?.file.title.contains("sensitive-original-name") == false,
+              "a companion retains no original path")
+        owner.retire()
+        check(read?.file.source.permitsUse() == false, "a retired playback owner cannot use a held read")
+        check((try? slot("account-b").load()) == nil && (try? slot("account-a", second).load()) == nil
+              && (try? slot(download: UUID()).load()) == nil && (try? slot("account-a", profile, "cut2").load()) == nil,
+              "same profile under another account, sibling, download and changed video cannot borrow a file")
+        let prior = first.revision
+        try? save(first, "not a subtitle")
+        try? save(first, Sample.accented, admitted: false)
+        let retained = try first.load()
+        check(first.revision == prior && text(retained?.file) == Sample.plain,
+              "bad replacement and a revoked picker preserve the old caption")
+        try save(first, Sample.accented, language: "fr")
+        check(retained?.file.source.permitsUse() == false, "a held old caption cannot mount after replacement")
+        let stale = try first.stage(input, language: "en")
+        defer { stale.discard() }
+        try? first.commit(stale, replacing: prior, isCurrent: { true })
+        check(try first.load()?.language == "fr", "late replacement cannot overwrite a newer selection")
+        try save(first, Sample.accented, language: "fr")
+        let contents = try manager.contentsOfDirectory(atPath: first.url.deletingLastPathComponent().path)
+        let replacement = try first.load()
+        check(contents == [first.url.lastPathComponent] && text(replacement?.file) == Sample.accentedPlain,
+              "retry and replace keep exactly one caption")
+        let info = try manager.attributesOfItem(atPath: first.url.path)
+        let excluded = try first.url.deletingLastPathComponent().resourceValues(forKeys: [.isExcludedFromBackupKey])
+        check(excluded.isExcludedFromBackup == true && (info[.posixPermissions] as? NSNumber)?.intValue == 0o600,
+              "private companion file is stored outside backups")
+        let other = slot("account-b"), sibling = slot("account-a", second)
+        try save(other, Sample.srt)
+        try save(sibling, Sample.srt)
+        try manager.removeItem(at: sibling.url)
+        try manager.createSymbolicLink(at: sibling.url, withDestinationURL: first.url)
+        check((try? sibling.load()) == nil, "a sibling link is never opened")
+        try manager.removeItem(at: sibling.url)
+        try manager.copyItem(at: first.url, to: sibling.url)
+        check((try? sibling.load()) == nil, "a copied file does not grant another viewer rights")
+        try save(sibling, Sample.srt)
+        DownloadSubtitleFile.removeProfile(profile, namespace: "account-a", in: root)
+        check(first.revision == nil && sibling.revision != nil && other.revision != nil,
+              "profile deletion removes only that viewer under the captured account")
+        try sibling.remove(replacing: sibling.revision)
+        check(sibling.revision == nil && other.revision != nil, "manual removal is independent of other viewers")
+        DownloadSubtitleFile.removeDownload(id, in: root)
+        check(other.revision == nil && (try? Data(contentsOf: video)) == Sample.data("retained video"),
+              "download deletion clears remaining companions without mutating the video")
+    } catch { check(false, "offline subtitle fixture completed") }
+}
+
+@MainActor private func downloadCompanionEntryPoints() {
+    let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+    let controls = source(app.appendingPathComponent("SourcesiOS/DownloadSubtitleControls.swift"))
+    let downloads = source(app.appendingPathComponent("SourcesiOS/iOSRootView.swift"))
+    let player = source(app.appendingPathComponent("Sources/PlayerScreen.swift"))
+    let store = source(app.appendingPathComponent("SourcesShared/DownloadStore.swift"))
+    let profiles = source(app.appendingPathComponent("SourcesShared/Profiles.swift"))
+    let attach = declaration(player, "private func attachDownloadSubtitle(")
+    check(downloads.contains("DownloadSubtitleButton(record: record)") && controls.contains(".fileImporter(")
+          && controls.contains("capability.isCurrent()") && controls.contains("owner.isCurrent()")
+          && controls.contains("record.ownerAccountID") && controls.contains("active?.isKids == false"),
+          "download controls bind the file picker to the current owner")
+    check(player.contains("attachDownloadSubtitle(load: loadToken)") && attach.contains("mountViewerSubtitleFile(")
+          && attach.contains("!userPickedSubtitle") && attach.contains("subtitlePresentationEpoch == epoch")
+          && attach.contains("owner.isCurrent()") && attach.contains("loadLifetime.isCurrent")
+          && attach.components(separatedBy: "await Task.detached").first?.contains("downloadSubtitleSession = session") == true
+          && attach.contains("downloadSubtitleSession === session")
+          && player.contains("!awaitingDownloadSubtitle, !hasDownloadSubtitle"),
+          "accepted playback rechecks the exact load, owner and manual subtitle choice")
+    let mount = declaration(player, "private func mountViewerSubtitleFile(")
+    check(mount.contains("prepare: offlineLanguage == nil ? prepare : nil")
+          && mount.contains("eligible: offlineLanguage == nil") && mount.contains("if offlineLanguage == nil { userPickedSubtitle = true }"),
+          "restored offline cues cannot enqueue a ratio mount or become a manual engine-switch rematch")
+    check(declaration(player, "private func captureSubOffset(").contains("guard downloadSubtitleSession == nil")
+          && declaration(player, "private func selectPrimarySubtitleTrack(").contains("retainedFile(track:")
+          && declaration(player, "private func selectPrimarySubtitleTrack(").contains("kind: .file"),
+          "an offline file toggled back on still uses local timing and cannot post hand offsets")
+    check(!controls.contains("playback.record == record") && controls.contains("canOffer(playback.record")
+          && controls.contains("playback.record.localFilename == record.localFilename")
+          && declaration(player, "private func contributeContainerLanguagesIfNeeded(").contains("downloadSubtitleSession == nil"),
+          "season metadata is independent and a private companion never contributes container facts")
+    let mpv = source(app.appendingPathComponent("Sources/Player/MPVMetalViewController.swift"))
+    let av = source(app.appendingPathComponent("Sources/Player/AVPlayerEngine.swift"))
+    let aether = source(app.appendingPathComponent("Sources/Player/AetherEngine/AetherEngineController.swift"))
+    check(controls.contains("DownloadSubtitleFile.changed") && controls.contains("profiles.$activeID")
+          && controls.contains("credentialScopeDidChangeNote") && controls.contains("$nativePlaylistChangeRevision")
+          && mpv.contains("withdrawExpiredDownloadSubtitle(") && mpv.contains(#""sub-remove""#)
+          && declaration(mpv, "private func enqueueManualPrimarySubtitle(").contains("permitsSubtitleTrack(")
+          && declaration(mpv, "private func enqueueManualSubtitleProperty(").contains("permitsSubtitleTrack(")
+          && av.contains("withdrawExpiredDownloadSubtitle(") && aether.contains("withdrawExpiredDownloadSubtitle("),
+          "owner and file retirement reach the active renderers and both native selection queues")
+    check(store.contains("DownloadSubtitleFile.removeDownload(id,") && profiles.contains("DownloadSubtitleFile.removeProfile(profile.id,")
+          && profiles.contains("namespace: binding.credential.namespace"),
+          "record and acknowledged profile deletion reach scoped cleanup")
+}
+
 @main
 enum ViewerSubtitleFileTests {
     @MainActor static func main() async {
@@ -485,6 +615,8 @@ enum ViewerSubtitleFileTests {
         group("a drop the player cannot open leaves no copy behind", anUnopenedDropLeavesNoCopy)
         group("the player removes the copy of a drop it cannot open", theUnopenedDropIsDiscardedByThePlayer)
         group("an own file never reaches the community", ownFilesNeverReachTheCommunity)
+        group("offline download companion isolation and replacement", downloadCompanions)
+        group("offline download companion entry points", downloadCompanionEntryPoints)
         print("viewer subtitle file: \(checks - failures)/\(checks) checks passed")
         exit(failures == 0 ? 0 : 1)
     }

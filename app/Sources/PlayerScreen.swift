@@ -2279,6 +2279,12 @@ struct PlayerScreen: View {
     @State private var pendingDownloadedAdvance: AppleDownloadedPlayback?
     @State private var downloadedBoundaryConsumed = false
     @State private var downloadMountAdmitted = false
+    @State private var awaitingDownloadSubtitle = false
+    @State private var downloadSubtitleSession: DownloadSubtitleSession?
+    private var hasDownloadSubtitle: Bool {
+        guard let session = downloadSubtitleSession else { return false }
+        return session.lifetime.isCurrent && session.load == coordinator.player?.activeLoadToken
+    }
     @State private var downloadedSuccessor: AppleDownloadedPlayback?
     @State private var downloadProfileID: UUID?
     private static let idleWatchTimeout: TimeInterval = 4 * 60 * 60   // 4h of no interaction -> "Still watching?"
@@ -3455,6 +3461,7 @@ struct PlayerScreen: View {
                     onClose()
                     return
                 }
+                awaitingDownloadSubtitle = DownloadSubtitleOwner.capture(revalidated.record)?.slot.revision != nil
                 downloadMountAdmitted = true
             }
             #if os(iOS) || os(macOS)
@@ -3917,6 +3924,7 @@ struct PlayerScreen: View {
                 onPlaybackIdentityCommitted(meta)
             }
             localTrickplayCaptureBreaker.reset()
+            attachDownloadSubtitle(load: loadToken)
         }
         // A visible frame is enough to reveal the player. Durable title effects also need the exact
         // duration receipt, which may arrive after the first frame.
@@ -12197,6 +12205,17 @@ struct PlayerScreen: View {
 
     private func selectPrimarySubtitleTrack(_ id: Int) {
         invalidateSubtitleAlignmentPresentation()
+        // Turning a saved caption back on is still a local-file pick. It must
+        // neither seed the series language nor rematch as embedded on a handoff.
+        if let player = coordinator.player, let file = downloadSubtitleSession?.retainedFile(track: id, on: player) {
+            userPickedSubtitle = false
+            pendingSubtitleReapply = nil
+            bindSubtitleTiming()
+            subtitleTiming.didMount(subtitleKey: file.subtitleKey, kind: .file,
+                                    url: file.source.identityURL.absoluteString, eligible: false, mount: nil)
+            player.setSubtitleTrack(id)
+            return
+        }
         userPickedSubtitle = true
         if id < 0 {
             VXProbe.log("subs", "selected track off")
@@ -12298,7 +12317,7 @@ struct PlayerScreen: View {
     /// forced-only policies via TrackSelector.wantsExternalSubtitle, and fails SOFT: an auto-load failure just
     /// leaves subtitles off (no subtitleLoadFailed alert; the user did not ask for this download).
     private func autoSelectAddonSubtitleIfNeeded() {
-        guard appliedAutoTracks, !autoAddonSubTried, !userPickedSubtitle,
+        guard appliedAutoTracks, !autoAddonSubTried, !userPickedSubtitle, !awaitingDownloadSubtitle, !hasDownloadSubtitle,
               !(addonSubs.isEmpty && pooledSubs.isEmpty), subtitleLoadingURL == nil else { return }
         // Whether to pull an add-on sub is decided ENTIRELY by wantsExternalSubtitle (does any EMBEDDED track
         // match the preferred language chain). A stale or off-chain embedded selection must NOT short-circuit
@@ -12764,7 +12783,7 @@ struct PlayerScreen: View {
     /// Capture owner/load/presentation before alignment or ordinary mounting can change the primary.
     private func selectAddonSubtitle(_ sub: AddonSubtitle, automatic: Bool = false) {
         if automatic {
-            guard !autoAddonSubTried, !userPickedSubtitle, subtitleLoadingURL == nil else { return }
+            guard !autoAddonSubTried, !userPickedSubtitle, !awaitingDownloadSubtitle, !hasDownloadSubtitle, subtitleLoadingURL == nil else { return }
         } else {
             invalidateSubtitleAlignmentPresentation()
         }
@@ -13105,6 +13124,51 @@ struct PlayerScreen: View {
     /// wording (per the framing rule) - pooled subs are just "subtitles" with a community provenance hint.
     private func pooledLabel(_ sub: SubtitlePoolClient.PooledSubtitle) -> String { langName(sub.lang) }
 
+    /// Restore only the companion selected for this exact offline copy. A pick,
+    /// including Off, made while its cues are being parsed always wins.
+    private func attachDownloadSubtitle(load: PlayerLoadToken) {
+        guard let downloadedPlayback else { return }
+        awaitingDownloadSubtitle = false
+        guard downloadMountAdmitted, !playbackExited, !castOwnsPlayback,
+              pendingAdvance == nil, !userPickedSubtitle, viewerSubtitleFileRead == nil,
+              subtitleLoadingURL == nil, curMeta == downloadedPlayback.record.playbackMeta,
+              (curURL ?? url) == downloadedPlayback.url, let player = coordinator.player,
+              player.activeLoadToken == load, let loadLifetime = player.captureSubtitleContributionLoad(for: load),
+              let owner = DownloadSubtitleOwner.capture(downloadedPlayback.record),
+              owner.capability.owns(playbackMutationTarget), let original = owner.slot.revision else { return }
+        let session = DownloadSubtitleSession(owner: owner, revision: original, player: player, load: load)
+        downloadSubtitleSession?.retire()
+        downloadSubtitleSession = session
+        let lifetime = session.lifetime
+        let epoch = subtitlePresentationEpoch, slot = owner.slot, capability = owner.capability
+        Task { @MainActor in
+            let saved = await Task.detached(priority: .userInitiated) {
+                try? slot.load(permitsUse: { lifetime.isCurrent && loadLifetime.isCurrent && capability.isCurrent() })
+            }.value
+            guard downloadSubtitleSession === session else { return }
+            guard let saved, !Task.isCancelled, !playbackExited, !castOwnsPlayback, pendingAdvance == nil,
+                  loadLifetime.isCurrent, player === coordinator.player, player.activeLoadToken == load,
+                  lifetime.isCurrent, owner.isCurrent(), slot.revision == original, capability.owns(playbackMutationTarget),
+                  downloadedPlayback.revalidated()?.url == downloadedPlayback.url,
+                  (curURL ?? url) == downloadedPlayback.url, curMeta == downloadedPlayback.record.playbackMeta,
+                  subtitlePresentationEpoch == epoch, !userPickedSubtitle, viewerSubtitleFileRead == nil,
+                  subtitleLoadingURL == nil else {
+                downloadSubtitleSession = nil
+                if saved == nil, !Task.isCancelled, !playbackExited, !castOwnsPlayback, pendingAdvance == nil,
+                   lifetime.isCurrent, loadLifetime.isCurrent, player === coordinator.player,
+                   player.activeLoadToken == load, owner.isCurrent(), viewerSubtitleFileRead == nil,
+                   subtitlePresentationEpoch == epoch {
+                    autoSelectAddonSubtitleIfNeeded()
+                }
+                return
+            }
+            session.file = saved.file
+            bindSubtitleTiming()
+            mountViewerSubtitleFile(saved.file, player: player, load: load, loadLifetime: loadLifetime,
+                                    offlineLanguage: saved.language)
+        }
+    }
+
     /// The own-file picker and Mac drop target, with its typed action.
     private var viewerSubtitleFileTargets: ViewerSubtitleFileTargets {
         let open: @MainActor (URL?) -> Void = { url in openViewerSubtitleFile(url) }
@@ -13149,14 +13213,15 @@ struct PlayerScreen: View {
     /// Mounts an own file as the primary subtitle, kind `.file`. No consent, pool or community gate applies
     /// because nothing of it leaves the device, and the timing machine never posts its hand value.
     private func mountViewerSubtitleFile(_ file: ViewerSubtitleFile.Loaded, player: any PlayerEngine,
-                                         load: PlayerLoadToken, loadLifetime: SubtitlePoolClient.ContributionLoad) {
+                                         load: PlayerLoadToken, loadLifetime: SubtitlePoolClient.ContributionLoad,
+                                         offlineLanguage: String? = nil) {
         invalidateSubtitleAlignmentPresentation()
         let target = playbackMutationTarget
         let owner = PlayerSubtitleAlignmentOwner.capture(core: core, target: target)
         guard subtitleLoadingURL == nil, player.subtitleAlignmentRevision != nil,
               target.stillOwnsCurrentContext(core: core),
               !(player is MPVMetalViewController) || owner != nil else { return }
-        userPickedSubtitle = true
+        if offlineLanguage == nil { userPickedSubtitle = true }
         let marker = file.source.identityURL.absoluteString
         let video = curMeta?.videoId
         let presentation = SubtitleAlignmentPresentationRequest(player: player, url: marker,
@@ -13175,7 +13240,7 @@ struct PlayerScreen: View {
                 return
             }
             let request = mountTimedLocalSubtitle(file.source, subtitleKey: file.subtitleKey, title: file.title,
-                lang: "", owner: owner, load: load, player: player,
+                lang: offlineLanguage ?? "", owner: owner, load: load, player: player,
                 attempt: attempt) { result in
                 let firstRun = subtitleAlignmentPresentation?.id == presentation.id
                 if firstRun {
@@ -13203,19 +13268,22 @@ struct PlayerScreen: View {
             releaseSubtitleLoading(marker)
             guard viewerSubtitleFileAnnounce == presentation.id else { return }
             viewerSubtitleFileAnnounce = nil
-            subtitleTiming.viewerFileNotice(SubtitleTimingContract.N_FILE_ADDED)
+            if offlineLanguage == nil { subtitleTiming.viewerFileNotice(SubtitleTimingContract.N_FILE_ADDED) }
         }
         let permits: @MainActor () -> Bool = {
-            permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
+            file.source.permitsUse() && permitsSubtitlePublication(loadToken: load, videoID: video, presentationID: presentation.id)
         }
-        let prepare = subtitleTimingPreparedMount(player: player, title: file.title, lang: "", permits: permits)
-        subtitleTiming.didMount(subtitleKey: file.subtitleKey, kind: .file, url: marker, mount: mount,
-                                onMounted: mounted, prepare: prepare, cues: file.source.subtitleTimingCues)
+        let prepare = subtitleTimingPreparedMount(player: player, title: file.title, lang: offlineLanguage ?? "", permits: permits)
+        subtitleTiming.didMount(subtitleKey: file.subtitleKey, kind: .file, url: marker,
+                                eligible: offlineLanguage == nil, mount: mount,
+                                onMounted: mounted, prepare: offlineLanguage == nil ? prepare : nil,
+                                cues: file.source.subtitleTimingCues)
     }
 
     /// P3 capture: debounce a hand timing the timing machine allows to be shared (a plain value on the original
     /// file, H2), then submit it to the pool. Gated + fail-soft inside the client.
     private func captureSubOffset(_ seconds: Double) {
+        guard downloadSubtitleSession == nil else { return }
         guard let capturedContentKey = communityContentKey,
               let capturedFingerprint = subFingerprint else { return }
         offsetCaptureTask?.cancel()
@@ -14504,7 +14572,7 @@ struct PlayerScreen: View {
             }
             // else: an explicit pick with no snapshot to restore; leave the engine's current selection, never
             // auto-override it.
-        } else if applyAutomaticSelections {
+        } else if applyAutomaticSelections, !hasDownloadSubtitle {
             // Decided once, as the track list arrives and before the forward cache fills. The series memory (the
             // viewer's last explicit On/Off for this show) wins over the global policy; libmpv holds the chosen
             // track selected and only switches visibility, so a later On never reselects a demuxer stream.
@@ -14710,7 +14778,7 @@ struct PlayerScreen: View {
     /// tmdb-only titles are not dropped (the same gap the trickplay identity fix closed). Fail-soft: an
     /// unresolvable tmdb id contributes nothing. Gated + consent-open inside `LanguageIndexClient.contribute`.
     private func contributeContainerLanguagesIfNeeded() {
-        guard !langContributeDone, LanguageIndexClient.isEnabled else { return }
+        guard downloadSubtitleSession == nil, !langContributeDone, LanguageIndexClient.isEnabled else { return }
         let audio = audioTracks.map { $0.lang }.filter { !$0.isEmpty }
         let subs = subtitleTracks.map { $0.lang }.filter { !$0.isEmpty }
         guard !audio.isEmpty || !subs.isEmpty else { return }   // nothing container-derived to say
