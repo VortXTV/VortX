@@ -1043,7 +1043,12 @@ class MpvPlayer private constructor(
         mpv.command(arrayOf("seek", (deltaMs / 1000.0).toString(), "relative"))
     }
 
-    override fun setPlaybackSpeed(speed: Float) { mpv.setPropertyString(PROP_SPEED, speed.toString()) }
+    override fun setPlaybackSpeed(speed: Float) {
+        // A held picture restores the viewer's speed when the finger lifts, which can land just after the
+        // player closed this engine; a released mpv handle must not be touched.
+        if (released.get()) return
+        mpv.setPropertyString(PROP_SPEED, speed.toString())
+    }
 
     override fun selectAudioTrack(id: Int) { mpv.setPropertyString(PROP_AID, id.toString()) }
 

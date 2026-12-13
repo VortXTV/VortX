@@ -3118,7 +3118,20 @@ fun PlayerScreen(
         // so a brightness swipe never also toggles the chrome. Drags are withheld while locked (the
         // lock's whole point), in PiP, and under the error overlay (seeking a dead source from a
         // half-visible gesture would fight the retry ladder).
-        Box(
+        //
+        // PlayerTouchSurface (PlayerGestures.kt) adds press and hold to play faster on a phone or tablet and the
+        // mouse wheel seek, under the same withholding plus a known duration, not live and no menu open.
+        val seekByFromChrome: (Long) -> Unit = { showControls(); userSeekLocalBy(it) }
+        PlayerTouchSurface(
+            engine = engine,
+            userSpeed = speed,
+            seekable = playerState.durationMs > 0L && !currentPlayable.isLive && !overlayOpen && !controlsLocked &&
+                !pip.isInPip && !effectiveError,
+            holdable = !isTvPlayer && !playerState.isPaused,
+            partyState = partySession?.state,
+            wheelStepMs = seekStepMs,
+            onWheelSeekBy = seekByFromChrome,
+            emberAccent = emberAccent,
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(engine, controlsLocked, pip.isInPip, stillWatchingPrompt) {
@@ -3278,7 +3291,7 @@ fun PlayerScreen(
                 userTogglePlayback()
             },
             onSeek = { showControls(); userSeekLocalTo(it) },
-            onSeekBy = { showControls(); userSeekLocalBy(it) },
+            onSeekBy = seekByFromChrome,
             onSelectAudio = {
                 showControls()
                 knownAudioMismatch = false

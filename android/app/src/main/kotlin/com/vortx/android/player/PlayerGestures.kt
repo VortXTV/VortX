@@ -4,19 +4,25 @@ import android.app.Activity
 import android.media.AudioManager
 import android.provider.Settings
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
@@ -28,17 +34,41 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vortx.android.party.WatchPartyClientSession
 import com.vortx.android.ui.theme.vortxGlassProminent
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sign
 
 /// Touch gestures on the bare player surface (issue #77, the "Android feels bad" core): the three
 /// standard mobile-player drags every touch player ships and VortX previously lacked.
@@ -118,6 +148,46 @@ internal object PlayerGestureMath {
     /// Map a 0..1 fraction onto a stream-volume index in [0, maxIndex].
     fun volumeIndexFor(fraction: Float, maxIndex: Int): Int =
         (fraction * maxIndex).roundToInt().coerceIn(0, maxIndex)
+}
+
+/// Press and hold the picture to play faster (rank 14, the web player's playerControls.ts makes the same choices).
+/// Pure decisions only; [playerHoldToSpeed] applies them to the pointer stream.
+internal object PlayerHoldMath {
+    /// The web player's hold delay. The device's own long press timeout wins when it is longer, so the
+    /// accessibility "Touch and hold delay" setting slows the hold down too.
+    const val MIN_HOLD_DELAY_MS = 450L
+
+    /// A hold only starts when it would play visibly faster than the speed playing now.
+    private const val SPEED_EPSILON = 0.001
+
+    fun holdDelayMs(systemLongPressMs: Long): Long = max(MIN_HOLD_DELAY_MS, systemLongPressMs)
+
+    /// Whether a press has wandered past the dead zone ([slopPx], the system touch slop the seek and level
+    /// drags start at), so it belongs to them and not to a hold. Exactly on the edge still counts as inside.
+    fun leftDeadZone(dx: Float, dy: Float, slopPx: Float): Boolean = dx * dx + dy * dy > slopPx * slopPx
+
+    /// The speed a hold plays at now, or null for no hold: when the host does not allow one (paused, live, a
+    /// menu open, locked, ...), under TalkBack (exploring by touch is a held finger, not a hold), or when the
+    /// chosen hold speed would not play faster than [playingSpeed].
+    fun holdSpeedFor(allowed: Boolean, touchExploration: Boolean, holdSpeed: Double, playingSpeed: Float): Double? =
+        if (!allowed || touchExploration || holdSpeed <= playingSpeed + SPEED_EPSILON) null else holdSpeed
+}
+
+/// The mouse wheel or a two finger trackpad scroll over the picture seeks by the Skip step, like the web
+/// player: one notch (1f of scroll delta) is one step, small trackpad movements add up, a fast fling takes at
+/// most one step per event, and a change of direction starts the count again. Wheel up (a negative delta)
+/// seeks forward.
+internal object PlayerWheelMath {
+    data class Step(val total: Float, val step: Int)
+
+    const val NOTCH = 1f
+
+    fun step(total: Float, delta: Float, threshold: Float = NOTCH): Step {
+        if (delta == 0f || delta.isNaN()) return Step(total, 0)
+        val next = if (sign(total) == sign(delta)) total + delta else delta
+        if (abs(next) < threshold) return Step(next, 0)
+        return Step(0f, if (next < 0f) 1 else -1)
+    }
 }
 
 /// What the gesture HUD renders while a drag is live. Null clears the HUD (finger lifted).
@@ -432,6 +502,188 @@ private fun LevelHudContent(
         fontSize = 13.sp,
         modifier = Modifier.padding(top = 6.dp),
     )
+}
+
+/// The bare-video touch surface: the host's tap and drag layers arrive in [modifier], and this adds press and
+/// hold to play faster (phones and tablets) and the mouse wheel to seek. [seekable] is the host's "the picture
+/// may be moved now" (a known duration, not live, no menu, not locked, not in PiP, no error); [holdable] adds
+/// the hold's own conditions (not TV, not paused). A watch party turns the hold off too, so a held picture never
+/// pulls one viewer ahead of the room, and TalkBack turns it off because exploring by touch is a held finger.
+///
+/// The hold changes only the ENGINE's speed, never the viewer's chosen speed, so letting go plays at the
+/// viewer's own speed again (the latest one, should it change mid hold). A gesture cancelled because the
+/// engine changed or the player closed only clears the pill: the engine it would restore is gone.
+@Composable
+internal fun BoxScope.PlayerTouchSurface(
+    engine: PlayerEngine,
+    userSpeed: Float,
+    seekable: Boolean,
+    holdable: Boolean,
+    partyState: StateFlow<WatchPartyClientSession.UiState>?,
+    wheelStepMs: Long,
+    onWheelSeekBy: (Long) -> Unit,
+    emberAccent: Color,
+    modifier: Modifier,
+) {
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val touchExploration = rememberTouchExplorationEnabled()
+    val partyPhase = partyState?.collectAsStateWithLifecycle()?.value?.phase
+    val inParty = partyPhase == WatchPartyClientSession.UiState.Phase.CONNECTING ||
+        partyPhase == WatchPartyClientSession.UiState.Phase.CONNECTED
+    // Read when the player opens: the hold speed is chosen in Settings, outside the player.
+    val holdSpeed = remember(context) { PlayerTimeLabelSettings.holdSpeed(context) }
+    // The gesture loops outlive recompositions, so they read the newest values through these.
+    val playing = rememberUpdatedState(userSpeed)
+    val allowed = rememberUpdatedState(seekable && holdable && !inParty)
+    val exploring = rememberUpdatedState(touchExploration)
+    val wheelOn = rememberUpdatedState(seekable)
+    val wheelStep = rememberUpdatedState(wheelStepMs)
+    val wheelSeek = rememberUpdatedState(onWheelSeekBy)
+    var held by remember(engine) { mutableStateOf<Double?>(null) }
+    Box(
+        modifier = modifier
+            .playerHoldToSpeed(
+                key = engine,
+                holdSpeedFor = {
+                    PlayerHoldMath.holdSpeedFor(allowed.value, exploring.value, holdSpeed, playing.value)
+                },
+                onHoldStart = { speed ->
+                    engine.setPlaybackSpeed(speed.toFloat())
+                    held = speed
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                },
+                onHoldEnd = { released ->
+                    if (released) engine.setPlaybackSpeed(playing.value)
+                    held = null
+                },
+            )
+            .playerWheelSeek(
+                enabled = { wheelOn.value },
+                stepMs = { wheelStep.value },
+                onSeekBy = { wheelSeek.value(it) },
+            ),
+    )
+    HoldSpeedPill(held, emberAccent)
+}
+
+/// Press and hold: after the hold delay with the finger (or the primary mouse button) still down inside the
+/// dead zone, [onHoldStart] plays faster; letting go calls [onHoldEnd] with released = true. Once a hold has
+/// started it takes every change of that press in the Initial pass, before the tap and drag layers' Main pass,
+/// so the release is not also a tap and the finger cannot turn into a seek. A gesture cancelled from outside
+/// (the [key] changed, the surface left) calls [onHoldEnd] with released = false.
+internal fun Modifier.playerHoldToSpeed(
+    key: Any?,
+    holdSpeedFor: () -> Double?,
+    onHoldStart: (Double) -> Unit,
+    onHoldEnd: (released: Boolean) -> Unit,
+): Modifier = pointerInput(key) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false)
+        if (down.type == PointerType.Mouse && !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+        if (holdSpeedFor() == null) return@awaitEachGesture
+        val broken = withTimeoutOrNull(PlayerHoldMath.holdDelayMs(viewConfiguration.longPressTimeoutMillis)) {
+            awaitHoldBreak(down, viewConfiguration.touchSlop)
+        }
+        if (broken != null) return@awaitEachGesture
+        // Checked again: the picture may have paused or a menu opened while the finger rested.
+        val speed = holdSpeedFor() ?: return@awaitEachGesture
+        onHoldStart(speed)
+        var released = false
+        try {
+            while (!released) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                event.changes.forEach { it.consume() }
+                released = event.changes.none { it.pressed }
+            }
+        } finally {
+            onHoldEnd(released)
+        }
+    }
+}
+
+/// Waits while a press could still become a hold, and returns once it cannot: the finger lifted, a second
+/// finger joined, the press left the dead zone, or another gesture (the seek and level drags) took the press.
+/// Reads the Final pass, so the drags have had their say first.
+private suspend fun AwaitPointerEventScope.awaitHoldBreak(down: PointerInputChange, slopPx: Float) {
+    while (true) {
+        val event = awaitPointerEvent(PointerEventPass.Final)
+        val change = event.changes.firstOrNull { it.id == down.id } ?: return
+        if (event.changes.any { it.id != down.id && it.pressed }) return
+        if (!change.pressed || change.isConsumed) return
+        val moved = change.position - down.position
+        if (PlayerHoldMath.leftDeadZone(moved.x, moved.y, slopPx)) return
+    }
+}
+
+/// The mouse wheel over the picture: [onSeekBy] one Skip step per notch through [PlayerWheelMath], while
+/// [enabled]. A scroll it used is consumed; a scroll while disabled is left alone and starts the count again.
+internal fun Modifier.playerWheelSeek(
+    enabled: () -> Boolean,
+    stepMs: () -> Long,
+    onSeekBy: (Long) -> Unit,
+): Modifier = pointerInput(Unit) {
+    var total = 0f
+    awaitPointerEventScope {
+        while (true) {
+            val event = awaitPointerEvent()
+            if (event.type != PointerEventType.Scroll) continue
+            if (!enabled()) {
+                total = 0f
+                continue
+            }
+            val step = PlayerWheelMath.step(total, event.changes.fold(0f) { sum, change -> sum + change.scrollDelta.y })
+            total = step.total
+            if (step.step != 0) onSeekBy(step.step * stepMs())
+            event.changes.forEach { it.consume() }
+        }
+    }
+}
+
+/// The pill a hold shows ("2x" with a fast forward mark) at the top of the picture, read out politely to any
+/// accessibility service that is watching. Nothing while [speed] is null.
+@Composable
+internal fun BoxScope.HoldSpeedPill(speed: Double?, emberAccent: Color) {
+    val held = speed ?: return
+    val pill = PlayerTimeLabel.holdPill(held)
+    Row(
+        modifier = Modifier
+            .align(Alignment.TopCenter)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(top = 72.dp)
+            .vortxGlassProminent(shape = RoundedCornerShape(10.dp), tint = emberAccent)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .clearAndSetSemantics {
+                contentDescription = pill.accessibility
+                liveRegion = LiveRegionMode.Polite
+            },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Filled.FastForward,
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(text = pill.text, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+    }
+}
+
+/// Whether TalkBack (or another service that explores by touch) is on, kept current while the player shows.
+@Composable
+internal fun rememberTouchExplorationEnabled(): Boolean {
+    val context = LocalContext.current
+    val manager = remember(context) { context.getSystemService(AccessibilityManager::class.java) }
+    var enabled by remember(manager) { mutableStateOf(manager?.isTouchExplorationEnabled == true) }
+    DisposableEffect(manager) {
+        if (manager == null) return@DisposableEffect onDispose {}
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled = it }
+        manager.addTouchExplorationStateChangeListener(listener)
+        enabled = manager.isTouchExplorationEnabled
+        onDispose { manager.removeTouchExplorationStateChangeListener(listener) }
+    }
+    return enabled
 }
 
 /// "+35s" / "-1:10" style signed delta for the seek HUD.
