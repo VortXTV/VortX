@@ -21,11 +21,14 @@ The checked items have app controls or visible results on the devices listed. Av
 - [x] **Remember Usenet results.** On Apple devices and Android, eligible sources show **Played fine** or **Unavailable** when VortX has evidence. An untested release keeps its normal label.
 - [x] **Search inside Sources.** Find a result by typing in the source list on Apple devices, Android and the web. Choose Classic, Plain or Tinted badges without changing the order.
 - [x] **Choose what the player clock shows.** Choose total length, time left or finish time in the player. You can also show the current time on Apple devices, Android and the web.
-- [x] **Speed up temporarily.** Hold the picture on iPhone, iPad, Mac, Android touch screens and the web. Release to return to your original speed. Scroll to seek on Mac and the web.
+- [x] **Speed up temporarily.** Hold the picture on iPhone, iPad, Mac, Android touch screens and the web, or hold **H** on Mac and the web. Release to return to your original speed.
+- [x] **Swipe or scroll in the player.** On iPhone and iPad, turn on swipes to adjust brightness on the left and player volume on the right. The web player has an optional volume swipe on the right where the browser allows it. Scroll to seek on iPad with a pointer, Mac and the web.
 - [x] **Test one Usenet indexer.** On Apple devices and Android, check the connection and choose how that indexer searches. The check can use up to two requests, including one search.
-- [x] **Use a controller in the player.** On Apple devices and Android, use a game controller for playback and subtitles. On the web, enable **Game controller** for browsing and Back.
-- [x] **Resume from the TV idle screen.** Turn on Ambient screen on Apple TV or Android TV and press Select on an eligible Continue Watching slide.
-- [x] **Find a live channel again.** Save favourites, revisit recent channels and get in-app reminders while Live TV is open. The guide needs programme times from your provider.
+- [x] **Use a game controller.** Control playback on Apple devices, Android and the web. On iPhone, iPad and Mac, open the navigation menu to switch tabs. Web players also support browsing and Back.
+- [x] **Choose an idle screen.** On Apple TV and Android TV, turn on Ambient screen and press Select on a Continue Watching slide to resume an eligible title. On iPad and Mac, choose **Ambient clock on Home** to show the time without watch history.
+- [x] **Find a live channel again.** Save favourites, revisit recent channels and get in-app reminders while Live TV is open. Preview current and next programmes when the guide has listings.
+- [x] **Move between live channels.** On Apple devices, Android and the web, use Previous or Next while watching an eligible channel opened from Live TV. Choose the source for the next station before it starts.
+- [x] **Save a sound preset.** On Apple devices and Android Full with the mpv player, save one supported preset for your profile on this device. Recall it when you want it. Saving a preset does not turn on automatic recall.
 
 ## In progress now (December 2026)
 
@@ -38,8 +41,7 @@ The checked items have app controls or visible results on the devices listed. Av
 - One home layout everywhere: arrange your home rows once and see them the same way on every device. Hide, move and rename any catalog per profile, with a separate order for search results.
 
 **Player**
-- Bring brightness and volume swipes to iPhone and iPad, and extend pointer seeking and speed controls to more devices.
-- Better sound and picture: dialogue boost and night mode saved per profile, centre and bass controls, volume boost, audio delay remembered for each headphone or speaker, sound format controls for receivers, and automatic anime upscaling when it helps.
+- Add more sound and picture controls, including separate centre and bass levels, volume boost on more players, audio delay for each output, receiver format controls and automatic anime upscaling when it helps.
 
 **Usenet**
 - Usenet playback checks a release before it starts, plays through tiny gaps, uses backup providers only when needed, and moves on to the next working release at the same spot if one fails.
@@ -83,7 +85,7 @@ The checked items have app controls or visible results on the devices listed. Av
 - Use any of your devices as a remote for another: start a title on the TV from your phone, change tracks, and move playback between devices.
 - Expand episode links and external-player handoff to include subtitles and skip markers on more devices. Apple users can already choose to share a public WebVTT subtitle with Infuse.
 - Watch together with chat, reactions and who is ready, switch titles together, and chat from your phone while watching on the TV.
-- Extend controller navigation beyond playback across the apps and add an opt-in way to show what you are watching in a chat app.
+- Extend controller navigation to more screens and add an opt-in way to show what you are watching in a chat app.
 
 **Tracking, home and look**
 - Track what you watch with tracking add-ons and list services: your lists appear in your library and your progress syncs, with a clear consent screen for each.
