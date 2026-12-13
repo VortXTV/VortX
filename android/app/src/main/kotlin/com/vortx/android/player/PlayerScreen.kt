@@ -1,5 +1,6 @@
 package com.vortx.android.player
 
+import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.mediaserver.serverPlaybackIssue
 
 import android.app.Activity
@@ -1502,7 +1503,8 @@ fun PlayerScreen(
     val castOwned = castState.isConnected && castState.owner == castOwner
     val progressTimeline = remember(castOwner) {
         PlayerProgressTimeline(castOwner, originalPlaybackOwner,
-            admitted = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } },
+            admitted = { currentCastOwner == castOwner && withCurrentSubtitleOwnerState { true } &&
+                !currentPlayable.serverAccessEnded() },
             valid = { pos, dur -> !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                 canReportPlayerProgress(currentPlayable, pos, dur) },
             emit = { currentOnProgress(it) })
@@ -1769,7 +1771,7 @@ fun PlayerScreen(
                 ) ||
                 playerExitRequested
         ) return@LaunchedEffect
-        if (currentPlayable.serverPlaybackIssue()?.stopRetry == true) return@LaunchedEffect
+        if (currentPlayable.serverPlaybackIssue()?.stopRetry == true || currentPlayable.serverAccessEnded()) return@LaunchedEffect
         val dispatch = currentOnSourceFailed ?: return@LaunchedEffect
         sourceFailureDispatched = true
         if (!awaitingQuality && latestState.isRejectedPlayerEnd(currentPlayable)) {
@@ -2784,6 +2786,7 @@ fun PlayerScreen(
                 ) ||
                 playerExitRequested
         ) return@LaunchedEffect
+        if (currentPlayable.serverAccessEnded()) return@LaunchedEffect
         if (isJunkDuration(s.durationMs, currentPlayable) || isJunkEof(s.positionMs, s.durationMs, currentPlayable)) {
             // Let an explicitly chosen file play out, then return to details without auto-advancing.
             engine.disarmNextEpisodePrefetch("junk")
@@ -2857,12 +2860,14 @@ fun PlayerScreen(
             val s = engine.state.value
             if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
                 !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
+                if (currentPlayable.serverAccessEnded()) continue
                 progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
                 // PLR-8: drive the host's next-episode preload with the live position/duration. The host
                 // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
                 // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
                 // which for a download play can belong to an earlier streamed title (AND-DL-01).
-                if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested) {
+                if (!isLocalSession && !castOwned && !sourceSwitchState.isSwitching && !playerExitRequested &&
+                    !currentPlayable.serverAccessEnded()) {
                     val prepared = currentOnWarmNext(s.positionMs, s.durationMs)
                     // NEXT EPISODE PREFETCH (BingePrefetchHandoff.kt): in the last 150 s, let the engine open the
                     // prepared next episode ahead of the advance, once per file. The advance input mirrors the

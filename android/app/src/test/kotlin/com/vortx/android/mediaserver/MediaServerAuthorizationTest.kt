@@ -179,7 +179,13 @@ class MediaServerAuthorizationTest {
         assertThrows(IOException::class.java) { reader.open("handle", 10, 4) }
         for (status in listOf(302, 401, 403)) {
             fixture.code = status
-            assertThrows(IOException::class.java) { reader.open("handle", 0, -1) }
+            // Both denials must reach the server. Each refusal now permanently retires its own grant.
+            val other = MediaServerPlayback("handle", target, config.accessHeaders().getValue("Authorization"),
+                { current }, { failures += it }, fixture.calls)
+            assertThrows(IOException::class.java) { other.open("handle", 0, -1) }
+            assertEquals(status == 302, other.active())
+            if (status != 302) assertThrows(IOException::class.java) { other.open("handle", 0, -1) }
+            other.close()
         }
         assertEquals(listOf(401, 403), failures)
         assertEquals(6, fixture.requests.size)

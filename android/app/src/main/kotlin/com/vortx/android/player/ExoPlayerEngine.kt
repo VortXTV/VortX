@@ -49,6 +49,8 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import com.vortx.android.player.warm.PreparedTransportFallback
 import com.vortx.android.diagnostics.DiagnosticsLog
+import com.vortx.android.mediaserver.MediaServerPlayback
+import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.model.Playable
 import com.vortx.android.communityjs.CommunityJsMedia3DataSourceFactory
 import com.vortx.android.player.extras.KeepPlayingBackgroundSetting
@@ -157,6 +159,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     private val transportFallback = PreparedTransportFallback<Any>()
     private val alignmentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var alignmentJob: Job? = null
+    private var serverWatch: Job? = null
+    private var serverInterrupted = false
     // The app-drawn overlay: add-on, community and own files, in every format the add-on parser reads. It is
     // drawn over the current load with no media item re-issued, with or without an embedded reference.
     private class OwnedSubtitle(
@@ -224,6 +228,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (serverInterrupted) return
             _state.value = _state.value.withPlaybackStatus(
                 buffering = playbackState == Player.STATE_BUFFERING,
                 ended = playbackState == Player.STATE_ENDED,
@@ -357,7 +362,10 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            if (player.isPlaying) publish()
+            // Profile access can expire without a catalogue change, even on a paused, buffered file.
+            val server = lastPlayable?.playbackLease as? MediaServerPlayback
+            if (server != null && !server.active()) interruptServerPlayback(server)
+            else if (player.isPlaying) publish()
             mainHandler.postDelayed(this, POSITION_POLL_MS)
         }
     }
@@ -376,7 +384,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         ended: Boolean = _state.value.hasEnded,
         tracks: Tracks? = null,
     ) {
-        if (metadataInputs.isReleased) return
+        if (metadataInputs.isReleased || serverInterrupted) return
         val current = _state.value
         val (audio, subs) = if (tracks != null) mapTracks(tracks) else current.audioTracks to current.subtitleTracks
         _state.value = current.copy(
@@ -503,6 +511,9 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
     private fun load(playable: Playable, playWhenReady: Boolean, remountPositionMs: Long? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
+        serverWatch?.cancel()
+        serverWatch = null
+        serverInterrupted = false
         gain.invalidate()
         val priorPresentation = _state.value.startupEvidence
         retireOwnedSubtitle()
@@ -527,7 +538,7 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
 
         // A server handle is not a URL. Never give its reader or credentials to adaptive
         // probing, manifests, sidecars, prepared redirects or another player.
-        val server = playable.playbackLease as? com.vortx.android.mediaserver.MediaServerPlayback
+        val server = playable.playbackLease as? MediaServerPlayback
         // Record this stream so the adaptive tuner can (when opted in, on an unmetered link) measure its
         // host in the background for the NEXT play. Fail-soft and gated inside noteStream.
         if (server == null) noteAdaptiveStreamIfTrusted(playable) { url, headers ->
@@ -556,6 +567,12 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         }
 
         if (server != null) {
+            if (!server.active()) return interruptServerPlayback(server)
+            // Dispatch onto the player looper, never run player teardown inside a repository writer.
+            serverWatch = alignmentScope.launch(Dispatchers.Main) {
+                server.awaitRetirement()
+                interruptServerPlayback(server)
+            }
             val reader = Media3ReferenceDataSourceFactory(DataSource.Factory {
                 com.vortx.android.mediaserver.MediaServerDataSource(server)
             }, reference)
@@ -684,12 +701,33 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
     override fun opensFinalTransport(playable: Playable): Boolean =
         media3TransportTarget(playable, MpvEngineFactory.transportUserAgent) != null
 
-    override fun play() { if (originalPlaybackOwner?.isActive == true) player.play() }
+    private fun interruptServerPlayback(server: MediaServerPlayback) {
+        if (subtitleReleased || serverInterrupted || lastPlayable?.playbackLease !== server) return
+        serverInterrupted = true
+        val interrupted = _state.value.withServerInterruption()
+        lastPlayable = null
+        pendingSidecar = null
+        subtitleSelections.beginSource()
+        player.pause()
+        player.stop()
+        player.clearMediaItems()
+        gain.invalidate()
+        retireOwnedSubtitle()
+        embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
+        metadataInputs.fail()
+        _state.value = interrupted
+    }
+
+    private fun canControlPlayback() = originalPlaybackOwner?.isActive == true &&
+        !serverInterrupted && lastPlayable?.serverAccessEnded() != true
+
+    override fun play() { if (canControlPlayback()) player.play() }
     override fun pause() { if (originalPlaybackOwner?.isActive == true) player.pause() }
-    override fun togglePause() { if (originalPlaybackOwner?.isActive == true) { if (player.isPlaying) player.pause() else player.play() } }
-    override fun seekTo(positionMs: Long) { if (originalPlaybackOwner?.isActive == true) player.seekTo(positionMs.coerceAtLeast(0L)) }
+    override fun togglePause() { if (canControlPlayback()) { if (player.isPlaying) player.pause() else player.play() } }
+    override fun seekTo(positionMs: Long) { if (canControlPlayback()) player.seekTo(positionMs.coerceAtLeast(0L)) }
 
     override fun seekBy(deltaMs: Long) {
+        if (!canControlPlayback()) return
         // Native relative seek off the player's OWN currentPosition (the sampled state can lag a poll
         // tick), clamped to the known duration when there is one.
         val upper = player.duration.let { if (it == C.TIME_UNSET) Long.MAX_VALUE else it }
@@ -1441,6 +1479,12 @@ internal fun PlayerState.withPlaybackError(): PlayerState = copy(
     hasEnded = false,
     hasError = true,
     metadata = PlaybackMetadata(),
+)
+
+internal fun PlayerState.withServerInterruption(): PlayerState = withPlaybackError().copy(
+    isPaused = true,
+    bufferedPositionMs = 0L,
+    startupEvidence = PlaybackStartupEvidence.UNAVAILABLE,
 )
 
 internal data class ExoMuteState(
