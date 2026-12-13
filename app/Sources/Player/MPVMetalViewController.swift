@@ -982,6 +982,14 @@ final class MPVMetalViewController: PlatformViewController {
     // Tracks the Metal device for which the capture queue/scaler were built. Drawable size and format
     // are handled lazily inside MetalLayer because the bounded target follows each capture request.
     private var capturePipelineDevice: ObjectIdentifier?
+    weak var nativePlaybackLease: UsenetNodeClient.OperationLease?
+    private weak var acceptedPlaybackLease: UsenetNodeClient.OperationLease?
+    private(set) var nativeMediaAdmission: (@Sendable () -> Bool)?
+
+    private func admitsNativeLoad(_ url: URL, preserving: Bool) -> Bool {
+        UsenetNodeClient.OperationLease.admitsMedia(url, lease: preserving ? acceptedPlaybackLease : nativePlaybackLease)
+    }
+
     var playUrl: URL? {
         didSet {
             let host = playUrl?.host
@@ -1291,7 +1299,7 @@ final class MPVMetalViewController: PlatformViewController {
                                                object: nil)
         #endif
 
-        if let url = playUrl {
+        if let url = playUrl, UsenetNodeClient.OperationLease.admitsMedia(url, lease: nativePlaybackLease) {
             if let playStartOrigin { configureLoadStartOrigin(seconds: playStartOrigin) }
             loadFile(url, headers: playHeaders, live: playUrlLive, audioSidecar: playAudioSidecarURL)
         }
@@ -2608,6 +2616,8 @@ final class MPVMetalViewController: PlatformViewController {
         preparedTrailer: VXTrailerPreparedURLs? = nil,
         preissuedToken: PlayerLoadToken? = nil
     ) -> PlayerLoadToken {
+        // A rejected replacement cannot lend its authority to the old seek-recovery source.
+        guard admitsNativeLoad(url, preserving: preservingSeekEOFRecovery) else { return PlayerLoadToken() }
         // Covers internal reloads and the asynchronous trailer continuation as well as UI loads.
         native.retireContributionLoad()
         // Even a retry/rejected replacement retires work prepared before this new load intent.
@@ -2997,6 +3007,10 @@ final class MPVMetalViewController: PlatformViewController {
             seekEOFReloadSource = SeekEOFReloadSource(
                 url: finalTransportOrigin ?? url, headers: headers, live: live, audioSidecar: audioSidecar
             )
+            if !preservingSeekEOFRecovery {
+                acceptedPlaybackLease = nativePlaybackLease
+                nativeMediaAdmission = UsenetNodeClient.OperationLease.nativeAdmission(for: url, lease: acceptedPlaybackLease)
+            }
             finishCacheFlushFlight(cacheFlushFlight.reset(), sampleLiveState: false)
             // The replace above already cleared mpv's playlist and adopted or abandoned any prefetch; only now do
             // keep-open and the playlist prefetch go off, and the new file's cap follows unclamped.

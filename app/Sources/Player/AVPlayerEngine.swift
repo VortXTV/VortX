@@ -1203,6 +1203,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // the remux lane. A native DV MP4/MOV with an hev1/dvhe sample entry reaches readyToPlay and renders black
     // over decoded audio (AVFoundation needs the hvc1/dvh1 out-of-band form); re-loading it with `forceRemux`
     // set routes it into the container-agnostic MKV->fMP4 remux, which rewrites the sample entry to hvc1/dvh1.
+    var nextNativeMediaAdmission: (@Sendable () -> Bool)?
+    private(set) var nativeMediaAdmission: (@Sendable () -> Bool)?
     private var lastLoadURL: URL?
     private var lastLoadHeaders: [String: String]?
     private var lastLoadLive = false
@@ -1411,9 +1413,23 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         configuredPreparedRemux = nil
     }
 
+    /// Engine-internal audio and seek remounts reuse the accepted source. An
+    /// explicit replacement carries its own witness even on a reused loopback URL.
+    private func admitNativeLoad(_ url: URL) -> Bool {
+        let admission = nextNativeMediaAdmission ?? (lastLoadURL == url ? nativeMediaAdmission : nil)
+        nextNativeMediaAdmission = nil
+        guard admission?() != false else { return false }
+        nativeMediaAdmission = admission
+        return true
+    }
+
     @discardableResult
     func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
+        guard admitNativeLoad(url) else {
+            discardPreparedRemuxForNextLoad()
+            return PlayerLoadToken()
+        }
         // Optional donation is retired on intent, including a refused or same-token remount.
         retireSubtitleContributionLoad()
         // A same-logical-token remount still retires preparation made against the previous mount.
@@ -1615,6 +1631,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     timedOutServer, loadToken: issuedToken)
             }
         }
+        guard nativeMediaAdmission?() != false else {
+            preparedCandidate?.handle.abandon(reason: "owner-retired")
+            return issuedToken
+        }
         var adoptedPrepared: VortXPreparedRemuxHandle.AdoptedTransport?
         if let preparedCandidate {
             if wantsRemux, VortXRemuxHLSServer.deliveryEnabled {
@@ -1740,8 +1760,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         coldLocalRemuxPreparation = preparation
         // make() waits for NWListener binding for up to two seconds. Only immutable request inputs
         // cross to this worker; AVPlayerItem, display criteria and UI publication stay on the main actor.
+        let admission = nativeMediaAdmission
         let work = Task.detached(priority: .utility) {
-            guard !preparation.isCancelled else { return }
+            guard !preparation.isCancelled, admission?() != false else { return }
             let mounted = VortXRemuxHLSServer.make(
                 input: url, headers: headers,
                 mode: wantsPlainRemux ? .plain : .dolbyVision,
@@ -1894,7 +1915,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func pendingLoadIsCurrent(loadToken: PlayerLoadToken, generation: UInt64) -> Bool {
-        activeLoadToken == loadToken && itemGeneration == generation
+        activeLoadToken == loadToken && itemGeneration == generation && nativeMediaAdmission?() != false
     }
 
     /// The only initial-item attach point. There is no suspension inside this main-actor method, but each
@@ -2280,7 +2301,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         allowRemoteCapabilityRefresh: Bool = true,
         onUnavailable: @escaping @MainActor () -> Void
     ) -> Bool {
-        guard !fatalErrorEmitted else { return false }
+        guard !fatalErrorEmitted, nativeMediaAdmission?() != false else { return false }
         let trigger = Self.hdrFallbackTriggerError(error)
         let mountHealthy = remuxHLSServer?.isMountHealthy
             ?? remuxRemoteMount?.isMountHealthy ?? false
@@ -2455,6 +2476,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private func retryFreshItemOnHealthyMount(reason: String,
                                                claimsPublishedTailRetry: Bool,
                                                finalizedReceipt: EventOwnedRecoveryReceipt? = nil) -> Bool {
+        guard nativeMediaAdmission?() != false else { return false }
         // A completed producer can still have unplayed media. Only the exact deferred consumer receipt
         // and a retained, nonterminal playhead may admit this exception to the growing-mount requirement.
         let canResumeFinalized: Bool
@@ -2965,7 +2987,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// actual seek operation when the current HLS item has not produced, or no longer retains, that point.
     @discardableResult
     private func remountForSeek(sourceSeconds: Double) -> Bool {
-        guard let loadToken = activeLoadToken,
+        guard nativeMediaAdmission?() != false, let loadToken = activeLoadToken,
               let url = lastLoadURL,
               (isRemuxMounted || pendingRemuxGeneration != nil || remuxSeekRemountTarget != nil),
               !lastLoadLive else { return false }
@@ -3700,7 +3722,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func mountCurrentAudioReplacement(reason: String) {
-        guard let replacement = audioReplacement,
+        guard nativeMediaAdmission?() != false, let replacement = audioReplacement,
               let loadToken = activeLoadToken,
               let url = lastLoadURL else { return }
         selectedRemuxAudioSourceIndex = replacement.targetSourceIndex

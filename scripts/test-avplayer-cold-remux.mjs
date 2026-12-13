@@ -42,7 +42,8 @@ function sdkCheck(file,sdk,target,flags=[]) {
 
 const source=read('app/Sources/Player/AVPlayerEngine.swift');
 function contract(ok,detail){if(!ok)throw Error('Source wiring: '+detail);console.log('SOURCE_WIRING '+detail);}
-contract(source.includes('func invalidateLoadToken() {\n        cancelColdLocalRemuxPreparation()'),'token invalidation retires preparation');
+const invalidate=block(source,'func invalidateLoadToken()');
+contract(invalidate.includes('cancelColdLocalRemuxPreparation()') && invalidate.indexOf('cancelColdLocalRemuxPreparation()')<invalidate.indexOf('activeLoadToken = nil'),'token invalidation retires preparation');
 contract(source.includes('coldLocalRemuxPreparation?.cancel()\n        coldLocalRemuxMountTask?.cancel()'),'deinit retires preparation');
 const load=source.slice(source.indexOf('    func loadFile('),source.indexOf('    private func cancelColdLocalRemuxPreparation()'));
 contract(!load.includes('VortXRemuxHLSServer.make('),'no synchronous cold factory in loadFile');
@@ -50,7 +51,8 @@ contract(load.indexOf('if let adopted = adoptedPrepared')<load.indexOf('beginCol
 contract(load.indexOf('beginExternalEngineMount(')<load.indexOf('beginColdLocalRemuxMount('),'external engine retains priority');
 contract(source.includes('let work = Task.detached(priority: .utility)'),'factory uses detached utility executor');
 const holder=block(source,'final class AVPlayerColdRemuxPreparation:');
-const methods=['private func cancelColdLocalRemuxPreparation()','private func beginColdLocalRemuxMount(',
+const methods=['private func claimTerminalAndRetireContribution(', 'private func replaceContributionPlayerItem(',
+'private func cancelColdLocalRemuxPreparation()','private func beginColdLocalRemuxMount(',
 'private func failRemuxMount(','private func finishLoadAsset(','private func pendingLoadIsCurrent(','private func attachPreparedItem(']
 .map(m=>block(source,m)).join('\n').replaceAll('private func ','func ');
 const fixture=read('app/Tests/AVPlayerColdRemuxContractTests.swift').replace('/* HOLDER */',holder).replace('/* METHODS */',methods);

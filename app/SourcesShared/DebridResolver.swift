@@ -2424,6 +2424,7 @@ extension DebridCoordinator {
             var nativeFallbackOwner: UsenetLocalResolver.NativeOwner?
             #if !VORTX_NO_EMBEDDED_SERVER
             let ownsNativeAttempt = !TorBoxUsenetCacheGate.isCached(nzb, confirmed: confirmedUsenetURLs, marked: torBoxCachedUsenetURLs)
+            let nativeOwner = nativeOwner.forUsenet()
             if ownsNativeAttempt {
                 guard await warmNativeUsenet(owner: nativeOwner) else { return nil }
             } else {
@@ -2494,7 +2495,7 @@ extension DebridCoordinator {
                             onAttempt: { route, outcome, elapsed in
                                 DebridProbe.log("usenet-local", "route=\(route.rawValue) outcome=\(outcome) elapsed=\(elapsed)ms")
                             },
-                            ownerIsCurrent: nativeOwnerIsCurrent
+                            owner: nativeOwner, ownerIsCurrent: nativeOwnerIsCurrent
                         )
                     }
                     guard await nativeOwnerIsCurrent(), isCurrent(usenetCapture, revision: usenetRevision) else {
@@ -2502,6 +2503,10 @@ extension DebridCoordinator {
                         return nil
                     }
                     if let local {
+                        if UsenetLocalResolver.usesProtectedControl {
+                            guard let lease = local.nativeLease else { return nil }
+                            try await lease.validateOwner()
+                        }
                         DebridProbe.log("resolve", "usenet nzb=\(DebridProbe.h8(nzb)) BUILT-IN NNTP -> local stream ready")
                     // A loopback stream: no infoHash / torrentId to carry (no reresolve fast path), and the
                     // service tag is inert here (the url alone drives playback), matching the usenet ref shape.
@@ -2528,6 +2533,9 @@ extension DebridCoordinator {
                     guard !Task.isCancelled, isCurrent(usenetCapture, revision: usenetRevision),
                           (error as? DebridError) != .sessionChanged else { return nil }
                 }
+                // A protected refusal never grants a second provider or a new cloud job.
+                // Already acknowledged cloud jobs bypass this local branch above.
+                if UsenetLocalResolver.usesProtectedControl { return nil }
                 DebridProbe.log("resolve", "usenet nzb=\(DebridProbe.h8(nzb)) BUILT-IN NNTP unavailable -> trying TorBox usenet path")
             }
             #endif

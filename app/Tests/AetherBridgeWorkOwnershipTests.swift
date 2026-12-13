@@ -35,8 +35,14 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     func finish(_ url: URL) { continuations.removeValue(forKey: url)!.resume() }
     func play() {}
     func pause() {}
-    func stop() {}
-    func seek(to seconds: Double) async { seeks.append(seconds) }
+    var stops = 0
+    func stop() {
+        stops += 1
+        onTime?(999)
+        onState?(.ended)
+    }
+    var onSeek: (() -> Void)?
+    func seek(to seconds: Double) async { seeks.append(seconds); onSeek?() }
     func setRate(_ rate: Double) {}
     func setVideoSize(_ mode: String) {}
     func setAudioDelay(_ seconds: Double) {}
@@ -98,7 +104,20 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
         }
         return result
     }
+    final class Flag { var allowed = true }
     static func main() async throws {
+        do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
+            let flag = Flag()
+            bridge.authoriseNextLoad? { flag.allowed }
+            let refused = issue(bridge, sourceA)
+            flag.allowed = false
+            check(await refused.value() == VortXAetherBridgeErrorCode.cancelled.rawValue && fake.loads.isEmpty,
+                  "a queued load loses its original admission before reaching the engine")
+            bridge.authoriseNextLoad? { true }
+            let current = issue(bridge, sourceB)
+            check(await current.value() == 0 && fake.loads == [sourceB], "replacement uses its own admission")
+        }
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
             bridge.keepsPlayingInBackground = false
@@ -131,14 +150,72 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
             fake.suspendsLoads = true
+            let flag = Flag(), started = Receipt<Bool>(), events = Receipt<Bool>()
+            fake.onLoadStarted = { started.record(true) }
+            bridge.onTime = { _ in events.record(true) }
+            bridge.onState = { _, _ in events.record(true) }
+            bridge.onFirstFrame = { events.record(true) }
+            bridge.authoriseNextLoad? { flag.allowed }
+            let pending = issue(bridge, sourceA); _ = await started.value()
+            fake.onTime?(1)
+            let sought = Receipt<Bool>()
+            bridge.seek(to: 25) { sought.record(true) }
+            flag.allowed = false
+            fake.currentTime = 25
+            fake.onTime?(2); fake.onState?(.ended); fake.onFirstFrame?()
+            let leaked = events.results.count != 1 || bridge.currentTime != 0
+            fake.finish(sourceA)
+            let result = await pending.value()
+            fake.onTime?(3); fake.onState?(.ended); fake.onFirstFrame?()
+            check(!leaked && events.results.count == 1 && fake.stops == 1 && fake.seeks.isEmpty && sought.results.isEmpty
+                  && result == VortXAetherBridgeErrorCode.cancelled.rawValue,
+                  "revocation inside a suspended load suppresses progress, end, frame and pending seek before and after completion")
+        }
+        do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
+            fake.suspendsLoads = true
+            let flag = Flag(), started = Receipt<Bool>()
+            fake.onLoadStarted = { started.record(true) }
+            bridge.authoriseNextLoad? { flag.allowed }
+            let pending = issue(bridge, sourceA); _ = await started.value()
+            flag.allowed = false
+            fake.finish(sourceA)
+            check(await pending.value() == VortXAetherBridgeErrorCode.cancelled.rawValue && fake.stops == 1,
+                  "revoked physical session retires on completion even without a player callback")
+        }
+        do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
+            let flag = Flag(), checked = Receipt<Bool>()
+            bridge.authoriseNextLoad? {
+                if !flag.allowed { checked.record(true) }
+                return flag.allowed
+            }
+            _ = await issue(bridge, sourceA).value()
+            fake.onSeek = { checked.record(false) }
+            bridge.seek(to: 90, completion: nil)
+            flag.allowed = false
+            check(await checked.value() && fake.seeks.isEmpty && fake.stops == 1,
+                  "a queued seek checks its lease again after dispatch")
+            bridge.seek(to: 80, completion: nil)
+            for _ in 0..<20 { await Task.yield() }
+            check(fake.seeks.isEmpty, "a retired protected session cannot seek with its admission now absent")
+        }
+        do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer(); let fake = VortXAetherPlayer.latest!
+            fake.suspendsLoads = true
+            let flag = Flag()
+            bridge.authoriseNextLoad? { flag.allowed }
             let startedA = Receipt<Bool>(); fake.onLoadStarted = { startedA.record(true) }
             let completionA = issue(bridge, sourceA); _ = await startedA.value()
+            flag.allowed = false
             let startedB = Receipt<Bool>(); fake.onLoadStarted = { startedB.record(true) }
             let completionB = issue(bridge, sourceB); _ = await startedB.value()
             fake.finish(sourceB)
             check(await completionB.value() == 0, "successor completion reports success")
             fake.finish(sourceA)
             check(await completionA.value() == VortXAetherBridgeErrorCode.cancelled.rawValue, "late predecessor success reports cancellation")
+            fake.currentTime = 45
+            check(fake.stops == 1 && bridge.currentTime == 45, "late revoked predecessor cannot stop an admitted successor")
             check(completionA.results.count == 1 && completionB.results.count == 1, "both load generations finish exactly once")
         }
         do {

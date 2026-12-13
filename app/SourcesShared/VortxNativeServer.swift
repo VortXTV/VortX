@@ -29,6 +29,27 @@ enum VortxNativeServerFlag {
 enum VortxNativeServer {
     #if VORTX_ENGINE_SERVER
 
+    #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
+    // Process-local only. Remote configuration may refuse new controls but can
+    // never upgrade a legacy listener, or downgrade an opted-in launch to HTTP.
+    static let protectedSession: ProtectedNzbSession? = {
+        guard ProcessInfo.processInfo.arguments.contains("--vortx-protected-usenet-control") else { return nil }
+        return ProtectedNzbSession(home: { serverHome() }, gate: {
+            RemoteConfig.protectedUsenetGate
+        }, linked: { ProtectedNzbControl.linked() })
+    }()
+    #endif
+
+    private static func serverHome() -> String {
+        // tvOS may only write Caches + tmp, so Application Support (the Mac's choice) is not
+        // portable here. The subdir holds the server's settings.json / piece cache / port file.
+        let caches = NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first
+            ?? NSTemporaryDirectory()
+        let home = (caches as NSString).appendingPathComponent("vortx-server")
+        try? FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+        return home
+    }
+
     /// Serializes the whole lifecycle. The FFI contract is one call at a time per handle, and both
     /// start (bind + rqbit session) and stop (graceful shutdown, up to ~4 s with open streams)
     /// BLOCK, so they run here, never on the main thread. Matches the serial-queue pattern of
@@ -51,11 +72,17 @@ enum VortxNativeServer {
     /// it changes across background/foreground cycles; `StremioServer.embeddedPort` re-reads it
     /// per use, so followers never go stale.
     static var publishedPort: Int? {
+        #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
+        if let protectedSession { return protectedSession.port }
+        #endif
         publishLock.lock(); defer { publishLock.unlock() }
         return _port
     }
     /// The advertised base URL (`http://127.0.0.1:PORT`) while running, else nil.
     static var publishedBaseURL: String? {
+        #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
+        if let protectedSession { return protectedSession.port.map { "http://127.0.0.1:\($0)" } }
+        #endif
         publishLock.lock(); defer { publishLock.unlock() }
         return _baseURL
     }
@@ -68,6 +95,9 @@ enum VortxNativeServer {
 
     /// One-line state for Settings diagnostics.
     static var statusDescription: String {
+        #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
+        if let protectedSession { return protectedSession.status }
+        #endif
         if let base = publishedBaseURL { return "In-process engine server running at \(base)" }
         publishLock.lock(); defer { publishLock.unlock() }
         if let failure = _failure { return failure }
@@ -85,15 +115,18 @@ enum VortxNativeServer {
     /// calling from app init / scenePhase never blocks the main thread. Idempotent; a start
     /// failure remains explicit.
     static func startIfNeeded() {
+        #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
+        if let protectedSession {
+            guard !PlaybackSettings.torrentsDisabled,
+                  !ProcessInfo.processInfo.arguments.contains("-stremiox-no-server") else { return }
+            protectedSession.startIfNeeded()
+            return
+        }
+        #endif
         queue.async {
             guard handle == nil else { return }
             publishLock.lock(); _failure = nil; publishLock.unlock()
-            // tvOS may only write Caches + tmp, so Application Support (the Mac's choice) is not
-            // portable here. The subdir holds the server's settings.json / piece cache / port file.
-            let caches = NSSearchPathForDirectoriesInDomains(.cachesDirectory, .userDomainMask, true).first
-                ?? NSTemporaryDirectory()
-            let home = (caches as NSString).appendingPathComponent("vortx-server")
-            try? FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+            let home = serverHome()
 
             // Port 0 = ephemeral bind, read back below. Never guess a conventional local port
             // before startup publishes the actual native listener.
@@ -131,6 +164,9 @@ enum VortxNativeServer {
     /// The publish is cleared BEFORE the (briefly blocking) stop so no reader routes a new request
     /// at a server that is shutting down.
     static func stop() {
+        #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
+        if let protectedSession { protectedSession.stop(wait: true); return }
+        #endif
         queue.sync { stopOnQueue() }
     }
 
@@ -151,6 +187,9 @@ enum VortxNativeServer {
     /// PiP/background dies with it; foreground restarts on a fresh ephemeral port and
     /// `StremioServer.embeddedPort` follows.
     static func stopOnBackground() {
+        #if os(iOS) || os(tvOS) || VORTX_PROTECTED_CONTROL_TEST
+        if let protectedSession { protectedSession.stop(); return }
+        #endif
         queue.async { stopOnQueue() }
     }
 

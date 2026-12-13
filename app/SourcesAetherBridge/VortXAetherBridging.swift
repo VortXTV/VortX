@@ -68,6 +68,9 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     /// The text of the active subtitle cue at the displayed frame, or nil when none is showing.
     var onSubtitleText: ((String?) -> Void)? { get set }
 
+    /// Recheck the caller's authority when the next queued load actually enters the engine.
+    @objc optional func authoriseNextLoad(_ current: @escaping () -> Bool)
+
     /// Opens a source. `startPosition` nil starts at the beginning; `autoplay` false holds the session paused
     /// until `play()`. The completion runs once, with nil on success, or an error in
     /// `VortXAetherBridgeErrorDomain` (`cancelled` when a newer load, `cancelLoad()` or `stop()` replaced it).

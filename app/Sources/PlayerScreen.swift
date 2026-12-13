@@ -3151,9 +3151,20 @@ struct PlayerScreen: View {
         #endif
     }
 
+    private var activeNativeLease: UsenetNodeClient.OperationLease? {
+        if let pendingAdvance, pendingAdvance.issued { return pendingAdvance.debridRef?.nativeUsenetLease }
+        if curURL == nil { return recordDebridRef?.nativeUsenetLease }
+        return curDebridRef?.nativeUsenetLease
+    }
+
+    private func bindNativeSurface() {
+        coordinator.nativePlaybackLease = activeNativeLease
+    }
+
     /// The video surface: the AVFoundation engine when routed there, otherwise libmpv. Both bind to the same
     /// Coordinator and feed the same `handleProperty`, so the surrounding overlay drives either unchanged.
     @ViewBuilder private var playerSurface: some View {
+        let _ = bindNativeSurface()
         #if os(iOS) || os(macOS)
         if avToMPVHandoff != nil || avToMPVHandoffBlocked {
             Color.black.ignoresSafeArea()
@@ -5539,7 +5550,9 @@ struct PlayerScreen: View {
                                 recoveryOwner: PlayerLoadToken? = nil,
                                 preparedRemux: VortXPreparedRemuxAttachment? = nil,
                                 expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
-                                finalTransport: URL? = nil) -> PlayerLoadToken? {
+                                finalTransport: URL? = nil,
+                                nativeSource: UsenetNodeClient.PlaybackSource = .mounted) -> PlayerLoadToken? {
+        guard nativeSource.admits(u, mounted: activeNativeLease) else { return nil }
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         googleCast.retire() // revoke the old Cast/relay before replacing any physical local load
         #endif
@@ -5627,6 +5640,7 @@ struct PlayerScreen: View {
                 preparedRemux.abandon(reason: "iOS admission owner or engine mismatch")
             }
         }
+        coordinator.prepareNativeLoad(u, lease: nativeSource.lease(mounted: activeNativeLease), on: player)
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
         let candidateToken = player.loadFile(
@@ -8774,7 +8788,8 @@ struct PlayerScreen: View {
             preservingViewerPause: preservingViewerPause,
             preparedRemux: preparedRemux,
             expectedPreparedRemuxOwner: expectedPreparedRemuxOwner,
-            finalTransport: finalTransport
+            finalTransport: finalTransport,
+            nativeSource: .incoming(debridRef?.nativeUsenetLease)
         )
         if pendingAdvance != nil {
             guard let issuedToken else {

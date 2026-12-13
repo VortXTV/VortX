@@ -130,9 +130,15 @@ final class AetherEngineController: NSObject, PlayerEngine {
 
     // MARK: Loading and transport
 
+    var nextNativeMediaAdmission: (@Sendable () -> Bool)?
+    private var nativeMediaAdmission: (@Sendable () -> Bool)?
+
     @discardableResult
     func loadFile(_ url: URL, headers: [String: String]?, live: Bool, audioSidecar: URL?,
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
+        let admission = nextNativeMediaAdmission
+        nextNativeMediaAdmission = nil
+        guard admission?() != false else { return PlayerLoadToken() }
         let token = loadToken ?? PlayerLoadToken()
         // Configuration belongs to this issue, including an issue that cannot start.
         let start = !live && resumeOriginSeconds > 0 ? NSNumber(value: resumeOriginSeconds) : nil
@@ -148,6 +154,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         player?.cancelLoad()
         replaceSidecarFile(with: nil); externalRecords.removeAll()
         activeLoadToken = token
+        nativeMediaAdmission = admission
         loadedResumeOriginSeconds = nil
         settledProgressPosition = nil
         seekRevision &+= 1
@@ -173,8 +180,15 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
         loadedResumeOriginSeconds = start?.doubleValue ?? 0
         player.keepsPlayingInBackground = Self.keepsPlayingInBackground
+        if let admission {
+            guard let authorise = player.authoriseNextLoad else {
+                emit(MPVProperty.endFileError, String(localized: "This source needs a fresh player."))
+                return token
+            }
+            authorise(admission)
+        }
         player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay) { [weak self] (error: NSError?) in
-            guard let self, activeLoadToken == token else { return }
+            guard let self, activeLoadToken == token, admission?() != false else { return }
             guard let error else {
                 emitSeekability()
                 self.player?.setRate(speed)
@@ -206,6 +220,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         contributionLoad?.retire(); contributionLoad = nil
         localSubtitleTask?.cancel(); localSubtitleTask = nil
         activeLoadToken = nil
+        nativeMediaAdmission = nil
         loadedResumeOriginSeconds = nil
         settledProgressPosition = nil
         seekRevision &+= 1
@@ -234,7 +249,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
     func pause() { player?.pause() }
     func togglePause() { lastPaused == true ? player?.play() : player?.pause() }
     func seek(to seconds: Double) {
-        guard seconds.isFinite, let player, let token = activeLoadToken else { return }
+        let admission = nativeMediaAdmission
+        guard seconds.isFinite, let player, let token = activeLoadToken, admission?() != false else { return }
         // Fence immediately, before the bridge's queued seek enters the engine. A preceding
         // clock publication cannot consume a manual seek's pending progress receipt.
         loadedResumeOriginSeconds = nil
@@ -245,11 +261,15 @@ final class AetherEngineController: NSObject, PlayerEngine {
             Task { @MainActor [weak self] in
                 // The wrapper settles its @Published mutation on the next actor turn.
                 await Task.yield()
-                guard let self, activeLoadToken == token, seekRevision == revision else { return }
+                guard let self, activeLoadToken == token, seekRevision == revision, admission?() != false else { return }
+                let landing = player.currentTime
+                // A revoked bridge returns a neutral clock. Never publish that
+                // value as a real seek result after the controller's actor hop.
+                guard activeLoadToken == token, seekRevision == revision, admission?() != false else { return }
                 awaitingSeekCompletion = false
                 // Completion alone is not landing: publishTime still requires the wrapper's
                 // explicit outcome/readiness verdict; a stalled/superseded seek stays unsettled.
-                publishTime(player.currentTime)
+                publishTime(landing)
             }
         }
     }

@@ -25,7 +25,12 @@ enum StremioServer {
     /// Credential control follows the local runtime, never the user's LAN server setting. Creates
     /// additionally validate /nzb/capabilities before each POST.
     static var usenetEndpoint: UsenetNodeClient.Endpoint? {
-        nativeTransportBase.map { UsenetNodeClient.Endpoint(base: $0) }
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        // The published loopback port is media-only in this mode, even with
+        // an unavailable control channel or while remote settings are loading.
+        if VortxNativeServer.protectedSession != nil { return nil }
+        #endif
+        return nativeTransportBase.map { UsenetNodeClient.Endpoint(base: $0) }
     }
     private static let urlKey = "stremiox.serverURL"
 

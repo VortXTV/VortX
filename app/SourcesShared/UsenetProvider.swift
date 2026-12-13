@@ -101,6 +101,9 @@ enum UsenetProviderStore {
         case .missing: previous = []
         }
         let ok = Keychain.set(json, for: ownerAccount) == .success
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        if ok { VortxNativeServer.protectedSession?.invalidateOwner() }
+        #endif
         // An added, edited or re-enabled provider may carry what the others lost, so releases remembered as
         // missing everywhere are tried again. Played marks stay.
         // A list with a paused login skipped the lookup. Once repaired or removed, let an open
@@ -131,6 +134,9 @@ enum UsenetProviderStore {
     static func clear(ownerCapture capture: CredentialScopeRegistry.Capture) -> Bool {
         guard let ownerAccount = account(capture), CredentialScopeRegistry.shared.isCurrent(capture) else { return false }
         let ok = Keychain.set(nil, for: ownerAccount) == .success
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        if ok { VortxNativeServer.protectedSession?.invalidateOwner() }
+        #endif
         refreshAvailability()
         return ok
     }
@@ -232,7 +238,7 @@ enum UsenetLocalResolver {
         guard let resolved = try await resolveRouted(nzbURLs: nzbURLs, servers: servers,
                                                      savedServers: savedServers,
                                                      waitForNode: waitForNode,
-                                                     ownerIsCurrent: owner.isCurrent) else {
+                                                     owner: owner, ownerIsCurrent: owner.isCurrent) else {
             throw ResolveError.unavailable
         }
         return resolved
@@ -244,6 +250,25 @@ enum UsenetLocalResolver {
         /// Which check no longer holds ("credential", "profile" or "playback_context"), nil while current.
         /// Fixed labels only, for diagnostics; `isCurrent` is false exactly when this is non-nil.
         let failedCheck: @Sendable () async -> String?
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        fileprivate var admission: ProtectedNzbSession.Admission?
+        fileprivate var providerFence: ProtectedNzbControl.Current?
+
+        #endif
+
+        func forUsenet() -> Self {
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            guard let providerFence else { return self }
+            let failure: @Sendable () async -> String? = {
+                if let stale = await failedCheck() { return stale }
+                return providerFence() ? nil : "provider_revision"
+            }
+            return Self(credential: credential, isCurrent: { await failure() == nil },
+                        failedCheck: failure, admission: admission, providerFence: providerFence)
+            #else
+            return self
+            #endif
+        }
 
         func validate() async throws {
             guard !Task.isCancelled, await isCurrent(), !Task.isCancelled else { throw CancellationError() }
@@ -264,7 +289,7 @@ enum UsenetLocalResolver {
         let credential = CredentialScopeRegistry.shared.capture()
         let failure = nativeOwnerFailure(capture: credential)
         let coherent = CredentialScopeRegistry.shared.isCurrent(credential)
-        return NativeOwner(credential: credential,
+        let captured = NativeOwner(credential: credential,
                            isCurrent: {
                                guard coherent else { return false }
                                return await failure() == nil
@@ -273,6 +298,46 @@ enum UsenetLocalResolver {
                                guard coherent else { return "credential" }
                                return await failure()
                            })
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        var owner = captured
+        owner.providerFence = VortxNativeServer.protectedSession?.providerFence()
+        if coherent, let session = VortxNativeServer.protectedSession,
+           let epoch = LegacyWatchOwnership.captureApplicationEpoch(),
+           let witness = CoreBridge.shared.captureNativePlaybackReadCapability(.capture(core: CoreBridge.shared)) {
+            // Negative worker fence only. Keep the initiating actor's full playback
+            // owner checks before admission and whenever a result is published.
+            owner.admission = session.capture {
+                CredentialScopeRegistry.shared.isCurrent(credential)
+                    && LegacyWatchOwnership.applicationEpochIsCurrent(epoch) && witness.isCurrent()
+            }
+        }
+        return owner
+        #else
+        return captured
+        #endif
+    }
+
+    static var usesProtectedControl: Bool {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        return VortxNativeServer.protectedSession != nil
+        #else
+        return false
+        #endif
+    }
+
+    private static func channel(for owner: NativeOwner?, wait: Bool) async throws -> UsenetNodeClient.Channel {
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        if let session = VortxNativeServer.protectedSession {
+            guard let owner, let admission = owner.admission else { throw ResolveError.unavailable }
+            try await owner.validate()
+            let binding = try await session.binding(for: admission)
+            try await owner.validate()
+            return .native(binding)
+        }
+        #endif
+        let endpoint = if wait { try await waitForLocalEndpoint() } else { StremioServer.usenetEndpoint }
+        guard let endpoint else { throw ResolveError.unavailable }
+        return .legacy(endpoint)
     }
 
     /// Add-on route first, then the saved servers in the user's priority order as ONE create each.
@@ -286,6 +351,7 @@ enum UsenetLocalResolver {
                               selection: UsenetNodeClient.Selection = .init(),
                               onAttempt: @escaping @Sendable (DebridUsenetRoute, String, Int) -> Void = { _, _, _ in },
                               releaseMemory: UsenetReleaseMemory = .shared,
+                              owner: NativeOwner? = nil,
                               ownerIsCurrent: @escaping @Sendable () async -> Bool) async throws -> RoutedStream? {
         #if VORTX_NO_EMBEDDED_SERVER
         throw ResolveError.unavailable
@@ -302,8 +368,8 @@ enum UsenetLocalResolver {
                                                          savedServers: savedServerURLs,
                                                          excluding: excluding)
         guard !validNZBs.isEmpty, !attempts.isEmpty else { throw ResolveError.unavailable }
-        let endpoint = if waitForNode { try await waitForLocalEndpoint() } else { StremioServer.usenetEndpoint }
-        guard let endpoint else { throw ResolveError.unavailable }
+        let channel = try await channel(for: owner, wait: waitForNode)
+        let playbackOwner = owner?.isCurrent ?? ownerIsCurrent
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = requestTimeout
         configuration.timeoutIntervalForResource = requestTimeout
@@ -314,19 +380,23 @@ enum UsenetLocalResolver {
         let hearRelease: @Sendable (UsenetNodeClient.ReleaseReport) -> Void = { releases.heard($0) }
 
         // This is the same serial/cancellation policy exercised by the injected transport regression test.
-        guard let (route, created) = try await UsenetRoutingPolicy.firstSuccessful(attempts, create: { attempt in
+        guard let (route, created) = try await UsenetRoutingPolicy.firstSuccessful(attempts, terminal: { error in
+            // A channel refusal is final even when another local provider exists.
+            usesProtectedControl && (error as? UsenetNodeClient.ClientError) == .nativeUnavailable
+        }, create: { attempt in
             let started = Date()
             releases.begin()
             func elapsed() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
             func create(_ chosen: UsenetNodeClient.Selection) async throws -> UsenetNodeClient.CreatedStream {
                 try await UsenetNodeClient.createStream(
-                    endpoint: endpoint, nzbURLs: validNZBs, servers: attempt.servers, session: session, timeout: requestTimeout,
+                    channel: channel, addon: attempt.route == .addonNNTP, nzbURLs: validNZBs,
+                    servers: attempt.servers, session: session, timeout: requestTimeout,
                     selection: chosen, onRelease: hearRelease,
                     segmentHealth: .init(enabled: {
                         RemoteConfig.snapshot.isFeatureOn("usenetSegmentHealth", default: false)
                     }, warn: { count in
                         DiagnosticsLog.log("usenet", "Selected media may be incomplete. Missing parts=\(count)")
-                    }), ownerIsCurrent: ownerIsCurrent
+                    }), ownerIsCurrent: playbackOwner
                 )
             }
             do {
@@ -364,6 +434,7 @@ enum UsenetLocalResolver {
             rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: false, memory: releaseMemory)
             throw ResolveError.attemptsFailed(lastFailure.reason ?? "resolver_error")
         }
+        if usesProtectedControl { try await created.lease?.validateOwner() }
         rememberRelease(nzbURLs: validNZBs, attempts: releases.attempts, opened: true, memory: releaseMemory)
         return RoutedStream(url: created.url, route: route, nativeLease: created.lease)
         #endif
@@ -400,7 +471,12 @@ enum UsenetLocalResolver {
             guard let base = StremioServer.usenetEndpoint?.base else { return false }
             return await UsenetReleaseOutcomes.forget(base: base)
         }
-        let retire: @Sendable () -> Void = { UsenetNodeClient.OperationLease.retireAll() }
+        let retire: @Sendable () -> Void = {
+            #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+            VortxNativeServer.protectedSession?.invalidateOwner()
+            #endif
+            UsenetNodeClient.OperationLease.retireAll()
+        }
         let settle: @Sendable () async -> Void = { await UsenetNodeClient.OperationLease.settleCancels() }
         UsenetReleaseMemory.installOperationRetirement(retire: retire, settle: settle)
         #endif
@@ -457,6 +533,7 @@ struct UsenetProviderView: View {
     @State private var statusMessage: String?
     @State private var isError = false
     @State private var rememberedReleases = 0
+    @State private var forgetOrigin: (@Sendable () -> Bool)?
 
     var body: some View {
         ScrollView {
@@ -503,7 +580,7 @@ struct UsenetProviderView: View {
                 if !CredentialScopeRegistry.shared.isCurrent(ownerCapture) { boundaryReset() }
             }
         }
-        .onDisappear { password = ""; pendingUndo = nil }
+        .onDisappear { password = ""; pendingUndo = nil; forgetOrigin = nil }
     }
 
     // MARK: Remembered releases
@@ -520,16 +597,27 @@ struct UsenetProviderView: View {
     #endif
 
     private var rememberedReleasesSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.md) {
+        let origin = ownerCapture, authorise = forgetOrigin
+        return VStack(alignment: .leading, spacing: Theme.Space.md) {
             Text(Self.rememberedReleasesNote)
                 .font(Theme.Typography.label)
                 .foregroundStyle(Theme.Palette.textTertiary)
             Button("Forget remembered releases") {
-                UsenetReleaseMemory.shared.forgetAll()
-                Self.forgetEngineReleases()
+                guard CredentialScopeRegistry.shared.isCurrent(origin) else { boundaryReset(); return }
+                if UsenetLocalResolver.usesProtectedControl {
+                    guard authorise?() == true else {
+                        fail("Playback settings changed. Reopen this screen to forget remembered releases.")
+                        return
+                    }
+                    UsenetReleaseMemory.shared.forgetPendingDiskConfirmation()
+                    statusMessage = "Device marks cleared. Stored server history still needs confirmation."
+                } else {
+                    UsenetReleaseMemory.shared.forgetAll()
+                    Self.forgetEngineReleases()
+                    statusMessage = "Remembered releases forgotten."
+                }
                 rememberedReleases = UsenetReleaseMemory.shared.recordCount
                 isError = false
-                statusMessage = "Remembered releases forgotten."
             }
             .buttonStyle(ChipButtonStyle(selected: false))
             .disabled(rememberedReleases == 0 && !Self.engineMayRemember)
@@ -542,7 +630,7 @@ struct UsenetProviderView: View {
         #if VORTX_NO_EMBEDDED_SERVER
         return false
         #else
-        return StremioServer.usenetEndpoint != nil
+        return UsenetLocalResolver.usesProtectedControl || StremioServer.usenetEndpoint != nil
         #endif
     }
 
@@ -709,6 +797,15 @@ struct UsenetProviderView: View {
             return
         }
         let stored = UsenetProviderStore.loadServerList(ownerCapture: ownerCapture)?.servers ?? []
+        #if ((os(iOS) || os(tvOS)) && VORTX_ENGINE_SERVER) || VORTX_PROTECTED_CONTROL_TEST
+        forgetOrigin = nil
+        if let session = VortxNativeServer.protectedSession, let epoch = LegacyWatchOwnership.captureApplicationEpoch() {
+            let origin = ownerCapture
+            forgetOrigin = session.captureForget {
+                CredentialScopeRegistry.shared.isCurrent(origin) && LegacyWatchOwnership.applicationEpochIsCurrent(epoch)
+            }
+        }
+        #endif
         rememberedReleases = UsenetReleaseMemory.shared.recordCount
         storedPasswordIDs = Set(stored.filter { !$0.password.isEmpty }.map(\.id))
         servers = stored.map { var redacted = $0; redacted.password = ""; return redacted }
