@@ -307,6 +307,23 @@ data class MetaDetail(
     val trailerYouTubeId: String? = null,
     val relations: List<MediaRelation> = emptyList(),
 ) {
+    // A peer's episode list belongs only to this detail request. Copying or serialising the
+    // model must not turn its manual choices into history, completion or autoplay evidence.
+    @Transient private var episodeChoices: (() -> List<Episode>)? = null
+    internal val supplementalEpisodes: List<Episode> get() = episodeChoices?.invoke().orEmpty()
+    internal val hasEpisodeChoices: Boolean get() = episodeChoices != null
+    internal fun withEpisodeChoices(current: () -> List<Episode>): MetaDetail =
+        copy().also { it.episodeChoices = current }
+
+    // A library tick can see a newer stream page. Keep the displayed description and its
+    // manual-only status until this screen makes a new metadata request.
+    internal fun refreshingLibrary(fresh: MetaDetail): MetaDetail {
+        val choices = episodeChoices ?: return fresh
+        if (fresh.id != id || fresh.type != type) return this
+        return copy(libraryItem = fresh.libraryItem, watchedVideoIds = fresh.watchedVideoIds)
+            .also { it.episodeChoices = choices }
+    }
+
     /// All episodes ordered (season, then episode, then id) across EVERY season -- the list handed to
     /// the player so auto-advance rolls past the season boundary. Mirrors Apple
     /// `CoreMetaItem.orderedEpisodes`.

@@ -367,7 +367,7 @@ private fun TvDetailContent(
     val secondaryFocus = remember { FocusRequester() }
     val sourcesFocus = remember { FocusRequester() }
     val initialFocus = remember(detail.id) { TvDetailInitialFocus(preferWatch = focusWatchWhenReady) }
-    val hasSources = (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
+    val hasSources = !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
     val watchEnabled = hasSources && playback !is Playback.Resolving
     val hasTrailer = detail.trailerYouTubeId != null
     val trailerModifier = if (hasTrailer) Modifier.focusRequester(secondaryFocus) else Modifier
@@ -651,7 +651,7 @@ private fun TvDetailContent(
                         )
                     }
                     if (onShowQueue != null) {
-                        if (detail.type == MediaType.MOVIE || detail.type == MediaType.SERIES) {
+                        if (!detail.hasEpisodeChoices && (detail.type == MediaType.MOVIE || detail.type == MediaType.SERIES)) {
                             item {
                                 TvFilterChip(
                                     label = "Add to queue",
@@ -828,6 +828,24 @@ private fun TvDetailContent(
                             label = "Play Downloaded · ${record.displayTitle}",
                             enabled = true,
                             onClick = { playDownloaded(record) },
+                        )
+                    }
+                }
+            }
+            val supplemental = detail.supplementalEpisodes
+            if (supplemental.isNotEmpty()) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = TvDimens.edge),
+                    horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                ) {
+                    items(supplemental, key = { it.id }) { episode ->
+                        TvFilterChip(
+                            label = "S${episode.season} · E${episode.episode} · Find sources",
+                            selected = selectedEpisodeId == episode.id,
+                            onClick = {
+                                if (onQueueInteraction() && viewModel.selectSupplementalEpisode(detail, episode))
+                                    runCatching { sourcesFocus.requestFocus() }
+                            },
                         )
                     }
                 }

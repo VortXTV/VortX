@@ -25,6 +25,65 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class DetailEpisodeTargetPolicyTest {
+    @Test fun supplementalRowsRequireAnExplicitCurrentLookupAndNeverBecomePrimary() {
+        val row = Episode("tt1234567:1:2", "Two", 1, 2)
+        var allowed = true
+        val base = MetaDetail("tt1234567", MediaType.SERIES, "Show")
+        val shown = base.withEpisodeChoices { if (allowed) listOf(row) else emptyList() }
+        assertTrue(shown.acceptsEpisodeChoice(shown, row))
+        assertFalse(shown.acceptsEpisodeChoice(base, row))
+        assertFalse(shown.acceptsEpisodeChoice(base.withEpisodeChoices { listOf(row) }, row))
+        assertFalse(shown.acceptsEpisodeChoice(shown, row.copy(episode = 3)))
+        assertFalse(shown.acceptsEpisodeChoice(shown, row.copy(id = "other")))
+        assertNull(shown.episodeForResolve(row.id))
+        assertNull(detailEpisodeTargetForRoute(shown.videos, null, row.id, emptySet()))
+        assertTrue(shown.orderedEpisodes.isEmpty())
+        assertFalse(shown.copy().hasEpisodeChoices)
+        val updated = shown.refreshingLibrary(base.copy(name = "Other", videos = listOf(row)))
+        assertEquals("Show", updated.name)
+        assertEquals(listOf(row), updated.supplementalEpisodes)
+        assertTrue(updated.videos.isEmpty())
+        allowed = false
+        assertFalse(shown.acceptsEpisodeChoice(shown, row))
+        assertTrue(shown.hasEpisodeChoices)
+    }
+
+    @Test fun bothDetailSurfacesOpenOnlyTheManualSourceChooserForSupplementalRows() {
+        val root = java.io.File("src/main/kotlin/com/vortx/android/ui")
+        val vm = root.resolve("viewmodel/DetailViewModel.kt").readText()
+        val lookup = vm.substringAfter("fun selectSupplementalEpisode(").substringBefore("private fun startSourceLoad(")
+        assertTrue(lookup.contains("acceptsEpisodeChoice("))
+        assertTrue(lookup.contains("pendingAutoPick = false"))
+        assertTrue(lookup.contains("pendingAdvanceHint = null"))
+        assertTrue(lookup.contains("startSourceLoad(episode.id)"))
+        assertFalse(lookup.contains("play("))
+        for (path in listOf("screens/DetailScreen.kt", "tv/TvDetailScreen.kt")) {
+            val surface = root.resolve(path).readText()
+            val choices = surface.substringAfter("val supplemental = ").substringBefore("if (sourcesOpen)").substringBefore(".videos.isNotEmpty()")
+            assertTrue(path, choices.contains("viewModel.selectSupplementalEpisode("))
+            assertTrue(path, choices.contains("sourcesOpen = true") || choices.contains("sourcesFocus.requestFocus()"))
+            assertFalse(path, choices.contains("viewModel.selectEpisode("))
+            assertFalse(path, choices.contains("viewModel.play"))
+        }
+    }
+
+    @Test fun supplementalLookupKeepsTrailerAndManualSwitchButRetiresStaleAndAutomaticActions() {
+        val vm = java.io.File("src/main/kotlin/com/vortx/android/ui/viewmodel/DetailViewModel.kt").readText()
+        val start = vm.substringAfter("private fun startSourceLoad(").substringBefore("private fun episodeBudget(")
+        val idle = start.substringBefore("val token = if (forceRefresh)")
+        assertTrue(idle.contains("sourceRequestFence.begin(profileId, null)"))
+        assertTrue(idle.indexOf("cancelPlaybackResolveForSourceTargetInvalidation()") in 0 until idle.indexOf("sourceRequestFence.begin("))
+        val load = vm.substringAfter("private suspend fun loadSources(").substringBefore("private fun buildContext(")
+        assertTrue(load.contains("manualEpisodeStreams(detail, selected)"))
+        assertTrue(load.contains("check(currentSelection())"))
+        assertTrue(load.substringAfter("if (error is CancellationException)").contains("currentCoroutineContext().ensureActive()"))
+        val switching = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("return resolution")
+        assertTrue(switching.contains("manualDetail?.let"))
+        assertTrue(switching.contains("watchPartyVideoId = episode?.id ?: id"))
+        assertTrue(switching.substringAfter("commitAuthorityIsCurrent = ").contains("manualSelectionCurrent()"))
+        assertTrue(vm.substringAfter("private fun automaticChoice(").substringBefore("val mount").contains("hasEpisodeChoices"))
+    }
+
     @Test fun inheritedAudioKeepsTheRequestedRoleUntilARealReset() {
         val preference = PlaybackBingeAudioPreference()
         preference.select("hin", PlaybackAudioIntent.Role.DESCRIPTION)

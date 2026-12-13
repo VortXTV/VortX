@@ -691,7 +691,7 @@ fun DetailScreen(
                             if (selectedEpisodeId == null) viewModel.primaryEpisode()?.first
                             else m.data.videos.firstOrNull { it.id == selectedEpisodeId },
                         )?.takeIf { onPlayDownloaded != null }?.let { record -> { playDownloaded(record) } },
-                        playFromStartEnabled = viewModel.resumeAvailable() && !resolving,
+                        playFromStartEnabled = !m.data.hasEpisodeChoices && viewModel.resumeAvailable() && !resolving,
                         onPlayFromStart = { beginManualPlayback { viewModel.playBest(fromStart = true) } },
                         onToggleSources = { if (onAutoWatchCancelled()) sourcesOpen = !sourcesOpen },
                         onToggleLibrary = viewModel::toggleLibrary,
@@ -729,7 +729,7 @@ fun DetailScreen(
                     if (m.data.type == MediaType.MOVIE || m.data.type == MediaType.SERIES) {
                         onShowQueue?.let { show ->
                             com.vortx.android.ui.components.PlaybackQueueActions(
-                                count = queueCount, enabled = queueAvailable && !resolving,
+                                count = queueCount, enabled = queueAvailable && !m.data.hasEpisodeChoices && !resolving,
                                 onAdd = { if (onQueueInteraction()) onQueueAdd(m.data,
                                     m.data.videos.firstOrNull { it.id == selectedEpisodeId }
                                         ?: viewModel.primaryEpisode()?.first, false) },
@@ -776,6 +776,26 @@ fun DetailScreen(
                 }
                 releaseDates?.let { ReleaseDatesClient.releaseDatesText(it) }?.let { text ->
                     item { DetailFactLine(text) }
+                }
+                val supplemental = m.data.supplementalEpisodes
+                if (supplemental.isNotEmpty()) {
+                    item(key = "episode-choices") {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = VortXTheme.spacing.edge),
+                            horizontalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm),
+                        ) {
+                            items(supplemental, key = { it.id }) { episode ->
+                                Chip(
+                                    label = "S${episode.season} · E${episode.episode} · Find sources",
+                                    selected = selectedEpisodeId == episode.id,
+                                    onClick = {
+                                        if (beginDetailInteraction() && viewModel.selectSupplementalEpisode(m.data, episode))
+                                            sourcesOpen = true
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
                 if (sourcesOpen) {
                     item {
@@ -1490,7 +1510,7 @@ private fun ActionsCluster(
             )
             // Movie-level watched toggle (a series marks watched per-episode/season via the
             // SeasonSelector's chips instead, since there's no single "the" episode here).
-            if (m.videos.isEmpty()) {
+            if (m.videos.isEmpty() && !m.hasEpisodeChoices) {
                 Chip(
                     label = if (isWatched) "Watched" else "Mark Watched",
                     selected = isWatched,
