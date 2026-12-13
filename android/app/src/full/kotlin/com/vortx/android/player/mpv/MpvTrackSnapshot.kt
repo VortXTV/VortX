@@ -1,14 +1,42 @@
 package com.vortx.android.player.mpv
 
+import com.vortx.android.player.DolbyVisionInput
+import com.vortx.android.player.declaredDolbyVision
 import com.vortx.android.player.PlayerTrack
 import com.vortx.android.player.TrackDisposition
 import org.json.JSONArray
 import com.vortx.android.player.presenting
 
-internal data class MpvTrackSnapshot(val audio: List<PlayerTrack>, val subtitles: List<PlayerTrack>)
+internal data class MpvTrackSnapshot(
+    val audio: List<PlayerTrack>, val subtitles: List<PlayerTrack>, val dolbyVision: DolbyVisionInput? = null,
+)
+
+// libmpv exposes the profile and level in track-list on supported versions. Neither field says
+// whether an enhancement layer is present, decoded or mapped to the current output.
+private fun JSONArray.videoDeclaration(vid: Int): DolbyVisionInput? {
+    if (vid <= 0 || length() > 4096) return null
+    fun number(value: Any?): Int? = when (value) {
+        is Int -> value.takeIf { it > 0 }
+        is Long -> value.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
+        else -> null
+    }
+    var found: DolbyVisionInput? = null
+    for (index in 0 until length()) {
+        val row = optJSONObject(index) ?: return null
+        if (row.opt("type") != "video") continue
+        val id = number(row.opt("id")) ?: return null
+        if (id != vid && row.opt("selected") == false) continue
+        if (found != null || id != vid || row.opt("selected") != true ||
+            row.has("image") && row.opt("image") != false ||
+            row.has("albumart") && row.opt("albumart") != false) return null
+        found = declaredDolbyVision(number(row.opt("dolby-vision-profile")) ?: return null,
+            number(row.opt("dolby-vision-level")) ?: return null) ?: return null
+    }
+    return found
+}
 
 /** Null means unavailable/malformed, not an authoritative empty track list. Parse atomically. */
-internal fun parseMpvTrackSnapshot(json: String?): MpvTrackSnapshot? {
+internal fun parseMpvTrackSnapshot(json: String?, selectedVideoId: Int? = null): MpvTrackSnapshot? {
     if (json == null) return null
     return runCatching {
         val array = JSONArray(json)
@@ -41,7 +69,8 @@ internal fun parseMpvTrackSnapshot(json: String?): MpvTrackSnapshot? {
                 "sub" -> subtitles.add(entry)
             }
         }
-        MpvTrackSnapshot(audio, subtitles)
+        MpvTrackSnapshot(audio, subtitles,
+            if (selectedVideoId != null && json.length <= 1024 * 1024) array.videoDeclaration(selectedVideoId) else null)
     }.getOrNull()
 }
 

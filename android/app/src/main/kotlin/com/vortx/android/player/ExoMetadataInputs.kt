@@ -2,7 +2,9 @@ package com.vortx.android.player
 
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Timeline
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig
@@ -11,7 +13,9 @@ import androidx.media3.exoplayer.source.MediaSource.MediaPeriodId
 /** Application-looper-owned, bounded input facts. A URL, READY state or display cannot admit facts. */
 @UnstableApi
 internal class ExoMetadataInputs {
-    class Load internal constructor()
+    class Load internal constructor() {
+        val dolby = Mp4DolbyVision()
+    }
     data class Context(val load: Load, val period: MediaPeriodId)
     private data class Input(val context: Context, val format: Format)
     private data class Output(val context: Context, val atMs: Long, val device: Int?, val config: AudioTrackConfig)
@@ -29,7 +33,40 @@ internal class ExoMetadataInputs {
         if (!isReleased) load = next
         return next
     }
-    fun fail() { load = null; current = null; video = null; audio = null; output = null }
+    fun fail() {
+        load?.dolby?.retire()
+        load = null; current = null; video = null; audio = null; output = null
+    }
+
+    fun dolbyVision(input: Format, tracks: Tracks): DolbyVisionInput? {
+        val active = current ?: return null
+        if (!accepts(active) || video?.context != active || video?.format !== input ||
+            input.sampleMimeType != MimeTypes.VIDEO_DOLBY_VISION ||
+            input.cryptoType != C.CRYPTO_TYPE_NONE || input.drmInitData != null) return null
+        val codec = dolbyVisionCodec(input.codecs) ?: return null
+        if (input.id.isNullOrBlank() || input.width <= 0 || input.height <= 0) return null
+        if (tracks.groups.size > 256) return null
+        var formatsRemaining = 512
+        var matched = false
+        for (group in tracks.groups) {
+            if (group.length > formatsRemaining) return null
+            formatsRemaining -= group.length
+            if (group.type != C.TRACK_TYPE_VIDEO) continue
+            for (index in 0 until group.length) {
+                val format = group.getTrackFormat(index)
+                val selected = group.isTrackSelected(index)
+                if (format.id != input.id && !selected) continue
+                if (matched || !selected || format.id != input.id || format.sampleMimeType != input.sampleMimeType ||
+                    format.codecs != input.codecs || format.width != input.width || format.height != input.height ||
+                    format.cryptoType != C.CRYPTO_TYPE_NONE || format.drmInitData != null)
+                    return null
+                matched = true
+            }
+        }
+        if (!matched) return null
+        return active.load.dolby.match(input.id, codec) ?: codec
+    }
+
     fun release() { isReleased = true; fail() }
     private fun accepts(context: Context?): Boolean =
         !isReleased && load != null && context != null && context.load === load &&

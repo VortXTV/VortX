@@ -1,10 +1,46 @@
 package com.vortx.android.player.mpv
 
+import com.vortx.android.player.DolbyVisionInput
 import com.vortx.android.player.PlaybackAudioIntent
 import org.junit.Assert.*
 import org.junit.Test
 
 class MpvTrackSnapshotTest {
+    @Test fun onlyUniqueSelectedVideoCanReportThePublicDolbyVisionProfileAndLevel() {
+        val active = """{"id":7,"type":"video","selected":true,"dolby-vision-profile":7,"dolby-vision-level":6}"""
+        val other = """{"id":8,"type":"video","selected":false,"dolby-vision-profile":8,"dolby-vision-level":9}"""
+        val audio = """{"id":7,"type":"audio","selected":true}"""
+        fun declaration(rows: String, vid: Int? = 7) =
+            requireNotNull(parseMpvTrackSnapshot("[$rows]", vid)).dolbyVision
+        assertEquals(DolbyVisionInput(7, 6), declaration("$other,$active,$audio"))
+        assertEquals(DolbyVisionInput(7, 6), declaration("$audio,$active,$other"))
+        assertNull(declaration(active, null))
+        assertNull(declaration(active, 8))
+        assertNull(declaration("$active,$active"))
+        assertNull(declaration("$active," + other.replace("\"id\":8", "\"id\":7")))
+        assertNull(declaration("$active," + other.replace("false", "true")))
+        assertNull(declaration(active.replace("true", "false")))
+        assertNull(declaration(active.replace("true", "\"true\"")))
+        assertNull(declaration(active.replace("\"id\":7", "\"id\":7.1")))
+        assertNull(declaration(active.replace("profile\":7", "profile\":\"7\"")))
+        assertNull(declaration(active.replace("level\":6", "level\":6.1")))
+        assertNull(declaration(active.replace("level\":6", "level\":0")))
+        assertNull(declaration(active.replace("profile\":7", "profile\":99")))
+        assertNull(declaration(active.replace("true", "true,\"albumart\":true")))
+        assertNull(declaration(active.replace("true", "true,\"image\":true")))
+        assertNull(declaration("""{"type":"video","id":7,"selected":true,"title":"DV 7.6 FEL","codec":"dvhe.07.06"}"""))
+    }
+
+    @Test fun declarationLimitDoesNotRemoveAnExistingAudioOrSubtitleChoice() {
+        val video = """{"id":7,"type":"video","selected":true,"dolby-vision-profile":7,"dolby-vision-level":6}"""
+        val caption = """{"id":1,"type":"sub","selected":true}"""
+        val other = """{"id":1,"type":"audio","selected":true}"""
+        val rows = requireNotNull(parseMpvTrackSnapshot("[$video,$caption,$other]" + " ".repeat(1024 * 1024), 7))
+        assertNull(rows.dolbyVision)
+        assertTrue(rows.audio.single().selected)
+        assertTrue(rows.subtitles.single().selected)
+    }
+
     @Test fun explicitDescriptionCarriesAcrossReorderedIdsWithoutGuessingFromTheLabel() {
         val tracks = requireNotNull(parseMpvTrackSnapshot("""[
           {"id":1,"type":"audio","title":"English","lang":"en","visual-impaired":true},

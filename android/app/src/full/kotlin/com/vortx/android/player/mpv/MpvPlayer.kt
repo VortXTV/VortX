@@ -1940,6 +1940,9 @@ class MpvPlayer private constructor(
         val pauseInBackground = !com.vortx.android.player.extras.KeepPlayingBackgroundSetting.isEnabled(appContext)
         if (pauseInBackground) pause()
         mpv.setPropertyString(PROP_VID, "no")
+        synchronized(subtitleGenerationGate) {
+            _state.update { it.copy(metadata = it.metadata.copy(dolbyVision = null)) }
+        }
     }
 
     override fun onEnterForeground() {
@@ -2207,7 +2210,8 @@ class MpvPlayer private constructor(
             else metadataLoadIdentity.capture(generation, currentPlayingEntryID())
         }
         val selectedAudioID = mpv.getPropertyString("aid")?.toIntOrNull()
-        val snapshot = parseMpvTrackSnapshot(mpv.getPropertyString(PROP_TRACK_LIST))
+        val selectedVideoID = if (metadataRead != null) mpv.getPropertyString(PROP_VID)?.toIntOrNull() else null
+        val snapshot = parseMpvTrackSnapshot(mpv.getPropertyString(PROP_TRACK_LIST), selectedVideoID)
             ?.presentingPrimarySubtitle(mpv.getPropertyInt(PROP_SID), mpv.getPropertyString(PROP_SUB_VISIBILITY) != "no")
             ?.hidingMountedVariants(subtitleMounts.ledger)
             ?: run {
@@ -2232,7 +2236,10 @@ class MpvPlayer private constructor(
                 },
                 audioSelected = selected != null, audioLanguage = selected?.lang, audioTrackId = selected?.id,
                 audioCodec = if (selected != null) mpv.getPropertyString("audio-codec-name") else null,
-                audioChannels = if (selected != null) mpv.getPropertyInt("audio-params/channel-count") ?: 0 else 0)
+                audioChannels = if (selected != null) mpv.getPropertyInt("audio-params/channel-count") ?: 0 else 0,
+                dolbyVision = snapshot.dolbyVision?.takeIf {
+                    selectedVideoID == mpv.getPropertyString(PROP_VID)?.toIntOrNull()
+                })
             val admitted = if (metadataRead != null && metadataLoadIdentity.accepts(
                     metadataRead, generation, currentPlayingEntryID())) observed
                 else com.vortx.android.player.PlaybackMetadata()

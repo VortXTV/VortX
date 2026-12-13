@@ -523,7 +523,8 @@ class ExoPlayerEngine(context: Context) : PlayerEngine {
         return PlaybackMetadata(video?.width ?: 0, video?.height ?: 0, range,
             audioSelected = audio != null, audioLanguage = audio?.language,
             audioTrackId = audio?.let(::matchingAudioTrackId),
-            audioCodec = audio?.sampleMimeType, audioChannels = audio?.channelCount ?: 0)
+            audioCodec = audio?.sampleMimeType, audioChannels = audio?.channelCount ?: 0,
+            dolbyVision = video?.let { metadataInputs.dolbyVision(it, player.currentTracks) })
     }
 
     private fun acceptsStartupEvent(time: AnalyticsListener.EventTime): Boolean {

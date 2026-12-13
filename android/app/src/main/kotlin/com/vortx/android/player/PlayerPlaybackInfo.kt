@@ -114,10 +114,27 @@ internal fun samplePlaybackInfo(
         add("Video input" to listOfNotNull(size, data.dynamicRange.description()).joinToString(" · ").ifEmpty { UNKNOWN })
         data.filterOutputRange?.let { add("Video after filters" to (it.description() ?: UNKNOWN)) }
         add("Display mode" to (mode ?: UNKNOWN))
-        // Neither a Display.Mode nor an input format measures the panel's active transfer. Neither
-        // backend reports enhancement-layer type or RPU content-mapping metadata for the playing load.
+        // File signalling does not measure output, processing of an enhancement layer or actual mapping.
         add("Display HDR output" to UNKNOWN)
-        add("Dolby Vision layer" to UNKNOWN)
+        val vision = data.dolbyVision?.takeIf { size != null }
+        if (vision != null) add("Dolby Vision input" to "Profile ${vision.profile} · Level ${vision.level}")
+        val base = vision?.base
+        val enhancement = vision?.enhancement
+        val layers = if (base == null || enhancement == null) UNKNOWN else when {
+            base && enhancement -> "Base and enhancement declared"
+            base -> "Base declared · no enhancement declared"
+            enhancement -> "Enhancement declared · no base declared"
+            else -> "No layer declared"
+        }
+        add("Dolby Vision layer" to layers)
+        if (vision != null) {
+            if (vision.enhancement == true) add("Enhancement type (MEL/FEL)" to UNKNOWN)
+            add("Dolby Vision RPU metadata" to when (vision.rpu) {
+                true -> "Declared in track configuration"
+                false -> "Not declared in track configuration"
+                null -> UNKNOWN
+            })
+        }
         add("Dolby Vision content mapping" to UNKNOWN)
         val codec = when (data.audioCodec?.lowercase(Locale.ROOT)) {
             "audio/eac3-joc", "eac3-joc" -> "EAC3 (JOC)"
