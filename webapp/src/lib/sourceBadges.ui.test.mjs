@@ -1,0 +1,177 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { createFakeDom, FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
+
+// Exercise the real settings and detail views. The player and add-on boundary stay offline.
+const mocks = {
+  "../lib/addon": 'export const fetchMeta=async()=>({type:"movie",id:"fixture",name:"Film"}), fetchStreams=async()=>globalThis.groups, fetchSubtitles=async()=>[], fetchSimilar=async()=>[];',
+  "../lib/player": 'export const play=async()=>{globalThis.plays++}, close=()=>{},isPlayerOpen=()=>globalThis.playing,currentPlayToken=()=>0,setSkipSegments=()=>{};',
+  "../lib/nativePlayer": 'export const playNative=async()=>{},releaseNative=()=>{};',
+  "../lib/trailer": 'export const resolveBackendTrailer=async()=>null,userTrailerLang=()=>"en";',
+  "../lib/skip": 'export const fetchSkipSegments=async()=>[];',
+  "../lib/account": 'export const currentSession=()=>null,signOut=()=>{},accountSyncStatus=()=>({}),retryAccountSync=()=>{};',
+  "../lib/vault": 'export const sessionOwner=()=>({});',
+  "../lib/controllerInput": 'export const connectedControllerFamily=()=>null;',
+  "./board": 'export const posterCard=()=>"";',
+};
+registerHooks({ resolve(specifier, context, next) {
+  if (context.parentURL?.endsWith("/tvnav.ts") && ["./player","./playerControls"].includes(specifier)) {
+    const stub = "export const isPlayerOpen=()=>false,dismissPlayerSurface=()=>false,close=()=>{},hidePlayerControls=()=>false;";
+    return {url:"data:text/javascript," + encodeURIComponent(stub), shortCircuit:true};
+  }
+  if (context.parentURL?.includes("/views/") && mocks[specifier]) {
+    return {url:"data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit:true};
+  }
+  if (specifier.startsWith(".") && !/\.[a-z]+$/i.test(specifier) && context.parentURL) {
+    const url = new URL(specifier + ".ts", context.parentURL);
+    if (existsSync(url)) return {url:url.href, shortCircuit:true};
+  }
+  return next(specifier, context);
+} });
+globalThis.HTMLElement = class {};
+const dom = createFakeDom({Base:HTMLElement});
+globalThis.document = dom.document;
+document.querySelector = selector => document.body.querySelector(selector);
+document.documentElement.style = { setProperty() {}, removeProperty() {} };
+globalThis.HTMLDialogElement = dom.FakeElement;
+dom.FakeElement.prototype.showModal = function () { this.setAttribute("open",""); };
+dom.FakeElement.prototype.close = function () { this.removeAttribute("open"); };
+globalThis.window = new EventTarget();
+globalThis.location = {href:"https://web.invalid/#/detail"};
+globalThis.history = {
+  state:null,
+  pushState(v) { this.state = v; },
+  back() { this.state = null; window.dispatchEvent(new Event("popstate")); },
+};
+const store = new Map();
+globalThis.localStorage = {getItem:k=>store.get(k) ?? null, setItem:(k,v)=>store.set(k,String(v)), removeItem:k=>store.delete(k)};
+globalThis.plays = 0;
+globalThis.groups = [{transportUrl:"synthetic",addonName:"Lamp",streams:[
+  {url:"https://media.invalid/a",name:"Episode 4K DV HEVC",description:"WEB-DL 18.4 GB"},
+  {url:"https://media.invalid/b",name:"Episode 1080p CAM"},
+]}];
+const { openDetail, closeDetail, handleDetailClick } = await import("../views/detail.ts");
+const { renderSettings, handleSettingsClick } = await import("../views/settings.ts");
+const { getSettings, updateSettings } = await import("./settings.ts");
+const { STYLE, SEEN, TINTS, BADGE_DEFAULTS } = await import("./sourceBadgeSettings.ts");
+const { activeProfile, addProfile, deleteProfile } = await import("./profiles.ts");
+const host = document.createElement("div");
+document.body.appendChild(host);
+const toggle = () => handleDetailClick(host.querySelector('[data-action="toggle-sources"]'));
+const chooser = () => document.getElementById("source-badge-chooser");
+const sourceIds = () => host.querySelectorAll(".stream").map(node => [node.dataset.base,node.dataset.index]);
+const open = async () => { await openDetail(host, [], "movie", "fixture"); await new Promise(resolve => setImmediate(resolve)); };
+
+test("choosing Tinted on real rows preserves order and identity and never plays or shows twice", async () => {
+  await open();
+  assert.equal(chooser(),null);
+  await toggle();
+  const before = sourceIds();
+  assert.equal(before.length,2);
+  assert.equal(host.querySelector(".source-badge"),null);
+  assert.ok(chooser());
+  chooser().querySelector('[data-choice="tinted"]').click();
+  assert.equal(getSettings()[STYLE],"tinted");
+  assert.equal(getSettings()[SEEN],true);
+  assert.deepEqual(sourceIds(),before);
+  assert.ok(host.querySelector('[data-badge="quality.4k"]'));
+  assert.ok(host.querySelector('[data-badge="warning.cam"]'));
+  assert.match(host.querySelector(".stream").getAttribute("aria-label"), /4K Ultra HD.*Dolby Vision/);
+  await toggle(); await toggle();
+  assert.equal(chooser(),null);
+  assert.equal(plays,0);
+  closeDetail();
+});
+
+test("the chooser defers for Kids, playback and other overlays, then Escape keeps Classic on this profile", async () => {
+  const profile = addProfile("Friend","A");
+  activeProfile().kids = true;
+  await open(); await toggle();
+  assert.equal(chooser(),null);
+  activeProfile().kids = false;
+  document.pictureInPictureElement = {};
+  await toggle(); await toggle();
+  assert.equal(chooser(),null);
+  document.pictureInPictureElement = null;
+  globalThis.playing = true;
+  await toggle(); await toggle();
+  assert.equal(chooser(),null);
+  globalThis.playing = false;
+  for (const layer of ["pin-prompt","profile-picker"]) {
+    const overlay = document.createElement("div");
+    overlay.className = layer;
+    document.body.appendChild(overlay);
+    await toggle(); await toggle();
+    assert.equal(chooser(),null);
+    overlay.remove();
+  }
+  assert.equal(getSettings()[SEEN],false);
+  await toggle(); await toggle();
+  assert.ok(chooser());
+  document.activeElement.dispatchEvent(keydown("Escape"));
+  assert.equal(getSettings()[STYLE],"classic");
+  assert.equal(getSettings()[SEEN],true);
+  closeDetail();
+  deleteProfile(profile.id);
+});
+
+test("settings repaint preserves the style choice, row previews and per-category overrides", () => {
+  updateSettings(BADGE_DEFAULTS);
+  renderSettings(host);
+  const press = selector => assert.ok(handleSettingsClick(host.querySelector(selector)),selector);
+  assert.equal(host.querySelector(".sb-options"),null);
+  press('[data-style="tinted"]');
+  assert.equal(getSettings()[SEEN],true);
+  assert.equal(host.querySelectorAll("input[data-colour]").length,9);
+  const swatch = host.querySelector('[data-category="audio"][data-tint]');
+  swatch.focus();
+  handleSettingsClick(swatch);
+  assert.equal(JSON.parse(getSettings()[TINTS]).audio,swatch.dataset.tint);
+  assert.deepEqual(document.activeElement.dataset,swatch.dataset);
+  const picker = host.querySelector('[data-colour="codec"]');
+  picker.value = "#cc3355";
+  picker.dispatchEvent(new FakeEvent("change"));
+  assert.equal(JSON.parse(getSettings()[TINTS]).codec,"#CC3355");
+  press('[data-category="audio"]:not([data-tint])');
+  assert.equal(getSettings()[TINTS],'{"codec":"#CC3355"}');
+  press('[data-action="badge-reset"]');
+  assert.equal(getSettings()[TINTS],"{}");
+  press('[data-style="plain"]');
+  assert.equal(host.querySelector(".sb-options"),null);
+});
+
+test("a held remote OK cannot choose Plain or play a source on the next key repeat", async () => {
+  const {initTvPlatform} = await import("./tvnav.ts");
+  window.webOS = {};
+  globalThis.MutationObserver = class { observe() {} };
+  globalThis.requestAnimationFrame = () => 0;
+  host.id = "detail-host";
+  host.classList.add("active");
+  initTvPlatform();
+  updateSettings(BADGE_DEFAULTS);
+  await open();
+  let playClicks = 0;
+  host.addEventListener("click", event => {
+    if (event.target.dataset.action === "play-stream") playClicks++;
+    else void handleDetailClick(event.target);
+  });
+  host.querySelector('[data-action="toggle-sources"]').focus();
+  const enter = repeat => document.activeElement.dispatchEvent(keydown("Enter",{repeat}));
+  enter(false);
+  assert.equal(document.activeElement.dataset.choice,"plain");
+  enter(true);
+  assert.ok(chooser(),"opening Sources must not select the first choice on repeat");
+  enter(false);
+  assert.equal(chooser(),null);
+  assert.equal(getSettings()[STYLE],"plain");
+  enter(true);
+  assert.equal(playClicks,0,"repeating the chooser press cannot also play");
+  const row = host.querySelector(".stream");
+  assert.ok(row,"the list stays open");
+  row.focus();
+  enter(false);
+  assert.equal(playClicks,1,"a fresh, deliberate press still selects a source");
+  closeDetail();
+});

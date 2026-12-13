@@ -1,4 +1,6 @@
 import { actionOf, escapeHtml } from "../lib/dom";
+import { TINTS, chooseBadgeStyle, readTints } from "../lib/sourceBadgeSettings";
+import { badgeStyleControls, badgeColours } from "./sourceBadgeControls";
 import { currentSession, signOut, accountSyncStatus, retryAccountSync } from "../lib/account";
 import { sessionOwner } from "../lib/vault";
 import { exportBackup, importBackup } from "../lib/store";
@@ -125,6 +127,7 @@ let releasesNotice = "";
 
 export function renderSettings(target: HTMLElement): void {
   host = target;
+  const expanded = target.querySelector<HTMLDetailsElement>(".sb-options")?.open;
   const s = getSettings();
   target.innerHTML = `
     <div class="settings-page">
@@ -143,6 +146,7 @@ export function renderSettings(target: HTMLElement): void {
       ${backupSection()}
       ${aboutSection()}
     </div>`;
+  if (expanded) target.querySelector(".sb-options")?.setAttribute("open", "");
   wireSettings(target);
 }
 
@@ -443,6 +447,8 @@ function appearanceSection(accentID: string, background: string, textScale: numb
   );
   const body =
     row("Accent", `<div class="swatches">${swatches}</div>`) +
+    row("Badge style", badgeStyleControls(getSettings()), "How the details on each source look. Classic is today's look.") +
+    badgeColours(getSettings()) +
     row("Background", bg) +
     row("App text size", stepper("text-size", Math.round(textScale * 100), textScale <= TEXT_MIN + 0.001, textScale >= TEXT_MAX - 0.001, "text")) +
     row("Performance", perf, "Reduced trims animations for low-power devices");
@@ -615,6 +621,12 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
   if (!hit) return false;
   const d = hit.node.dataset;
   switch (hit.action) {
+    case "badge-style":
+      return commit(chooseBadgeStyle(d.style ?? ""));
+    case "badge-tint":
+      return changeTint(d.category, d.tint);
+    case "badge-reset":
+      return commit({ [TINTS]: "{}" });
     case "set-accent":
       return commit({ accentID: d.accent ?? "vortx" });
     case "set-bg":
@@ -758,6 +770,14 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
   }
 }
 
+function changeTint(category?: string, colour?: string): boolean {
+  if (!category) return false;
+  const tints = readTints(getSettings()[TINTS]);
+  if (colour) tints[category] = colour;
+  else delete tints[category];
+  return commit({ [TINTS]: JSON.stringify(tints) });
+}
+
 /** Persist a settings patch, re-render the screen, and report the click as consumed. */
 function commit(patch: Partial<Settings>): boolean {
   updateSettings(patch);
@@ -807,6 +827,8 @@ function downloadBackup(): void {
 
 /** Attach change listeners for the native <select> controls (languages) + the text inputs (keys/filters). */
 function wireSettings(target: HTMLElement): void {
+  target.querySelectorAll<HTMLInputElement>("input[data-colour]").forEach(input =>
+    input.addEventListener("change", () => changeTint(input.dataset.colour, input.value)));
   target.querySelectorAll<HTMLSelectElement>("select[data-select]").forEach((sel) => {
     sel.addEventListener("change", () => {
       if (sel.dataset.select === "audio-lang") updateSettings({ audioLang: sel.value });
