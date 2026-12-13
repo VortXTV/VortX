@@ -57,6 +57,100 @@ on:
       - "app/project.yml"
       - "test/fixtures/source-title-match.json"
       - "test/fixtures/source-row-facts-v1.json"
+      - "android/app/src/main/kotlin/com/vortx/android/backup/SettingsBackup.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/deeplink/ActivityDeepLinkDelivery.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/deeplink/DeepLinkActivity.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/deeplink/VortXDeepLink.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/pairing/SendToTvEnvelope.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerLaunchPolicy.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerTimeLabel.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/player/SessionAudioPreset.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/player/extras/PlayerHandoff.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/remote/DeviceCodecSupport.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/remote/DeviceLinkWire.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/ui/theme/VortXAccent.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/deeplink/VortXLinkVectorsTest.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/pairing/SendToTvEnvelopeTest.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/player/PlayerTimeLabelTest.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/player/SessionAudioPresetRecipeTest.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/remote/DeviceLinkWireTest.kt"
+      - "scripts/check-meta-loading-projection.cjs"
+      - "scripts/check-player-game-controller-wiring.mjs"
+      - "scripts/check-player-time-chrome-wiring.mjs"
+      - "scripts/check-random-pick-callers.cjs"
+      - "scripts/check-random-pick-ios-play.cjs"
+      - "scripts/check-random-pick-navigation.cjs"
+      - "scripts/check-source-quick-filter-callers.cjs"
+      - "scripts/extract-random-pick-models.cjs"
+      - "scripts/extract-random-pick-navigation.cjs"
+      - "scripts/extract-ranking-cache-fixtures.cjs"
+      - "scripts/extract-source-preference-parsers.cjs"
+      - "scripts/extract-source-quick-filter-models.cjs"
+      - "scripts/fixtures/ambient-idle-v1.json"
+      - "scripts/fixtures/controller-actions-v1.json"
+      - "scripts/fixtures/nzb-indexer-test-v1.json"
+      - "scripts/fixtures/theme-file-v1.json"
+      - "scripts/prepare-player-accent-controls.cjs"
+      - "scripts/test-accent-ink.sh"
+      - "scripts/test-ambient-idle.sh"
+      - "scripts/test-apple-player-accent-controls.sh"
+      - "scripts/test-apple-player-controls.mjs"
+      - "scripts/test-apple-player-premium-controls.sh"
+      - "scripts/test-binge-final-transport.sh"
+      - "scripts/test-binge-handoff.sh"
+      - "scripts/test-binge-prefetch-handoff.sh"
+      - "scripts/test-catalog-key-fixture.sh"
+      - "scripts/test-controller-actions.sh"
+      - "scripts/test-device-codecs.sh"
+      - "scripts/test-infuse-return.sh"
+      - "scripts/test-live-guide-views.sh"
+      - "scripts/test-live-tv-preferences.sh"
+      - "scripts/test-mdblist-user-lists.sh"
+      - "scripts/test-mpv-position-authority.py"
+      - "scripts/test-native-provider-rollback.mjs"
+      - "scripts/test-nzb-indexer-client.sh"
+      - "scripts/test-player-game-controller.sh"
+      - "scripts/test-player-session-audio-presets.sh"
+      - "scripts/test-player-time-chrome.sh"
+      - "scripts/test-player-time-label.sh"
+      - "scripts/test-player-touch-policy.mjs"
+      - "scripts/test-random-pick.sh"
+      - "scripts/test-seek-eof-recovery-replay.mjs"
+      - "scripts/test-source-badges-apple.sh"
+      - "scripts/test-source-quick-filters.sh"
+      - "scripts/test-source-row-views.sh"
+      - "scripts/test-source-search.sh"
+      - "scripts/test-sync-main-actor-budget.sh"
+      - "scripts/test-theme-file.sh"
+      - "scripts/test-torbox-usenet-recovery.sh"
+      - "scripts/test-torbox-usenet-wait-presentation.sh"
+      - "scripts/test-verified-track-facts.sh"
+      - "scripts/test-vortx-link.sh"
+      - "scripts/tests/device_codec_oracle.py"
+      - "scripts/tests/device_codec_rules.py"
+      - "scripts/tests/device_codec_vectors.py"
+      - "scripts/tests/fixtures/audio-recipes-v1.json"
+      - "scripts/tests/fixtures/device-link-vectors.json"
+      - "scripts/tests/fixtures/player-time-label-vectors.json"
+      - "scripts/tests/fixtures/send-to-tv-vectors.json"
+      - "scripts/tests/fixtures/torbox-wait-row-vectors.json"
+      - "scripts/tests/fixtures/vortx-link-vectors.json"
+      - "scripts/tests/test_apple_direct_test_release.py"
+      - "scripts/tests/test_audio_recipe_twins.py"
+      - "scripts/tests/test_device_codec_twins.py"
+      - "scripts/tests/test_player_time_label_twins.py"
+      - "scripts/tests/test_source_badges_contract.py"
+      - "scripts/tests/test_vortx_link_twins.py"
+      - "scripts/verify-apple-direct-test-release.py"
+      - "test-fixtures/addon-manifest-resources.json"
+      - "test-fixtures/catalog-key.json"
+      - "test-fixtures/mdblist-user-lists.json"
+      - "test/apple-player-glass-refinement.test.js"
+      - "test/fixtures/source-badges-v1.json"
+      - "test/fixtures/source-badges-v1.md"
+      - "test/fixtures/source-preferences-v1.json"
+      - "test/fixtures/source-search-v1.json"
+      - "test/fixtures/verified-track-facts-v1.json"
       - "scripts/test-source-row-facts.sh"
       - "scripts/test-apple-player-timeline.sh"
       - "scripts/test-apple-player-body-churn.mjs"
@@ -225,6 +319,100 @@ on:
       - "app/project.yml"
       - "test/fixtures/source-title-match.json"
       - "test/fixtures/source-row-facts-v1.json"
+      - "android/app/src/main/kotlin/com/vortx/android/backup/SettingsBackup.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/deeplink/ActivityDeepLinkDelivery.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/deeplink/DeepLinkActivity.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/deeplink/VortXDeepLink.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/pairing/SendToTvEnvelope.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerLaunchPolicy.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/player/PlayerTimeLabel.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/player/SessionAudioPreset.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/player/extras/PlayerHandoff.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/remote/DeviceCodecSupport.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/remote/DeviceLinkWire.kt"
+      - "android/app/src/main/kotlin/com/vortx/android/ui/theme/VortXAccent.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/deeplink/VortXLinkVectorsTest.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/pairing/SendToTvEnvelopeTest.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/player/PlayerTimeLabelTest.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/player/SessionAudioPresetRecipeTest.kt"
+      - "android/app/src/test/kotlin/com/vortx/android/remote/DeviceLinkWireTest.kt"
+      - "scripts/check-meta-loading-projection.cjs"
+      - "scripts/check-player-game-controller-wiring.mjs"
+      - "scripts/check-player-time-chrome-wiring.mjs"
+      - "scripts/check-random-pick-callers.cjs"
+      - "scripts/check-random-pick-ios-play.cjs"
+      - "scripts/check-random-pick-navigation.cjs"
+      - "scripts/check-source-quick-filter-callers.cjs"
+      - "scripts/extract-random-pick-models.cjs"
+      - "scripts/extract-random-pick-navigation.cjs"
+      - "scripts/extract-ranking-cache-fixtures.cjs"
+      - "scripts/extract-source-preference-parsers.cjs"
+      - "scripts/extract-source-quick-filter-models.cjs"
+      - "scripts/fixtures/ambient-idle-v1.json"
+      - "scripts/fixtures/controller-actions-v1.json"
+      - "scripts/fixtures/nzb-indexer-test-v1.json"
+      - "scripts/fixtures/theme-file-v1.json"
+      - "scripts/prepare-player-accent-controls.cjs"
+      - "scripts/test-accent-ink.sh"
+      - "scripts/test-ambient-idle.sh"
+      - "scripts/test-apple-player-accent-controls.sh"
+      - "scripts/test-apple-player-controls.mjs"
+      - "scripts/test-apple-player-premium-controls.sh"
+      - "scripts/test-binge-final-transport.sh"
+      - "scripts/test-binge-handoff.sh"
+      - "scripts/test-binge-prefetch-handoff.sh"
+      - "scripts/test-catalog-key-fixture.sh"
+      - "scripts/test-controller-actions.sh"
+      - "scripts/test-device-codecs.sh"
+      - "scripts/test-infuse-return.sh"
+      - "scripts/test-live-guide-views.sh"
+      - "scripts/test-live-tv-preferences.sh"
+      - "scripts/test-mdblist-user-lists.sh"
+      - "scripts/test-mpv-position-authority.py"
+      - "scripts/test-native-provider-rollback.mjs"
+      - "scripts/test-nzb-indexer-client.sh"
+      - "scripts/test-player-game-controller.sh"
+      - "scripts/test-player-session-audio-presets.sh"
+      - "scripts/test-player-time-chrome.sh"
+      - "scripts/test-player-time-label.sh"
+      - "scripts/test-player-touch-policy.mjs"
+      - "scripts/test-random-pick.sh"
+      - "scripts/test-seek-eof-recovery-replay.mjs"
+      - "scripts/test-source-badges-apple.sh"
+      - "scripts/test-source-quick-filters.sh"
+      - "scripts/test-source-row-views.sh"
+      - "scripts/test-source-search.sh"
+      - "scripts/test-sync-main-actor-budget.sh"
+      - "scripts/test-theme-file.sh"
+      - "scripts/test-torbox-usenet-recovery.sh"
+      - "scripts/test-torbox-usenet-wait-presentation.sh"
+      - "scripts/test-verified-track-facts.sh"
+      - "scripts/test-vortx-link.sh"
+      - "scripts/tests/device_codec_oracle.py"
+      - "scripts/tests/device_codec_rules.py"
+      - "scripts/tests/device_codec_vectors.py"
+      - "scripts/tests/fixtures/audio-recipes-v1.json"
+      - "scripts/tests/fixtures/device-link-vectors.json"
+      - "scripts/tests/fixtures/player-time-label-vectors.json"
+      - "scripts/tests/fixtures/send-to-tv-vectors.json"
+      - "scripts/tests/fixtures/torbox-wait-row-vectors.json"
+      - "scripts/tests/fixtures/vortx-link-vectors.json"
+      - "scripts/tests/test_apple_direct_test_release.py"
+      - "scripts/tests/test_audio_recipe_twins.py"
+      - "scripts/tests/test_device_codec_twins.py"
+      - "scripts/tests/test_player_time_label_twins.py"
+      - "scripts/tests/test_source_badges_contract.py"
+      - "scripts/tests/test_vortx_link_twins.py"
+      - "scripts/verify-apple-direct-test-release.py"
+      - "test-fixtures/addon-manifest-resources.json"
+      - "test-fixtures/catalog-key.json"
+      - "test-fixtures/mdblist-user-lists.json"
+      - "test/apple-player-glass-refinement.test.js"
+      - "test/fixtures/source-badges-v1.json"
+      - "test/fixtures/source-badges-v1.md"
+      - "test/fixtures/source-preferences-v1.json"
+      - "test/fixtures/source-search-v1.json"
+      - "test/fixtures/verified-track-facts-v1.json"
       - "scripts/test-source-row-facts.sh"
       - "scripts/test-apple-player-timeline.sh"
       - "scripts/test-apple-player-body-churn.mjs"
@@ -634,6 +822,8 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: /bin/zsh scripts/test-mac-shell-quiet.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: /bin/zsh scripts/test-accent-ink.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: /bin/zsh scripts/test-glass-tokens.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: /bin/zsh scripts/test-glass-tier.sh
@@ -646,6 +836,90 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: swiftc -parse-as-library -D VORTX_NO_EMBEDDED_SERVER app/SourcesShared/UsenetProviderCopy.swift app/Tests/UsenetProviderCopyTests.swift -o /tmp/usenet-provider-copy-lite && /tmp/usenet-provider-copy-lite
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-catalog-key-fixture.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-live-guide-views.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-live-tv-preferences.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-nzb-indexer-client.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-player-time-label.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: python3 -B scripts/tests/test_player_time_label_twins.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-sync-main-actor-budget.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: node scripts/test-native-provider-rollback.mjs
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-torbox-usenet-recovery.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-controller-actions.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-device-codecs.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: python3 -B scripts/tests/test_device_codec_twins.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-source-search.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-theme-file.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-verified-track-facts.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: node scripts/test-apple-player-controls.mjs
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-apple-player-premium-controls.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-player-game-controller.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-player-time-chrome.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: node scripts/test-player-touch-policy.mjs
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: node --test test/apple-player-glass-refinement.test.js
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-torbox-usenet-wait-presentation.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-binge-final-transport.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-binge-handoff.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-binge-prefetch-handoff.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-ambient-idle.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-mdblist-user-lists.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-source-badges-apple.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-source-row-views.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: python3 -B scripts/tests/test_source_badges_contract.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: python3 -B scripts/tests/test_apple_direct_test_release.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: node scripts/test-seek-eof-recovery-replay.mjs --output "$(mktemp -d "$RUNNER_TEMP/seek-replay.XXXXXX")"
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: python3 -B scripts/test-mpv-position-authority.py
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: d="$(mktemp -d "$RUNNER_TEMP/trakt.XXXXXX")" && xcrun swiftc -parse-as-library app/Tests/Issue164TraktContractTests.swift -o "$d/trakt" && "$d/trakt"
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: swift app/Tests/TVPlayerAccessibilityContractTests.swift
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: d="$(mktemp -d "$RUNNER_TEMP/config.XXXXXX")" && xcrun swiftc app/SourcesShared/RemoteConfig.swift app/Tests/RemoteConfigValidationTests.swift -o "$d/config" && "$d/config"
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - name: Compare TV Up Next prechecks against the retained baseline
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline="$(node scripts/test-tv-upnext-precheck.cjs baseline)"
+          stage="$(printf '%s' "$baseline" | node -e '
+            const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+            if (!result.accepted || result.mode !== "baseline") process.exit(1)
+            process.stdout.write(result.stage)
+          ')"
+          node scripts/test-tv-upnext-precheck.cjs current "$stage"
   web:
     if: ${{ !inputs.native_media_candidates && !inputs.apple_hotfix_checks }}
     runs-on: ubuntu-24.04
@@ -662,6 +936,8 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - working-directory: webapp
         run: npm run typecheck && npm test && npm run build
+      - working-directory: webapp
+        run: node --test src/views/mdblistLists.test.mjs src/views/settings.parity-rows.test.mjs
 
   apple-hotfix-checks:
     if: github.event_name == 'workflow_dispatch' && inputs.apple_hotfix_checks && !inputs.native_media_candidates
