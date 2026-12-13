@@ -179,6 +179,7 @@ for (const [file, declaration] of [
   ['app/SourcesShared/SubtitleTimingContract.swift', 'static let MEMORY_KEY_PREFIX'],
   ['app/SourcesShared/SeriesSubtitleMemory.swift', 'static let keyPrefix'],
   ['app/SourcesShared/SourceQuickFilterMemoryKeys.swift', 'static let savedPrefix'],
+  ['app/SourcesShared/DevicePlaybackMemory.swift', 'static let audioPresetPrefix'],
 ]) {
   const prefix = literal(file, declaration);
   check(prefix !== '' && localPrefixes.includes(`"${prefix}"`), `settings sync keeps ${prefix} on the device`);
