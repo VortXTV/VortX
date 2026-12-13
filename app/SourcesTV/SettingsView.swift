@@ -136,6 +136,11 @@ struct SettingsView: View {
     /// (PlayerTimeLabel.swift). Apple TV has no press and hold, so its hold speed row lives on the other screens.
     @AppStorage(PlayerTimeLabelCore.Keys.timeLabelMode) private var timeLabelModeRaw = PlayerTimeLabelCore.defaultMode.rawValue
     @AppStorage(PlayerTimeLabelCore.Keys.showClock) private var showPlayerClock = PlayerTimeLabelCore.defaultShowClock
+    /// Use a game controller: a controller's buttons in the player. Off by default and kept on this device under the
+    /// same key as Android and the web (ControllerActionTable). The description names the buttons of the
+    /// controller in use, read when it shows and whenever a controller connects or disconnects.
+    @AppStorage(ControllerActionTable.settingKey) private var controllerEnabled = ControllerActionTable.settingDefault
+    @State private var controllerFamily: ControllerGlyphFamily?
     // Default player volume 0-100 (D5): the level a new playback starts at. The in-player volume slider
     // writes this same key, so the last level persists; this picker sets it explicitly. SAME key as iOS/Mac.
     @AppStorage("stremiox.playerVolume") private var playerVolume = 100.0
@@ -723,6 +728,15 @@ struct SettingsView: View {
                       selection: Binding(get: { showPlayerClock ? "1" : "0" }, set: { showPlayerClock = ($0 == "1") }))
             Text(PlayerTimeChrome.text("SETTING_CLOCK_DESCRIPTION"))
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+            // The focus engine already moves, chooses and goes back with a controller; this switch adds its other
+            // buttons in the player.
+            choiceRow(PlayerControllerCopy.toggleLabel, [("0", "Off"), ("1", "On")],
+                      selection: Binding(get: { controllerEnabled ? "1" : "0" }, set: { controllerEnabled = ($0 == "1") }))
+            Text(PlayerControllerCopy.description(family: controllerFamily, platform: .appleTV))
+                .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                .accessibilityLabel(PlayerControllerCopy.description(family: controllerFamily, platform: .appleTV, spoken: true))
+                .onAppear { controllerFamily = PlayerControllerPad.connectedFamily() }
+                .onReceive(PlayerControllerPad.changes) { _ in controllerFamily = PlayerControllerPad.connectedFamily() }
         }
     }
 
