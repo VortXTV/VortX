@@ -58,6 +58,28 @@ internal data class DownloadedTitleAvailability(
 private fun nativeDownloads(context: Context): NativeCatalogRepository? =
     (context.applicationContext as? VortXApplication)?.catalogRepository as? NativeCatalogRepository
 
+/** Ready projects a device-wide list. A restricted viewer still uses the existing exact title checks. */
+internal fun DownloadedPlaybackPolicy.readyViewer(stillSelected: () -> Boolean): DownloadedPolicyWitness? {
+    val policy = this
+    return DownloadedPolicyWitness {
+        !policy.restricted && stillSelected() && policy.witness.isCurrent()
+    }.takeIf { it.isCurrent() }
+}
+
+internal suspend fun readyDownloadsAccess(context: Context): DownloadedPolicyWitness? {
+    val token = PlaybackOwnerEpoch.capture() ?: return null
+    val profiles = ProfileStore.sharedOrNull() ?: return null
+    val profile = profiles.active ?: return null
+    if (profile.isKids || profiles.needsPicker) return null
+    val native = nativeDownloads(context) ?: return null
+    val policy = native.downloadedPlaybackPolicy(emptyList(), token) ?: return null
+    if (native.continueWatchingOwner().profileId != profile.id) return null
+    return policy.readyViewer {
+        PlaybackOwnerEpoch.isCurrent(token) && !profiles.needsPicker &&
+            profiles.active?.id == profile.id && profiles.active?.isKids == false
+    }
+}
+
 internal suspend fun downloadedTitleAvailability(
     context: Context,
     candidates: List<DownloadRecord>,

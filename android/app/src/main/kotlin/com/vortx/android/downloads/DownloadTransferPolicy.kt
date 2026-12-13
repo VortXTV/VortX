@@ -269,3 +269,44 @@ class DownloadHttpStatusException(
     val statusCode: Int,
     statusText: String,
 ) : IOException("HTTP $statusCode ${statusText.trim()}".trim())
+
+/** Describes the worker's next attempt. Only the response can confirm a range request. */
+internal enum class DownloadRetryAction(val label: String, val note: String? = null) {
+    CHECKING("Checking…"),
+    CHECK_ACCOUNT("Check account", "Check that the account that started this download is available."),
+    START("Start"),
+    RETRY("Retry", "Retry may download the whole file again."),
+    RESUME("Resume", "The server may require the whole file again."),
+    RESTART("Restart", "Downloads the whole file again. Data charges may apply.");
+
+    companion object {
+        /** A changed action must be shown before it can be accepted. Initial inspection has no tap. */
+        fun review(
+            observed: DownloadRetryAction?,
+            tapped: DownloadRetryAction?,
+            owner: DownloadDebridOwnerPolicy.Status,
+            resume: () -> Unit,
+        ): DownloadRetryAction? {
+            if (observed == null) return null
+            if (owner != DownloadDebridOwnerPolicy.Status.CURRENT) return CHECK_ACCOUNT
+            if (observed == tapped && observed != CHECK_ACCOUNT && observed != CHECKING) resume()
+            return observed
+        }
+
+        fun forTransfer(
+            state: DownloadState,
+            done: Long,
+            total: Long,
+            partialBytes: Long?,
+            validator: String?,
+        ): DownloadRetryAction? {
+            if (state != DownloadState.PAUSED && state != DownloadState.FAILED) return null
+            if (partialBytes == null) return RETRY
+            if (DownloadTransferPolicy.shouldFinalizeLocalPartial(total, partialBytes) ||
+                DownloadTransferPolicy.resumeOffset(partialBytes, validator) > 0
+            ) return RESUME
+            if (partialBytes > 0 || done > 0) return RESTART
+            return if (state == DownloadState.FAILED) RETRY else START
+        }
+    }
+}

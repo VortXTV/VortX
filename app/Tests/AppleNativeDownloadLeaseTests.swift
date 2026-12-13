@@ -66,7 +66,7 @@ enum AppleNativeDownloadLeaseTests {
         let client = try read("app/SourcesShared/UsenetNodeClient.swift", productionRoot: producer)
         let models = try read("app/SourcesShared/DownloadModels.swift")
         let classifier = try read("app/SourcesShared/DownloadFailureClassifier.swift")
-        var source = "import Foundation\n"
+        var source = "import Foundation\nimport Combine\n"
         source += "let fixtureRoot = URL(fileURLWithPath: \(String(reflecting: output.path)))\n"
         source += dependencies
         source += "\nenum UsenetNodeClient { final class NoRedirects {}\n"
@@ -79,7 +79,7 @@ enum AppleNativeDownloadLeaseTests {
         source += "weak var lastLease: UsenetNodeClient.OperationLease?; var lastOperationID: String?; var permitsSubmission = false\n"
         source += "func resolvedPlaybackRef(for stream: CoreStream, episode: DebridEpisode? = nil, confirmedCachedHashes: Set<String>? = nil, confirmedUsenetURLs: Set<String>? = nil, providerEvidence: DebridProviderEvidence? = nil, permitsProviderCreate: Bool = false) async -> DebridPlaybackRef? { permitsSubmission = permitsProviderCreate; let lease = makeLease(); lastLease = lease; lastOperationID = lease.id; return DebridPlaybackRef(url: mediaURL, service: .torBox, infoHash: \"\", torrentId: nil, fileId: nil, fileIdx: nil, nativeUsenetLease: lease) }\n"
         source += try function(resolver, "func resolvedPlaybackURL(") + "\n}\n"
-        source += "\n@MainActor final class DownloadManager {\n" + managerFields + "\n"
+        source += "\n@MainActor final class DownloadManager: ObservableObject {\n" + managerFields + "\n"
         if baseline.isEmpty {
             source += try section(manager, "private struct NativeSource {", "/// A session-namespaced task key")
             source += try section(manager, "private struct MacExternalTask {", "#endif")

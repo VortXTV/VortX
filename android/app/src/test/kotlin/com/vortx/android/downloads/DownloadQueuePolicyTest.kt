@@ -32,6 +32,69 @@ class DownloadQueuePolicyTest {
 
     private val range = 1..5
 
+    @Test
+    fun `ready list groups only available completed copies and leaves the full list alone`() {
+        val third = rec("three", DownloadState.COMPLETED).copy(type = "series", season = 1, episode = 3)
+        val second = third.copy(id = "two", episode = 2)
+        val rows = listOf(third, rec("active", DownloadState.DOWNLOADING),
+            rec("missing", DownloadState.COMPLETED), second)
+        val checked = mutableListOf<String>()
+        val ready = DownloadStore.readyDownloads(rows) { checked.add(it.id); it.id != "missing" }
+        assertEquals(listOf("three", "missing", "two"), checked)
+        assertEquals(listOf(second, third), ready.single().records)
+        assertTrue(DownloadStore.readyDownloads(rows) { false }.isEmpty())
+        assertEquals(3, DownloadStore.groupedDownloads(rows).size)
+    }
+
+    @Test
+    fun `a stale resume needs another tap and a retired owner never gets a retry`() {
+        val current = DownloadDebridOwnerPolicy.Status.CURRENT
+        val resume = DownloadRetryAction.forTransfer(DownloadState.PAUSED, 20, 80, 20, "\"strong\"")
+        val restart = DownloadRetryAction.forTransfer(DownloadState.PAUSED, 20, 80, 0, "\"strong\"")
+        var requests = 0
+        fun check(observed: DownloadRetryAction?, tapped: DownloadRetryAction?,
+                  owner: DownloadDebridOwnerPolicy.Status = current) =
+            DownloadRetryAction.review(observed, tapped, owner) { requests++ }
+        assertEquals(DownloadRetryAction.RESUME, check(resume, null))
+        assertEquals(DownloadRetryAction.RESTART, check(restart, resume))
+        assertEquals(DownloadRetryAction.CHECK_ACCOUNT, check(restart, restart, DownloadDebridOwnerPolicy.Status.CHANGED))
+        assertEquals(DownloadRetryAction.CHECK_ACCOUNT, check(restart, restart, DownloadDebridOwnerPolicy.Status.UNAVAILABLE))
+        assertNull(check(null, restart))
+        assertEquals(restart, check(restart, DownloadRetryAction.CHECK_ACCOUNT))
+        assertEquals(0, requests)
+        assertEquals(restart, check(restart, restart))
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun `ready disclosure needs a current unrestricted viewer and policy`() {
+        var sameViewer = true
+        var policyCurrent = true
+        fun create(restricted: Boolean = false) =
+            DownloadedPlaybackPolicy(restricted, emptySet()) { policyCurrent }.readyViewer { sameViewer }
+        assertNull(create(restricted = true))
+        val original = requireNotNull(create())
+        assertTrue(original.isCurrent())
+        sameViewer = false
+        assertFalse(original.isCurrent())
+        assertNull(create())
+        sameViewer = true
+        policyCurrent = false
+        assertFalse(original.isCurrent())
+        assertNull(create())
+    }
+
+    @Test
+    fun `row retry respects the same transport support as enqueue`() {
+        val file = rec("direct", DownloadState.FAILED).copy(remoteURL = "https://example.test/movie.mp4")
+        val hls = file.copy(remoteURL = "https://example.test/index.M3U8?variant=1")
+        assertTrue(DownloadManager.supportsRowRetry(file))
+        assertFalse(DownloadManager.supportsRowRetry(hls))
+        assertFalse(DownloadManager.supportsRowRetry(hls.copy(state = DownloadState.PAUSED)))
+        assertTrue(DownloadManager.supportsRowRetry(hls.copy(isTorrent = true)))
+        assertFalse(DownloadManager.supportsRowRetry(file.copy(state = DownloadState.DOWNLOADING)))
+    }
+
     private fun rec(
         id: String,
         state: DownloadState = DownloadState.QUEUED,

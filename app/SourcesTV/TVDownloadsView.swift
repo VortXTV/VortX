@@ -16,7 +16,9 @@ struct TVDownloadsView: View {
     @EnvironmentObject private var presenter: PlayerPresenter   // root-replacement player presentation (play-from-local)
     @ObservedObject private var store = DownloadStore.shared
     @State private var downloadLaunchID: UUID?
-    private let manager = DownloadManager.shared
+    private enum RetryFocus: Hashable { case action(UUID), unavailable(UUID) }
+    @FocusState private var retryFocus: RetryFocus?
+    @ObservedObject private var manager = DownloadManager.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
@@ -187,6 +189,12 @@ struct TVDownloadsView: View {
                 .foregroundStyle(Theme.Palette.textTertiary)
                 .lineLimit(2)
         }
+        if let note = manager.retryAction(for: record)?.note {
+            Text(note)
+                .font(Theme.Typography.label)
+                .foregroundStyle(Theme.Palette.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     /// The per-state action bar: Play (completed) / Pause (downloading) / Resume (paused or failed), then a
@@ -200,7 +208,32 @@ struct TVDownloadsView: View {
             case .downloading:
                 actionChip("Pause", "pause.fill") { manager.pause(id: record.id) }
             case .paused, .failed:
-                actionChip("Resume", "arrow.clockwise") { manager.resume(id: record.id) }
+                let retry = manager.retryAction(for: record)
+                Group {
+                    if let action = retry {
+                        actionChip(action.rawValue, "arrow.clockwise") {
+                            manager.perform(action, for: record)
+                        }
+                        .focused($retryFocus, equals: .action(record.id))
+                    } else {
+                        // Keep a harmless focus target in the revoked action's place, next to Delete.
+                        Label("Unavailable", systemImage: "lock.fill")
+                            .font(Theme.Typography.label)
+                            .foregroundStyle(Theme.Palette.textSecondary)
+                            .padding(Theme.Space.sm)
+                            .overlay(Capsule().stroke(Theme.Palette.accent,
+                                                       lineWidth: retryFocus == .unavailable(record.id) ? 3 : 0))
+                            .focusable()
+                            .focused($retryFocus, equals: .unavailable(record.id))
+                    }
+                }
+                .onValueChange(of: retry) { next in
+                    if next == nil, retryFocus == .action(record.id) {
+                        retryFocus = .unavailable(record.id)
+                    } else if next != nil, retryFocus == .unavailable(record.id) {
+                        retryFocus = .action(record.id)
+                    }
+                }
             case .queued:
                 EmptyView()
             }

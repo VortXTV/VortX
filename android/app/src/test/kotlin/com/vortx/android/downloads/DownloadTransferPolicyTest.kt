@@ -15,6 +15,26 @@ import org.junit.Test
 class DownloadTransferPolicyTest {
 
     @Test
+    fun `download actions describe restart without promising byte reuse`() {
+        fun action(part: Long?, tag: String? = null, done: Long = 20L, total: Long = 80L,
+                   state: DownloadState = DownloadState.PAUSED) =
+            DownloadRetryAction.forTransfer(state, done, total, part, tag)
+        assertEquals(DownloadRetryAction.RESTART, action(20))
+        assertEquals(DownloadRetryAction.RESTART, action(20, "W/\"old\""))
+        assertEquals(DownloadRetryAction.RESTART, action(0, "\"old\""))
+        assertEquals(DownloadRetryAction.RESTART, action(20, state = DownloadState.FAILED))
+        assertEquals(DownloadRetryAction.RESUME, action(20, "\"strong\""))
+        assertEquals(DownloadRetryAction.RESUME, action(80))
+        assertEquals(DownloadRetryAction.START, action(0, done = 0))
+        assertEquals(DownloadRetryAction.RETRY, action(0, done = 0, state = DownloadState.FAILED))
+        assertEquals(DownloadRetryAction.RETRY, action(null))
+        assertEquals(null, action(20, state = DownloadState.COMPLETED))
+        assertEquals(null, action(20, state = DownloadState.DOWNLOADING))
+        assertTrue(DownloadRetryAction.RESTART.note.orEmpty().contains("whole file"))
+        assertTrue(DownloadRetryAction.RESUME.note.orEmpty().contains("may"))
+    }
+
+    @Test
     fun `known response length must match the completed file exactly`() {
         assertTrue(DownloadTransferPolicy.hasCompleteLength(declaredBytes = 4_000, actualBytes = 4_000))
         assertFalse(DownloadTransferPolicy.hasCompleteLength(declaredBytes = 4_000, actualBytes = 3_999))
