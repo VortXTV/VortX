@@ -39,7 +39,9 @@ interface NativeItem {
 
 export interface NativePlayOptions {
   item?: NativeItem;
-  onNextEpisode?: () => void;
+  startSeconds?: number;
+  onStarted?: () => void;
+  onNextEpisode?: (isCurrent: () => boolean) => void;
 }
 
 const SEEK_STEP_SECONDS = 10;
@@ -202,17 +204,21 @@ export function releaseNative(): void {
 export async function closeNative(): Promise<void> {
   ++session;
   teardown();
-  await stopTorrent();
+  // The shared host can belong to a web player as soon as stop is queued.
   const host = el("player");
-  if (!host) return;
-  host.innerHTML = "";
-  host.classList.add("hidden");
-  host.setAttribute("aria-hidden", "true");
+  if (host) {
+    host.innerHTML = "";
+    host.classList.add("hidden");
+    host.setAttribute("aria-hidden", "true");
+  }
+  await stopTorrent();
 }
 
 async function togglePause(host: HTMLElement): Promise<void> {
+  const mine = session;
   paused = !paused;
   await setNativePaused(paused);
+  if (mine !== session) return;
   const button = host.querySelector<HTMLButtonElement>('[data-native-action="pause"]');
   if (button) {
     button.textContent = paused ? "Play" : "Pause";
@@ -239,8 +245,10 @@ function keyboardShortcutKey(event: KeyboardEvent): string {
 
 /** A session that stopped on screen keeps one working control: Back, which closes the player. */
 function wireBackOnly(host: HTMLElement): void {
+  const mine = session;
   wiredHost = host;
   host.onclick = (event) => {
+    if (mine !== session) return;
     const action = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-native-action]")?.dataset
       .nativeAction;
     if (action === "close") void closeNative();
@@ -333,18 +341,28 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.classList.remove("hidden");
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
-  wireControls(host, mine, options.onNextEpisode);
+  const admitted = captureProgressAdmission();
+  let started = false;
+  let nextGeneration = mine;
+  let requestedNext = false;
+  const current = () => session === nextGeneration && admitted();
+  const advance = () => {
+    if (!started || requestedNext || !current()) return;
+    requestedNext = true;
+    options.onNextEpisode?.(current);
+  };
+  wireControls(host, mine, options.onNextEpisode ? advance : undefined);
   clockStyle = clockStyleFor();
   renderTime(host);
   renderClock(host);
   scheduleClock(host);
 
   const item = options.item;
-  const admitted = captureProgressAdmission();
   const resume = item ? cwPosition(item.resumeId ?? item.id) : 0;
-  let started = false;
+  const start = options.startSeconds;
   try {
-    started = await playTorrent(stream, resume > 5 ? resume : 0);
+    started = await playTorrent(stream, start !== undefined && Number.isFinite(start) && start > 0
+      ? start : resume > 5 ? resume : 0);
   } catch {
     started = false;
   }
@@ -356,6 +374,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     removeKeyHandler();
     return;
   }
+  if (admitted()) options.onStarted?.();
   setStatus(host, "");
   autoHide = true;
   revealChrome(host);
@@ -382,6 +401,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
         const finished =
           !!progress && progress.durationMs > 0 && progress.positionMs / progress.durationMs >= FINISHED_FRACTION;
         if (status.state === "failed") {
+          ++session; // Retire any other poll or control reply already in flight.
           setStatus(host, "Playback stopped unexpectedly.");
           teardown(); // also shows the overlay again
           wireBackOnly(host); // so Back is in reach and still closes the player
@@ -390,9 +410,11 @@ export async function playNative(stream: Stream, title: string, options: NativeP
         if (item && finished && progress) {
           recordProgress(item, progress.durationMs / 1000, progress.durationMs / 1000, admitted);
         }
-        void closeNative().then(() => {
-          if (finished) options.onNextEpisode?.();
-        });
+        const stopped = closeNative();
+        // A manual Next may still be fetching. Only this session's own idle
+        // transition carries that request over. An explicit close still revokes it.
+        nextGeneration = session;
+        if (finished && !requestedNext) void stopped.then(advance);
       })
       .catch(() => undefined);
   }, STATUS_POLL_MS);

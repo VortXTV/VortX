@@ -116,6 +116,8 @@ let hostEl: HTMLElement | null = null;
 // it, a slower earlier fetch (e.g. episode A) can resolve after a newer one (episode B) and clobber the
 // open episode's streams - so "Watch" would play the wrong episode's source. Latest request wins.
 let streamReqToken = 0;
+// A viewer can act on the page while native playback is stopping, even reopening the very same episode.
+let detailActionToken = 0;
 let dismissBadges: (() => void) | null = null;
 let badgeSizes: ResizeObserver | undefined;
 
@@ -384,7 +386,7 @@ function rememberSourceOutcome(stream: Stream | undefined, outcome: SourceOutcom
 }
 
 /** Fetch streams for a movie or episode id; only the newest request may repaint the surface. */
-async function loadStreams(type: string, id: string): Promise<boolean> {
+async function loadStreams(type: string, id: string, current: () => boolean = () => true): Promise<boolean> {
   if (!state) return false;
   const owner = state;
   const token = ++streamReqToken;
@@ -394,10 +396,11 @@ async function loadStreams(type: string, id: string): Promise<boolean> {
   render();
   const groups = await fetchStreams(addons, type, id);
   if (state !== owner || token !== streamReqToken) return false;
-  state.groups = groups;
+  const accepted = current();
+  state.groups = accepted ? groups : [];
   state.streamsLoading = false;
   render();
-  return true;
+  return accepted;
 }
 
 async function refreshStreams(): Promise<boolean> {
@@ -426,6 +429,7 @@ export async function handleDetailClick(target: EventTarget | null): Promise<boo
   if (!state) return false;
   const hit = actionOf(target);
   if (!hit) return false;
+  ++detailActionToken;
   disarmLinkFocus(); // the viewer chose a control, so a link no longer moves focus
 
   switch (hit.action) {
@@ -570,6 +574,8 @@ function render(): void {
   if (state.sourceListMode) {
     badgeSizes = fitBadges(hostEl);
     if (state.sourceListMode === "viewer") offerBadges(hostEl);
+    // Focus moves from Next to the first held row. Selecting it needs a fresh press.
+    else hostEl.querySelector<HTMLElement>(".streams")?.addEventListener("keydown", blockHeldActivation);
   }
 }
 
@@ -1221,11 +1227,25 @@ async function playStream(stream: Stream, how: PlayHow = "viewer"): Promise<void
   if (isDesktop() && isTorrent(stream)) {
     // One player at a time: the native session takes over the host from a running in-page player.
     if (isPlayerOpen()) closePlayer();
-    // The native player reports no first frame here, so its start is what the next episode follows.
-    if (owner && groupsAtPlay) learnWatched(owner, groupsAtPlay, stream, { kind: "played" }, how === "viewer");
     const native = episode ? nextEpisode(episode) : null;
-    const nativeMeta = state?.meta;
+    const nativeMeta = owner?.meta;
+    const token = currentPlayToken();
+    const action = detailActionToken;
+    const ownsSelection = () => action === detailActionToken && owner?.openEpisode === (episode ?? null);
+    const { id: profileID, nativeBinding, badgeAccount } = activeProfile();
+    const ownsProfile = () => {
+      const now = activeProfile();
+      return now.id === profileID && now.nativeBinding === nativeBinding && now.badgeAccount === badgeAccount &&
+        !now.restricted && !now.kids;
+    };
     await playNative(stream, title, {
+      startSeconds: how === "viewer" ? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
+      onStarted: () => {
+        // Native playback has no first-frame event. A rejected start must not re-anchor the binge.
+        if (owner && groupsAtPlay && ownsSelection() && token === currentPlayToken() && ownsProfile()) {
+          learnWatched(owner, groupsAtPlay, stream, { kind: "played" }, how === "viewer");
+        }
+      },
       item: nativeMeta
         ? {
             id: nativeMeta.id,
@@ -1235,7 +1255,9 @@ async function playStream(stream: Stream, how: PlayHow = "viewer"): Promise<void
             resumeId: episode?.id ?? nativeMeta.id,
           }
         : undefined,
-      onNextEpisode: native ? () => void playEpisodeById(native.id) : undefined,
+      onNextEpisode: native && owner ? (current) => {
+        if (ownsSelection()) void playEpisodeById(native.id, owner, token, () => current() && ownsProfile());
+      } : undefined,
     });
     return;
   }
@@ -1385,9 +1407,9 @@ function usePreparedStreams(owner: DetailState, episodeId: string): boolean {
 
 /** Load `episodeId`'s sources, waiting for a lookup the player's ask already has out instead of asking again (and
  *  asking afresh if it found nothing). Only the newest request may repaint the page, as loadStreams. */
-async function loadEpisodeStreams(owner: DetailState, episodeId: string): Promise<boolean> {
+async function loadEpisodeStreams(owner: DetailState, episodeId: string, current: () => boolean): Promise<boolean> {
   const lookup = owner.preparing?.episodeId === episodeId ? owner.preparing.promise : null;
-  if (!lookup) return loadStreams(owner.type, episodeId);
+  if (!lookup) return loadStreams(owner.type, episodeId, current);
   const token = ++streamReqToken;
   owner.streamsLoading = true;
   owner.sourcePage = 0;
@@ -1395,7 +1417,13 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string): Promis
   render();
   const groups = await lookup;
   if (state !== owner || token !== streamReqToken) return false;
-  if (!groups?.some((group) => group.streams.length > 0)) return loadStreams(owner.type, episodeId);
+  if (!current()) {
+    owner.prepared = null;
+    owner.streamsLoading = false;
+    render();
+    return false;
+  }
+  if (!groups?.some((group) => group.streams.length > 0)) return loadStreams(owner.type, episodeId, current);
   owner.prepared = null;
   owner.groups = groups;
   owner.streamsLoading = false;
@@ -1406,13 +1434,23 @@ async function loadEpisodeStreams(owner: DetailState, episodeId: string): Promis
 /** Start the open episode on its own: the binge pick (see bingePick). With sources but none as good as the one
  *  watched, nothing starts: the player gives way to the episode's sources and a note, focus (the TV remote's too)
  *  lands on the first source, and the note is read out once. With no sources at all the page shows that as usual. */
-async function playNextPick(owner: DetailState): Promise<void> {
+async function playNextPick(owner: DetailState, fromNative: boolean): Promise<void> {
   if (state !== owner) return;
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
   const ranked = rankedFiltered();
-  const top = bingePick(ranked, owner.watched, preferredQuality, sourceOrder, releases(), preferKeywords);
+  // A web play can request Next before its first frame. Only a confirmed native start
+  // authorises automatic torrent continuation on the same add-on and release.
+  const { watched } = owner;
+  const eligible = ranked.map((group) => ({
+    ...group,
+    streams: group.streams.filter((stream) => !isTorrent(stream) ||
+      (fromNative && watched?.p2p && watched.base === group.base &&
+        typeof watched.release === "string" && watched.release.trim().length > 0 &&
+        stream.behaviorHints?.bingeGroup === watched.release)),
+  }));
+  const top = bingePick(eligible, watched, preferredQuality, sourceOrder, releases(), preferKeywords);
   if (top) return playStream(top, "binge");
-  if (!owner.watched || streamCount(ranked) === 0) return;
+  if (streamCount(ranked) === 0) return;
   closePlayer();
   owner.bingeHeld = true;
   owner.sourceListMode = "held";
@@ -1480,8 +1518,9 @@ function removePageStatus(): void {
 
 /** Open an episode by id and play it on its own (the player's Next Episode action and its end of episode). Mirrors
  *  openEpisode's state setup; prepared sources start it in the same turn, keeping the press's gesture. */
-async function playEpisodeById(videoId: string, owner = state, token = currentPlayToken()): Promise<void> {
-  if (!owner?.meta || state !== owner || token !== currentPlayToken()) return;
+async function playEpisodeById(videoId: string, owner: DetailState, token: number, nativeCurrent?: () => boolean): Promise<void> {
+  const current = () => state === owner && token === currentPlayToken() && (nativeCurrent?.() ?? true);
+  if (!owner.meta || !current()) return;
   const episode = owner.meta?.videos?.find((v) => v.id === videoId);
   if (!episode) return;
   // Rolling on is not a press of Play: reaching the linked episode this way spends its offer without the time.
@@ -1495,11 +1534,11 @@ async function playEpisodeById(videoId: string, owner = state, token = currentPl
   resetListSession(owner);
   if (!usePreparedStreams(owner, episode.id)) {
     render();
-    if (!await loadEpisodeStreams(owner, episode.id)) return;
+    if (!await loadEpisodeStreams(owner, episode.id, current)) return;
   }
   // Closing or replacing the player cancels autoplay even when the episode page stayed open.
-  if (token !== currentPlayToken() || owner.openEpisode !== episode) return;
-  await playNextPick(owner);
+  if (owner.openEpisode !== episode || !current()) return;
+  await playNextPick(owner, nativeCurrent !== undefined);
 }
 
 async function playBest(): Promise<boolean> {
