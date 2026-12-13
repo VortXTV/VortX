@@ -749,7 +749,8 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func retryAction(for record: DownloadRecord) -> DownloadRetryAction? {
-        guard record.state == .paused || record.state == .failed, mayTransfer(record) else { return nil }
+        guard record.state == .paused || record.state == .failed, mayTransfer(record),
+              !NativeDownloadOwner.isPersonalFile(record.remoteURL) else { return nil }
         if record.remoteURL == Self.nativeSourceMarker,
            nativeSources[record.id]?.lease.isClosed != false || nativeSources[record.id]?.owner.isCurrent != true {
             return nil

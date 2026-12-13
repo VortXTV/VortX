@@ -113,7 +113,7 @@ enum AppleNativeDownloadLeaseTests {
                            "private func boundaryPlan(", "private func disown(", "private func forgetAddress(",
                            "private func boundaryItem(", "private func mayTransfer(", "private func awaitsReconnection(", "private func admitAfterBoundary(",
                            "private var credentialOwnerAccountID:", "private func credentialOwnerDidChange(", "private func resumeHeld(",
-                           "private func recoveryCandidate(", "private func reconnectRecordID(",
+                           "func retryAction(for record:", "private func recoveryCandidate(", "private func reconnectRecordID(",
                            "private func reconcileByteTasks(", "private func reconcileStuckDownloading(",
                            "private func discardUnrecordedFile(",
                            "private func retryDownloadsAwaitingUnlock("] {
@@ -647,7 +647,16 @@ func makeLease(owner: Owner = Owner(), monitor: Bool = false) -> UsenetNodeClien
             else { paused.queuedSignedOut = true }
             paused.state = .paused
             manager.store.upsert(paused)
+            var signed = paused
+            signed.remoteURL = "https://invalid.example/file.mp4?api_key=unrelated"
+            check("a paused ordinary signed file can still start", manager.retryAction(for: signed) == .start)
+            check("a paused personal server file cannot offer a start", manager.retryAction(for: paused) == nil)
             manager.resume(id: paused.id)
+            signed.state = .failed
+            check("a failed ordinary signed file can still retry", manager.retryAction(for: signed) == .retry)
+            if let failed = manager.store.record(id: paused.id) {
+                check("a failed personal server file cannot offer a retry", manager.retryAction(for: failed) == nil)
+            }
             check("legacy personal row cannot resume on a playback grant",
                   manager.store.record(id: paused.id)?.state == .failed &&
                   manager.foregroundSession.requests.count + manager.backgroundSession.requests.count == count)
