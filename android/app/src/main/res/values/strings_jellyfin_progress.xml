@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="jf_progress_title">Jellyfin progress</string>
+    <string name="jf_progress_check">Check Jellyfin progress</string>
+    <string name="jf_progress_read_only">VortX only reads Jellyfin progress</string>
+    <string name="jf_progress_keep">Keep my current position</string>
+    <string name="jf_progress_local">VortX %1$s · Started at %2$s</string>
+    <string name="jf_progress_loading">Checking this file on Jellyfin…</string>
+    <string name="jf_progress_unavailable">Could not verify progress for this file</string>
+    <string name="jf_progress_watched">Watched on Jellyfin</string>
+    <string name="jf_progress_unwatched">Unwatched on Jellyfin</string>
+    <string name="jf_progress_last_played">Last played %1$s</string>
+    <string name="jf_progress_use">Use Jellyfin position · %1$s</string>
+    <string name="jf_progress_back">This will rewind playback</string>
+    <string name="jf_progress_forward">This will move playback forward</string>
+    <string name="jf_progress_same">Already at the Jellyfin position</string>
+    <string name="jf_progress_no_position">No usable position on Jellyfin</string>
+    <string name="jf_progress_history">Your VortX history and Trakt settings still apply.</string>
+</resources>
