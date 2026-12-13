@@ -386,3 +386,364 @@ test("Escape or the TV remote's Back cancels a running countdown before it close
   playFor(10, again);
   assert.equal(again.currentTime, 50);
 });
+
+// Scrubbing through the real player, including key routing, focus, callbacks and source replacement.
+const release = key => dom.document.body.dispatchEvent(new FakeEvent("keyup", { key, code: key, bubbles: true }));
+const tap = key => { press(key); release(key); };
+function movePointer(type, x, opts) {
+  $("pl-seek").dispatchEvent(new FakeEvent(type, {
+    bubbles: true, pointerId: 2, button: 0, isPrimary: true, clientX: x, ...opts,
+  }));
+}
+function watchSeeks(media) {
+  let position = media.currentTime;
+  const writes = [];
+  Object.defineProperty(media, "currentTime", {
+    get: () => position,
+    set: t => { writes.push(t); position = t; },
+  });
+  return writes;
+}
+
+test("scrub reversal uses local chapter cues, then the known segment, and commits once at pointer up", async () => {
+  const v = await playEpisode("scrub", { segments: [INTRO] });
+  const writes = watchSeeks(v);
+  const chapters = [{ startTime: 1190, endTime: 1210, text: "<img src=untrusted> Finale" }];
+  v.textTracks = [{ kind: "chapters", mode: "hidden", cues: chapters }];
+  movePointer("pointerdown", 15);
+  movePointer("pointermove", 80);
+  assert.deepEqual(writes, []);
+  assert.match($("pl-tip").textContent, /20:00.*Finale/);
+  assert.equal($("pl-tip").querySelector("img"), null);
+  assert.equal($("pl-seek").getAttribute("aria-valuenow"), "1200");
+  assert.match($("pl-seek").getAttribute("aria-valuetext"), /Preview.*20:00/);
+  movePointer("pointermove", 4);
+  v.dispatchEvent(new FakeEvent("progress"));
+  v.dispatchEvent(new FakeEvent("timeupdate"));
+  assert.equal($("pl-played").style.width, "4%");
+  assert.match($("pl-tip").textContent, /1:00.*Intro/);
+  assert.doesNotMatch($("pl-tip").textContent, /Finale/);
+  assert.deepEqual(writes, []);
+  movePointer("pointerup", 6);
+  movePointer("pointerup", 55);
+  assert.deepEqual(writes, [90]);
+  assert.equal($("pl-seek").getAttribute("aria-valuenow"), "90");
+  assert.doesNotMatch($("pl-seek").getAttribute("aria-valuetext"), /Preview/);
+});
+
+test("a disabled or unavailable chapter track is untouched and plain time still works", async () => {
+  const v = await playEpisode("time only");
+  const writes = watchSeeks(v);
+  const track = { kind: "chapters", mode: "disabled", get cues() { assert.fail("no track load"); } };
+  v.textTracks = [track];
+  movePointer("pointerdown", 56);
+  assert.equal($("pl-tip").textContent, "14:00");
+  assert.equal(track.mode, "disabled");
+  movePointer("pointerup", 222);
+  assert.deepEqual(writes, [1500]);
+  movePointer("pointerdown", 52);
+  movePointer("pointerup", -50);
+  assert.deepEqual(writes, [1500, 0]);
+});
+
+for (const [reason, retire] of Object.entries({
+  cancel: () => movePointer("pointercancel", 50),
+  "capture loss": () => movePointer("lostpointercapture", 50),
+  blur: () => window.dispatchEvent(new Event("blur")),
+  hidden: () => document.dispatchEvent(new FakeEvent("visibilitychange")),
+  Escape: () => press("Escape"),
+  "open menu": () => $("pl-settings-btn").click(),
+  "media replacement": v => v.dispatchEvent(new FakeEvent("emptied")),
+})) {
+  test("scrub " + reason + " restores the actual time and ignores the released pointer", async () => {
+    const v = await playEpisode("cancel");
+    const writes = watchSeeks(v);
+    movePointer("pointerdown", 70);
+    movePointer("pointermove", 80);
+    retire(v);
+    assert.equal(player.isPlayerOpen(), true);
+    movePointer("pointerup", 99);
+    assert.deepEqual(writes, []);
+    assert.equal($("pl-seek").getAttribute("aria-valuenow"), "600");
+    assert.equal($("pl-handle").style.left, "40%");
+  });
+}
+
+test("scrubbing rejects a different pointer, a non-primary press, failed capture and unknown duration", async () => {
+  const v = await playEpisode("pointer");
+  const writes = watchSeeks(v);
+  movePointer("pointerdown", 90, { isPrimary: false });
+  movePointer("pointerup", 95);
+  movePointer("pointerdown", 10);
+  movePointer("pointermove", 55, { pointerId: 7 });
+  movePointer("pointerup", 55, { pointerId: 7 });
+  assert.equal($("pl-seek").getAttribute("aria-valuenow"), "150");
+  assert.deepEqual(writes, []);
+  movePointer("pointerup", 11);
+  $("pl-seek").setPointerCapture = () => { throw Error("gone"); };
+  movePointer("pointerdown", 33);
+  movePointer("pointerup", 65);
+  v.duration = Infinity;
+  movePointer("pointerdown", 99);
+  movePointer("pointerup", 99);
+  tap("ArrowRight");
+  assert.deepEqual(writes, [165]);
+});
+
+test("three quick seek taps show the configured target and settle exactly once, stale timers do nothing", async () => {
+  updateSettings({ skipStep: 15 });
+  const v = await playEpisode("taps");
+  const writes = watchSeeks(v);
+  $("pl-seek").focus();
+  tap("ArrowRight");
+  assert.deepEqual(writes, []);
+  const stale = [...timers.values()].find(t => t.ms === 200).fn;
+  tap("ArrowRight");
+  tap("ArrowRight");
+  assert.equal($("pl-seek").getAttribute("aria-valuenow"), "645");
+  stale();
+  assert.deepEqual(writes, []);
+  assert.equal(waiting(200), 1);
+  fire(200);
+  assert.deepEqual(writes, [645]);
+  tap("ArrowLeft");
+  fire(200);
+  assert.deepEqual(writes, [645, 630]);
+  tap("j");
+  fire(200);
+  assert.deepEqual(writes, [645, 630, 620]);
+  updateSettings({ skipStep: 10 });
+});
+
+test("a long hold accelerates without seeking until release and a reversal resets acceleration", async () => {
+  updateSettings({ skipStep: 10 });
+  const v = await playEpisode("hold");
+  const writes = watchSeeks(v);
+  press("ArrowRight");
+  for (let i = 0; i < 8; i++) document.body.dispatchEvent(keydown("ArrowRight", { repeat: true }));
+  assert.deepEqual(writes, []);
+  const target = Number($("pl-seek").getAttribute("aria-valuenow"));
+  assert.ok(target > 690 && target < 1500);
+  press("ArrowLeft");
+  release("ArrowRight");
+  assert.equal(waiting(200), 0);
+  release("ArrowLeft");
+  fire(200);
+  assert.deepEqual(writes, [target - 10]);
+  for (let i = 0; i < 50; i++) tap("ArrowRight");
+  fire(200);
+  assert.equal(writes.length, 2);
+  assert.ok(writes[1] <= 1500);
+});
+
+test("release after a held arrow commits once and a stray repeat cannot start a new seek", async () => {
+  const v = await playEpisode("release");
+  const writes = watchSeeks(v);
+  press("ArrowLeft");
+  for (let i = 0; i < 60; i++) document.body.dispatchEvent(keydown("ArrowLeft", { repeat: true }));
+  release("ArrowLeft");
+  assert.deepEqual(writes, [0]);
+  document.body.dispatchEvent(keydown("ArrowLeft", { repeat: true }));
+  release("ArrowLeft");
+  assert.equal(waiting(200), 0);
+  assert.deepEqual(writes, [0]);
+});
+
+for (const [reason, retire] of Object.entries({
+  blur: () => window.dispatchEvent(new Event("blur")),
+  menu: () => { $("pl-subs-btn").click(); $("pl-subs-btn").click(); },
+  "lost focus": () => $("pl-vol").dispatchEvent(new FakeEvent("focusin", { bubbles: true })),
+  Escape: () => press("Escape"),
+  "other interaction": () => $("pl-play").click(),
+  "stale source": () => player.close(),
+})) {
+  test("a queued seek is retired on " + reason + " even if its old callback arrives", async () => {
+    const v = await playEpisode("queued");
+    const writes = watchSeeks(v);
+    tap("ArrowRight");
+    const late = [...timers.values()].find(t => t.ms === 200).fn;
+    retire();
+    late();
+    assert.equal(waiting(200), 0);
+    assert.deepEqual(writes, []);
+  });
+}
+
+test("a stale owner or replacement source cannot receive a pending key or the old pointer", async () => {
+  let current = true;
+  const continuity = { current: () => current, automatic: () => true, minimumHeight: null, minimumFloor: null,
+    measured() {}, choose() {}, audioChanged() {} };
+  await player.play("https://media.test/old.mp4", "old", { continuity });
+  const old = video();
+  const first = watchSeeks(old);
+  tap("ArrowRight");
+  current = false;
+  fire(200);
+  assert.deepEqual(first, []);
+  current = true;
+  const rail = $("pl-seek");
+  movePointer("pointerdown", 30);
+  await playEpisode("new");
+  const replacement = watchSeeks(video());
+  rail.dispatchEvent(new FakeEvent("pointerup", { pointerId: 2, clientX: 33 }));
+  document.body.dispatchEvent(keydown("ArrowRight", { repeat: true }));
+  release("ArrowRight");
+  assert.deepEqual(first, []);
+  assert.deepEqual(replacement, []);
+});
+
+test("inaccessible chapters and data-saving mode stay on time-only feedback without any new requests", async () => {
+  const v = await playEpisode("unknown chapter");
+  const writes = watchSeeks(v);
+  const before = globalThis.fetch;
+  const previous = Object.getOwnPropertyDescriptor(navigator, "connection");
+  const requests = [];
+  Object.defineProperty(navigator, "connection", { configurable: true, value: { saveData: true } });
+  globalThis.fetch = (...args) => { requests.push(args); return Promise.reject(new Error("unexpected request")); };
+  try {
+    v.textTracks = [{ kind: "chapters", mode: "hidden", get cues() { throw Error("not available"); } }];
+    movePointer("pointerdown", 10);
+    movePointer("pointermove", 20);
+    assert.equal($("pl-tip").textContent, "5:00");
+    movePointer("pointerup", 30);
+    assert.deepEqual(writes, [450]);
+    assert.deepEqual(requests, []);
+  } finally {
+    globalThis.fetch = before;
+    if (previous) Object.defineProperty(navigator, "connection", previous);
+    else delete navigator.connection;
+  }
+});
+
+test("a timeline that becomes live clears its pending destination and accessible value", async () => {
+  const v = await playEpisode("live");
+  const writes = watchSeeks(v);
+  movePointer("pointerdown", 40);
+  v.duration = Infinity;
+  v.dispatchEvent(new FakeEvent("durationchange"));
+  movePointer("pointerup", 66);
+  assert.deepEqual(writes, []);
+  assert.equal($("pl-seek").getAttribute("aria-valuenow"), "0");
+  assert.doesNotMatch($("pl-seek").getAttribute("aria-valuetext") ?? "", /Preview/);
+});
+
+test("slow drags stay visible, page loss and same-element media changes cannot apply an old target", async () => {
+  const v = await playEpisode("slow");
+  const writes = watchSeeks(v);
+  movePointer("pointerdown", 87);
+  if (waiting(3000)) fire(3000);
+  assert.equal($("pl-stage").classList.contains("pl-hidden"), false);
+  window.dispatchEvent(new Event("pagehide"));
+  movePointer("pointerup", 22);
+  tap("ArrowLeft");
+  v.src = "https://media.test/replaced.mp4";
+  fire(200);
+  movePointer("pointerdown", 22);
+  v.src = "https://media.test/different.mp4";
+  movePointer("pointerup", 23);
+  assert.deepEqual(writes, []);
+});
+
+test("TV activation hands its launcher focus to the player and returns it only on close", async () => {
+  const opener = document.body.appendChild(document.createElement("button"));
+  let opened;
+  let launches = 0;
+  opener.addEventListener("click", () => { launches++; opened = playEpisode("remote"); });
+  opener.focus();
+  document.activeElement.click(); // tvnav handles OK by clicking the focused launcher
+  const v = await opened;
+  const writes = watchSeeks(v);
+  assert.ok(document.activeElement === $("pl-stage"), "the launch button cannot receive Enter through the overlay");
+  assert.equal(document.activeElement.tabIndex, -1);
+  for (const key of ["ArrowRight", "j", "l"]) {
+    const event = keydown(key);
+    document.activeElement.dispatchEvent(event);
+    assert.equal(event.defaultPrevented, true);
+    document.activeElement.dispatchEvent(new FakeEvent("keyup", { key, bubbles: true }));
+    fire(200);
+  }
+  assert.deepEqual(writes, [610, 600, 610]);
+  for (const control of [$("pl-play"), $("pl-vol")]) {
+    control.focus();
+    for (const key of ["ArrowRight", "Enter", "j"]) {
+      const event = keydown(key);
+      document.activeElement.dispatchEvent(event);
+      assert.equal(event.defaultPrevented, false);
+      release(key);
+    }
+    assert.equal(waiting(200), 0);
+  }
+  assert.equal(launches, 1);
+  await playEpisode("replacement");
+  assert.ok(document.activeElement === $("pl-stage"));
+  press("Escape");
+  assert.ok(document.activeElement === opener);
+  opener.remove();
+});
+
+for (const reason of ["removed", "hidden", "disabled", "other focus", "retired owner"]) {
+  test("closing the player ignores its old launcher after " + reason, async () => {
+    const opener = document.body.appendChild(document.createElement("button"));
+    opener.focus();
+    let current = true;
+    await player.play("https://media.test/retire.mp4", "retire", {
+      continuity: { current: () => current, automatic: () => true, minimumHeight: null, minimumFloor: null },
+    });
+    assert.ok(host.contains(document.activeElement));
+    if (reason === "retired owner") current = false;
+    if (reason === "removed") opener.remove();
+    if (reason === "hidden") opener.setAttribute("aria-hidden", "true");
+    if (reason === "disabled") opener.setAttribute("disabled", "");
+    if (reason === "other focus") document.body.focus();
+    let restored = false;
+    opener.focus = () => { restored = true; };
+    player.close();
+    assert.equal(restored, false);
+    opener.remove();
+  });
+}
+
+test("legacy TV array-like tracks still provide local chapter names", async () => {
+  const v = await playEpisode("legacy");
+  v.textTracks = { length: 1, 0: { kind: "chapters", mode: "hidden",
+    cues: [{ startTime: 0, endTime: v.duration, text: "Act one" }] } };
+  tap("ArrowRight");
+  assert.match($("pl-tip").textContent, /Act one/);
+  fire(200);
+  assert.equal(v.currentTime, 610);
+});
+
+test("remotes without key codes announce their target and cancel when the page goes away", async () => {
+  const v = await playEpisode("remote");
+  const writes = watchSeeks(v);
+  const arrow = keydown("ArrowRight", { code: "" });
+  document.activeElement.dispatchEvent(arrow);
+  assert.equal(arrow.defaultPrevented, true);
+  assert.match($("pl-seek-status").textContent, /Preview 10:10/);
+  release("ArrowRight");
+  window.dispatchEvent(new Event("pagehide"));
+  assert.equal(waiting(200), 0);
+  assert.equal($("pl-seek-status").textContent, "");
+  assert.deepEqual(writes, []);
+});
+
+test("a long drag keeps automatic skips paused and never leaves a skip action for an expired segment", async () => {
+  const v = await intoIntro();
+  movePointer("pointerdown", 80);
+  playFor(6, v);
+  assert.equal(v.currentTime, 46);
+  v.currentTime = 91;
+  v.dispatchEvent(new FakeEvent("timeupdate"));
+  assert.equal($("pl-skipseg").hidden, true);
+  movePointer("pointercancel", 80);
+  assert.equal(v.currentTime, 91);
+});
+
+test("direct skip buttons remain immediate and a pending tap cannot add a second jump", async () => {
+  const v = await playEpisode("button");
+  const writes = watchSeeks(v);
+  tap("ArrowLeft");
+  $("pl-ff").click();
+  assert.deepEqual(writes, [610]);
+  assert.equal(waiting(200), 0);
+});
