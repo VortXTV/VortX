@@ -90,7 +90,8 @@ internal class MediaServerSelection(
         val lease = MediaServerPlayback("vortx-server://media/${UUID.randomUUID()}", target, auth, active, refusal, calls,
             kind = config.kind, editionHandle = editionDigest,
             segmentReader = ServerSegmentReader.forSelection(config, hit, calls),
-            progressTarget = JellyfinProgressTarget.forSelection(config, hit))
+            progressTarget = JellyfinProgressTarget.forSelection(config, hit),
+            plexPartId = hit.partId.takeIf { config.kind == MediaServerKind.PLEX && hit.editionId != null })
         return Playable(lease.handle, source.title,
             isDolbyVision = StreamRanking.isDolbyVision(source), isAtmos = StreamRanking.isAtmos(source),
             playbackLease = lease, providerAdmission = lease::active)

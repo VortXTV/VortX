@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.vortx.android.mediaserver.LibraryRequestLimited
 import com.vortx.android.mediaserver.ServerLibrary
 import com.vortx.android.mediaserver.ServerPage
 import com.vortx.android.mediaserver.ServerRow
@@ -63,7 +64,7 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
     val here = location
     var refresh by remember(here) { mutableStateOf(0) }
     var page by remember(here, refresh) { mutableStateOf<ServerPage?>(null) }
-    var failed by remember(here, refresh) { mutableStateOf(false) }
+    var failure by remember(here, refresh) { mutableStateOf<String?>(null) }
     val shelf = here.shelves[here.selected]
     fun back() {
         val parent = here.parent
@@ -76,8 +77,10 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
             if (location === here && library.current()) page = result
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: LibraryRequestLimited) {
+            failure = "The server received too many requests. Wait before refreshing this page."
         } catch (_: Exception) {
-            failed = true
+            failure = "Couldn’t read this page. Check the server and refresh."
         }
     }
     // Expire finished programmes locally. Only a viewer action may request another TV page.
@@ -101,7 +104,7 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
                     IconButton(onClick = ::back) { Icon(VortXIcons.back, contentDescription = "Back") }
                 },
                 actions = {
-                    IconButton(onClick = { refresh++ }, enabled = failed || page != null) {
+                    IconButton(onClick = { refresh++ }, enabled = failure != null || page != null) {
                         Icon(VortXIcons.refresh, contentDescription = "Refresh this page")
                     }
                 },
@@ -143,7 +146,7 @@ internal fun ServerLibraryScreen(name: String, library: ServerLibrary, onBack: (
                 }
             }
             when {
-                failed -> Text("Couldn’t read this page. Check the server and refresh.", style = VortXTheme.type.body)
+                failure != null -> Text(failure.orEmpty(), style = VortXTheme.type.body)
                 result == null -> CircularProgressIndicator(color = colors.accent)
                 visibleRows.isEmpty() -> Text(result.emptyMessage, style = VortXTheme.type.body)
                 else -> key(here, refresh) {

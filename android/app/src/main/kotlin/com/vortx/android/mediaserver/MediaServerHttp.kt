@@ -18,6 +18,7 @@ internal class MediaServerHttp(
     private val calls: Call.Factory = client,
     private val homeCurrent: (() -> Boolean)? = null,
     private val homeRefused: ((Int) -> Unit)? = null,
+    private val signInCurrent: (() -> Boolean)? = null,
 ) {
     companion object {
         const val HOME_NETWORK_FAILURE = -1
@@ -40,7 +41,14 @@ internal class MediaServerHttp(
                 currentCoroutineContext().ensureActive()
                 check(libraryCurrent?.invoke() != false && homeCurrent?.invoke() != false) { "Library changed" }
             }
+            suspend fun checkSignIn() {
+                if (signInCurrent == null) return
+                currentCoroutineContext().ensureActive()
+                if (!signInCurrent()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
+            }
+            checkSignIn()
             call.execute().use {
+                checkSignIn()
                 // Report at headers. Cancellation can discard the return from withContext.
                 if (it.code == 401 || it.code == 403) homeRefused?.invoke(it.code)
                 if (!it.isSuccessful) return@withContext IntegrationsHttp.Response(it.code, "")
@@ -83,16 +91,18 @@ internal fun requireServerAccess(status: Int) {
     when (status) {
         401 -> throw MediaServerProviderException.AuthFailed
         403 -> throw MediaServerProviderException.Denied
+        429 -> throw MediaServerProviderException.ProviderError("Too many requests. Wait before trying again.")
     }
 }
 
 /** Only a complete, explicitly restrictive server policy can establish a device-specific refusal. */
 internal fun deviceExcluded(user: JSONObject, device: String): Boolean {
     val policy = user.optJSONObject("Policy") ?: return false
+    if (policy.has("IsAdministrator") && policy.opt("IsAdministrator") != false) return false
     if (policy.opt("EnableAllDevices") != false) return false
     val devices = policy.optJSONArray("EnabledDevices") ?: return false
     return (0 until devices.length()).all {
         val allowed = devices.opt(it) as? String ?: return false
-        allowed.isNotBlank() && allowed != device
+        allowed.isNotBlank() && !allowed.equals(device, ignoreCase = true)
     }
 }

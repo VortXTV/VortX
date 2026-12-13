@@ -25,6 +25,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
+/** Same-profile changes to PIN, Kids or picker access can revoke settings without retiring playback. */
+internal class ServerSettingsViewer(val owner: PlaybackOwnerToken, private val profile: Any) {
+    fun current() = matches(MediaServerRepository.viewer(), ProfileStore.sharedOrNull()?.preparedPlaybackAccess)
+    fun matches(liveOwner: PlaybackOwnerToken?, liveProfile: Any?) =
+        owner.isActive && liveOwner === owner && liveProfile === profile
+}
+
 /// The single facade the app talks to for personal media servers (Plex / Jellyfin / Emby). It is the Android
 /// fusion of the Apple `MediaServerStore` (the connected-servers record + Keychain tokens) and
 /// `MediaServerCoordinator` (build providers, fan a lookup out across servers), plus the `MediaServerSource`
@@ -203,13 +210,13 @@ object MediaServerRepository {
     /// Record a freshly-connected server: stash its token (+ the Plex account token) in the encrypted store,
     /// prepend the metadata, persist, and rebuild the providers. Idempotent by id.
     internal fun add(
-        expectedViewer: PlaybackOwnerToken,
+        expectedViewer: ServerSettingsViewer,
         record: MediaServerRecord,
         token: String,
         plexAccountToken: String? = null,
     ): MediaServerAddResult =
         synchronized(this) {
-            if (viewer() !== expectedViewer) return@synchronized MediaServerAddResult.NOT_CONNECTED
+            if (!expectedViewer.current()) return@synchronized MediaServerAddResult.NOT_CONNECTED
             if (token.isBlank()) return@synchronized MediaServerAddResult.NOT_CONNECTED
             val store = tokenStore ?: return@synchronized MediaServerAddResult.NOT_CONNECTED
             val current = confirmedMetadata()
@@ -283,8 +290,8 @@ object MediaServerRepository {
         }
 
     /// Forget a server: drop its token and metadata, persist, rebuild the providers.
-    internal fun remove(id: UUID, expectedViewer: PlaybackOwnerToken): MediaServerRemovalResult = synchronized(this) {
-        if (viewer() !== expectedViewer || records.none { it.id == id }) return@synchronized MediaServerRemovalResult.UNCHANGED
+    internal fun remove(id: UUID, expectedViewer: ServerSettingsViewer): MediaServerRemovalResult = synchronized(this) {
+        if (!expectedViewer.current() || records.none { it.id == id }) return@synchronized MediaServerRemovalResult.UNCHANGED
         val store = tokenStore ?: return@synchronized MediaServerRemovalResult.UNCHANGED
         val current = confirmedMetadata()
             ?: return@synchronized MediaServerRemovalResult.UNCHANGED
@@ -388,8 +395,9 @@ object MediaServerRepository {
 
     /// A late denial must not revoke a replacement login. Discard only this server's rows.
     /// A 403 is an access decision, never sufficient proof of device exclusion or login expiry.
-    internal fun refused(id: UUID, generation: Long, viewer: PlaybackOwnerToken, status: Int) = synchronized(this) {
-        if (this.viewer() !== viewer || generation != catalogState.generation ||
+    internal fun refused(id: UUID, generation: Long, viewer: PlaybackOwnerToken, status: Int,
+                         settings: ServerSettingsViewer? = null) = synchronized(this) {
+        if (settings?.current() == false || this.viewer() !== viewer || generation != catalogState.generation ||
             id !in providerState.activeIds || status != 401 && status != 403) return@synchronized
         _refused.value += id to status
         if (status == 401) markNeedsReauth(id)

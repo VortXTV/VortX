@@ -169,7 +169,7 @@ internal fun serverSignInMessage(error: Exception, password: Boolean = false): S
     MediaServerAuthException.TimedOut -> "Approval timed out. Start again to request a new code."
     is MediaServerAuthException.Network -> "Could not reach the server. Check your connection."
     is MediaServerAuthException.Http -> when (error.status) {
-        401 -> if (password) "Sign-in failed. Check your username and password."
+        401 -> if (password) "Sign-in failed. Check your username, password and account access."
                else "The server rejected this sign-in. Start again."
         403 -> "Access denied. Ask the server administrator to check your permissions."
         429 -> "Too many requests. Wait before trying again."
@@ -181,7 +181,7 @@ internal fun serverSignInMessage(error: Exception, password: Boolean = false): S
 /// Typed failures surfaced by the connect flows, mapping the documented HTTP statuses + transport/decode
 /// faults, so the settings screen can show a real message. Mirrors the Apple `MediaServerAuthError`.
 sealed class MediaServerAuthException(message: String) : Exception(message) {
-    data object DeviceDenied : MediaServerAuthException("This device is not approved. Ask your server administrator to allow it.")
+    data object DeviceDenied : MediaServerAuthException("Ask your server administrator to check this device’s approval in the account settings.")
     data object BadUrl : MediaServerAuthException("That server address does not look valid.")
     data object TimedOut : MediaServerAuthException("Timed out waiting for you to authorize.")
     data object Cancelled : MediaServerAuthException("Cancelled.")
@@ -227,7 +227,6 @@ object MediaServerResolve {
     }
 }
 
-/// `org.json` returns 0 for a missing int/long; these treat absent/null as null so a real 0 is never
+/// `org.json` returns 0 for a missing int. Treat absent/null as null so a real 0 is never
 /// confused with "not reported" (matters for size / episode index). Shared by every client.
 internal fun JSONObject.optIntOrNull(key: String): Int? = if (has(key) && !isNull(key)) optInt(key) else null
-internal fun JSONObject.optLongOrNull(key: String): Long? = if (has(key) && !isNull(key)) optLong(key) else null
