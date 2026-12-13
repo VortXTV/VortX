@@ -8419,7 +8419,11 @@ struct iOSSourceList: View {
             }
         }
         .id("cinema-source-list")
-        .modifier(SourceBadgeScope(rows: plan.shown, playback: isSuspended))
+        .modifier(SourceBadgeScope(rows: plan.shown, playback: isSuspended) {
+            guard let group = plan.groups.first(where: { !$0.rows.isEmpty && !collapsed.contains($0.group.id) }),
+                  let stream = group.rows.first?.stream else { return nil }
+            return StreamRanking.displayedRowFacts(stream, debridCached: nil)
+        })
     }
 
     /// Tappable add-on header: name + source count + a chevron that folds the section away. Styled as
@@ -8702,7 +8706,7 @@ struct iOSStreamLabel: View {
         // the add-on's own text carries a cache marker (⚡ / [RD+] / "cached" / …), never for the viewer's own
         // media server. Owner's streams are pre-resolved debrid-ADDON links, so the native hash check collects
         // nothing; the text-marker path is what actually lights the badge for him.
-        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached)
+        let facts = StreamRanking.rowFacts(stream, debridCached: debridCached).admitted(showSwarm: enabled)
         // A usenet release this device remembers: missing on every provider (listed last) or played.
         let release = StreamRanking.releaseLabel(stream)
         return HStack(alignment: .top, spacing: Theme.Space.md) {
@@ -8713,6 +8717,14 @@ struct iOSStreamLabel: View {
             VStack(alignment: .leading, spacing: 6) {
                 iOSSourceRowBadges(addon: addon, stream: stream, facts: facts, pinned: pinned, enabled: enabled,
                                    release: release, compactLabels: compactLabels)
+                #if os(macOS)
+                let showsFacts = true
+                #else
+                let showsFacts = compactLabels
+                #endif
+                if let swarm = facts.swarmDescription, !showsFacts || facts.seeders == nil {
+                    Text(verbatim: swarm).font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
+                }
                 if !compactLabels {
                     let lines = SourcePresentationPolicy.text(
                         name: stream.name, description: stream.description,
