@@ -146,6 +146,11 @@ import com.vortx.android.ui.components.PosterArt
 import com.vortx.android.ui.components.PosterCard
 import com.vortx.android.ui.components.PrimaryButton
 import com.vortx.android.ui.components.SourceRow
+import com.vortx.android.ui.components.SourceTorBoxWait
+import com.vortx.android.ui.components.TorBoxWaitAnnouncer
+import com.vortx.android.ui.components.TorBoxWaitRows
+import com.vortx.android.ui.components.rememberTorBoxWaitRows
+import com.vortx.android.debrid.TorBoxWaitAction
 import com.vortx.android.ui.components.SurfaceCard
 import com.vortx.android.ui.components.shimmer
 import com.vortx.android.ui.prefs.HomeDiscoverPreferences
@@ -230,6 +235,18 @@ fun DetailScreen(
     // DET meta recovery: a non-`tt` catalog id nothing could resolve shows the terminal "Details
     // unavailable" page (with a working Try Again) instead of the old back-navigating error.
     val metaUnavailable by viewModel.metaUnavailable.collectAsStateWithLifecycle()
+    // TorBox usenet waits: each one shows on its source row while this page is on screen. Leaving the page (Back,
+    // the player, another title) stops waiting; TorBox keeps the job.
+    val torBoxStatuses by remember(viewModel) { viewModel.torBoxWaitStatuses() }
+        .collectAsStateWithLifecycle(emptyMap())
+    DisposableEffect(viewModel) {
+        viewModel.showTorBoxWaits()
+        onDispose { viewModel.leaveTorBoxWaits() }
+    }
+    TorBoxWaitAnnouncer(torBoxStatuses)
+    val torBoxWaits = rememberTorBoxWaitRows(torBoxStatuses) { key, action ->
+        if (action == TorBoxWaitAction.STOP_WAITING) viewModel.stopTorBoxWait(key) else viewModel.dismissTorBoxWait(key)
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val episodeFocusRequesters = remember { mutableStateMapOf<String, FocusRequester>() }
@@ -761,6 +778,7 @@ fun DetailScreen(
                                     beginPlaybackWithEngine(engine) { viewModel.play(source) }
                                 },
                                 onDownload = viewModel::download,
+                                torBoxWaits = torBoxWaits,
                             )
                         }
                     }
@@ -2236,6 +2254,7 @@ private fun SourcesSection(
     onPlay: (StreamSource) -> Unit,
     onPlayWithEngine: (StreamSource, PlayerEngineRouter.Override) -> Unit,
     onDownload: (StreamSource) -> Unit,
+    torBoxWaits: TorBoxWaitRows = TorBoxWaitRows.NONE,
 ) {
     // The menu belongs to one configured instance and row, even when providers return equal stream IDs.
     var pinMenuFor by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -2518,6 +2537,7 @@ private fun SourcesSection(
                                 // SET-10: thread the live compact-rows setting through the DET-2 grouped layout.
                                 compact = compactRows,
                             )
+                            SourceTorBoxWait(source, torBoxWaits) { onPlay(source) }
                         }
                     }
                 }
