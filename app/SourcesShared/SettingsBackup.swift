@@ -109,6 +109,12 @@ enum SettingsBackup {
         // Settings > Game controller (ControllerActionTable.settingKey): chosen for the controller paired with THIS
         // device, and the pinned engine's website parser rejects unknown synced keys, so it never travels.
         "vortx.input.controllerEnabled",
+        // Settings > Ambient screen (AmbientIdle): whether this television shows ambient when idle, after how
+        // long, and with personal or generic art. Chosen for the screen in this room, and the pinned engine's
+        // website parser rejects unknown synced keys, so none of the three travels. Android lists the same keys.
+        "vortx.ambient.enabled",
+        "vortx.ambient.delayMinutes",
+        "vortx.ambient.genericArt",
         // DELIBERATELY NOT HERE: "vortx.downloads.autoDeleteWatched". It looks like it belongs with the two
         // above, and it does not. It is a real cross-device POLICY preference ("I do not want to keep watched
         // downloads"), which is true of the user rather than of the hardware, so it must keep syncing. The test
