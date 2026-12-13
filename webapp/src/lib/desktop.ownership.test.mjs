@@ -66,6 +66,7 @@ function closePlayer() {
     releaseNative,
     el: () => null,
     teardownMedia: () => undefined,
+    endSessionMemory: () => undefined,
     document: { fullscreenElement: null },
     PLAYER_HOST_ID: "player",
     playToken: 0,

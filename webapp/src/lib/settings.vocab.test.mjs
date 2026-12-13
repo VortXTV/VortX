@@ -567,12 +567,12 @@ test("Streams shows the source list settings with plain labels, each off at firs
   const minimum = streamsRow(html, "Minimum quality");
   for (const [value, name] of [["0", "Off"], ["720", "720p"], ["1080", "1080p"], ["2160", "4K"]]) {
     const selected = value === "0" ? " selected" : "";
-    assert.ok(minimum.includes(`<button class="seg${selected}" data-action="set-minq" data-minq="${value}">${name}</button>`), name);
+    assert.ok(minimum.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-minq" data-minq="${value}">${name}</button>`), name);
   }
   const sort = streamsRow(html, "Sort sources by");
   for (const [value, name] of [["best", "Best"], ["size", "Size"], ["seeders", "Seeders"]]) {
     const selected = value === "best" ? " selected" : "";
-    assert.ok(sort.includes(`<button class="seg${selected}" data-action="set-source-sort" data-sort="${value}">${name}</button>`), name);
+    assert.ok(sort.includes(`<button class="seg${selected}" aria-pressed="${selected ? "true" : "false"}" data-action="set-source-sort" data-sort="${value}">${name}</button>`), name);
   }
   assert.match(html, /stay on this browser/, "the group says which settings do not travel with the account");
   assert.match(html, /Match words as patterns follows your account while you are signed in/);

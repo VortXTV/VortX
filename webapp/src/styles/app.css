@@ -2641,7 +2641,83 @@ video::cue {
 .pl-skipseg:hover, .pl-next:hover { background: var(--accent, #f59e0b); color: var(--on-accent, #0f0d0a); border-color: transparent; }
 .pl-skipseg:active, .pl-next:active { transform: scale(0.96); }
 .pl-skipseg[hidden], .pl-next[hidden] { display: none; }
+/* The cancel beside a running automatic skip countdown: a round companion to the Skip pill, same glass. */
+.pl-skipseg-cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border: 1px solid rgba(255,255,255,0.28);
+  border-radius: 999px;
+  background: rgba(20, 18, 16, 0.82);
+  color: #fff;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  transition: background var(--duration-fast, 150ms) ease, transform var(--duration-fast, 150ms) ease;
+}
+.pl-skipseg-cancel:hover { background: rgba(255,255,255,0.18); }
+.pl-skipseg-cancel:active { transform: scale(0.94); }
+.pl-skipseg-cancel:focus-visible { outline: 2px solid var(--accent, #f59e0b); outline-offset: 2px; }
+.pl-skipseg-cancel[hidden] { display: none; }
+.pl-skipseg-cancel .ico { width: 1rem; height: 1rem; }
+/* A running countdown stays on screen with the rest of the chrome hidden, so a skip never comes unannounced. The
+   controls set .counting (not :has(), which the browsers in older TVs drop along with the whole rule). */
+.pl-stage.pl-hidden .pl-corner.counting { opacity: 1; pointer-events: auto; }
 .pl-next .ico { width: 1.2rem; height: 1.2rem; }
+
+/* "Still watching?": a dimming scrim with a centred warm-glass card, above every other player layer. */
+.pl-still {
+  position: absolute;
+  inset: 0;
+  z-index: 7;
+  display: grid;
+  place-items: center;
+  padding: 2rem;
+  background: rgba(0, 0, 0, 0.55);
+  animation: pl-still-in var(--duration-normal, 300ms) ease;
+}
+.pl-still[hidden] { display: none; }
+.pl-still-card {
+  width: min(420px, 100%);
+  padding: 1.5rem;
+  border: 1px solid rgba(255,255,255,0.16);
+  border-radius: 22px;
+  background: rgba(20, 18, 16, 0.86);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  color: #fff;
+  text-align: center;
+}
+.pl-still-title { margin: 0; font-size: 1.35rem; font-weight: 700; }
+.pl-still-text { margin: 0.4rem 0 0; color: rgba(255,255,255,0.72); font-size: 0.92rem; }
+.pl-still-actions { display: flex; gap: 0.75rem; margin-top: 1.1rem; }
+.pl-still-stop, .pl-still-go {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.75rem 1rem;
+  border: 0;
+  border-radius: 999px;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform var(--duration-fast, 150ms) ease, filter var(--duration-fast, 150ms) ease;
+}
+.pl-still-stop { background: rgba(255,255,255,0.18); color: #fff; }
+.pl-still-go { background: var(--accent, #f59e0b); color: var(--on-accent, #0f0d0a); }
+.pl-still-stop:hover, .pl-still-go:hover { filter: brightness(1.12); }
+.pl-still-stop:active, .pl-still-go:active { transform: scale(0.97); }
+.pl-still-stop:focus-visible, .pl-still-go:focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+.pl-still-go .ico { width: 1rem; height: 1rem; }
+@keyframes pl-still-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .pl-still { animation: none; }
+  .pl-still-stop, .pl-still-go, .pl-skipseg-cancel { transition: none; }
+}
 
 /* Full-stage "Tap for sound" scrim (autoplay forced a muted start -> restore sound). Covers the whole player
    so the affordance is impossible to miss; a tap anywhere restores sound (also auto-restored on the first

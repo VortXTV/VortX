@@ -6,6 +6,8 @@
 // surfaces, so writing overrides onto documentElement re-themes everything for free).
 
 import { AUTO_TIMING_DEFAULT } from "./subtitleTimingContract";
+import { DEFAULT_AUTO_SKIP_DELAY_SECONDS, parseAutoSkipDelay } from "./autoSkip";
+import { DEFAULT_STILL_WATCHING_AFTER_EPISODES, parseStillWatchingEpisodes } from "./stillWatching";
 import {
   DEFAULT_HOLD_SPEED,
   DEFAULT_SHOW_CLOCK,
@@ -34,6 +36,8 @@ export type Performance = "auto" | "full" | "reduced";
 export type SubtitleFont = "modern" | "classic";
 export type SubtitleColor = "white" | "yellow" | "soft" | "grey";
 export type SubtitleEdge = "outline" | "shaded" | "box";
+/** Subtitle brightness in percent (SubtitleStyle.brightnessLevels on Apple, SubtitleStyle on Android). */
+export type SubtitleBrightness = "100" | "80" | "60" | "40";
 export type SourceType = "debrid" | "usenet" | "torrent" | "direct";
 /** The order a title's source list starts in: the ranked order, largest file or most seeders first. */
 export type SourceSort = "best" | "size" | "seeders";
@@ -48,6 +52,9 @@ export interface Settings {
   subtitleLang: string; // ISO 639-1, "" = none
   subtitlesMode: SubtitlesMode;
   autoplayTrailers: boolean;
+  // The apps' Playback "Trailer language" row (stremiox.trailerLanguage). Empty follows the audio language, then
+  // the browser's language. Device-local: never in the account sync lists (the playback parser rejects it).
+  trailerLanguage: string;
   mdblistKey: string; // optional MDBList API key for IMDb/RT/TMDB ratings on the detail page
   subtitleScale: number; // 0.7 - 1.8, scales the player's subtitle text (video::cue)
   subtitleBackground: boolean; // legacy translucent-backing flag; superseded by subtitleEdge (kept for migration)
@@ -59,6 +66,13 @@ export interface Settings {
   // Playback
   directLinksOnly: boolean; // hide torrent/magnet sources; only direct + debrid links play
   skipStep: number; // player skip granularity in seconds (10 | 15 | 30)
+  // The apps' "Auto-skip intro, recap & credits" (stremiox.autoSkipDelaySeconds): seconds of real playback before a
+  // known segment is skipped, 0 = Off. Device-local: never in the account sync lists.
+  autoSkipDelaySeconds: number;
+  // The apps' "Still watching prompt" (vortx.stillWatchingPrompt) and "Ask after this many episodes"
+  // (vortx.stillWatchingAfterEpisodes). Device-local: never in the account sync lists.
+  stillWatchingPrompt: boolean;
+  stillWatchingAfterEpisodes: number;
   // Notifications
   episodeAlerts: boolean; // browser notification when a new episode of an opened series is about to air
   // Streams (filter + ranking, the web twin of iOSSettingsView's Streams group)
@@ -79,8 +93,14 @@ export interface Settings {
   subtitleFont: SubtitleFont;
   subtitleColor: SubtitleColor;
   subtitleEdge: SubtitleEdge; // outline / drop-shadow / box / none (the app's "Background" subtitle row)
+  // The apps' Subtitle Style "Brightness" row (stremiox.sub.brightness): dims the chosen colour, hue kept.
+  // Device-local: never in the account sync lists, because the account's playback parser rejects unknown keys.
+  subBrightness: SubtitleBrightness;
   // Audio & Subtitles. Device-local: never in the account sync lists (the native apps sync their own key).
   subtitleAutoTiming: boolean; // "Automatic subtitle timing"; the web player cannot check timing itself yet
+  // The apps' "Only show subtitles in my languages" (stremiox.tracks.subOnlyPreferred): the player lists only the
+  // add-on subtitle files in the subtitle language. Device-local, off until turned on.
+  subOnlyPreferred: boolean;
   // Player controls (playerTimeLabel.ts). Device-local: never in the account sync lists, because the account's
   // playback parser rejects keys it does not know. The apps keep the same values under vortx.player.*.
   timeLabelMode: TimeLabelMode; // the time beside the progress bar: total, time left or the time it ends
@@ -155,6 +175,7 @@ const DEFAULTS: Settings = {
   subtitleLang: "",
   subtitlesMode: "always",
   autoplayTrailers: true,
+  trailerLanguage: "",
   mdblistKey: "",
   subtitleScale: 1,
   subtitleBackground: true,
@@ -162,6 +183,9 @@ const DEFAULTS: Settings = {
   tmdbKey: "",
   directLinksOnly: false,
   skipStep: 10,
+  autoSkipDelaySeconds: DEFAULT_AUTO_SKIP_DELAY_SECONDS,
+  stillWatchingPrompt: true,
+  stillWatchingAfterEpisodes: DEFAULT_STILL_WATCHING_AFTER_EPISODES,
   episodeAlerts: false,
   useAddonOrder: false,
   sourceOrder: ["debrid", "usenet", "torrent", "direct"],
@@ -178,7 +202,9 @@ const DEFAULTS: Settings = {
   subtitleFont: "modern",
   subtitleColor: "white",
   subtitleEdge: "outline",
+  subBrightness: "100",
   subtitleAutoTiming: AUTO_TIMING_DEFAULT,
+  subOnlyPreferred: false,
   timeLabelMode: DEFAULT_TIME_LABEL_MODE,
   showClock: DEFAULT_SHOW_CLOCK,
   holdSpeed: DEFAULT_HOLD_SPEED,
@@ -206,6 +232,9 @@ export const SAFETY_IDS: readonly SafetyFilter[] = ["off", "balanced", "strict"]
 export const SUB_FONT_IDS: readonly SubtitleFont[] = ["modern", "classic"];
 export const SUB_COLOR_IDS: readonly SubtitleColor[] = ["white", "yellow", "soft", "grey"];
 export const SUB_EDGE_IDS: readonly SubtitleEdge[] = ["outline", "shaded", "box"];
+export const SUB_BRIGHTNESS_IDS: readonly SubtitleBrightness[] = ["100", "80", "60", "40"];
+/** The trailer languages the web offers: the same languages as its Audio and Subtitle language rows. */
+export const TRAILER_LANGUAGE_IDS: readonly string[] = ["en", "es", "fr", "de", "it", "pt", "ru", "ja", "ko", "zh", "hi", "ar"];
 export const SOURCE_SORT_IDS: readonly SourceSort[] = ["best", "size", "seeders"];
 export const MIN_RESOLUTION_IDS: readonly MinResolution[] = [0, 720, 1080, 2160];
 
@@ -213,6 +242,12 @@ export const MIN_RESOLUTION_IDS: readonly MinResolution[] = [0, 720, 1080, 2160]
 const canonBool = (v: unknown, fallback: boolean): boolean => (typeof v === "boolean" ? v : fallback);
 export const canonSourceSort = (v: unknown): SourceSort =>
   (SOURCE_SORT_IDS as readonly unknown[]).includes(v) ? (v as SourceSort) : DEFAULTS.defaultSourceSort;
+/** A stored brightness level, or full brightness for anything else, so a bad value never darkens subtitles. */
+export const canonSubBrightness = (v: unknown): SubtitleBrightness =>
+  (SUB_BRIGHTNESS_IDS as readonly unknown[]).includes(v) ? (v as SubtitleBrightness) : DEFAULTS.subBrightness;
+/** A trailer language the web offers, or empty (follow the audio language) for anything else. */
+export const canonTrailerLanguage = (v: unknown): string =>
+  typeof v === "string" && TRAILER_LANGUAGE_IDS.includes(v) ? v : DEFAULTS.trailerLanguage;
 export const canonMinResolution = (v: unknown): MinResolution =>
   (MIN_RESOLUTION_IDS as readonly unknown[]).includes(v) ? (v as MinResolution) : DEFAULTS.minResolution;
 
@@ -259,8 +294,14 @@ export function canonicalizeSettings(s: Settings): Settings {
     subtitleFont: canonSubFont(s.subtitleFont) ?? DEFAULTS.subtitleFont,
     subtitleColor: canonSubColor(s.subtitleColor) ?? DEFAULTS.subtitleColor,
     subtitleEdge: canonSubEdge(s.subtitleEdge) ?? DEFAULTS.subtitleEdge,
+    subBrightness: canonSubBrightness(s.subBrightness),
+    trailerLanguage: canonTrailerLanguage(s.trailerLanguage),
+    autoSkipDelaySeconds: parseAutoSkipDelay(s.autoSkipDelaySeconds),
+    stillWatchingPrompt: canonBool(s.stillWatchingPrompt, DEFAULTS.stillWatchingPrompt),
+    stillWatchingAfterEpisodes: parseStillWatchingEpisodes(s.stillWatchingAfterEpisodes),
     subtitleScale: canonSubScale(typeof s.subtitleScale === "number" && Number.isFinite(s.subtitleScale) ? s.subtitleScale : 1),
     subtitleAutoTiming: typeof s.subtitleAutoTiming === "boolean" ? s.subtitleAutoTiming : DEFAULTS.subtitleAutoTiming,
+    subOnlyPreferred: canonBool(s.subOnlyPreferred, DEFAULTS.subOnlyPreferred),
     timeLabelMode: parseTimeLabelMode(s.timeLabelMode),
     showClock: parseShowClock(s.showClock),
     holdSpeed: parseHoldSpeed(s.holdSpeed),
@@ -354,9 +395,26 @@ export function applySettings(s: Settings = getSettings()): void {
 
   // Subtitle style: the player's native <track> cues read these via `video::cue` (see app.css).
   root.style.setProperty("--sub-scale", String(s.subtitleScale));
-  root.style.setProperty("--sub-color", SUB_COLORS[s.subtitleColor] ?? SUB_COLORS.white);
+  root.style.setProperty("--sub-color", subtitleColorHex(s.subtitleColor, s.subBrightness));
   root.style.setProperty("--sub-font", SUB_FONTS[s.subtitleFont] ?? SUB_FONTS.modern);
   applySubtitleEdge(root, s.subtitleEdge);
+}
+
+/** The preset colour at the chosen brightness: the exact colour the player draws (SubtitleStyle.colorHex twin). */
+export function subtitleColorHex(color: SubtitleColor, brightness: SubtitleBrightness): string {
+  const base = SUB_COLORS[color] ?? SUB_COLORS.white;
+  return dimmedHex(base, Number(canonSubBrightness(brightness)) / 100);
+}
+
+/** Multiply each channel of a "#rrggbb" colour by `factor` (clamped to 0...1), lowering brightness and keeping
+ *  the hue; at 1 the colour comes back unchanged. Anything that is not six hex digits is returned as given. */
+export function dimmedHex(hex: string, factor: number): string {
+  const digits = hex.startsWith("#") ? hex.slice(1) : hex;
+  if (!/^[0-9a-f]{6}$/i.test(digits)) return hex;
+  const f = Math.min(Math.max(Number.isFinite(factor) ? factor : 1, 0), 1);
+  const value = parseInt(digits, 16);
+  const channel = (shift: number) => Math.round(((value >> shift) & 0xff) * f).toString(16).padStart(2, "0");
+  return `#${channel(16)}${channel(8)}${channel(0)}`;
 }
 
 /** Map the subtitle "Background" choice to the cue backing + text edge (`video::cue` reads both vars). The
