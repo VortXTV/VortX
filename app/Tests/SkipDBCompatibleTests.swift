@@ -1,0 +1,274 @@
+import Foundation
+import os
+
+// Test-only substitutions keep the complete provider composition offline and its real disk cache isolated.
+struct FileManager {
+    static let `default` = FileManager()
+    func urls(for directory: Foundation.FileManager.SearchPathDirectory,
+              in domain: Foundation.FileManager.SearchPathDomainMask) -> [URL] {
+        precondition(directory == .cachesDirectory && domain == .userDomainMask)
+        return [URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)]
+    }
+}
+
+enum ApiKeys {
+    static let mirror = OSAllocatedUnfairLock<String?>(initialState: nil)
+    static func customSkipURL() -> String? { mirror.withLock { $0 } }
+    static func skipDBKey() -> String? { nil }
+    static func customSkipKey() -> String? { nil }
+}
+
+enum VortXEdgeAuth {
+    static func sign(_ request: inout URLRequest) {}
+}
+
+actor URLSession {
+    static let shared = URLSession()
+    var directRequests: [URL] = []
+    var status = 200
+    var body = ""
+    var proxy: String?
+
+    func prepare(_ body: String, status: Int, proxy: String?) {
+        self.body = body
+        self.status = status
+        self.proxy = proxy
+        directRequests = []
+    }
+
+    func data(for request: URLRequest) throws -> (Data, URLResponse) {
+        let url = request.url!
+        let payload: String
+        let code: Int
+        if url.path.hasSuffix("/api/segments") {
+            directRequests.append(url)
+            payload = body
+            code = status
+        } else if url.path == "/skip", let proxy {
+            payload = proxy
+            code = 200
+        } else {
+            throw URLError(.notConnectedToInternet)
+        }
+        return (Data(payload.utf8), HTTPURLResponse(url: url, statusCode: code,
+                                                   httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+@main @MainActor
+enum SkipDBCompatibleTests {
+    static var checks = 0
+    static var failures = 0
+
+    static func expect(_ pass: Bool, _ name: String) {
+        checks += 1
+        if !pass {
+            failures += 1
+            print("FAIL \(name)")
+        }
+    }
+
+    static func read(_ body: String, _ seconds: Double, season: Int? = 1, episode: Int? = 2,
+                     custom: String? = nil, status: Int = 200, proxy: String? = nil,
+                     requests: Int = 1) async -> [SegmentCandidate] {
+        ApiKeys.mirror.withLock { $0 = custom }
+        UserDefaults.standard.removeVolatileDomain(forName: UserDefaults.argumentDomain)
+        UserDefaults.standard.setVolatileDomain(
+            [SkipTimestampService.providerKey: custom == nil ? "skipdb" : "theintrodb"],
+            forName: UserDefaults.argumentDomain)
+        await URLSession.shared.prepare(body, status: status, proxy: proxy)
+        let rows = await SkipTimestampService.candidates(imdbId: "tt1234567", season: season,
+                                                        episode: episode, durationSeconds: seconds)
+        let urls = await URLSession.shared.directRequests
+        expect(urls.count == requests, "direct requests at \(seconds), expected \(requests)")
+        if let url = urls.first {
+            let sent = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let duration = sent.first { $0.name == "duration" }?.value
+            let whole = Int32(exactly: seconds.rounded(.towardZero))
+            expect(duration == (seconds > 0 ? whole.map(String.init) : nil), "duration query at \(seconds)")
+        }
+        return rows
+    }
+
+    static func damagedCache() async throws {
+        let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("skip-timestamps.json")
+        let good = #"{"kind":"intro","startMs":0,"confidence":0.42}"#
+        let bad = [
+            #"{"kind":"intro","startMs":0}"#, #"{"kind":"intro","startMs":null,"confidence":0.5}"#,
+            #"{"kind":"intro","startMs":"bad","confidence":0.5}"#,
+            #"{"kind":"intro","startMs":0,"endMs":2147483648,"confidence":0.5}"#,
+            #"{"kind":"intro","startMs":0,"endMs":2.5,"confidence":0.5}"#,
+            #"{"kind":"unknown","startMs":0,"confidence":0.5}"#
+        ] + ["null", "true", #""0.2""#, "-1", "1.2"].map { #"{"kind":"intro","startMs":0,"confidence":\#($0)}"# }
+        let stamp = Date().timeIntervalSinceReferenceDate
+        let publicKey = "skipdb:v2:tt1234567:1:2:3600"
+        let mirrorKey = "customskip:v2:mirror:tt1234567:1:2:3600"
+        for (i, corrupt) in bad.enumerated() {
+            let body = #"""
+            {
+              "\#(publicKey)":{"fetchedAt":\#(stamp),"spans":[\#(corrupt)]},
+              "\#(mirrorKey)":{"fetchedAt":\#(stamp),"spans":[\#(corrupt),\#(good)],"introEstimateMs":2147483648},
+              "skipdb:v2:miss":{"fetchedAt":\#(stamp),"spans":[]},
+              "vortx:legacy":{"fetchedAt":\#(stamp),"spans":[{"kind":"intro","startMs":0}]}
+            }
+            """#
+            try Data(body.utf8).write(to: file, options: .atomic)
+            let fresh = SkipTimestampStore()
+            expect(await fresh.entry(for: publicKey) == nil, "damaged-only v2 retry \(i)")
+            let retained = await fresh.entry(for: mirrorKey)
+            expect(retained?.spans.count == 1 && retained?.spans.first?.confidence == 0.42,
+                   "damaged cache preserves valid sibling \(i)")
+            expect(retained?.introEstimateMs == nil, "damaged cache discards unrepresentable hint \(i)")
+            expect(await fresh.entry(for: "skipdb:v2:miss")?.spans.isEmpty == true, "cached miss survives \(i)")
+            expect(await fresh.entry(for: "vortx:legacy")?.spans.count == 1, "legacy row survives \(i)")
+        }
+    }
+
+    static func main() async throws {
+        let mixed = #"""
+        {"segments":{
+          "intro":{"start_ms":1000,"end_ms":11000,"match":"exact","confidence":0.95},
+          "recap":{"start_ms":12000,"end_ms":22000,"match":"shifted","confidence":0.42,"offset_ms":-2000,"adjusted":true},
+          "outro":{"start_ms":3000000,"end_ms":null,"match":"agnostic","confidence":0},
+          "preview":{"start_ms":3100000,"end_ms":3150000,"match":"out-of-range","confidence":1}
+        },"intro_length_estimate_ms":10000}
+        """#
+        let expected = [
+            SegmentCandidate(kind: .intro, start: 1, end: 11, source: .crowdAPI, confidence: 0.9),
+            SegmentCandidate(kind: .recap, start: 12, end: 22, source: .crowdAPI, confidence: 0.42),
+            SegmentCandidate(kind: .credits, start: 3000, end: 3600, source: .crowdAPI, confidence: 0)
+        ]
+        let legacy = #"{"segments":{"intro":{"start_ms":1000,"end_ms":11000}}}"#
+        if CommandLine.arguments.last == "reload" {
+            expect(await read("", 3600, requests: 0) == expected, "disk replay after restart")
+            expect(await read("", 3600, custom: "https://mirror.example", requests: 0) == expected,
+                   "custom disk replay after restart")
+            try await damagedCache()
+            print("Apple direct SkipDB restart \(checks - failures)/\(checks) passed")
+            if failures > 0 { exit(1) }
+            return
+        }
+        let old = SkipTimestampStore.Entry(fetchedAt: Date(), spans: [], introEstimateMs: 9000)
+        await SkipTimestampStore.shared.store(old, for: "skipdb:tt1234567:1:2:3600")
+        await SkipTimestampStore.shared.store(old, for: "customskip:mirror.example:tt1234567:1:2:3600")
+        let direct = await read(mixed, 3600)
+        expect(direct == expected, "public mixed cold, bypass legacy cache")
+        let chapter = SegmentCandidate(kind: .recap, start: 13, end: 24, source: .chapter, confidence: 0.8)
+        let resolved = SegmentResolver.resolve(direct + [chapter], duration: 3600)
+        expect(resolved.map(\.start) == [1, 13, 3000], "weak crowd evidence yields to chapter")
+        expect(await read("", 3600, requests: 0) == expected, "public mixed warm")
+        let owner = SkipLookupRequestOwner(metaId: "tt1234567", season: 1, episode: 2,
+                                           durationSeconds: 3600.8, sourceGeneration: 1, loadToken: 1)!
+        let key = "skipdb:v2:tt1234567:1:2:3600"
+        expect(owner.skipDBHintCacheKey == key, "player hint uses same whole-second identity")
+        expect(await SkipTimestampStore.shared.introEstimate(for: owner.skipDBHintCacheKey) == 10000,
+               "player hint from current cache")
+        let coldDisk = SkipTimestampStore()
+        let disk = await coldDisk.entry(for: key)
+        expect(disk?.spans.count == 3 && disk?.introEstimateMs == 10000, "public disk reload")
+        let encoded = try JSONEncoder().encode(disk?.spans)
+        let fields = try JSONSerialization.jsonObject(with: encoded, options: .fragmentsAllowed) as? [[String: Any]]
+        expect(fields?.compactMap { $0["confidence"] as? Double } == [0.9, 0.42, 0], "disk confidence")
+        let expired = SkipTimestampStore.Entry(fetchedAt: Date(timeIntervalSince1970: 0),
+                                               spans: [], introEstimateMs: 12000)
+        await SkipTimestampStore.shared.store(expired, for: "expired")
+        expect(await SkipTimestampStore.shared.introEstimate(for: "expired") == nil, "expired hint in hot store")
+        let warm = await read("", 3600.8, requests: 0)
+        expect(warm.last?.end == 3600.8 && warm.last?.confidence == 0, "same wire second uses current open end")
+        expect(await read(legacy, 3601.2) == [expected[0]], "adjacent second has its own entry")
+        let mirror = "https://mirror.example"
+        expect(await read(mixed, 3600, custom: mirror) == expected, "custom mixed cold")
+        expect(await read("", 3600, custom: "HTTPS://MIRROR.EXAMPLE:443/", requests: 0) == expected,
+               "normalized equivalent mirror")
+        let digest = "7cc0415210b60de6525a77b98f125543e08b38e6513a1bcd0ba866b275cb4f3d"
+        let customKey = "customskip:v2:\(digest):tt1234567:1:2:3600"
+        expect(await SkipTimestampStore().entry(for: customKey)?.spans.count == 3, "opaque endpoint key on disk")
+        expect(await read(legacy, 3600, custom: mirror + "/one") == [expected[0]], "mirror path")
+        expect(await read(mixed, 3600, custom: mirror + "/two") == expected, "mirror path switch")
+        expect(await read(legacy, 3600, custom: mirror + ":8443/two") == [expected[0]], "mirror port")
+        expect(await read(legacy, 3600, custom: "http://mirror.example") == [expected[0]], "mirror scheme")
+
+        let invalid = [
+            #""match":null"#, #""match":true"#, #""match":1"#, #""match":[]"#, #""match":{}"#,
+            #""match":"unknown""#, #""match":"EXACT""#, #""match":" exact""#,
+            #""confidence":null"#, #""confidence":true"#, #""confidence":false"#, #""confidence":"0.4""#,
+            #""confidence":"NaN""#, #""confidence":{}"#, #""confidence":[]"#, #""confidence":1e999"#,
+            #""confidence":1.00000000000000001"#, #""confidence":-1e-999"#,
+            #""confidence":-0.01"#, #""confidence":1.01"#, #""match":"out-of-range","confidence":null"#
+        ]
+        for (i, field) in invalid.enumerated() {
+            let seconds = 4000 + Double(i) * 10
+            let item = #"{"start_ms":1,"end_ms":4000,\#(field)}"#
+            let one = #"{"segments":{"intro":\#(item)}}"#
+            let two = #"{"segments":{"intro":\#(item),"recap":{"start_ms":12000,"end_ms":22000,"confidence":0.42}}}"#
+            expect(await read(one, seconds).isEmpty, "invalid evidence \(i)")
+            expect(await read(two, seconds) == [expected[1]], "malformed-only retry and legacy sibling \(i)")
+            expect(await read("", seconds, requests: 0) == [expected[1]], "valid sibling warm \(i)")
+        }
+        let malformed = [
+            #"{"segments":{"intro":[]}}"#, #"{"segments":{"intro":{"start_ms":null}}}"#,
+            #"{"segments":{"intro":{"start_ms":2,"end_ms":"invalid"}}}"#,
+            #"{"segments":{"intro":{"start_ms":2147483648}}}"#,
+            #"{"segments":{"intro":{"start_ms":5,"end_ms":2147483648}}}"#,
+            #"{"segments":{},"intro_length_estimate_ms":2147483648}"#,
+            #"{"segments":{},"intro_length_estimate_ms":-3}"#,
+            #"{"segments":{},"intro_length_estimate_ms":"invalid"}"#, #"{"segments":false}"#, "{"
+        ]
+        for (i, body) in malformed.enumerated() {
+            let seconds = 4500 + Double(i) * 10
+            expect(await read(body, seconds).isEmpty, "bad payload \(i)")
+            expect(await read(legacy, seconds) == [expected[0]], "bad payload retry \(i)")
+        }
+        let wideHint = #"{"segments":{"intro":{"start_ms":1000,"end_ms":11000}},"intro_length_estimate_ms":9223372036854775807}"#
+        expect(await read(wideHint, 4990) == [expected[0]], "invalid estimate preserves good span")
+        expect(await SkipTimestampStore.shared.introEstimate(for: "skipdb:v2:tt1234567:1:2:4990") == nil,
+               "unsafe estimate never reaches editor")
+        let badNeighbor = #"{"segments":{"intro":42,"preview":{"start_ms":false},"recap":{"start_ms":12000,"end_ms":22000,"confidence":0.42}},"intro_length_estimate_ms":[]}"#
+        expect(await read(badNeighbor, 4600) == [expected[1]], "bad timings and estimate preserve sibling")
+        expect(await read("", 4600, requests: 0) == [expected[1]], "recovered sibling warm")
+        let shifted = #"{"segments":{"intro":{"start_ms":-500,"end_ms":11000,"match":"shifted","offset_ms":-1500}}}"#
+        expect(await read(shifted, 4610).first?.start == -0.5, "preserve adjustment until existing clamp")
+        let otherCut = #"{"segments":{"intro":{"start_ms":1,"end_ms":10000,"match":"out-of-range"}}}"#
+        for (i, body) in [otherCut, #"{"segments":{"intro":null}}"#, #"{"segments":{}}"#].enumerated() {
+            let seconds = 4700 + Double(i) * 10
+            expect(await read(body, seconds).isEmpty, "legitimate empty \(i)")
+            expect(await read("", seconds, requests: 0).isEmpty, "legitimate empty warm \(i)")
+        }
+        expect(await read("", 4800, status: 404).isEmpty, "404")
+        expect(await read("", 4800, requests: 0).isEmpty, "404 cached")
+        expect(await read("", 4810, status: 503).isEmpty, "503")
+        expect(await read(legacy, 4810) == [expected[0]], "503 retried")
+        expect(await read(legacy, 0, season: nil, episode: nil) == [expected[0]], "duration omitted")
+        expect(await read("", -1, season: nil, episode: nil, requests: 0) == [expected[0]], "negative omitted")
+        expect(await read(otherCut, 0.5, season: nil, episode: nil).isEmpty, "duration supplied zero")
+        expect(await read(legacy, 0.5, season: 0, episode: 0) == [expected[0]], "special vs movie")
+        let movie = SkipTimestampStore()
+        for suffix in ["none:none:none", "none:none:0", "0:0:0"] {
+            expect(await movie.entry(for: "skipdb:v2:tt1234567:\(suffix)") != nil, "distinct key \(suffix)")
+        }
+        for duration in [Double.nan, .infinity, -.infinity, .greatestFiniteMagnitude, Double(Int32.max) + 1] {
+            expect(SkipDBLookup(imdbId: "tt1234567", season: nil, episode: nil, durationSeconds: duration) == nil,
+                   "unrepresentable duration declines lookup")
+        }
+        let bound = SkipDBLookup(imdbId: "tt1234567", season: nil, episode: nil,
+                                 durationSeconds: Double(Int32.max) + 0.99)
+        expect(bound?.queryItems.last?.value == String(Int32.max), "maximum whole second")
+        let badOwner = SkipLookupRequestOwner(metaId: "tt1234567", season: nil, episode: nil,
+                                              durationSeconds: Double(Int32.max) + 1,
+                                              sourceGeneration: 1, loadToken: 1)!
+        expect(await SkipTimestampStore.shared.introEstimate(for: badOwner.skipDBHintCacheKey) == nil,
+               "unsupported direct duration cannot read a stale estimate")
+        for invalidClock in [Double.nan, .infinity, -.infinity, .greatestFiniteMagnitude, -.greatestFiniteMagnitude] {
+            expect(await read(legacy, invalidClock, proxy: legacy, requests: 0).isEmpty, "invalid clock rejected at fan-out")
+        }
+        let tooLong = await read(legacy, Double(Int32.max) + 1, proxy: legacy, requests: 0)
+        expect(tooLong.count == 1 && tooLong.first?.confidence == 0.95, "direct limit leaves valid proxy alone")
+        let proxy = await read(otherCut, 4900, proxy: otherCut)
+        expect(proxy.count == 1 && proxy.first?.confidence == 0.95, "proxy retains independent contract")
+        expect(await SkipTimestampStore().entry(for: "vortx:tt1234567:1:2:4900")?.spans.count == 1,
+               "proxy key and disk row unchanged")
+        print("Apple direct SkipDB \(checks - failures)/\(checks) passed")
+        if failures > 0 { exit(1) }
+    }
+}
