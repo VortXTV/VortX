@@ -67,9 +67,9 @@ struct LiveView: View {
         .liveTVProfileBinding()
         // Widen the Home board so live catalogs (ordered after an add-on's movie/series catalogs, hence
         // outside the default window) hydrate here; re-run when add-ons finish loading async.
-        .onAppear { core.ensureLiveCatalogsLoaded(); configureMetaSources(); seed() }
+        .onAppear { core.ensureLiveCatalogsLoaded(); seed() }
         .onChange(of: core.liveBoardRows.first?.id) { seed() }
-        .onChange(of: core.addons.count) { core.ensureLiveCatalogsLoaded(); configureMetaSources() }
+        .onChange(of: core.addons.count) { core.ensureLiveCatalogsLoaded() }
     }
 
     /// The schedule view (every channel down the side, programmes across time) and the previous channel.
@@ -130,12 +130,6 @@ struct LiveView: View {
     private func open(_ meta: CoreMeta) {
         live.recordOpened(LiveChannelKey.make(type: meta.type, id: meta.id))
         opened = LiveGuideChannel(id: meta.id, type: meta.type, name: meta.name, logo: meta.logo ?? meta.poster, addonBase: "")
-    }
-
-    /// The hero enrichment asks the user's own meta add-ons, so every channel id scheme resolves.
-    private func configureMetaSources() {
-        FocusedItemModel.configureMetaSources(
-            transportUrls: core.addons.filter(\.providesMeta).map(\.transportUrl))
     }
 
     /// First render shows the first channel's art, so the hero is never an empty canvas.
