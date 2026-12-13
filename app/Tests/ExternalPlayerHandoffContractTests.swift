@@ -250,8 +250,69 @@ private enum ExternalPlayerHandoffContractTests {
               playerScreen.contains("InfuseDeepLink.captionNotice(")
                   && tvPlayerView.contains("InfuseDeepLink.captionNotice("))
         let tvChooser = section(in: tvPlayerView, from: "let players = ExternalPlayers.menu()", to: "// Decoder toggle")
-        check("neither player hands a private subtitle URL to another app",
-              !explicitChooser.contains("subtitle:") && !tvChooser.contains("subtitle:"))
+        let picker = source(at: "app/SourcesShared/InfuseCaptionPicker.swift", root: root)
+        for (name, chooser, view) in [("iOS", explicitChooser, playerScreen), ("TV", tvChooser, tvPlayerView)] {
+            check("\(name) ordinary launches send no subtitles and only one explicit Infuse action can opt in",
+                  chooser.contains("open(nil)") && chooser.components(separatedBy: "open(caption)").count == 2
+                    && ordered(["selectedInfuseCaption?.id == caption?.id", "caption?.release(consent: true, current:",
+                                "guard caption == nil || released != nil", "subtitle: released, isCurrent:",
+                                "open(nil)", "== \"infuse\"", "if let caption = selectedInfuseCaption",
+                                "Send video and selected public subtitles to Infuse", "open(caption)"], in: chooser)
+                    && chooser.components(separatedBy: "subtitle:").count == 2
+                    && !chooser.contains("ExternalSubtitle("))
+            let active = section(in: view, from: "private var infuseCaptionScope:", to: "private func permitsSubtitlePublication(")
+            check("\(name) checks the current source, owner, load and exact mounted selection",
+                  ordered(["downloadedPlayback == nil", "curDebridRef == nil",
+                           "curSourceStream?.mediaServerPlaybackURL == nil", "curHeaders?.isEmpty",
+                           "assetSanityAttempt.isAccepted(owner: load)", "playbackMutationTarget.stillOwnsCurrentContext",
+                           "!ProfileStore.shared.needsPicker", "pickerPresentation().pinChallenge == nil",
+                           "binding.profileID == profile.id", "ReceiverURLPolicy.permits(stream)", "source: sourceSwitchGeneration",
+                           "episode: episodeSwitchGeneration", "caption.scope == infuseCaptionScope",
+                           "caption.presentation == subtitlePresentationEpoch", "caption.selected(in: player)"], in: active)
+                    && active.contains("InfuseCaptionPicker.request(")
+                    && !active.contains("addonSubs.") && !active.contains("pooledSubs."))
+            let reselect = section(in: view, from: "private func selectPrimarySubtitleTrack(", to: "private func selectPrimaryPooledSubtitle(")
+            check("\(name) reselected public files stay local and never seed series or community timing",
+                  ordered(["infusePreviewTracks.file(id, on: player)", "kind: .file", "eligible: false",
+                           "player.setSubtitleTrack(id)", "return", "rememberSeriesSubtitle("], in: reselect)
+                    && view.contains("guard !infusePreviewTracks.selected(in: coordinator.player) else { return }")
+                    && view.contains("if infusePreviewTracks.selected(in: coordinator.player) { return .off }")
+                    && active.contains("infusePreviewTracks.remember(selected, on: player)"))
+            check("\(name) public selection is user-entered and has a real sheet",
+                  chooser.contains("previewInfuseCaption()")
+                    && view.contains(".sheet(item: $infuseCaptionRequest) { InfuseCaptionPicker(request: $0) }"))
+        }
+        check("the load index remembers older local tracks and checks reusable engine identities",
+              ordered(["struct InfusePreviewTracks", "files[choice.track]", "let file = files[track]",
+                       "lifetime.token == player.activeLoadToken", "av.externalLocalSubtitleID == file.marker",
+                       "engine.isDownloadSubtitle(track: track, file: file.marker)"], in: picker))
+        check("Cast rejects only the selected preview, and a new Cast attempt retires a pending send",
+              playerScreen.contains("!infusePreviewTracks.selected(in: player)")
+                && !playerScreen.contains("infuseCaption?.scope.load != player.activeLoadToken")
+                && playerScreen.contains("guard !googleCast.state.connecting, !googleCast.state.owned")
+                && playerScreen.contains("externalRouteGeneration = UUID()\n        googleCast.cast(")
+                && explicitChooser.contains("externalRouteGeneration == route")
+                && tvChooser.contains("externalRouteGeneration == route"))
+        check("default and detail launches cannot acquire the selected public file",
+              !defaultRoute.contains("selectedInfuseCaption") && !iosDetail.contains("selectedInfuseCaption")
+                && !tvDetail.contains("selectedInfuseCaption"))
+        check("public preview mounts bounded anonymous bytes as a viewer file without logging or saving addresses",
+              ordered(["InfusePublicWebVTT.address(address)", "InfuseSelectedCaption.read(url)",
+                       "ViewerSubtitleFile.load(data", "request.select(proof, file)"], in: picker)
+                && picker.contains("PinnedHTTPClient.execute(.init(url: url), limits: limits)")
+                && picker.contains("timing.didMount(subtitleKey: file.subtitleKey, kind: .file")
+                && !picker.contains("DiagnosticsLog") && !picker.contains("UserDefaults") && !picker.contains("URLSession"))
+        check("only the very same selected track can release a fresh byte-matched address",
+              ordered(["player.subtitleAlignmentRevision == revision", "player.secondarySubtitleID < 0",
+                       "player.activeLoadToken == scope.load", "player.primarySubtitleID == track",
+                       "av.externalLocalSubtitleID == marker", "engine.currentExternalSubtitle?.url == marker.absoluteString",
+                       "guard consent, current()", "await Self.read(proof.url)", "current: current()"], in: picker))
+        for adapter in [externalPlayer, tvExternalPlayers] {
+            check("expired approvals abandon the registered return before platform dispatch",
+                  ordered(["await InfuseReturnCoordinator.launchURL(", "guard viewer(), isCurrent()",
+                           "guard subtitle?.isFresh(", "InfuseReturnCoordinator.abandon(prepared)",
+                           "completion(false)", "prepared.url"], in: adapter))
+        }
         check("TV keeps local playback until the current external launch succeeds",
               ordered(["ExternalPlayers.open(", "guard current()", "guard launched", "viewerPause()"], in: tvChooser)
                   && !tvChooser.contains("coordinator.player?.pause()"))

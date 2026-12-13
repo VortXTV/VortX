@@ -111,6 +111,11 @@ enum ExternalPlayers {
                     InfuseReturnCoordinator.abandon(prepared)
                     return
                 }
+                guard subtitle?.isFresh(at: Date().timeIntervalSinceReferenceDate) != false else {
+                    InfuseReturnCoordinator.abandon(prepared)
+                    completion(false)
+                    return
+                }
                 let launched = await UIApplication.shared.open(prepared.url)
                 if !launched { InfuseReturnCoordinator.abandon(prepared) }
                 guard viewer(), isCurrent() else { return }
