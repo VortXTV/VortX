@@ -218,18 +218,26 @@ function forgetLinkTime(s: DetailState, from: DetailLink): void {
   replaceRoute(route);
 }
 
-// A link's page lands on its Play (the page's primary action) once it can play, unless the viewer presses a key,
-// points or presses a control first: their own place stands. Nothing is armed for a plain open.
+// A link's page lands on its Play (the page's primary action) once it can play, unless the viewer acts first: a key,
+// a point, a control pressed, or focus moved on from one of the page's controls (a game controller or a screen
+// reader's cursor, which send no key). Their own place stands. A seat from nothing, or from outside the page (the
+// TV remote layer's first focus), is not the viewer's. Nothing is armed for a plain open.
 let releaseLinkFocus: (() => void) | null = null;
 
 function armLinkFocus(): void {
   disarmLinkFocus();
   const viewerActed = (): void => disarmLinkFocus();
+  const focusMoved = (event: FocusEvent): void => {
+    const from = event.relatedTarget;
+    if (from instanceof HTMLElement && hostEl?.contains(from)) disarmLinkFocus();
+  };
   document.addEventListener("keydown", viewerActed, true);
   document.addEventListener("pointerdown", viewerActed, true);
+  document.addEventListener("focusin", focusMoved, true);
   releaseLinkFocus = () => {
     document.removeEventListener("keydown", viewerActed, true);
     document.removeEventListener("pointerdown", viewerActed, true);
+    document.removeEventListener("focusin", focusMoved, true);
   };
 }
 
