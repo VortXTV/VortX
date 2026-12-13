@@ -58,6 +58,7 @@ internal class MediaServerPlayback(
     private val progressTarget: JellyfinProgressTarget? = null,
     private val plexPartId: String? = null,
     private val textTarget: JellyfinTextTarget? = null,
+    private val replaySize: Long? = null,
 ) : AutoCloseable {
     // Only a foreground resolution pairs a history context with this specific mounted file.
     @Volatile private var historyContext: PlaybackContext? = null
@@ -80,6 +81,8 @@ internal class MediaServerPlayback(
         return textTarget?.file(output, read, calls, requireNotNull(authorization), ::active, track)
     }
 
+
+    @Volatile private var replayTag: String? = null
     internal fun canCheckProgress(durationMs: Long) = kind == MediaServerKind.JELLYFIN &&
         editionHandle != null && authorization != null && progressTarget?.matchesDuration(durationMs) == true && active()
 
@@ -139,6 +142,12 @@ internal class MediaServerPlayback(
         }
         val request = Request.Builder().url(target)
             .apply { authorization?.let { header("Authorization", it) } }
+            .apply {
+                if (replaySize != null) {
+                    header("Cache-Control", "no-cache")
+                    replayTag?.let { header("If-Match", it) }
+                }
+            }
             .header("Accept-Encoding", "identity")
             .apply {
                 if (position > 0 || length != -1L) {
@@ -148,6 +157,7 @@ internal class MediaServerPlayback(
             }.build()
         if (!active()) throw IOException("Server playback expired")
         val call = calls.newCall(request)
+        if (replaySize != null && replayTag == null) call.timeout().timeout(10, java.util.concurrent.TimeUnit.SECONDS)
         synchronized(pending) {
             if (retired.value) throw IOException("Server playback expired")
             pending[call] = null
@@ -198,6 +208,20 @@ internal class MediaServerPlayback(
             }
             synchronized(pending) {
                 if (retired.value) throw IOException("Server playback expired")
+                if (replaySize != null) {
+                    // The initial bounded metadata read and every later seek must be the same original.
+                    val tag = response.headers.values("ETag").singleOrNull()
+                    val last = if (length == -1L) replaySize - 1 else minOf(position + (length - 1), replaySize - 1)
+                    val range = response.headers.values("Content-Range")
+                    val exact = if (response.code == 206) range == listOf("bytes $position-$last/$replaySize")
+                        else range.isEmpty() && length == -1L && position == 0L
+                    if (tag == null || !STRONG_TAG.matches(tag) || replayTag != null && replayTag != tag ||
+                        !exact || last < position || response.body.contentLength() != last - position + 1 ||
+                        response.headers.values("Content-Encoding").any { !it.equals("identity", true) }) {
+                        throw IOException("Recording changed or unavailable")
+                    }
+                    replayTag = tag
+                }
                 opened = true
                 pending[call] = response
             }
@@ -223,6 +247,7 @@ internal class MediaServerPlayback(
 
     private companion object {
         val PLEX_PART = Regex("""/library/parts/([0-9]+)/[0-9]+/[^/]+$""")
+        val STRONG_TAG = Regex("\"[!#-~]{1,128}\"")
         val RANGE = Regex("""bytes (\d+)-(\d+)/(?:\d+|\*)""", RegexOption.IGNORE_CASE)
     }
 }

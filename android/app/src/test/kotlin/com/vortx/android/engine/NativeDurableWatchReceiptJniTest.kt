@@ -242,6 +242,26 @@ class NativeDurableWatchReceiptJniTest {
         } } finally { directory.listFiles()?.forEach { it.delete() }; directory.delete() }
     }
 
+    @Test fun archiveReplayUsesTheReviewedLocalEngineWithoutServerTraffic() = runBlocking {
+        val expected = System.getenv("VORTX_EXPECT_ARCHIVE_REPLAY") ?: "0"
+        require(expected == "0" || expected == "1")
+        open(Store()).use { session ->
+            val repo = repository { session }
+            assertNull(repo.captureArchiveReplay("foreign", "owner"))
+            assertNull(repo.captureArchiveReplay("receipt-fixture", "foreign"))
+            val policy = requireNotNull(repo.captureArchiveReplay("receipt-fixture", "owner"))
+            val action = policy.Selection(1_000_000, 4_000_000)
+            assertFalse(action.approve(1_000_000, 4_000_000, 5_000_000, 0, false, true))
+            assertFalse(action.approve(1_000_000, 4_000_000, 5_000_000, 0, true, false))
+            assertEquals(expected == "1", action.approve(1_000_000, 4_000_000, 5_000_000, 0, true, true))
+            val replay = com.vortx.android.mediaserver.RecordingReplayTest().replayWith(policy)
+            try {
+                assertEquals(expected == "1", replay != null)
+                if (replay != null) assertTrue(replay.url.startsWith("vortx-server://media/"))
+            } finally { replay?.playbackLease?.close() }
+        }
+    }
+
     @Test fun editionResumeUsesTheReviewedLocalEngineWithoutServerTraffic() = runBlocking {
         val expected = System.getenv("VORTX_EXPECT_EDITION_RESUME") ?: "0"
         require(expected == "0" || expected == "1") { "Expected edition capability must be 0 or 1" }

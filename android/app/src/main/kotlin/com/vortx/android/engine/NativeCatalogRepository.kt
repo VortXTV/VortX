@@ -507,6 +507,17 @@ internal class NativeCatalogRepository(
     }
     private fun unsupported(capability: String): Nothing = throw UnsupportedOperationException("Native $capability is not enabled in this build")
     private fun session() = sessionProvider()
+    /** IO only. Keep the exact native mount from the listing through handoff. Never sample a new session on play. */
+    internal fun captureArchiveReplay(accountId: String, profileId: String): ArchiveReplayPolicy? {
+        val captured = session()
+        val read = captured.read()
+        val owner = read.owner
+        if (!owner.scope.accountID.equals("account.$accountId", ignoreCase = true) ||
+            owner.profileID != profileId || parental(read) || !captured.retainsPlaybackOwner(owner)) return null
+        return ArchiveReplayPolicy(profileId, { captured.retainsPlaybackOwner(owner) }) { query ->
+            captured.resolve(query, owner)
+        }
+    }
     // sessionProvider checks the current authenticated mount before any native or network work.
     private fun addonSession(): VortxNativeSession = try {
         session()

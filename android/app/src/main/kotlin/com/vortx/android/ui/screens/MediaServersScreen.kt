@@ -105,6 +105,7 @@ fun MediaServersScreen(onBack: () -> Unit, modifier: Modifier = Modifier) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, onBack: () -> Unit, modifier: Modifier) {
+    val appContext = LocalContext.current.applicationContext
     val current = viewer?.owner
     val refused by MediaServerRepository.refused.collectAsState()
     var servers by remember(current, boundary) { mutableStateOf(MediaServerRepository.servers(current)) }
@@ -160,7 +161,9 @@ private fun MediaServersContent(viewer: ServerSettingsViewer?, boundary: Long, o
                     record = record,
                     refusal = refused[record.id],
                     onBrowse = if (adding != null || record.needsReauth || record.id in refused) null else ({
-                        val library = ServerLibrary.open(record.id, viewer, boundary)
+                        val native = (appContext as? com.vortx.android.VortXApplication)?.catalogRepository as?
+                            com.vortx.android.engine.NativeCatalogRepository
+                        val library = ServerLibrary.open(record.id, viewer, boundary, native)
                         if (library == null) mutationError = "This library changed. Reopen Media servers."
                         else {
                             mutationError = null

@@ -12,6 +12,15 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.suspendCancellableCoroutine
+
+/** Replay runs synchronous OkHttp reads on IO. A dismissed selection must interrupt even a pending body. */
+internal suspend fun <T> replayRead(cancel: () -> Unit, read: () -> T): T =
+    suspendCancellableCoroutine { continuation ->
+        continuation.invokeOnCancellation { cancel() }
+        if (continuation.isActive) continuation.resumeWith(runCatching(read))
+    }
 
 /** A login, Quick Connect secret or server token never follows a Location header. */
 internal class MediaServerHttp(
@@ -29,7 +38,8 @@ internal class MediaServerHttp(
     }
 
     suspend fun request(method: String, urlString: String, headers: Map<String, String>,
-                        body: String? = null, libraryCurrent: (() -> Boolean)? = null): IntegrationsHttp.Response = withContext(Dispatchers.IO) {
+                        body: String? = null, libraryCurrent: (() -> Boolean)? = null,
+                        replay: Boolean = false): IntegrationsHttp.Response = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder().url(urlString).apply {
                 headers.forEach { (name, value) -> header(name, value) }
@@ -41,25 +51,30 @@ internal class MediaServerHttp(
                 currentCoroutineContext().ensureActive()
                 check(libraryCurrent?.invoke() != false && homeCurrent?.invoke() != false) { "Library changed" }
             }
-            suspend fun checkSignIn() {
+            val caller = currentCoroutineContext()
+            fun checkSignIn() {
                 if (signInCurrent == null) return
-                currentCoroutineContext().ensureActive()
+                caller.ensureActive()
                 if (!signInCurrent()) throw kotlinx.coroutines.CancellationException("Sign-in retired")
             }
             checkSignIn()
-            call.execute().use {
+            fun execute() = call.execute().use {
                 checkSignIn()
                 // Report at headers. Cancellation can discard the return from withContext.
                 if (it.code == 401 || it.code == 403) homeRefused?.invoke(it.code)
-                if (!it.isSuccessful) return@withContext IntegrationsHttp.Response(it.code, "")
+                if (!it.isSuccessful) return@use IntegrationsHttp.Response(it.code, "")
                 if (libraryCurrent != null) {
-                    currentCoroutineContext().ensureActive()
+                    caller.ensureActive()
                     check(libraryCurrent()) { "Library changed" }
                     // Limit the decoded body as well as the requested page, even without Content-Length.
                     check(!it.body.source().request(1_048_577L)) { "Library page too large" }
                 }
                 IntegrationsHttp.Response(it.code, it.body.string())
             }
+            if (replay) {
+                call.timeout().timeout(8, TimeUnit.SECONDS)
+                replayRead(call::cancel, ::execute)
+            } else execute()
         } catch (_: IllegalArgumentException) {
             // Invalid request text must never reach error messages with a token attached.
             IntegrationsHttp.Response(0, "")
@@ -71,6 +86,11 @@ internal class MediaServerHttp(
             IntegrationsHttp.Response(if (network) HOME_NETWORK_FAILURE else 0, "")
         }
     }
+
+    /** Use the same no-redirect transport as the authenticated recording decision. */
+    fun recordingLease(target: String, authorization: String, size: Long, current: () -> Boolean, refused: (Int) -> Unit) =
+        MediaServerPlayback("vortx-server://media/${java.util.UUID.randomUUID()}", target, authorization,
+            current, refused, calls, kind = MediaServerKind.JELLYFIN, replaySize = size)
 }
 
 internal fun validServerField(value: String): Boolean =
