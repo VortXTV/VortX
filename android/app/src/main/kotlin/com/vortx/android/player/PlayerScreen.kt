@@ -533,8 +533,12 @@ fun PlayerScreen(
     // SEEK STEP (Apple `stremiox.seekStep`): the ms step every discrete relative seek uses -- the transport
     // +/- buttons, the double-tap gesture, the TV remote FF/RW keys, and the hidden-chrome D-pad nudge.
     // Read once per session; a change takes effect on the next play, like Apple's @AppStorage.
-    val seekStepMs = remember(playbackSessionKey) { SeekStepSetting.stepMs(context) }
-    val seekStepSeconds = remember(seekStepMs) { (seekStepMs / 1000L).toInt() }
+    val legacyStep = remember(playbackSessionKey) { SeekStepSetting.current(context) }
+    val steps = remember(playbackSessionKey) { PlayerInputSettings.steps(context) }
+    val seekStepMs = steps.stepMs(true, legacyStep)
+    val backStepMs = steps.stepMs(false, legacyStep)
+    val seekStepSeconds = (seekStepMs / 1000L).toInt()
+    val controllerEnabled = remember(playbackSessionKey) { PlayerInputSettings.controllerEnabled(context) }
 
     // DEFAULT VOLUME + MUTE (Apple `stremiox.playerVolume` / `stremiox.playerMuted`), host-tracked so the
     // in-player slider stays reactive. Applied to the live engine at load (below); the slider / mute button
@@ -918,6 +922,7 @@ fun PlayerScreen(
     // wraps this screen). Deliberately AFTER the orientation/immersive effect so the connecting frame is
     // already landscape + edge-to-edge.
     val engine = builtEngine
+    val gamepad = rememberPlayerGamepadInput(hostActivity, controllerEnabled)
     DisposableEffect(playbackSessionKey, engine) {
         onDispose { cancelAddonSubtitlePreparation() }
     }
@@ -934,12 +939,18 @@ fun PlayerScreen(
         else engine.state.collectAsStateWithLifecycle().value
     }
     if (engine == null) {
+        val connectingFocus = remember { FocusRequester() }
+        LaunchedEffect(gamepad) {
+            if (controllerEnabled) runCatching { connectingFocus.requestFocus() }
+        }
         val showStartup = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,
             PlaybackStartupEvidence.AWAITING, allowed = !playerExitRequested && hostActivity?.isInPictureInPictureMode != true)
         val startupArtwork = playerStartupPlaceholder(currentPlayable)
         Box(
             modifier = modifier
                 .fillMaxSize()
+                .then(if (controllerEnabled) Modifier.focusRequester(connectingFocus)
+                    .onPreviewKeyEvent { gamepad.key(it.nativeKeyEvent) }.focusable() else Modifier)
                 .background(Color.Black),
             contentAlignment = Alignment.Center,
         ) {
@@ -2889,6 +2900,16 @@ fun PlayerScreen(
         }
     }
 
+    fun userEdgeSeek(forward: Boolean): Long? {
+        val state = engine.state.value
+        if (keyboardOverlayOpen() || effectiveError || pip.isInPip || playerExitRequested ||
+            sourceSwitchState.isSwitching || originalPlaybackOwner?.isActive != true || engineHolder.get() !== engine) return null
+        val target = steps.edgeTarget(forward, legacyStep, state.positionMs, state.durationMs, chapters, currentPlayable.isLive)
+            ?: return null
+        if (steps.chapterEdges) userSeekLocalTo(target) else userSeekLocalBy(if (forward) seekStepMs else -backStepMs)
+        return target
+    }
+
     fun performKeyboardShortcut(shortcut: PlayerKeyboardShortcut, keyCode: Int): Boolean {
         when (shortcut) {
             PlayerKeyboardShortcut.TOGGLE_PLAYBACK -> {
@@ -2897,7 +2918,7 @@ fun PlayerScreen(
             }
             PlayerKeyboardShortcut.SEEK_BACK, PlayerKeyboardShortcut.SEEK_FORWARD -> {
                 showControls()
-                userSeekLocalBy(if (shortcut == PlayerKeyboardShortcut.SEEK_FORWARD) seekStepMs else -seekStepMs)
+                userSeekLocalBy(if (shortcut == PlayerKeyboardShortcut.SEEK_FORWARD) seekStepMs else -backStepMs)
             }
             PlayerKeyboardShortcut.SEEK_PERCENT -> {
                 val duration = engine.state.value.durationMs
@@ -2960,12 +2981,56 @@ fun PlayerScreen(
         return true
     }
 
+    fun gamepadContext(): GamepadContext {
+        val state = engine.state.value
+        fun hasEpisode(next: Boolean) = !isLocalSession && currentOnSwitchEpisode != null &&
+            adjacentKeyboardEpisode(episodeOptions, sourceSwitchState.playable.mediaRef, next) != null
+        return GamepadContext(currentPlayable.isLive, state.positionMs, state.durationMs, chapters,
+            previous = hasEpisode(false), next = hasEpisode(true),
+            sources = currentOnSwitchSource != null && sourceOptions.isNotEmpty(),
+            backMs = backStepMs, forwardMs = seekStepMs)
+    }
+    gamepad.bindPlayback(engine, allowed = {
+        !keyboardOverlayOpen() && !controlsLocked && !effectiveError && !pip.isInPip && !playerExitRequested &&
+            !sourceSwitchState.isSwitching && !engine.state.value.hasEnded && !engine.state.value.hasError &&
+            originalPlaybackOwner?.isActive == true && engineHolder.get() === engine
+    }) { event ->
+        fun shortcut() {
+            val shortcut = event.action.keyboardEquivalent() ?: return
+            performKeyboardShortcut(shortcut, AndroidKeyEvent.KEYCODE_UNKNOWN)
+        }
+        when (event.action) {
+            ControllerAction.SOURCES -> if (gamepadContext().sources) {
+                showControls()
+                controlSheet.value = ControlSheet.SOURCES
+            }
+            ControllerAction.PREVIOUS, ControllerAction.NEXT -> {
+                when (val target = gamepadContext().shoulder(event.action == ControllerAction.NEXT)) {
+                    is ControllerShoulderTarget.Chapter -> {
+                        showControls()
+                        userSeekLocalTo((target.seconds * 1000).roundToLong())
+                    }
+                    ControllerShoulderTarget.Episode -> shortcut()
+                    ControllerShoulderTarget.None -> Unit
+                }
+            }
+            ControllerAction.SEEK_BACK, ControllerAction.SEEK_FORWARD ->
+                if (!currentPlayable.isLive && engine.state.value.durationMs > 0L) {
+                    showControls()
+                    val step = if (event.action == ControllerAction.SEEK_FORWARD) seekStepMs else -backStepMs
+                    userSeekLocalBy(step * event.multiplier)
+                }
+            else -> shortcut()
+        }
+    }
+
     PlayerSurfaceBox(
         modifier = modifier
             .fillMaxSize()
             .focusRequester(rootFocus)
             .onPreviewKeyEvent { event ->
                 val native = event.nativeKeyEvent
+                if (gamepad.key(native)) return@onPreviewKeyEvent true
                 val key = native.deviceId to native.keyCode
                 // Pair a handled down with its up, even if that down opened a sheet or changed focus.
                 if (event.type == KeyEventType.KeyUp) return@onPreviewKeyEvent consumedKeyboardKeys.remove(key)
@@ -2991,6 +3056,10 @@ fun PlayerScreen(
             }
             .onKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                // Let Android translate raw confirm/back presses even when the chrome is hidden or locked.
+                if (event.nativeKeyEvent.isFromSource(InputDevice.SOURCE_GAMEPAD) &&
+                    event.nativeKeyEvent.keyCode in listOf(AndroidKeyEvent.KEYCODE_BUTTON_A, AndroidKeyEvent.KEYCODE_BUTTON_B)
+                ) return@onKeyEvent false
                 // MEDIA transport keys (TV remote play/pause/ffwd/rew, BT keyboards) drive the
                 // engine directly, before every other branch: a deliberate hardware transport press
                 // is never the accidental touch the lock guards, and a blind press while the chrome
@@ -3017,12 +3086,12 @@ fun PlayerScreen(
                     }
                     Key.MediaFastForward -> {
                         showControls()
-                        userSeekLocalBy(seekStepMs)
+                        userEdgeSeek(true)
                         return@onKeyEvent true
                     }
                     Key.MediaRewind -> {
                         showControls()
-                        userSeekLocalBy(-seekStepMs)
+                        userEdgeSeek(false)
                         return@onKeyEvent true
                     }
                     else -> Unit
@@ -3111,10 +3180,7 @@ fun PlayerScreen(
                     // Mirrors Apple's `hiddenSeek`.
                     if (event.key == Key.DirectionLeft || event.key == Key.DirectionRight) {
                         val forward = event.key == Key.DirectionRight
-                        val delta = if (forward) seekStepMs else -seekStepMs
-                        userSeekLocalBy(delta)
-                        // The pill shows the predicted target; the engine clamps the real seek to the file.
-                        seekNudgeTargetMs = (latestState.positionMs + delta).coerceAtLeast(0L)
+                        seekNudgeTargetMs = userEdgeSeek(forward) ?: return@onKeyEvent false
                         seekNudgeTick++
                         return@onKeyEvent true
                     }
@@ -3165,14 +3231,15 @@ fun PlayerScreen(
             holdable = !isTvPlayer && !playerState.isPaused,
             partyState = partySession?.state,
             wheelStepMs = seekStepMs,
+            backStepMs = backStepMs,
             onWheelSeekBy = seekByFromChrome,
             emberAccent = emberAccent,
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(engine, controlsLocked, pip.isInPip, stillWatchingPrompt) {
+                .pointerInput(engine, controlsLocked, pip.isInPip, stillWatchingPrompt, overlayOpen, effectiveError) {
                     // The Still Watching modal owns the surface while it is up: no bare-video tap should
                     // toggle the chrome or seek underneath it.
-                    if (pip.isInPip || stillWatchingPrompt) return@pointerInput
+                    if (pip.isInPip || stillWatchingPrompt || overlayOpen || effectiveError) return@pointerInput
                     if (controlsLocked) {
                         // Locked: taps only reveal the unlock affordance; the double-tap seek is
                         // deliberately absent so no gesture can move playback.
@@ -3184,8 +3251,7 @@ fun PlayerScreen(
                             },
                             onDoubleTap = { offset ->
                                 val forward = offset.x >= size.width / 2
-                                // The double-tap step follows the viewer's Skip step (Apple `stremiox.seekStep`).
-                                userSeekLocalBy(if (forward) seekStepMs else -seekStepMs)
+                                userEdgeSeek(forward)
                                 showControls()
                             },
                         )
@@ -3232,6 +3298,7 @@ fun PlayerScreen(
             // Share the same active-media evidence as the badge row; unknown range stays absent.
             dynamicRange = playerState.metadata.dynamicRange.label,
             seekStepMs = seekStepMs,
+            backStepMs = backStepMs,
             seekStepSeconds = seekStepSeconds,
             playerVolume = playerVolume,
             playerMuted = playerMuted,
@@ -3505,6 +3572,13 @@ fun PlayerScreen(
             shareLink = shareLink,
             isTvPlayer = isTvPlayer,
             keyboardEpisodeShortcutsAvailable = !isLocalSession && currentOnSwitchEpisode != null,
+            gamepadHints = when {
+                !controllerEnabled -> null
+                controlSheet.value == ControlSheet.GAMEPAD_SHORTCUTS -> gamepadContext().hints(gamepad.family) { id, args ->
+                    context.getString(id, *args)
+                }
+                else -> emptyList()
+            },
             modifier = Modifier.fillMaxSize(),
         )
 

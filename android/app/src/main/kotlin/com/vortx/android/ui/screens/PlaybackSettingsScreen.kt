@@ -60,6 +60,8 @@ import com.vortx.android.player.PlayerTimeLabel
 import com.vortx.android.player.PlayerTimeLabelSettings
 import com.vortx.android.player.PlayerVolumeSettings
 import com.vortx.android.player.SeekStepSetting
+import com.vortx.android.player.PlayerInputSettings
+import com.vortx.android.player.PlayerSeekSteps
 import com.vortx.android.player.StillWatchingSettings
 import com.vortx.android.player.CaptionEditor
 import com.vortx.android.player.SubtitlePreview
@@ -143,6 +145,12 @@ fun PlaybackSettingsScreen(
     }
     var autoAddLibrary by remember { mutableStateOf(AutoAddLibrarySetting.isEnabled(appContext)) }
     var seekStep by remember { mutableStateOf(SeekStepSetting.current(appContext)) }
+    var steps by remember { mutableStateOf(PlayerInputSettings.steps(appContext)) }
+    var controllerEnabled by remember { mutableStateOf(PlayerInputSettings.controllerEnabled(appContext)) }
+    fun updateSteps(next: PlayerSeekSteps) {
+        steps = next
+        PlayerInputSettings.setSteps(appContext, next)
+    }
     var defaultVolume by remember { mutableStateOf(PlayerVolumeSettings.volume(appContext)) }
     var stillWatchingPrompt by remember { mutableStateOf(StillWatchingSettings.promptEnabled(appContext)) }
     var timeLabelMode by remember { mutableStateOf(PlayerTimeLabelSettings.mode(appContext)) }
@@ -299,9 +307,7 @@ fun PlaybackSettingsScreen(
 
             SettingsSection(
                 title = "Player controls",
-                footer = "Skip step sets how far the +/- buttons, a double-tap, and the remote fast-forward " +
-                    "jump. Default volume is the level a new playback starts at, and the in-player slider " +
-                    "moves the same value.",
+                footer = stringResource(R.string.seek_controls_detail),
             ) {
                 PickerRow(
                     label = "Skip step",
@@ -312,6 +318,21 @@ fun PlaybackSettingsScreen(
                         SeekStepSetting.setCurrent(appContext, it)
                     },
                 )
+                val choices = listOf(PlayerSeekSteps.DEFAULT to stringResource(R.string.seek_use_default)) +
+                    SeekStepSetting.choices
+                PickerRow(stringResource(R.string.seek_back_step), choices, steps.back) {
+                    updateSteps(steps.copy(back = it))
+                }
+                PickerRow(stringResource(R.string.seek_forward_step), choices, steps.forward) {
+                    updateSteps(steps.copy(forward = it))
+                }
+                ToggleRow(stringResource(R.string.seek_chapter_edges), stringResource(R.string.seek_chapter_detail),
+                    steps.chapterEdges) { updateSteps(steps.copy(chapterEdges = it)) }
+                ToggleRow(stringResource(R.string.pad_title), stringResource(R.string.pad_enable_detail),
+                    controllerEnabled) {
+                    controllerEnabled = it
+                    PlayerInputSettings.setControllerEnabled(appContext, it)
+                }
                 PickerRow(
                     label = "Default volume",
                     options = PlayerVolumeSettings.pickerSteps(appContext).map { pct ->
