@@ -188,8 +188,8 @@ export async function fetchSimilar(meta: MetaItem): Promise<MetaItem[]> {
   const genre = meta.genres?.[0];
   if (!genre || (meta.type !== "movie" && meta.type !== "series")) return [];
   const base = CINEMETA_URL.replace(/\/manifest\.json$/, "");
-  const url = `${base}/catalog/${meta.type}/top/genre=${encodeURIComponent(genre)}.json`;
   try {
+    const url = `${base}/catalog/${meta.type}/top/genre=${encodeURIComponent(genre)}.json`;
     const data = await fetchJson<CatalogResponse>(url);
     return validMetas(data.metas)
       .filter((m) => m.id !== meta.id)
@@ -199,33 +199,40 @@ export async function fetchSimilar(meta: MetaItem): Promise<MetaItem[]> {
   }
 }
 
-/** "Top Picks for you": aggregate genre-similar titles from the user's recent seeds (watch history +
- *  library). Each seed's meta is fetched for its genres, then its similar list; the lists are interleaved
- *  by seed so the rail reflects multiple tastes (recency-first). Excludes ids the user has already seen.
- *  Keyless; returns [] when there are no usable seeds (cold start). */
+/** Keep the seed attached to the exact genre result that supplied a card.
+ *  Rebuild in seed order as each list arrives, without waiting for a slow neighbour. */
+export interface TopPick { item: MetaItem; seed: MetaItem }
+
 export async function fetchTopPicks(
   addons: Addon[],
   seeds: MetaItem[],
   excludeIds: Set<string>,
+  current: (seed: MetaItem) => boolean = () => true,
+  publish?: (picks: TopPick[]) => void,
 ): Promise<MetaItem[]> {
   const top = seeds.slice(0, 3);
-  if (!top.length) return [];
-  const metas = await Promise.all(top.map((s) => fetchMeta(addons, s.type, s.id)));
-  const lists = await Promise.all(metas.map((m) => (m ? fetchSimilar(m) : Promise.resolve([]))));
-  const seen = new Set(excludeIds);
-  const out: MetaItem[] = [];
-  const maxLen = lists.reduce((n, l) => Math.max(n, l.length), 0);
-  for (let i = 0; i < maxLen && out.length < 18; i++) {
-    for (const list of lists) {
-      const m = list[i];
-      if (m && !seen.has(m.id)) {
-        seen.add(m.id);
-        out.push(m);
-        if (out.length >= 18) break;
+  const lists: MetaItem[][] = top.map(() => []);
+  let picks: TopPick[] = [];
+  await Promise.all(top.map(async (seed, index) => {
+    const owns = () => current(seed);
+    const meta = await fetchMeta(addons, seed.type, seed.id, { current: owns });
+    if (!meta || !owns()) return;
+    const matches = await fetchSimilar(meta);
+    if (!owns()) return;
+    lists[index] = matches.map(item => detailMeta(item, seed.type, item.id)).filter(item => item !== null);
+    const seen = new Set(excludeIds);
+    picks = [];
+    for (let rank = 0; rank < 18; rank++) {
+      for (const [slot, list] of lists.entries()) {
+        const item = list[rank];
+        if (!item || !item.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        picks.push({ item, seed: top[slot] });
       }
     }
-  }
-  return out;
+    publish?.(picks);
+  }));
+  return picks.slice(0, 18).map(pick => pick.item);
 }
 
 // ---- Search ------------------------------------------------------------------------------------
@@ -273,7 +280,7 @@ interface DetailRequest {
   remaining?(addons: Addon[]): void;
 }
 
-function detailMeta(meta: MetaItem, type: string, id: string): MetaItem | null {
+export function detailMeta(meta: MetaItem, type: string, id: string): MetaItem | null {
   if (meta.type !== type || meta.id !== id || typeof meta.name !== "string" || !meta.name.trim()) return null;
   const item = { ...meta };
   for (const key of ["poster", "background", "logo", "description", "releaseInfo", "imdbRating", "runtime"] as const) {

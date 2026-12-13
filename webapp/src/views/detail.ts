@@ -203,7 +203,7 @@ export async function openDetail(
   };
   let remaining: Addon[] = [];
   const meta = await fetchMeta(addons, type, id, { current, remaining: list => { remaining = list; } });
-  if (!sameOwner()) return;
+  if (state !== openedState || hostEl !== host || host.isConnected === false) return;
   if (!meta || !current()) {
     host.innerHTML = `<div class="detail"><div class="detail-loading">Could not load this title.</div></div>`;
     return;

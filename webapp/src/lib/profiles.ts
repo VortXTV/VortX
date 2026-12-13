@@ -59,6 +59,7 @@ export function retireNativeLookIntent(scope: string, profileId: string, binding
   } catch { /* A live newer edit must never be retired by this receipt. */ }
 }
 let cache: Profile[] | null = null;
+let temporaryGuest: Profile | undefined;
 let nativeRoster: Profile[] | null = null;
 let nativeScope = "";
 const activeKey = (): string => nativeRoster ? `${ACTIVE_KEY}.${nativeScope}` : ACTIVE_KEY;
@@ -126,6 +127,7 @@ function persist(profiles: Profile[]): void {
   cache = profiles;
   try {
     localStorage.setItem(KEY, JSON.stringify(profiles));
+    temporaryGuest = undefined;
   } catch {
     /* private mode / quota: keep the in-memory roster for this session */
   }
@@ -150,8 +152,10 @@ export function profiles(): Profile[] {
   if (nativeRoster) return nativeRoster;
   if (cache) return cache;
   let parsed: Profile[] = [];
+  let firstVisit = false;
   try {
     const raw = localStorage.getItem(KEY);
+    firstVisit = raw === null;
     parsed = raw ? (JSON.parse(raw) as Profile[]) : [];
   } catch {
     parsed = [];
@@ -160,6 +164,7 @@ export function profiles(): Profile[] {
   if (!valid.length) {
     const def: Profile = { id: randomId(), name: "You", avatar: PROFILE_AVATARS[0], look: lookFromSettings() };
     cache = [def];
+    if (firstVisit) temporaryGuest = def;
     persist(cache);
     return cache;
   }
@@ -213,26 +218,52 @@ export function activeScope(): string {
   return isOwnerProfile(id) ? "" : id;
 }
 
-/** Read the active key once. Unlike navigation, a failed or stale profile selection
- *  must never fall back to displaying the owner's library on another profile. */
-export function savedPosterProfile(scope: string): { id: string; owner: boolean; binding?: string } | null {
+/** Only the default created in this tab on an empty first visit may keep
+ *  browsing after its roster write failed. This never supplies a storage key. */
+export function temporaryGuestProfile(): Profile | null {
+  const guest = temporaryGuest;
+  if (!guest || nativeScope || nativeRoster || cache?.length !== 1 || cache[0] !== guest ||
+      guest.kids || guest.restricted || guest.badgeAccount || guest.nativeBinding) return null;
   try {
-    if (nativeScope !== scope || !!nativeRoster !== !!scope) return null;
+    return localStorage.getItem(KEY) === null && localStorage.getItem(ACTIVE_KEY) === null ? guest : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read the active key once. Navigation can fall back to Owner, but a failed or
+ *  stale selection cannot authorise a library or progress edit. */
+export function selectedStorageProfile(initialise = false): {
+  id: string; owner: boolean; kids: boolean; nativeScope: string; binding?: string;
+} | null {
+  try {
+    if (!!nativeRoster !== !!nativeScope) return null;
     const selected = localStorage.getItem(activeKey());
-    const live: Profile[] = nativeRoster ?? JSON.parse(localStorage.getItem(KEY) ?? "null");
+    const raw = nativeRoster ? null : localStorage.getItem(KEY);
+    if (initialise && !nativeRoster && !cache && selected === null && raw === null) {
+      profiles(); // First visit only. Require the new roster to have persisted.
+      return selectedStorageProfile();
+    }
+    const live: Profile[] = nativeRoster ?? JSON.parse(raw ?? "null");
     if (!Array.isArray(live) || !live.length) return null;
     const roster = nativeRoster ?? cache ?? live;
     if (live[0]?.id !== roster[0]?.id || live[0]?.badgeAccount !== roster[0]?.badgeAccount) return null;
     const id = selected ?? roster[0]?.id;
     if (!id || typeof id !== "string") return null;
+    const kids = !!roster.find(row => row?.id === id)?.kids;
     for (const rows of [roster, live]) {
       const matches = rows.filter(row => row?.id === id);
-      if (matches.length !== 1 || matches[0].kids || matches[0].restricted || typeof matches[0].name !== "string") return null;
+      if (matches.length !== 1 || !!matches[0].kids !== kids || matches[0].restricted || typeof matches[0].name !== "string") return null;
     }
-    return { id, owner: roster[0].id === id, binding: nativeRoster?.find(row => row.id === id)?.nativeBinding };
+    return { id, owner: roster[0].id === id, kids, nativeScope, binding: nativeRoster?.find(row => row.id === id)?.nativeBinding };
   } catch {
     return null;
   }
+}
+
+export function savedPosterProfile(scope: string) {
+  const selected = selectedStorageProfile();
+  return selected && !selected.kids && selected.nativeScope === scope ? selected : null;
 }
 
 /** Switch the active profile and apply its look + languages to the live Settings. */

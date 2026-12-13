@@ -326,7 +326,24 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     settings.updateSettings({ accentID: "gold" }); // No main profile: settings must remain pending.
     store.recordProgress({ id: "owner-title", type: "movie", name: "Owner" }, 20, 100);
     const overlay = profiles.addProfile("Synthetic overlay", "🦊");
-    store.recordProgress({ id: "overlay-title", type: "movie", name: "Overlay" }, 30, 100);
+    const admitted = store.captureProgressAdmission();
+    const { getItem, setItem } = localStorage;
+    let saved = false;
+    try {
+      // A later storage error must not reassign an already accepted edit to Owner.
+      localStorage.setItem = (key, value) => {
+        setItem(key, value);
+        if (key === "vortx.web.cw.v1." + overlay.id) saved = true;
+      };
+      localStorage.getItem = key => {
+        if (saved && key === "vortx.web.activeProfile.v1") throw new Error("unreadable");
+        return getItem(key);
+      };
+      store.recordProgress({ id: "overlay-title", type: "movie", name: "Overlay" }, 30, 100, admitted);
+      assert.equal(saved, true);
+    } finally {
+      Object.assign(localStorage, { getItem, setItem });
+    }
     await advance(1_000); const doc = await server.read();
     assert.deepEqual(doc.webProgress.owner.map((e) => e.id), ["owner-title"]);
     assert.deepEqual(doc.webProgress.byProfile[overlay.id].map((e) => e.id), ["overlay-title"]);

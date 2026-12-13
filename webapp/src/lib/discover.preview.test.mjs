@@ -14,6 +14,7 @@ registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context);
 } });
+globalThis.Event = FakeEvent; // This synthetic window sets target and currentTarget during dispatch.
 globalThis.HTMLElement = class extends EventTarget {};
 const dom = createFakeDom({ Base: HTMLElement });
 globalThis.document = dom.document;
