@@ -660,6 +660,21 @@ class PackagingLaneResolve(unittest.TestCase):
                 # A named annotation, not just a failed test command.
                 self.assertRegex(result.stdout, r"(?m)^::error::[^\n]*LibTrueHD")
 
+    def test_a_linked_package_off_its_reviewed_commit_is_named(self):
+        # A newer patch tag upstream moves the free resolve's pin and checkout together. The step must say which
+        # package left which reviewed commit, as it does for LibTrueHD, not stop on a bare test command.
+        for key, (name, location, version, revision) in MANDATORY_PINS.items():
+            others = [row for other, row in CURRENT_PINS.items() if other != key]
+            for label, case in (("a newer commit", dict(pins=others + [(name, location, version, "d" * 40)])),
+                                ("checkout off its pin", dict(pins=list(CURRENT_PINS.values()), heads={name: "e" * 40})),
+                                ("no checkout", dict(pins=list(CURRENT_PINS.values()),
+                                                     checkouts=[row[0] for row in others]))):
+                with self.subTest(package=name, case=label):
+                    result = self.run_step(**case)
+                    self.assertNotEqual(result.returncode, 0, label)
+                    self.assertRegex(result.stdout,
+                                     rf"(?m)^::error::{name} [^\n]*{re.escape(version)} commit {revision}$")
+
     def test_every_linked_package_stays_mandatory_and_exact(self):
         for key, (name, location, version, revision) in MANDATORY_PINS.items():
             others = [row for other, row in CURRENT_PINS.items() if other != key]
