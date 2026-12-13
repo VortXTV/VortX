@@ -360,6 +360,7 @@ private fun QueueRowActions(record: DownloadRecord, isFirst: Boolean, isLast: Bo
             }
             DownloadState.COMPLETED -> Unit
         }
+        DownloadReplacementAction(record)
         Chip(
             label = "Delete",
             selected = false,

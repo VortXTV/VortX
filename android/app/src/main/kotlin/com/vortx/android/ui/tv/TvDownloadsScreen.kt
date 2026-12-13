@@ -50,6 +50,7 @@ import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.Playable
 import com.vortx.android.ui.screens.rememberDownloadRetryAction
+import com.vortx.android.ui.screens.DownloadReplacementAction
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXShapes
 import com.vortx.android.ui.theme.VortXTheme
@@ -354,6 +355,7 @@ private fun TvDownloadRow(record: DownloadRecord, title: String?, onPlay: (Playa
                     }
                     DownloadState.QUEUED -> Unit
                 }
+                DownloadReplacementAction(record, tv = true)
                 // cancel() IS the delete action: it stops any transfer, removes the row, and frees the queue slot.
                 TvFilterChip(
                     label = "Delete",

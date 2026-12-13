@@ -1,6 +1,7 @@
 package com.vortx.android.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -389,6 +390,11 @@ private fun DownloadRow(
                 Chip(label = "Play", selected = false, leadingIcon = VortXIcons.playFill, onClick = { openReady(record) })
             } else {
                 DownloadRowActions(record, retry, onPlay)
+            }
+        }
+        if (record.state == DownloadState.FAILED) {
+            Box(Modifier.padding(start = VortXTheme.spacing.sm, bottom = VortXTheme.spacing.sm)) {
+                DownloadReplacementAction(record)
             }
         }
     }

@@ -188,6 +188,157 @@ class NativeNzbSourcesTest {
         nzbSourceAggregator = source.aggregator(), sessionProvider = session,
     )
 
+    @Test fun downloadPreparationIsIsolatedCannotBeAdoptedAndRetiresOnOwnerABA() = runBlocking {
+        for (type in listOf(MediaType.MOVIE, MediaType.SERIES)) {
+            val episode = if (type == MediaType.SERIES) Episode("tt123456:1:2", "Second", 1, 2) else null
+            val name = if (episode != null) "Fixture.S01E02.mkv" else "Fixture.2024.mkv"
+            val transport = Transport().apply {
+                contentOverride = { request, _ ->
+                    if (request.getString("resource") == "stream") JSONObject().put("streams",
+                        JSONArray().put(JSONObject().put("url", "https://media.invalid/$name").put("name", "Fixture")))
+                    else null
+                }
+            }
+            open(transport).use { session ->
+                val resolves = AtomicInteger()
+                val indexers = ConfigSource(account)
+                val repo = NativeCatalogRepository(playbackResolver = NativePlaybackResolver { source, _ ->
+                    resolves.incrementAndGet()
+                    requireNotNull(nativeDirectPlayable(source))
+                }, nzbSourceAggregator = indexers.aggregator(), sessionProvider = { session })
+                val previous = repo.streams(type, "tt123456", episode?.id).getOrThrow().first().streams.first()
+                indexers.configs = listOf(config("one"))
+                val prepared = requireNotNull(repo.openDownloadPreparation(type, "tt123456", episode))
+                prepared.updates().collect {}
+                assertEquals(0, indexers.calls.get())
+                val source = prepared.groups.single().streams.single()
+                assertNull(prepared.adopt())
+                assertTrue(prepared.resolve(source.copy()).isFailure)
+                assertTrue(prepared.resolve(previous).isFailure)
+                assertEquals(0, resolves.get())
+                val result = prepared.resolve(source).getOrThrow()
+                assertEquals(episode?.id ?: "tt123456", result.playbackContext?.videoId)
+                assertEquals(episode?.episode, result.playbackContext?.episode)
+                val failed = DownloadRecord(contentId = "tt123456", videoId = episode?.id ?: "tt123456",
+                    type = type.id, name = "Fixture", season = episode?.season, episode = episode?.episode,
+                    remoteURL = "https://old.invalid/failed", localFilename = "old.mp4", state = DownloadState.FAILED)
+                assertNotNull(com.vortx.android.downloads.DownloadReplacement.confirmed(failed, source, result, prepared.owner))
+                assertTrue(repo.resolve(previous).isSuccess)
+                assertTrue(repo.resolve(source).isFailure)
+                session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), session.read().owner)
+                session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")), session.read().owner)
+                assertFalse(prepared.isCurrent())
+                assertTrue(prepared.resolve(source).isFailure)
+                prepared.close()
+            }
+        }
+    }
+
+    @Test fun downloadPreparationRequiresOneFreshApprovedEpisodeAndMatchingCoordinates() = runBlocking {
+        val episode = Episode("tt123456:1:2", "Second", 1, 2)
+        for (conflict in listOf("id", "number", "duplicate", "blocked", "missing")) {
+            val transport = Transport().apply {
+                contentOverride = { request, _ ->
+                    if (request.getString("resource") == "meta") {
+                        fun row(id: String, number: Int) = JSONObject().put("id", id).put("title", "Second")
+                            .put("season", 1).put("episode", number)
+                        val rows = JSONArray().put(row(episode.id, 2))
+                        when (conflict) {
+                            "id" -> rows.put(row(episode.id, 3))
+                            "number" -> rows.put(row("other", 2))
+                            "duplicate" -> rows.put(row(episode.id, 2))
+                            "missing" -> rows.remove(0)
+                        }
+                        JSONObject().put("meta", JSONObject().put("id", "tt123456").put("name", "Fixture")
+                            .put("type", "series").put("videos", rows))
+                    } else null
+                }
+            }
+            open(transport, kids = conflict == "blocked", blockedMeta = conflict == "blocked").use { session ->
+                val repo = repository(ConfigSource(account)) { session }
+                assertNull(repo.openDownloadPreparation(MediaType.SERIES, "tt123456", null))
+                assertNull(repo.openDownloadPreparation(MediaType.MOVIE, "tt123456", episode))
+                assertNull(repo.openDownloadPreparation(MediaType.TV, "tt123456", null))
+                val prepared = requireNotNull(repo.openDownloadPreparation(MediaType.SERIES, "tt123456", episode))
+                val result = runCatching { prepared.updates().collect {} }
+                assertTrue(conflict, result.isFailure)
+                assertTrue(conflict, prepared.groups.isEmpty())
+                prepared.close()
+            }
+        }
+    }
+
+    @Test fun downloadPreparationRechecksRestrictedMetadataEvenWithoutAnOwnerChange() = runBlocking {
+        val runtime = Runtime(kids = true)
+        val transport = Transport().apply {
+            contentOverride = { request, _ ->
+                if (request.getString("resource") == "stream") JSONObject().put("streams",
+                    JSONArray().put(JSONObject().put("url", "https://media.invalid/Fixture.S01E02.mkv").put("name", "Fixture")))
+                else null
+            }
+        }
+        VortxNativeSession.open(scope, "Owner", runtime, Store(), transport, true).use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            val episode = Episode("tt123456:1:2", "Second", 1, 2)
+            repo.streams(MediaType.SERIES, "tt123456", episode.id).getOrThrow()
+            val prep = requireNotNull(repo.openDownloadPreparation(MediaType.SERIES, "tt123456", episode))
+            prep.updates().collect {}
+            val selected = prep.groups.single().streams.single()
+            val target = requireNotNull(prep.resolve(selected).getOrThrow().playbackContext)
+            assertTrue(repo.admitDownloadReplacement(prep, target) { true })
+            runtime.blockedMeta = true
+            assertTrue(repo.streams(MediaType.SERIES, "tt123456", episode.id).isFailure)
+            assertEquals(prep.owner, repo.continueWatchingOwner())
+            assertFalse(repo.admitDownloadReplacement(prep, target) { error("Retired approval reached commit") })
+            prep.close()
+        }
+    }
+
+    @Test fun downloadPreparationRejectsMovieEpisodeClaimsMismatchedPeerTitlesAndDifferentYears() = runBlocking {
+        for (conflict in listOf("coordinates", "live", "scheduled", "future", "duplicate", "title", "year", "edition",
+            "series", "null-type", "movie", "absent-type")) {
+            val transport = Transport().apply {
+                contentOverride = { request, base ->
+                    val file = if (conflict == "edition") "Fixture.2023.mkv" else "Fixture.2024.mkv"
+                    val files = JSONArray().put(JSONObject().put("url", "https://media.invalid/$file").put("name", "Fixture"))
+                    if (request.getString("resource") == "stream") JSONObject().put("streams", files)
+                    else {
+                        val peer = base == peerUrl
+                        val video = JSONObject().put("id", "tt123456").put("streams", files)
+                        val videos = JSONArray().put(video)
+                        if (peer) when (conflict) {
+                            "series" -> video.put("type", "series")
+                            "null-type" -> video.put("type", JSONObject.NULL)
+                            "movie" -> video.put("type", "movie")
+                            "coordinates" -> video.put("season", 1).put("episode", 2)
+                            "live" -> video.put("isLive", true)
+                            "scheduled" -> video.put("behaviorHints", JSONObject().put("hasScheduledVideos", true))
+                            "future" -> video.put("released", "2999-12-31")
+                            "duplicate" -> videos.put(video)
+                        }
+                        JSONObject().put("meta", JSONObject().put("id", "tt123456").put("type", "movie")
+                            .put("name", if (peer && conflict == "title") "Fixture 2" else "Fixture")
+                            .put("releaseInfo", if (peer && conflict == "year") "1995" else "2024")
+                            .put("videos", videos))
+                    }
+                }
+            }
+            open(transport, addonCount = 2).use { session ->
+                val repo = repository(ConfigSource(account)) { session }
+                val prep = requireNotNull(repo.openDownloadPreparation(MediaType.MOVIE, "tt123456", null))
+                val result = runCatching { prep.updates().collect {} }
+                if (conflict == "movie" || conflict == "absent-type") {
+                    assertTrue(conflict, result.isSuccess)
+                    assertTrue(conflict, prep.groups.any { it.streams.isNotEmpty() })
+                } else {
+                    if (conflict != "edition") assertTrue(conflict, result.isFailure)
+                    assertTrue(conflict, prep.groups.none { it.streams.isNotEmpty() })
+                }
+                prep.close()
+            }
+        }
+    }
+
     private class QueuedDispatcher : CoroutineDispatcher() {
         private val queue = LinkedBlockingQueue<Runnable>()
         override fun dispatch(context: CoroutineContext, block: Runnable) { queue.put(block) }

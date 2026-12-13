@@ -11,7 +11,7 @@ import java.io.InputStream
  * unreadable, or malformed index must never authorize cleanup of recoverable media artifacts.
  */
 internal object DownloadIndexHydration {
-    private const val MAX_INDEX_BYTES = 4 * 1024 * 1024
+    const val MAX_INDEX_BYTES = 4 * 1024 * 1024
 
     sealed class Receipt<out T> {
         data object Missing : Receipt<Nothing>()

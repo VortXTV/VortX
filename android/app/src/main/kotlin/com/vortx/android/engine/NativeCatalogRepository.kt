@@ -8,6 +8,7 @@ import com.vortx.android.model.SourceInstallation
 import com.vortx.android.downloads.playableDownloadResumeMs
 import com.vortx.android.downloads.DownloadedPlaybackPolicy
 import com.vortx.android.downloads.DownloadedPolicyWitness
+import com.vortx.android.downloads.DownloadReplacement
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.player.PlaybackOwnerToken
@@ -266,12 +267,13 @@ internal class NativeCatalogRepository(
         val episode: Episode?,
         val slot: String,
         val prepared: Boolean,
+        val downloadOnly: Boolean,
     ) : SourcePreparation {
         val addons = registry(read)
         // Debugger-only aggregate for this accepted source request. Never used to select a source.
         var streamRowCounts: NativeStreamRows.Counts? = null
         // Capture nullable scope before any provider suspension; never retarget an absent participant.
-        val indexerScope = nzbSourceAggregator?.captureNativeScope(read.owner)
+        val indexerScope = if (downloadOnly) null else nzbSourceAggregator?.captureNativeScope(read.owner)
         private var poolAuthorization: com.vortx.android.singularity.SourceIndexAuthorization? = null
         private var poolCaptureAttempted = false
         override val sourcePublicationId: String = java.util.UUID.randomUUID().toString()
@@ -338,7 +340,11 @@ internal class NativeCatalogRepository(
         override suspend fun resolve(source: StreamSource): Result<Playable> = resolveAttempt {
             check(isCurrent()) { "Native preparation expired" }
             val binding = synchronized(this@NativeCatalogRepository) { bindings[source.nativePlaybackToken] }
-            check(binding != null && binding.owner == read.owner && binding.context.videoId == episodeId) { "Native prepared source expired" }
+            val target = if (downloadOnly && type == MediaType.MOVIE) id else episodeId
+            check(binding != null && binding.owner == read.owner && binding.context.videoId == target) { "Native prepared source expired" }
+            if (downloadOnly) check(groups.any { group -> group.streams.any { it === source } } &&
+                source.sourceInstallation != null && binding.server == null && binding.pooled == null &&
+                source.url != null && nativeDirectPlayable(source)?.url == source.url) { "Download source expired" }
             val playable = resolveOwned(session, read, source, episode, binding, this, resolutionSequence)
             preparedPoolSelection = binding.pooled
             playable.copy(playbackContext = binding.context)
@@ -346,7 +352,7 @@ internal class NativeCatalogRepository(
 
         override fun adopt(): SourcePreparationAdoption? = runCatching {
             session.owned(read.owner) { synchronized(this@NativeCatalogRepository) {
-                if (!prepared || adopted || !isCurrent() || latestGroups.isEmpty() ||
+                if (!prepared || downloadOnly || adopted || !isCurrent() || latestGroups.isEmpty() ||
                     preparedPoolSelection?.isRetired() == true) return@owned null
                 val previous = foregroundSources
                 adopted = true
@@ -396,12 +402,13 @@ internal class NativeCatalogRepository(
         }
     }
 
-    private fun sourceContext(type: MediaType, id: String, episodeId: String?, episode: Episode?, prepared: Boolean): SourceContext {
+    private fun sourceContext(type: MediaType, id: String, episodeId: String?, episode: Episode?, prepared: Boolean,
+                              downloadOnly: Boolean = false): SourceContext {
         val session = session(); val read = session.read()
         return session.owned(read.owner) {
             check(sessionProvider() === session) { "Native account changed" }
             SourceContext(session, read, type, id, episodeId, episode,
-                if (prepared) "prepared-streams-${java.util.UUID.randomUUID()}" else "streams", prepared)
+                if (prepared) "prepared-streams-${java.util.UUID.randomUUID()}" else "streams", prepared, downloadOnly)
                 .also { check(sessionProvider() === session) { "Native account changed" } }
         }
     }
@@ -409,6 +416,38 @@ internal class NativeCatalogRepository(
     override fun openSourcePreparation(type: MediaType, id: String, episode: Episode): SourcePreparation? {
         if (type != MediaType.SERIES || episode.id.isBlank()) return null
         return sourceContext(type, id, episode.id, episode, prepared = true)
+    }
+
+    /** Direct add-on files only. Never gives a failed row ownership of the active player's sources. */
+    internal fun openDownloadPreparation(type: MediaType, id: String, episode: Episode?): SourcePreparation? {
+        if (id.isBlank() || when (type) {
+                MediaType.MOVIE -> episode != null
+                MediaType.SERIES -> episode == null || episode.id.isBlank() || episode.season < 0 || episode.episode <= 0
+                else -> true
+            }) return null
+        return sourceContext(type, id, episode?.id, episode, prepared = true, downloadOnly = true)
+    }
+
+    /** Approval can be revoked by another metadata request without advancing the profile epoch.
+     * Hold the original session through the short account and index admission, never through a lookup. */
+    internal fun admitDownloadReplacement(
+        preparation: SourcePreparation,
+        target: PlaybackContext,
+        save: () -> Boolean,
+    ): Boolean {
+        val context = preparation as? SourceContext ?: return false
+        if (!context.downloadOnly || context.id != target.contentId || context.type.id != target.type ||
+            (context.episodeId ?: context.id) != target.videoId || context.episode?.season != target.season ||
+            context.episode?.episode != target.episode || context.owner.profileId != target.owner.profileId) return false
+        return context.session.withCurrentRead { live ->
+            if (live.owner != context.read.owner || !context.isCurrent()) return@withCurrentRead false
+            if (parental(live)) {
+                if (!hasApprovedPlaybackMetadata(live, target, strictEpisode = true)) return@withCurrentRead false
+                val detail = synchronized(this) { detailCache[context.type to context.id]?.second } ?: return@withCurrentRead false
+                if (SourceTitleMatch.normalized(detail.name) != SourceTitleMatch.normalized(target.title)) return@withCurrentRead false
+            }
+            save()
+        }
     }
     private val resolveSequence = AtomicLong()
     private val playbackSequence = AtomicLong()
@@ -1182,6 +1221,49 @@ internal class NativeCatalogRepository(
         }
     }
 
+    /** Embedded video streams can override a movie's top-level files. Check the raw claims from
+     * every admitted peer before the ordinary projection selects the first matching ID. */
+    private fun downloadMetadataYear(context: SourceContext, metadata: List<JSONObject>): Int? {
+        check(context.isCurrent())
+        val names = metadata.map { SourceTitleMatch.normalized(it.opt("name") as? String ?: "") }.distinct()
+        check(names.singleOrNull()?.isNotBlank() == true)
+        val years = metadata.mapNotNull { SourceTitleMatch.year(it.optStringOrNull("releaseInfo")) }.distinct()
+        check(years.size <= 1)
+        fun requireAvailable(row: JSONObject) {
+            check(!row.liveOrScheduled())
+            if (row.isNull("released")) return
+            val date = (row.get("released") as String).trim()
+            val instant = runCatching { java.time.Instant.parse(date) }.getOrElse {
+                java.time.LocalDate.parse(date).atStartOfDay().toInstant(java.time.ZoneOffset.UTC)
+            }
+            check(!instant.isAfter(java.time.Instant.now()))
+        }
+        for (meta in metadata) {
+            check(meta.opt("id") == context.id && meta.opt("type") == context.type.id)
+            requireAvailable(meta)
+            if (meta.isNull("videos")) continue
+            val selected = context.episode
+            var found = false
+            for (row in meta.getJSONArray("videos").objects()) {
+                val same = (row.get("id") as String) == (selected?.id ?: context.id)
+                if (selected != null) {
+                    val season = (row.opt("season") as? Number)?.toString()?.toIntOrNull()
+                    val number = (row.opt("episode") as? Number)?.toString()?.toIntOrNull()
+                    check(same == (season == selected.season && number == selected.episode))
+                } else if (same) {
+                    check(!row.has("type") || row.opt("type") == MediaType.MOVIE.id)
+                    check(row.isNull("season") && row.isNull("episode"))
+                    if (!row.isNull("title")) check(SourceTitleMatch.normalized(row.get("title") as String) == names.single())
+                }
+                if (!same) continue
+                check(!found)
+                found = true
+                requireAvailable(row)
+            }
+        }
+        return years.singleOrNull()
+    }
+
     /** Keep server discovery on the foreground detail path. An opaque row gets exactly the
      * same native title, owner, episode and retirement checks as an add-on source. */
     internal fun mediaServerStreams(detail: MetaDetail, episodeId: String?,
@@ -1208,7 +1290,7 @@ internal class NativeCatalogRepository(
             check(!context.started && !context.closed) { "Native source consumer already used" }
             context.started = true
         }
-        context.capturePoolOnce()
+        if (!context.downloadOnly) context.capturePoolOnce()
         val session = context.session; val read = context.read; val addons = context.addons
         val type = context.type; val id = context.id; val episodeId = context.episodeId
         val indexerScope = context.indexerScope
@@ -1231,11 +1313,17 @@ internal class NativeCatalogRepository(
             coroutine.ensureActive()
             check(sessionProvider() === session) { "Native account changed" }
             check(synchronized(this@NativeCatalogRepository) { !context.closed }) { "Native source consumer closed" }
-            // Only the secondary manual path needs the complete fresh metadata set. A later
+            // Never expose provisional files before the last provider can contradict the chosen episode.
+            if (context.downloadOnly && !terminal)
+                return@publishIfLatestReceipt StreamLoadUpdate(emptyList(), update.settled, update.total, false)
+            // The secondary manual path also needs the complete fresh metadata set. A later
             // conflicting embedded row must not escape as a direct, indexed or pooled source.
             if (shown != null && !update.resourceSettled(VortxResourceRequest.Resource.META, addons.size))
                 return@publishIfLatestReceipt StreamLoadUpdate(emptyList(), update.settled, update.total, false)
             val allowed = update.pages.map { if (it.request.resource == VortxResourceRequest.Resource.META) policyPage(it, read, slot, update.pages, ticket) else it }
+            val downloadYear = if (context.downloadOnly) downloadMetadataYear(context,
+                allowed.filter { it.request == metaRequest }.flatMap { it.groups }.flatMap { it.items(metaRequest.resource) })
+            else null
             if (shown != null) {
                 val selected = checkNotNull(context.episode)
                 check(selected in shown.supplementalEpisodes) { "Episode selection expired" }
@@ -1266,7 +1354,12 @@ internal class NativeCatalogRepository(
             // A same-owner cached detail is useful for display, not authorization for a fresh
             // indexer query. Wait for this request's identity-checked, parental-approved metadata.
             if (currentDetail != null) approvedSearch = nativeNzbSearch(currentDetail, type, id, episodeId)
-            val rawGroups = EngineState.parseStreamGroups(projection, episodeId ?: id)
+            val parsed = EngineState.parseStreamGroups(projection, episodeId ?: id)
+            val rawGroups = if (!context.downloadOnly) parsed else parsed.mapNotNull { group ->
+                val files = group.streams.filter { DownloadReplacement.matchesMetadata(it, checkNotNull(currentDetail),
+                    context.episode, downloadYear) }
+                if (files.isEmpty()) null else group.copy(streams = files)
+            }
             if (currentDetail != null) {
                 val target = nativeSourceIndexTarget(currentDetail, type, id, episodeId, context.episode)
                 val prior = context.poolTarget
@@ -1291,7 +1384,7 @@ internal class NativeCatalogRepository(
                 check(update.pages.any { it.request == stream && it.groups.any { group -> group.status == "ready" } }) { "Native resources unavailable" }
             }
             val bound = synchronized(this) {
-                if (detail != null) detailCache[type to id] = read.owner to detail
+                if (detail != null && !context.downloadOnly) detailCache[type to id] = read.owner to detail
                 if (!initializedBindings) {
                     if (!context.prepared) {
                         foregroundSources?.takeIf { it !== context }?.retirePool()
