@@ -125,9 +125,21 @@ object DownloadStore {
     fun fileExists(record: DownloadRecord): Boolean = fileFor(record).isFile
 
     /** Completed, still indexed and inside our managed directory. Run on the IO dispatcher. */
-    internal fun completedPlaybackFile(record: DownloadRecord): File? = hydrationGate.withLock {
-        if (record.state != DownloadState.COMPLETED || this.record(record.id) != record) return@withLock null
-        managedFilesFor(record)?.media?.takeIf { it.isFile && it.length() > 0L }
+    internal fun completedPlaybackFile(record: DownloadRecord): File? {
+        if (!ServerDownloads.visible(record)) return null
+        return hydrationGate.withLock {
+            if (record.state != DownloadState.COMPLETED || this.record(record.id) != record) return@withLock null
+            managedFilesFor(record)?.media?.takeIf {
+                it.isFile && it.length() > 0L && (record.serverOriginal == null || it.length() == record.bytesTotal)
+            }
+        }
+    }
+
+    internal fun serverPartialSize(row: DownloadRecord): Long? = hydrationGate.withLock {
+        val files = managedFilesFor(row) ?: return@withLock null
+        if (files.part.name != row.localFilename + ".part" || files.media.exists() ||
+            files.tombstone.exists() || files.part.exists() && !files.part.isFile) return@withLock null
+        files.part.length()
     }
 
     /** Display only. Check the worker's managed partial off the UI thread, never the progress estimate alone. */
@@ -150,7 +162,15 @@ object DownloadStore {
             decode = ::decodeIndexRecords,
         ).also { receipt ->
             if (receipt is DownloadIndexHydration.Receipt.Loaded) {
-                _records.value = receipt.value.sortedByDescending { it.addedAt }
+                val sorted = receipt.value.sortedByDescending { it.addedAt }
+                _records.value = sorted.map {
+                    if (it.serverOriginal != null && it.state in setOf(DownloadState.DOWNLOADING, DownloadState.QUEUED))
+                        it.copy(state = DownloadState.PAUSED, transferGeneration = null, errorText = ServerDownloads.RESELECT)
+                    else it
+                }
+                // Old playback locators must also disappear from the durable index. No file is removed.
+                if (_records.value != sorted || sorted.any { ServerDownloads.scoped(it) && it.serverOriginal == null })
+                    persistLocked()
             }
         }
     }
@@ -199,7 +219,7 @@ object DownloadStore {
      * "Downloaded" / "Downloading" state on a source row so a user can't queue a title twice.
      */
     fun hasDownload(videoId: String): Boolean =
-        _records.value.any { it.videoId == videoId && it.state != DownloadState.FAILED }
+        _records.value.any { it.videoId == videoId && it.state != DownloadState.FAILED && ServerDownloads.visible(it) }
 
     fun upsert(record: DownloadRecord) {
         hydrationGate.withLock {
@@ -207,6 +227,18 @@ object DownloadStore {
             persistLocked()
         }
     }
+
+    internal fun admitOriginal(row: DownloadRecord, prior: DownloadRecord?, current: () -> Boolean): Boolean =
+        hydrationGate.withLock {
+            if (row.serverOriginal == null || this.record(row.id) !== prior ||
+                _records.value.any { it.serverOriginal == row.serverOriginal && it !== prior }) return@withLock false
+            val updated = if (prior == null) downloadIndexAfterUpsert(_records.value, row) else _records.value.map {
+                if (it === prior) row else it
+            }
+            if (!current() || !persistLocked(updated, current)) return@withLock false
+            _records.value = updated
+            true
+        }
 
     /** Publish the new UUID only after its index entry is durable. Never rename old bytes onto it. */
     internal fun replaceFailed(old: DownloadRecord, next: DownloadRecord, current: () -> Boolean): Boolean =
@@ -395,7 +427,7 @@ object DownloadStore {
      * that ignored them would under-report exactly while a multi-GB download is filling the disk. (On Apple the
      * in-flight bytes live in a system temp outside the Downloads dir, so its equivalent sum sees 0 for them.)
      */
-    fun totalBytesOnDisk(): Long = _records.value.sumOf { record ->
+    fun totalBytesOnDisk(): Long = ServerDownloads.visibleRows(_records.value).sumOf { record ->
         runCatching {
             val done = fileFor(record).takeIf { it.isFile }?.length() ?: 0L
             val partial = partFileFor(record).takeIf { it.isFile }?.length() ?: 0L
@@ -463,8 +495,11 @@ object DownloadStore {
      * [DownloadRecord.videoId] (for a movie `contentId == videoId`, so this is unique per movie). The `series:` /
      * `movie:` prefixes keep the two namespaces from ever colliding on an id that happens to match.
      */
-    private fun groupKey(record: DownloadRecord): String =
-        if (record.type == "series") "series:${record.contentId}" else "movie:${record.videoId}"
+    private fun groupKey(record: DownloadRecord): String = when {
+        record.type == "series" -> "series:${record.contentId}"
+        record.serverOriginal != null -> "original:${record.id}"
+        else -> "movie:${record.videoId}"
+    }
 
     /**
      * Season-then-episode ascending; an unknown season or episode sorts last (so a stray untagged episode never
@@ -482,7 +517,9 @@ object DownloadStore {
 
     // MARK: JSON
 
-    internal fun recordToJson(record: DownloadRecord): JSONObject = JSONObject().apply {
+    internal fun recordToJson(record: DownloadRecord): JSONObject = encodeRecord(ServerDownloads.sanitize(record))
+
+    private fun encodeRecord(record: DownloadRecord): JSONObject = JSONObject().apply {
         put("id", record.id)
         put("contentId", record.contentId)
         put("videoId", record.videoId)
@@ -500,6 +537,9 @@ object DownloadStore {
             put("headers", JSONObject().apply { headers.forEach { (k, v) -> put(k, v) } })
         }
         put("remoteURL", record.remoteURL)
+        record.serverOriginal?.let { ref ->
+            put("serverOriginal", JSONObject().put("owner", ref.owner).put("edition", ref.edition))
+        }
         record.debridOwnerIdentity?.let { put("debridOwnerIdentity", it) }
         record.debridOwnerGeneration?.let { put("debridOwnerGeneration", it) }
         put("localFilename", record.localFilename)
@@ -521,7 +561,7 @@ object DownloadStore {
         val headers = json.optJSONObject("headers")?.let { obj ->
             obj.keys().asSequence().associateWith { obj.optString(it) }
         }
-        return DownloadRecord(
+        val row = DownloadRecord(
             id = id,
             contentId = json.optString("contentId"),
             videoId = json.optString("videoId"),
@@ -539,6 +579,7 @@ object DownloadStore {
             isTorrent = json.optBoolean("isTorrent", false),
             headers = headers,
             remoteURL = json.optString("remoteURL"),
+            serverOriginal = ServerDownloads.readReference(json.optJSONObject("serverOriginal")),
             debridOwnerIdentity = json.optStringOrNull("debridOwnerIdentity"),
             debridOwnerGeneration = if (json.has("debridOwnerGeneration")) {
                 json.optLong("debridOwnerGeneration")
@@ -561,6 +602,7 @@ object DownloadStore {
             taskIdentifier = if (json.has("taskIdentifier")) json.optInt("taskIdentifier") else null,
             seasonBoundary = DownloadedSeasonBoundary.read(json.optJSONObject("seasonBoundary")),
         )
+        return ServerDownloads.sanitize(row, declared = json.has("serverOriginal"))
     }
 
     /**
@@ -630,7 +672,8 @@ internal fun downloadIndexAfterUpsert(current: List<DownloadRecord>, record: Dow
     }
     return next.map { origin ->
         val boundary = origin.seasonBoundary
-        if (boundary != null && boundary.matchesOrigin(origin) && boundary.isDisprovedByLaterEpisode(record)) {
+        if (boundary != null && origin.serverOriginal?.owner == record.serverOriginal?.owner &&
+            boundary.matchesOrigin(origin) && boundary.isDisprovedByLaterEpisode(record)) {
             origin.copy(seasonBoundary = null)
         } else {
             origin

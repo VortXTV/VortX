@@ -34,7 +34,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.downloads.DownloadGroup
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadRetryAction
@@ -77,7 +76,7 @@ fun DownloadsScreen(
     readyOnly: Boolean = false,
     readyViewerIsCurrent: () -> Boolean = { false },
 ) {
-    val records by DownloadStore.records.collectAsStateWithLifecycle()
+    val records = com.vortx.android.downloads.visibleDownloads()
     // A local capability probe can update the index and replace the row that started it.
     // Keep this explicit launch alive for the screen, never past a viewer change or departure.
     val readyScope = rememberCoroutineScope()

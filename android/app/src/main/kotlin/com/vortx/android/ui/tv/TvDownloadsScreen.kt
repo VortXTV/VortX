@@ -41,7 +41,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vortx.android.downloads.DownloadGroup
 import com.vortx.android.downloads.DownloadManager
 import com.vortx.android.downloads.DownloadStore
@@ -78,9 +77,9 @@ fun TvDownloadsScreen(
     onPlay: (Playable) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val records by DownloadStore.records.collectAsStateWithLifecycle()
+    val records = com.vortx.android.downloads.visibleDownloads()
     // groupedDownloads() derives from the record list; re-derive only when it changes, not on every recomposition.
-    val groups = remember(records) { DownloadStore.groupedDownloads() }
+    val groups = remember(records) { DownloadStore.groupedDownloads(records) }
     val totalSize = remember(records) { DownloadStore.formattedTotalSize() }
     val colors = VortXTheme.colors
     var showLinkSheet by remember { mutableStateOf(false) }

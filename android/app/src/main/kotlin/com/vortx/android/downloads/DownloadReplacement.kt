@@ -34,7 +34,7 @@ internal object DownloadReplacement {
         value.all { it.isLetterOrDigit() || it in "._-:" }
 
     fun supports(row: DownloadRecord): Boolean {
-        if (row.state != DownloadState.FAILED || row.transferGeneration != null ||
+        if (ServerDownloads.scoped(row) || row.state != DownloadState.FAILED || row.transferGeneration != null ||
             !catalogId(row.contentId) || !catalogId(row.videoId) || row.name.isBlank()) return false
         return when (row.type) {
             "movie" -> row.contentId == row.videoId && row.season == null && row.episode == null
@@ -52,7 +52,7 @@ internal object DownloadReplacement {
             source.nzbUrl != null || source.nzbUrls.isNotEmpty() || source.usenetServers.isNotEmpty() ||
             source.usenetKnownHash != null || source.ytId != null || source.externalUrl != null) return null
         val raw = source.url ?: return null
-        if (raw == row.remoteURL || nativeDirectPlayable(source)?.url != raw ||
+        if (ServerDownloads.reserved(raw, source.requestHeaders) || raw == row.remoteURL || nativeDirectPlayable(source)?.url != raw ||
             raw != raw.trim() || raw.contains(".m3u8", true)) return null
         val url = raw.toHttpUrlOrNull() ?: return null
         if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.fragment != null ||
@@ -116,13 +116,15 @@ internal object DownloadReplacement {
     fun providerLabel(source: StreamSource) = source.addon.takeIf(provider::matches)
 
     fun onlyTarget(rows: List<DownloadRecord>, old: DownloadRecord): Boolean = rows.count {
-        it.id == old.id || it.localFilename == old.localFilename || it.videoId == old.videoId ||
-            (it.type == old.type && it.contentId == old.contentId && it.season == old.season && it.episode == old.episode)
+        it.id == old.id || it.localFilename == old.localFilename ||
+            (!ServerDownloads.scoped(it) && (it.videoId == old.videoId ||
+                it.type == old.type && it.contentId == old.contentId && it.season == old.season && it.episode == old.episode))
     } == 1
 
     fun swap(rows: List<DownloadRecord>, old: DownloadRecord, next: DownloadRecord): List<DownloadRecord>? {
         val index = rows.indexOfFirst { it === old }
-        if (index < 0 || !supports(old) || next.contentId != old.contentId || next.videoId != old.videoId ||
+        if (index < 0 || !supports(old) || ServerDownloads.scoped(next) || ServerDownloads.reserved(next.remoteURL, next.headers) ||
+            next.contentId != old.contentId || next.videoId != old.videoId ||
             next.type != old.type || next.season != old.season || next.episode != old.episode ||
             next.addedAt != old.addedAt || next.state != DownloadState.QUEUED || next.transferGeneration != null ||
             next.bytesDone != 0L || next.bytesTotal != 0L || next.representationETag != null ||

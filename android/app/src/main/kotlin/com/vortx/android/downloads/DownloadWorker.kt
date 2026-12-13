@@ -12,6 +12,8 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.vortx.android.model.DownloadRecord
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.EOFException
 import java.io.File
@@ -97,7 +99,7 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
     private val transferGeneration: String? get() = inputData.getString(KEY_TRANSFER_GENERATION)
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
-        val record = recordId?.let { DownloadStore.record(it) }
+        val record = recordId?.let { DownloadStore.record(it) }?.takeUnless(ServerDownloads::scoped)
         return foregroundInfo(record?.displayTitle.orEmpty(), record?.fractionComplete ?: -1.0)
     }
 
@@ -135,11 +137,27 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             return@withContext Result.success()
         }
 
-        runCatching { setForeground(foregroundInfo(record.displayTitle, record.fractionComplete)) }
+        val server = ServerDownloads.scoped(record)
+        val title = if (server) "Server download" else record.displayTitle
+        runCatching { setForeground(foregroundInfo(title, record.fractionComplete)) }
             .onFailure { Log.w(TAG, "could not enter foreground for ${record.id}", it) }
 
-        activity = DownloadActivity.begin(id, generation, viewer)
+        if (!server) activity = DownloadActivity.begin(id, generation, viewer)
         try {
+            if (server) {
+                val permit = checkNotNull(DownloadManager.takeServerPermit(record, generation))
+                try {
+                    transferOriginal(record, generation, permit)
+                } catch (denied: ServerDownloadDenied) {
+                    // A download-only 403 says nothing about playback rights.
+                    if (denied.status == 401 && !isStopped && DownloadManager.ownsTransfer(id, generation))
+                        permit.grant.reportExpiredLogin()
+                    DownloadManager.handleTransferStopped(id, generation,
+                        if (denied.status == 401) "Sign in to the server again, then select this original in Sources."
+                        else "The server denied offline access to this file. Ask the server owner about downloads.")
+                }
+                return@withContext Result.success()
+            }
             val prepared = transfer(record, generation)
             // Cancellation between the last byte and here would otherwise report a completion for a transfer the user
             // just paused. isStopped is the authoritative check.
@@ -162,6 +180,12 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             DownloadManager.handleTransferStopped(id, generation)
             throw cancellation
         } catch (error: Throwable) {
+            if (server) {
+                // Never log a server exception or feed it to the automatic retry ladder.
+                DownloadManager.handleTransferStopped(id, generation,
+                    "Couldn’t verify access or finish the file. " + ServerDownloads.RESELECT)
+                return@withContext Result.success()
+            }
             if (isStopped) {
                 DownloadManager.handleTransferStopped(id, generation)
                 return@withContext Result.success()
@@ -179,6 +203,58 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         } finally {
             activity?.retire()
         }
+    }
+
+    private suspend fun transferOriginal(record: DownloadRecord, generation: String, permit: ServerDownloadPermit) {
+        val id = record.id
+        val grant = permit.grant
+        val file = grant.file
+        val offset = permit.offset
+        val job = currentCoroutineContext()
+        fun live() = job.isActive && !isStopped && grant.live()
+        fun current() = live() && DownloadManager.ownsTransfer(id, generation)
+        fun write(block: () -> Unit) = DownloadManager.performTransferFileMutation(id, generation) {
+            check(live())
+            block()
+        }.requireAccess()
+        check(record.serverOriginal == grant.ref && record.bytesTotal == file.bytes && current())
+        val config = grant.verifiedConfig(::current)
+        val part = DownloadStore.partFileFor(record)
+        val call = file.oneOpen(::current).newCall(file.request(config, offset))
+        check(current())
+        call.execute().use { response ->
+            var output: RandomAccessFile? = null
+            var done = offset
+            var last = done
+            try {
+                file.copyResponse(response, offset, record.representationETag, ::current, begin = { validator ->
+                    write {
+                        val size = checkNotNull(DownloadStore.serverPartialSize(record))
+                        check(size == permit.observedBytes && (offset == 0L || size == offset))
+                        val out = RandomAccessFile(part, "rw")
+                        output = out
+                        if (offset == 0L) out.setLength(0L)
+                        out.seek(offset)
+                        // The prefix validator must be durable before writing any bytes of this response.
+                        check(DownloadStore.admitOriginal(record.copy(representationETag = validator), record, ::live))
+                    }
+                }) { buffer, count ->
+                    write { checkNotNull(output).write(buffer, 0, count) }
+                    done += count
+                    if (done - last >= PROGRESS_MIN_BYTES) {
+                        last = done
+                        DownloadManager.handleTransferProgress(id, generation, persistIndex = false) {
+                            it.copy(bytesDone = done)
+                        } ?: throw StaleTransferGenerationException()
+                    }
+                }
+                checkNotNull(output).fd.sync()
+            } finally {
+                output?.close()
+            }
+        }
+        check(current() && part.length() == file.bytes && !looksLikeNonMedia(part) && grant.config() == config)
+        DownloadManager.completeOriginal(id, generation, file.bytes, ::live)
     }
 
     /**

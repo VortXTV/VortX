@@ -25,6 +25,9 @@ import com.vortx.android.debrid.withProviderPlay
 import com.vortx.android.catalog.DetailMetaRecoveryPolicy
 import com.vortx.android.downloads.DownloadDiscovery
 import com.vortx.android.downloads.DownloadManager
+import com.vortx.android.downloads.DownloadStore
+import com.vortx.android.downloads.ServerDownloadOffer
+import com.vortx.android.downloads.ServerDownloads
 import com.vortx.android.downloads.DownloadedSeasonBoundaryRefreshFence
 import com.vortx.android.downloads.refreshDownloadedSeasonBoundaries
 import com.vortx.android.engine.AutomaticAccess
@@ -791,6 +794,73 @@ class DetailViewModel(
     private var preparingDownload: Any? = null
     val downloadNotice: StateFlow<String?> = _downloadNotice.asStateFlow()
 
+    internal class ServerDownloadPrompt(
+        val offer: ServerDownloadOffer,
+        val partial: Long,
+        val current: () -> Boolean,
+    ) {
+        val canResume = partial in 1 until offer.row.bytesTotal && offer.row.representationETag != null
+    }
+    private val _serverDownload = MutableStateFlow<ServerDownloadPrompt?>(null)
+    internal val serverDownload = _serverDownload.asStateFlow()
+    private var preparingOriginal: Job? = null
+
+    internal fun dismissServerDownload() {
+        preparingOriginal?.cancel()
+        preparingOriginal = null
+        _serverDownload.value = null
+    }
+
+    internal fun confirmServerDownload(prompt: ServerDownloadPrompt, resume: Boolean) {
+        if (!_serverDownload.compareAndSet(prompt, null) || !prompt.current() || resume && !prompt.canResume) return
+        _downloadNotice.value = DownloadManager.startOriginal(prompt.offer, prompt.partial, resume, prompt.current)
+    }
+
+    private fun offerServerDownload(source: StreamSource) {
+        val tv = (app.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) ==
+            android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            app.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+        if (tv) {
+            _downloadNotice.value = "Server sources support playback only on TV."
+            return
+        }
+        val detail = (_meta.value as? UiState.Success)?.data ?: return
+        val request = sourceRequestFence.currentToken() ?: return
+        if (detail.id != metaId || detail.type != type || detail.hasEpisodeChoices) return
+        val episode = when (type) {
+            MediaType.MOVIE -> if (request.targetId == null || request.targetId == detail.id) null else return
+            MediaType.SERIES -> detail.videos.singleOrNull { it.id == request.targetId } ?: return
+            else -> return
+        }
+        val viewer = PlaybackOwnerEpoch.capture() ?: return
+        fun selected() = PlaybackOwnerEpoch.isCurrent(viewer) && isRouteAdmissionCurrent() &&
+            (_meta.value as? UiState.Success)?.data === detail &&
+            sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) &&
+            request.targetId == _selectedEpisodeId.value && visiblePlayerGroups().any { source in it.streams }
+        if (!selected()) return
+        val original = (repo as? NativeCatalogRepository)?.serverOriginal(source, episode)
+        val offer = original?.let { ServerDownloads.select(it, episode, id, detail.name) }
+        if (offer == null || original == null) {
+            _downloadNotice.value = ServerDownloads.UNAVAILABLE
+            return
+        }
+        val previous = offer.previous
+        if (previous != null && previous.state !in setOf(DownloadState.PAUSED, DownloadState.FAILED)) {
+            _downloadNotice.value = downloadNoticeFor(previous)
+            return
+        }
+        fun current() = selected() && original.current() && offer.grant.live() &&
+            DownloadStore.record(offer.row.id) === offer.previous
+        preparingOriginal = viewModelScope.launch {
+            val partial = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                DownloadStore.serverPartialSize(offer.row)
+            }
+            if (!current()) return@launch
+            if (partial == null) _downloadNotice.value = "Couldn’t verify the local download file."
+            else _serverDownload.value = ServerDownloadPrompt(offer, partial, ::current)
+        }
+    }
+
     /// Pin state for the sources UI (#15): the resolved effective pin (entry-first, drives the per-row
     /// "Pinned" badge via [SourcePinStore.matches]) plus whether an entry / global pin exists (drives which
     /// Unpin items the long-press menu offers). Refreshed after every pin mutation, the StateFlow analogue
@@ -1383,6 +1453,7 @@ class DetailViewModel(
         forceRefresh: Boolean = false,
         randomPlay: RandomEpisodePlayTarget? = null,
     ) {
+        dismissServerDownload()
         // A non-random request may never inherit the outgoing random auto-play latch.
         if (randomPlay == null) retireRandomEpisodePlayback()
         invalidateWarmNextSource()
@@ -1597,6 +1668,7 @@ class DetailViewModel(
         profileReloadJob?.cancel()
         sourcePublicationBridge.clear()
         val invalidGeneration = sourceRequestFence.invalidate(profileId)
+        dismissServerDownload()
         sourceSticky.onProfileChanged()
         torbox.reset(invalidGeneration, clearCache = true)
         singularity.reset(invalidGeneration)
@@ -2724,8 +2796,9 @@ class DetailViewModel(
     /// shown on [_downloadNotice] rather than silently doing nothing. An HLS / non-media source is caught inside
     /// [DownloadManager.download] (it returns a FAILED record whose error text the notice surfaces).
     fun download(source: StreamSource) {
-        if (source.isMediaServer) {
-            _downloadNotice.value = "This server has not granted download permission. Choose another source."
+        dismissServerDownload()
+        if (ServerDownloads.requiresConsent(source)) {
+            offerServerDownload(source)
             return
         }
         val boundaryOwner = PlaybackOwnerEpoch.capture() ?: return
@@ -3915,6 +3988,7 @@ class DetailViewModel(
     /// stops the coalescer (it runs on [viewModelScope], which is cancelled anyway, but the contributors own
     /// their OWN scopes and must be closed explicitly to cancel any in-flight TorBox / Singularity fetch).
     override fun onCleared() {
+        dismissServerDownload()
         abandonPlaybackResolve()
         _playback.discardUntransferredReady()
         clearRandomEpisodePick()

@@ -235,6 +235,46 @@ fun DetailScreen(
     val selectedSeason by viewModel.selectedSeason.collectAsStateWithLifecycle()
     val mutationError by viewModel.mutationError.collectAsStateWithLifecycle()
     val downloadNotice by viewModel.downloadNotice.collectAsStateWithLifecycle()
+    val serverDownload by viewModel.serverDownload.collectAsStateWithLifecycle()
+    DisposableEffect(viewModel) {
+        onDispose { viewModel.dismissServerDownload() }
+    }
+    serverDownload?.let { prompt ->
+        LaunchedEffect(prompt) {
+            while (prompt.current()) kotlinx.coroutines.delay(500)
+            if (viewModel.serverDownload.value === prompt) viewModel.dismissServerDownload()
+        }
+        if (prompt.current()) {
+            val row = prompt.offer.row
+            val partial = prompt.partial > 0
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = viewModel::dismissServerDownload,
+                title = { Text(if (partial) "Continue saving this original?" else "Save the original file?") },
+                text = {
+                    Text(buildString {
+                        append(row.displayTitle)
+                        append("\n${com.vortx.android.downloads.DownloadStore.formatBytes(row.bytesTotal)} · ")
+                        append(row.qualityText ?: prompt.offer.grant.file.container.uppercase())
+                        append("\nOnly embedded tracks are saved. The server checks download permission again.")
+                        if (partial) append("\nRestarting replaces this partial download from the beginning.")
+                    })
+                },
+                confirmButton = {
+                    androidx.compose.material3.TextButton(
+                        onClick = { viewModel.confirmServerDownload(prompt, resume = prompt.canResume) },
+                    ) { Text(if (prompt.canResume) "Resume" else if (partial) "Restart" else "Save") }
+                },
+                dismissButton = {
+                    Row {
+                        if (prompt.canResume) androidx.compose.material3.TextButton(
+                            onClick = { viewModel.confirmServerDownload(prompt, resume = false) },
+                        ) { Text("Restart") }
+                        androidx.compose.material3.TextButton(onClick = viewModel::dismissServerDownload) { Text("Cancel") }
+                    }
+                },
+            )
+        }
+    }
     val pinUi by viewModel.pinUi.collectAsStateWithLifecycle()
     val sourceSort by viewModel.sourceSort.collectAsStateWithLifecycle()
     val sourceAudioLanguageHint by viewModel.sourceAudioLanguageHint.collectAsStateWithLifecycle()
@@ -2736,7 +2776,7 @@ private fun StreamRowWithPinMenu(
             // for offline viewing. First item because it is the reason the menu most often gets opened now.
             DropdownMenuItem(
                 text = {
-                    Text(if (source.isMediaServer) "Why downloading is unavailable"
+                    Text(if (source.isMediaServer) "Check offline availability"
                         else "Download for offline · " + StreamRanking.downloadSizeHint(source))
                 },
                 onClick = { onDismissMenu(); onDownload(source) },

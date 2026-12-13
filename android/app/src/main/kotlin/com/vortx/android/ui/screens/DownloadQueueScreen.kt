@@ -65,7 +65,7 @@ fun DownloadQueueScreen(
     onShowReady: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
-    val records by DownloadStore.records.collectAsStateWithLifecycle()
+    val records = com.vortx.android.downloads.visibleDownloads()
     val maxConcurrent by DownloadManager.maxConcurrentDownloads.collectAsStateWithLifecycle()
     // The reorder order is its own StateFlow: recompute the queued list whenever EITHER the records or the
     // explicit order changes, and not on every recomposition. orderedQueuedRecords() reads both internally.
@@ -411,7 +411,8 @@ private fun subtitle(record: DownloadRecord): String {
         DownloadState.DOWNLOADING -> listOf(activeDownloadLine(record), record.sourceName)
         DownloadState.QUEUED -> listOf("Waiting", record.qualityText)
         DownloadState.PAUSED -> listOf(
-            if (record.bytesTotal > 0) "Paused at ${(record.fractionComplete * 100).toInt()}%" else "Paused",
+            record.errorText?.takeIf { record.serverOriginal != null } ?:
+                if (record.bytesTotal > 0) "Paused at ${(record.fractionComplete * 100).toInt()}%" else "Paused",
         )
         DownloadState.FAILED -> listOf(record.errorText ?: "Failed")
         DownloadState.COMPLETED -> listOf(record.qualityText ?: "Downloaded")
