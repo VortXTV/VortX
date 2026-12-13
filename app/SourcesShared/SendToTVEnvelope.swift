@@ -137,10 +137,11 @@ enum SendToTVEnvelope {
     static let maxSubtitleBytes = 2_097_152
     static let maxItems = 32
     static let maxUsenetProviders = 16
-    static let maxIndexers = 16
+    /// What the indexer stores on every TV hold: 8 indexers, names up to 100 bytes. Server names share the name limit.
+    static let maxIndexers = 8
     static let maxAddons = 30
     static let maxSubtitleFiles = 1
-    static let maxNameBytes = 128
+    static let maxNameBytes = 100
     static let maxHostBytes = 253
     static let maxCredentialBytes = 256
     static let maxURLBytes = 2048

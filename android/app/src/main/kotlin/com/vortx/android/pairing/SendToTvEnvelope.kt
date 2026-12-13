@@ -155,10 +155,11 @@ object SendToTvEnvelope {
     const val MAX_SUBTITLE_BYTES = 2_097_152
     const val MAX_ITEMS = 32
     const val MAX_USENET_PROVIDERS = 16
-    const val MAX_INDEXERS = 16
+    /** What the indexer stores on every TV hold: 8 indexers, names up to 100 bytes. Server names share the name limit. */
+    const val MAX_INDEXERS = 8
     const val MAX_ADDONS = 30
     const val MAX_SUBTITLE_FILES = 1
-    const val MAX_NAME_BYTES = 128
+    const val MAX_NAME_BYTES = 100
     const val MAX_HOST_BYTES = 253
     const val MAX_CREDENTIAL_BYTES = 256
     const val MAX_URL_BYTES = 2048

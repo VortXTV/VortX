@@ -53,10 +53,11 @@ export const SEND_TO_TV = Object.freeze({
   maxSubtitleBytes: 2_097_152,
   maxItems: 32,
   maxUsenetProviders: 16,
-  maxIndexers: 16,
+  // What the indexer stores on every TV hold: 8 indexers, names up to 100 bytes. Server names share the name limit.
+  maxIndexers: 8,
   maxAddons: 30,
   maxSubtitleFiles: 1,
-  maxNameBytes: 128,
+  maxNameBytes: 100,
   maxHostBytes: 253,
   maxCredentialBytes: 256,
   maxUrlBytes: 2048,
