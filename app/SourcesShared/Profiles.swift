@@ -653,6 +653,7 @@ final class ProfileStore: ObservableObject {
             // The deletion is acknowledged: the playback memory this device kept for the profile goes with it.
             DevicePlaybackMemory.purge(profileID: profile.id)
             SourceBadgeChoice.store(nil, profile: badgeKey)
+            UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + badgeKey)
             nativeProfileError = nil; return true
         }
         catch { CoreBridge.shared.reportNativeProfileFailure("remove", error: error); nativeProfileError = "Couldn't remove this profile. Tap again to retry."; return false }
@@ -1987,7 +1988,11 @@ final class ProfileStore: ObservableObject {
     func removeDeletedSourceBadgeChoices() {
         let restored = UserDefaults.standard.stringArray(forKey: Self.deletedKey) ?? []
         let deleted = deletedProfileIDs.union(restored).filter { UUID(uuidString: $0) != UserProfile.ownerID }
-        SourceBadgeChoice.removeDeleted(deleted, prefix: Self.sourceBadgeOwnerPrefix)
+        let prefix = Self.sourceBadgeOwnerPrefix
+        SourceBadgeChoice.removeDeleted(deleted, prefix: prefix)
+        for id in deleted {
+            UserDefaults.standard.removeObject(forKey: SubtitleStyle.Local.prefix + prefix + id)
+        }
     }
 
     /// Remove any live profile whose id is tombstoned (the owner is never tombstoned, so it is safe).

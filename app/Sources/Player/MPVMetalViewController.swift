@@ -1688,7 +1688,7 @@ final class MPVMetalViewController: PlatformViewController {
         checkError(mpv_set_option_string(mpv, "embeddedfonts", "yes"))
         // User-configured subtitle appearance (font / size / colour / background), see SubtitleStyle.
         // sub-font is part of mpvOptions; the bundled Noto fonts above stay the non-Latin fallback.
-        for (name, value) in SubtitleStyle.mpvOptions {
+        for (name, value) in SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook) {
             checkError(mpv_set_option_string(mpv, name, value))
         }
         checkError(mpv_set_option_string(mpv, "vo", "gpu-next"))
@@ -5061,8 +5061,8 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     /// The current SECONDARY subtitle id (mpv `secondary-sid`), -1 = none. libmpv can render two subtitle
-    /// tracks at once for language study: the primary at its normal bottom position and this one pinned to
-    /// the top. Tracked here (not read back from the property each time) because the chrome's picker needs a
+    /// tracks at once for language study, with the second opposite the primary text position.
+    /// Tracked here (not read back from the property each time) because the chrome's picker needs a
     /// stable selected-id and the track-list `selected` flag is true for BOTH the primary and secondary
     /// tracks once dual subtitles are on, so it can't tell them apart.
     private(set) var secondarySubtitleID: Int = -1
@@ -5085,11 +5085,7 @@ final class MPVMetalViewController: PlatformViewController {
         return v > 0 ? v : -1
     }
 
-    /// Select (or clear, with a negative id) the SECONDARY subtitle track. mpv shows it alongside the primary
-    /// `sid` for dual-language study. The secondary line is pinned to the TOP (`secondary-sub-pos` = 0) so it
-    /// never collides with the primary line at the bottom; recent mpv already defaults the secondary to the
-    /// top, and setting an unknown property is a harmless no-op, so this is safe across engine versions. The
-    /// user's subtitle style (font, size, colour) applies to both tracks automatically.
+    /// Keep secondary text opposite the primary placement selected at setup or during playback.
     func setSecondarySubtitleTrack(_ id: Int) {
         retireSubtitleAlignment()
         secondarySubtitleID = id
@@ -5105,7 +5101,6 @@ final class MPVMetalViewController: PlatformViewController {
             enqueueManualSubtitleProperty(MPVProperty.sid, "no")
         }
         enqueueManualSubtitleProperty(MPVProperty.secondarySid, String(id))
-        enqueueManualSubtitleProperty(MPVProperty.secondarySubPos, "0")   // top of frame, clear of the primary line at the bottom
     }
 
     /// Session-lived map of add-on subtitle URL -> already-downloaded LOCAL file. Once a subtitle has been
@@ -6706,7 +6701,7 @@ final class MPVMetalViewController: PlatformViewController {
 
     /// Re-apply the current subtitle appearance to a running player (used after a settings change).
     func applySubtitleStyle() {
-        for (name, value) in SubtitleStyle.mpvOptions { setString(name, value) }
+        for (name, value) in SubtitleStyle.mpvOptions(for: SubtitleStyle.activeLook) { setString(name, value) }
     }
 
     func command(
