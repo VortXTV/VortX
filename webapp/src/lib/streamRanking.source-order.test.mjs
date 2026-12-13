@@ -96,6 +96,14 @@ test("pattern mode reads Hide and Require as one case-insensitive pattern each",
   assert.deepEqual(kept(list, { requireWords: "REMUX", keywordsAreRegex: true }), ["Film 1080p REMUX"]);
 });
 
+test("in pattern mode a comma list is one pattern, never split into words", () => {
+  const list = [titled("Film 1080p CAM"), titled("Film 1080p TS"), titled("Film 2160p REMUX")];
+  assert.deepEqual(kept(list, { hideWords: "cam, ts", keywordsAreRegex: true }), list.map((s) => s.title),
+    "no release holds the text \"cam, ts\", so its parts hide nothing");
+  assert.deepEqual(kept(list, { requireWords: "remux|2160p", keywordsAreRegex: true }), ["Film 2160p REMUX"],
+    "the bar is part of the pattern, not a word to find");
+});
+
 test("a pattern that does not compile filters nothing", () => {
   const list = [titled("Film 1080p"), titled("Film 720p")];
   assert.deepEqual(kept(list, { hideWords: "(", keywordsAreRegex: true }), ["Film 1080p", "Film 720p"]);

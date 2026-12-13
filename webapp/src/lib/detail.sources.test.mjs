@@ -418,6 +418,53 @@ test("a list filter is kept across a refresh and cleared for the next episode", 
   });
 });
 
+/** Narrow an open episode's list every way a visit can: a range, an open choice and the hidden sources shown. */
+async function narrowEpisodeList(host) {
+  await action("toggle-sources");
+  await action("quick-pick", { menu: "range", facet: "dv" });
+  await action("quick-menu", { menu: "codec" });
+  await action("show-filtered");
+  assert.match(host.innerHTML, />Range: Dolby Vision</);
+  assert.match(host.innerHTML, /data-menu="codec" aria-expanded="true"/);
+  assert.match(host.innerHTML, /Hide it again/);
+}
+
+/** The list a new episode opens with: every range, no choices open, and the hidden source hidden again. */
+function assertFreshEpisodeList(host) {
+  assert.match(host.innerHTML, />Range: All</);
+  assert.doesNotMatch(host.innerHTML, /aria-expanded="true"/, "no choices are left open");
+  assert.deepEqual(rowIds(host.innerHTML), ["a/0", "a/1"], "the hidden source is hidden again");
+  assert.match(host.innerHTML, /1 source hidden by your filters\./);
+}
+
+test("opening the next episode straight from an open one starts its list unfiltered", async () => {
+  await withSettings({ hideWords: "cam" }, async () => {
+    fixture(() => series, async (id) => [titled("a", [`${id} 2160p DV`, `${id} 1080p`, `${id} 720p CAM`])]);
+    const host = new Element();
+    await openDetail(host, [], "series", series.id);
+    await action("open-episode", { videoId: "tt123:1:1" }); await flush();
+    await narrowEpisodeList(host);
+    await action("open-episode", { videoId: "tt123:1:2" }); await flush();
+    await action("toggle-sources");
+    assertFreshEpisodeList(host);
+  });
+});
+
+test("the episode the player moves on to starts its list unfiltered", async () => {
+  await withSettings({ hideWords: "cam" }, async () => {
+    const f = fixture(() => series, async (id) => [titled("a", [`${id} 2160p DV`, `${id} 1080p`, `${id} 720p CAM`])]);
+    const host = new Element();
+    await openDetail(host, [], "series", series.id);
+    await action("open-episode", { videoId: "tt123:1:1" }); await flush();
+    await narrowEpisodeList(host);
+    await action("play-best");
+    f.played.at(-1).options.onNextEpisode(); await flush();
+    assert.deepEqual(f.played.map((p) => p.title), ["Series · S1E1", "Series · S1E2"], "the next episode plays");
+    await action("toggle-sources");
+    assertFreshEpisodeList(host);
+  });
+});
+
 test("compact rows keep the pills and facts, drop the long release text, and keep the full spoken label", async () => {
   await withSettings({ compactLabels: true }, async () => {
     fixture(movie, async () => [{ transportUrl: "a", addonName: "Harbor", streams: [
