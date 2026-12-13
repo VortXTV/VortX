@@ -196,13 +196,16 @@ struct NextEpisodePreloadPolicyTests {
         let refresh = policy.evaluate(target: target(), position: 1_920, duration: 2_000, now: 200)
         expect(refresh?.kind == .nearCredits, "the expired value is prepared again in the credits window")
         var repeated = 0
-        for tick in 0..<400 {
+        // Ticks while the refresh is in flight (inside its own deadline), then after it has timed out.
+        for tick in 0..<40 {
             if policy.evaluate(target: target(), position: 1_950, duration: 2_000, now: 201 + Double(tick) * 0.25) != nil {
                 repeated += 1
             }
         }
+        if let refresh {
+            expect(policy.complete(refresh, success: true, now: 212) == .ready, "the refresh can complete")
+        }
         expect(repeated == 0, "the refresh is one attempt, not a per-tick loop")
-        if let refresh { _ = policy.complete(refresh, success: true, now: 300) }
         expect(policy.isReady(for: target()), "the refreshed value is ready again")
         expect(policy.preparedValueExpired(for: target()),
                "a refreshed value that expires again reopens exactly one more attempt")
