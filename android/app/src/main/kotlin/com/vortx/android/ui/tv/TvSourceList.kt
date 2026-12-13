@@ -424,6 +424,20 @@ private fun TvSourceResultsList(
     modifier: Modifier,
 ) {
     val colors = VortXTheme.colors
+    // A TorBox wait shows under the row the viewer pressed for it, and the remote moves to Stop waiting once a wait.
+    val waits = LocalTorBoxWaitRows.current
+    var waitAnchor by remember { mutableStateOf<TvTorBoxWaitAnchor?>(null) }
+    val waitFocus = remember { TvTorBoxWaitFocus() }
+    LaunchedEffect(waits.rows) { waitFocus.settle(waits.rows) }
+    val listedAnchor = remember(waitAnchor, items, best) {
+        waitAnchor?.takeIf { anchor ->
+            if (anchor.row == TvTorBoxWaitPlacement.BEST_ROW) best?.let(::torBoxRelease) == anchor.release
+            else items.any { it is TvSourceItem.Row && tvSourceRowId(it) == anchor.row }
+        }
+    }
+    val pressed: (String, StreamSource) -> Unit = { row, source ->
+        torBoxRelease(source)?.let { waitAnchor = TvTorBoxWaitAnchor(row, it) }
+    }
     LazyColumn(
         modifier = modifier,
         state = listState,
@@ -442,10 +456,12 @@ private fun TvSourceResultsList(
         // couch analogue of Apple's Watch-Now action above the source column. One press plays the best-ranked
         // source straight away (the same [DetailViewModel.bestSource] the hero Watch button uses).
         best?.let { top ->
-            item(key = "sources-best") {
+            item(key = TvTorBoxWaitPlacement.BEST_ROW) {
                 Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
-                    TvBestSourceRow(source = top, enabled = !resolving, onPlay = { onPlay(top) }, onFocused = onFocused)
-                    TvSourceRowWait(top, onPlay = { onPlay(top) }, onFocused = onFocused)
+                    TvBestSourceRow(source = top, enabled = !resolving, onFocused = onFocused,
+                        onPlay = { pressed(TvTorBoxWaitPlacement.BEST_ROW, top); onPlay(top) })
+                    TvSourceRowWait(top, TvTorBoxWaitPlacement.BEST_ROW, listedAnchor, waitFocus, fallback = { true },
+                        onPlay = { onPlay(top) }, onFocused = onFocused)
                 }
             }
         }
@@ -477,7 +493,7 @@ private fun TvSourceResultsList(
                     onToggle = { onToggle(entry) },
                 )
                 is TvSourceItem.Row -> {
-                    val menuKey = "${entry.groupKey}|${entry.source.id}"
+                    val menuKey = tvSourceRowId(entry)
                     val pinned = pin.resolved
                         ?.let { SourcePinStore.matches(entry.source, entry.addon, it) } == true
                     Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.xs)) {
@@ -492,17 +508,17 @@ private fun TvSourceResultsList(
                             menuOpen = pinMenuFor == menuKey,
                             onOpenMenu = { onPinMenuChange(menuKey) },
                             onDismissMenu = { onPinMenuChange(null) },
-                            onPlay = onPlay,
-                            onPlayWithEngine = onPlayWithEngine,
+                            onPlay = { pressed(menuKey, it); onPlay(it) },
+                            onPlayWithEngine = { source, engine -> pressed(menuKey, source); onPlayWithEngine(source, engine) },
                             onDownload = onDownload,
                             onPin = onPin,
                             onUnpin = onUnpin,
                             onFocused = onFocused,
                         )
-                        // The best row already carries its own release's wait: one strip per release.
-                        if (best == null || !sameTorBoxRelease(best, entry.source)) {
-                            TvSourceRowWait(entry.source, onPlay = { onPlay(entry.source) }, onFocused = onFocused)
-                        }
+                        // Unless the viewer pressed this row, the best row carries its own release's wait.
+                        TvSourceRowWait(entry.source, menuKey, listedAnchor, waitFocus,
+                            fallback = { best == null || !sameTorBoxRelease(best, entry.source) },
+                            onPlay = { onPlay(entry.source) }, onFocused = onFocused)
                     }
                 }
             }
@@ -524,33 +540,78 @@ private fun TvSourceResultsList(
 /// The TorBox waits the rows below show, provided once by [TvSourceList].
 private val LocalTorBoxWaitRows = staticCompositionLocalOf { TorBoxWaitRows.NONE }
 
-private fun sameTorBoxRelease(a: StreamSource, b: StreamSource): Boolean = a.isUsenet && b.isUsenet &&
-    TorBoxUsenetWaitPresentation.key(a.usenetUrls, a.usenetKnownHash) ==
-    TorBoxUsenetWaitPresentation.key(b.usenetUrls, b.usenetKnownHash)
+private fun torBoxRelease(source: StreamSource): String? =
+    if (source.isUsenet) TorBoxUsenetWaitPresentation.key(source.usenetUrls, source.usenetKnownHash) else null
 
-/// One source row's TorBox wait, when its release has one. Play now plays the row itself.
+private fun sameTorBoxRelease(a: StreamSource, b: StreamSource): Boolean = a.isUsenet && b.isUsenet &&
+    torBoxRelease(a) == torBoxRelease(b)
+
+/// A depth row's identity in the list, the same one its long-press menu uses.
+private fun tvSourceRowId(entry: TvSourceItem.Row): String = "${entry.groupKey}|${entry.source.id}"
+
+/// The row the viewer pressed to play a release, so that release's TorBox wait shows under that row.
+internal data class TvTorBoxWaitAnchor(val row: String, val release: String)
+
+/// Where a TorBox wait shows: under the row the viewer pressed for that release while it is listed, else where
+/// [shows]' fallback says (the best row, or a depth row the best row does not already cover). One strip per release.
+internal object TvTorBoxWaitPlacement {
+    const val BEST_ROW = "sources-best"
+
+    fun shows(row: String, release: String, anchor: TvTorBoxWaitAnchor?, fallback: Boolean): Boolean =
+        if (anchor?.release == release) anchor.row == row else fallback
+}
+
+/// Moves the remote to Stop waiting once per wait, however often the list composes that row again.
+internal class TvTorBoxWaitFocus {
+    private val moved = mutableSetOf<String>()
+
+    /** True the first time a waiting strip for [key] asks: move focus to it now. */
+    fun claim(key: String, waiting: Boolean): Boolean = waiting && moved.add(key)
+
+    /** Forget every release no longer waiting, so its next wait moves focus again. */
+    fun settle(rows: Map<String, TorBoxWaitRow>) {
+        moved.retainAll { rows[it]?.isWaiting == true }
+    }
+}
+
+/// One source row's TorBox wait, when its release has one and this is the row that shows it. Play now plays the
+/// row itself.
 @Composable
-private fun TvSourceRowWait(source: StreamSource, onPlay: () -> Unit, onFocused: () -> Unit) {
+private fun TvSourceRowWait(
+    source: StreamSource,
+    rowId: String,
+    anchor: TvTorBoxWaitAnchor?,
+    focus: TvTorBoxWaitFocus,
+    fallback: () -> Boolean,
+    onPlay: () -> Unit,
+    onFocused: () -> Unit,
+) {
     val waits = LocalTorBoxWaitRows.current
     val (key, row) = waits.forSource(source) ?: return
-    TvTorBoxWaitStrip(row, onFocused = onFocused) { action ->
+    if (!TvTorBoxWaitPlacement.shows(rowId, key, anchor, fallback())) return
+    TvTorBoxWaitStrip(key, row, focus, onFocused = onFocused) { action ->
         if (action == TorBoxWaitAction.PLAY_NOW) onPlay() else waits.onAction(key, action)
     }
 }
 
 /// The wait under a TV source row: what TorBox is doing in plain words, a bar while it downloads, and the buttons
-/// that make sense now. When a wait begins the remote lands on Stop waiting (the row itself is busy), and the first
-/// button keeps focus as it turns into Play now or Dismiss. TalkBack reads the whole wait on that first button.
+/// that make sense now. When a wait begins the remote lands on Stop waiting once (the row itself is busy), and the
+/// first button keeps focus as it turns into Play now or Dismiss. TalkBack reads the whole wait on that first button.
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun TvTorBoxWaitStrip(row: TorBoxWaitRow, onFocused: () -> Unit, onAction: (TorBoxWaitAction) -> Unit) {
+private fun TvTorBoxWaitStrip(
+    key: String,
+    row: TorBoxWaitRow,
+    focus: TvTorBoxWaitFocus,
+    onFocused: () -> Unit,
+    onAction: (TorBoxWaitAction) -> Unit,
+) {
     val colors = VortXTheme.colors
     val words = rememberTorBoxWaitWords()
     val tint = torBoxWaitTint(row.tone, colors)
     val first = remember { FocusRequester() }
-    val beganWaiting = remember { row.isWaiting }
-    LaunchedEffect(Unit) {
-        if (!beganWaiting) return@LaunchedEffect
+    LaunchedEffect(key, row.isWaiting) {
+        if (!focus.claim(key, row.isWaiting)) return@LaunchedEffect
         withFrameNanos { }
         runCatching { first.requestFocus() }
     }
