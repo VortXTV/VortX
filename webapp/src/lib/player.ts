@@ -8,7 +8,7 @@ import { seriesSubtitles } from "./seriesSubtitles";
 import type { SourceRowFacts } from "./streamRanking";
 import { mountControls, type PlayerController, type SkipSegment } from "./playerControls";
 import type { ControllerInputEvent } from "./gamepad";
-import { isLiveType } from "./liveGuide";
+import { isLiveType, type LiveChannelLookup } from "./liveGuide";
 import type { SpeedMemory } from "./playbackSpeed";
 import type { TimingAction } from "./playerTiming";
 import { nativePlaybackOwned } from "./desktop";
@@ -68,6 +68,7 @@ export interface PlayOptions {
   item?: CWItem;
   /** Live or scheduled metadata can describe a finite window on a series or movie. */
   live?: boolean;
+  liveChannel?: LiveChannelLookup;
   subtitles?: Promise<SubtitleTrack[]>;
   subtitleEpisode?: SubtitleEpisode;
   seriesSubtitleCurrent?: () => boolean;
@@ -502,6 +503,10 @@ async function mountAndLoad(
     autoSkipMemory: sessionAutoSkipMemory,
     speedMemory: sessionSpeed,
     live: opts.live || isLiveType(opts.item?.type),
+    liveChannel: opts.liveChannel && opts.live && item && isLiveType(item.type) && item.id === item.resumeId &&
+      !opts.subtitleEpisode && !opts.onNextEpisode && opts.startSeconds === undefined
+      ? step => !dismissLower && episodeAdvance !== "requested" && ownsPlay() ? opts.liveChannel?.(step) : undefined
+      : undefined,
     onSelectSubtitle: selectSubtitle,
     onRemoveSubtitle: track => {
       if (!ownsPlay() || !selectableSubtitleTracks(vid).includes(track)) return false;

@@ -1,3 +1,4 @@
+import type { LiveChannelLookup } from "../lib/liveGuide";
 import { addonOrder, captureMetadataScope } from "../lib/addonOrder";
 import { streamLookup, type BackupSearch, type StreamLookup } from "../lib/streamBackups";
 import type { Addon, MetaItem, Stream, Video } from "../lib/types";
@@ -88,6 +89,7 @@ interface SourceListSnapshot {
 }
 
 interface DetailState {
+  liveChannel?: LiveChannelLookup;
   metadata: AbortController;
   type: string;
   id: string;
@@ -164,6 +166,7 @@ export async function openDetail(
   type: string,
   id: string,
   link: DetailLink | null = detailLinkOf(parseRoute(), type, id),
+  liveChannel?: LiveChannelLookup,
 ): Promise<void> {
   dismissBadges?.();
   dismissBadges = null;
@@ -178,6 +181,7 @@ export async function openDetail(
   else disarmLinkFocus();
   state = {
     metadata: new AbortController(),
+    liveChannel,
     type,
     id,
     meta: null,
@@ -1828,6 +1832,11 @@ async function playStream(stream: Stream, how: PlayHow = "viewer", minimum: Watc
   // the player falls back to a muted start - the "no sound" bug. So we launch play() with no pre-play await.
   const playing = play(stream.url, title, {
     live: liveProgramme,
+    liveChannel: owner?.liveChannel && meta && owner.id === meta.id && owner.type === meta.type &&
+      liveProgramme && !kids && !episode && how === "viewer" && resumeAt === undefined && startSeconds === undefined
+      ? step => current() && owner.meta === meta && owner.groups === groupsAtPlay && !owner.streamsLoading &&
+          owner.sourcesCurrent?.() && owner.listingCurrent?.() ? owner.liveChannel?.(step) : undefined
+      : undefined,
     item: meta
       ? {
           id: meta.id,

@@ -22,7 +22,7 @@ import {
 import { loadMoreSearch, loadSearch, renderSearchShell, updateSearchSuggestions, hideSuggestions } from "./views/search";
 import { renderAddons, wireAddons } from "./views/addons";
 import { renderLibrary } from "./views/library";
-import { loadLive, renderLive } from "./views/live";
+import { liveChannelLookup, loadLive, renderLive } from "./views/live";
 import { closeDetail, handleDetailClick, openDetail } from "./views/detail";
 import { handleSettingsClick, renderSettings } from "./views/settings";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
@@ -188,7 +188,7 @@ async function renderRoute(route: Route): Promise<void> {
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      await openDetail(host, addons, route.type, route.id);
+      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id));
       return;
     }
   }
