@@ -246,6 +246,8 @@ private data class DirectResumeTarget(
     val generation: Long,
     val local: DownloadedContinueWatchingRequest?,
     val localChecked: Boolean = false,
+    /** An Up next card's next episode, prepared on this device: Detail starts this exact source. */
+    val upNext: com.vortx.android.ui.viewmodel.PreparedEpisodePick? = null,
 )
 
 internal fun detailViewModelKey(
@@ -300,6 +302,13 @@ fun VortXApp(
         syncManager?.sessionUiState?.collectAsStateWithLifecycle()
             ?: remember { mutableStateOf<VortXSyncManager.SessionUiState?>(null) }
     )
+    // The next episodes this device prepared for Up next go when the account signs out.
+    val preparedPickPurge = remember(appContext) {
+        com.vortx.android.ui.viewmodel.PreparedEpisodePickSignOutPurge {
+            com.vortx.android.ui.viewmodel.PreparedEpisodePickStore(appContext).forgetAll()
+        }
+    }
+    LaunchedEffect(vortxSessionUi) { preparedPickPurge.observe(vortxSessionUi) }
     val profileStore = ProfileStore.sharedOrNull()
     val app = appContext as? VortXApplication
     val nativePickerHost = app != null && repo !is PreviewCatalogRepository
@@ -435,9 +444,13 @@ fun VortXApp(
             if (!openDetail(item)) return@resume
             detailGeneration += 1
             val local = DownloadedContinueWatchingRequest.capture(item, detailGeneration)
-            // Up Next and sparse episode cards stay in Detail; their prior source is not a resume target.
-            if (local == null && item.continueWatchingAdmission?.downloadedResumeOwner != null) return@resume
-            pendingDirectResumeTarget = DirectResumeTarget(item.type, item.id, detailGeneration, local)
+            // An Up next card starts the next episode only when this device prepared its source (as on iPhone).
+            val upNext = if (local == null) {
+                com.vortx.android.ui.viewmodel.PreparedUpNextStart.pickFor(appContext, item)
+            } else null
+            // Other Up Next and sparse episode cards stay in Detail; their prior source is not a resume target.
+            if (local == null && upNext == null && item.continueWatchingAdmission?.downloadedResumeOwner != null) return@resume
+            pendingDirectResumeTarget = DirectResumeTarget(item.type, item.id, detailGeneration, local, upNext = upNext)
         }
         // Session-only route chosen on Detail. It rides source retries and episode advances inside the same
         // player, but every non-detail launch below explicitly resets it to Automatic. No preference store is
@@ -1288,16 +1301,27 @@ fun VortXApp(
                         )
                         val now = android.os.SystemClock.elapsedRealtime()
                         if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
+                        // The warm the ready value got when it became ready: the only one it may get again.
+                        val retained = vm.preparedNextRetained(next.id)
                         // The next episode's prefetch arm: the prepared value, read without claiming it, once it
                         // stays settled for the rest of this file. A queue that would take this end never arms.
                         val prefetch = BingePrefetchConfig.holdMs(pos, dur, RemoteConfig::isFeatureOn)
-                            ?.takeIf { visibleQueueState?.entries.isNullOrEmpty() }
+                            ?.takeIf { visibleQueueState?.entries.isNullOrEmpty() &&
+                                preloadPolicy.isTransportSettled(target, retained) }
                             ?.let { vm.preparedNextForPrefetch(next.id, it) }
                         val attempt = preloadPolicy.evaluate(target, pos, dur, now,
-                            attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs()) ?: return@onWarmNext prefetch
+                            attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
+                            retained = retained,
+                        ) ?: return@onWarmNext prefetch
                         preloadTaskOwner.launch(
                             target = target,
-                            prepare = { vm.warmNextEpisode(next.id) },
+                            prepare = {
+                                if (attempt.kind == NextEpisodePreloadPolicy.AttemptKind.REWARM) {
+                                    vm.rewarmPreparedNextEpisode(next.id)
+                                } else {
+                                    vm.warmNextEpisode(next.id)
+                                }
+                            },
                             onComplete = { ok ->
                                 preloadPolicy.complete(attempt, ok, android.os.SystemClock.elapsedRealtime())
                             },
@@ -1952,7 +1976,9 @@ fun VortXApp(
                         if (localStillCurrent && !fileRecoveryPausedNow() && profileStore?.needsPicker == false &&
                             current.continueWatchingAdmission?.isCurrent() != false) {
                             // One attempt only. Cross-device history can lack a remembered source.
-                            detailVm.playLastStream(current.preferredEpisode.takeIf { target.local != null })
+                            val upNext = target.upNext
+                            if (upNext != null) detailVm.playPreparedUpNext(upNext)
+                            else detailVm.playLastStream(current.preferredEpisode.takeIf { target.local != null })
                         }
                         pendingDirectResumeTarget = null
                     }

@@ -140,6 +140,8 @@ object SettingsBackup {
         "vortx.subtitleTiming.v3.",
         // Per-profile source list chips Remember filters keeps (SourceQuickFilterMemory); device-local like Apple's.
         "vortx.streams.savedQuickFilters.",
+        // Per-profile next episodes this device prepared for Up next (PreparedEpisodePickStore); Apple lists the same.
+        "stremiox.preparedEpisodePick.",
     )
 
     /** Old Keychain fallback slots contain credentials and must be scrubbed from pulled blobs. */

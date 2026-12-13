@@ -138,6 +138,13 @@ fun TvApp(
                 ?: remember { mutableStateOf<VortXSyncManager.SessionUiState?>(null) }
         )
         val app = LocalContext.current.applicationContext as? VortXApplication
+        // The next episodes this device prepared for Up next go when the account signs out.
+        val preparedPickPurge = remember(app) {
+            com.vortx.android.ui.viewmodel.PreparedEpisodePickSignOutPurge {
+                app?.let { com.vortx.android.ui.viewmodel.PreparedEpisodePickStore(it).forgetAll() }
+            }
+        }
+        LaunchedEffect(sessionUiState) { preparedPickPurge.observe(sessionUiState) }
         val nativePickerHost = app != null && repo !is PreviewCatalogRepository
         val pickerRoster = rememberAdmittedPickerRoster(app, profileStore, syncManager, sessionUiState)
         val pickerEntry = profilePickerEntry(nativePickerHost,
@@ -241,6 +248,8 @@ fun TvApp(
         }
         var pendingLibraryPlay by remember { mutableStateOf<RandomTitlePlayRequest?>(null) }
         var pendingLocalResume by remember { mutableStateOf<DownloadedContinueWatchingRequest?>(null) }
+        // An Up next card whose next episode this device prepared: its Detail starts that exact source.
+        var pendingUpNextStart by remember { mutableStateOf<PreparedUpNextRequest?>(null) }
         var pendingQueuePlay by remember { mutableStateOf<PlaybackQueueToken?>(null) }
         var pendingQueueAccepted by remember { mutableStateOf(false) }
         var pendingQueueAutomatic by remember { mutableStateOf(false) }
@@ -301,6 +310,7 @@ fun TvApp(
         fun openDetail(item: MetaItem, tryLocalResume: Boolean = false) {
             if (fileRecoveryPausedNow() || item.continueWatchingAdmission?.isCurrent() == false) return
             retireLibraryPlayRoute()
+            pendingUpNextStart = null
             item.continueWatchingUnavailableMessage?.let { message ->
                 unavailableContinueWatching = "${item.name}\n\n$message"
                 return
@@ -309,6 +319,11 @@ fun TvApp(
             detail = item
             if (tryLocalResume) {
                 pendingLocalResume = DownloadedContinueWatchingRequest.capture(item, detailGeneration)
+                // As on iPhone, an Up next card starts the next episode when this device prepared its source.
+                if (pendingLocalResume == null) {
+                    pendingUpNextStart = app?.let { com.vortx.android.ui.viewmodel.PreparedUpNextStart.pickFor(it, item) }
+                        ?.let { PreparedUpNextRequest(it, detailGeneration, item.type, item.id) }
+                }
             }
         }
         fun openLibraryPlay(item: MetaItem) {
@@ -771,19 +786,29 @@ fun TvApp(
                     val next = vm.nextEpisode() ?: return@onWarmNext null
                     val target = NextEpisodePreloadPolicy.Target(next.id, historyIdentity.acceptedRevision)
                     if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
+                    // The warm the ready value got when it became ready: the only one it may get again.
+                    val retained = vm.preparedNextRetained(next.id)
                     // The next episode's prefetch arm: the prepared value, read without claiming it, once it stays
                     // settled for the rest of this file. The guards above are the episode resolver's own; a queue
                     // that would take this end never arms.
                     val prefetch = BingePrefetchConfig.holdMs(positionMs, durationMs, RemoteConfig::isFeatureOn)
-                        ?.takeIf { visibleQueueState?.entries.isNullOrEmpty() }
+                        ?.takeIf { visibleQueueState?.entries.isNullOrEmpty() &&
+                            preloadPolicy.isTransportSettled(target, retained) }
                         ?.let { vm.preparedNextForPrefetch(next.id, it) }
                     val attempt = preloadPolicy.evaluate(
                         target, positionMs, durationMs, android.os.SystemClock.elapsedRealtime(),
                         attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
+                        retained = retained,
                     ) ?: return@onWarmNext prefetch
                     preloadTaskOwner.launch(
                         target = target,
-                        prepare = { vm.warmNextEpisode(next.id) },
+                        prepare = {
+                            if (attempt.kind == NextEpisodePreloadPolicy.AttemptKind.REWARM) {
+                                vm.rewarmPreparedNextEpisode(next.id)
+                            } else {
+                                vm.warmNextEpisode(next.id)
+                            }
+                        },
                         onComplete = { ready ->
                             preloadPolicy.complete(attempt, ready, android.os.SystemClock.elapsedRealtime())
                         },
@@ -896,6 +921,19 @@ fun TvApp(
                             appContext = appContext,
                         ),
                     )
+                    val upNextStart = pendingUpNextStart?.takeIf {
+                        it.detailGeneration == routeGeneration && it.type == current.type && it.id == current.id
+                    }
+                    LaunchedEffect(detailVm, upNextStart) {
+                        val start = upNextStart ?: return@LaunchedEffect
+                        // One attempt, under the same checks as a downloaded resume; Detail stays open otherwise.
+                        if (pendingUpNextStart === start && detailGeneration == routeGeneration && playing == null &&
+                            !fileRecoveryPausedNow() && profileStore?.needsPicker == false &&
+                            current.continueWatchingAdmission?.isCurrent() != false) {
+                            detailVm.playPreparedUpNext(start.pick)
+                        }
+                        if (pendingUpNextStart === start) pendingUpNextStart = null
+                    }
                     TvDetailScreen(
                         viewModel = detailVm,
                         title = current.name,
@@ -1168,3 +1206,11 @@ private fun tvStreamShareLink(playable: Playable): String? {
 }
 
 private val TV_INFO_HASH_REGEX = Regex("[0-9a-fA-F]{40}")
+
+/** One Up next start for the Detail route of [detailGeneration], for the title it was tapped on. */
+private data class PreparedUpNextRequest(
+    val pick: com.vortx.android.ui.viewmodel.PreparedEpisodePick,
+    val detailGeneration: Long,
+    val type: com.vortx.android.model.MediaType,
+    val id: String,
+)
