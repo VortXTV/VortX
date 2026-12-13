@@ -205,6 +205,8 @@ internal fun PlayerChrome(
     onSeekBy: (Long) -> Unit,
     onSelectAudio: (Int) -> Unit,
     onSelectSubtitle: (Int?) -> Unit,
+    trackChoices: TrackSelectionPhases = TrackSelectionPhases(),
+    inheritedAudio: PlaybackAudioIntent? = null,
     onSetSpeed: (Float) -> Unit,
     /// Pick the video scale mode (Fit / Fill / Stretch) from the aspect sheet. Replaces the old two-state
     /// toggle so the third (Stretch) mode is reachable. See [VideoScaleMode].
@@ -810,6 +812,8 @@ internal fun PlayerChrome(
                         add(
                             SheetOption(
                                 label = trackLabel(track.title, track.lang),
+                                detail = context.trackDetail(track, track.selected, trackChoices.audioChoice,
+                                    inheritedAudio.takeUnless { trackChoices.audio == DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION }),
                                 selected = track.selected,
                                 isChoice = true,
                                 onPick = { selectManualAudioTrack(track) },
@@ -858,19 +862,30 @@ internal fun PlayerChrome(
                     // ordinary case, and always on the Dolby Vision engine) this stays false and the rows
                     // fall back to the `selected` flag exactly as before.
                     val dualActive = secondarySubtitleAvailable && secondarySubtitleId >= 0
+                    if (subtitleTiming.externalActive && (trackChoices.automaticAddon ||
+                            (trackChoices.poolAttempted && trackChoices.subtitle != DefaultTrackPhase.HELD_BY_EXPLICIT_SELECTION))) {
+                        add(SheetOption(context.getString(R.string.track_reason_external), false,
+                            enabled = false, isHeader = true))
+                    }
+                    val off = !subtitleTiming.externalActive &&
+                        (if (dualActive) primarySubtitleId < 0 else state.subtitleTracks.none { it.selected })
                     add(
                         SheetOption(
                             label = "Off",
-                            selected = if (dualActive) primarySubtitleId < 0 else state.subtitleTracks.none { it.selected },
+                            selected = off,
+                            detail = trackChoices.subtitleChoice?.takeIf { off && it.id == TrackSelector.SUBTITLE_OFF }
+                                ?.let { context.getString(it.reason) }.orEmpty(),
                             isChoice = true,
                             onPick = { onSelectSubtitle(null) },
                         ),
                     )
                     state.subtitleTracks.forEach { track ->
+                        val primary = if (dualActive) track.id == primarySubtitleId else track.selected
                         add(
                             SheetOption(
                                 label = trackLabel(track.title, track.lang),
-                                selected = if (dualActive) track.id == primarySubtitleId else track.selected,
+                                selected = primary,
+                                detail = context.trackDetail(track, primary, trackChoices.subtitleChoice),
                                 isChoice = true,
                                 onPick = { onSelectSubtitle(track.id) },
                             ),
@@ -2778,6 +2793,24 @@ private fun ChromeIcon(
         Icon(imageVector = icon, contentDescription = description, tint = tint)
     }
 }
+
+private fun Context.trackDetail(track: PlayerTrack, selected: Boolean, choice: TrackChoice?,
+                                inherited: PlaybackAudioIntent? = null): String = buildList {
+    if (selected) {
+        if (inherited?.matchingTracks(listOf(track))?.isNotEmpty() == true) {
+            add(getString(R.string.track_reason_saved_audio))
+        } else if (choice?.id == track.id) {
+            add(getString(choice.reason))
+        }
+    }
+    val flags = track.disposition
+    if (flags.described) add(getString(R.string.track_tag_description))
+    if (flags.hearingImpaired) add(getString(R.string.track_tag_hearing))
+    if (flags.sdh) add(getString(R.string.track_tag_sdh))
+    if (flags.commentary) add(getString(R.string.track_tag_commentary))
+    if (flags.containerDefault) add(getString(R.string.track_tag_default))
+    if (track.forced) add(getString(R.string.track_tag_forced))
+}.joinToString(" · ")
 
 /// A track label: prefer the add-on/embed title, append the language when both are present and differ.
 private fun trackLabel(title: String, lang: String?): String {

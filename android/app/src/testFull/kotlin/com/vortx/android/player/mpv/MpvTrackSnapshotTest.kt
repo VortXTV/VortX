@@ -1,9 +1,40 @@
 package com.vortx.android.player.mpv
 
+import com.vortx.android.player.PlaybackAudioIntent
 import org.junit.Assert.*
 import org.junit.Test
 
 class MpvTrackSnapshotTest {
+    @Test fun explicitDescriptionCarriesAcrossReorderedIdsWithoutGuessingFromTheLabel() {
+        val tracks = requireNotNull(parseMpvTrackSnapshot("""[
+          {"id":1,"type":"audio","title":"English","lang":"en","visual-impaired":true},
+          {"id":2,"type":"audio","title":"English","lang":"en","selected":true},
+          {"id":3,"type":"audio","title":"English","lang":"en","visual-impaired":"true"}
+        ]""")).audio
+        val choice = PlaybackAudioIntent.fromTrack(tracks.first())
+        assertEquals(PlaybackAudioIntent.Role.DESCRIPTION, choice.role)
+        val next = tracks.reversed().map { it.copy(id = it.id + 20) }
+        assertEquals(listOf(21), choice.matchingTracks(next).map { it.id })
+    }
+
+    @Test fun onlyExplicitFlagsIdentifyTheAudioAndCaptionRoles() {
+        val rows = requireNotNull(parseMpvTrackSnapshot("""[
+          {"id":1,"type":"audio","hearing-impaired":true,"default":true},
+          {"id":2,"type":"sub","hearing-impaired":true,"visual-impaired":true},
+          {"id":3,"type":"audio","selected":true,"title":"SDH","commentary":true},
+          {"id":4,"type":"audio","default":1,"hearing-impaired":"true"}
+        ]"""))
+        val audio = rows.audio.first().disposition
+        assertTrue(audio.hearingImpaired && audio.containerDefault)
+        assertFalse(audio.sdh || audio.described)
+        val sub = rows.subtitles.single().disposition
+        assertTrue(sub.sdh)
+        assertFalse(sub.hearingImpaired || sub.described)
+        assertTrue(rows.audio[1].disposition.commentary)
+        assertFalse(rows.audio[1].disposition.containerDefault)
+        assertFalse(rows.audio[2].disposition.hearingImpaired || rows.audio[2].disposition.containerDefault)
+    }
+
     @Test fun `invalid reads remain unknown rather than publishing empty tracks`() {
         for (json in listOf(null, "", "null", "{}", "[", "[null]", "[1]")) {
             assertNull("Unexpected authoritative snapshot for $json", parseMpvTrackSnapshot(json))

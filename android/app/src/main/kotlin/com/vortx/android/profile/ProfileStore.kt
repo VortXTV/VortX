@@ -843,7 +843,9 @@ class ProfileStore private constructor(context: Context) {
 
     /** Remove a profile (never the last one). Mirrors Apple `remove`. */
     fun remove(profile: UserProfile): SwitchOutcome? = withDirectProfileWrite {
+        val priorityOwner = LastStreamStore.confirmedOwner()
         applyNativeProjection(checkNotNull(nativeGateway).remove(profile.id))
+        com.vortx.android.model.TrackPreferencesStore.forgetPriorities(appContext, priorityOwner, profile.id)
         // The removed profile's saved source, per-series subtitle choices and remembered source list chips must not
         // outlive it. The settings file refuses edits while an account Restore holds it; they then stay unreadable
         // to every other owner.

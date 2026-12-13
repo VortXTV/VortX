@@ -86,6 +86,7 @@ import com.vortx.android.party.WatchPartyClientSession
 import com.vortx.android.party.WatchPartyOwnerStamp
 import com.vortx.android.party.WatchPartyPanel
 import com.vortx.android.party.WatchPartyWire
+import com.vortx.android.R
 import com.vortx.android.VortXApplication
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.diagnostics.DiagnosticsLog
@@ -1882,7 +1883,8 @@ fun PlayerScreen(
         cancelAutomaticPoolSelection()
         cancelAddonSubtitlePreparation()
         showControls()
-        trackSelectionPhases = trackSelectionPhases.holdSubtitle()
+        trackSelectionPhases = trackSelectionPhases.holdSubtitle().copy(
+            subtitleChoice = TrackChoice(id ?: TrackSelector.SUBTITLE_OFF, R.string.track_reason_manual))
         val track = id?.takeIf { it >= 0 }?.let { picked -> playerState.subtitleTracks.firstOrNull { it.id == picked } }
         rememberSeriesSubtitle(track?.lang, if (id == null || id < 0) null else com.vortx.android.sources.SeriesSubtitleChoice.Kind.EMBEDDED,
             forced = track?.let { it.forced || it.title.lowercase().contains("forced") } ?: false)
@@ -2400,18 +2402,43 @@ fun PlayerScreen(
     LaunchedEffect(playbackSessionKey, engine, playerState.audioTracks, playerState.subtitleTracks, trackSelectionPhases) {
         val audioTracks = latestState.audioTracks
         val subtitleTracks = latestState.subtitleTracks
+        val match = TrackSelector.suppressFullCaptions(audioTracks, trackPreferences)
+        var retireAutomaticCaption = false
+        if (match != null && subtitleSeriesKey?.let(seriesSubtitleMemory::choice) == null) {
+            val next = trackSelectionPhases.followAudio(match)
+            if (next != trackSelectionPhases) {
+                if (trackSelectionPhases.automaticAddon || trackSelectionPhases.poolAttempted) {
+                    retireAutomaticCaption = true
+                    automaticPoolRequest?.cancel()
+                    cancelAddonSubtitlePreparation()
+                }
+                trackSelectionPhases = next
+            }
+        }
         val defaults = trackSelectionPhases.automaticDefaults(
             hasSelectableAudio = audioTracks.isNotEmpty(),
             hasSelectableSubtitle = subtitleTracks.isNotEmpty(),
         )
-        if (defaults.isEmpty) return@LaunchedEffect
+        if (defaults.isEmpty && !retireAutomaticCaption) return@LaunchedEffect
         // Inherited audio waits for its own matching inventory, independent of the subtitle default.
         if (defaults.selectAudio && admission.intent == null && admission.preferredTracks(audioTracks).isEmpty()) {
-            val pick = TrackSelector.select(audioTracks, subtitleTracks, trackPreferences, matchAudioSub)
-            com.vortx.android.player.audio.AudioTrackFidelity.refine(
-                audioTracks, pick.audioId, trackPreferences.rejectTerms,
-                com.vortx.android.player.audio.AudioRoute.current(context),
-            )?.let { engine.selectAudioTrack(it) }
+            val pick = TrackSelector.select(audioTracks, subtitleTracks, trackPreferences, matchAudioSub,
+                com.vortx.android.player.audio.AudioRoute.current(context))
+            pick.audioId?.let { engine.selectAudioTrack(it) }
+            val id = pick.audioId ?: audioTracks.singleOrNull { it.selected }?.id
+            trackSelectionPhases = trackSelectionPhases.copy(audioChoice = id?.let { TrackChoice(it, pick.audioReason) })
+        }
+        // An app-drawn caption may be active without any embedded rows. Clear it on a language
+        // change while leaving the subtitle phase open for a late forced track.
+        if (retireAutomaticCaption && !defaults.selectSubtitle) {
+            engine.captureSubtitleSelection()?.let { original ->
+                if (engine.applySubtitleDecision(null, false, original)) {
+                    subtitleTimingHost.subtitleOff()
+                    trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(
+                        TrackSelector.SUBTITLE_OFF, if (match == true) R.string.track_reason_same_audio
+                        else R.string.track_reason_unmatched))
+                }
+            }
         }
         if (defaults.selectSubtitle) {
             // Decided once, as this load's subtitle inventory arrives and before the forward cache fills. The
@@ -2419,10 +2446,12 @@ fun PlayerScreen(
             // only its visibility, so a later On never reselects a demuxer stream (no rebuffer).
             val decision = subtitleLoadDecision(audioTracks, subtitleTracks)
             engine.captureSubtitleSelection()?.let { original ->
-                engine.applySubtitleDecision(decision.track.takeIf { it >= 0 }, decision.visible, original)
+                if (engine.applySubtitleDecision(decision.track.takeIf { it >= 0 }, decision.visible, original)) {
+                    val id = if (decision.visible) decision.track else TrackSelector.SUBTITLE_OFF
+                    trackSelectionPhases = trackSelectionPhases.copy(subtitleChoice = TrackChoice(id, decision.reason))
+                }
             }
-            // An external subtitle already mounted keeps its own timing state.
-            if (!subtitleTimingHost.ui.value.externalActive) {
+            if (retireAutomaticCaption || !subtitleTimingHost.ui.value.externalActive) {
                 mountShownSubtitleTiming(decision.track.takeIf { it >= 0 && decision.visible }
                     ?.let { id -> subtitleTracks.firstOrNull { it.id == id } })
             }
@@ -2466,7 +2495,7 @@ fun PlayerScreen(
     // Tier 2 follows settled native/add-on decisions. Reserve once, but do not key the
     // running request to poolAttempted: its own reservation must not cancel its download.
     LaunchedEffect(playbackSessionKey, engine, subtitlePoolQuery, pooledSubtitles, pooledPublicationEpoch,
-        addonLookupSettled, trackSelectionPhases.audio, trackSelectionPhases.subtitle,
+        addonLookupSettled, trackSelectionPhases.audio, trackSelectionPhases.subtitle, trackSelectionPhases.audioMatch,
         poolSignedIn, poolConsent, currentPoolEpoch) {
         if (!poolSignedIn || !poolConsent || currentPlayable.isTrailer || currentPlayable.isLive) return@LaunchedEffect
         val languages = automaticExternalSubtitleLanguages(latestState.audioTracks, latestState.subtitleTracks)
@@ -3181,6 +3210,8 @@ fun PlayerScreen(
 
         PlayerChrome(
             playable = currentPlayable,
+            trackChoices = trackSelectionPhases,
+            inheritedAudio = admission.intent ?: admission.preferred,
             queueCount = queueCount,
             onShowQueue = onShowQueue,
             controlSheet = controlSheet,
@@ -3302,7 +3333,8 @@ fun PlayerScreen(
                     sourceSwitchState = sourceSwitchState.copy(pendingSwitch = null, errorMessage = null)
                 }
                 cancelAutomaticPoolSelection()
-                trackSelectionPhases = trackSelectionPhases.holdAudio()
+                trackSelectionPhases = trackSelectionPhases.holdAudio().copy(
+                    audioChoice = TrackChoice(id, R.string.track_reason_manual))
                 val intent = PlaybackAudioIntent.fromTrack(track)
                 admission.holdAudio(intent)
                 engine.selectAudioTrack(id)
