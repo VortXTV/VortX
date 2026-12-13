@@ -36,6 +36,7 @@ import org.junit.Test
 class NativeNzbSourcesTest {
     private val account = "00000000-0000-0000-0000-000000000001"
     private val scope = VortxAccountScope("account.$account", "owner")
+    private val peerUrl = "https://peer1.invalid/manifest.json"
     private fun config(id: String, enabled: Boolean = true) = NzbIndexerConfig(id, id, "https://$id.invalid/api", enabled)
     private fun release(name: String = "Fixture S01E02") = NzbRelease(name, "https://fixture.invalid/nzb", 1024L)
     private class ConfigSource(val account: String) {
@@ -68,6 +69,7 @@ class NativeNzbSourcesTest {
         private var sequence = 0L
         private val states = mutableMapOf<Long, JSONObject>()
         private fun profile(id: String, owner: Boolean) = JSONObject().put("id", id).put("name", id).put("owner", owner).put("deleted", false)
+            .put("account", JSONObject().put("kind", "local_only"))
             .put("addons", "share_primary").put("parental", JSONObject().put("kids", kids)).put("settings", JSONObject().put("disabledAddons", JSONArray()))
         private fun library() = JSONObject().put("items", JSONArray()).put("history", JSONArray()).put("resume", JSONObject()).put("watched", JSONObject()).put("cwBoard", JSONArray())
         override fun create(ownerId: String, ownerName: String) = hydrate(JSONObject().put("roster", JSONObject().put("profiles", JSONObject()
@@ -116,10 +118,12 @@ class NativeNzbSourcesTest {
         override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request")
             beforeLoad(input)
-            val addonId = input.getJSONArray("addons").getJSONObject(0).getString("id")
+            val addon = input.getJSONArray("addons").getJSONObject(0)
+            // Route synthetic replies by the configured URL and echo the opaque wire ID unchanged.
+            val addonId = addon.getString("id")
             val stream = request.getString("resource") == "stream"
             if (stream) streamCalls.incrementAndGet()
-            val content = contentOverride(request, addonId) ?: if (stream) JSONObject().put("streams", JSONArray().put(JSONObject().put("url", "https://addon.invalid/video").put("name", "Addon source")))
+            val content = contentOverride(request, addon.getString("transportUrl")) ?: if (stream) JSONObject().put("streams", JSONArray().put(JSONObject().put("url", "https://addon.invalid/video").put("name", "Addon source")))
             else JSONObject().put("meta", JSONObject().put("id", request.getString("id")).put("type", request.getString("type")).put("name", "Fixture")
                 .put("releaseInfo", "2024").put("videos", JSONArray().put(JSONObject().put("id", "tt123456:1:2").put("season", 1).put("episode", 2).put("title", "Second"))))
             return JSONObject().put("kind", "resource_result").put("requestId", input.getString("requestId")).put("generation", input.getLong("generation"))
@@ -333,12 +337,16 @@ class NativeNzbSourcesTest {
                 val preparation = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt123456", Episode("tt123456:1:2", "Second", 1, 2)))
                 preparation.updates().collect {}
                 val pending = async { preparation.resolve(preparation.groups.first().streams.first()) }
-                withTimeout(2_000) { entered.await() }
-                if (changeOwner) {
-                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), session.read().owner)
-                    session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")), session.read().owner)
-                } else preparation.close()
-                release.complete(Unit)
+                try {
+                    withTimeout(2_000) { entered.await() }
+                    if (changeOwner) {
+                        session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "guest")), session.read().owner)
+                        session.dispatch(listOf(JSONObject().put("type", "switch_profile").put("id", "owner")), session.read().owner)
+                    } else preparation.close()
+                } finally {
+                    // A failed switch must not strand the non-cancellable resolver inside runBlocking.
+                    release.complete(Unit)
+                }
                 assertTrue(withTimeout(2_000) { pending.await() }.isFailure)
                 assertFalse(preparation.isCurrent())
                 assertNull(preparation.adopt())
@@ -358,8 +366,8 @@ class NativeNzbSourcesTest {
         }
         val transport = Transport().also { it.beforeLoad = { input ->
             val resource = input.getJSONObject("request").getString("resource")
-            val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")
-            if (resource == "stream" || "peer" in addon) {
+            val addon = input.getJSONArray("addons").getJSONObject(0).getString("transportUrl")
+            if (resource == "stream" || addon == peerUrl) {
                 check(gate.await(3, TimeUnit.SECONDS)) { "Synthetic provider gate expired" }
             }
         } }
@@ -631,12 +639,12 @@ class NativeNzbSourcesTest {
         val transport = Transport().also {
             it.beforeLoad = { input ->
                 val resource = input.getJSONObject("request").getString("resource")
-                val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")
+                val addon = input.getJSONArray("addons").getJSONObject(0).getString("transportUrl")
                 if (resource == "stream") check(streamGate.await(3, TimeUnit.SECONDS))
-                else if ("peer" in addon) check(metaGate.await(3, TimeUnit.SECONDS))
+                else if (addon == peerUrl) check(metaGate.await(3, TimeUnit.SECONDS))
             }
             it.contentOverride = { request, addon ->
-                if (request.getString("resource") == "meta" && "peer" !in addon) JSONObject().put("meta", JSONObject()
+                if (request.getString("resource") == "meta" && addon != peerUrl) JSONObject().put("meta", JSONObject()
                     .put("id", request.getString("id")).put("type", request.getString("type")).put("name", "Blocked")) else null
             }
         }
@@ -663,6 +671,7 @@ class NativeNzbSourcesTest {
 
     @Test fun malformedMetadataPeerCannotDiscardFastIndexerOrFinalRegistryOrder() = runBlocking {
         val gate = CountDownLatch(1)
+        val malformedReplies = AtomicInteger()
         val source = ConfigSource(account).also { it.configs = listOf(config("first"), config("failed"), config("last")) }
         source.search = { config, _, _ ->
             if (config.id == "failed") Result.failure(IllegalStateException("Synthetic failed indexer"))
@@ -673,8 +682,10 @@ class NativeNzbSourcesTest {
                 check(gate.await(3, TimeUnit.SECONDS))
             } }
             it.contentOverride = { request, addon ->
-                if (request.getString("resource") == "meta" && "peer" in addon) JSONObject().put("meta", JSONObject()
-                    .put("id", "wrong-title").put("type", "series").put("name", "Malformed")) else null
+                if (request.getString("resource") == "meta" && addon == peerUrl) {
+                    malformedReplies.incrementAndGet()
+                    JSONObject().put("meta", JSONObject().put("id", "wrong-title").put("type", "series").put("name", "Malformed"))
+                } else null
             }
         }
         open(transport, addonCount = 2).use { session ->
@@ -692,6 +703,7 @@ class NativeNzbSourcesTest {
                 gate.countDown(); withTimeout(2_000) { pending.await() }
                 val final = generateSequence { updates.tryReceive().getOrNull() }.last()
                 assertTrue(final.terminal)
+                assertEquals(1, malformedReplies.get())
                 assertEquals(listOf("addon.invalid", "peer1.invalid", "first", "last"), final.groups.map(StreamGroup::addon))
                 assertEquals(3, source.calls.get())
             } finally { gate.countDown(); pending.cancelAndJoin(); updates.close() }
@@ -718,10 +730,10 @@ class NativeNzbSourcesTest {
         // The runtime cases below prove repository behavior; this separate source contract makes
         // the real application factory mandatory, rather than passing only injected test instances.
         val relative = "android/app/src/main/kotlin/com/vortx/android/VortXApplication.kt"
-        val source = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
-            .map { File(it, relative) }.firstOrNull(File::isFile)?.readText()
+        val application = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
+            .map { File(it, relative) }.firstOrNull(File::isFile)
             ?: error("Actual application factory source is unavailable")
-        val factory = source.substringAfter("private val nativeRepository: NativeCatalogRepository by lazy", "")
+        val factory = application.readText().substringAfter("private val nativeRepository: NativeCatalogRepository by lazy", "")
             .substringBefore("override fun onCreate()").filterNot(Char::isWhitespace)
             .replace(Regex(",(?=[)}])"), "") // Kotlin trailing commas do not change the wiring contract.
         assertTrue("Native factory must inject the production aggregator", factory.contains("nzbSourceAggregator=run{valkeys=DebridKeys(this)"))
@@ -731,8 +743,14 @@ class NativeNzbSourcesTest {
         assertFalse("Unavailable profile must not retarget to owner", factory.contains("UserProfile.OWNER_ID"))
         assertFalse("Fallback profile helper must not authorize indexers", factory.contains("ProfileStore.sharedOrNull()?.activeProfileId"))
         val injection = factory.indexOf("nzbSourceAggregator=")
-        val trailingSession = factory.indexOf("nativeAccounts.session().also{it.read()}")
+        val trailingSession = factory.indexOf("}){nativeAccounts.session()}}")
         assertTrue("Captured store injection must precede the native session closure", injection >= 0 && trailingSession > injection)
+        val context = File(application.parentFile, "engine/NativeCatalogRepository.kt").readText()
+            .substringAfter("private fun sourceContext(", "").substringBefore("override fun openSourcePreparation(")
+            .filterNot(Char::isWhitespace)
+        assertTrue("Source loading must read and own the captured session",
+            context.contains("valsession=session();valread=session.read()") &&
+                context.contains("returnsession.owned(read.owner){check(sessionProvider()===session)"))
     }
 
     @Test fun emptyDisabledAndExplicitNullScopeNeverSearchOrRetarget() = runBlocking {

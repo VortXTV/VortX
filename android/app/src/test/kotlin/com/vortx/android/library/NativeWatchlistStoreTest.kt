@@ -14,28 +14,32 @@ class NativeWatchlistStoreTest {
     private val movie = MetaItem("tt123", MediaType.MOVIE, "Movie")
 
     @Test fun `native reload capture and publication use IO but click capture stays on caller`() = runBlocking {
+        // Coroutine debugging can decorate thread names. Capture the actual executor thread.
+        val ioThread = java.util.concurrent.atomic.AtomicReference<Thread>()
         val executor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
-            Thread(task, "watchlist-native-reload-io")
+            Thread(task, "watchlist-native-reload-io").also { ioThread.set(it) }
         }
         val dispatcher = executor.asCoroutineDispatcher()
-        val captureThreads = java.util.Collections.synchronizedList(mutableListOf<String>())
-        val publicationThreads = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val captureThreads = java.util.Collections.synchronizedList(mutableListOf<Thread>())
+        val publicationThreads = java.util.Collections.synchronizedList(mutableListOf<Thread>())
         try {
             fixture(ioDispatcher = dispatcher).use { f ->
-                f.gateway.beforeCapture = { captureThreads += Thread.currentThread().name }
-                f.gateway.onPublication = { publicationThreads += Thread.currentThread().name }
+                f.gateway.beforeCapture = { captureThreads += Thread.currentThread() }
+                f.gateway.onPublication = { publicationThreads += Thread.currentThread() }
                 f.gateway.put("tt-ready", "movie")
                 f.install()
                 f.store.reload()
                 assertEquals(listOf("tt-ready"), f.store.items.value.map { it.id })
+                val worker = checkNotNull(ioThread.get())
                 assertTrue(captureThreads.isNotEmpty())
-                assertTrue(captureThreads.all { it == "watchlist-native-reload-io" })
+                assertTrue(captureThreads.all { it === worker })
                 assertTrue(publicationThreads.isNotEmpty())
-                assertTrue(publicationThreads.all { it == "watchlist-native-reload-io" })
-                val caller = Thread.currentThread().name
+                assertTrue(publicationThreads.all { it === worker })
+                val caller = Thread.currentThread()
+                assertNotSame(caller, worker)
                 f.store.captureToggle(movie)
-                assertEquals(caller, captureThreads.last())
-                assertEquals(caller, publicationThreads.last())
+                assertSame(caller, captureThreads.last())
+                assertSame(caller, publicationThreads.last())
             }
         } finally {
             dispatcher.close()

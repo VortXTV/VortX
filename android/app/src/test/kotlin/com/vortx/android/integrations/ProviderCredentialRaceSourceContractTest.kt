@@ -35,8 +35,24 @@ class ProviderCredentialRaceSourceContractTest {
                 "refresh(tokenMutations.operation())",
             ) to simkl,
             trakt.replace(
-                "performRefresh(operation, current)",
-                "performRefresh(tokenMutations.operation(), current)",
+                "refresh(snapshot.operation, mirror)",
+                "refresh(tokenMutations.operation(), mirror)",
+            ) to simkl,
+            trakt.replace(
+                "refreshAfterSerialization(operation, tokenStore",
+                "refreshAfterSerialization(tokenMutations.operation(), tokenStore",
+            ) to simkl,
+            trakt.replace(
+                "performRefresh(operation, current, mirror)",
+                "performRefresh(tokenMutations.operation(), current, mirror)",
+            ) to simkl,
+            trakt.replace(
+                "operation = operation,",
+                "operation = tokenMutations.operation(),",
+            ) to simkl,
+            trakt.replace(
+                "ProviderMirrorTransport.post(mirror.origin, operation,",
+                "ProviderMirrorTransport.post(mirror.origin, tokenMutations.operation(),",
             ) to simkl,
             trakt.replace("operation.publishAfter(", "operation.awaitWithoutFence(") to simkl,
             trakt.replace("tokenMutations.invalidate", "tokenMutations.mutateWithoutInvalidation") to simkl,
@@ -49,6 +65,10 @@ class ProviderCredentialRaceSourceContractTest {
         )
 
         mutations.forEachIndexed { index, (mutatedTrakt, mutatedSimkl) ->
+            assertTrue(
+                "Credential race mutation $index did not change the fixture",
+                mutatedTrakt != trakt || mutatedSimkl != simkl,
+            )
             assertTrue(
                 "Credential race mutation $index escaped the source contract",
                 providerRaceViolations(mutatedTrakt, mutatedSimkl).isNotEmpty(),
@@ -66,7 +86,12 @@ class ProviderCredentialRaceSourceContractTest {
         if (!trakt.contains("refresh(snapshot.operation)")) {
             add("Trakt must carry validToken's captured generation through refresh")
         }
-        if (!trakt.contains("performRefresh(operation, current)")) {
+        if (!trakt.contains("refresh(snapshot.operation, mirror)") ||
+            !trakt.contains("refreshAfterSerialization(operation, tokenStore") ||
+            !trakt.contains("performRefresh(operation, current, mirror)") ||
+            !trakt.contains("return performRefresh(\n            operation = operation,") ||
+            !trakt.contains("ProviderMirrorTransport.post(mirror.origin, operation,")
+        ) {
             add("Trakt must carry the same generation from refreshMutex into the network path")
         }
         if (Regex("""poll\(deviceCode, operation\)""").findAll(trakt).count() < 2) {

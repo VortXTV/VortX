@@ -163,6 +163,9 @@ class SourceListTargetSettlementTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val torboxStream = torrent("b".repeat(40), "TorBox Search")
         val singularityStream = torrent("c".repeat(40), SourceIndexClient.GROUP_ADDON)
+        // Only the repository supplies a bound pool row. The frontend fetch below must settle separately.
+        val boundPool = torrent("d".repeat(40), SourceIndexClient.GROUP_ADDON)
+            .copy(nativePlaybackToken = "00000000-0000-4000-8000-000000000001")
         val torbox = TorBoxSearchSource(
             scope = scope,
             fetchStreams = { _, _, _, _ ->
@@ -177,7 +180,10 @@ class SourceListTargetSettlementTest {
         val model = SourceListModel(scope, coalesceMs = 0L)
         val generation = 7L
         val target = "tt1234567:1:2"
-        val raw = listOf(StreamGroup("Raw Add-on", listOf(direct("raw", "Raw Add-on"))))
+        val raw = listOf(
+            StreamGroup("Raw Add-on", listOf(direct("raw", "Raw Add-on"))),
+            StreamGroup(SourceIndexClient.GROUP_ADDON, listOf(boundPool), SourceIndexClient.GROUP_ID),
+        )
         val media = listOf(StreamGroup("Media Server", listOf(direct("media", "Media Server"))))
 
         model.bind(torbox, singularity)
@@ -203,6 +209,10 @@ class SourceListTargetSettlementTest {
         assertTrue(TorBoxSearch.GROUP_ADDON in addons)
         assertTrue(SourceIndexClient.GROUP_ADDON in addons)
         assertTrue("Media Server" in addons)
+        assertEquals(listOf(singularityStream), singularity.streams.value)
+        assertEquals(singularity.epoch, settled.singularityEpoch)
+        assertEquals(listOf(boundPool), settled.groups.single { it.base == SourceIndexClient.GROUP_ID }.streams)
+        assertTrue(settled.groups.none { group -> group.streams.any { it.infoHash == singularityStream.infoHash } })
 
         model.close()
         torbox.close()

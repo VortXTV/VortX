@@ -5,6 +5,7 @@ import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.Episode
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -30,6 +31,7 @@ class NativeProviderBatchTest {
     private val meta = VortxResourceRequest(VortxResourceRequest.Resource.META, "series", "title")
     private val stream = VortxResourceRequest(VortxResourceRequest.Resource.STREAM, "series", "title:1:2")
     private fun addon(index: Int) = VortxResourceAddon("p$index", "https://p$index.invalid/manifest.json", "{}")
+    private fun registryId(index: Int) = VortxResourceAddon.fromTransportUrl(addon(index).transportUrl).id
     private fun legs(count: Int, metadata: Boolean = false) = List(count) { NativeProviderLeg(if (metadata) meta else stream, addon(it)) }
     private fun page(leg: NativeProviderLeg, body: String = "{\"streams\":[]}") = VortxResourceSnapshot("owner", leg.addon.id, 1, leg.request,
         listOf(VortxResourceGroup(leg.addon.id, "ready", body, null)), mapOf(leg.addon.id to leg.addon.transportUrl))
@@ -163,8 +165,8 @@ class NativeProviderBatchTest {
     }
 
     @Test fun `native repository paints fast sources and preserves source tokens across partials and malformed peer`() = runBlocking {
-        val transport = Transport(slow = setOf("https://p0.invalid/manifest.json"), enteredCount = 1,
-            malformed = "https://p2.invalid/manifest.json")
+        // Repository requests carry a bounded wire ID, not the configured URL or manifest ID.
+        val transport = Transport(slow = setOf(registryId(0)), enteredCount = 2, malformed = registryId(2))
         val store = NativeSearchBatchTest.Store(); val runtime = NativeSearchBatchTest.Runtime()
         VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner", runtime, store, transport, true).close()
         val state = JSONObject(store.value!!); val records = JSONObject()
@@ -180,21 +182,26 @@ class NativeProviderBatchTest {
             val updates = Channel<com.vortx.android.data.StreamLoadUpdate>(Channel.UNLIMITED)
             val pending = launch { NativeCatalogRepository { session }.streamUpdates(MediaType.SERIES, "title", "title:1:2", null, null, false).collect { updates.send(it) } }
             var first = withTimeout(4000) { updates.receive() }
-            while (first.groups.isEmpty()) first = withTimeout(4000) { updates.receive() }
+            while (first.groups.isEmpty()) {
+                assertFalse(first.terminal); assertFalse(first.selectionReady)
+                first = withTimeout(4000) { updates.receive() }
+            }
             assertFalse(first.terminal); assertFalse(first.selectionReady)
             val firstSource = first.groups.first().streams.first(); assertNotNull(firstSource.nativePlaybackToken)
+            assertTrue(transport.entered.await(2, TimeUnit.SECONDS)) // both p0 resource legs are still pending
             transport.release.countDown(); pending.join()
             var last = first
             while (true) { last = updates.tryReceive().getOrNull() ?: break }
             assertTrue(last.terminal); assertTrue(last.selectionReady); assertEquals(44, last.loaded); assertEquals(21, last.groups.flatMap { it.streams }.size)
             assertEquals(firstSource.nativePlaybackToken, last.groups.flatMap { it.streams }.single { it.id == firstSource.id }.nativePlaybackToken)
+            assertEquals((0 until 22).filter { it != 2 }.map { addon(it).transportUrl }.toSet(), last.groups.map { it.base }.toSet())
             assertEquals(44, transport.calls.get())
         }
     }
 
     @Test fun `adult sources publish before metadata and first valid metadata does not await all peers`() = runBlocking {
         val endpoint = addon(0).transportUrl
-        val transport = Transport(slow = setOf(endpoint), enteredCount = 1, slowMetadataOnly = true)
+        val transport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "meta")
         val store = NativeSearchBatchTest.Store(); val runtime = NativeSearchBatchTest.Runtime()
         VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner", runtime, store, transport, true).close()
         val state = JSONObject(store.value!!); val records = JSONObject()
@@ -208,6 +215,7 @@ class NativeProviderBatchTest {
             val updates = Channel<com.vortx.android.data.StreamLoadUpdate>(Channel.UNLIMITED)
             val pending = launch { repo.streamUpdates(MediaType.SERIES, "title", "title:1:2", null, null, false).collect { updates.send(it) } }
             val first = withTimeout(2000) { updates.receive() }
+            assertEquals(1, first.loaded); assertEquals(2, first.total)
             assertFalse(first.terminal); assertEquals(1, first.groups.flatMap { it.streams }.size)
             assertTrue(first.selectionReady) // the stream resource settled; do not await metadata peers
             assertTrue(transport.entered.await(1, TimeUnit.SECONDS))
@@ -218,7 +226,23 @@ class NativeProviderBatchTest {
             assertEquals(1, playable.playbackContext?.season); assertEquals(2, playable.playbackContext?.episode)
             assertEquals("Fixture", playable.playbackContext?.title) // stable token enriched after metadata
         }
-        val metaTransport = Transport(slow = setOf(endpoint), enteredCount = 1)
+        // Reverse the order. A metadata-only progress update cannot trigger automatic selection.
+        val heldStream = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "stream")
+        VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner", runtime, store, heldStream).use { session ->
+            val updates = Channel<com.vortx.android.data.StreamLoadUpdate>(Channel.UNLIMITED)
+            val pending = launch { NativeCatalogRepository { session }.streamUpdates(MediaType.SERIES, "title", "title:1:2", null, null, false).collect { updates.send(it) } }
+            val first = withTimeout(2000) { updates.receive() }
+            assertEquals(1, first.loaded); assertEquals(2, first.total)
+            assertTrue(first.groups.isEmpty()); assertFalse(first.terminal); assertFalse(first.selectionReady)
+            assertTrue(heldStream.entered.await(1, TimeUnit.SECONDS))
+            heldStream.release.countDown(); pending.join()
+            var last = first
+            while (true) { last = updates.tryReceive().getOrNull() ?: break }
+            assertEquals(2, last.loaded); assertTrue(last.terminal); assertTrue(last.selectionReady)
+            assertNotNull(last.groups.single().streams.single().nativePlaybackToken)
+        }
+        // JSON object iteration does not determine which peer gets the first metadata slot.
+        val metaTransport = Transport(slow = emptySet(), enteredCount = 1, holdFirstResource = "meta")
         repeat(21) { index ->
             val provider = addon(index + 1).transportUrl
             val peer = JSONObject(value.toString()).put("transportUrl", provider)
@@ -229,27 +253,41 @@ class NativeProviderBatchTest {
         VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner", runtime, store, metaTransport).use { session ->
             val detail = withTimeout(2000) { NativeCatalogRepository { session }.meta(MediaType.SERIES, "title").getOrThrow() }
             assertEquals("title", detail.id); assertEquals("title:1:2", detail.videos.single().id)
-            assertTrue(metaTransport.cancelled.get() > 0)
-            metaTransport.release.countDown()
+            try {
+                assertTrue(metaTransport.entered.await(1, TimeUnit.SECONDS))
+                assertTrue("The held metadata peer must be cancelled", metaTransport.heldCancelled.await(1, TimeUnit.SECONDS))
+                assertTrue(metaTransport.cancelled.get() > 0)
+            } finally {
+                metaTransport.release.countDown()
+            }
         }
     }
 
     private fun open(transport: VortxResourceTransport) = VortxNativeSession.open(VortxAccountScope("source-fixture", "owner"), "Owner",
         NativeSearchBatchTest.Runtime(), NativeSearchBatchTest.Store(), transport, true)
     private class Transport(private val slow: Set<String>, enteredCount: Int, private val malformed: String? = null,
-                            private val slowMetadataOnly: Boolean = false) : VortxResourceTransport {
+                            private val holdFirstResource: String? = null) : VortxResourceTransport {
+        private val held = AtomicReference<VortxResourceCancellation?>()
+        val heldCancelled = CountDownLatch(1)
         val entered = CountDownLatch(enteredCount); val release = CountDownLatch(1); val cancelled = AtomicInteger(); val calls = AtomicInteger()
         val virtualClock = AtomicInteger(); val dispatched = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Int>>())
         val wires = java.util.Collections.synchronizedList(mutableListOf<JSONObject>())
         override fun makeCancellation() = object : VortxResourceCancellation {
             private var once = false
-            @Synchronized override fun cancel() { if (!once) { once = true; cancelled.incrementAndGet() } }
+            @Synchronized override fun cancel() {
+                if (once) return
+                once = true
+                cancelled.incrementAndGet()
+                if (held.get() === this) heldCancelled.countDown()
+            }
             override fun close() {}
         }
         override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
             val input = JSONObject(requestJson); val request = input.getJSONObject("request"); val addon = input.getJSONArray("addons").getJSONObject(0).getString("id")
             wires += input; calls.incrementAndGet(); dispatched += addon to virtualClock.get()
-            if (addon in slow && (!slowMetadataOnly || request.getString("resource") == "meta")) { entered.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
+            if (addon in slow || (request.getString("resource") == holdFirstResource && held.compareAndSet(null, cancellation))) {
+                entered.countDown(); check(release.await(5, TimeUnit.SECONDS))
+            }
             val content = if (request.getString("resource") == "meta") JSONObject().put("meta", JSONObject()
                 .put("id", request.getString("id")).put("type", request.getString("type")).put("name", "Fixture")
                 .put("videos", JSONArray().put(JSONObject().put("id", "title:1:2").put("title", "Two").put("season", 1).put("episode", 2))))
